@@ -245,6 +245,15 @@ def plot_batch(directory, batch, checks, font):
                 caption += f"\n建连场景合计记录 {failures:,} 次失败。建连速率按成功次数计算。"
         elif filename in ("dns-udp", "udp-load"):
             caption += "\nUDP 高档结合实际发流、丢包和延迟判读。"
+            if filename == "dns-udp":
+                failures = sum(
+                    counters.get("errors", 0) + counters.get("timeouts", 0)
+                    for check in checks.values()
+                    for scenario, counters in check["nonzero_counters"].items()
+                    if scenario.startswith("dns")
+                )
+                if failures:
+                    caption += f"\nDNS 合计记录 {failures:,} 次错误或超时。吞吐按有效回复计算。"
         elif filename == "cpu":
             caption += "\n单位开销只纳入计数达到 20 个 CPU 记账周期的完整组。快照占用受计时精度影响。"
         elif filename == "memory-size":
