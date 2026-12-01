@@ -176,6 +176,7 @@ def exercise_groups(
             }
         with running_service(binary, without_storage, proxy, directory=Path(directory)):
             wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
             results["group-storage-disabled-start"] = group_view(controller, "Inner")["now"]
             results["group-storage-disabled-set"] = select(controller, "Inner", "REJECT")
             results["group-storage-disabled-now"] = group_view(controller, "Inner")["now"]
@@ -185,6 +186,7 @@ def exercise_groups(
             }
         with running_service(binary, config, proxy, directory=Path(directory)):
             wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
             results["group-restart-selection"] = {
                 name: group_view(controller, name)["now"] for name in ("Inner", "GLOBAL")
             }
