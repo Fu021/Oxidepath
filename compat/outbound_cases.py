@@ -356,6 +356,7 @@ def exercise_outbound_udp(
             for label, host, address, port, payload in (
                 ("ipv4", LOOPBACK, LOOPBACK, 10032, b"\xfffirst\x00"),
                 ("domain", "udp.alias.test", LOOPBACK, 10033, b""),
+                ("domain-cached", "udp.alias.test", LOOPBACK, 10033, b"cached host"),
                 ("ipv6", "::1", "::1", 10034, b"third"),
             ):
                 header = b"\x00\x00\x00"
@@ -371,6 +372,7 @@ def exercise_outbound_udp(
                     "shared-peer": last_peer is None or last_peer == peer,
                 }
                 last_peer = peer
+            assert results.pop("outbound-udp-domain-cached") == {"echoed": True, "shared-peer": True}
             methods, auth, address_type, host, port = upstream.requests.get(timeout=TIMEOUT)
             results["outbound-udp-associate"] = {
                 "method": methods, "authenticated": auth, "type": address_type,
