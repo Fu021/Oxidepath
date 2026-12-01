@@ -53,7 +53,7 @@ authentication:
 skip-auth-prefixes: [192.168.1.20/32]
 ```
 
-用本机地址替换示例中的 `bind-address`。HTTP CONNECT 使用 Basic 认证，SOCKS5 TCP 握手使用用户名和密码。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
+用本机地址替换示例中的 `bind-address`。HTTP CONNECT 使用 Basic 认证，SOCKS5 TCP 握手使用用户名和密码。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 

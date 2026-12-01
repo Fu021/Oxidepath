@@ -8,7 +8,7 @@ Oxidepath 是一个实验性的 Rust 代理内核，以 mihomo `v1.19.34` 为固
 
 | 范围 | 开发版 `0.1.0-alpha.2` |
 | --- | --- |
-| 入站 | HTTP CONNECT 和 SOCKS5 TCP/UDP，支持混合或独立端口、TCP 用户认证、局域网监听和 TCP 来源限制 |
+| 入站 | HTTP CONNECT、SOCKS4/4a CONNECT 和 SOCKS5 TCP/UDP，支持混合或独立端口、TCP 用户认证、局域网监听和 TCP 来源限制 |
 | 出站 | SOCKS5 TCP/UDP 和 HTTP CONNECT，支持用户名密码认证及 TLS |
 | 路由 | 域名、CIDR、目的端口和规则集匹配，支持 `DIRECT`、`REJECT`、已配置的出站、`select` 代理组和全局模式 |
 | DNS | UDP/TCP 监听与上游、静态 hosts、TTL 缓存、内存 fake-IP 和 `redir-host` |

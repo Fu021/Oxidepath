@@ -20,7 +20,7 @@ from controller_cases import exercise_controller
 from connection_cases import exercise_connections
 from group_cases import exercise_groups, exercise_group_udp
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
-from inbound_cases import exercise_inbound
+from inbound_cases import exercise_inbound, exercise_socks4
 from mrs_cases import exercise_mrs, mrs_fixtures
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from proxy_provider_cases import (
@@ -452,6 +452,7 @@ def exercise(binary, mrs):
         binary, running_proxy, open_local, socks_request, socks_address
     ))
     results.update(exercise_inbound(binary, running_service, socks_address))
+    results.update(exercise_socks4(binary, running_service))
     results.update(exercise_controller(
         binary, running_proxy, echo_origin, wait_for_forwarding, probe
     ))

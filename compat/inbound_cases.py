@@ -53,7 +53,7 @@ def connect_request(client, stream, address, command=1):
     return header.hex()
 
 
-def accepted(client, stream, origin, controller):
+def accepted(client, stream, origin, controller, *, fields=("inboundUser",)):
     client.sendall(UP)
     with origin.accept()[0] as peer, peer.makefile("rb") as incoming:
         peer.settimeout(TIMEOUT)
@@ -64,8 +64,11 @@ def accepted(client, stream, origin, controller):
             int(entry["metadata"]["sourcePort"]) == client.getsockname()[1]
             for entry in snapshot["connections"] or []
         ))
-        return next(entry["metadata"]["inboundUser"] for entry in state["connections"]
-                    if int(entry["metadata"]["sourcePort"]) == client.getsockname()[1])
+        metadata = next(entry["metadata"] for entry in state["connections"]
+                        if int(entry["metadata"]["sourcePort"]) == client.getsockname()[1])
+        if len(fields) == 1:
+            return metadata[fields[0]]
+        return {field: metadata[field] for field in fields}
 
 
 def socks_greeting(port, source):
@@ -95,6 +98,56 @@ def wait_for_tunnel(host, port, authorization=None):
                 pass
             time.sleep(0.02)
     raise RuntimeError("Authenticated inbound did not finish starting")
+
+
+def exercise_socks4(binary, running_service):
+    results = {}
+    mixed, socks, controller = available_ports(3)
+    common = (
+        f"mixed-port: {mixed}\nsocks-port: {socks}\n"
+        f"external-controller: '{LOOPBACK}:{controller}'\nsecret: '{SECRET}'\n"
+        "hosts: {socks4.test: 127.0.0.1}\nlog-level: silent\n"
+        "rules: ['DOMAIN,socks4.test,DIRECT', 'IP-CIDR,127.0.0.1/32,DIRECT', 'MATCH,REJECT']\n"
+    )
+    with socket.create_server((LOOPBACK, 0)) as origin:
+        origin.settimeout(TIMEOUT)
+        target = origin.getsockname()[1]
+        ipv4 = target.to_bytes(2, "big") + socket.inet_aton(LOOPBACK)
+        domain = target.to_bytes(2, "big") + b"\0\0\0\1"
+        config = common + "authentication: ['ignored', 'operator:password', 'legacy:']\n"
+        with running_service(binary, config, mixed):
+            wait_for_controller(controller)
+            wait_for_tunnel(LOOPBACK, mixed, basic("password"))
+            for name, port, address, user, hostname in (
+                ("mixed-ip", mixed, ipv4, b"legacy", b""),
+                ("socks-domain", socks, domain, b"legacy", b"socks4.test\0"),
+                ("wrong-password", mixed, ipv4, b"operator", b""),
+            ):
+                with socket.create_connection((LOOPBACK, port), TIMEOUT) as client, client.makefile("rb") as stream:
+                    client.sendall(b"\x04\x01" + address + user + b"\0" + hostname)
+                    reply = stream.read(8)
+                    results[f"inbound-socks4-{name}"] = {
+                        "reply": reply[:2].hex(), "address-echoed": reply[2:] == address,
+                    }
+                    if reply[:2] == b"\x00\x5a":
+                        results[f"inbound-socks4-{name}"]["metadata"] = accepted(
+                            client, stream, origin, controller, fields=("inboundUser", "type", "host"),
+                        )
+            results["inbound-socks4-unforced-reload"] = update(controller, payload=common)
+            for name, command, user in (
+                ("anonymous", b"\x01", b""), ("bind", b"\x02", b"legacy"),
+                ("overlong-user", b"\x01", b"a" * 257),
+            ):
+                with socket.create_connection((LOOPBACK, mixed), TIMEOUT) as client, client.makefile("rb") as stream:
+                    client.sendall(b"\x04" + command + ipv4 + user + b"\0")
+                    try:
+                        reply = stream.read(8)
+                    except ConnectionResetError:
+                        reply = b""
+                    results[f"inbound-socks4-{name}"] = reply[:2].hex()
+                    if reply[:2] == b"\x00\x5a":
+                        results[f"inbound-socks4-{name}-user"] = accepted(client, stream, origin, controller)
+    return results
 
 
 def exercise_inbound(binary, running_service, socks_address):

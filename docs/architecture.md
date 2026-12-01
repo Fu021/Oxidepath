@@ -15,7 +15,7 @@ Oxidepath/
 │   ├── inbound/
 │   │   ├── mod.rs               入站类型
 │   │   ├── access.rs            绑定地址、TCP 来源限制和凭据校验
-│   │   ├── tcp.rs               HTTP CONNECT、SOCKS5 和混合 TCP 监听
+│   │   ├── tcp.rs               HTTP CONNECT、SOCKS4/4a、SOCKS5 和混合 TCP 监听
 │   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
 │   ├── outbound/
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化

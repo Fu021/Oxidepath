@@ -29,6 +29,7 @@ use super::{Protocol, access::Credentials};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADER: u64 = 32 * 1024;
+const MAX_SOCKS4_FIELD: u64 = 256;
 
 enum Request {
     Connect(Target),
@@ -176,6 +177,67 @@ async fn socks5_authenticate(
     Ok(String::from_utf8_lossy(&username).into_owned())
 }
 
+async fn socks4_field(client: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+    let mut field = Vec::new();
+    client
+        .take(MAX_SOCKS4_FIELD + 1)
+        .read_until(0, &mut field)
+        .await?;
+    if field.pop() != Some(0) {
+        return Err(invalid_request("incomplete or oversized SOCKS4 field"));
+    }
+    Ok(field)
+}
+
+async fn socks4_connect(
+    client: &mut BufReader<TcpStream>,
+    credentials: Option<&Credentials>,
+) -> io::Result<(Request, String)> {
+    let mut header = [0; 8];
+    client.read_exact(&mut header).await?;
+    let [
+        version,
+        command,
+        port_high,
+        port_low,
+        first,
+        second,
+        third,
+        fourth,
+    ] = header;
+    if version != 4 || command != 1 {
+        return Err(invalid_request("unsupported SOCKS4 request"));
+    }
+    let username = socks4_field(client).await?;
+    let address = Ipv4Addr::new(first, second, third, fourth);
+    let hostname = if [first, second, third] == [0, 0, 0] && fourth != 0 {
+        socks4_field(client).await?
+    } else {
+        Vec::new()
+    };
+    let accepted = credentials.is_none_or(|users| {
+        std::str::from_utf8(&username).is_ok_and(|user| users.verify(user, b""))
+    });
+    header[0] = 0;
+    header[1] = if accepted { 90 } else { 93 };
+    client.write_all(&header).await?;
+    if !accepted {
+        return Err(invalid_request("SOCKS4 authentication failed"));
+    }
+    let host = if hostname.is_empty() {
+        address.to_string()
+    } else {
+        String::from_utf8(hostname).map_err(|_| invalid_request("invalid SOCKS4 host"))?
+    };
+    Ok((
+        Request::Connect(Target {
+            host,
+            port: u16::from_be_bytes([port_high, port_low]),
+        }),
+        String::from_utf8_lossy(&username).into_owned(),
+    ))
+}
+
 async fn socks5_connect(
     client: &mut BufReader<TcpStream>,
     credentials: Option<&Credentials>,
@@ -255,21 +317,28 @@ async fn handshake(
     client: &mut BufReader<TcpStream>,
     protocol: Protocol,
     credentials: Option<&Credentials>,
-) -> io::Result<(Request, Protocol, String)> {
-    let protocol = if protocol == Protocol::Mixed {
-        match client.fill_buf().await?.first() {
-            Some(5) => Protocol::Socks5,
-            Some(_) => Protocol::HttpConnect,
-            None => return Err(io::ErrorKind::UnexpectedEof.into()),
-        }
+) -> io::Result<(Request, &'static str, String)> {
+    let first = if protocol == Protocol::HttpConnect {
+        None
     } else {
-        protocol
+        Some(
+            *client
+                .fill_buf()
+                .await?
+                .first()
+                .ok_or(io::ErrorKind::UnexpectedEof)?,
+        )
     };
-    let (request, user) = match protocol {
-        Protocol::Socks5 => socks5_connect(client, credentials).await,
-        _ => http_connect(client, credentials).await,
-    }?;
-    Ok((request, protocol, user))
+    let (result, inbound_type) = match first {
+        Some(4) => (socks4_connect(client, credentials).await, "Socks4"),
+        Some(5) => (socks5_connect(client, credentials).await, "Socks5"),
+        _ if protocol == Protocol::Socks5 => {
+            return Err(invalid_request("unsupported SOCKS version"));
+        }
+        _ => (http_connect(client, credentials).await, "HTTPS"),
+    };
+    let (request, user) = result?;
+    Ok((request, inbound_type, user))
 }
 
 async fn handle(
@@ -284,7 +353,7 @@ async fn handle(
     let inbound_name = protocol.inbound_name();
     let mut client = BufReader::new(stream);
     let credentials = config.inbound.credentials(source.ip());
-    let (request, protocol, user) = timeout(
+    let (request, inbound_type, user) = timeout(
         HANDSHAKE_TIMEOUT,
         handshake(&mut client, protocol, credentials),
     )
@@ -308,11 +377,7 @@ async fn handle(
         groups: &route.selection.groups,
         provider: &route.selection.provider,
         network: "tcp",
-        inbound_type: if protocol == Protocol::Socks5 {
-            "Socks5"
-        } else {
-            "HTTPS"
-        },
+        inbound_type,
         inbound_name,
         inbound_user: &user,
         host: route.host,
