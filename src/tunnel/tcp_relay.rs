@@ -30,7 +30,11 @@ pub(crate) async fn relay(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io;
+    use std::{
+        future::poll_fn,
+        io,
+        task::{Poll, ready},
+    };
 
     use rustix::{
         io::{Errno, read},
@@ -81,13 +85,10 @@ mod linux {
         let mut splice_available = true;
         let mut buffer = Box::new([0; BUFFER_SIZE]);
         loop {
-            let count = source
-                .async_io(Interest::READABLE, || {
-                    retry(|| {
-                        recv(source, &mut buffer[..], RecvFlags::empty()).map(|(_, count)| count)
-                    })
-                })
-                .await?;
+            let count = buffered_io(source, Interest::READABLE, || {
+                recv(source, &mut buffer[..], RecvFlags::empty()).map(|(_, count)| count)
+            })
+            .await?;
             if count == 0 {
                 break;
             }
@@ -118,11 +119,10 @@ mod linux {
         on_write: &impl Fn(usize),
     ) -> io::Result<()> {
         while !data.is_empty() {
-            let count = destination
-                .async_io(Interest::WRITABLE, || {
-                    retry(|| send(destination, data, SendFlags::NOSIGNAL))
-                })
-                .await?;
+            let count = buffered_io(destination, Interest::WRITABLE, || {
+                send(destination, data, SendFlags::NOSIGNAL)
+            })
+            .await?;
             if count == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -130,6 +130,27 @@ mod linux {
             data = &data[count..];
         }
         Ok(())
+    }
+
+    async fn buffered_io<Output>(
+        stream: &TcpStream,
+        interest: Interest,
+        mut operation: impl FnMut() -> rustix::io::Result<Output>,
+    ) -> io::Result<Output> {
+        poll_fn(|context| {
+            loop {
+                ready!(if interest.is_readable() {
+                    stream.poll_read_ready(context)
+                } else {
+                    stream.poll_write_ready(context)
+                })?;
+                match stream.try_io(interest, || retry(&mut operation)) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return Poll::Ready(result),
+                }
+            }
+        })
+        .await
     }
 
     async fn splice_transfer(
