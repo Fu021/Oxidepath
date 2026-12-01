@@ -43,6 +43,7 @@ from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
 )
 from rule_provider_cases import exercise_rule_providers
+from shadowsocks_cases import exercise_shadowsocks
 from udp_cases import exercise_udp
 
 
@@ -440,7 +441,7 @@ def exercise_redir_host(binary):
     return results
 
 
-def exercise(binary, mrs):
+def exercise(binary, mrs, reference):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -541,6 +542,7 @@ def exercise(binary, mrs):
     results.update(exercise_trojan(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
+    results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_proxy_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, check_config,
@@ -586,8 +588,8 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory))
         mrs = mrs_fixtures(reference, Path(directory))
-        observed = exercise(reference, mrs)
-        compare(observed, exercise(reference, mrs), "reference repeat")
+        observed = exercise(reference, mrs, reference)
+        compare(observed, exercise(reference, mrs, reference), "reference repeat")
         if args.observe:
             print(json.dumps(observed, ensure_ascii=False, indent=2))
         else:
@@ -595,7 +597,7 @@ def main():
             compare(golden, observed, "reference")
         if args.candidate:
             candidate = args.candidate.resolve()
-            compare(observed, exercise(candidate, mrs), "candidate")
+            compare(observed, exercise(candidate, mrs, reference), "candidate")
             print(f"Candidate matches reference on {len(observed)} scenarios.")
             verify_http_interop(candidate, reference)
             verify_http_interop(reference, candidate)

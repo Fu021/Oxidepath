@@ -199,7 +199,10 @@ async fn relay(
     let mut cancelled = origin.guard.cancelled.clone();
     tokio::select! {
         result = async {
-            origin.write_all(prefix).await?;
+            if !prefix.is_empty() {
+                origin.write_all(prefix).await?;
+                origin.flush().await?;
+            }
             let Metered { stream, guard } = origin;
             tcp_relay::relay(client, stream, &guard).await
         } => result?,

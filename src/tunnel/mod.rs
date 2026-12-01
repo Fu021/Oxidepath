@@ -13,7 +13,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{MappedHost, Resolver},
-    outbound::{Entry, Policy, Selection, Stream},
+    outbound::{Entry, Policy, Selection, ShadowsocksStream, Stream},
     rules::{Decision, RuleTable},
 };
 
@@ -44,7 +44,7 @@ pub(crate) struct Route {
     pub dns_mode: &'static str,
 }
 
-pub(crate) type TcpTunnel = Either<Stream, Box<BufReader<Stream>>>;
+pub(crate) type TcpTunnel = Either<Stream, Either<Box<BufReader<Stream>>, Box<ShadowsocksStream>>>;
 
 pub(crate) async fn dial(
     route: &Route,
@@ -52,11 +52,7 @@ pub(crate) async fn dial(
     resolver: Option<&Resolver>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let endpoint = match &route.selection.policy {
-        Policy::Proxy(proxy) => match proxy.as_ref() {
-            Entry::Socks5(proxy) => &proxy.server,
-            Entry::Http(proxy) => &proxy.server,
-            Entry::Trojan(proxy) => &proxy.server,
-        },
+        Policy::Proxy(proxy) => proxy.server(),
         _ => &route.target,
     };
     let stream = dial_endpoint(endpoint, config, resolver).await?;
@@ -64,10 +60,13 @@ pub(crate) async fn dial(
     let stream = match &route.selection.policy {
         Policy::Proxy(proxy) => match proxy.as_ref() {
             Entry::Socks5(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
-            Entry::Http(proxy) => {
-                Either::Right(Box::new(proxy.connect(stream, &route.target).await?))
-            }
+            Entry::Http(proxy) => Either::Right(Either::Left(Box::new(
+                proxy.connect(stream, &route.target).await?,
+            ))),
             Entry::Trojan(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
+            Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Box::new(
+                proxy.connect(stream, &route.target).await?,
+            ))),
         },
         _ => Either::Left(Either::Left(stream)),
     };

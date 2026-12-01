@@ -154,6 +154,7 @@ impl Proxies {
                 Entry::Socks5(proxy) => &proxy.id,
                 Entry::Http(proxy) => &proxy.id,
                 Entry::Trojan(proxy) => &proxy.id,
+                Entry::Shadowsocks(proxy) => &proxy.id,
             },
         };
         let mut view = proxy_view(policy.name(), policy.kind(), id, policy.supports_udp());

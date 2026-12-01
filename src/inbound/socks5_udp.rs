@@ -16,7 +16,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    outbound::{Entry, Policy, Socks5Association, Stream, TrojanAssociation},
+    outbound::{
+        Entry, Policy, ShadowsocksAssociation, Socks5Association, Stream, TrojanAssociation,
+    },
     runtime::{Runtime, Snapshot},
     tunnel::{
         Network, Route, Target, dial_endpoint, route_target,
@@ -204,6 +206,15 @@ async fn receive_trojan(
     }
 }
 
+async fn receive_shadowsocks(
+    association: Option<&mut ShadowsocksAssociation>,
+) -> io::Result<(SocketAddr, Vec<u8>)> {
+    match association {
+        Some(association) => association.receive().await,
+        None => future::pending().await,
+    }
+}
+
 async fn send_direct(
     socket: &mut Option<UdpSocket>,
     address: SocketAddr,
@@ -264,6 +275,7 @@ async fn run_session(
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
     let mut trojan: Option<TrojanAssociation> = None;
+    let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut first = true;
     let mut destinations = HashMap::<String, IpAddr>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
@@ -293,7 +305,8 @@ async fn run_session(
                     ).await else { break };
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
                         matches!(proxy.as_ref(), Entry::Http(_))
-                            || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)) {
+                            || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)
+                            || matches!(proxy.as_ref(), Entry::Shadowsocks(proxy) if !proxy.udp)) {
                         break;
                     }
                     target = routed;
@@ -358,6 +371,22 @@ async fn run_session(
                     };
                     trojan = Some(opened);
                 }
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::Shadowsocks(proxy) = entry.as_ref()
+                {
+                    let open = async {
+                        let address = config.lookup(&proxy.server.host, proxy.server.port, resolver).await?
+                            .into_iter()
+                            .find(|address| !config.listens_on(*address, true))
+                            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                        proxy.associate(address).await
+                    };
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    shadowsocks = Some(opened);
+                }
                 if let Some(association) = &association {
                     if association.socket.send(&encode(address, &packet.payload)).await.is_err() {
                         break;
@@ -371,6 +400,17 @@ async fn run_session(
                     if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
+                } else if let Some(association) = &mut shadowsocks {
+                    match association.send(address, &packet.payload).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                            if first {
+                                shadowsocks = None;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
                 } else {
                     let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
                     if send_direct(socket, address, &packet.payload).await.is_err() {
@@ -381,11 +421,7 @@ async fn run_session(
                     let Ok(address_in) = listener.local_addr() else { break };
                     let source = inbound.route_source(peer, Network::Udp);
                     let remote = match &selection.policy {
-                        Policy::Proxy(entry) => match entry.as_ref() {
-                            Entry::Socks5(proxy) => proxy.server.host.clone(),
-                            Entry::Http(proxy) => proxy.server.host.clone(),
-                            Entry::Trojan(proxy) => proxy.server.host.clone(),
-                        },
+                        Policy::Proxy(entry) => entry.server().host.clone(),
                         _ => String::new(),
                     };
                     guard = Some(manager.register(Metadata {
@@ -425,6 +461,11 @@ async fn run_session(
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_trojan(trojan.as_mut()) => {
+                let Ok((source, payload)) = result else { break };
+                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref()).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive_shadowsocks(shadowsocks.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref()).await;
                 expires = Instant::now() + IDLE_TIMEOUT;

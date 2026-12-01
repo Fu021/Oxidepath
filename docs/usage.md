@@ -140,6 +140,24 @@ Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验�
 
 当前出站支持默认的 TCP 传输。WebSocket、gRPC、Reality 和其他传输扩展待实现。
 
+## 配置 Shadowsocks 出站
+
+```yaml
+proxies:
+  - name: ss-relay
+    type: ss
+    server: proxy.example
+    port: 8388
+    cipher: aes-256-gcm
+    password: your-password
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,ss-relay
+  - MATCH,DIRECT
+```
+
+`cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。`udp: true` 启用原生 UDP。AEAD-2022、插件和 UDP over TCP 仍待实现。
+
 ## 选择出站代理
 
 保留 SOCKS5 示例中定义 `socks-relay` 的 `proxies`，新增下方的 `proxy-groups`，并替换 `rules`。`select` 组可包含内置策略、已配置的出站和其他 `select` 组。

@@ -334,8 +334,8 @@ def forward_relay(handler):
 
 
 def exercise_http_inbound_outbound(binary, running_service):
-    mixed, = available_ports(1)
     with forward_origin() as origin, forward_relay(ForwardSocksRelay) as socks, forward_relay(ForwardHttpRelay) as http:
+        mixed, = available_ports(1)
         proxies = [
             {"name": "Socks", "type": "socks5", "server": LOOPBACK, "port": socks.server_address[1]},
             {"name": "Http", "type": "http", "server": LOOPBACK, "port": http.server_address[1]},

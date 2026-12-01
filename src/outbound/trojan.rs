@@ -14,7 +14,10 @@ use tokio::{
 
 use crate::tunnel::{Target, statistics::make_id};
 
-use super::tls::{self, Stream};
+use super::{
+    encode_socks_address,
+    tls::{self, Stream},
+};
 
 const UDP_FRAME_LIMIT: usize = 8192;
 const MAX_UDP_HEADER: usize = 1 + 16 + 2 + 2 + 2;
@@ -127,7 +130,7 @@ impl Trojan {
         header.extend_from_slice(self.password.as_bytes());
         header.extend_from_slice(b"\r\n");
         header.push(command);
-        encode_target(target, &mut header)?;
+        encode_socks_address(target, &mut header)?;
         header.extend_from_slice(b"\r\n");
         stream.write_all(&header).await?;
         stream.flush().await?;
@@ -146,7 +149,7 @@ impl TrojanAssociation {
             .chain(payload.is_empty().then_some(&[][..]))
         {
             let mut frame = Vec::with_capacity(chunk.len() + MAX_UDP_HEADER);
-            encode_target(&target, &mut frame)?;
+            encode_socks_address(&target, &mut frame)?;
             frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             frame.extend_from_slice(b"\r\n");
             frame.extend_from_slice(chunk);
@@ -220,30 +223,4 @@ fn decode_frame(buffer: &[u8]) -> io::Result<Option<(SocketAddr, usize, &[u8])>>
         consumed,
         &buffer[header_length..consumed],
     )))
-}
-
-fn encode_target(target: &Target, header: &mut Vec<u8>) -> io::Result<()> {
-    match target.host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            header.push(1);
-            header.extend_from_slice(&ip.octets());
-        }
-        Ok(IpAddr::V6(ip)) => {
-            header.push(4);
-            header.extend_from_slice(&ip.octets());
-        }
-        Err(_) => {
-            let host = target.host.as_bytes();
-            let length = u8::try_from(host.len())
-                .ok()
-                .filter(|length| *length != 0)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid Trojan target")
-                })?;
-            header.extend_from_slice(&[3, length]);
-            header.extend_from_slice(host);
-        }
-    }
-    header.extend_from_slice(&target.port.to_be_bytes());
-    Ok(())
 }

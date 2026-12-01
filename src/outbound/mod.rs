@@ -1,6 +1,7 @@
 mod group;
 mod http;
 mod provider;
+mod shadowsocks;
 mod socks5;
 mod tls;
 mod trojan;
@@ -9,6 +10,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -19,11 +21,15 @@ use group::invalid;
 pub(crate) use group::{Group, GroupOptions};
 use http::{Http, HttpOptions};
 pub(crate) use provider::{ProxyProvider, RawProvider};
+use shadowsocks::{Shadowsocks, ShadowsocksOptions};
+pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::{Stream, connect_origin};
 pub(crate) use trojan::TrojanAssociation;
 use trojan::{Trojan, TrojanOptions};
+
+use crate::tunnel::Target;
 
 const RESERVED: &[&str] = &[
     "DIRECT",
@@ -40,12 +46,15 @@ pub(crate) enum RawOutbound {
     Socks5(Socks5Options),
     Http(HttpOptions),
     Trojan(TrojanOptions),
+    #[serde(rename = "ss")]
+    Shadowsocks(ShadowsocksOptions),
 }
 
 pub(crate) enum Entry {
     Socks5(Socks5),
     Http(Http),
     Trojan(Trojan),
+    Shadowsocks(Shadowsocks),
 }
 
 impl Entry {
@@ -54,6 +63,7 @@ impl Entry {
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
             Self::Trojan(proxy) => &proxy.name,
+            Self::Shadowsocks(proxy) => &proxy.name,
         }
     }
 
@@ -62,6 +72,7 @@ impl Entry {
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
             Self::Trojan(_) => "Trojan",
+            Self::Shadowsocks(_) => "Shadowsocks",
         }
     }
 
@@ -70,6 +81,16 @@ impl Entry {
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
             Self::Trojan(proxy) => proxy.udp,
+            Self::Shadowsocks(proxy) => proxy.udp,
+        }
+    }
+
+    pub(crate) fn server(&self) -> &Target {
+        match self {
+            Self::Socks5(proxy) => &proxy.server,
+            Self::Http(proxy) => &proxy.server,
+            Self::Trojan(proxy) => &proxy.server,
+            Self::Shadowsocks(proxy) => &proxy.server,
         }
     }
 
@@ -78,8 +99,33 @@ impl Entry {
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
+            RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),
         })
     }
+}
+
+fn encode_socks_address(target: &Target, header: &mut Vec<u8>) -> io::Result<()> {
+    match target.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            header.push(1);
+            header.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            header.push(4);
+            header.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let host = target.host.as_bytes();
+            let length = u8::try_from(host.len())
+                .ok()
+                .filter(|length| *length != 0)
+                .ok_or_else(|| invalid("invalid SOCKS address host length"))?;
+            header.extend_from_slice(&[3, length]);
+            header.extend_from_slice(host);
+        }
+    }
+    header.extend_from_slice(&target.port.to_be_bytes());
+    Ok(())
 }
 
 pub(crate) struct Outbounds {

@@ -16,9 +16,10 @@
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | 标准 TCP/TLS 传输、IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一 TLS 会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | WebSocket、gRPC、Reality、ECH、TLS 指纹、复用扩展和更多证书校验用例 |
-| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持 `AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名 SOCKS5/HTTP/Trojan 出站和 `select` 组 | 更多规则类型和参数、端口范围、地理数据、进程规则、`REJECT-DROP` 等策略 |
+| Shadowsocks 出站 | `type: ss`，支持 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和原生 UDP，IPv4/IPv6 和域名目标，内联订阅、`select` 组与控制器列表 | AEAD-2022、其他密码套件、插件和 UDP over TCP |
+| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持 `AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和 `select` 组 | 更多规则类型和参数、端口范围、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留 | 测速和健康检查、`url-test`、`fallback`、`load-balance`、更多正则与内置策略边界 |
-| 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，SOCKS5/HTTP 节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留 | 其他出站协议和订阅格式、通过规则或指定代理下载、健康检查、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
+| 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留 | 其他出站协议和订阅格式、通过规则或指定代理下载、健康检查、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
 | DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
 | UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 透明 UDP 入站、超时边界、生命周期与高负载测试 |
@@ -40,6 +41,8 @@ MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确�
 SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验证证书失败时代理服务器未收到 SOCKS5 请求，同时覆盖指纹固定和双向 TLS 下的 TCP 转发及 UDP 中继。
 
 HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证和请求头，并验证响应头后紧随的数据完整到达客户端。传入 `--candidate` 时，也会让 Oxidepath 与固定版 mihomo 互相作为 CONNECT 上游。规则模式遇到 HTTP 出站时继续匹配 UDP 规则。全局模式选中 HTTP 出站时，会丢弃新到的 IPv4 和 IPv6 UDP 会话。Oxidepath 将上游响应头限制在 64 KiB 和 128 个字段。
+
+Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
 HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定向透传、Host 路由、逐跳请求头和响应头过滤、保活、上游主动关闭、101 升级、两类出站、HTTPS 源站证书校验及控制器断连。Oxidepath 使用 HTTP/1.1 连接源站。HTTP/2 源站协商、自动重试和完整的 HTTP/1.0 转发边界仍待差分。
 
