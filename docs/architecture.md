@@ -25,7 +25,8 @@ Oxidepath/
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
-│   │   └── tls.rs               上游 TLS、证书校验与客户端证书
+│   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
+│   │   └── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
@@ -62,6 +63,7 @@ Oxidepath/
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── policy_cases.py          保留策略、代理组切换和 UDP 差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
+│   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比

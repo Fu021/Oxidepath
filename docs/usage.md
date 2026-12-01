@@ -120,6 +120,26 @@ rules:
 
 `headers` 可覆盖同名请求头。同时填写 `username` 和 `password` 时，内核生成 `Proxy-Authorization: Basic ...`。规则模式中的 UDP 跳过 HTTP 出站并继续匹配。全局模式选中 HTTP 出站时，内核丢弃新的 UDP 会话。
 
+## 配置 Trojan 出站
+
+```yaml
+proxies:
+  - name: trojan-relay
+    type: trojan
+    server: proxy.example
+    port: 443
+    password: your-password
+    sni: proxy.example
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,trojan-relay
+  - MATCH,DIRECT
+```
+
+Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验使用系统信任库。可配置 `name-cert-verify`、`fingerprint`、客户端证书和私钥，以及 `alpn`，默认提供 `h2` 和 `http/1.1`。`udp` 默认关闭，设置为 `true` 后每个 UDP 会话会在一个 TLS 连接内收发数据报。
+
+当前出站支持默认的 TCP 传输。WebSocket、gRPC、Reality 和其他传输扩展待实现。
+
 ## 选择出站代理
 
 保留 SOCKS5 示例中定义 `socks-relay` 的 `proxies`，新增下方的 `proxy-groups`，并替换 `rules`。`select` 组可包含内置策略、已配置的出站和其他 `select` 组。

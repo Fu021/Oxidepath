@@ -3,6 +3,7 @@ mod http;
 mod provider;
 mod socks5;
 mod tls;
+mod trojan;
 
 use std::{
     collections::HashMap,
@@ -21,6 +22,8 @@ pub(crate) use provider::{ProxyProvider, RawProvider};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::{Stream, connect_origin};
+pub(crate) use trojan::TrojanAssociation;
+use trojan::{Trojan, TrojanOptions};
 
 const RESERVED: &[&str] = &[
     "DIRECT",
@@ -36,11 +39,13 @@ const RESERVED: &[&str] = &[
 pub(crate) enum RawOutbound {
     Socks5(Socks5Options),
     Http(HttpOptions),
+    Trojan(TrojanOptions),
 }
 
 pub(crate) enum Entry {
     Socks5(Socks5),
     Http(Http),
+    Trojan(Trojan),
 }
 
 impl Entry {
@@ -48,6 +53,7 @@ impl Entry {
         match self {
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
+            Self::Trojan(proxy) => &proxy.name,
         }
     }
 
@@ -55,6 +61,7 @@ impl Entry {
         match self {
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
+            Self::Trojan(_) => "Trojan",
         }
     }
 
@@ -62,6 +69,7 @@ impl Entry {
         match self {
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
+            Self::Trojan(proxy) => proxy.udp,
         }
     }
 
@@ -69,6 +77,7 @@ impl Entry {
         Ok(match raw {
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
+            RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
         })
     }
 }

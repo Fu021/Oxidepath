@@ -34,6 +34,7 @@ from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
+from trojan_cases import exercise_trojan
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
@@ -536,6 +537,9 @@ def exercise(binary, mrs):
     ))
     results.update(exercise_http_outbound_tls(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config,
+    ))
+    results.update(exercise_trojan(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
     results.update(exercise_proxy_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
