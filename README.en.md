@@ -11,7 +11,7 @@ Oxidepath is an experimental Rust proxy core targeting behavioral compatibility 
 | Inbounds | HTTP forwarding and CONNECT, SOCKS4/4a CONNECT and SOCKS5 TCP/UDP, with mixed, dedicated or named listeners, TCP user authentication, LAN binding and TCP source filtering |
 | Outbounds | SOCKS5 TCP/UDP and HTTP CONNECT with optional username/password authentication and TLS |
 | Routing | Domain, CIDR, destination port, inbound name and rule-set matching, with logical conditions, nested sub-rules, `DIRECT`, `REJECT`, `PASS`, `PASS-RULE`, configured outbounds, `select` proxy groups and global mode |
-| DNS | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, domain-based upstream policies, static hosts, TTL cache, in-memory fake IPs and `redir-host` |
+| DNS | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, upstream selection by domain and rule set, static hosts, TTL cache, in-memory fake IPs and `redir-host` |
 | Rule providers | Inline, file and HTTP(S) sources, YAML, text and MRS v1, caching and scheduled refresh |
 | Proxy providers | Inline, local file and HTTP(S) YAML nodes, with `select` groups, name filters, caching and refresh |
 | Controller | Loopback REST/WebSocket, proxy group switching and selection persistence, rule and connection statistics, rule toggles and config reload |

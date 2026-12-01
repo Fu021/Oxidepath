@@ -29,7 +29,7 @@ pub(crate) mod domain;
 pub(crate) mod hosts;
 mod upstream;
 
-use crate::config::Config;
+use crate::{config::Config, rules::provider::RuleProvider};
 use hosts::{DomainSet, HostValue, Hosts};
 use upstream::{RawPolicy, Upstreams};
 
@@ -127,7 +127,11 @@ struct FakeIpConfig {
 }
 
 impl RawDnsConfig {
-    pub fn parse(self, ipv6: bool) -> Result<Option<DnsConfig>, Box<dyn Error>> {
+    pub fn parse(
+        self,
+        ipv6: bool,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Result<Option<DnsConfig>, Box<dyn Error>> {
         if !self.enable {
             return Ok(None);
         }
@@ -147,6 +151,7 @@ impl RawDnsConfig {
             &self.nameserver,
             &self.default_nameserver,
             self.nameserver_policy.unwrap_or_default(),
+            providers,
             listen,
             ipv6,
             self.cache_max_size,
@@ -454,16 +459,27 @@ impl Resolver {
         }
     }
 
-    pub async fn lookup(&self, host: &str, config: &DnsConfig, ipv6: bool) -> Vec<IpAddr> {
+    pub async fn lookup(
+        &self,
+        host: &str,
+        config: &DnsConfig,
+        providers: &HashMap<String, RuleProvider>,
+        ipv6: bool,
+    ) -> Vec<IpAddr> {
         lookup_addresses(host, ipv6, |request| async move {
-            self.forward(&request, config).await
+            self.forward(&request, config, providers).await
         })
         .await
     }
 
-    async fn forward(&self, request: &Message, config: &DnsConfig) -> Option<Message> {
+    async fn forward(
+        &self,
+        request: &Message,
+        config: &DnsConfig,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<Message> {
         self.cache
-            .query(request, config.upstreams.query(request))
+            .query(request, config.upstreams.query(request, providers))
             .await
     }
 
@@ -478,7 +494,8 @@ impl Resolver {
         } else if request.queries.len() != 1 {
             empty_response(&request, ResponseCode::FormErr)
         } else {
-            self.answer(&request, dns, &config.hosts).await
+            self.answer(&request, dns, &config.hosts, &config.rule_providers)
+                .await
         };
         set_request_metadata(&request, &mut response);
         if let Some(edns) = &request.edns
@@ -502,7 +519,13 @@ impl Resolver {
         Some(payload)
     }
 
-    async fn answer(&self, request: &Message, config: &DnsConfig, hosts: &Hosts) -> Message {
+    async fn answer(
+        &self,
+        request: &Message,
+        config: &DnsConfig,
+        hosts: &Hosts,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Message {
         let question = &request.queries[0];
         let name = question.name.to_ascii();
         let mut rewritten = None;
@@ -606,7 +629,7 @@ impl Resolver {
             response
         } else if !config.ipv6 && question.query_type == RecordType::AAAA {
             empty_response(request, ResponseCode::NoError)
-        } else if let Some(response) = self.forward(effective, config).await {
+        } else if let Some(response) = self.forward(effective, config, providers).await {
             if effective_question.query_class == DNSClass::IN
                 && matches!(
                     effective_question.query_type,

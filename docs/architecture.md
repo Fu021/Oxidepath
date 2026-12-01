@@ -42,13 +42,14 @@ Oxidepath/
 │       ├── mod.rs               DNS 监听、缓存及 fake-IP
 │       ├── domain.rs            域名模式校验与大小写归一化
 │       ├── hosts.rs             静态 hosts、别名和域名集合
-│       ├── upstream.rs          UDP/TCP/DoT 上游转发与引导解析
+│       ├── upstream.rs          DNS 上游转发与引导解析
 │       └── upstream/
 │           ├── http.rs          HTTP(S) DNS 查询与响应校验
-│           └── policy.rs        按域名匹配 DNS 上游策略
+│           └── policy.rs        按域名和规则集匹配 DNS 上游策略
 ├── compat/
 │   ├── run.py                   固定版二进制黑盒差分
 │   ├── dns_policy_cases.py      DNS 域名策略和配置边界差分
+│   ├── dns_rule_set_cases.py     DNS 规则集策略与刷新差分
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分
 │   ├── dot_cases.py             DoT 上游、引导解析和证书差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分

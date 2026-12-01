@@ -172,7 +172,7 @@ impl Config {
             named_listeners: NamedListener::parse_all(raw.listeners)?,
             inbound,
             hosts: Hosts::parse(raw.hosts)?,
-            dns: raw.dns.parse(ipv6)?,
+            dns: raw.dns.parse(ipv6, &rule_providers)?,
             controller,
             secret: raw.secret,
             rule_providers,
@@ -280,7 +280,7 @@ impl Config {
         }
         let ipv6 = self.settings().ipv6;
         if let Some((dns, resolver)) = self.dns.as_ref().zip(resolver) {
-            let addresses = resolver.lookup(host, dns, ipv6).await;
+            let addresses = resolver.lookup(host, dns, &self.rule_providers, ipv6).await;
             return Ok(addresses
                 .into_iter()
                 .map(|address| SocketAddr::new(address, port))

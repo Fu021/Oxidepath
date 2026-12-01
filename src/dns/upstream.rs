@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     error::Error,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -16,7 +17,7 @@ use tokio::{
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::{DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, lookup_addresses, read_frame, write_frame};
-use crate::outbound::connect_origin;
+use crate::{outbound::connect_origin, rules::provider::RuleProvider};
 
 mod http;
 mod policy;
@@ -151,6 +152,7 @@ impl Upstreams {
         primary: &[String],
         bootstrap: &[String],
         policy: RawPolicy,
+        providers: &HashMap<String, RuleProvider>,
         listen: Option<SocketAddr>,
         ipv6: bool,
         cache_size: NonZeroUsize,
@@ -176,7 +178,7 @@ impl Upstreams {
         }
         Ok(Self {
             primary: servers,
-            policy: policy.compile(listen)?,
+            policy: policy.compile(listen, providers)?,
             bootstrap: Arc::new(Bootstrap {
                 servers: bootstrap_servers,
                 listen,
@@ -187,11 +189,15 @@ impl Upstreams {
         })
     }
 
-    pub(super) async fn query(&self, request: &Message) -> Option<Message> {
+    pub(super) async fn query(
+        &self,
+        request: &Message,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<Message> {
         let servers = self
             .policy
             .as_ref()
-            .and_then(|policy| policy.servers(&request.queries[0].name))
+            .and_then(|policy| policy.servers(&request.queries[0].name, providers))
             .unwrap_or(&self.primary);
         first_response(servers, request, |server, packet, request| {
             let bootstrap = Arc::clone(&self.bootstrap);

@@ -207,15 +207,26 @@ DoT 上游使用 `tls://`，默认端口为 `853`。DoH 上游填写带路径的
 
 域名上游通过 `dns.default-nameserver` 解析。该字段接受以 IP 为地址的 UDP、TCP、DoT 或 HTTP(S) 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
-在 `dns.nameserver-policy` 中可为指定域名选择上游，值可以是单个地址或地址列表。`*.example.com` 匹配一层子域名，`+.example.com` 匹配 `example.com` 及其各层子域名。多个域名可用逗号连接，逗号两侧省略空格。未匹配到策略或匹配到空列表时使用 `dns.nameserver`。如果多条配置覆盖同一个匹配项，使用后写的值。
+在 `dns.nameserver-policy` 中可为指定域名选择上游，值可以是单个地址或地址列表。`*.example.com` 匹配一层子域名，`+.example.com` 匹配 `example.com` 及其各层子域名。多个域名可用逗号连接，逗号两侧省略空格。
+
+使用 `rule-set:名称` 引用已配置的域名规则集或 classical 规则集中的域名条件，也可用 `rule-set:名称一,名称二` 引用多个规则集。以域名开头的列表也可以混写，例如 `example.com,rule-set:Internal`。文件和远程规则集刷新后，未缓存的查询使用更新后的内容。
+
+策略按配置顺序分组查找。连续的域名映射构成一组，组内优先使用更具体的匹配，重复写入的匹配项采用后写的值。每个规则集单独成组。匹配到空地址列表时继续查找下一组，所有组都未提供上游时使用 `dns.nameserver`。
 
 ```yaml
+rule-providers:
+  Internal:
+    type: inline
+    behavior: domain
+    payload: ['+.internal.example']
+
 dns:
   enable: true
   nameserver: ['udp://192.0.2.53:53']
   nameserver-policy:
     '+.example.com': 'tcp://192.0.2.54:53'
     'www.example.com,api.example.com': ['tls://192.0.2.55:853']
+    'rule-set:Internal': 'udp://192.0.2.56:53'
 ```
 
 ## 启用控制器
