@@ -27,8 +27,6 @@ pub struct Manager {
     connections: Mutex<HashMap<String, Arc<Connection>>>,
     upload: AtomicU64,
     download: AtomicU64,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
     upload_rate: AtomicU64,
     download_rate: AtomicU64,
 }
@@ -236,17 +234,19 @@ impl Manager {
 
     pub async fn tick(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut previous_upload = 0;
+        let mut previous_download = 0;
         interval.tick().await;
         loop {
             interval.tick().await;
-            self.upload_rate.store(
-                self.upload_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.download_rate.store(
-                self.download_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            let upload = self.upload.load(Ordering::Relaxed);
+            let download = self.download.load(Ordering::Relaxed);
+            self.upload_rate
+                .store(upload.wrapping_sub(previous_upload), Ordering::Relaxed);
+            self.download_rate
+                .store(download.wrapping_sub(previous_download), Ordering::Relaxed);
+            previous_upload = upload;
+            previous_download = download;
         }
     }
 
@@ -272,9 +272,6 @@ impl Guard {
         self.manager
             .upload
             .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .upload_temp
-            .fetch_add(amount as u64, Ordering::Relaxed);
     }
 
     pub fn downloaded(&self, amount: usize) {
@@ -283,9 +280,6 @@ impl Guard {
             .fetch_add(amount as u64, Ordering::Relaxed);
         self.manager
             .download
-            .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .download_temp
             .fetch_add(amount as u64, Ordering::Relaxed);
     }
 }
