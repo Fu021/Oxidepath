@@ -79,8 +79,29 @@ pub struct Hosts {
 }
 
 #[derive(Default)]
-pub struct DomainSet {
-    root: Node<()>,
+pub struct DomainSet(DomainMap<()>);
+
+pub(super) struct DomainMap<Value>(Node<Value>);
+
+impl<Value> Default for DomainMap<Value> {
+    fn default() -> Self {
+        Self(Node::default())
+    }
+}
+
+impl<Value> DomainMap<Value> {
+    pub(super) fn find(&self, host: &str) -> Option<&Value> {
+        let host = lower_simple(host);
+        self.0.search(&host.split('.').collect::<Vec<_>>())
+    }
+}
+
+impl<Value: Clone> DomainMap<Value> {
+    pub(super) fn insert(&mut self, pattern: &str, value: Value) -> Result<(), String> {
+        let pattern = validate_domain_pattern(pattern)?;
+        self.0.insert_pattern(&pattern, value);
+        Ok(())
+    }
 }
 
 impl DomainSet {
@@ -95,18 +116,11 @@ impl DomainSet {
     }
 
     pub fn insert(&mut self, pattern: &str) -> bool {
-        let Ok(pattern) = validate_domain_pattern(pattern) else {
-            return false;
-        };
-        self.root.insert_pattern(&pattern, ());
-        true
+        self.0.insert(pattern, ()).is_ok()
     }
 
     pub fn contains(&self, host: &str) -> bool {
-        let host = lower_simple(host);
-        self.root
-            .search(&host.split('.').collect::<Vec<_>>())
-            .is_some()
+        self.0.find(host).is_some()
     }
 }
 

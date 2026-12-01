@@ -19,8 +19,11 @@ use super::{DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, lookup_addresses, read_fram
 use crate::outbound::connect_origin;
 
 mod http;
+mod policy;
 
 use http::HttpServer;
+use policy::Policy;
+pub(super) use policy::RawPolicy;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -117,6 +120,7 @@ impl Server {
 pub(super) struct Upstreams {
     primary: Vec<Server>,
     bootstrap: Arc<Bootstrap>,
+    policy: Option<Policy>,
 }
 
 struct Bootstrap {
@@ -127,7 +131,7 @@ struct Bootstrap {
     cache_size: NonZeroUsize,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum BootstrapServer {
     Numeric(NumericServer),
     Http(Arc<HttpServer>),
@@ -146,6 +150,7 @@ impl Upstreams {
     pub(super) fn parse(
         primary: &[String],
         bootstrap: &[String],
+        policy: RawPolicy,
         listen: Option<SocketAddr>,
         ipv6: bool,
         cache_size: NonZeroUsize,
@@ -159,29 +164,19 @@ impl Upstreams {
         if bootstrap.is_empty() {
             return Err("dns.default-nameserver requires at least one server".into());
         }
-        let mut servers = Vec::new();
-        for value in primary {
-            let server = Server::parse(value)?;
-            server.check_listen(listen, "nameserver")?;
-            if !servers.contains(&server) {
-                servers.push(server);
-            }
-        }
+        let servers = parse_servers(primary, listen, "nameserver")?;
         let mut bootstrap_servers = Vec::new();
-        for value in bootstrap {
-            let server = Server::parse(value)?;
-            server.check_listen(listen, "default-nameserver")?;
+        for server in parse_servers(bootstrap, listen, "default-nameserver")? {
             let server = match server {
                 Server::Numeric(server) => BootstrapServer::Numeric(server),
                 Server::Http(server) if server.address().is_some() => BootstrapServer::Http(server),
                 _ => return Err("dns.default-nameserver requires numeric addresses".into()),
             };
-            if !bootstrap_servers.contains(&server) {
-                bootstrap_servers.push(server);
-            }
+            bootstrap_servers.push(server);
         }
         Ok(Self {
             primary: servers,
+            policy: policy.compile(listen)?,
             bootstrap: Arc::new(Bootstrap {
                 servers: bootstrap_servers,
                 listen,
@@ -193,12 +188,33 @@ impl Upstreams {
     }
 
     pub(super) async fn query(&self, request: &Message) -> Option<Message> {
-        first_response(&self.primary, request, |server, packet, request| {
+        let servers = self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.servers(&request.queries[0].name))
+            .unwrap_or(&self.primary);
+        first_response(servers, request, |server, packet, request| {
             let bootstrap = Arc::clone(&self.bootstrap);
             async move { server.exchange(&bootstrap, &packet, &request).await }
         })
         .await
     }
+}
+
+fn parse_servers(
+    values: &[String],
+    listen: Option<SocketAddr>,
+    field: &str,
+) -> Result<Vec<Server>, Box<dyn Error>> {
+    let mut servers = Vec::new();
+    for value in values {
+        let server = Server::parse(value)?;
+        server.check_listen(listen, field)?;
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    Ok(servers)
 }
 
 impl Bootstrap {

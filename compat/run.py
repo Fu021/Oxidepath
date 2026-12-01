@@ -16,6 +16,7 @@ import time
 
 from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
+from dns_policy_cases import exercise_dns_policy
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
 from doh_cases import exercise_doh
@@ -383,6 +384,21 @@ def exercise_dns_routing(binary):
         }
 
 
+def exercise_dns_policy_dial(binary):
+    with dns_upstream() as primary, dns_upstream() as policy:
+        dns = "dns:\n  enable: true\n  use-system-hosts: false\n" + upstream_config(primary)
+        dns += f"  nameserver-policy: {{'dial.test': 'udp://{LOOPBACK}:{policy.server_address[1]}'}}\n"
+        observed = routing_probe(
+            binary, "mixed-port", "1.1", "DIRECT", ["MATCH,DIRECT"], "dial.test", dns
+        )
+        query = ("udp", "dial.test.", 1)
+        return {
+            "connection": observed,
+            "policy-queried": policy.queries[query] > 0,
+            "primary-queried": primary.queries[query] > 0,
+        }
+
+
 def exercise_fake_ip_routing(binary):
     settings = "  enhanced-mode: fake-ip\n  fake-ip-filter: []\n"
     with dns_upstream() as upstream, dns_config(upstream, False, settings=settings) as (dns, port):
@@ -455,6 +471,8 @@ def exercise(binary, mrs):
         results.update(exercise_dns(binary, upstream, running_service, check_config))
     results.update(exercise_dot(binary, running_service, check_config))
     results.update(exercise_doh(binary, running_service, check_config))
+    results.update(exercise_dns_policy(binary, running_service, check_config))
+    results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
     results.update(exercise_dns_routing(binary))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))

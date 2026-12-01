@@ -31,7 +31,7 @@ mod upstream;
 
 use crate::config::Config;
 use hosts::{DomainSet, HostValue, Hosts};
-use upstream::Upstreams;
+use upstream::{RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
@@ -67,6 +67,7 @@ pub struct RawDnsConfig {
     enhanced_mode: EnhancedMode,
     nameserver: Vec<String>,
     default_nameserver: Vec<String>,
+    nameserver_policy: Option<RawPolicy>,
     cache_max_size: NonZeroUsize,
     fake_ip_range: String,
     fake_ip_range6: String,
@@ -89,6 +90,7 @@ impl Default for RawDnsConfig {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            nameserver_policy: None,
             cache_max_size: NonZeroUsize::new(4096).unwrap(),
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
@@ -144,6 +146,7 @@ impl RawDnsConfig {
         let upstreams = Upstreams::parse(
             &self.nameserver,
             &self.default_nameserver,
+            self.nameserver_policy.unwrap_or_default(),
             listen,
             ipv6,
             self.cache_max_size,
