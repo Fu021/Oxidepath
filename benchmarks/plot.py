@@ -198,7 +198,19 @@ def plot_batch(directory, batch, checks, font):
         notes.append(f"{identical} 台候选与基线二进制相同，Oxidepath 优化对照无效")
     if interrupted:
         notes.append(f"{interrupted} 台中断，逐项使用完整的三方轮次")
-    for filename, (title, metrics) in FIGURES.items():
+    figures = dict(FIGURES)
+    if {20_000, 30_000}.issubset(batch[0][2]["parameters"]["udp_rates"]):
+        figures["udp-load"] = ("UDP 负载阶梯", tuple(
+            (f"{rate // 10_000} 万包档{metric}", f"udp-{rate}", key, unit, 1, higher)
+            for rate in (20_000, 30_000)
+            for metric, key, unit, higher in (
+                ("实际发流", "offered_mbps", "Mbit/s", True),
+                ("丢包率", "loss_pct", "%", False),
+                ("回显 P95", "rtt_p95_ms", "毫秒", False),
+                ("代理 CPU", "cpu_cores", "核心", False),
+            )
+        ))
+    for filename, (title, metrics) in figures.items():
         figure, axes = plt.subplots(4, 2, figsize=(12, 13), facecolor="#ffffff")
         figure.subplots_adjust(left=0.11, right=0.97, top=0.865, bottom=0.11, wspace=0.32, hspace=0.65)
         figure.text(0.11, 0.967, title, fontproperties=font, fontsize=24, color="#14243a")
@@ -231,7 +243,7 @@ def plot_batch(directory, batch, checks, font):
             )
             if failures:
                 caption += f"\n建连场景合计记录 {failures:,} 次失败。建连速率按成功次数计算。"
-        elif filename == "dns-udp":
+        elif filename in ("dns-udp", "udp-load"):
             caption += "\nUDP 高档结合实际发流、丢包和延迟判读。"
         elif filename == "cpu":
             caption += "\n单位开销只纳入计数达到 20 个 CPU 记账周期的完整组。快照占用受计时精度影响。"

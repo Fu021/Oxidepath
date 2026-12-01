@@ -72,8 +72,9 @@ fn parse(packet: &[u8]) -> Option<Packet> {
     })
 }
 
-fn encode(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
-    let mut packet = vec![0, 0, 0];
+fn encode(packet: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+    packet.clear();
+    packet.extend_from_slice(&[0, 0, 0]);
     match source.ip().to_canonical() {
         IpAddr::V4(address) => {
             packet.push(1);
@@ -86,7 +87,11 @@ fn encode(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
     }
     packet.extend_from_slice(&source.port().to_be_bytes());
     packet.extend_from_slice(payload);
-    packet
+}
+
+enum Destination {
+    Ip(IpAddr),
+    HostsLookup(String),
 }
 
 type Sessions = Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>;
@@ -221,6 +226,7 @@ async fn send_reply(
     payload: &[u8],
     reverse: &HashMap<IpAddr, IpAddr>,
     guard: Option<&Guard>,
+    encoded: &mut Vec<u8>,
 ) {
     if let Some(guard) = guard {
         guard.downloaded(payload.len());
@@ -229,7 +235,8 @@ async fn send_reply(
         *reverse.get(&source.ip()).unwrap_or(&source.ip()),
         source.port(),
     );
-    let _ = listener.send_to(&encode(source, payload), peer).await;
+    encode(encoded, source, payload);
+    let _ = listener.send_to(encoded, peer).await;
 }
 
 async fn cancelled(guard: &mut Option<Guard>) {
@@ -255,11 +262,12 @@ async fn run_session(
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
     let mut first = true;
-    let mut destinations = HashMap::<String, IpAddr>::new();
+    let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
     let mut buffer4 = vec![0; MAX_PACKET];
     let mut buffer6 = vec![0; MAX_PACKET];
     let mut proxy_buffer = Vec::new();
+    let mut encoded = Vec::new();
     let mut expires = Instant::now() + IDLE_TIMEOUT;
     let mut guard: Option<Guard> = None;
     loop {
@@ -273,7 +281,8 @@ async fn run_session(
             result = timeout_at(expires, receiver.recv()) => {
                 let Ok(Some(packet)) = result else { break };
                 let original_ip = packet.target.host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-                let destination_key = packet.target.host.clone();
+                let cached = destinations.get(&packet.target.host);
+                let destination_key = cached.is_none().then(|| packet.target.host.clone());
                 let mut target = packet.target;
                 let mut route_info = None;
                 if first {
@@ -286,9 +295,8 @@ async fn run_session(
                     }
                     target = routed;
                     route_info = Some((selection, host, dns_mode, rule));
-                } else if let Some(ip) = destinations.get(&destination_key) {
-                    target.host = ip.to_string();
-                } else if let Some(ip) = original_ip
+                } else if cached.is_none()
+                    && let Some(ip) = original_ip
                     && let Some(resolver) = resolver
                 {
                     match resolver.recover_host(ip) {
@@ -303,22 +311,39 @@ async fn run_session(
                         Err(_) => continue,
                     }
                 }
-                let (_, static_ip) = config.hosts.resolve(&target.host);
-                if let Some(ip) = static_ip {
-                    target.host = ip.to_string();
-                }
-                let lookup = tokio::time::timeout(Duration::from_secs(10), config.lookup(&target.host, target.port, resolver));
-                let addresses = match tokio::select! {
-                    biased;
-                    _ = cancelled(&mut guard) => break,
-                    _ = association_closed(association.as_mut().map(|association| &mut association.control)) => break,
-                    result = lookup => result,
-                } {
-                    Ok(Ok(addresses)) => addresses,
-                    _ => continue,
+                let address = if let (Some(Destination::Ip(ip)), None) = (cached, &association) {
+                    if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
+                        break;
+                    }
+                    let address = SocketAddr::new(*ip, target.port);
+                    if config.listens_on(address, true) {
+                        continue;
+                    }
+                    address
+                } else {
+                    match cached {
+                        Some(Destination::HostsLookup(host)) => target.host.clone_from(host),
+                        Some(Destination::Ip(ip)) => target.host = ip.to_string(),
+                        None => {}
+                    }
+                    let (_, static_ip) = config.hosts.resolve(&target.host);
+                    if let Some(ip) = static_ip {
+                        target.host = ip.to_string();
+                    }
+                    let lookup = tokio::time::timeout(Duration::from_secs(10), config.lookup(&target.host, target.port, resolver));
+                    let addresses = match tokio::select! {
+                        biased;
+                        _ = cancelled(&mut guard) => break,
+                        _ = association_closed(association.as_mut().map(|association| &mut association.control)) => break,
+                        result = lookup => result,
+                    } {
+                        Ok(Ok(addresses)) => addresses,
+                        _ => continue,
+                    };
+                    let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
+                    else { continue };
+                    address
                 };
-                let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
-                else { continue };
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::Socks5(proxy) = entry.as_ref()
@@ -334,7 +359,8 @@ async fn run_session(
                     proxy_buffer.resize(MAX_PACKET, 0);
                 }
                 if let Some(association) = &association {
-                    if association.socket.send(&encode(address, &packet.payload)).await.is_err() {
+                    encode(&mut encoded, address, &packet.payload);
+                    if association.socket.send(&encoded).await.is_err() {
                         break;
                     }
                 } else {
@@ -364,7 +390,15 @@ async fn run_session(
                 if let Some(guard) = &guard {
                     guard.uploaded(packet.payload.len());
                 }
-                destinations.entry(destination_key).or_insert(address.ip());
+                if let Some(key) = destination_key {
+                    let host = address.ip().to_string();
+                    let destination = if config.hosts.find(&host).is_some() {
+                        Destination::HostsLookup(host)
+                    } else {
+                        Destination::Ip(address.ip())
+                    };
+                    destinations.insert(key, destination);
+                }
                 if let Some(original_ip) = original_ip {
                     reverse.entry(address.ip()).or_insert(original_ip);
                 }
@@ -373,12 +407,12 @@ async fn run_session(
             }
             result = receive(ipv4.as_ref(), &mut buffer4) => {
                 let Ok((size, source)) = result else { break };
-                send_reply(&listener, peer, source, &buffer4[..size], &reverse, guard.as_ref()).await;
+                send_reply(&listener, peer, source, &buffer4[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive(ipv6.as_ref(), &mut buffer6) => {
                 let Ok((size, source)) = result else { break };
-                send_reply(&listener, peer, source, &buffer6[..size], &reverse, guard.as_ref()).await;
+                send_reply(&listener, peer, source, &buffer6[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive(relay, &mut proxy_buffer) => {
@@ -386,7 +420,7 @@ async fn run_session(
                 let Some(packet) = parse(&proxy_buffer[..size]) else { break };
                 let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
                 let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
-                send_reply(&listener, peer, source, &packet.payload, &reverse, guard.as_ref()).await;
+                send_reply(&listener, peer, source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }
