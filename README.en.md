@@ -14,7 +14,7 @@ Oxidepath is an experimental Rust proxy core targeting behavioral compatibility 
 | Rule providers | Inline, file and HTTP(S) sources, YAML, text and MRS v1, caching and scheduled refresh |
 | Controller | Loopback REST/WebSocket, rule and connection statistics, rule toggles and config reload |
 
-Outbound proxy protocols, proxy groups and providers, TUN, transparent proxying, full HTTP forwarding, inbound authentication, LAN binding, encrypted DNS and persistent fake IPs are pending. See the [compatibility matrix](compat/README.en.md) for the verified cases.
+Outbound proxy protocols, proxy groups and providers, TUN, transparent proxying, full HTTP forwarding, inbound authentication, LAN binding, encrypted DNS and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for the verified cases.
 
 ## Install
 
@@ -24,6 +24,6 @@ The published `0.1.0-alpha.1` preview provides loopback HTTP CONNECT, SOCKS5 TCP
 cargo install oxidepath --version '=0.1.0-alpha.1' --locked
 ```
 
-The [usage guide](docs/usage.en.md) includes installation and configuration for the development version. See the [documentation index](docs/README.en.md) for more.
+The [usage guide](docs/usage.md) and [documentation index](docs/README.md) are in Chinese.
 
 Licensed under GPL-3.0-only.

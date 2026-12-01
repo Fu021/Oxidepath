@@ -1,6 +1,6 @@
 # 开发约定
 
-简体中文 · [English](AGENTS.en.md) · [文档导航](docs/README.md)
+[文档导航](docs/README.md)
 
 ## 行为基准
 
@@ -25,5 +25,5 @@ python3 compat/run.py --candidate target/debug/oxidepath
 ## 目录和文档
 
 - `src/` 存放 Rust 内核。`compat/` 存放差分用例、固定版本和预期结果。`.github/workflows/compat.yml` 负责两种 Linux 架构的 CI。
-- 以中文撰写和更新文档，同步对应英文页面并保持互链。主 `README.md` 面向外部读者，介绍项目、安装入口和当前支持范围。开发约定写在本文件。详细用法通过 `docs/` 导航，兼容细节写在 `compat/README.md`。
+- 文档以中文撰写。主 `README.md` 面向外部读者，介绍项目、安装入口和当前支持范围，同时维护互链的 `README.en.md`。开发约定写在本文件。详细用法通过 `docs/` 导航，兼容细节写在 `compat/README.md`。
 - `Cargo.lock` 随应用提交。本地配置、下载缓存、凭据及构建产物保留在忽略路径。

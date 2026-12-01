@@ -1,6 +1,6 @@
 # 使用指南
 
-简体中文 · [English](usage.en.md) · [文档首页](README.md)
+[文档首页](README.md)
 
 ## 安装
 

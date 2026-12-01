@@ -84,7 +84,12 @@ def binary_env(directory):
         key: value for key, value in os.environ.items()
         if not key.startswith("CLASH_")
     }
-    environment.update(HOME=str(directory), XDG_CONFIG_HOME=str(directory), TZ="UTC")
+    environment.update(
+        HOME=str(directory),
+        XDG_CONFIG_HOME=str(directory),
+        TZ="UTC",
+        SKIP_SYSTEM_IPV6_CHECK="true",
+    )
     return environment
 
 
