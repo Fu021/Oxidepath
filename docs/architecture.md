@@ -50,6 +50,7 @@ Oxidepath/
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
 │   ├── logical_rule_cases.py    逻辑规则、嵌套子表和控制器差分
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
+│   ├── policy_cases.py          保留策略、代理组切换和 UDP 差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/

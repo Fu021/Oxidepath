@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
-    outbound::{Outbounds, Selection},
+    outbound::{Outbounds, Policy, Selection},
     tunnel::{Network, RouteSource},
 };
 
@@ -276,15 +276,13 @@ impl Rule {
         matches!(self.condition, Match::SubRule { .. }).then_some(&self.policy)
     }
 
-    async fn matching_policy<'config>(
-        &'config self,
-        flow: &mut RuleContext<'config>,
-    ) -> Option<&'config str> {
+    async fn matching_selection(&self, flow: &mut RuleContext<'_>) -> Option<Selection> {
         if !self.condition.matches(flow).await {
             return None;
         }
+        let outbounds = &flow.config.outbounds;
         let Some(target) = self.sub_rule_target() else {
-            return Some(&self.policy);
+            return Some(outbounds.resolve(&self.policy));
         };
         let tables = &flow.config.sub_rules;
         let mut pending = vec![tables.get(target)?.0.iter()];
@@ -299,7 +297,10 @@ impl Rule {
             if let Some(target) = rule.sub_rule_target() {
                 pending.push(tables[target].0.iter());
             } else {
-                return Some(&rule.policy);
+                let selection = outbounds.resolve(&rule.policy);
+                if !matches!(selection.policy, Policy::PassRule) {
+                    return Some(selection);
+                }
             }
         }
         None
@@ -452,13 +453,14 @@ impl RuleTable {
                     if rule.stats.lock().unwrap().disabled {
                         continue;
                     }
-                    let matched = rule.matching_policy(&mut flow).await;
+                    let matched = rule.matching_selection(&mut flow).await;
                     let mut stats = rule.stats.lock().unwrap();
-                    if let Some(policy) = matched {
+                    if let Some(selection) = matched {
                         stats.hit_count += 1;
                         stats.hit_at = Some(SystemTime::now());
-                        let selection = config.outbounds.resolve(policy);
-                        if matches!(network, Network::Udp) && !selection.udp {
+                        if matches!(selection.policy, Policy::Pass)
+                            || (matches!(network, Network::Udp) && !selection.udp)
+                        {
                             continue;
                         }
                         return Decision {

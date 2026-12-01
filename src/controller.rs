@@ -137,6 +137,8 @@ struct Proxies {
     direct_id: String,
     reject_id: String,
     compatible_id: String,
+    pass_id: String,
+    pass_rule_id: String,
 }
 
 impl Proxies {
@@ -145,6 +147,8 @@ impl Proxies {
             Policy::Direct => &self.direct_id,
             Policy::Reject => &self.reject_id,
             Policy::Compatible => &self.compatible_id,
+            Policy::Pass => &self.pass_id,
+            Policy::PassRule => &self.pass_rule_id,
             Policy::Proxy(proxy) => match proxy.as_ref() {
                 Entry::Socks5(proxy) => &proxy.id,
                 Entry::Http(proxy) => &proxy.id,
@@ -238,7 +242,7 @@ async fn proxies(
     let outbounds = &snapshot.config.outbounds;
     let values = outbounds
         .default_members()
-        .chain(["COMPATIBLE", "GLOBAL"])
+        .chain(["COMPATIBLE", "PASS", "PASS-RULE", "GLOBAL"])
         .filter_map(|name| {
             proxies
                 .get(outbounds, name)
@@ -586,6 +590,8 @@ pub async fn serve(
         direct_id: statistics::make_id(),
         reject_id: statistics::make_id(),
         compatible_id: statistics::make_id(),
+        pass_id: statistics::make_id(),
+        pass_rule_id: statistics::make_id(),
     });
     let router = Router::new()
         .route("/", get(hello))

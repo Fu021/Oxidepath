@@ -28,6 +28,7 @@ from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
+from policy_cases import exercise_pass_policies
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
@@ -447,6 +448,7 @@ def exercise(binary, mrs):
         )
     results.update(exercise_routing(binary))
     results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
+    results.update(exercise_pass_policies(binary, running_service, socks_address))
     with dns_upstream() as upstream:
         results.update(exercise_dns(binary, upstream, running_service, check_config))
     results.update(exercise_dns_routing(binary))

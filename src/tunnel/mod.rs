@@ -147,7 +147,10 @@ pub(crate) async fn route_target(
             destination,
         }
     };
-    if matches!(decision.selection.policy, Policy::Reject) {
+    if matches!(
+        decision.selection.policy,
+        Policy::Reject | Policy::Pass | Policy::PassRule
+    ) {
         return Ok(None);
     }
     let dns_mode = if dial_ip.is_some() && !host.is_empty() {

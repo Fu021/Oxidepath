@@ -88,6 +88,8 @@ pub(crate) enum Policy {
     Direct,
     Reject,
     Compatible,
+    Pass,
+    PassRule,
     Proxy(Arc<Entry>),
 }
 
@@ -97,6 +99,8 @@ impl Policy {
             Self::Direct => "DIRECT",
             Self::Reject => "REJECT",
             Self::Compatible => "COMPATIBLE",
+            Self::Pass => "PASS",
+            Self::PassRule => "PASS-RULE",
             Self::Proxy(proxy) => proxy.name(),
         }
     }
@@ -106,6 +110,8 @@ impl Policy {
             Self::Direct => "Direct",
             Self::Reject => "Reject",
             Self::Compatible => "Compatible",
+            Self::Pass => "Pass",
+            Self::PassRule => "PassRule",
             Self::Proxy(proxy) => proxy.kind(),
         }
     }
@@ -330,6 +336,8 @@ impl Outbounds {
             "DIRECT" => Policy::Direct,
             "REJECT" => Policy::Reject,
             "COMPATIBLE" => Policy::Compatible,
+            "PASS" => Policy::Pass,
+            "PASS-RULE" => Policy::PassRule,
             _ => Policy::Proxy(Arc::clone(&self.entries[*self.indices.get(name)?])),
         })
     }
