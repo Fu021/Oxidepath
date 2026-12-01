@@ -32,6 +32,17 @@ def wait_snapshot(port, predicate):
     raise AssertionError(f"Connection snapshot didn't converge: {current}")
 
 
+def counted_connection(port, transfers):
+    return wait_snapshot(port, lambda state: (
+        state["uploadTotal"] >= transfers * len(UP)
+        and state["downloadTotal"] >= transfers * len(DOWN)
+        and any(
+            entry["upload"] >= len(UP) and entry["download"] >= len(DOWN)
+            for entry in state["connections"] or []
+        )
+    ))
+
+
 @contextmanager
 def websocket(port, path, token=None, headers=None):
     if token is not None:
@@ -130,7 +141,7 @@ def exercise_connections(binary, running_proxy, open_local, socks_request, socks
                 peer.sendall(DOWN)
                 with client.makefile("rb") as stream:
                     assert stream.read(len(DOWN)) == DOWN
-                active = wait_snapshot(controller, lambda state: state["connections"] and state["downloadTotal"] >= len(DOWN))
+                active = counted_connection(controller, 1)
                 assert len(active["connections"]) == 1, active
                 info = active["connections"][0]
                 results["connections-tcp"] = observe_entry(info, client.getsockname()[1], target, proxy)
@@ -167,7 +178,7 @@ def exercise_connections(binary, running_proxy, open_local, socks_request, socks
                 assert data == UP
                 udp_origin.sendto(DOWN, udp_peer)
                 assert udp_client.recv(65535) == b"\0\0\0" + address + DOWN
-                active = wait_snapshot(controller, lambda state: state["connections"] and state["downloadTotal"] >= 2 * len(DOWN))
+                active = counted_connection(controller, 2)
                 assert len(active["connections"]) == 1, active
                 results["connections-udp"] = observe_entry(active["connections"][0], udp_client.getsockname()[1], udp_target, proxy)
                 results["connections-total-udp"] = {
