@@ -16,17 +16,15 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config,
-    dns::Resolver,
     outbound::{Entry, Policy, Socks5Association, Stream},
-    runtime::Runtime,
+    runtime::{Runtime, Snapshot},
     tunnel::{
         Network, Route, Target, dial_endpoint, route_target,
         statistics::{Guard, Manager, Metadata},
     },
 };
 
-use super::Protocol;
+use super::{Binding, Listener};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -97,12 +95,14 @@ struct Relay {
     sessions: Arc<Sessions>,
     slots: Arc<Semaphore>,
     listener: Arc<UdpSocket>,
+    binding: Binding,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
 }
 
 pub async fn listen(
     socket: UdpSocket,
+    binding: Binding,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
     stop: CancellationToken,
@@ -111,6 +111,7 @@ pub async fn listen(
         sessions: Arc::default(),
         slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
         listener: Arc::new(socket),
+        binding,
         runtime,
         manager,
     };
@@ -151,6 +152,10 @@ impl Relay {
         session_map: &mut HashMap<SocketAddr, mpsc::Sender<Packet>>,
         tasks: &mut JoinSet<()>,
     ) {
+        let snapshot = self.runtime.snapshot();
+        let Some(inbound) = self.binding.listener(&snapshot) else {
+            return;
+        };
         let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
             return;
         };
@@ -159,20 +164,11 @@ impl Relay {
         session_map.insert(peer, sender.clone());
         let sessions = Arc::clone(&self.sessions);
         let listener = Arc::clone(&self.listener);
-        let snapshot = self.runtime.snapshot();
         let manager = Arc::clone(&self.manager);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _permit = permit;
-            run_session(
-                peer,
-                receiver,
-                listener,
-                Arc::clone(&snapshot.config),
-                snapshot.resolver.clone(),
-                manager,
-            )
-            .await;
+            run_session(peer, receiver, listener, snapshot, inbound, manager).await;
             let mut sessions = sessions.lock().await;
             if sessions
                 .get(&peer)
@@ -249,10 +245,12 @@ async fn run_session(
     peer: SocketAddr,
     mut receiver: mpsc::Receiver<Packet>,
     listener: Arc<UdpSocket>,
-    config: Arc<Config>,
-    resolver: Option<Arc<Resolver>>,
+    snapshot: Arc<Snapshot>,
+    inbound: Listener,
     manager: Arc<Manager>,
 ) {
+    let config = &snapshot.config;
+    let resolver = snapshot.resolver.as_deref();
     let mut ipv4 = None;
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
@@ -281,7 +279,7 @@ async fn run_session(
                 if first {
                     let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        route_target(target, peer, &config, resolver.as_deref(), Network::Udp),
+                        route_target(target, inbound.route_source(peer, Network::Udp), config, resolver, Network::Udp),
                     ).await else { break };
                     if matches!(&selection.policy, Policy::Proxy(proxy) if matches!(proxy.as_ref(), Entry::Http(_))) {
                         break;
@@ -291,7 +289,7 @@ async fn run_session(
                 } else if let Some(ip) = destinations.get(&destination_key) {
                     target.host = ip.to_string();
                 } else if let Some(ip) = original_ip
-                    && let Some(resolver) = &resolver
+                    && let Some(resolver) = resolver
                 {
                     match resolver.recover_host(ip) {
                         Ok(Some(crate::dns::MappedHost::Fake(host))) => target.host = host,
@@ -309,7 +307,7 @@ async fn run_session(
                 if let Some(ip) = static_ip {
                     target.host = ip.to_string();
                 }
-                let lookup = tokio::time::timeout(Duration::from_secs(10), config.lookup(&target.host, target.port, resolver.as_deref()));
+                let lookup = tokio::time::timeout(Duration::from_secs(10), config.lookup(&target.host, target.port, resolver));
                 let addresses = match tokio::select! {
                     biased;
                     _ = cancelled(&mut guard) => break,
@@ -319,17 +317,14 @@ async fn run_session(
                     Ok(Ok(addresses)) => addresses,
                     _ => continue,
                 };
-                let Some(address) = addresses.into_iter().find(|address| {
-                    !config.listeners.iter().any(|(local, protocol)| {
-                        *local == *address && matches!(protocol, Protocol::Mixed | Protocol::Socks5)
-                    }) && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
-                }) else { continue };
+                let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
+                else { continue };
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::Socks5(proxy) = entry.as_ref()
                 {
                     let open = async {
-                        let control = dial_endpoint(&proxy.server, &config, resolver.as_deref()).await?;
+                        let control = dial_endpoint(&proxy.server, config, resolver).await?;
                         proxy.associate(control).await
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
@@ -349,7 +344,8 @@ async fn run_session(
                     }
                 }
                 if let Some((selection, host, dns_mode, rule)) = route_info {
-                    let Ok(inbound) = listener.local_addr() else { break };
+                    let Ok(address_in) = listener.local_addr() else { break };
+                    let source = inbound.route_source(peer, Network::Udp);
                     let remote = match &selection.policy {
                         Policy::Proxy(entry) => match entry.as_ref() {
                             Entry::Socks5(proxy) => proxy.server.host.clone(),
@@ -358,10 +354,10 @@ async fn run_session(
                         _ => String::new(),
                     };
                     guard = Some(manager.register(Metadata {
-                        source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
+                        source: peer, inbound: address_in, destination: Some(address.ip()), destination_port: address.port(), remote,
                         proxy: selection.policy.name(), groups: &selection.groups, provider: &selection.provider,
-                        network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
-                        inbound_user: "", host, dns_mode, rule,
+                        network: "udp", inbound_type: "Socks5", inbound_name: source.name,
+                        inbound_user: "", special_proxy: source.proxy, special_rules: source.rule, host, dns_mode, rule,
                     }));
                 }
                 if let Some(guard) = &guard {

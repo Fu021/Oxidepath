@@ -16,6 +16,7 @@ Oxidepath/
 │   │   ├── mod.rs               入站类型
 │   │   ├── access.rs            绑定地址、TCP 来源限制和凭据校验
 │   │   ├── http.rs              HTTP 正向代理、CONNECT 和协议升级
+│   │   ├── named.rs             命名监听器配置、端口与认证
 │   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
 │   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
 │   ├── outbound/
@@ -46,6 +47,7 @@ Oxidepath/
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
+│   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
@@ -64,6 +66,7 @@ Oxidepath/
 | --- | --- | --- |
 | `config/`、`hub/executor/` | 解析配置并将配置应用到服务 | `config.rs`、`runtime.rs` |
 | `listener/http/`、`listener/socks/`、`listener/mixed/` | 接受连接并协商入站协议 | `inbound/` |
+| `listener/inbound/` | 按名称配置监听地址、端口和单独的接入设置 | `inbound/named.rs` |
 | `tunnel/`、`tunnel/statistic/` | 准备目标、执行路由和记录活跃连接 | `tunnel/` |
 | `rules/`、`rules/provider/` | 匹配规则并加载、更新规则集 | `rules/`、`rules/provider/` |
 | `dns/`、`component/resolver/`、`component/fakeip/` | 解析、缓存和地址映射 | `dns/` |

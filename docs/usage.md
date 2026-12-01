@@ -57,6 +57,26 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 
+## 配置命名监听器
+
+```yaml
+listeners:
+  - name: local-mixed
+    type: mixed
+    listen: 127.0.0.1
+    port: '7891,7892'
+    udp: false
+rules:
+  - IN-NAME,local-mixed,DIRECT
+  - MATCH,REJECT
+```
+
+支持 `http`、`socks` 和 `mixed`。`listen` 默认是 `0.0.0.0`，本机使用时可指定回环地址。可用 `proxy` 为监听器选定出站，或用 `IN-NAME` 在规则中匹配名称。`socks` 和 `mixed` 默认启用 UDP。
+
+在规则模式下，监听器的 `rule` 可指向顶层 `sub-rules` 中的规则表。名称缺失或未定义时使用顶层 `rules`。选中的规则表为空或没有匹配规则时走 `DIRECT`。
+
+省略 `users` 时，命名监听器继承全局 TCP 凭据、来源限制和免认证网段。设置 `users` 后使用该监听器自己的 TCP 接入设置，条目包含 `username` 和 `password`，空列表允许匿名访问。通过 `PUT /configs` 即可重载命名监听器。
+
 ## 配置 SOCKS5 出站
 
 ```yaml

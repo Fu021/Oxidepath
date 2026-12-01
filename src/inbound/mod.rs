@@ -1,4 +1,9 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncWriteExt, BufReader},
@@ -9,7 +14,7 @@ use tokio::{
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Network, Target, TcpTunnel, dial, route_target,
+        Network, RouteSource, Target, TcpTunnel, dial, route_target,
         statistics::{Manager, Metadata, Metered},
         tcp_relay,
     },
@@ -17,8 +22,14 @@ use crate::{
 
 pub(crate) mod access;
 mod http;
+pub(crate) mod named;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
+
+use self::{
+    access::{Access, Credentials},
+    named::NamedListener,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +42,10 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub fn supports_udp(self) -> bool {
+        matches!(self, Self::Socks5 | Self::Mixed)
+    }
+
     pub fn inbound_name(self) -> &'static str {
         match self {
             Self::HttpConnect => "DEFAULT-HTTP",
@@ -40,16 +55,93 @@ impl Protocol {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Binding {
+    pub address: SocketAddr,
+    pub protocol: Protocol,
+    pub udp: bool,
+    pub name: Option<Arc<str>>,
+}
+
+impl Binding {
+    pub fn default_listener(address: SocketAddr, protocol: Protocol) -> Self {
+        Self {
+            address,
+            protocol,
+            udp: protocol.supports_udp(),
+            name: None,
+        }
+    }
+
+    fn listener(&self, snapshot: &Snapshot) -> Option<Listener> {
+        match self.name.as_deref() {
+            Some(name) => snapshot
+                .config
+                .named_listeners
+                .get(name)
+                .cloned()
+                .map(Listener::Named),
+            None => Some(Listener::Default(self.protocol)),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Listener {
+    Default(Protocol),
+    Named(Arc<NamedListener>),
+}
+
+impl Listener {
+    fn route_source(&self, address: SocketAddr, network: Network) -> RouteSource<'_> {
+        match self {
+            Self::Default(protocol) => RouteSource {
+                address,
+                name: match network {
+                    Network::Tcp => protocol.inbound_name(),
+                    Network::Udp => Protocol::Socks5.inbound_name(),
+                },
+                proxy: "",
+                rule: "",
+            },
+            Self::Named(listener) => RouteSource {
+                address,
+                name: &listener.name,
+                proxy: &listener.proxy,
+                rule: &listener.rule,
+            },
+        }
+    }
+
+    fn users(&self) -> Option<&Credentials> {
+        match self {
+            Self::Default(_) => None,
+            Self::Named(listener) => listener.users.as_ref(),
+        }
+    }
+
+    fn allows(&self, access: &Access, source: IpAddr) -> bool {
+        self.users().is_some() || access.lan.allows(source)
+    }
+
+    fn credentials<'a>(&'a self, access: &'a Access, source: IpAddr) -> Option<&'a Credentials> {
+        match self.users() {
+            Some(users) => users.required(),
+            None => access.credentials(source),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Peer {
     source: SocketAddr,
     inbound: SocketAddr,
-    inbound_name: &'static str,
+    listener: Listener,
 }
 
 impl Peer {
     async fn open(
-        self,
+        &self,
         target: Target,
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
@@ -58,7 +150,8 @@ impl Peer {
     ) -> io::Result<Metered<TcpTunnel>> {
         let config = &snapshot.config;
         let resolver = snapshot.resolver.as_deref();
-        let route = route_target(target, self.source, config, resolver, Network::Tcp)
+        let source = self.listener.route_source(self.source, Network::Tcp);
+        let route = route_target(target, source, config, resolver, Network::Tcp)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
         let destination_port = route.target.port;
@@ -74,8 +167,10 @@ impl Peer {
             provider: &route.selection.provider,
             network: "tcp",
             inbound_type,
-            inbound_name: self.inbound_name,
+            inbound_name: source.name,
             inbound_user: user,
+            special_proxy: source.proxy,
+            special_rules: source.rule,
             host: route.host,
             dns_mode: route.dns_mode,
             rule: route.rule,

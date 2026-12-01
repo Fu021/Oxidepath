@@ -16,7 +16,9 @@ use crate::{
     tunnel::{Target, statistics::Manager},
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, Protocol, access::Credentials, http, relay};
+use super::{
+    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, access::Credentials, http, relay,
+};
 
 const MAX_SOCKS4_FIELD: u64 = 256;
 
@@ -197,12 +199,13 @@ async fn handle(
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
     protocol: Protocol,
+    listener: Listener,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let peer = Peer {
         source: stream.peer_addr()?,
         inbound: stream.local_addr()?,
-        inbound_name: protocol.inbound_name(),
+        listener,
     };
     let mut client = BufReader::new(stream);
     if protocol == Protocol::HttpConnect {
@@ -212,7 +215,9 @@ async fn handle(
         .await??
         .first()
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let credentials = snapshot.config.inbound.credentials(peer.source.ip());
+    let credentials = peer
+        .listener
+        .credentials(&snapshot.config.inbound, peer.source.ip());
     let (request, user, inbound_type) = match first {
         4 => {
             let (request, user) =
@@ -241,20 +246,24 @@ async fn handle(
 
 pub async fn listen(
     listener: TcpListener,
-    protocol: Protocol,
+    binding: Binding,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
 ) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let snapshot = runtime.snapshot();
-        if !snapshot.config.inbound.lan.allows(peer.ip()) {
+        let Some(inbound) = binding.listener(&snapshot) else {
+            continue;
+        };
+        if !inbound.allows(&snapshot.config.inbound, peer.ip()) {
             continue;
         }
         let manager = Arc::clone(&manager);
+        let protocol = binding.protocol;
         tokio::spawn(async move {
             let debug = snapshot.config.log_level() == LogLevel::Debug;
-            if let Err(error) = handle(stream, snapshot, manager, protocol).await
+            if let Err(error) = handle(stream, snapshot, manager, protocol, inbound).await
                 && debug
             {
                 eprintln!("oxidepath: {peer}: {error}");

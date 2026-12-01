@@ -73,10 +73,9 @@ fn authenticate(headers: &HeaderMap, proxy: &Proxy) -> (Option<StatusCode>, Stri
         Some((user, &value[separator + 1..]))
     });
     let users = proxy
-        .snapshot
-        .config
-        .inbound
-        .credentials(proxy.peer.source.ip());
+        .peer
+        .listener
+        .credentials(&proxy.snapshot.config.inbound, proxy.peer.source.ip());
     let status = users.and_then(|users| {
         if encoded.is_empty() {
             Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
@@ -212,7 +211,7 @@ impl Proxy {
             persistence(&mut response, false);
             return response;
         };
-        let peer = self.peer;
+        let peer = self.peer.clone();
         let snapshot = Arc::clone(&self.snapshot);
         let manager = Arc::clone(&self.manager);
         let upgraded = upgrade::on(request);
@@ -336,6 +335,9 @@ impl Proxy {
             .send_request(request)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if *upstream.cancelled.borrow() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         response.extensions_mut().remove::<ReasonPhrase>();
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let client = client_upgrade.ok_or(StatusCode::BAD_GATEWAY)?;

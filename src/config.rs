@@ -4,7 +4,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 
 use futures_util::future::join_all;
@@ -18,8 +18,9 @@ use crate::{
         hosts::{Hosts, RawHost},
     },
     inbound::{
-        Protocol,
+        Binding, Protocol,
         access::{Access, Lan},
+        named::{NamedListener, RawListener},
     },
     outbound::{GroupOptions, Outbounds, RawOutbound, RawProvider as RawProxyProvider},
     rules::{
@@ -54,6 +55,7 @@ struct RawConfig {
     port: u16,
     socks_port: u16,
     mixed_port: u16,
+    listeners: Vec<RawListener>,
     allow_lan: bool,
     bind_address: Option<String>,
     lan_allowed_ips: Option<Vec<IpNet>>,
@@ -63,6 +65,7 @@ struct RawConfig {
     mode: Mode,
     log_level: LogLevel,
     rules: Vec<String>,
+    sub_rules: HashMap<String, Vec<String>>,
     proxies: Vec<RawOutbound>,
     proxy_groups: Vec<GroupOptions>,
     proxy_providers: HashMap<String, RawProxyProvider>,
@@ -84,6 +87,7 @@ struct RawProfile {
 
 pub struct Config {
     pub listeners: Vec<(SocketAddr, Protocol)>,
+    pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
     pub inbound: Access,
     pub hosts: Hosts,
     pub dns: Option<DnsConfig>,
@@ -91,6 +95,7 @@ pub struct Config {
     pub secret: String,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
+    pub sub_rules: HashMap<String, RuleTable>,
     pub outbounds: Outbounds,
     settings: RwLock<Settings>,
 }
@@ -151,6 +156,18 @@ impl Config {
             etag_support,
         )?;
         let rules = RuleTable::parse(&raw.rules, &rule_providers, &outbounds)?;
+        let sub_rules = raw
+            .sub_rules
+            .into_iter()
+            .map(|(name, rules)| {
+                if name.is_empty() {
+                    return Err("sub-rule name is empty".into());
+                }
+                let rules = RuleTable::parse(&rules, &rule_providers, &outbounds)
+                    .map_err(|error| format!("sub-rules[{name}]: {error}"))?;
+                Ok((name, rules))
+            })
+            .collect::<Result<HashMap<_, _>, String>>()?;
         let ipv6 = raw.ipv6.unwrap_or(true);
         let controller = if raw.external_controller.is_empty() {
             None
@@ -163,6 +180,7 @@ impl Config {
         };
         Ok(Self {
             listeners,
+            named_listeners: NamedListener::parse_all(raw.listeners)?,
             inbound,
             hosts: Hosts::parse(raw.hosts)?,
             dns: raw.dns.parse(ipv6)?,
@@ -170,6 +188,7 @@ impl Config {
             secret: raw.secret,
             rule_providers,
             rules,
+            sub_rules,
             outbounds,
             settings: RwLock::new(Settings {
                 mode: raw.mode,
@@ -177,6 +196,28 @@ impl Config {
                 ipv6,
             }),
         })
+    }
+
+    pub fn inbound_bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.listeners
+            .iter()
+            .map(|&(address, protocol)| Binding::default_listener(address, protocol))
+            .chain(
+                self.named_listeners
+                    .values()
+                    .flat_map(|listener| listener.bindings()),
+            )
+    }
+
+    pub fn listens_on(&self, address: SocketAddr, udp: bool) -> bool {
+        self.listeners
+            .iter()
+            .any(|(local, protocol)| *local == address && (!udp || protocol.supports_udp()))
+            || self
+                .named_listeners
+                .values()
+                .any(|listener| listener.binds(address, udp))
+            || self.dns.as_ref().and_then(|dns| dns.listen) == Some(address)
     }
 
     pub fn settings(&self) -> Settings {

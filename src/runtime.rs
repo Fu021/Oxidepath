@@ -18,12 +18,10 @@ use crate::{
     config::{Config, LogLevel},
     controller,
     dns::{self, Resolver},
-    inbound::{Protocol, socks5_udp, tcp},
+    inbound::{Binding, socks5_udp, tcp},
     outbound::SelectError,
     tunnel::statistics::Manager,
 };
-
-type InboundKey = (SocketAddr, Protocol);
 
 pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io::Result<()> {
     let mut tasks = JoinSet::new();
@@ -61,7 +59,7 @@ pub struct Snapshot {
 }
 
 struct Services {
-    inbounds: HashMap<InboundKey, InboundService>,
+    inbounds: HashMap<Binding, InboundService>,
     dns: Option<(SocketAddr, Vec<JoinHandle<()>>)>,
     providers: JoinSet<()>,
 }
@@ -122,12 +120,7 @@ impl Runtime {
             config_path,
         });
         let snapshot = runtime.snapshot();
-        runtime
-            .install(
-                &snapshot.config.listeners,
-                snapshot.config.dns.as_ref().and_then(|dns| dns.listen),
-            )
-            .await?;
+        runtime.install(&snapshot.config).await?;
         Ok((runtime, receiver))
     }
 
@@ -205,8 +198,7 @@ impl Runtime {
         }
         config.controller = previous.config.controller;
         config.secret.clone_from(&previous.config.secret);
-        let dns_address = config.dns.as_ref().and_then(|dns| dns.listen);
-        let prepared = prepare(&config.listeners, dns_address, &services)
+        let prepared = prepare(&config, &services)
             .await
             .map_err(|error| error.to_string())?;
         let previous_resolver = previous.resolver.clone();
@@ -242,13 +234,9 @@ impl Runtime {
         receive.await.map_err(|error| error.to_string())?
     }
 
-    async fn install(
-        self: &Arc<Self>,
-        listeners: &[InboundKey],
-        dns: Option<SocketAddr>,
-    ) -> io::Result<()> {
+    async fn install(self: &Arc<Self>, config: &Config) -> io::Result<()> {
         let mut services = self.services.lock().await;
-        let prepared = prepare(listeners, dns, &services).await?;
+        let prepared = prepare(config, &services).await?;
         self.replace(&mut services, prepared).await;
         Ok(())
     }
@@ -280,9 +268,9 @@ impl Runtime {
                     && prepared
                         .deferred
                         .iter()
-                        .any(|replacement| overlaps(key.0, replacement.0))
+                        .any(|replacement| overlaps(key.address, replacement.address))
             })
-            .copied()
+            .cloned()
             .collect::<Vec<_>>();
         for key in &replaced {
             services.inbounds.remove(key).unwrap().stop().await;
@@ -290,7 +278,7 @@ impl Runtime {
         let result = prepared
             .deferred
             .iter()
-            .map(|&key| bind_inbound(key).map(|(tcp, udp)| (key, tcp, udp)))
+            .map(|key| bind_inbound(key).map(|(tcp, udp)| (key.clone(), tcp, udp)))
             .collect::<io::Result<Vec<_>>>();
         match result {
             Ok(inbounds) => {
@@ -301,7 +289,7 @@ impl Runtime {
                 drop(prepared);
                 let mut restore_errors = Vec::new();
                 for key in replaced {
-                    match bind_inbound(key) {
+                    match bind_inbound(&key) {
                         Ok((tcp, udp)) => self.spawn_inbound(services, key, tcp, udp),
                         Err(error) => restore_errors.push(error.to_string()),
                     }
@@ -323,7 +311,7 @@ impl Runtime {
             .inbounds
             .keys()
             .filter(|key| !prepared.inbound_keys.contains(key))
-            .copied()
+            .cloned()
             .collect::<Vec<_>>();
         for key in removed {
             services.inbounds.remove(&key).unwrap().stop().await;
@@ -370,13 +358,13 @@ impl Runtime {
     fn spawn_inbound(
         self: &Arc<Self>,
         services: &mut Services,
-        key: InboundKey,
+        key: Binding,
         tcp: TcpListener,
         udp: Option<UdpSocket>,
     ) {
         let tcp = self.supervise(tcp::listen(
             tcp,
-            key.1,
+            key.clone(),
             Arc::clone(self),
             Arc::clone(&self.manager),
         ));
@@ -386,8 +374,9 @@ impl Runtime {
             let runtime = Arc::clone(self);
             let manager = Arc::clone(&self.manager);
             let failures = self.failures.clone();
+            let binding = key.clone();
             tokio::spawn(async move {
-                if let Err(error) = socks5_udp::listen(udp, runtime, manager, stop).await {
+                if let Err(error) = socks5_udp::listen(udp, binding, runtime, manager, stop).await {
                     let _ = failures.send(error);
                 }
             })
@@ -399,34 +388,32 @@ impl Runtime {
 }
 
 struct Prepared {
-    inbound_keys: HashSet<InboundKey>,
-    inbounds: Vec<(InboundKey, TcpListener, Option<UdpSocket>)>,
-    deferred: Vec<InboundKey>,
+    inbound_keys: HashSet<Binding>,
+    inbounds: Vec<(Binding, TcpListener, Option<UdpSocket>)>,
+    deferred: Vec<Binding>,
     dns_address: Option<SocketAddr>,
     dns: Option<(SocketAddr, TcpListener, UdpSocket)>,
 }
 
-async fn prepare(
-    listeners: &[InboundKey],
-    dns_address: Option<SocketAddr>,
-    services: &Services,
-) -> io::Result<Prepared> {
-    let inbound_keys = listeners.iter().copied().collect::<HashSet<_>>();
+async fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
+    let listeners = config.inbound_bindings().collect::<Vec<_>>();
+    let inbound_keys = listeners.iter().cloned().collect::<HashSet<_>>();
+    let dns_address = config.dns.as_ref().and_then(|dns| dns.listen);
     let mut inbounds = Vec::new();
     let mut deferred = Vec::new();
-    for &key in listeners {
+    for key in listeners {
         if services.inbounds.contains_key(&key) {
             continue;
         }
         if services
             .inbounds
             .keys()
-            .any(|old| !inbound_keys.contains(old) && overlaps(old.0, key.0))
+            .any(|old| !inbound_keys.contains(old) && overlaps(old.address, key.address))
         {
             deferred.push(key);
             continue;
         }
-        let (tcp, udp) = bind_inbound(key)?;
+        let (tcp, udp) = bind_inbound(&key)?;
         inbounds.push((key, tcp, udp));
     }
     let dns = if let Some(address) = dns_address
@@ -470,15 +457,15 @@ fn bind_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
     Ok(socket)
 }
 
-fn bind_inbound(key: InboundKey) -> io::Result<(TcpListener, Option<UdpSocket>)> {
-    let address = key.0;
+fn bind_inbound(key: &Binding) -> io::Result<(TcpListener, Option<UdpSocket>)> {
+    let address = key.address;
     let tcp = bind_socket(address, Type::STREAM)
         .and_then(|socket| {
             socket.listen(1024)?;
             TcpListener::from_std(socket.into())
         })
         .map_err(|error| io::Error::new(error.kind(), format!("bind {address}: {error}")))?;
-    let udp = if matches!(key.1, Protocol::Socks5 | Protocol::Mixed) {
+    let udp = if key.udp {
         Some(
             bind_socket(address, Type::DGRAM)
                 .and_then(|socket| UdpSocket::from_std(socket.into()))

@@ -5,8 +5,7 @@ use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
     sync::Mutex,
-    time::Duration,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use ipnet::IpNet;
@@ -16,7 +15,7 @@ use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
     outbound::{Outbounds, Selection},
-    tunnel::Network,
+    tunnel::{Network, RouteSource},
 };
 
 use provider::{RuleProvider, Rules};
@@ -33,6 +32,10 @@ pub enum Condition {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
+    InboundName {
+        names: Vec<String>,
+        payload: String,
+    },
     IpCidr {
         network: IpNet,
         source: bool,
@@ -72,6 +75,7 @@ impl Condition {
             Self::Domain(domain) => ("Domain", domain.clone()),
             Self::DomainSuffix(domain) => ("DomainSuffix", domain.clone()),
             Self::DomainKeyword(domain) => ("DomainKeyword", domain.clone()),
+            Self::InboundName { payload, .. } => ("InName", payload.clone()),
             Self::IpCidr {
                 network, source, ..
             } => (
@@ -90,6 +94,20 @@ impl Condition {
             "DOMAIN" => Self::Domain(lower_simple(payload)),
             "DOMAIN-SUFFIX" => Self::DomainSuffix(lower_simple(payload)),
             "DOMAIN-KEYWORD" => Self::DomainKeyword(lower_simple(payload)),
+            "IN-NAME" => {
+                let names = payload
+                    .split('/')
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if names.iter().any(String::is_empty) {
+                    return Err("inbound name cannot be empty".into());
+                }
+                Self::InboundName {
+                    names,
+                    payload: payload.to_owned(),
+                }
+            }
             "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
                 let source = kind == "SRC-IP-CIDR" || parameters.contains(&"src");
                 Self::IpCidr {
@@ -113,7 +131,12 @@ impl Condition {
         match self {
             Self::Any => true,
             Self::DestinationPort(expected) => {
-                *expected == if swap { flow.source.port() } else { flow.port }
+                *expected
+                    == if swap {
+                        flow.source.address.port()
+                    } else {
+                        flow.port
+                    }
             }
             Self::Domain(expected) => flow.host == expected,
             Self::DomainSuffix(suffix) => {
@@ -124,6 +147,7 @@ impl Condition {
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
             Self::DomainKeyword(keyword) => flow.host.contains(keyword),
+            Self::InboundName { names, .. } => names.iter().any(|name| name == flow.source.name),
             Self::IpCidr {
                 network,
                 source,
@@ -250,7 +274,7 @@ impl RuleTable {
         config: &Config,
         host: &str,
         port: u16,
-        source: SocketAddr,
+        source: RouteSource<'_>,
         destination: Option<IpAddr>,
         resolver: Option<&Resolver>,
         network: Network,
@@ -274,7 +298,8 @@ impl RuleTable {
                 };
             }
             Mode::Rule => {
-                for rule in &config.rules.0 {
+                let rules = config.sub_rules.get(source.rule).unwrap_or(&config.rules);
+                for rule in &rules.0 {
                     if rule.stats.lock().unwrap().disabled {
                         continue;
                     }
@@ -324,7 +349,7 @@ struct RuleContext<'a> {
     resolver: Option<&'a Resolver>,
     host: &'a str,
     port: u16,
-    source: SocketAddr,
+    source: RouteSource<'a>,
     destination: Option<IpAddr>,
     attempted: bool,
 }
@@ -332,7 +357,7 @@ struct RuleContext<'a> {
 impl RuleContext<'_> {
     fn address(&self, source: bool) -> Option<IpAddr> {
         if source {
-            Some(self.source.ip().to_canonical())
+            Some(self.source.address.ip().to_canonical())
         } else {
             self.destination
         }

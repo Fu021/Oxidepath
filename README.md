@@ -8,15 +8,15 @@ Oxidepath 是一个实验性的 Rust 代理内核，以 mihomo `v1.19.34` 为固
 
 | 范围 | 开发版 `0.1.0-alpha.2` |
 | --- | --- |
-| 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT 和 SOCKS5 TCP/UDP，支持混合或独立端口、TCP 用户认证、局域网监听和 TCP 来源限制 |
+| 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT 和 SOCKS5 TCP/UDP，支持混合端口、独立端口及命名监听器，以及 TCP 用户认证、局域网监听和来源限制 |
 | 出站 | SOCKS5 TCP/UDP 和 HTTP CONNECT，支持用户名密码认证及 TLS |
-| 路由 | 域名、CIDR、目的端口和规则集匹配，支持 `DIRECT`、`REJECT`、已配置的出站、`select` 代理组和全局模式 |
+| 路由 | 域名、CIDR、目的端口、入站名称和规则集匹配，支持 `DIRECT`、`REJECT`、已配置的出站、`select` 代理组和全局模式 |
 | DNS | UDP/TCP 监听与上游、静态 hosts、TTL 缓存、内存 fake-IP 和 `redir-host` |
 | 规则集 | 内联、本地文件、HTTP(S)，支持 YAML、文本和 MRS v1、缓存与定时刷新 |
 | 代理订阅 | 内联、本地文件和 HTTP(S) YAML 节点，支持 `select` 组、名称筛选、缓存和刷新 |
 | 控制器 | 本机 REST/WebSocket、代理组切换与选择持久化、规则和连接统计、规则启停、配置热重载 |
 
-其他出站代理协议、命名监听器、自动选择代理组、订阅健康检查和其他订阅格式、TUN、透明代理、加密 DNS 和 fake-IP 持久化仍待实现。差分验证范围见[兼容性矩阵](compat/README.md)。
+其他入站和出站代理协议、自动选择代理组、订阅健康检查和其他订阅格式、TUN、透明代理、加密 DNS 和 fake-IP 持久化仍待实现。差分验证范围见[兼容性矩阵](compat/README.md)。
 
 ## 安装
 

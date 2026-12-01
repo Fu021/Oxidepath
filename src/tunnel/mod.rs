@@ -14,12 +14,20 @@ use crate::{
     config::Config,
     dns::{MappedHost, Resolver},
     outbound::{Entry, Policy, Selection, Stream},
-    rules::RuleTable,
+    rules::{Decision, RuleTable},
 };
 
 pub(crate) enum Network {
     Tcp,
     Udp,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RouteSource<'a> {
+    pub address: SocketAddr,
+    pub name: &'a str,
+    pub proxy: &'a str,
+    pub rule: &'a str,
 }
 
 pub(crate) struct Target {
@@ -72,10 +80,7 @@ pub(crate) async fn dial_endpoint(
     let mut addresses = config
         .lookup(&endpoint.host, endpoint.port, resolver)
         .await?;
-    addresses.retain(|address| {
-        !config.listeners.iter().any(|(local, _)| local == address)
-            && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
-    });
+    addresses.retain(|address| !config.listens_on(*address, false));
     let stream = TcpStream::connect(addresses.as_slice()).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
@@ -83,7 +88,7 @@ pub(crate) async fn dial_endpoint(
 
 pub(crate) async fn route_target(
     mut target: Target,
-    source: SocketAddr,
+    source: RouteSource<'_>,
     config: &Config,
     resolver: Option<&Resolver>,
     network: Network,
@@ -114,16 +119,34 @@ pub(crate) async fn route_target(
             (host, address, address)
         }
     };
-    let decision = RuleTable::policy(
-        config,
-        host,
-        target.port,
-        source,
-        destination,
-        resolver,
-        network,
-    )
-    .await;
+    let decision = if source.proxy.is_empty() {
+        RuleTable::policy(
+            config,
+            host,
+            target.port,
+            source,
+            destination,
+            resolver,
+            network,
+        )
+        .await
+    } else {
+        if !config.outbounds.contains(source.proxy) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("proxy {:?} not found", source.proxy),
+            ));
+        }
+        let selection = config.outbounds.resolve(source.proxy);
+        if matches!(network, Network::Udp) && !selection.udp {
+            return Ok(None);
+        }
+        Decision {
+            selection,
+            rule: None,
+            destination,
+        }
+    };
     if matches!(decision.selection.policy, Policy::Reject) {
         return Ok(None);
     }

@@ -45,6 +45,14 @@ impl Lan {
 pub struct Credentials(HashMap<String, String>);
 
 impl Credentials {
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+
+    pub fn required(&self) -> Option<&Self> {
+        (!self.0.is_empty()).then_some(self)
+    }
+
     fn parse(records: Vec<String>) -> Self {
         Self(
             records
