@@ -1,0 +1,29 @@
+# 开发约定
+
+简体中文 · [English](AGENTS.en.md) · [文档导航](docs/README.md)
+
+## 行为基准
+
+- 以 mihomo `v1.19.34`、提交 `0455d0d28c4526937380505153e65a843d8612e8` 为基准。资产名称与 SHA-256 记录在 `compat/reference.json`。
+- 新增兼容行为时，先用官方二进制观测，再让 Rust 实现通过相同的黑盒用例。CI 会重复运行基准并核对 `compat/expected.json`。基线变更必须能够从固定版 mihomo 的实测结果复现。
+- Rust 内核运行时独立于 Go 和 mihomo。测试可以使用官方二进制。优先使用可重复的回环测试服务和临时目录。
+
+## 验证
+
+在仓库根目录运行。差分套件需要 Linux x86-64 或 AArch64、Python 3.11 以上及 OpenSSL。
+
+```sh
+cargo +1.89.0 fmt --all --check
+cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+cargo +1.89.0 test --locked
+cargo +1.89.0 build --locked
+python3 compat/run.py --candidate target/debug/oxidepath
+```
+
+已有官方压缩包时可传入 `--reference-archive /path/to/archive.gz`，运行前仍校验 SHA-256。传入 `--observe` 可查看基准结果。具体观测范围和 Rust Anything 试验见[兼容性矩阵](compat/README.md)。
+
+## 目录和文档
+
+- `src/` 存放 Rust 内核。`compat/` 存放差分用例、固定版本和预期结果。`.github/workflows/compat.yml` 负责两种 Linux 架构的 CI。
+- 以中文撰写和更新文档，同步对应英文页面并保持互链。主 `README.md` 面向外部读者，介绍项目、安装入口和当前支持范围。开发约定写在本文件。详细用法通过 `docs/` 导航，兼容细节写在 `compat/README.md`。
+- `Cargo.lock` 随应用提交。本地配置、下载缓存、凭据及构建产物保留在忽略路径。

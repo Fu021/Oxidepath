@@ -1,0 +1,167 @@
+from contextlib import contextmanager
+import http.client
+import json
+import socket
+import time
+
+
+LOOPBACK = "127.0.0.1"
+SECRET = "oxidepath-compat-controller"
+AUTH = {"Authorization": f"Bearer {SECRET}"}
+TIMEOUT = 5
+
+
+def request(port, path, method="GET", headers=None, value=None):
+    headers = dict(AUTH if headers is None else headers)
+    body = None
+    if value is not None:
+        body = json.dumps(value).encode()
+        headers["Content-Type"] = "application/json"
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        content = response.read()
+        outcome = {"status": response.status}
+        if content and response.getheader("Content-Type", "").startswith("application/json"):
+            outcome["body"] = json.loads(content)
+        return outcome
+    finally:
+        connection.close()
+
+
+@contextmanager
+def controller_proxy(binary, rules, running_proxy, secret=SECRET):
+    with socket.socket() as reservation:
+        reservation.bind((LOOPBACK, 0))
+        port = reservation.getsockname()[1]
+    extra = f"external-controller: '{LOOPBACK}:{port}'\nsecret: {json.dumps(secret)}\n"
+    with running_proxy(binary, rules, "mixed-port", extra) as proxy:
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            try:
+                response = request(port, "/version")
+                assert response["status"] == 200, response
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        yield proxy, port
+
+
+def config_fields(port, proxy_port):
+    response = request(port, "/configs")
+    assert response["status"] == 200
+    config = response["body"]
+    return {
+        name: config[name]
+        for name in ("port", "socks-port", "allow-lan", "mode", "log-level", "ipv6", "bind-address")
+    } | {"mixed-port-matches-listener": config["mixed-port"] == proxy_port}
+
+
+def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding, probe):
+    with echo_origin() as origin, echo_origin() as ready:
+        ready_port = ready.server_address[1]
+        target = origin.server_address[1]
+        rules = [
+            f"DST-PORT,{ready_port},DIRECT",
+            "DOMAIN-SUFFIX,Example.TEST,REJECT",
+            "IP-CIDR,127.0.0.0/8,REJECT,no-resolve",
+            "MATCH,DIRECT",
+        ]
+        with controller_proxy(binary, rules, running_proxy) as (proxy, port):
+            version = request(port, "/version")
+            hello = request(port, "/")
+            results = {
+                "controller-version": {
+                    "status": version["status"],
+                    "meta": version["body"]["meta"],
+                    "has-version": bool(version["body"]["version"]),
+                },
+                "controller-root": {
+                    "status": hello["status"],
+                    "has-identity": bool(hello["body"]["hello"]),
+                },
+                "controller-unauthorized": request(port, "/version", headers={}),
+                "controller-wrong-secret": request(
+                    port, "/version", headers={"Authorization": "Bearer wrong"}
+                ),
+                "controller-bearer-case": request(
+                    port, "/version", headers={"Authorization": f"bearer {SECRET}"}
+                ),
+                "controller-rest-query-secret": request(port, f"/version?token={SECRET}", headers={}),
+                "controller-rules": request(port, "/rules"),
+                "controller-configs": config_fields(port, proxy),
+                "controller-method": request(port, "/version", "POST"),
+                "controller-unknown": request(port, "/unimplemented"),
+                "controller-unknown-unauthorized": request(port, "/unimplemented", headers={}),
+                "controller-missing-proxy": request(port, "/proxies/not-found"),
+                "controller-rule-providers": request(port, "/providers/rules"),
+            }
+            for name in ("DIRECT", "REJECT"):
+                proxy_view = request(port, f"/proxies/{name}")
+                results[f"controller-proxy-{name.lower()}"] = {
+                    "status": proxy_view["status"],
+                    **{key: proxy_view["body"][key] for key in (
+                        "name", "type", "alive", "udp", "history", "extra", "provider-name"
+                    )},
+                    "has-id": bool(proxy_view["body"]["id"]),
+                    "stable-id": request(port, f"/proxies/{name}")["body"]["id"] == proxy_view["body"]["id"],
+                }
+                results[f"controller-proxy-{name.lower()}-update"] = request(
+                    port, f"/proxies/{name}", "PUT", value={"name": "DIRECT"}
+                )
+            provider = request(port, "/providers/proxies")["body"]["providers"]["default"]
+            results["controller-default-provider"] = {
+                "name": provider["name"], "type": provider["type"],
+                "vehicleType": provider["vehicleType"], "expectedStatus": provider["expectedStatus"],
+                "proxies": [item["name"] for item in provider["proxies"]],
+            }
+            rule_list = results["controller-rules"]["body"]["rules"]
+            for rule in rule_list:
+                if rule["index"] == 0:
+                    rule["payload"] = "<readiness port>"
+                if "extra" in rule:
+                    rule["extra"] = {name: type(value).__name__ for name, value in rule["extra"].items()}
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
+            results["controller-rule-mode"] = probe(proxy, LOOPBACK, target, "socks5", "REJECT")
+            results["controller-patch-unauthorized"] = request(
+                port, "/configs", "PATCH", headers={}, value={"mode": "direct"}
+            )
+            results["controller-patch-invalid"] = request(
+                port, "/configs", "PATCH", value={"mode": "invalid", "log-level": "warning"}
+            )
+            results["controller-configs-after-invalid"] = config_fields(port, proxy)
+            results["controller-patch"] = request(
+                port, "/configs", "PATCH", value={"mode": "direct", "log-level": "warning", "ipv6": False}
+            )
+            results["controller-configs-after-patch"] = config_fields(port, proxy)
+            results["controller-direct-mode"] = probe(proxy, LOOPBACK, target, "socks5", "DIRECT")
+            results["controller-restore-rule-mode"] = request(
+                port, "/configs", "PATCH", value={"mode": "rule"}
+            )
+            before = request(port, "/rules")["body"]["rules"][2]["extra"]
+            results["controller-disable"] = request(
+                port, "/rules/disable", "PATCH", value={"2": True}
+            )
+            disabled = request(port, "/rules")["body"]["rules"][2]["extra"]
+            results["controller-disabled-routing"] = probe(proxy, LOOPBACK, target, "socks5", "DIRECT")
+            after = request(port, "/rules")["body"]["rules"][2]["extra"]
+            results["controller-disabled-statistics"] = {
+                "disabled": disabled["disabled"],
+                "hit-count-preserved": before["hitCount"] == after["hitCount"],
+                "miss-count-preserved": before["missCount"] == after["missCount"],
+                "had-hit": before["hitCount"] > 0,
+                "hit-time-set": before["hitAt"] != "1970-01-01T00:00:00Z",
+            }
+            results["controller-enable"] = request(
+                port, "/rules/disable", "PATCH", value={"2": False}
+            )
+            results["controller-enabled-routing"] = probe(proxy, LOOPBACK, target, "socks5", "REJECT")
+            results["controller-disable-invalid"] = request(
+                port, "/rules/disable", "PATCH", value={"not-an-index": True}
+            )
+    with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, secret="") as (_, port):
+        results["controller-no-secret"] = {"status": request(port, "/version", headers={})["status"]}
+    return results

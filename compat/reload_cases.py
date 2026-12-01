@@ -1,0 +1,127 @@
+from contextlib import ExitStack
+import json
+import socket
+import time
+
+from connection_cases import UP, DOWN
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from dns_cases import dns_config, dns_query, dns_upstream
+
+
+def update(port, **kwargs):
+    return request(port, "/configs", "PUT", value=kwargs)
+
+
+def available_ports(count):
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for reservation in sockets:
+            reservation.bind((LOOPBACK, 0))
+        return [reservation.getsockname()[1] for reservation in sockets]
+
+
+def payload(proxy, ready, policy):
+    return (
+        f"mixed-port: {proxy}\n"
+        "log-level: debug\n"
+        f"rules:\n  - DST-PORT,{ready},DIRECT\n  - MATCH,{policy}\n"
+    )
+
+
+def wait_for_controller(port):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            assert request(port, "/version")["status"] == 200
+            return
+        except ConnectionRefusedError:
+            time.sleep(0.02)
+    raise TimeoutError("Controller did not start")
+
+
+def is_closed(port):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((LOOPBACK, port), timeout=0.2):
+                pass
+        except ConnectionRefusedError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def exercise_reload(binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request):
+    old_port, new_port, controller, replacement_controller = available_ports(4)
+    with echo_origin() as target, echo_origin() as ready, socket.socket() as established:
+        target_port = target.server_address[1]
+        ready_port = ready.server_address[1]
+        established.bind((LOOPBACK, 0))
+        established.listen()
+        established.settimeout(TIMEOUT)
+        starting = payload(old_port, ready_port, "DIRECT")
+        starting += f"external-controller: '{LOOPBACK}:{controller}'\nsecret: {json.dumps(SECRET)}\n"
+        with running_service(binary, starting, old_port) as directory:
+            wait_for_controller(controller)
+            wait_for_forwarding(old_port, "socks5", LOOPBACK, ready_port)
+            client = open_local(old_port)
+            with client, client.makefile("rb") as client_stream:
+                handshake = socks_request(
+                    client, client_stream, 1, LOOPBACK, established.getsockname()[1], UP
+                )
+                assert handshake["header"] == "05000001"
+                peer, _ = established.accept()
+                with peer, peer.makefile("rb") as peer_stream:
+                    peer.settimeout(TIMEOUT)
+                    assert peer_stream.read(len(UP)) == UP
+                    offered = payload(new_port, ready_port, "REJECT")
+                    offered += f"external-controller: '{LOOPBACK}:{replacement_controller}'\nsecret: 'different'\n"
+                    results = {"reload-payload": update(controller, payload=offered)}
+                    config = request(controller, "/configs")["body"]
+                    results["reload-unforced-inbound"] = config["mixed-port"] == old_port
+                    rejected = probe(old_port, LOOPBACK, target_port, "socks5", "REJECT")
+                    results["reload-new-connections-use-new-rules"] = not rejected["payload"]
+                    peer.sendall(DOWN)
+                    results["reload-existing-stream-survives"] = client_stream.read(len(DOWN)) == DOWN
+                    invalid = update(controller, payload="rules: [")
+                    results["reload-invalid-payload"] = {"status": invalid["status"], "has-error": bool(invalid["body"]["message"])}
+                    rejected = probe(old_port, LOOPBACK, target_port, "socks5", "REJECT")
+                    results["reload-invalid-keeps-policy"] = not rejected["payload"]
+
+            part_path = directory / "new-config.yaml"
+            part_path.write_text(payload(new_port, ready_port, "DIRECT"), encoding="utf-8")
+            results["reload-relative-path"] = update(controller, path=part_path.name)
+            results["reload-file-force"] = request(
+                controller, "/configs?force=true", "PUT", value={"path": str(part_path)}
+            )
+            wait_for_forwarding(new_port, "socks5", LOOPBACK, ready_port)
+            results["reload-force-inbound"] = request(controller, "/configs")["body"]["mixed-port"] == new_port
+            results["reload-old-inbound-closed"] = is_closed(old_port)
+            results["reload-controller-unchanged"] = (
+                request(controller, "/version")["status"] == 200 and is_closed(replacement_controller)
+            )
+            results["reload-default-file"] = request(controller, "/configs?force=true", "PUT", value={})
+            wait_for_forwarding(old_port, "socks5", LOOPBACK, ready_port)
+            results["reload-default-restores-inbound"] = request(controller, "/configs")["body"]["mixed-port"] == old_port
+
+    proxy, controller = available_ports(2)
+    with dns_upstream() as upstream, dns_upstream() as replacement, dns_config(
+        upstream, False, settings="  enhanced-mode: fake-ip\n  fake-ip-filter: ['forward.test']\n"
+    ) as (dns, dns_port):
+        extras = f"external-controller: '{LOOPBACK}:{controller}'\nsecret: {json.dumps(SECRET)}\n"
+        starting = f"mixed-port: {proxy}\n{dns}{extras}"
+        with running_service(binary, starting, proxy):
+            wait_for_controller(controller)
+            dns_query(dns_port, "first.test.", "A")
+            previous = dns_query(dns_port, "second.test.", "A")
+            dns_query(dns_port, "forward.test.", "A")
+            changed = starting.replace(
+                f":{upstream.server_address[1]}'", f":{replacement.server_address[1]}'"
+            )
+            assert changed != starting
+            results["reload-dns"] = update(controller, payload=changed)
+            current = dns_query(dns_port, "second.test.", "A")
+            dns_query(dns_port, "forward.test.", "A")
+            results["reload-fake-ip-preserved"] = previous == current
+            results["reload-dns-upstream-changed"] = replacement.queries[("udp", "forward.test.", 1)] == 1
+    return results

@@ -1,0 +1,510 @@
+import argparse
+from contextlib import contextmanager
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+
+from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
+from controller_cases import exercise_controller
+from connection_cases import exercise_connections
+from mrs_cases import exercise_mrs, mrs_fixtures
+from reload_cases import exercise_reload
+from remote_provider_cases import (
+    exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
+)
+from rule_provider_cases import exercise_rule_providers
+from udp_cases import exercise_udp
+
+
+ROOT = Path(__file__).resolve().parent
+LOOPBACK = "127.0.0.1"
+TIMEOUT = 5
+PAYLOAD = b"oxidepath\x00\xff\r\n"
+REPLY = b"origin\x00" + PAYLOAD
+CONFIG = "allow-lan: false\nmode: rule\nlog-level: debug\n"
+
+
+def verify_archive(path, sha256):
+    with path.open("rb") as archive:
+        actual = hashlib.file_digest(archive, "sha256").hexdigest()
+    if actual != sha256:
+        raise ValueError(f"SHA-256 mismatch for {path}: {actual}")
+
+
+def install_reference(archive, directory):
+    lock = json.loads((ROOT / "reference.json").read_text(encoding="utf-8"))
+    machine = f"{platform.system().lower()}-{platform.machine().lower()}"
+    asset = lock["assets"].get(machine)
+    if asset is None:
+        raise ValueError(f"No locked reference asset for {machine}")
+    if archive is None:
+        cache = ROOT.parent / ".cache" / "mihomo"
+        cache.mkdir(parents=True, exist_ok=True)
+        archive = cache / asset["name"]
+        if not archive.exists():
+            url = (
+                f'https://github.com/{lock["repository"]}/releases/download/'
+                f'{lock["version"]}/{asset["name"]}'
+            )
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as download:
+                temporary = Path(download.name)
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response:
+                        shutil.copyfileobj(response, download)
+                    download.flush()
+                    verify_archive(temporary, asset["sha256"])
+                    temporary.replace(archive)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    verify_archive(archive, asset["sha256"])
+    reference = directory / "mihomo"
+    with gzip.open(archive, "rb") as compressed, reference.open("wb") as binary:
+        shutil.copyfileobj(compressed, binary)
+    reference.chmod(0o700)
+    version = subprocess.check_output([reference, "-v"], text=True, timeout=TIMEOUT)
+    if version.split()[:3] != ["Mihomo", "Meta", lock["version"]]:
+        raise ValueError(f"Unexpected reference version: {version}")
+    return reference
+
+
+def binary_env(directory):
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("CLASH_")
+    }
+    environment.update(HOME=str(directory), XDG_CONFIG_HOME=str(directory), TZ="UTC")
+    return environment
+
+
+def check_config(binary, contents, stdin=False):
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        path = directory / "config.yaml"
+        if not stdin:
+            path.write_text(contents, encoding="utf-8")
+        result = subprocess.run(
+            [binary, "-d", directory, "-t", "-f", "-" if stdin else path],
+            input=contents if stdin else "",
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+            env=binary_env(directory),
+        )
+        return {"exit": result.returncode}
+
+
+class EchoHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.contacted.set()
+        self.request.settimeout(TIMEOUT)
+        with self.request.makefile("rb") as stream:
+            data = stream.read()
+        if data == PAYLOAD:
+            self.request.sendall(REPLY)
+
+
+class IPv6EchoServer(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+
+
+@contextmanager
+def echo_origin(address=LOOPBACK):
+    server_type = IPv6EchoServer if ":" in address else socketserver.ThreadingTCPServer
+    with server_type((address, 0), EchoHandler) as server:
+        server.daemon_threads = True
+        server.contacted = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def open_local(port):
+    return socket.create_connection((LOOPBACK, port), timeout=TIMEOUT)
+
+
+@contextmanager
+def running_service(binary, contents, ready_port, files=None, environment=None):
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        path = directory / "config.yaml"
+        path.write_text(contents, encoding="utf-8")
+        for name, value in (files or {}).items():
+            seed_file = directory / name
+            seed_file.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(value, bytes):
+                seed_file.write_bytes(value)
+            else:
+                seed_file.write_text(value, encoding="utf-8")
+        with (directory / "proxy.log").open("w+", encoding="utf-8") as logs:
+            process = subprocess.Popen(
+                [binary, "-d", directory, "-f", path],
+                stdin=subprocess.DEVNULL,
+                stdout=logs,
+                stderr=logs,
+                env=binary_env(directory) | (environment or {}),
+            )
+            try:
+                deadline = time.monotonic() + TIMEOUT
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        with open_local(ready_port):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.02)
+                else:
+                    logs.seek(0)
+                    raise RuntimeError(f"{binary} did not start:\n{logs.read()}")
+                try:
+                    yield directory
+                except Exception as error:
+                    logs.seek(0)
+                    error.add_note(f"{binary} output:\n{logs.read()}")
+                    raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+@contextmanager
+def running_proxy(binary, rules, listener, extra=""):
+    with socket.socket() as reservation:
+        reservation.bind((LOOPBACK, 0))
+        port = reservation.getsockname()[1]
+    contents = f"{CONFIG}{listener}: {port}\n{extra}rules:\n" + "".join(
+        f"  - {rule}\n" for rule in rules
+    )
+    with running_service(binary, contents, port):
+        yield port
+
+
+def http_connect(client, stream, host, target, http_version):
+    address = f"[{host}]" if ":" in host else host
+    authority = f"{address}:{target}"
+    request = (
+        f"CONNECT {authority} HTTP/{http_version}\r\nHost: {authority}\r\n\r\n"
+        .encode("ascii")
+    )
+    client.sendall(request + PAYLOAD)
+    headers = []
+    while (line := stream.readline()) not in (b"", b"\r\n"):
+        headers.append(line.decode("ascii").rstrip("\r\n"))
+    return headers
+
+
+def socks_connect(client, stream, host, target):
+    return socks_request(client, stream, 1, host, target, PAYLOAD)
+
+
+def socks_request(client, stream, command, host, target, payload=b""):
+    client.sendall(b"\x05\x01\x00")
+    method = stream.read(2)
+    if method != b"\x05\x00":
+        return {"method": method.hex()}
+    client.sendall(bytes([5, command, 0]) + socks_address(host, target) + payload)
+    header = stream.read(4)
+    address_sizes = {1: 4, 4: 16}
+    size = address_sizes.get(header[3], 0) if len(header) == 4 else 0
+    bound_address = stream.read(size + 2) if size else b""
+    return {
+        "method": method.hex(),
+        "header": header.hex(),
+        "bound-ip": bound_address[:-2].hex(),
+        "bound-port-matches-listener": bound_address[-2:] == struct.pack("!H", client.getpeername()[1]),
+    }
+
+
+def socks_address(host, port):
+    for kind, family in ((1, socket.AF_INET), (4, socket.AF_INET6)):
+        try:
+            return bytes([kind]) + socket.inet_pton(family, host) + struct.pack("!H", port)
+        except OSError:
+            pass
+    encoded = host.encode("utf-8")
+    return bytes([3, len(encoded)]) + encoded + struct.pack("!H", port)
+
+
+def probe(proxy, host, target, protocol, policy):
+    with open_local(proxy) as client, client.makefile("rb") as stream:
+        if protocol == "socks5":
+            handshake = socks_connect(client, stream, host, target)
+        else:
+            handshake = http_connect(client, stream, host, target, protocol)
+        try:
+            client.shutdown(socket.SHUT_WR)
+            response = stream.read()
+        except (ConnectionResetError, BrokenPipeError):
+            if policy != "REJECT":
+                raise
+            response = b""
+        return {"handshake": handshake, "payload": response.hex()}
+
+
+def wait_for_forwarding(proxy, protocol, origin_ip, target):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            result = probe(proxy, origin_ip, target, protocol, "DIRECT")
+        except (BrokenPipeError, ConnectionResetError):
+            result = {}
+        if result.get("payload") == REPLY.hex():
+            return
+        time.sleep(0.02)
+    raise RuntimeError("Proxy listened but did not finish starting")
+
+
+def routing_probe(binary, listener, protocol, policy, rules, host=LOOPBACK, extra="", origin_ip=LOOPBACK):
+    with echo_origin(origin_ip) as origin, echo_origin(origin_ip) as ready:
+        target = origin.server_address[1]
+        ready_port = ready.server_address[1]
+        effective_rules = [f"DST-PORT,{ready_port},DIRECT"]
+        effective_rules.extend(rule.format(target=target) for rule in rules)
+        with running_proxy(binary, effective_rules, listener, extra) as proxy:
+            wait_for_forwarding(proxy, protocol, origin_ip, ready_port)
+            result = probe(proxy, host, target, protocol, policy)
+            result["origin-contacted"] = origin.contacted.is_set()
+            expected = REPLY.hex() if policy == "DIRECT" else ""
+            if result["payload"] != expected or result["origin-contacted"] != bool(expected):
+                raise AssertionError(
+                    f"{binary}: {listener}/{protocol}/{host}/{rules}/{policy}: {result}"
+                )
+            return result
+
+
+def exercise_routing(binary):
+    hosts = """hosts:
+  'routing.test': 127.0.0.1
+  '+.edge.test': 127.0.0.2
+  '*.edge.test': 127.0.0.1
+  'inner.edge.test': 127.0.0.2
+  'alias.test': routing.test
+  'chain.test': alias.test
+  'addresses.test': [127.0.0.1, 127.0.0.1]
+"""
+    cases = (
+        ("domain-fqdn", "socks5", "routing.test.", "REJECT", ["domain,Routing.TEST,REJECT"]),
+        ("domain-fqdn-http", "1.1", "routing.test.", "REJECT", ["DOMAIN,routing.test,REJECT"]),
+        ("domain-uppercase-inbound", "socks5", "Routing.TEST", "DIRECT", ["DOMAIN,routing.test,REJECT"]),
+        ("domain-suffix-apex", "1.1", "routing.test", "REJECT", ["DOMAIN-SUFFIX,routing.test,REJECT"]),
+        ("domain-suffix-boundary", "socks5", "routing.test", "DIRECT", ["DOMAIN-SUFFIX,ting.test,REJECT"]),
+        ("domain-suffix-child", "socks5", "alias.test", "REJECT", ["DOMAIN-SUFFIX,test,REJECT"]),
+        ("domain-keyword", "1.1", "routing.test", "REJECT", ["DOMAIN-KEYWORD,UTING,REJECT"]),
+        ("domain-ip-literal", "socks5", LOOPBACK, "DIRECT", ["DOMAIN,127.0.0.1,REJECT"]),
+        ("cidr-literal", "1.1", LOOPBACK, "REJECT", ["IP-CIDR,127.0.0.9/24,REJECT,no-resolve"]),
+        ("cidr-v4-mapped", "socks5", "::ffff:127.0.0.1", "REJECT", ["IP-CIDR,127.0.0.0/8,REJECT"]),
+        ("cidr-source", "1.1", LOOPBACK, "REJECT", ["SRC-IP-CIDR,127.0.0.1/32,REJECT"]),
+        ("cidr-source-param", "socks5", LOOPBACK, "REJECT", ["IP-CIDR,127.0.0.1/32,REJECT,src"]),
+        ("cidr-static-host", "socks5", "routing.test", "REJECT", ["IP-CIDR,127.0.0.0/8,REJECT,no-resolve"]),
+        ("cidr-unresolved-domain", "socks5", "unresolved.test", "REJECT", [
+            "IP-CIDR,0.0.0.0/0,DIRECT,no-resolve", "DOMAIN,unresolved.test,REJECT"
+        ]),
+        ("rule-first-match", "1.1", LOOPBACK, "DIRECT", ["MATCH,DIRECT", "IP-CIDR,127.0.0.0/8,REJECT"]),
+        ("hosts-wildcard", "socks5", "outer.edge.test", "DIRECT", []),
+        ("hosts-alias-routing", "1.1", "alias.test", "REJECT", ["DOMAIN,routing.test,REJECT"]),
+        ("hosts-alias-dial", "socks5", "alias.test", "DIRECT", []),
+        ("hosts-alias-chain-routing", "1.1", "chain.test", "DIRECT", [
+            "DOMAIN,routing.test,REJECT", "DOMAIN,alias.test,DIRECT", "MATCH,REJECT"
+        ]),
+        ("hosts-address-list", "socks5", "addresses.test", "DIRECT", []),
+    )
+    results = {}
+    for name, protocol, host, policy, rules in cases:
+        results[name] = routing_probe(
+            binary, "mixed-port", protocol, policy, [*rules, "MATCH,DIRECT"], host, hosts
+        )
+    for name, host in (
+        ("hosts-exact-priority", "inner.edge.test"),
+        ("hosts-dot-wildcard", "deep.outer.edge.test"),
+        ("hosts-plus-apex", "edge.test"),
+    ):
+        results[name] = routing_probe(
+            binary, "mixed-port", "socks5", "DIRECT",
+            ["IP-CIDR,127.0.0.2/32,DIRECT,no-resolve", "MATCH,REJECT"],
+            host, hosts, origin_ip="127.0.0.2"
+        )
+    results["ipv6-connect"] = routing_probe(
+        binary, "mixed-port", "1.1", "DIRECT", ["MATCH,DIRECT"], "::1", origin_ip="::1"
+    )
+    results["cidr6-literal"] = routing_probe(
+        binary, "mixed-port", "socks5", "REJECT",
+        ["IP-CIDR6,::1/128,REJECT,no-resolve", "MATCH,DIRECT"], "::1", origin_ip="::1"
+    )
+    return results
+
+
+def exercise_dns_routing(binary):
+    with dns_upstream() as upstream:
+        dns = "dns:\n  enable: true\n  use-system-hosts: false\n" + upstream_config(upstream)
+        return {
+            "dns-dial": routing_probe(
+                binary, "mixed-port", "1.1", "DIRECT", ["MATCH,DIRECT"], "dial.test", dns
+            ),
+            "dns-cidr": routing_probe(
+                binary, "mixed-port", "socks5", "REJECT",
+                ["IP-CIDR,127.0.0.0/8,REJECT", "MATCH,DIRECT"], "resolve-rule.test", dns,
+            ),
+            "dns-cidr-no-resolve": routing_probe(
+                binary, "mixed-port", "socks5", "REJECT",
+                ["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "MATCH,REJECT"], "no-resolve.test", dns,
+            ),
+            "dns-routing-queries": {
+                f"{protocol}/{name}/{qtype}": count
+                for (protocol, name, qtype), count in sorted(upstream.queries.items())
+            },
+        }
+
+
+def exercise_fake_ip_routing(binary):
+    settings = "  enhanced-mode: fake-ip\n  fake-ip-filter: []\n"
+    with dns_upstream() as upstream, dns_config(upstream, False, settings=settings) as (dns, port):
+        with echo_origin() as origin, echo_origin() as ready:
+            ready_port = ready.server_address[1]
+            target = origin.server_address[1]
+            rules = [f"DST-PORT,{ready_port},DIRECT", "DOMAIN,dial.test,DIRECT", "MATCH,REJECT"]
+            with running_proxy(binary, rules, "mixed-port", dns) as proxy:
+                wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
+                address = dns_query(port, "Dial.test.", "A")["answers"][0][-1]
+                observed = probe(proxy, address, target, "socks5", "DIRECT")
+                observed["origin-contacted"] = origin.contacted.is_set()
+    return {"dns-fake-ip-routing": observed}
+
+
+def exercise_redir_host(binary):
+    results = {}
+    hosts = f"hosts: {{'mapped.test': {LOOPBACK}}}\n"
+    with dns_upstream() as upstream:
+        for mode, expected in (("redir-host", "DIRECT"), ("normal", "REJECT")):
+            settings = f"  enhanced-mode: {mode}\n"
+            with dns_config(upstream, False, hosts, settings) as (dns, port):
+                with echo_origin() as origin, echo_origin() as ready:
+                    target = origin.server_address[1]
+                    ready_port = ready.server_address[1]
+                    rules = [
+                        f"DST-PORT,{ready_port},DIRECT", "DOMAIN,mapped.test,DIRECT", "MATCH,REJECT"
+                    ]
+                    with running_proxy(binary, rules, "mixed-port", dns) as proxy:
+                        wait_for_forwarding(proxy, "1.1", LOOPBACK, ready_port)
+                        answer = dns_query(port, "mapped.test.", "A")
+                        address = answer["answers"][0][-1]
+                        observed = probe(proxy, address, target, "1.1", expected)
+                        observed["origin-contacted"] = origin.contacted.is_set()
+                    results[f"dns-{mode}-routing"] = observed
+    return results
+
+
+def exercise(binary, mrs):
+    results = {
+        "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
+        "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
+        "config-invalid-yaml": check_config(binary, "mixed-port: [\n"),
+        "config-invalid-mode": check_config(binary, "mode: invalid-mode\n"),
+        "config-missing-policy": check_config(binary, "rules: [ 'MATCH,missing' ]\n"),
+        "config-invalid-cidr": check_config(binary, "rules: [ 'IP-CIDR,127.0.0.1/33,REJECT' ]\n"),
+        "config-hosts-alias-cycle": check_config(
+            binary, "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }\n"
+        ),
+    }
+    for listener, protocol, policy in (
+        ("mixed-port", "1.1", "DIRECT"),
+        ("mixed-port", "1.0", "DIRECT"),
+        ("mixed-port", "socks5", "DIRECT"),
+        ("mixed-port", "1.1", "REJECT"),
+        ("mixed-port", "socks5", "REJECT"),
+        ("port", "1.1", "DIRECT"),
+        ("socks-port", "socks5", "DIRECT"),
+    ):
+        rules = ["MATCH,DIRECT"]
+        if policy == "REJECT":
+            rules.insert(0, "DST-PORT,{target},REJECT")
+        results[f"{listener}/{protocol}/{policy}"] = routing_probe(
+            binary, listener, protocol, policy, rules
+        )
+    results.update(exercise_routing(binary))
+    with dns_upstream() as upstream:
+        results.update(exercise_dns(binary, upstream, running_service, check_config))
+    results.update(exercise_dns_routing(binary))
+    with dns_upstream() as upstream:
+        results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
+    results.update(exercise_fake_ip_routing(binary))
+    results.update(exercise_redir_host(binary))
+    results.update(exercise_udp(
+        binary, running_proxy, open_local, socks_request, socks_address
+    ))
+    results.update(exercise_controller(
+        binary, running_proxy, echo_origin, wait_for_forwarding, probe
+    ))
+    results.update(exercise_connections(
+        binary, running_proxy, open_local, socks_request, socks_address
+    ))
+    results.update(exercise_reload(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request
+    ))
+    results.update(exercise_rule_providers(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    ))
+    results.update(exercise_remote_providers(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    ))
+    results["provider-http-cancelled-reload"] = exercise_cancelled_reload(
+        binary, running_service, echo_origin, wait_for_forwarding, probe
+    )
+    results["provider-https-certificates"] = exercise_https_certificate_validation(
+        binary, running_service, echo_origin, wait_for_forwarding, probe
+    )
+    results.update(exercise_mrs(binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
+    return results
+
+
+def compare(expected, actual, label):
+    if expected != actual:
+        for name in sorted(expected.keys() | actual.keys()):
+            if expected.get(name) != actual.get(name):
+                print(f"{label} {name}\n  expected {expected.get(name)}\n  observed {actual.get(name)}")
+        raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare Oxidepath with a pinned mihomo release.")
+    parser.add_argument("--reference-archive", type=Path)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        reference = install_reference(args.reference_archive, Path(directory))
+        mrs = mrs_fixtures(reference, Path(directory))
+        observed = exercise(reference, mrs)
+        compare(observed, exercise(reference, mrs), "reference repeat")
+        if args.observe:
+            print(json.dumps(observed, ensure_ascii=False, indent=2))
+        else:
+            golden = json.loads((ROOT / "expected.json").read_text(encoding="utf-8"))
+            compare(golden, observed, "reference")
+        if args.candidate:
+            compare(observed, exercise(args.candidate.resolve(), mrs), "candidate")
+            print(f"Candidate matches reference on {len(observed)} scenarios.")
+        else:
+            print(f"Reference repeated consistently on {len(observed)} scenarios.")
+
+
+if __name__ == "__main__":
+    main()

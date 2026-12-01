@@ -1,0 +1,206 @@
+from contextlib import contextmanager
+import base64
+import hashlib
+import http.client
+import json
+import socket
+import struct
+import time
+from urllib.parse import urlencode
+
+from controller_cases import AUTH, LOOPBACK, SECRET, TIMEOUT, controller_proxy, request
+from udp_cases import udp_socket
+
+
+UP = b"measure\x00upload"
+DOWN = b"\xffdownload"
+
+
+def snapshot(port):
+    outcome = request(port, "/connections")
+    assert outcome["status"] == 200, outcome
+    return outcome["body"]
+
+
+def wait_snapshot(port, predicate):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        current = snapshot(port)
+        if predicate(current):
+            return current
+        time.sleep(0.02)
+    raise AssertionError(f"Connection snapshot didn't converge: {current}")
+
+
+@contextmanager
+def websocket(port, path, token=None, headers=None):
+    if token is not None:
+        path += ("&" if "?" in path else "?") + urlencode({"token": token})
+    with socket.create_connection((LOOPBACK, port), timeout=TIMEOUT) as client:
+        key = base64.b64encode(bytes(range(16))).decode("ascii")
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {LOOPBACK}:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        lines.extend(f"{name}: {value}" for name, value in (headers or {}).items())
+        client.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        with client.makefile("rb") as stream:
+            status = int(stream.readline().split()[1])
+            response_headers = {}
+            while (line := stream.readline()) not in (b"\r\n", b""):
+                name, value = line.decode().split(":", 1)
+                response_headers[name.lower()] = value.strip()
+            if status == 101:
+                guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                expected = base64.b64encode(hashlib.sha1((key + guid).encode()).digest()).decode()
+                assert response_headers["sec-websocket-accept"] == expected
+            yield status, stream
+
+
+def read_frame(stream):
+    first, length = stream.read(2)
+    assert first == 0x81 and length < 128
+    if length == 126:
+        length, = struct.unpack("!H", stream.read(2))
+    elif length == 127:
+        length, = struct.unpack("!Q", stream.read(8))
+    return json.loads(stream.read(length))
+
+
+def observe_entry(info, source, target, inbound):
+    metadata = info["metadata"]
+    return {
+        "network": metadata["network"],
+        "type": metadata["type"],
+        "sourceIP": metadata["sourceIP"],
+        "destinationIP": metadata["destinationIP"],
+        "host": metadata["host"],
+        "source-port-match": str(metadata["sourcePort"]) == str(source),
+        "destination-port-match": str(metadata["destinationPort"]) == str(target),
+        "inbound-port-match": str(metadata["inboundPort"]) == str(inbound),
+        "inboundName": metadata["inboundName"],
+        "remoteDestination": metadata["remoteDestination"],
+        "dnsMode": metadata["dnsMode"],
+        "sniffHost": metadata["sniffHost"],
+        "chains": info["chains"],
+        "providerChains": info["providerChains"],
+        "rule": info["rule"],
+        "rulePayload": info["rulePayload"],
+        "upload": info["upload"],
+        "download": info["download"],
+        "has-id": bool(info["id"]),
+        "has-start": bool(info["start"]),
+    }
+
+
+def exercise_connections(binary, running_proxy, open_local, socks_request, socks_address):
+    with socket.socket() as origin, udp_socket() as udp_origin:
+        origin.bind((LOOPBACK, 0))
+        origin.listen()
+        origin.settimeout(0.25)
+        target = origin.getsockname()[1]
+        udp_target = udp_origin.getsockname()[1]
+        with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (proxy, controller):
+            idle = snapshot(controller)
+            results = {
+                "connections-idle": idle,
+                "connections-rest-ignores-interval": request(controller, "/connections?interval=invalid"),
+            }
+            deadline = time.monotonic() + TIMEOUT
+            while True:
+                client = open_local(proxy)
+                try:
+                    with client.makefile("rb") as stream:
+                        handshake = socks_request(client, stream, 1, LOOPBACK, target, UP)
+                    assert handshake.get("header") == "05000001", handshake
+                    peer, _ = origin.accept()
+                    break
+                except TimeoutError:
+                    client.close()
+                    if time.monotonic() >= deadline:
+                        raise
+            with client, peer:
+                peer.settimeout(TIMEOUT)
+                with peer.makefile("rb") as stream:
+                    assert stream.read(len(UP)) == UP
+                peer.sendall(DOWN)
+                with client.makefile("rb") as stream:
+                    assert stream.read(len(DOWN)) == DOWN
+                active = wait_snapshot(controller, lambda state: state["connections"] and state["downloadTotal"] >= len(DOWN))
+                assert len(active["connections"]) == 1, active
+                info = active["connections"][0]
+                results["connections-tcp"] = observe_entry(info, client.getsockname()[1], target, proxy)
+                results["connections-total-tcp"] = {
+                    "upload": active["uploadTotal"], "download": active["downloadTotal"]
+                }
+                with websocket(controller, "/connections?interval=50", token=SECRET) as (status, stream):
+                    assert status == 101
+                    first = read_frame(stream)
+                    second = read_frame(stream)
+                    results["connections-websocket"] = {
+                        "status": status,
+                        "snapshot-identical": first == active,
+                        "repeats": second == first,
+                    }
+                with websocket(controller, "/connections", token="wrong", headers=AUTH) as (status, _):
+                    results["connections-websocket-bad-token"] = {"status": status}
+                with websocket(controller, "/connections", headers=AUTH) as (status, stream):
+                    results["connections-websocket-bearer"] = {
+                        "status": status, "snapshot-identical": read_frame(stream) == active,
+                    }
+                results["connections-delete-one"] = request(controller, f"/connections/{info['id']}", "DELETE")
+                results["connections-closed-tcp"] = {
+                    "client-eof": client.recv(1) == b"",
+                    "origin-eof": peer.recv(1) == b"",
+                    "empty": wait_snapshot(controller, lambda state: not state["connections"])["connections"] is None,
+                }
+                results["connections-delete-missing"] = request(controller, "/connections/missing", "DELETE")
+
+            with udp_socket() as udp_client:
+                address = socks_address(LOOPBACK, udp_target)
+                udp_client.sendto(b"\0\0\0" + address + UP, (LOOPBACK, proxy))
+                data, udp_peer = udp_origin.recvfrom(65535)
+                assert data == UP
+                udp_origin.sendto(DOWN, udp_peer)
+                assert udp_client.recv(65535) == b"\0\0\0" + address + DOWN
+                active = wait_snapshot(controller, lambda state: state["connections"] and state["downloadTotal"] >= 2 * len(DOWN))
+                assert len(active["connections"]) == 1, active
+                results["connections-udp"] = observe_entry(active["connections"][0], udp_client.getsockname()[1], udp_target, proxy)
+                results["connections-total-udp"] = {
+                    "upload": active["uploadTotal"], "download": active["downloadTotal"]
+                }
+                results["connections-delete-all"] = request(controller, "/connections", "DELETE")
+                final = wait_snapshot(controller, lambda state: not state["connections"])
+                udp_origin.sendto(DOWN, udp_peer)
+                try:
+                    udp_client.recv(65535)
+                    dropped = False
+                except TimeoutError:
+                    dropped = True
+                results["connections-closed-udp"] = {
+                    "empty": final["connections"] is None, "old-socket-closed": dropped,
+                }
+
+            connection = http.client.HTTPConnection(LOOPBACK, controller, timeout=TIMEOUT)
+            try:
+                connection.request("GET", "/traffic", headers=AUTH)
+                response = connection.getresponse()
+                traffic = json.loads(response.readline())
+                results["controller-traffic-http"] = {
+                    "status": response.status,
+                    "up-total": traffic["upTotal"],
+                    "down-total": traffic["downTotal"],
+                    "rates": isinstance(traffic["up"], int) and isinstance(traffic["down"], int),
+                }
+            finally:
+                connection.close()
+            with websocket(controller, "/traffic", token=SECRET) as (status, stream):
+                traffic = read_frame(stream)
+                results["controller-traffic-websocket"] = {
+                    "status": status, "up-total": traffic["upTotal"], "down-total": traffic["downTotal"],
+                }
+    return results
