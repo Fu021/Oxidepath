@@ -4,15 +4,15 @@
 
 ## 当前重点
 
-以原版 mihomo `v1.19.34` 为同机对照。本轮候选为 `2fdbf87`，main 基线为 `ea24479`。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。下文按 x86-64、ARM64 顺序列出各架构的汇总中位数。
+以原版 mihomo `v1.19.34` 为同机对照。仅含 UDP 优化的候选为 `bbadba3`，分支起点 `72c9be4` 为 main 基线。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。下文按 x86-64、ARM64 顺序列出各架构的汇总中位数。
 
-1. **4 KiB 顺序回显**。连续两轮四机对照落后于原版。最新一轮为 533 对 629 Mbit/s、446 对 488 Mbit/s，分别低 15.4% 和 8.6%。
-2. **高负载 UDP**。目标每秒 4 万包时，候选丢包率为 11.92% 和 5.55%，原版为 2.47% 和 0.56%。候选的实际发流分别高 4.1% 和 8.2%，后续按相同实际包速率比较丢包、P95 延迟和代理 CPU。
-3. **建连尾延迟**。单客户端建连加 1 字节回显的 P99 已比原版低约 20%。meow-rs 在其环境报告低 29%，值得用同一环境和负载复核。
+1. **UDP 3 万包档**。三方实际发流相差不到 1%，丢包率中位数均为 0%。候选 CPU 为 0.53 / 0.72 核，比原版低 46% / 34%，比 main 低 6% / 8%。回显 P95 比原版低 39% / 75%。
+2. **UDP 4 万包档**。候选丢包率为 9.09% / 1.26%，main 为 11.29% / 1.79%，原版为 3.41% / 0.05%。实际发流为候选 371 / 352、main 375 / 350、原版 363 / 331 Mbit/s。三方各有漏发，仍需在相同实际包速率下复核丢包和尾延迟。
+3. **4 KiB 顺序回显**。候选 601 / 461 Mbit/s，原版 555 / 496 Mbit/s。x86-64 在不同批次有领先和落后，ARM64 这三轮持续落后约 5%–7%。直接轮询套接字就绪的方案已撤回。
 
-本轮 64 并发建连速率比原版高 15%–17%，单位 CPU 开销低 44%–54%。256 连接快照 P99 由 main 的 3.55 / 3.27 毫秒降至 0.97 / 0.90 毫秒。TCP 空闲 RSS 低于原版 78%–81%。包体积列为观察指标，剥离后的二进制和 gzip 均随每轮结果归档。
+64 并发建连速率比原版高 17%–18%，单位 CPU 开销低 45%–53%。单客户端建连 P99 比原版低 18%–22%，TCP 空闲 RSS 低 77%–80%。包体积继续随报告归档。
 
-[TCP](../benchmarks/results/actions-46688199732/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46688199732/dns-udp.png) · [CPU](../benchmarks/results/actions-46688199732/cpu.png) · [内存与体积](../benchmarks/results/actions-46688199732/memory-size.png)
+[TCP](../benchmarks/results/actions-46708356104/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46708356104/dns-udp.png) · [UDP 负载阶梯](../benchmarks/results/actions-46708356104/udp-load.png) · [CPU](../benchmarks/results/actions-46708356104/cpu.png) · [内存与体积](../benchmarks/results/actions-46708356104/memory-size.png)
 
 ## 复跑
 
@@ -49,7 +49,8 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 | [缓存快照](../benchmarks/results/actions-46686419873/) | `753f83f` 缓存静态快照字段、减少 UUID 分配，持有连接改绑 `127.0.0.2`。四台各完成 252 项，原版在两台合计发生 235 次并发建连失败。 |
 | [精简计量](../benchmarks/results/actions-46688199732/) | `2fdbf87` 用累计量差值更新每秒速率，去掉转发时重复的全局原子累加。四台各完成 252 项，建连、TCP 流及 DNS 均通过。 |
 | [TCP 就绪通知](../benchmarks/results/actions-46704135206/) | `f680e5e` 直接轮询就绪状态。四台各完成 252 项，4 KiB 吞吐相对 main 无稳定改善，后续撤回。1 台的三方 DNS 共记录 1,978 次错误，1 台原版并发建连失败 46 次。 |
-| [UDP 缓存与阶梯](../benchmarks/results/actions-46705212500/) | `59ac892` 复用回包缓冲并缓存目的地址，另增加 2 万和 3 万包负载档；含上述已撤回的 TCP 试验。四台各完成 300 项，1 台原版并发建连失败 16 次。3 万包档候选的 CPU 比 main 低约 6% / 8%，比原版低约 48% / 32%；4 万包档 ARM64 发流不足，不能按目标速率作等负载比较。 |
+| [UDP 缓存与阶梯](../benchmarks/results/actions-46705212500/) | `59ac892` 在 TCP 试验之上复用 UDP 回包缓冲、缓存目的地址，并增加 2 万和 3 万包负载档。四台各完成 300 项，1 台原版并发建连失败 16 次。3 万包档候选的 CPU 比 main 低约 6% / 8%，比原版低约 48% / 32%。4 万包档 ARM64 实际发流在 335–354 Mbit/s。 |
+| [仅 UDP 优化](../benchmarks/results/actions-46708356104/) | `bbadba3` 撤回 TCP 试验后复测，四台各完成 300 项。原版在两台共发生 131 次并发建连失败。[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46708356057) 的 ARM64 首跑遇到回环控制端口占用，重跑通过。 |
 
 早期本机试验的参数和逐轮数据也可直接查看。
 
@@ -64,11 +65,11 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 
 定长回显、建连和 DNS 参考 meow-rs 的负载设计。其 README 在 Apple M4 Pro、macOS 27.0.1 上测量 meow-rs `v0.21.2` 和 mihomo `v1.19.31`，12 项发布值取三轮中位数。后续在 Apple M4 上使用修正后的压测端复测，4 KiB 顺序回显比该环境的原版 mihomo 快 16.4%。[上游 README](https://github.com/meow-rs/meow-rs#benchmarks) · [上游复测](https://github.com/meow-rs/meow-rs/blob/main/docs/benchmarks/tcp-throughput-746.md)
 
-归一化图按平台分组，每组以自己的原版 mihomo 为 100。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46688199732/meow-reference.png)
+归一化图按平台分组，每组以自己的原版 mihomo 为 100。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46708356104/meow-reference.png)
 
 使用 Matplotlib 和简体中文字体复绘当前批次的图表及 meow-rs 对照。
 
 ```sh
-python3 benchmarks/plot.py benchmarks/results/actions-46688199732 \
+python3 benchmarks/plot.py benchmarks/results/actions-46708356104 \
   --meow-reference benchmarks/results/meow-rs-readme.json
 ```
