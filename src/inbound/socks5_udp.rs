@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    outbound::{Entry, Policy, Socks5Association, Stream},
+    outbound::{Entry, Policy, Socks5Association, Stream, TrojanAssociation},
     runtime::{Runtime, Snapshot},
     tunnel::{
         Network, Route, Target, dial_endpoint, route_target,
@@ -200,6 +200,15 @@ async fn association_closed(control: Option<&mut Stream>) {
     while let Ok(1..) = control.read(&mut buffer).await {}
 }
 
+async fn receive_trojan(
+    association: Option<&mut TrojanAssociation>,
+) -> io::Result<(SocketAddr, Vec<u8>)> {
+    match association {
+        Some(association) => association.receive().await,
+        None => future::pending().await,
+    }
+}
+
 async fn send_direct(
     socket: &mut Option<UdpSocket>,
     address: SocketAddr,
@@ -261,6 +270,7 @@ async fn run_session(
     let mut ipv4 = None;
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
+    let mut trojan: Option<TrojanAssociation> = None;
     let mut first = true;
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
@@ -290,7 +300,9 @@ async fn run_session(
                         Duration::from_secs(10),
                         route_target(target, inbound.route_source(peer, Network::Udp), config, resolver, Network::Udp),
                     ).await else { break };
-                    if matches!(&selection.policy, Policy::Proxy(proxy) if matches!(proxy.as_ref(), Entry::Http(_))) {
+                    if matches!(&selection.policy, Policy::Proxy(proxy) if
+                        matches!(proxy.as_ref(), Entry::Http(_))
+                            || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)) {
                         break;
                     }
                     target = routed;
@@ -311,7 +323,7 @@ async fn run_session(
                         Err(_) => continue,
                     }
                 }
-                let address = if let (Some(Destination::Ip(ip)), None) = (cached, &association) {
+                let address = if let (Some(Destination::Ip(ip)), None, None) = (cached, &association, &trojan) {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
                     }
@@ -358,9 +370,31 @@ async fn run_session(
                     association = Some(opened);
                     proxy_buffer.resize(MAX_PACKET, 0);
                 }
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::Trojan(proxy) = entry.as_ref()
+                {
+                    let open = async {
+                        let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                        proxy.associate(stream, address).await
+                    };
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    trojan = Some(opened);
+                }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
                     if association.socket.send(&encoded).await.is_err() {
+                        break;
+                    }
+                } else if let Some(association) = &mut trojan {
+                    let sent = timeout_at(expires, association.send(address, &packet.payload));
+                    let result = tokio::select! {
+                        _ = cancelled(&mut guard) => break,
+                        result = sent => result,
+                    };
+                    if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
                 } else {
@@ -376,6 +410,7 @@ async fn run_session(
                         Policy::Proxy(entry) => match entry.as_ref() {
                             Entry::Socks5(proxy) => proxy.server.host.clone(),
                             Entry::Http(proxy) => proxy.server.host.clone(),
+                            Entry::Trojan(proxy) => proxy.server.host.clone(),
                         },
                         _ => String::new(),
                     };
@@ -421,6 +456,11 @@ async fn run_session(
                 let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
                 let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
                 send_reply(&listener, peer, source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive_trojan(trojan.as_mut()) => {
+                let Ok((source, payload)) = result else { break };
+                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }

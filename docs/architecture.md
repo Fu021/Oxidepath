@@ -25,7 +25,8 @@ Oxidepath/
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
-│   │   └── tls.rs               上游 TLS、证书校验与客户端证书
+│   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
+│   │   └── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
@@ -42,13 +43,16 @@ Oxidepath/
 │       ├── mod.rs               DNS 监听、缓存及 fake-IP
 │       ├── domain.rs            域名模式校验与大小写归一化
 │       ├── hosts.rs             静态 hosts、别名和域名集合
-│       ├── upstream.rs          UDP/TCP/DoT 上游转发与引导解析
+│       ├── upstream.rs          DNS 上游转发与引导解析
 │       └── upstream/
+│           ├── fallback.rs      DNS 回退配置及响应过滤
 │           ├── http.rs          HTTP(S) DNS 查询与响应校验
-│           └── policy.rs        按域名匹配 DNS 上游策略
+│           └── policy.rs        按域名和规则集匹配 DNS 上游策略
 ├── compat/
 │   ├── run.py                   固定版二进制黑盒差分
+│   ├── dns_fallback_cases.py    DNS 回退过滤、超时和拨号差分
 │   ├── dns_policy_cases.py      DNS 域名策略和配置边界差分
+│   ├── dns_rule_set_cases.py     DNS 规则集策略与刷新差分
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分
 │   ├── dot_cases.py             DoT 上游、引导解析和证书差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
@@ -59,6 +63,7 @@ Oxidepath/
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── policy_cases.py          保留策略、代理组切换和 UDP 差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
+│   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比

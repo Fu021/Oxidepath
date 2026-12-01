@@ -78,6 +78,7 @@ impl Socks5 {
                         fingerprint: &options.fingerprint,
                         certificate: &options.certificate,
                         private_key: &options.private_key,
+                        alpn: None,
                     },
                 )
             })

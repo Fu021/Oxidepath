@@ -120,6 +120,26 @@ rules:
 
 `headers` 可覆盖同名请求头。同时填写 `username` 和 `password` 时，内核生成 `Proxy-Authorization: Basic ...`。规则模式中的 UDP 跳过 HTTP 出站并继续匹配。全局模式选中 HTTP 出站时，内核丢弃新的 UDP 会话。
 
+## 配置 Trojan 出站
+
+```yaml
+proxies:
+  - name: trojan-relay
+    type: trojan
+    server: proxy.example
+    port: 443
+    password: your-password
+    sni: proxy.example
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,trojan-relay
+  - MATCH,DIRECT
+```
+
+Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验使用系统信任库。可配置 `name-cert-verify`、`fingerprint`、客户端证书和私钥，以及 `alpn`，默认提供 `h2` 和 `http/1.1`。`udp` 默认关闭，设置为 `true` 后每个 UDP 会话会在一个 TLS 连接内收发数据报。
+
+当前出站支持默认的 TCP 传输。WebSocket、gRPC、Reality 和其他传输扩展待实现。
+
 ## 选择出站代理
 
 保留 SOCKS5 示例中定义 `socks-relay` 的 `proxies`，新增下方的 `proxy-groups`，并替换 `rules`。`select` 组可包含内置策略、已配置的出站和其他 `select` 组。
@@ -207,15 +227,42 @@ DoT 上游使用 `tls://`，默认端口为 `853`。DoH 上游填写带路径的
 
 域名上游通过 `dns.default-nameserver` 解析。该字段接受以 IP 为地址的 UDP、TCP、DoT 或 HTTP(S) 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
-在 `dns.nameserver-policy` 中可为指定域名选择上游，值可以是单个地址或地址列表。`*.example.com` 匹配一层子域名，`+.example.com` 匹配 `example.com` 及其各层子域名。多个域名可用逗号连接，逗号两侧省略空格。未匹配到策略或匹配到空列表时使用 `dns.nameserver`。如果多条配置覆盖同一个匹配项，使用后写的值。
+在 `dns.nameserver-policy` 中可为指定域名选择上游，值可以是单个地址或地址列表。`*.example.com` 匹配一层子域名，`+.example.com` 匹配 `example.com` 及其各层子域名。多个域名可用逗号连接，逗号两侧省略空格。
+
+使用 `rule-set:名称` 引用已配置的域名规则集或 classical 规则集中的域名条件，也可用 `rule-set:名称一,名称二` 引用多个规则集。以域名开头的列表也可以混写，例如 `example.com,rule-set:Internal`。文件和远程规则集刷新后，未缓存的查询使用更新后的内容。
+
+策略按配置顺序分组查找。连续的域名映射构成一组，组内优先使用更具体的匹配，重复写入的匹配项采用后写的值。每个规则集单独成组。匹配到空地址列表时继续查找下一组，所有组都未提供上游时使用 `dns.nameserver`。
 
 ```yaml
+rule-providers:
+  Internal:
+    type: inline
+    behavior: domain
+    payload: ['+.internal.example']
+
 dns:
   enable: true
   nameserver: ['udp://192.0.2.53:53']
   nameserver-policy:
     '+.example.com': 'tcp://192.0.2.54:53'
     'www.example.com,api.example.com': ['tls://192.0.2.55:853']
+    'rule-set:Internal': 'udp://192.0.2.56:53'
+```
+
+`dns.fallback` 可配置回退上游。当 `nameserver-policy` 提供了上游时，优先使用该策略。对 IN 类的 A、AAAA 和 CNAME 查询，命中 `fallback-filter.domain` 的域名直接查询回退上游。其他域名先判断主上游响应。如果主上游失败、响应没有 IP，或任一 IP 落入 `fallback-filter.ipcidr`，就采用回退结果。
+
+回退默认与主上游并发查询，主上游响应可用时立即返回。设置 `fallback-lazy-query: true` 可等到主上游结果需要回退时再发起查询。启用回退时须设置 `fallback-filter.geoip: false`，GeoIP 和 GeoSite 过滤待实现。
+
+```yaml
+dns:
+  enable: true
+  nameserver: ['udp://192.0.2.53:53']
+  fallback: ['https://backup.example/dns-query']
+  fallback-filter:
+    geoip: false
+    domain: ['+.internal.example']
+    ipcidr: ['203.0.113.0/24', '2001:db8:1::/48']
+  fallback-lazy-query: true
 ```
 
 ## 启用控制器

@@ -279,6 +279,21 @@ impl RuleProvider {
         Arc::clone(&self.state.read().unwrap().rules)
     }
 
+    pub(crate) fn supports_domain_matching(&self) -> bool {
+        !matches!(self.behavior, Behavior::Ipcidr)
+    }
+
+    pub(crate) fn matches_domain(&self, host: &str) -> bool {
+        match &*self.rules() {
+            Rules::Domain(domains) => domains.contains(host),
+            Rules::MrsDomain(domains) => domains.contains(host),
+            Rules::Classical(conditions) => conditions
+                .iter()
+                .any(|condition| condition.matches_domain(host)),
+            Rules::Ipcidr(_) => false,
+        }
+    }
+
     pub fn view(&self, name: &str) -> Value {
         let state = self.state.read().unwrap();
         let (format, vehicle) = match &self.source {

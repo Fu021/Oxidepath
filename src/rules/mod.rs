@@ -145,15 +145,9 @@ impl Condition {
                         flow.port
                     }
             }
-            Self::Domain(expected) => flow.host == expected,
-            Self::DomainSuffix(suffix) => {
-                flow.host == suffix
-                    || flow
-                        .host
-                        .strip_suffix(suffix)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
+            Self::Domain(_) | Self::DomainSuffix(_) | Self::DomainKeyword(_) => {
+                self.matches_domain(flow.host)
             }
-            Self::DomainKeyword(keyword) => flow.host.contains(keyword),
             Self::InboundName { names, .. } => names.iter().any(|name| name == flow.source.name),
             Self::IpCidr {
                 network,
@@ -166,6 +160,20 @@ impl Condition {
                 flow.address(*source ^ swap)
                     .is_some_and(|ip| network.contains(&ip))
             }
+        }
+    }
+
+    fn matches_domain(&self, host: &str) -> bool {
+        match self {
+            Self::Domain(expected) => host == expected,
+            Self::DomainSuffix(suffix) => {
+                host == suffix
+                    || host
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }
+            Self::DomainKeyword(keyword) => host.contains(keyword),
+            _ => false,
         }
     }
 }

@@ -55,6 +55,7 @@ pub(crate) async fn dial(
         Policy::Proxy(proxy) => match proxy.as_ref() {
             Entry::Socks5(proxy) => &proxy.server,
             Entry::Http(proxy) => &proxy.server,
+            Entry::Trojan(proxy) => &proxy.server,
         },
         _ => &route.target,
     };
@@ -66,6 +67,7 @@ pub(crate) async fn dial(
             Entry::Http(proxy) => {
                 Either::Right(Box::new(proxy.connect(stream, &route.target).await?))
             }
+            Entry::Trojan(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
         },
         _ => Either::Left(Either::Left(stream)),
     };

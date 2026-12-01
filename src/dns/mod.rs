@@ -29,9 +29,9 @@ pub(crate) mod domain;
 pub(crate) mod hosts;
 mod upstream;
 
-use crate::config::Config;
+use crate::{config::Config, rules::provider::RuleProvider};
 use hosts::{DomainSet, HostValue, Hosts};
-use upstream::{RawPolicy, Upstreams};
+use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
@@ -68,6 +68,9 @@ pub struct RawDnsConfig {
     nameserver: Vec<String>,
     default_nameserver: Vec<String>,
     nameserver_policy: Option<RawPolicy>,
+    fallback: Vec<String>,
+    fallback_filter: RawFallbackFilter,
+    fallback_lazy_query: bool,
     cache_max_size: NonZeroUsize,
     fake_ip_range: String,
     fake_ip_range6: String,
@@ -91,6 +94,9 @@ impl Default for RawDnsConfig {
                 .map(str::to_owned)
                 .collect(),
             nameserver_policy: None,
+            fallback: Vec::new(),
+            fallback_filter: RawFallbackFilter::default(),
+            fallback_lazy_query: false,
             cache_max_size: NonZeroUsize::new(4096).unwrap(),
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
@@ -127,7 +133,11 @@ struct FakeIpConfig {
 }
 
 impl RawDnsConfig {
-    pub fn parse(self, ipv6: bool) -> Result<Option<DnsConfig>, Box<dyn Error>> {
+    pub fn parse(
+        mut self,
+        ipv6: bool,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Result<Option<DnsConfig>, Box<dyn Error>> {
         if !self.enable {
             return Ok(None);
         }
@@ -143,14 +153,7 @@ impl RawDnsConfig {
             }
             (address.port() != 0).then_some(address)
         };
-        let upstreams = Upstreams::parse(
-            &self.nameserver,
-            &self.default_nameserver,
-            self.nameserver_policy.unwrap_or_default(),
-            listen,
-            ipv6,
-            self.cache_max_size,
-        )?;
+        let upstreams = Upstreams::parse(&mut self, providers, listen, ipv6)?;
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;
@@ -454,16 +457,27 @@ impl Resolver {
         }
     }
 
-    pub async fn lookup(&self, host: &str, config: &DnsConfig, ipv6: bool) -> Vec<IpAddr> {
+    pub async fn lookup(
+        &self,
+        host: &str,
+        config: &DnsConfig,
+        providers: &HashMap<String, RuleProvider>,
+        ipv6: bool,
+    ) -> Vec<IpAddr> {
         lookup_addresses(host, ipv6, |request| async move {
-            self.forward(&request, config).await
+            self.forward(&request, config, providers).await
         })
         .await
     }
 
-    async fn forward(&self, request: &Message, config: &DnsConfig) -> Option<Message> {
+    async fn forward(
+        &self,
+        request: &Message,
+        config: &DnsConfig,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<Message> {
         self.cache
-            .query(request, config.upstreams.query(request))
+            .query(request, config.upstreams.query(request, providers))
             .await
     }
 
@@ -478,7 +492,8 @@ impl Resolver {
         } else if request.queries.len() != 1 {
             empty_response(&request, ResponseCode::FormErr)
         } else {
-            self.answer(&request, dns, &config.hosts).await
+            self.answer(&request, dns, &config.hosts, &config.rule_providers)
+                .await
         };
         set_request_metadata(&request, &mut response);
         if let Some(edns) = &request.edns
@@ -502,7 +517,13 @@ impl Resolver {
         Some(payload)
     }
 
-    async fn answer(&self, request: &Message, config: &DnsConfig, hosts: &Hosts) -> Message {
+    async fn answer(
+        &self,
+        request: &Message,
+        config: &DnsConfig,
+        hosts: &Hosts,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Message {
         let question = &request.queries[0];
         let name = question.name.to_ascii();
         let mut rewritten = None;
@@ -606,7 +627,7 @@ impl Resolver {
             response
         } else if !config.ipv6 && question.query_type == RecordType::AAAA {
             empty_response(request, ResponseCode::NoError)
-        } else if let Some(response) = self.forward(effective, config).await {
+        } else if let Some(response) = self.forward(effective, config, providers).await {
             if effective_question.query_class == DNSClass::IN
                 && matches!(
                     effective_question.query_type,

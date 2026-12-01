@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, error::Error, fmt, net::SocketAddr, sync::Arc};
 
 use hickory_proto::rr::Name;
 use serde::{
@@ -7,7 +7,10 @@ use serde::{
 };
 
 use super::{Server, parse_servers};
-use crate::dns::hosts::DomainMap;
+use crate::{
+    dns::{domain::lower_simple, hosts::DomainMap},
+    rules::provider::RuleProvider,
+};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -43,17 +46,27 @@ impl<'de> Deserialize<'de> for RawPolicy {
     }
 }
 
-pub(super) struct Policy(DomainMap<Arc<[Server]>>);
+pub(super) struct Policy(Vec<Selector>);
+
+enum Selector {
+    Domains(DomainMap<Arc<[Server]>>),
+    RuleSet {
+        name: String,
+        servers: Arc<[Server]>,
+    },
+}
 
 impl RawPolicy {
     pub(super) fn compile(
         self,
         listen: Option<SocketAddr>,
+        providers: &HashMap<String, RuleProvider>,
     ) -> Result<Option<Policy>, Box<dyn Error>> {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let mut domains = DomainMap::default();
+        let mut selectors = Vec::new();
+        let mut domains = None;
         for (patterns, addresses) in self.0 {
             let addresses = match &addresses {
                 Addresses::Single(address) => std::slice::from_ref(address),
@@ -61,30 +74,72 @@ impl RawPolicy {
             };
             let servers: Arc<[Server]> =
                 parse_servers(addresses, listen, "nameserver-policy")?.into();
-            for pattern in patterns.split(',') {
-                let normalized = pattern.to_ascii_lowercase();
-                if normalized.starts_with("rule-set:") || normalized.starts_with("geosite:") {
+            let rule_set_list = patterns
+                .split_once(':')
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))
+                .map(|(_, names)| names);
+            for pattern in rule_set_list.unwrap_or(&patterns).split(',') {
+                let rule_set = if rule_set_list.is_some() {
+                    Some(pattern)
+                } else {
+                    pattern.strip_prefix("rule-set:")
+                };
+                if let Some(name) = rule_set {
+                    if let Some(domains) = domains.take() {
+                        selectors.push(Selector::Domains(domains));
+                    }
+                    let provider = providers.get(name).ok_or_else(|| {
+                        format!("DNS nameserver policy references unknown rule set {name:?}")
+                    })?;
+                    if !provider.supports_domain_matching() {
+                        return Err(format!("DNS nameserver policy requires a domain or classical rule set: {name:?}").into());
+                    }
+                    selectors.push(Selector::RuleSet {
+                        name: name.to_owned(),
+                        servers: Arc::clone(&servers),
+                    });
+                    continue;
+                }
+                if pattern
+                    .get(.."geosite:".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("geosite:"))
+                {
                     return Err(
                         format!("unsupported DNS nameserver policy selector {pattern:?}").into(),
                     );
                 }
                 domains
+                    .get_or_insert_with(DomainMap::default)
                     .insert(pattern, Arc::clone(&servers))
                     .map_err(|error| {
                         format!("invalid DNS nameserver policy pattern {pattern:?}: {error}")
                     })?;
             }
         }
-        Ok(Some(Policy(domains)))
+        selectors.extend(domains.map(Selector::Domains));
+        Ok(Some(Policy(selectors)))
     }
 }
 
 impl Policy {
-    pub(super) fn servers(&self, name: &Name) -> Option<&[Server]> {
-        let domain = name.to_ascii();
-        self.0
-            .find(domain.trim_end_matches('.'))
-            .filter(|servers| !servers.is_empty())
-            .map(AsRef::as_ref)
+    pub(super) fn servers(
+        &self,
+        name: &Name,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<&[Server]> {
+        let name = name.to_ascii();
+        let domain = name.trim_end_matches('.');
+        let mut normalized = None;
+        self.0.iter().find_map(|selector| match selector {
+            Selector::Domains(domains) => domains
+                .find(domain)
+                .filter(|servers| !servers.is_empty())
+                .map(AsRef::as_ref),
+            Selector::RuleSet { name, servers } => (!servers.is_empty()
+                && providers
+                    .get(name)?
+                    .matches_domain(normalized.get_or_insert_with(|| lower_simple(domain))))
+            .then_some(servers.as_ref()),
+        })
     }
 }

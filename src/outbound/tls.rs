@@ -63,6 +63,7 @@ pub(super) struct Options<'a> {
     pub fingerprint: &'a str,
     pub certificate: &'a str,
     pub private_key: &'a str,
+    pub alpn: Option<&'a [String]>,
 }
 
 pub(super) struct Client {
@@ -96,7 +97,7 @@ impl Client {
             .map_err(invalid)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier));
-        let config = match (options.certificate, options.private_key) {
+        let mut config = match (options.certificate, options.private_key) {
             ("", "") => builder.with_no_client_auth(),
             ("", _) | (_, "") => {
                 return Err(invalid(
@@ -113,6 +114,12 @@ impl Client {
                 builder.with_client_auth_cert(chain, key).map_err(invalid)?
             }
         };
+        if let Some(protocols) = options.alpn {
+            config.alpn_protocols = protocols
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect();
+        }
         Ok(Self {
             connector: TlsConnector::from(Arc::new(config)),
             server_name,

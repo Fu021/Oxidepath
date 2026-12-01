@@ -16,7 +16,9 @@ import time
 
 from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
+from dns_fallback_cases import exercise_dns_fallback
 from dns_policy_cases import exercise_dns_policy
+from dns_rule_set_cases import exercise_dns_rule_sets
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
 from doh_cases import exercise_doh
@@ -32,6 +34,7 @@ from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
+from trojan_cases import exercise_trojan
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
@@ -472,6 +475,8 @@ def exercise(binary, mrs):
     results.update(exercise_dot(binary, running_service, check_config))
     results.update(exercise_doh(binary, running_service, check_config))
     results.update(exercise_dns_policy(binary, running_service, check_config))
+    results.update(exercise_dns_rule_sets(binary, mrs, running_service, check_config))
+    results.update(exercise_dns_fallback(binary, running_service, check_config, routing_probe))
     results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
     results.update(exercise_dns_routing(binary))
     with dns_upstream() as upstream:
@@ -532,6 +537,9 @@ def exercise(binary, mrs):
     ))
     results.update(exercise_http_outbound_tls(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config,
+    ))
+    results.update(exercise_trojan(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
     results.update(exercise_proxy_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
