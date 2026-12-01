@@ -16,6 +16,7 @@ import time
 
 from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
+from dns_fallback_cases import exercise_dns_fallback
 from dns_policy_cases import exercise_dns_policy
 from dns_rule_set_cases import exercise_dns_rule_sets
 from controller_cases import exercise_controller
@@ -474,6 +475,7 @@ def exercise(binary, mrs):
     results.update(exercise_doh(binary, running_service, check_config))
     results.update(exercise_dns_policy(binary, running_service, check_config))
     results.update(exercise_dns_rule_sets(binary, mrs, running_service, check_config))
+    results.update(exercise_dns_fallback(binary, running_service, check_config, routing_probe))
     results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
     results.update(exercise_dns_routing(binary))
     with dns_upstream() as upstream:

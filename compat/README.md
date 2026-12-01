@@ -19,7 +19,7 @@
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留 | 测速和健康检查、`url-test`、`fallback`、`load-balance`、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，SOCKS5/HTTP 节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留 | 其他出站协议和订阅格式、通过规则或指定代理下载、健康检查、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
-| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、按出站区分的 DNS 与回退、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
+| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
 | UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 透明 UDP 入站、超时边界、生命周期与高负载测试 |
 | 控制器与存储 | 本机 REST、Bearer 与 WebSocket 令牌认证、运行配置与规则统计、出站及代理组列表、代理组切换和重载/重启后恢复、代理订阅列表和刷新、TCP/UDP 连接链和流量统计、连接关闭、`/connections` 和 `/traffic` 订阅、内联和文件配置重载、更新 TCP 认证凭据、强制更换端口和绑定地址、保持已有 TCP 流、切换 DNS 上游并保留 fake IP | 完整配置和代理列表、CORS、日志和内存订阅、更多元数据和速率统计、端口交换和监听类型切换边界、fake-IP 持久化及 mihomo 缓存迁移 |
 | 协议与平台 | 已固定 Linux x86-64 和 AArch64 行为基准 | 其他出站协议及传输互通、TUN、透明代理、各平台构建及生命周期 |
@@ -27,6 +27,8 @@
 测试检查退出码、握手响应、端到端载荷和目的端是否收到连接。SOCKS5 测试比较握手返回的绑定端口与配置的监听端口。由于 mihomo 可能在内部转发就绪前开始监听，测试用一次实际转发确认服务就绪。DNS 测试服务器记录每次上游查询的协议、名称和类型，并检查响应标志、ID、记录、TTL，以及规则或缓存是否避免了上游查询。
 
 测试为子进程设置 `SKIP_SYSTEM_IPV6_CHECK=true`，使仅有 IPv6 回环地址的环境也能验证 fake-IPv6 分配。宿主机网卡地址对 mihomo 默认行为的影响属于待验证的平台差异。
+
+DNS 回退用例以不同地址响应区分主上游和回退上游，记录实际查询路径。覆盖策略优先、仅回退域名、IPv4 映射地址、CNAME、主上游静默和错误响应，以及通过回退解析发起的代理连接。启用回退需显式设置 `fallback-filter.geoip: false`。
 
 MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确域名、通配符、Unicode、IPv4 范围边界、IPv6、控制器列表、缓存字节一致性，以及更新无效时保留当前规则和缓存。
 

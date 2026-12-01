@@ -31,7 +31,7 @@ mod upstream;
 
 use crate::{config::Config, rules::provider::RuleProvider};
 use hosts::{DomainSet, HostValue, Hosts};
-use upstream::{RawPolicy, Upstreams};
+use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
@@ -68,6 +68,9 @@ pub struct RawDnsConfig {
     nameserver: Vec<String>,
     default_nameserver: Vec<String>,
     nameserver_policy: Option<RawPolicy>,
+    fallback: Vec<String>,
+    fallback_filter: RawFallbackFilter,
+    fallback_lazy_query: bool,
     cache_max_size: NonZeroUsize,
     fake_ip_range: String,
     fake_ip_range6: String,
@@ -91,6 +94,9 @@ impl Default for RawDnsConfig {
                 .map(str::to_owned)
                 .collect(),
             nameserver_policy: None,
+            fallback: Vec::new(),
+            fallback_filter: RawFallbackFilter::default(),
+            fallback_lazy_query: false,
             cache_max_size: NonZeroUsize::new(4096).unwrap(),
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
@@ -128,7 +134,7 @@ struct FakeIpConfig {
 
 impl RawDnsConfig {
     pub fn parse(
-        self,
+        mut self,
         ipv6: bool,
         providers: &HashMap<String, RuleProvider>,
     ) -> Result<Option<DnsConfig>, Box<dyn Error>> {
@@ -147,15 +153,7 @@ impl RawDnsConfig {
             }
             (address.port() != 0).then_some(address)
         };
-        let upstreams = Upstreams::parse(
-            &self.nameserver,
-            &self.default_nameserver,
-            self.nameserver_policy.unwrap_or_default(),
-            providers,
-            listen,
-            ipv6,
-            self.cache_max_size,
-        )?;
+        let upstreams = Upstreams::parse(&mut self, providers, listen, ipv6)?;
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;

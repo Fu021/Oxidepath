@@ -49,7 +49,7 @@ def read_name(packet, offset):
     return ".".join(labels) + ".", end if end is not None else offset + 1
 
 
-def upstream_response(packet, queries, protocol):
+def upstream_response(packet, queries, protocol, answers=FIXTURE):
     identifier, _, questions, _, _, _ = struct.unpack_from("!6H", packet)
     assert questions == 1
     name, offset = read_name(packet, 12)
@@ -58,7 +58,7 @@ def upstream_response(packet, queries, protocol):
     queries[(protocol, *key)] += 1
     if protocol == "udp" and name == "truncated.test.":
         return struct.pack("!6H", identifier, 0x8380, 1, 0, 0, 0) + packet[12:offset + 4]
-    answer = FIXTURE.get(key)
+    answer = answers.get(key)
     if answer:
         value, ttl = answer
         if qtype == 5:
@@ -76,21 +76,26 @@ def upstream_response(packet, queries, protocol):
 class UdpUpstream(socketserver.BaseRequestHandler):
     def handle(self):
         packet, transport = self.request
-        response = upstream_response(packet, self.server.queries, "udp")
-        transport.sendto(response, self.client_address)
+        response = self.server.respond(packet, self.server.queries, "udp")
+        if response is not None:
+            transport.sendto(response, self.client_address)
 
 
 class TcpUpstream(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(TIMEOUT)
-        while size := self.rfile.read(2):
-            length, = struct.unpack("!H", size)
-            response = upstream_response(self.rfile.read(length), self.server.queries, "tcp")
-            self.wfile.write(struct.pack("!H", len(response)) + response)
+        respond = getattr(self.server, "respond", upstream_response)
+        try:
+            while size := self.rfile.read(2):
+                length, = struct.unpack("!H", size)
+                response = respond(self.rfile.read(length), self.server.queries, "tcp")
+                self.wfile.write(struct.pack("!H", len(response)) + response)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 @contextmanager
-def dns_upstream():
+def dns_upstream(respond=upstream_response):
     for attempt in range(10):
         with socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpUpstream) as tcp:
             try:
@@ -102,6 +107,7 @@ def dns_upstream():
             with udp:
                 tcp.daemon_threads = True
                 udp.queries = tcp.queries = Counter()
+                udp.respond = tcp.respond = respond
                 threads = [
                     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
                     for server in (udp, tcp)
@@ -122,23 +128,23 @@ def upstream_config(upstream, transport="udp"):
     return f"  nameserver: ['{transport}://{LOOPBACK}:{upstream.server_address[1]}']\n"
 
 
-def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False):
+def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *, timeout=TIMEOUT):
     qtype = RECORD_TYPES[kind]
     packet = struct.pack("!6H", identifier, 0x0100, 1, 0, 0, int(edns))
     packet += wire_name(name) + struct.pack("!HH", qtype, 1)
     if edns:
         packet += b"\x00" + struct.pack("!HHIH", 41, 1500, 0x8000, 0)
     if protocol == "tcp":
-        with socket.create_connection((LOOPBACK, port), timeout=TIMEOUT) as client:
+        with socket.create_connection((LOOPBACK, port), timeout=timeout) as client:
             client.sendall(struct.pack("!H", len(packet)) + packet)
             with client.makefile("rb") as stream:
                 length, = struct.unpack("!H", stream.read(2))
                 response = stream.read(length)
     else:
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + timeout
         while True:
             with socket.socket(type=socket.SOCK_DGRAM) as client:
-                client.settimeout(TIMEOUT)
+                client.settimeout(timeout)
                 client.connect((LOOPBACK, port))
                 try:
                     client.send(packet)

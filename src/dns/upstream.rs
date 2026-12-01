@@ -7,21 +7,30 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::{
+    op::{Message, MessageType, ResponseCode},
+    rr::{DNSClass, RecordType},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use super::{DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, lookup_addresses, read_frame, write_frame};
+use super::{
+    DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, RawDnsConfig, lookup_addresses, read_frame,
+    write_frame,
+};
 use crate::{outbound::connect_origin, rules::provider::RuleProvider};
 
+mod fallback;
 mod http;
 mod policy;
 
+use fallback::Fallback;
+pub(super) use fallback::RawFallbackFilter;
 use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
@@ -122,6 +131,7 @@ pub(super) struct Upstreams {
     primary: Vec<Server>,
     bootstrap: Arc<Bootstrap>,
     policy: Option<Policy>,
+    fallback: Option<Fallback>,
 }
 
 struct Bootstrap {
@@ -149,26 +159,23 @@ impl BootstrapServer {
 
 impl Upstreams {
     pub(super) fn parse(
-        primary: &[String],
-        bootstrap: &[String],
-        policy: RawPolicy,
+        config: &mut RawDnsConfig,
         providers: &HashMap<String, RuleProvider>,
         listen: Option<SocketAddr>,
         ipv6: bool,
-        cache_size: NonZeroUsize,
     ) -> Result<Self, Box<dyn Error>> {
-        if primary.is_empty() {
+        if config.nameserver.is_empty() {
             return Err(
                 "dns.nameserver requires at least one explicit UDP, TCP, TLS, or HTTP(S) server"
                     .into(),
             );
         }
-        if bootstrap.is_empty() {
+        if config.default_nameserver.is_empty() {
             return Err("dns.default-nameserver requires at least one server".into());
         }
-        let servers = parse_servers(primary, listen, "nameserver")?;
+        let servers = parse_servers(&config.nameserver, listen, "nameserver")?;
         let mut bootstrap_servers = Vec::new();
-        for server in parse_servers(bootstrap, listen, "default-nameserver")? {
+        for server in parse_servers(&config.default_nameserver, listen, "default-nameserver")? {
             let server = match server {
                 Server::Numeric(server) => BootstrapServer::Numeric(server),
                 Server::Http(server) if server.address().is_some() => BootstrapServer::Http(server),
@@ -178,13 +185,18 @@ impl Upstreams {
         }
         Ok(Self {
             primary: servers,
-            policy: policy.compile(listen, providers)?,
+            policy: config
+                .nameserver_policy
+                .take()
+                .unwrap_or_default()
+                .compile(listen, providers)?,
+            fallback: Fallback::parse(config, listen)?,
             bootstrap: Arc::new(Bootstrap {
                 servers: bootstrap_servers,
                 listen,
                 ipv6,
                 cache: OnceLock::new(),
-                cache_size,
+                cache_size: config.cache_max_size,
             }),
         })
     }
@@ -194,11 +206,61 @@ impl Upstreams {
         request: &Message,
         providers: &HashMap<String, RuleProvider>,
     ) -> Option<Message> {
-        let servers = self
+        let question = &request.queries[0];
+        if let Some(servers) = self
             .policy
             .as_ref()
-            .and_then(|policy| policy.servers(&request.queries[0].name, providers))
-            .unwrap_or(&self.primary);
+            .and_then(|policy| policy.servers(&question.name, providers))
+        {
+            return self.exchange(servers, request).await;
+        }
+        if let Some(fallback) = &self.fallback
+            && question.query_class == DNSClass::IN
+            && matches!(
+                question.query_type,
+                RecordType::A | RecordType::AAAA | RecordType::CNAME
+            )
+        {
+            if fallback.matches_domain(&question.name) {
+                return self.exchange(&fallback.servers, request).await;
+            }
+            return self.exchange_with_fallback(fallback, request).await;
+        }
+        self.exchange(&self.primary, request).await
+    }
+
+    async fn exchange_with_fallback(
+        &self,
+        fallback: &Fallback,
+        request: &Message,
+    ) -> Option<Message> {
+        let deadline = Instant::now() + DNS_TIMEOUT;
+        let primary = self.exchange(&self.primary, request);
+        let backup = self.exchange(&fallback.servers, request);
+        tokio::pin!(primary, backup);
+        let (primary_response, backup_response) = if fallback.lazy_query {
+            (primary.await, None)
+        } else {
+            tokio::select! {
+                biased;
+                response = &mut backup => (primary.await, Some(response)),
+                response = &mut primary => (response, None),
+            }
+        };
+        if primary_response
+            .as_ref()
+            .is_some_and(|response| fallback.accepts_primary(response))
+        {
+            return primary_response;
+        }
+        match backup_response {
+            Some(response) => response,
+            None if Instant::now() < deadline => timeout_at(deadline, backup).await.ok().flatten(),
+            None => None,
+        }
+    }
+
+    async fn exchange(&self, servers: &[Server], request: &Message) -> Option<Message> {
         first_response(servers, request, |server, packet, request| {
             let bootstrap = Arc::clone(&self.bootstrap);
             async move { server.exchange(&bootstrap, &packet, &request).await }

@@ -44,10 +44,12 @@ Oxidepath/
 │       ├── hosts.rs             静态 hosts、别名和域名集合
 │       ├── upstream.rs          DNS 上游转发与引导解析
 │       └── upstream/
+│           ├── fallback.rs      DNS 回退配置及响应过滤
 │           ├── http.rs          HTTP(S) DNS 查询与响应校验
 │           └── policy.rs        按域名和规则集匹配 DNS 上游策略
 ├── compat/
 │   ├── run.py                   固定版二进制黑盒差分
+│   ├── dns_fallback_cases.py    DNS 回退过滤、超时和拨号差分
 │   ├── dns_policy_cases.py      DNS 域名策略和配置边界差分
 │   ├── dns_rule_set_cases.py     DNS 规则集策略与刷新差分
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分

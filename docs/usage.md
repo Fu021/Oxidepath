@@ -229,6 +229,22 @@ dns:
     'rule-set:Internal': 'udp://192.0.2.56:53'
 ```
 
+`dns.fallback` 可配置回退上游。当 `nameserver-policy` 提供了上游时，优先使用该策略。对 IN 类的 A、AAAA 和 CNAME 查询，命中 `fallback-filter.domain` 的域名直接查询回退上游。其他域名先判断主上游响应。如果主上游失败、响应没有 IP，或任一 IP 落入 `fallback-filter.ipcidr`，就采用回退结果。
+
+回退默认与主上游并发查询，主上游响应可用时立即返回。设置 `fallback-lazy-query: true` 可等到主上游结果需要回退时再发起查询。启用回退时须设置 `fallback-filter.geoip: false`，GeoIP 和 GeoSite 过滤待实现。
+
+```yaml
+dns:
+  enable: true
+  nameserver: ['udp://192.0.2.53:53']
+  fallback: ['https://backup.example/dns-query']
+  fallback-filter:
+    geoip: false
+    domain: ['+.internal.example']
+    ipcidr: ['203.0.113.0/24', '2001:db8:1::/48']
+  fallback-lazy-query: true
+```
+
 ## 启用控制器
 
 ```yaml
