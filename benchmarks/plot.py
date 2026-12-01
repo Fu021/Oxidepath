@@ -18,6 +18,7 @@ BINARIES = ("mihomo", "baseline", "oxidepath")
 LABELS = ("原版 mihomo", "main 基线", "当前版本")
 COLORS = ("#707887", "#3876c3", "#00866a")
 ARCHITECTURES = {"x86_64": "x86-64", "aarch64": "ARM64"}
+MEOW_COLOR = "#8157ae"
 GBIT = 1e-3
 MIB = 1 / 1024
 FILE_MIB = 1 / 2**20
@@ -66,6 +67,15 @@ FIGURES = {
 COUNTERS = (
     "failed_streams", "failed_connections", "errors", "timeouts",
     "send_errors", "invalid_replies", "missed_schedule",
+)
+MEOW_METRICS = (
+    ("tcp_64m", "tcp-64m", "goodput_mbps"),
+    ("tcp_1m", "tcp-1m", "goodput_mbps"),
+    ("tcp_4k", "tcp-4k", "goodput_mbps"),
+    ("connect_rate", "tcp-connection-rate", "connections_per_second"),
+    ("connect_p99", "tcp-connect", "rtt_p99_ms"),
+    ("idle_rss", "tcp", "idle_rss_kib"),
+    ("stripped_size", None, "stripped_bytes"),
 )
 
 
@@ -145,29 +155,30 @@ def collect(batch, scenario, key, scale):
     }, {architecture: len(reports) for architecture, reports in grouped.items()}
 
 
-def plot_panel(axis, batch, metric, font):
-    title, scenario, key, unit, scale, higher = metric
-    values, counts = collect(batch, scenario, key, scale)
+def plot_panel(axis, title, unit, higher, groups, font, reference=None):
     direction = "越高越好 ↑" if higher else "越低越好 ↓"
     axis.set_title(f"{title} · {direction}", loc="left", fontproperties=font, fontsize=12)
     axis.set_xlabel(unit, fontproperties=font, fontsize=9, color="#536175")
-    axis.set_yticks([1, 5], labels=[
-        f"{label}\n{counts.get(architecture, 0)} 台"
-        for architecture, label in ARCHITECTURES.items()
-    ], fontproperties=font, fontsize=9)
-    axis.set_ylim(6.7, -0.8)
-    axis.set_xlim(0, max((high for group in values.values() for _, _, high in group), default=1) * 1.30 or 1)
+    axis.set_yticks(
+        [index * 4 + (len(colors) - 1) / 2 for index, (_, _, colors) in enumerate(groups)],
+        labels=[label for label, _, _ in groups], fontproperties=font, fontsize=9,
+    )
+    axis.set_ylim((len(groups) - 1) * 4 + len(groups[-1][2]) - 0.3, -0.8)
+    upper = max((high for _, values, _ in groups for _, _, high in values), default=1)
+    axis.set_xlim(0, upper * 1.30 or 1)
     axis.grid(axis="x", color="#e5ebf2", linewidth=0.6)
     axis.set_axisbelow(True)
+    if reference is not None:
+        axis.axvline(reference, color="#536175", linewidth=0.8, linestyle="--", zorder=4)
     axis.tick_params(length=0, labelsize=8, colors="#536175")
     for spine in axis.spines.values():
         spine.set_visible(False)
-    for group_index, architecture in enumerate(ARCHITECTURES):
+    for group_index, (_, values, colors) in enumerate(groups):
         first = group_index * 4
-        if architecture not in values:
+        if not values:
             axis.text(0.04, first + 1, "无完整三方数据", transform=axis.get_yaxis_transform(),
                       fontproperties=font, color="#536175", va="center")
-        for binary_index, ((point, low, high), color) in enumerate(zip(values.get(architecture, []), COLORS)):
+        for binary_index, ((point, low, high), color) in enumerate(zip(values, colors)):
             row = first + binary_index
             axis.barh(row, point, color=color, height=0.62, alpha=0.8)
             axis.errorbar(point, row, xerr=((point - low,), (high - point,)),
@@ -204,8 +215,13 @@ def plot_batch(directory, batch, checks, font):
             loc="upper left", bbox_to_anchor=(0.10, 0.922), ncol=3, frameon=False,
             prop=FontProperties(fname=font.get_file(), size=11),
         )
-        for axis, metric in zip(axes.flat, metrics):
-            plot_panel(axis, batch, metric, font)
+        for axis, (name, scenario, key, unit, scale, higher) in zip(axes.flat, metrics):
+            values, counts = collect(batch, scenario, key, scale)
+            groups = [
+                (f"{label}\n{counts.get(architecture, 0)} 台", values.get(architecture, []), COLORS)
+                for architecture, label in ARCHITECTURES.items()
+            ]
+            plot_panel(axis, name, unit, higher, groups, font)
         caption = "柱长为同架构各 runner 中位数的中位数，细线为覆盖各轮的最小至最大值。"
         if filename == "tcp":
             failures = sum(
@@ -228,16 +244,71 @@ def plot_batch(directory, batch, checks, font):
         plt.close(figure)
 
 
+def plot_meow(directory, batch, source, font):
+    build = batch[0][1]
+    reference_version = batch[0][2]["reference"]["version"]
+    figure, axes = plt.subplots(4, 2, figsize=(12, 14), facecolor="#ffffff")
+    figure.subplots_adjust(left=0.14, right=0.97, top=0.865, bottom=0.09, wspace=0.37, hspace=0.55)
+    figure.text(0.14, 0.966, "Oxidepath 与 meow-rs 公开基准", fontproperties=font, fontsize=23, color="#14243a")
+    figure.text(
+        0.14, 0.937,
+        f"Linux 四机 · 原版 {reference_version}   |   {source['host']} · {source['system']} · 原版 {source['mihomo_version']}",
+        fontproperties=font, fontsize=10, color="#536175",
+    )
+    figure.legend(
+        [Patch(facecolor=color) for color in (*COLORS, MEOW_COLOR)],
+        [LABELS[0], f"{LABELS[1]} {build['baseline'][:7]}", f"{LABELS[2]} {build['candidate'][:7]}",
+         f"meow-rs README {source['meow_version']}"],
+        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=4, frameon=False,
+        prop=FontProperties(fname=font.get_file(), size=10),
+    )
+    metrics = {(metric[1], metric[2]): metric for _, panels in FIGURES.values() for metric in panels}
+    for axis, (source_key, scenario, key) in zip(axes.flat, MEOW_METRICS):
+        title, _, _, _, _, higher = metrics[scenario, key]
+        values, counts = collect(batch, scenario, key, 1)
+        groups = []
+        for architecture, label in ARCHITECTURES.items():
+            points = [point for point, _, _ in values.get(architecture, [])]
+            ratios = [100 * point / points[0] for point in points]
+            groups.append((f"Linux {label}\n{counts.get(architecture, 0)} 台",
+                           [(ratio, ratio, ratio) for ratio in ratios], COLORS))
+        external = source["metrics"][source_key]
+        meow = 100 * external["meow"] / external["mihomo"]
+        groups.append(("macOS M4 Pro\nREADME", [(100, 100, 100), (meow, meow, meow)],
+                       (COLORS[0], MEOW_COLOR)))
+        plot_panel(axis, title, "本组原版 mihomo = 100", higher, groups, font, reference=100)
+    notes = axes.flat[-1]
+    notes.axis("off")
+    notes.text(
+        0, 0.97,
+        "读图方式\n"
+        "每组用同一环境的原版 mihomo 设为 100。\n"
+        "Linux 每台跑 6 轮，按架构汇总中位数。\n"
+        f"macOS 数值取 README 的 {source['rounds']} 轮中位数。\n\n"
+        "建连时长、压测客户端和操作系统有差异。\n"
+        "各组只在自己的测试环境内判读。\n"
+        "上游 DNS 的并发和缓存口径见性能文档。",
+        transform=notes.transAxes, fontproperties=font, fontsize=11, color="#536175", va="top",
+        linespacing=1.55,
+    )
+    figure.savefig(directory / "meow-reference.png", dpi=140)
+    plt.close(figure)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="包含 performance-*/benchmark.json 的批次目录")
     parser.add_argument("--font", type=Path, default=Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+    parser.add_argument("--meow-reference", type=Path, help="加绘与 meow-rs README 公开数据的归一化对照")
     args = parser.parse_args()
     if not args.font.is_file():
         parser.error("请用 --font 指定支持简体中文的字体文件")
     batch = load_batch(args.directory)
     checks = audit(batch)
-    plot_batch(args.directory, batch, checks, FontProperties(fname=args.font))
+    font = FontProperties(fname=args.font)
+    plot_batch(args.directory, batch, checks, font)
+    if args.meow_reference:
+        plot_meow(args.directory, batch, json.loads(args.meow_reference.read_text()), font)
     print(json.dumps(checks, indent=2, ensure_ascii=False))
 
 
