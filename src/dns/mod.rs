@@ -26,10 +26,11 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    config::Config,
-    hosts::{DomainSet, HostValue, Hosts},
-};
+pub(crate) mod domain;
+pub(crate) mod hosts;
+
+use crate::config::Config;
+use hosts::{DomainSet, HostValue, Hosts};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_PACKET: usize = u16::MAX as usize;

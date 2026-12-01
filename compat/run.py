@@ -1,7 +1,6 @@
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gzip
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,18 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.request
 
+from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
+from group_cases import exercise_groups, exercise_group_udp
+from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from mrs_cases import exercise_mrs, mrs_fixtures
+from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
+from proxy_provider_cases import (
+    exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
+)
 from reload_cases import exercise_reload
 from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
@@ -36,13 +41,6 @@ REPLY = b"origin\x00" + PAYLOAD
 CONFIG = "allow-lan: false\nmode: rule\nlog-level: debug\n"
 
 
-def verify_archive(path, sha256):
-    with path.open("rb") as archive:
-        actual = hashlib.file_digest(archive, "sha256").hexdigest()
-    if actual != sha256:
-        raise ValueError(f"SHA-256 mismatch for {path}: {actual}")
-
-
 def install_reference(archive, directory):
     lock = json.loads((ROOT / "reference.json").read_text(encoding="utf-8"))
     machine = f"{platform.system().lower()}-{platform.machine().lower()}"
@@ -51,24 +49,13 @@ def install_reference(archive, directory):
         raise ValueError(f"No locked reference asset for {machine}")
     if archive is None:
         cache = ROOT.parent / ".cache" / "mihomo"
-        cache.mkdir(parents=True, exist_ok=True)
-        archive = cache / asset["name"]
-        if not archive.exists():
-            url = (
-                f'https://github.com/{lock["repository"]}/releases/download/'
-                f'{lock["version"]}/{asset["name"]}'
-            )
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as download:
-                temporary = Path(download.name)
-                try:
-                    with urllib.request.urlopen(url, timeout=60) as response:
-                        shutil.copyfileobj(response, download)
-                    download.flush()
-                    verify_archive(temporary, asset["sha256"])
-                    temporary.replace(archive)
-                finally:
-                    temporary.unlink(missing_ok=True)
-    verify_archive(archive, asset["sha256"])
+        url = (
+            f'https://github.com/{lock["repository"]}/releases/download/'
+            f'{lock["version"]}/{asset["name"]}'
+        )
+        archive = cached_archive(cache, asset["name"], url, asset["sha256"])
+    else:
+        verify_archive(archive, asset["sha256"])
     reference = directory / "mihomo"
     with gzip.open(archive, "rb") as compressed, reference.open("wb") as binary:
         shutil.copyfileobj(compressed, binary)
@@ -144,8 +131,16 @@ def open_local(port):
 
 
 @contextmanager
-def running_service(binary, contents, ready_port, files=None, environment=None):
-    with tempfile.TemporaryDirectory() as temporary:
+def running_service(binary, contents, ready_port, files=None, environment=None, *, directory=None):
+    with running_process(
+        binary, contents, ready_port, files, environment, directory=directory
+    ) as (service_directory, _):
+        yield service_directory
+
+
+@contextmanager
+def running_process(binary, contents, ready_port, files=None, environment=None, *, directory=None):
+    with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
         path = directory / "config.yaml"
         path.write_text(contents, encoding="utf-8")
@@ -176,7 +171,7 @@ def running_service(binary, contents, ready_port, files=None, environment=None):
                     logs.seek(0)
                     raise RuntimeError(f"{binary} did not start:\n{logs.read()}")
                 try:
-                    yield directory
+                    yield directory, process
                 except Exception as error:
                     logs.seek(0)
                     error.add_note(f"{binary} output:\n{logs.read()}")
@@ -477,6 +472,40 @@ def exercise(binary, mrs):
         binary, running_service, echo_origin, wait_for_forwarding, probe
     )
     results.update(exercise_mrs(binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
+    results.update(exercise_outbound(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+        socks_request, socks_address, check_config,
+    ))
+    results.update(exercise_outbound_udp(
+        binary, running_service, echo_origin, wait_for_forwarding, socks_address, check_config,
+    ))
+    results.update(exercise_outbound_tls(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, socks_address, check_config,
+    ))
+    results.update(exercise_groups(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+        socks_request, socks_address, check_config,
+    ))
+    results.update(exercise_group_udp(
+        binary, running_service, echo_origin, wait_for_forwarding, socks_address,
+    ))
+    results.update(exercise_http_outbound(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+        socks_request, socks_address, check_config,
+    ))
+    results.update(exercise_http_outbound_tls(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config,
+    ))
+    results.update(exercise_proxy_providers(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+        socks_request, check_config,
+    ))
+    results.update(exercise_proxy_provider_cache(
+        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
+    results.update(exercise_proxy_provider_https(
+        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
     return results
 
 
@@ -486,6 +515,21 @@ def compare(expected, actual, label):
             if expected.get(name) != actual.get(name):
                 print(f"{label} {name}\n  expected {expected.get(name)}\n  observed {actual.get(name)}")
         raise SystemExit(1)
+
+
+def verify_http_interop(client_binary, relay_binary):
+    with echo_origin() as origin:
+        target = origin.server_address[1]
+        with running_proxy(relay_binary, ["MATCH,DIRECT"], "port") as relay:
+            wait_for_forwarding(relay, "1.1", LOOPBACK, target)
+            proxy = {"name": "Relay", "type": "http", "server": LOOPBACK, "port": relay}
+            with running_proxy(
+                client_binary, ["MATCH,Relay"], "mixed-port", f"proxies: {json.dumps([proxy])}\n",
+            ) as inbound:
+                wait_for_forwarding(inbound, "socks5", LOOPBACK, target)
+                observed = probe(inbound, LOOPBACK, target, "1.1", "DIRECT")
+                if observed["payload"] != REPLY.hex():
+                    raise AssertionError(f"{client_binary} via {relay_binary}: {observed}")
 
 
 def main():
@@ -505,8 +549,12 @@ def main():
             golden = json.loads((ROOT / "expected.json").read_text(encoding="utf-8"))
             compare(golden, observed, "reference")
         if args.candidate:
-            compare(observed, exercise(args.candidate.resolve(), mrs), "candidate")
+            candidate = args.candidate.resolve()
+            compare(observed, exercise(candidate, mrs), "candidate")
             print(f"Candidate matches reference on {len(observed)} scenarios.")
+            verify_http_interop(candidate, reference)
+            verify_http_interop(reference, candidate)
+            print("HTTP CONNECT interoperation matches in both directions.")
         else:
             print(f"Reference repeated consistently on {len(observed)} scenarios.")
 

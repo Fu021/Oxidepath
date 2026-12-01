@@ -1,14 +1,11 @@
 mod config;
 mod controller;
 mod dns;
-mod hosts;
-mod mrs;
-mod proxy;
-mod remote_provider;
-mod rule_provider;
+mod inbound;
+mod outbound;
+mod rules;
 mod runtime;
-mod statistics;
-mod udp;
+mod tunnel;
 
 use std::{
     env,
@@ -113,7 +110,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(proxy::run(config, directory, path))?;
+        .block_on(runtime::run(config, directory, path))?;
     Ok(())
 }
 

@@ -38,6 +38,86 @@ oxidepath -f config.yaml
 
 客户端可使用 `http://127.0.0.1:7890` 建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
+## 配置 SOCKS5 出站
+
+```yaml
+proxies:
+  - name: socks-relay
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,socks-relay
+  - MATCH,DIRECT
+```
+
+将 `server` 和 `port` 换成上游代理地址。上游要求认证时，填写 `username` 和 `password`。`udp: true` 为该出站启用 SOCKS5 UDP ASSOCIATE。默认关闭 UDP，UDP 流量会跳过命中该出站的规则并继续匹配。
+
+设置 `tls: true` 后，TCP 转发和 UDP ASSOCIATE 的控制连接使用 TLS。UDP 数据报使用 SOCKS5 封装发送到上游中继。默认使用系统信任库并按 `server` 校验证书。`name-cert-verify` 可指定证书校验名称，`fingerprint` 可固定上游发送的证书的 SHA-256 指纹，支持带冒号和不带冒号的十六进制。`skip-cert-verify: true` 跳过默认的信任链与名称校验，显式配置的名称校验或证书指纹仍然生效。
+
+上游要求双向 TLS 时，同时填写 `certificate` 和 `private-key`。可以使用 PEM 文本或配置目录内的文件。证书更新可通过重载配置应用到后续连接。
+
+## 配置 HTTP CONNECT 出站
+
+```yaml
+proxies:
+  - name: web-relay
+    type: http
+    server: proxy.example
+    port: 443
+    tls: true
+    sni: proxy.example
+    username: your-user
+    password: your-password
+    headers:
+      User-Agent: Oxidepath
+rules:
+  - DOMAIN-SUFFIX,via.example,web-relay
+  - MATCH,DIRECT
+```
+
+将上游地址和凭据替换为实际值。`type: http` 通过 HTTP/1.1 CONNECT 中继 TCP。默认使用明文传输，`tls: true` 会先与上游建立 TLS。`sni` 默认取 `server`，也可显式填写。证书校验和双向 TLS 使用上一节列出的字段。
+
+`headers` 可覆盖同名请求头。同时填写 `username` 和 `password` 时，内核生成 `Proxy-Authorization: Basic ...`。规则模式中的 UDP 跳过 HTTP 出站并继续匹配。全局模式选中 HTTP 出站时，内核丢弃新的 UDP 会话。
+
+## 选择出站代理
+
+保留 SOCKS5 示例中定义 `socks-relay` 的 `proxies`，新增下方的 `proxy-groups`，并替换 `rules`。`select` 组可包含内置策略、已配置的出站和其他 `select` 组。
+
+```yaml
+proxy-groups:
+  - name: Egress
+    type: select
+    proxies: [socks-relay, DIRECT]
+    default-selected: DIRECT
+rules:
+  - MATCH,Egress
+```
+
+通过 `GET /group` 或 `GET /proxies/Egress` 查看可选成员 `all` 和当前成员 `now`。向 `PUT /proxies/Egress` 发送 `{"name":"socks-relay"}` 切换后续连接的出站。已建立的 TCP 流和 UDP 会话继续使用各自的原出站。规则模式遇到 `disable-udp: true` 的组或不支持 UDP 的选中出站时，继续匹配下一条规则。
+
+默认将选择保存到配置目录的 `oxidepath-selected.json`，热重载及重启时恢复。已保存的成员从组内移除时，选择组的第一个可用成员。设置 `profile: {store-selected: false}` 会在重载和重启后回到配置指定的默认选择。使用 `mode: global` 时，流量交给 `GLOBAL` 组。未显式定义 `GLOBAL` 时，内核按配置顺序创建该组，默认选择 `DIRECT`。
+
+## 加载代理订阅
+
+```yaml
+proxy-providers:
+  nodes:
+    type: file
+    path: ./nodes.yaml
+proxy-groups:
+  - name: Egress
+    type: select
+    use: [nodes]
+rules:
+  - MATCH,Egress
+```
+
+`nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http`，提供 `url` 和 `proxy: DIRECT`，可从 HTTP(S) 地址直连下载 YAML。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
+
+订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。当前不支持订阅健康检查，配置 `health-check: {enable: true}` 会被拒绝。
+
 ## 加载规则集
 
 ```yaml
@@ -76,7 +156,7 @@ external-controller: 127.0.0.1:9090
 secret: replace-with-a-secret
 ```
 
-控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、规则与命中统计、内置 `DIRECT` 和 `REJECT` 及默认代理列表。`PATCH /configs` 可修改 `mode`、`log-level` 和 `ipv6`，`PATCH /rules/disable` 按索引启停规则。
+控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`PATCH /configs` 可修改 `mode`、`log-level` 和 `ipv6`，`PATCH /rules/disable` 按索引启停规则。
 
 `GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
 

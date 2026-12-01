@@ -17,9 +17,11 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 use crate::{
-    config::{Config, Protocol, SettingsPatch},
+    config::{Config, SettingsPatch},
+    inbound::Protocol,
+    outbound::{Entry, Group, Outbounds, Policy, ProxyProvider, SelectError},
     runtime::Runtime,
-    statistics::{self, Manager},
+    tunnel::statistics::{self, Manager},
 };
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -115,13 +117,13 @@ async fn reload(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -
 }
 
 async fn rules(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
-    Json(json!({"rules": runtime.snapshot().config.rules_view()}))
+    Json(json!({"rules": runtime.snapshot().config.rules.view()}))
 }
 
 async fn disable_rules(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes) -> Response {
     match serde_json::from_slice::<HashMap<i64, bool>>(&body) {
         Ok(values) => {
-            runtime.snapshot().config.disable_rules(values);
+            runtime.snapshot().config.rules.disable(values);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(_) => error(StatusCode::BAD_REQUEST, "Body invalid"),
@@ -131,50 +133,187 @@ async fn disable_rules(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes)
 struct Proxies {
     direct_id: String,
     reject_id: String,
+    compatible_id: String,
 }
 
 impl Proxies {
-    fn get(&self, name: &str) -> Option<Value> {
-        let (kind, id) = match name {
-            "DIRECT" => ("Direct", &self.direct_id),
-            "REJECT" => ("Reject", &self.reject_id),
-            _ => return None,
+    fn policy(&self, policy: &Policy, provider: &str) -> Value {
+        let id = match policy {
+            Policy::Direct => &self.direct_id,
+            Policy::Reject => &self.reject_id,
+            Policy::Compatible => &self.compatible_id,
+            Policy::Proxy(proxy) => match proxy.as_ref() {
+                Entry::Socks5(proxy) => &proxy.id,
+                Entry::Http(proxy) => &proxy.id,
+            },
         };
-        Some(json!({
-            "alive": true, "dialer-proxy": "", "extra": {}, "history": [],
-            "id": id, "interface": "", "mptcp": false, "name": name,
-            "provider-name": "", "routing-mark": 0, "smux": false, "tfo": false,
-            "type": kind, "udp": true, "uot": false, "xudp": false
-        }))
+        let mut view = proxy_view(policy.name(), policy.kind(), id, policy.supports_udp());
+        view["provider-name"] = json!(provider);
+        view
+    }
+
+    fn get(&self, outbounds: &Outbounds, name: &str) -> Option<Value> {
+        if let Some(group) = outbounds.group(name) {
+            return Some(group_view(outbounds, group));
+        }
+        let policy = outbounds.leaf(name)?;
+        Some(self.policy(&policy, ""))
+    }
+
+    fn subscription(&self, provider: &ProxyProvider) -> Value {
+        let proxies = provider
+            .entries()
+            .into_iter()
+            .map(|entry| self.policy(&Policy::Proxy(entry), &provider.name))
+            .collect::<Vec<_>>();
+        let updated = provider.updated_at().map_or_else(
+            || "0001-01-01T00:00:00Z".to_owned(),
+            |time| {
+                chrono::DateTime::<chrono::Utc>::from(time)
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            },
+        );
+        json!({
+            "name": provider.name, "type": "Proxy", "vehicleType": provider.kind(),
+            "proxies": proxies, "testUrl": provider.test_url, "expectedStatus": "*", "updatedAt": updated,
+        })
+    }
+    fn provider<'a>(
+        &self,
+        outbounds: &Outbounds,
+        name: &str,
+        members: impl Iterator<Item = &'a str>,
+        test_url: &str,
+    ) -> Value {
+        let values = members
+            .filter_map(|name| self.get(outbounds, name))
+            .collect::<Vec<_>>();
+        json!({
+            "name": name, "type": "Proxy", "vehicleType": "Compatible",
+            "proxies": values, "testUrl": test_url,
+            "expectedStatus": "*", "updatedAt": "0001-01-01T00:00:00Z"
+        })
     }
 }
 
-async fn proxies(Extension(proxies): Extension<Arc<Proxies>>) -> Json<Value> {
-    Json(json!({"proxies": {
-        "DIRECT": proxies.get("DIRECT").unwrap(),
-        "REJECT": proxies.get("REJECT").unwrap()
-    }}))
+fn proxy_view(name: &str, kind: &str, id: &str, udp: bool) -> Value {
+    json!({
+        "alive": true, "dialer-proxy": "", "extra": {}, "history": [],
+        "id": id, "interface": "", "mptcp": false, "name": name,
+        "provider-name": "", "routing-mark": 0, "smux": false, "tfo": false,
+        "type": kind, "udp": udp, "uot": false, "xudp": false
+    })
 }
 
-async fn proxy(Extension(proxies): Extension<Arc<Proxies>>, Path(name): Path<String>) -> Response {
-    match proxies.get(&name) {
+fn group_view(outbounds: &Outbounds, group: &Group) -> Value {
+    let name = &group.options.name;
+    let (members, now, udp) = outbounds.group_status(group);
+    let mut view = proxy_view(name, "Selector", &group.id, udp);
+    let fields = view.as_object_mut().unwrap();
+    fields.insert(
+        "all".into(),
+        json!(
+            members
+                .iter()
+                .map(|member| member.name())
+                .collect::<Vec<_>>()
+        ),
+    );
+    fields.insert("now".into(), json!(now));
+    fields.insert("hidden".into(), json!(group.options.hidden));
+    fields.insert("icon".into(), json!(group.options.icon));
+    fields.insert("testUrl".into(), json!(group.test_url()));
+    fields.insert("emptyFallback".into(), json!(group.options.empty_fallback));
+    view
+}
+
+async fn proxies(
+    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+) -> Json<Value> {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    let values = outbounds
+        .default_members()
+        .chain(["COMPATIBLE", "GLOBAL"])
+        .filter_map(|name| {
+            proxies
+                .get(outbounds, name)
+                .map(|value| (name.to_owned(), value))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Json(json!({"proxies": values}))
+}
+
+async fn proxy(
+    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+) -> Response {
+    match proxies.get(&runtime.snapshot().config.outbounds, &name) {
         Some(value) => Json(value).into_response(),
         None => error(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
 
 async fn update_proxy(
-    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Response {
-    if proxies.get(&name).is_none() {
+    #[derive(serde::Deserialize)]
+    struct Update {
+        name: Option<String>,
+    }
+
+    if !runtime.snapshot().config.outbounds.contains(&name) {
         return error(StatusCode::NOT_FOUND, "Resource not found");
     }
-    if serde_json::from_slice::<HashMap<String, String>>(&body).is_err() {
-        return error(StatusCode::BAD_REQUEST, "Body invalid");
+    let member = match serde_json::from_slice::<Option<Update>>(&body) {
+        Ok(update) => update.and_then(|update| update.name).unwrap_or_default(),
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Body invalid"),
+    };
+    match tokio::task::spawn_blocking(move || runtime.select_proxy(&name, &member)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(SelectError::UnknownProxy)) => error(StatusCode::NOT_FOUND, "Resource not found"),
+        Ok(Err(SelectError::NotSelector)) => error(StatusCode::BAD_REQUEST, "Must be a Selector"),
+        Ok(Err(SelectError::UnknownMember)) => error(
+            StatusCode::BAD_REQUEST,
+            "Selector update error: proxy not exist",
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Proxy selection failed"),
     }
-    error(StatusCode::BAD_REQUEST, "Must be a Selector")
+}
+
+async fn delete_proxy(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+) -> Response {
+    if runtime.snapshot().config.outbounds.contains(&name) {
+        error(StatusCode::BAD_REQUEST, "Body invalid")
+    } else {
+        error(StatusCode::NOT_FOUND, "Resource not found")
+    }
+}
+
+async fn groups(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    let groups = outbounds
+        .groups()
+        .iter()
+        .map(|group| group_view(outbounds, group))
+        .collect::<Vec<_>>();
+    Json(json!({"proxies": groups}))
+}
+
+async fn group(Extension(runtime): Extension<Arc<Runtime>>, Path(name): Path<String>) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    match outbounds.group(&name) {
+        Some(group) => Json(group_view(outbounds, group)).into_response(),
+        None => error(StatusCode::NOT_FOUND, "Resource not found"),
+    }
 }
 
 async fn rule_providers(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
@@ -199,12 +338,120 @@ async fn update_rule_provider(
     }
 }
 
-async fn proxy_providers(Extension(proxies): Extension<Arc<Proxies>>) -> Json<Value> {
-    Json(json!({"providers": {"default": {
-        "name": "default", "type": "Proxy", "vehicleType": "Compatible",
-        "proxies": [proxies.get("DIRECT").unwrap(), proxies.get("REJECT").unwrap()],
-        "testUrl": "", "expectedStatus": "*", "updatedAt": "0001-01-01T00:00:00Z"
-    }}}))
+async fn proxy_providers(
+    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+) -> Json<Value> {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    let mut providers = outbounds
+        .groups()
+        .iter()
+        .filter(|group| !group.implicit && !group.options.proxies.is_empty())
+        .map(|group| {
+            let name = &group.options.name;
+            (
+                name.clone(),
+                proxies.provider(
+                    outbounds,
+                    name,
+                    group.options.proxies.iter().map(String::as_str),
+                    group.provider_test_url(),
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    providers.insert(
+        "default".into(),
+        proxies.provider(outbounds, "default", outbounds.default_members(), ""),
+    );
+    providers.extend(
+        outbounds
+            .providers
+            .iter()
+            .map(|(name, provider)| (name.clone(), proxies.subscription(provider))),
+    );
+    Json(json!({"providers": providers}))
+}
+
+async fn proxy_provider(
+    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    if let Some(provider) = outbounds.providers.get(&name) {
+        return Json(proxies.subscription(provider)).into_response();
+    }
+    if name == "default" {
+        return Json(proxies.provider(outbounds, &name, outbounds.default_members(), ""))
+            .into_response();
+    }
+    if let Some(group) = outbounds.group(&name)
+        && !group.implicit
+        && !group.options.proxies.is_empty()
+    {
+        return Json(proxies.provider(
+            outbounds,
+            &name,
+            group.options.proxies.iter().map(String::as_str),
+            group.provider_test_url(),
+        ))
+        .into_response();
+    }
+    error(StatusCode::NOT_FOUND, "Resource not found")
+}
+
+async fn update_proxy_provider(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+) -> Response {
+    match runtime.refresh_proxy_provider(&name).await {
+        Some(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Some(Err(cause)) => error(StatusCode::SERVICE_UNAVAILABLE, &cause.to_string()),
+        None if name == "default"
+            || runtime
+                .snapshot()
+                .config
+                .outbounds
+                .group(&name)
+                .is_some_and(|group| !group.implicit && !group.options.proxies.is_empty()) =>
+        {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "Resource not found"),
+    }
+}
+
+async fn proxy_provider_member(
+    Extension(proxies): Extension<Arc<Proxies>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path((name, member)): Path<(String, String)>,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    if let Some(provider) = outbounds.providers.get(&name) {
+        return match provider
+            .entries()
+            .into_iter()
+            .find(|entry| entry.name() == member)
+        {
+            Some(entry) => Json(proxies.policy(&Policy::Proxy(entry), &name)).into_response(),
+            None => error(StatusCode::NOT_FOUND, "Resource not found"),
+        };
+    }
+    let included = if name == "default" {
+        outbounds.default_members().any(|name| name == member)
+    } else {
+        outbounds.group(&name).is_some_and(|group| {
+            !group.implicit && group.options.proxies.iter().any(|name| name == &member)
+        })
+    };
+    if included && let Some(view) = proxies.get(outbounds, &member) {
+        return Json(view).into_response();
+    }
+    error(StatusCode::NOT_FOUND, "Resource not found")
 }
 
 async fn websocket_stream(
@@ -335,6 +582,7 @@ pub async fn serve(
     let proxy_state = Arc::new(Proxies {
         direct_id: statistics::make_id(),
         reject_id: statistics::make_id(),
+        compatible_id: statistics::make_id(),
     });
     let router = Router::new()
         .route("/", get(hello))
@@ -343,13 +591,26 @@ pub async fn serve(
         .route("/rules", get(rules))
         .route("/rules/disable", patch(disable_rules))
         .route("/proxies", get(proxies))
-        .route("/proxies/{name}", get(proxy).put(update_proxy))
+        .route(
+            "/proxies/{name}",
+            get(proxy).put(update_proxy).delete(delete_proxy),
+        )
+        .route("/group", get(groups))
+        .route("/group/{name}", get(group))
         .route("/providers/rules", get(rule_providers))
         .route(
             "/providers/rules/{name}",
             axum::routing::put(update_rule_provider),
         )
         .route("/providers/proxies", get(proxy_providers))
+        .route(
+            "/providers/proxies/{name}",
+            get(proxy_provider).put(update_proxy_provider),
+        )
+        .route(
+            "/providers/proxies/{name}/{member}",
+            get(proxy_provider_member),
+        )
         .route("/connections", get(connections).delete(close_all))
         .route("/connections/{id}", axum::routing::delete(close_connection))
         .route("/traffic", get(traffic))

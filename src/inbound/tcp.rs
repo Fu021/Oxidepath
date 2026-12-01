@@ -1,7 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Duration,
 };
@@ -9,34 +8,26 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, copy_bidirectional, sink},
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::timeout,
 };
 
 use crate::{
-    config::{Config, LogLevel, Policy, Protocol},
-    controller,
-    dns::{MappedHost, Resolver},
+    config::{Config, LogLevel},
+    dns::Resolver,
     runtime::Runtime,
-    statistics::{Manager, Metadata, Metered},
+    tunnel::{
+        Network, Target, dial,
+        http::read_header,
+        route_target,
+        statistics::{Manager, Metadata, Metered},
+    },
 };
+
+use super::Protocol;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADER: u64 = 32 * 1024;
-
-pub(crate) struct Target {
-    pub host: String,
-    pub port: u16,
-}
-
-pub(crate) struct Route {
-    pub target: Target,
-    pub rule: Option<(&'static str, String)>,
-    pub host: String,
-    pub destination: Option<IpAddr>,
-    pub dns_mode: &'static str,
-}
 
 enum Request {
     Connect(Target),
@@ -75,18 +66,7 @@ impl Target {
 }
 
 async fn http_connect(client: &mut BufReader<TcpStream>) -> io::Result<Target> {
-    let mut header = Vec::new();
-    let mut limited = (&mut *client).take(MAX_HTTP_HEADER);
-    loop {
-        let previous = header.len();
-        if limited.read_until(b'\n', &mut header).await? == 0 {
-            return Err(invalid_request("incomplete or oversized HTTP header"));
-        }
-        if matches!(&header[previous..], b"\r\n" | b"\n") {
-            break;
-        }
-    }
-
+    let header = read_header(client, MAX_HTTP_HEADER).await?;
     let mut fields = [httparse::EMPTY_HEADER; 128];
     let mut request = httparse::Request::new(&mut fields);
     let status = request
@@ -205,19 +185,6 @@ async fn handshake(
     Ok((request, protocol))
 }
 
-async fn dial(
-    target: Target,
-    config: &Config,
-    resolver: Option<&Resolver>,
-) -> io::Result<TcpStream> {
-    let mut addresses = config.lookup(&target.host, target.port, resolver).await?;
-    addresses.retain(|address| {
-        !config.listeners.iter().any(|(local, _)| local == address)
-            && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
-    });
-    TcpStream::connect(addresses.as_slice()).await
-}
-
 async fn handle(
     stream: TcpStream,
     config: &Config,
@@ -235,18 +202,20 @@ async fn handle(
         copy(&mut client, &mut sink()).await?;
         return Ok(());
     };
-    let Some(route) = route_target(target, source, config, resolver).await? else {
+    let Some(route) = route_target(target, source, config, resolver, Network::Tcp).await? else {
         return client.shutdown().await;
     };
     let destination_port = route.target.port;
-    let origin = timeout(DIAL_TIMEOUT, dial(route.target, config, resolver)).await??;
-    let remote = origin.peer_addr()?.ip().to_canonical();
+    let (origin, remote) = timeout(DIAL_TIMEOUT, dial(&route, config, resolver)).await??;
     let metadata = Metadata {
         source,
         inbound,
         destination: route.destination,
         destination_port,
-        remote: Some(remote),
+        remote: remote.to_string(),
+        proxy: route.selection.policy.name(),
+        groups: &route.selection.groups,
+        provider: &route.selection.provider,
         network: "tcp",
         inbound_type: if protocol == Protocol::Socks5 {
             "Socks5"
@@ -269,68 +238,6 @@ async fn handle(
         _ = cancelled.changed() => {}
     }
     Ok(())
-}
-
-pub(crate) async fn route_target(
-    mut target: Target,
-    source: SocketAddr,
-    config: &Config,
-    resolver: Option<&Resolver>,
-) -> io::Result<Option<Route>> {
-    target.host = target.host.trim_end_matches('.').to_owned();
-    let literal = target
-        .host
-        .parse::<IpAddr>()
-        .ok()
-        .map(|address| address.to_canonical());
-    let mapping = match literal.zip(resolver) {
-        Some((address, resolver)) => resolver.recover_host(address)?,
-        None => None,
-    };
-    let (host, destination, dial_ip) = match &mapping {
-        Some(MappedHost::Fake(name)) => {
-            let (_, address) = config.hosts.resolve(name);
-            (name.as_str(), address, address)
-        }
-        Some(MappedHost::Real(name)) => {
-            let (alias, address) = config.hosts.resolve(name);
-            let host = if address.is_some() { name } else { alias };
-            (host, address.or(literal), address)
-        }
-        None if literal.is_some() => ("", literal, literal),
-        None => {
-            let (host, address) = config.hosts.resolve(&target.host);
-            (host, address, address)
-        }
-    };
-    let decision = config
-        .policy(host, target.port, source, destination, resolver)
-        .await;
-    if decision.policy == Policy::Reject {
-        return Ok(None);
-    }
-    let dns_mode = if dial_ip.is_some() && !host.is_empty() {
-        "hosts"
-    } else {
-        match &mapping {
-            Some(MappedHost::Fake(_)) => "fake-ip",
-            Some(MappedHost::Real(_)) => "redir-host",
-            None => "normal",
-        }
-    };
-    let host = host.to_owned();
-    if let Some(address) = dial_ip {
-        target.host = address.to_string();
-    } else if !host.is_empty() {
-        target.host.clone_from(&host);
-    }
-    Ok(Some(Route {
-        target,
-        rule: decision.rule,
-        host,
-        destination: decision.destination,
-        dns_mode,
-    }))
 }
 
 pub async fn listen(
@@ -357,35 +264,5 @@ pub async fn listen(
                 eprintln!("oxidepath: {peer}: {error}");
             }
         });
-    }
-}
-
-pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io::Result<()> {
-    let mut tasks = JoinSet::new();
-    let manager = Arc::new(Manager::default());
-    let controller_address = config.controller;
-    let (runtime, mut failures) =
-        Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
-    let ticker = Arc::clone(&manager);
-    tasks.spawn(async move {
-        ticker.tick().await;
-        Ok(())
-    });
-    if let Some(address) = controller_address {
-        let listener = TcpListener::bind(address).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
-        })?;
-        tasks.spawn(controller::serve(
-            listener,
-            Arc::clone(&runtime),
-            Arc::clone(&manager),
-        ));
-    }
-    tokio::select! {
-        result = tasks.join_next() => match result {
-            Some(result) => result?,
-            None => Err(io::Error::other("runtime stopped")),
-        },
-        result = failures.recv() => Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
     }
 }

@@ -6,7 +6,8 @@ use std::{
 
 use ipnet::IpNet;
 
-use crate::{hosts::lower_simple, rule_provider::Rules};
+use super::Rules;
+use crate::dns::domain::lower_simple;
 
 const MAX_DECOMPRESSED: u64 = 128 * 1024 * 1024;
 

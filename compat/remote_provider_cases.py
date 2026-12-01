@@ -3,13 +3,16 @@ import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import ssl
+import tempfile
 import threading
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
 from rule_provider_cases import inventory
+from tls_fixtures import certificate_authority, issue_certificate
 
 
 INITIAL = "payload:\n  - initial.test\n"
@@ -252,33 +255,12 @@ def exercise_cancelled_reload(binary, running_service, echo_origin, wait_for_for
 
 
 def exercise_https_certificate_validation(binary, running_service, echo_origin, wait_for_forwarding, probe):
-    import subprocess
-    import tempfile
-    from pathlib import Path
-
     with tempfile.TemporaryDirectory() as temporary:
-        certificate = Path(temporary) / "server.pem"
-        key = Path(temporary) / "server-key.pem"
-        authority = Path(temporary) / "authority.pem"
-        authority_key = Path(temporary) / "authority-key.pem"
-        signing_request = Path(temporary) / "server.csr"
-        extensions = Path(temporary) / "extensions.cnf"
-        extensions.write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-keyout", str(authority_key), "-out", str(authority), "-subj", "/CN=Oxidepath test CA"],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUT,
-        )
-        subprocess.run(
-            ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
-             "-keyout", str(key), "-out", str(signing_request), "-subj", "/CN=127.0.0.1"],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUT,
-        )
-        subprocess.run(
-            ["openssl", "x509", "-req", "-days", "1", "-in", str(signing_request),
-             "-CA", str(authority), "-CAkey", str(authority_key), "-CAcreateserial",
-             "-extfile", str(extensions), "-out", str(certificate)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUT,
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "rules-server",
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certificate, key)
@@ -307,7 +289,7 @@ def exercise_https_certificate_validation(binary, running_service, echo_origin, 
                     ),
                     "received-http-request": bool(requests_for(server, "/untrusted")),
                 }
-            with running_service(binary, contents, proxy, environment={"SSL_CERT_FILE": str(authority)}):
+            with running_service(binary, contents, proxy, environment={"SSL_CERT_FILE": str(authority[0])}):
                 wait_for_controller(controller)
                 wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
                 return untrusted | {

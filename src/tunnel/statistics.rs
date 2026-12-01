@@ -28,7 +28,7 @@ pub struct Manager {
     download_rate: AtomicU64,
 }
 
-pub struct Metadata {
+pub struct Metadata<'a> {
     pub source: SocketAddr,
     pub inbound: SocketAddr,
     pub network: &'static str,
@@ -37,7 +37,10 @@ pub struct Metadata {
     pub host: String,
     pub destination: Option<IpAddr>,
     pub destination_port: u16,
-    pub remote: Option<IpAddr>,
+    pub remote: String,
+    pub proxy: &'a str,
+    pub groups: &'a [String],
+    pub provider: &'a str,
     pub dns_mode: &'static str,
     pub rule: Option<(&'static str, String)>,
 }
@@ -75,12 +78,17 @@ pub fn make_id() -> String {
 }
 
 impl Manager {
-    pub fn register(self: &Arc<Self>, metadata: Metadata) -> Guard {
+    pub fn register(self: &Arc<Self>, metadata: Metadata<'_>) -> Guard {
         let id = make_id();
         let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
             .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
         let (rule, payload) = metadata.rule.unwrap_or_default();
         let (cancel, cancelled) = watch::channel(false);
+        let chains = std::iter::once(metadata.proxy)
+            .chain(metadata.groups.iter().rev().map(String::as_str))
+            .collect::<Vec<_>>();
+        let mut provider_chains = vec![""; chains.len()];
+        provider_chains[0] = metadata.provider;
         let connection = Arc::new(Connection {
             id: id.clone(),
             info: json!({
@@ -97,10 +105,10 @@ impl Manager {
                     "inboundName": metadata.inbound_name, "inboundUser": "", "rematchName": "",
                     "host": metadata.host, "dnsMode": metadata.dns_mode, "uid": 0, "process": "",
                     "processPath": "", "specialProxy": "", "specialRules": "",
-                    "remoteDestination": metadata.remote.map(|ip| ip.to_string()).unwrap_or_default(),
+                    "remoteDestination": metadata.remote,
                     "dscp": 0, "sniffHost": ""
                 },
-                "start": start, "chains": ["DIRECT"], "providerChains": [""],
+                "start": start, "chains": chains, "providerChains": provider_chains,
                 "rule": rule, "rulePayload": payload
             }),
             upload: AtomicU64::new(0),

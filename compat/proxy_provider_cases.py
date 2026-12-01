@@ -1,0 +1,290 @@
+import json
+from pathlib import Path
+import ssl
+import tempfile
+import time
+from urllib.parse import quote
+
+from connection_cases import wait_snapshot
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from group_cases import group_view, select, selector
+from http_outbound_cases import PREFACE, http_upstream
+from outbound_cases import socks_upstream
+from reload_cases import available_ports, wait_for_controller
+from remote_provider_cases import requests_for, rule_origin, set_response
+from tls_fixtures import certificate_authority, issue_certificate
+
+
+PAYLOAD = b"oxidepath\x00\xff\r\n"
+
+
+def proxy_definition(name, upstream, **options):
+    return {
+        "name": name, "type": "socks5", "server": LOOPBACK, "port": upstream.server_address[1],
+    } | options
+
+
+def proxy_file(*definitions):
+    return f"proxies: {json.dumps(definitions, ensure_ascii=False)}\n"
+
+
+def provider_view(port, name):
+    response = request(port, f"/providers/proxies/{quote(name, safe='')}")
+    assert response["status"] == 200, response
+    provider = response["body"]
+    return {
+        **{field: provider[field] for field in ("name", "vehicleType", "type", "testUrl", "expectedStatus")},
+        "proxies": [[entry["name"], entry["provider-name"], entry["type"]] for entry in provider["proxies"]],
+        "updated": provider["updatedAt"] != "0001-01-01T00:00:00Z",
+    }
+
+
+def wait_for_members(controller, group, members):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        observed = group_view(controller, group)
+        if observed["all"] == members:
+            return observed["now"]
+        time.sleep(0.03)
+    raise AssertionError(f"Group {group!r} did not converge: {observed}")
+
+
+def exercise_proxy_providers(
+    binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request, check_config,
+):
+    proxy, controller = available_ports(2)
+    with socks_upstream() as initial, socks_upstream() as replacement, echo_origin() as ready, rule_origin() as remote:
+        ready_port = ready.server_address[1]
+        local = proxy_definition("Local", initial)
+        alternate = proxy_definition("Alternate", replacement)
+        newer = proxy_definition("New", replacement)
+        inline = proxy_definition("Inline", initial)
+        ignored = proxy_definition("Other", replacement)
+        http = proxy_definition("Http", initial, type="http")
+        url = f"http://{LOOPBACK}:{remote.server_address[1]}/active"
+        set_response(remote, "/active", proxy_file(proxy_definition("Remote", initial)), '"one"')
+        set_response(remote, "/unavailable", "", status=503)
+        definitions = {
+            "inline nodes": {
+                "type": "inline", "payload": [ignored, inline, inline, http],
+                "filter": "Inline|Http", "exclude-type": "HTTP",
+                "health-check": {"enable": False, "url": "http://check.invalid/"},
+            },
+            "local": {"type": "file", "path": "proxies.yaml"},
+            "remote": {
+                "type": "http", "url": url, "path": "remote.yaml",
+                "header": {"X-Rule-Fixture": ["subscription"]}, "proxy": "DIRECT",
+            },
+            "offline": {
+                "type": "http", "url": url.replace("/active", "/unavailable"),
+                "payload": [proxy_definition("Offline", initial)],
+            },
+        }
+        groups = [
+            selector("Use", ["REJECT"], use=["local", "inline nodes", "remote"], **{"default-selected": "Local"}),
+            {"name": "Only", "type": "select", "use": ["local"]},
+            {"name": "All", "type": "select", "include-all-providers": True, "disable-udp": True},
+            {"name": "Absent", "type": "select", "use": ["offline"], "exclude-type": "socks5"},
+            {"name": "Filtered", "type": "select", "use": ["local"], "filter": "^Alt"},
+            {"name": "Ordered", "type": "select", "proxies": ["REJECT"], "use": ["local", "inline nodes"],
+             "filter": "Inline`Alternate"},
+            {"name": "Excluded", "type": "select", "proxies": ["DIRECT", "REJECT"],
+             "use": ["local"], "exclude-filter": "Alt|DIRECT"},
+        ]
+        fixed = (
+            f"mixed-port: {proxy}\nexternal-controller: '{LOOPBACK}:{controller}'\n"
+            f"secret: {json.dumps(SECRET)}\netag-support: true\n"
+            f"rules: ['DST-PORT,{ready_port},DIRECT', 'MATCH,Use']\n"
+        )
+
+        def config(providers, selected_groups):
+            return (
+                f"proxy-providers: {json.dumps(providers)}\n"
+                f"proxy-groups: {json.dumps(selected_groups)}\n"
+            )
+
+        contents = fixed + config(definitions, groups)
+        results = {"proxy-provider-config": check_config(binary, contents)}
+        for label, providers, selected_groups in (
+            ("unknown", {}, [{"name": "Use", "type": "select", "use": ["missing"]}]),
+            ("reserved", {"default": definitions["inline nodes"]}, []),
+            ("collision", {"Use": definitions["inline nodes"]}, [selector("Use", ["DIRECT"])]),
+            ("empty-inline", {"inline": {"type": "inline", "payload": []}}, []),
+            ("outside", {"local": {"type": "file", "path": "../outside.yaml"}}, []),
+            ("bad-regex", {"inline": definitions["inline nodes"] | {"filter": "("}}, []),
+        ):
+            results[f"proxy-provider-config-{label}"] = check_config(
+                binary, config(providers, selected_groups)
+            )
+
+        with running_service(binary, contents, proxy, files={"proxies.yaml": proxy_file(local, alternate)}) as directory:
+            wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
+            providers = request(controller, "/providers/proxies")["body"]["providers"]
+            results["proxy-provider-catalog"] = sorted(providers)
+            for name in definitions:
+                results[f"proxy-provider-view-{name}"] = provider_view(controller, name)
+            for name in ("Use", "Only", "All", "Absent", "Filtered", "Ordered", "Excluded"):
+                results[f"proxy-provider-group-{name}"] = group_view(controller, name)
+            detail = request(controller, "/providers/proxies/local/Local")
+            results["proxy-provider-member-query"] = {
+                "status": detail["status"],
+                "provider": detail.get("body", {}).get("provider-name"),
+                "named-proxy-status": request(controller, "/proxies/Local")["status"],
+                "missing-status": request(controller, "/providers/proxies/local/Missing")["status"],
+                "built-in-status": request(controller, "/providers/proxies/default/DIRECT")["status"],
+                "group-explicit-status": request(controller, "/providers/proxies/Use/REJECT")["status"],
+            }
+            results["proxy-provider-query-missing"] = request(controller, "/providers/proxies/missing")
+            results["proxy-provider-update-inline"] = request(controller, "/providers/proxies/inline%20nodes", "PUT")
+            results["proxy-provider-update-compatible"] = request(controller, "/providers/proxies/Use", "PUT")
+            results["proxy-provider-update-unauthorized"] = request(
+                controller, "/providers/proxies/local", "PUT", headers={}
+            )
+            with open_local(proxy) as client, client.makefile("rb") as stream:
+                socks_request(client, stream, 1, "provider-flow.test", 10041, b"start")
+                assert stream.read(5) == b"start"
+                initial.requests.get(timeout=TIMEOUT)
+                active = wait_snapshot(controller, lambda snapshot: any(
+                    entry["metadata"]["host"] == "provider-flow.test" for entry in snapshot["connections"] or []
+                ))
+                entry = next(
+                    entry for entry in active["connections"] if entry["metadata"]["host"] == "provider-flow.test"
+                )
+                results["proxy-provider-chain"] = {
+                    field: entry[field] for field in ("chains", "providerChains", "rule")
+                }
+                results["proxy-provider-select-alternate"] = select(controller, "Use", "Alternate")
+                response = probe(proxy, "next.test", 10041, "socks5", "DIRECT")
+                results["proxy-provider-select-route"] = (
+                    response["payload"] == PAYLOAD.hex()
+                    and replacement.requests.get(timeout=TIMEOUT)[-2:] == ("next.test", 10041)
+                )
+                path = directory / "proxies.yaml"
+                path.write_text("proxies: [\n")
+                failed = request(controller, "/providers/proxies/local", "PUT")
+                results["proxy-provider-invalid-refresh"] = {
+                    "status": failed["status"], "selected": group_view(controller, "Use")["now"],
+                }
+                path.write_text(proxy_file(newer))
+                results["proxy-provider-file-auto"] = wait_for_members(controller, "Only", ["New"])
+                observed = group_view(controller, "Use")
+                results["proxy-provider-removed-selection"] = {"now": observed["now"], "all": observed["all"]}
+                client.sendall(b"still")
+                results["proxy-provider-refresh-keeps-tcp"] = stream.read(5) == b"still"
+
+            results["proxy-provider-http-initial"] = (
+                requests_for(remote, "/active") == [(["subscription"], None)]
+                and (directory / "remote.yaml").read_text() == proxy_file(proxy_definition("Remote", initial))
+            )
+            response = request(controller, "/providers/proxies/remote", "PUT")
+            results["proxy-provider-http-conditional"] = {
+                "status": response["status"], "request": requests_for(remote, "/active")[-1][1],
+            }
+            set_response(remote, "/active", proxy_file(proxy_definition("Downloaded", replacement)), '"two"')
+            response = request(controller, "/providers/proxies/remote", "PUT")
+            results["proxy-provider-http-refresh"] = {
+                "status": response["status"], "selected": select(controller, "Use", "Downloaded")["status"],
+                "member": provider_view(controller, "remote")["proxies"],
+            }
+            before = (directory / "remote.yaml").read_bytes()
+            set_response(remote, "/active", "proxies: []\n", '"bad"')
+            failed = request(controller, "/providers/proxies/remote", "PUT")
+            results["proxy-provider-http-invalid-refresh"] = {
+                "status": failed["status"], "retained": (directory / "remote.yaml").read_bytes() == before,
+                "now": group_view(controller, "Use")["now"],
+            }
+    return results
+
+
+def exercise_proxy_provider_cache(
+    binary, running_service, echo_origin, wait_for_forwarding, probe,
+):
+    proxy, controller = available_ports(2)
+    with (
+        socks_upstream() as first, socks_upstream() as second, echo_origin() as ready,
+        rule_origin() as remote, tempfile.TemporaryDirectory() as temporary,
+    ):
+        first_node = proxy_definition("Before", first)
+        next_node = proxy_definition("After", second)
+        url = f"http://{LOOPBACK}:{remote.server_address[1]}/scheduled"
+        first_document = proxy_file(first_node)
+        next_document = proxy_file(next_node)
+        set_response(remote, "/scheduled", first_document)
+        contents = (
+            f"mixed-port: {proxy}\nexternal-controller: '{LOOPBACK}:{controller}'\n"
+            f"secret: {json.dumps(SECRET)}\n"
+            f"proxy-providers: {json.dumps({'periodic': {'type': 'http', 'url': url, 'interval': 1, 'path': 'periodic.yaml', 'proxy': 'DIRECT'}})}\n"
+            "proxy-groups: [{name: Choice, type: select, use: [periodic]}]\n"
+            f"rules: ['DST-PORT,{ready.server_address[1]},DIRECT', 'MATCH,Choice']\n"
+        )
+        directory = Path(temporary)
+        with running_service(binary, contents, proxy, directory=directory):
+            wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready.server_address[1])
+            results = {"proxy-provider-cache-initial": group_view(controller, "Choice")["now"]}
+            set_response(remote, "/scheduled", next_document)
+            results["proxy-provider-periodic-update"] = wait_for_members(controller, "Choice", ["After"])
+            results["proxy-provider-periodic-cache"] = (directory / "periodic.yaml").read_text() == next_document
+            results["proxy-provider-periodic-route"] = (
+                probe(proxy, "provider-periodic.test", 10043, "socks5", "DIRECT")["payload"] == PAYLOAD.hex()
+                and second.requests.get(timeout=TIMEOUT)[-2:] == ("provider-periodic.test", 10043)
+            )
+        set_response(remote, "/scheduled", "", status=503)
+        with running_service(binary, contents, proxy, directory=directory):
+            wait_for_controller(controller)
+            results["proxy-provider-offline-cache"] = {
+                "now": group_view(controller, "Choice")["now"],
+                "status": request(controller, "/providers/proxies/periodic", "PUT")["status"],
+                "after": group_view(controller, "Choice")["now"],
+            }
+        return results
+
+
+def exercise_proxy_provider_https(
+    binary, running_service, echo_origin, wait_for_forwarding, probe,
+):
+    proxy, controller = available_ports(2)
+    with tempfile.TemporaryDirectory() as temporary, http_upstream() as relay, echo_origin() as ready:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "proxy-provider",
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        with rule_origin(context) as origin:
+            set_response(origin, "/nodes", proxy_file(proxy_definition("HTTPS Node", relay, type="http")))
+            provider = {
+                "type": "http", "url": f"https://{LOOPBACK}:{origin.server_address[1]}/nodes",
+                "proxy": "DIRECT",
+            }
+            config = (
+                f"mixed-port: {proxy}\nexternal-controller: '{LOOPBACK}:{controller}'\n"
+                f"secret: {json.dumps(SECRET)}\nproxy-providers: {json.dumps({'tls': provider})}\n"
+                "proxy-groups: [{name: Egress, type: select, use: [tls]}]\n"
+                f"rules: ['DST-PORT,{ready.server_address[1]},DIRECT', 'MATCH,Egress']\n"
+            )
+            with running_service(binary, config, proxy):
+                wait_for_controller(controller)
+                failed = request(controller, "/providers/proxies/tls", "PUT")
+                rejected = {
+                    "status": failed["status"],
+                    "nodes": provider_view(controller, "tls")["proxies"],
+                    "fallback": group_view(controller, "Egress")["now"],
+                }
+            with running_service(binary, config, proxy, environment={"SSL_CERT_FILE": str(authority[0])}):
+                wait_for_controller(controller)
+                wait_for_forwarding(proxy, "socks5", LOOPBACK, ready.server_address[1])
+                wait_for_members(controller, "Egress", ["HTTPS Node"])
+                response = probe(proxy, "provider-tls.test", 10045, "socks5", "DIRECT")
+                accepted = {
+                    "nodes": provider_view(controller, "tls")["proxies"],
+                    "relayed": response["payload"] == (PREFACE + PAYLOAD).hex(),
+                    "target": relay.requests.get(timeout=TIMEOUT)["target"],
+                }
+        return {
+            "proxy-provider-https-untrusted": rejected,
+            "proxy-provider-https-trusted": accepted,
+        }

@@ -7,6 +7,8 @@ use std::{
 use rand::prelude::IndexedRandom;
 use serde::Deserialize;
 
+use super::domain::{lower_simple, validate_domain_pattern};
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum RawHost {
@@ -72,29 +74,6 @@ impl<Value: Clone> Node<Value> {
     }
 }
 
-pub fn lower_simple(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| character.to_lowercase().next().unwrap_or(character))
-        .collect()
-}
-
-fn valid_pattern(pattern: &str) -> bool {
-    if pattern.is_empty()
-        || pattern.ends_with('.')
-        || pattern.chars().next().is_some_and(char::is_whitespace)
-        || pattern.chars().next_back().is_some_and(char::is_whitespace)
-    {
-        return false;
-    }
-    let labels: Vec<_> = pattern.split('.').collect();
-    labels.iter().enumerate().all(|(index, label)| {
-        (!label.is_empty() || (index == 0 && labels.len() > 1))
-            && (!label.contains('*') || *label == "*")
-            && (!label.contains('+') || (*label == "+" && index == 0 && labels.len() > 1))
-    })
-}
-
 pub struct Hosts {
     root: Node<HostValue>,
 }
@@ -116,10 +95,10 @@ impl DomainSet {
     }
 
     pub fn insert(&mut self, pattern: &str) -> bool {
-        if !valid_pattern(pattern) {
+        let Ok(pattern) = validate_domain_pattern(pattern) else {
             return false;
-        }
-        self.root.insert_pattern(&lower_simple(pattern), ());
+        };
+        self.root.insert_pattern(&pattern, ());
         true
     }
 
@@ -136,8 +115,8 @@ impl Hosts {
         let mut hosts = Self {
             root: Node::default(),
         };
-        hosts.root.insert_pattern(
-            "localhost",
+        hosts.root.insert(
+            &["localhost"],
             HostValue::Addresses(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
         );
         for (pattern, raw_value) in raw {
@@ -167,8 +146,8 @@ impl Hosts {
                 }
                 Err(_) => return Err(format!("hosts {pattern:?}: invalid IP list").into()),
             };
-            if valid_pattern(&pattern) {
-                hosts.root.insert_pattern(&lower_simple(&pattern), value);
+            if let Ok(pattern) = validate_domain_pattern(&pattern) {
+                hosts.root.insert_pattern(&pattern, value);
             }
         }
         hosts.check_cycles(&hosts.root)?;
@@ -176,10 +155,10 @@ impl Hosts {
     }
 
     pub fn find(&self, host: &str) -> Option<&HostValue> {
-        if !valid_pattern(host) || host.starts_with('.') {
+        if host.starts_with('.') {
             return None;
         }
-        let lower = lower_simple(host);
+        let lower = validate_domain_pattern(host).ok()?;
         self.root.search(&lower.split('.').collect::<Vec<_>>())
     }
 

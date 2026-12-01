@@ -1,0 +1,532 @@
+mod group;
+mod http;
+mod provider;
+mod socks5;
+mod tls;
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+use serde::Deserialize;
+
+use group::invalid;
+pub(crate) use group::{Group, GroupOptions};
+use http::{Http, HttpOptions};
+pub(crate) use provider::{ProxyProvider, RawProvider};
+use socks5::Socks5Options;
+pub(crate) use socks5::{Socks5, Socks5Association};
+pub(crate) use tls::Stream;
+
+const RESERVED: &[&str] = &[
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "PASS-RULE",
+];
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(crate) enum RawOutbound {
+    Socks5(Socks5Options),
+    Http(HttpOptions),
+}
+
+pub(crate) enum Entry {
+    Socks5(Socks5),
+    Http(Http),
+}
+
+impl Entry {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Socks5(proxy) => &proxy.name,
+            Self::Http(proxy) => &proxy.name,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Socks5(_) => "Socks5",
+            Self::Http(_) => "Http",
+        }
+    }
+
+    fn supports_udp(&self) -> bool {
+        match self {
+            Self::Socks5(proxy) => proxy.udp,
+            Self::Http(_) => false,
+        }
+    }
+
+    fn parse(raw: RawOutbound, directory: &Path) -> io::Result<Self> {
+        Ok(match raw {
+            RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
+            RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
+        })
+    }
+}
+
+pub(crate) struct Outbounds {
+    entries: Vec<Arc<Entry>>,
+    indices: HashMap<String, usize>,
+    groups: Vec<Group>,
+    group_indices: HashMap<String, usize>,
+    selected: RwLock<HashMap<String, String>>,
+    selection_file: Option<PathBuf>,
+    pub providers: HashMap<String, ProxyProvider>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Policy {
+    Direct,
+    Reject,
+    Compatible,
+    Proxy(Arc<Entry>),
+}
+
+impl Policy {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Reject => "REJECT",
+            Self::Compatible => "COMPATIBLE",
+            Self::Proxy(proxy) => proxy.name(),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Direct => "Direct",
+            Self::Reject => "Reject",
+            Self::Compatible => "Compatible",
+            Self::Proxy(proxy) => proxy.kind(),
+        }
+    }
+
+    pub fn supports_udp(&self) -> bool {
+        match self {
+            Self::Proxy(proxy) => proxy.supports_udp(),
+            _ => true,
+        }
+    }
+}
+
+pub(crate) struct Selection {
+    pub policy: Policy,
+    pub groups: Vec<String>,
+    pub provider: String,
+    pub udp: bool,
+}
+
+impl Selection {
+    pub fn direct() -> Self {
+        Self {
+            policy: Policy::Direct,
+            groups: Vec::new(),
+            provider: String::new(),
+            udp: true,
+        }
+    }
+}
+
+pub(crate) enum SelectError {
+    UnknownProxy,
+    NotSelector,
+    UnknownMember,
+}
+
+impl Outbounds {
+    pub fn parse(
+        options: Vec<RawOutbound>,
+        groups: Vec<GroupOptions>,
+        providers: HashMap<String, RawProvider>,
+        directory: &Path,
+        store_selected: bool,
+        etag_support: bool,
+    ) -> io::Result<Self> {
+        let mut outbounds = Self {
+            entries: Vec::with_capacity(options.len()),
+            indices: HashMap::with_capacity(options.len()),
+            groups: Vec::with_capacity(groups.len() + 1),
+            group_indices: HashMap::with_capacity(groups.len() + 1),
+            selected: RwLock::default(),
+            selection_file: store_selected.then(|| directory.join("oxidepath-selected.json")),
+            providers: providers
+                .into_iter()
+                .map(|(name, raw)| {
+                    let provider =
+                        ProxyProvider::parse(name.clone(), raw, directory, etag_support)?;
+                    Ok((name, provider))
+                })
+                .collect::<io::Result<_>>()?,
+        };
+        for options in options {
+            let proxy = Entry::parse(options, directory)?;
+            let name = proxy.name();
+            if RESERVED.contains(&name)
+                || name == "GLOBAL"
+                || outbounds
+                    .indices
+                    .insert(name.to_owned(), outbounds.entries.len())
+                    .is_some()
+            {
+                return Err(invalid(format!("duplicate proxy name {name:?}")));
+            }
+            outbounds.entries.push(Arc::new(proxy));
+        }
+        outbounds.parse_groups(groups)?;
+        Ok(outbounds)
+    }
+
+    fn parse_groups(&mut self, options: Vec<GroupOptions>) -> io::Result<()> {
+        let mut proxy_names = self
+            .entries
+            .iter()
+            .map(|entry| entry.name())
+            .collect::<Vec<_>>();
+        proxy_names.sort_unstable();
+        for (index, group) in options.iter().enumerate() {
+            group.validate()?;
+            if RESERVED.contains(&group.name.as_str())
+                || self.indices.contains_key(&group.name)
+                || self
+                    .group_indices
+                    .insert(group.name.clone(), index)
+                    .is_some()
+            {
+                return Err(invalid(format!(
+                    "duplicate proxy group name {:?}",
+                    group.name
+                )));
+            }
+        }
+        for mut group in options {
+            let filters =
+                provider::Filters::new(&group.filter, &group.exclude_filter, &group.exclude_type)?;
+            if group.include_all || group.include_all_providers {
+                group.use_providers = self.providers.keys().cloned().collect();
+                group.use_providers.sort();
+            }
+            for name in &group.use_providers {
+                if !self.providers.contains_key(name) {
+                    return Err(invalid(format!("unknown proxy provider {name:?}")));
+                }
+            }
+            if group.url.is_empty()
+                && let Some(url) = group.use_providers.iter().find_map(|name| {
+                    let url = &self.providers[name].test_url;
+                    (!url.is_empty()).then_some(url)
+                })
+            {
+                group.url.clone_from(url);
+            }
+            if group.empty_fallback.is_empty() {
+                group.empty_fallback = "COMPATIBLE".into();
+            }
+            if self.leaf(&group.empty_fallback).is_none() {
+                return Err(invalid(format!(
+                    "group {:?} has unavailable fallback {:?}",
+                    group.name, group.empty_fallback
+                )));
+            }
+            if group.include_all_proxies || group.include_all {
+                group.proxies.extend(
+                    proxy_names
+                        .iter()
+                        .copied()
+                        .filter(|name| filters.includes(name))
+                        .map(str::to_owned),
+                );
+                if group.proxies.is_empty() && group.use_providers.is_empty() {
+                    group.proxies.push(group.empty_fallback.clone());
+                }
+            }
+            if group.proxies.is_empty() && group.use_providers.is_empty() {
+                return Err(invalid(format!("group {:?} has no proxies", group.name)));
+            }
+            if !group.proxies.is_empty() && self.providers.contains_key(&group.name) {
+                return Err(invalid(format!(
+                    "duplicate proxy provider {:?}",
+                    group.name
+                )));
+            }
+            let mut members = Vec::new();
+            for member in &group.proxies {
+                let kind = match self.leaf(member) {
+                    Some(leaf) => leaf.kind(),
+                    None if self.group_indices.contains_key(member) => "Selector",
+                    None => {
+                        return Err(invalid(format!(
+                            "group {:?} has unknown member {member:?}",
+                            group.name
+                        )));
+                    }
+                };
+                if filters.allowed(member, kind) {
+                    members.push(member.clone());
+                }
+            }
+            if members.is_empty() && group.use_providers.is_empty() {
+                members.push(group.empty_fallback.clone());
+            }
+            self.groups.push(Group::new(group, members, filters, false));
+        }
+        self.validate_group_graph()?;
+        if !self.group_indices.contains_key("GLOBAL") {
+            let global = Group::global(self.default_members().map(str::to_owned).collect());
+            self.group_indices
+                .insert("GLOBAL".into(), self.groups.len());
+            self.groups.push(global);
+        }
+        Ok(())
+    }
+
+    fn validate_group_graph(&self) -> io::Result<()> {
+        let mut dependencies = vec![0; self.groups.len()];
+        let mut dependents = vec![Vec::new(); self.groups.len()];
+        for (index, group) in self.groups.iter().enumerate() {
+            for member in &group.options.proxies {
+                if let Some(&dependency) = self.group_indices.get(member) {
+                    dependencies[index] += 1;
+                    dependents[dependency].push(index);
+                }
+            }
+        }
+        let mut ready = dependencies
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &count)| (count == 0).then_some(index))
+            .collect::<Vec<_>>();
+        while let Some(index) = ready.pop() {
+            for &dependent in &dependents[index] {
+                dependencies[dependent] -= 1;
+                if dependencies[dependent] == 0 {
+                    ready.push(dependent);
+                }
+            }
+        }
+        if let Some(index) = dependencies.iter().position(|&count| count != 0) {
+            return Err(invalid(format!(
+                "proxy group cycle involving {:?}",
+                self.groups[index].options.name
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.group_indices.contains_key(name) || self.leaf(name).is_some()
+    }
+
+    pub fn leaf(&self, name: &str) -> Option<Policy> {
+        Some(match name {
+            "DIRECT" => Policy::Direct,
+            "REJECT" => Policy::Reject,
+            "COMPATIBLE" => Policy::Compatible,
+            _ => Policy::Proxy(Arc::clone(&self.entries[*self.indices.get(name)?])),
+        })
+    }
+
+    pub fn group(&self, name: &str) -> Option<&Group> {
+        self.group_indices
+            .get(name)
+            .map(|index| &self.groups[*index])
+    }
+
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub fn default_members(&self) -> impl Iterator<Item = &str> {
+        ["DIRECT", "REJECT"]
+            .into_iter()
+            .chain(self.entries.iter().map(|entry| entry.name()))
+            .chain(
+                self.groups
+                    .iter()
+                    .filter(|group| !group.implicit)
+                    .map(|group| group.options.name.as_str()),
+            )
+    }
+
+    fn group_members<'a>(&self, group: &'a Group) -> Vec<Member<'a>> {
+        let mut members = group
+            .members
+            .iter()
+            .map(|name| Member::Named(name))
+            .collect::<Vec<_>>();
+        for provider_name in &group.options.use_providers {
+            let entries = self.providers[provider_name].entries();
+            for entry in group
+                .filters
+                .sort_members(&entries, |entry| entry.name(), false)
+            {
+                if group.filters.allowed(entry.name(), entry.kind()) {
+                    members.push(Member::Provider {
+                        entry,
+                        provider: provider_name,
+                    });
+                }
+            }
+        }
+        if group.filters.reorder_across_providers()
+            && group.options.use_providers.len() + usize::from(!group.options.proxies.is_empty())
+                > 1
+        {
+            members = group.filters.sort_members(&members, Member::name, true);
+        }
+        if members.is_empty() {
+            members.push(Member::Named(&group.options.empty_fallback));
+        }
+        members
+    }
+
+    pub fn group_status<'a>(&self, group: &'a Group) -> (Vec<Member<'a>>, String, bool) {
+        let selected = self.selected.read().unwrap();
+        let members = self.group_members(group);
+        let member = selected_member(&members, group, &selected);
+        let now = member.name().to_owned();
+        let udp = !group.options.disable_udp
+            && match member {
+                Member::Named(name) => self.resolve_selected(name, &selected).udp,
+                Member::Provider { entry, .. } => entry.supports_udp(),
+            };
+        (members, now, udp)
+    }
+
+    pub fn resolve(&self, name: &str) -> Selection {
+        if let Some(policy) = self.leaf(name) {
+            return Selection {
+                udp: policy.supports_udp(),
+                policy,
+                groups: Vec::new(),
+                provider: String::new(),
+            };
+        }
+        self.resolve_selected(name, &self.selected.read().unwrap())
+    }
+
+    fn resolve_selected(&self, name: &str, selected: &HashMap<String, String>) -> Selection {
+        let mut name = name;
+        let mut groups = Vec::new();
+        let mut udp = true;
+        let mut provider = String::new();
+        let mut resolved = None;
+        while let Some(group) = self.group(name) {
+            groups.push(group.options.name.clone());
+            udp &= !group.options.disable_udp;
+            let members = self.group_members(group);
+            match selected_member(&members, group, selected) {
+                Member::Named(member_name) => name = member_name,
+                Member::Provider {
+                    entry,
+                    provider: provider_name,
+                } => {
+                    resolved = Some(Policy::Proxy(Arc::clone(entry)));
+                    provider.push_str(provider_name);
+                    break;
+                }
+            }
+        }
+        let policy = resolved.unwrap_or_else(|| self.leaf(name).expect("validated outbound name"));
+        udp &= policy.supports_udp();
+        Selection {
+            policy,
+            groups,
+            provider,
+            udp,
+        }
+    }
+
+    pub fn restore_selection(&self) -> io::Result<()> {
+        let Some(path) = &self.selection_file else {
+            return Ok(());
+        };
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        *self.selected.write().unwrap() = serde_json::from_reader(io::BufReader::new(file))?;
+        Ok(())
+    }
+
+    pub fn select(&self, name: &str, member: &str, warn: bool) -> Result<(), SelectError> {
+        let group = self.group(name).ok_or_else(|| {
+            if self.contains(name) {
+                SelectError::NotSelector
+            } else {
+                SelectError::UnknownProxy
+            }
+        })?;
+        if !self
+            .group_members(group)
+            .iter()
+            .any(|candidate| candidate.name() == member)
+        {
+            return Err(SelectError::UnknownMember);
+        }
+        let mut current = self.selected.write().unwrap();
+        current.insert(name.to_owned(), member.to_owned());
+        if let Some(path) = &self.selection_file
+            && let Err(error) = save_selection(path, &current)
+            && warn
+        {
+            eprintln!("oxidepath: save proxy selection: {error}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Member<'a> {
+    Named(&'a str),
+    Provider {
+        entry: Arc<Entry>,
+        provider: &'a str,
+    },
+}
+
+impl Member<'_> {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Named(name) => name,
+            Self::Provider { entry, .. } => entry.name(),
+        }
+    }
+}
+
+fn selected_member<'a, 'b>(
+    members: &'a [Member<'b>],
+    group: &Group,
+    selected: &HashMap<String, String>,
+) -> &'a Member<'b> {
+    let desired = selected
+        .get(&group.options.name)
+        .unwrap_or(&group.options.default_selected);
+    members
+        .iter()
+        .find(|member| member.name() == desired)
+        .unwrap_or(&members[0])
+}
+
+fn save_selection(path: &Path, selected: &HashMap<String, String>) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(file.as_file_mut(), selected)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}

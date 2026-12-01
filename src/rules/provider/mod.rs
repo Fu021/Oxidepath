@@ -17,14 +17,14 @@ use tokio::{
     time::{self, Instant},
 };
 
-static DOWNLOAD_LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
+pub(crate) static DOWNLOAD_LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
 
-use crate::{
-    config::Condition,
-    hosts::DomainSet,
-    mrs::{self, IpRanges, MrsDomains},
-    remote_provider::{Download, RemoteProvider},
-};
+mod mrs;
+pub(crate) mod remote;
+
+use crate::{dns::hosts::DomainSet, rules::Condition};
+use mrs::{IpRanges, MrsDomains};
+use remote::{Download, RemoteProvider};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -178,9 +178,9 @@ enum Source {
     },
 }
 
-struct Store {
+pub(crate) struct Store {
     directory: PathBuf,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     format: Format,
 }
 
@@ -192,8 +192,8 @@ pub enum Rules {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FileVersion {
-    modified: SystemTime,
+pub(crate) struct FileVersion {
+    pub(crate) modified: SystemTime,
     len: u64,
     #[cfg(unix)]
     identity: (u64, u64),
@@ -444,27 +444,42 @@ impl Store {
         })
     }
 
-    async fn version(&self) -> io::Result<FileVersion> {
+    pub(crate) fn for_proxies(directory: &Path, path: &Path) -> io::Result<Self> {
+        Self::new(directory, path, Format::Yaml)
+    }
+
+    pub(crate) async fn version(&self) -> io::Result<FileVersion> {
         FileVersion::read(&fs::metadata(&self.path).await?)
     }
 
-    async fn read(&self, behavior: Behavior) -> io::Result<(FileVersion, (Rules, usize))> {
+    pub(crate) async fn read_bytes(&self) -> io::Result<(FileVersion, Vec<u8>)> {
         ensure_no_symlinks(&self.directory, &self.path).await?;
-        let metadata = fs::metadata(&self.path).await?;
-        if !metadata.is_file() {
+        if !fs::metadata(&self.path).await?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "expected a rule file",
+                "expected a file",
             ));
         }
         let mut file = fs::File::open(&self.path).await?;
-        let version = FileVersion::read(&file.metadata().await?)?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a file",
+            ));
+        }
+        let version = FileVersion::read(&metadata)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).await?;
+        Ok((version, contents))
+    }
+
+    async fn read(&self, behavior: Behavior) -> io::Result<(FileVersion, (Rules, usize))> {
+        let (version, contents) = self.read_bytes().await?;
         Ok((version, self.format.compile(behavior, &contents)?))
     }
 
-    async fn write(&self, contents: &[u8]) -> io::Result<()> {
+    pub(crate) async fn write(&self, contents: &[u8]) -> io::Result<()> {
         let parent = self
             .path
             .parent()
@@ -482,7 +497,7 @@ impl Store {
         path.persist(&self.path).map_err(|error| error.error)
     }
 
-    async fn touch(&self) -> io::Result<()> {
+    pub(crate) async fn touch(&self) -> io::Result<()> {
         ensure_no_symlinks(&self.directory, &self.path).await?;
         let file = fs::File::open(&self.path).await?.into_std().await;
         file.set_modified(SystemTime::now())

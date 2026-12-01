@@ -1,0 +1,66 @@
+# 架构与目录
+
+[文档首页](README.md)
+
+Oxidepath 当前以一个 Cargo 包构建独立的代理内核。`src/main.rs` 处理 CLI 及启动配置，下列模块分别负责监听、流量处理和控制面。
+
+```text
+Oxidepath/
+├── Cargo.toml
+├── src/
+│   ├── main.rs                  CLI 入口和配置检查
+│   ├── config.rs                YAML 解码、配置校验和运行设置
+│   ├── runtime.rs               配置快照、服务启动、热重载和任务监督
+│   ├── controller.rs            REST 和 WebSocket 控制器
+│   ├── inbound/
+│   │   ├── mod.rs               入站类型
+│   │   ├── tcp.rs               HTTP CONNECT、SOCKS5 和混合 TCP 监听
+│   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
+│   ├── outbound/
+│   │   ├── mod.rs               出站注册、选择解析和选择持久化
+│   │   ├── group.rs             select 组配置与成员选择
+│   │   ├── http.rs              HTTP CONNECT 出站与认证
+│   │   ├── provider.rs          代理订阅、节点筛选及刷新
+│   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
+│   │   └── tls.rs               上游 TLS、证书校验与客户端证书
+│   ├── tunnel/
+│   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
+│   │   ├── http.rs              HTTP 请求头和响应头的有界读取
+│   │   └── statistics.rs        连接跟踪、计量及关闭
+│   ├── rules/
+│   │   ├── mod.rs               规则解析、匹配和命中统计
+│   │   └── provider/
+│   │       ├── mod.rs           规则集来源、缓存和刷新
+│   │       ├── remote.rs        HTTP(S) 下载与条件请求
+│   │       └── mrs.rs           MRS 二进制规则集
+│   └── dns/
+│       ├── mod.rs               DNS 监听、上游、缓存及 fake-IP
+│       ├── hosts.rs             静态 hosts、别名和域名集合
+│       └── domain.rs            域名模式校验与大小写归一化
+├── compat/
+│   ├── run.py                   固定版二进制黑盒差分
+│   ├── group_cases.py           代理组、全局模式和选择持久化差分
+│   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
+│   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
+│   ├── bench.py                 同机 TCP/UDP 性能对比
+│   ├── results/                 性能基准原始报告
+│   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
+├── docs/                        文档导航、使用指南、架构和性能基准
+└── .github/workflows/           Linux 双架构 CI
+```
+
+## 与 mihomo 的对应关系
+
+参考范围为 [mihomo v1.19.34 源码树](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8)。
+
+| mihomo 目录 | 主要职责 | Oxidepath 对应模块 |
+| --- | --- | --- |
+| `config/`、`hub/executor/` | 解析配置并将配置应用到服务 | `config.rs`、`runtime.rs` |
+| `listener/http/`、`listener/socks/`、`listener/mixed/` | 接受连接并协商入站协议 | `inbound/` |
+| `tunnel/`、`tunnel/statistic/` | 准备目标、执行路由和记录活跃连接 | `tunnel/` |
+| `rules/`、`rules/provider/` | 匹配规则并加载、更新规则集 | `rules/`、`rules/provider/` |
+| `dns/`、`component/resolver/`、`component/fakeip/` | 解析、缓存和地址映射 | `dns/` |
+| `hub/route/` | 控制器 API | `controller.rs` |
+| `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | 出站协议、代理组和代理订阅 | `outbound/`、`outbound/group.rs`、`outbound/provider.rs` |
+
+进站流量经 `inbound/` 解码后，交给 `tunnel/` 处理目标和策略。隧道访问 `rules/` 执行匹配，按需调用 `dns/` 做解析。控制器通过 `runtime.rs` 读取当前快照或应用重载。规则集的文件 I/O、网络获取和格式解码由 `rules/provider/` 管理。

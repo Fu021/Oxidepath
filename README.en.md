@@ -2,19 +2,21 @@
 
 [简体中文](README.md) · English
 
-Oxidepath is an experimental Rust proxy core targeting behavioral compatibility with mihomo `v1.19.34`. It runs independently of mihomo and Go. The project is at the alpha stage.
+Oxidepath is an experimental Rust proxy core targeting behavioral compatibility with mihomo `v1.19.34`.
 
 ## Current support
 
 | Area | Development version `0.1.0-alpha.2` |
 | --- | --- |
 | Inbounds | Loopback HTTP CONNECT and unauthenticated SOCKS5 TCP/UDP, with mixed or dedicated ports |
-| Routing | Domain, CIDR, destination port and rule-set matching with `DIRECT` and `REJECT` |
+| Outbounds | SOCKS5 TCP/UDP and HTTP CONNECT with optional username/password authentication and TLS |
+| Routing | Domain, CIDR, destination port and rule-set matching with `DIRECT`, `REJECT`, configured outbounds, `select` proxy groups and global mode |
 | DNS | UDP/TCP listeners and upstreams, static hosts, TTL cache, in-memory fake IPs and `redir-host` |
 | Rule providers | Inline, file and HTTP(S) sources, YAML, text and MRS v1, caching and scheduled refresh |
-| Controller | Loopback REST/WebSocket, rule and connection statistics, rule toggles and config reload |
+| Proxy providers | Inline, local file and HTTP(S) YAML nodes, with `select` groups, name filters, caching and refresh |
+| Controller | Loopback REST/WebSocket, proxy group switching and selection persistence, rule and connection statistics, rule toggles and config reload |
 
-Outbound proxy protocols, proxy groups and providers, TUN, transparent proxying, full HTTP forwarding, inbound authentication, LAN binding, encrypted DNS and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for the verified cases.
+Other outbound proxy protocols, automatic proxy groups, provider health checks and other subscription formats, TUN, transparent proxying, full HTTP forwarding, inbound authentication, LAN binding, encrypted DNS and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for the verified cases.
 
 ## Install
 

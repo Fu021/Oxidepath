@@ -13,14 +13,45 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Protocol},
+    config::{Config, LogLevel},
+    controller,
     dns::{self, Resolver},
-    proxy,
-    statistics::Manager,
-    udp,
+    inbound::{Protocol, socks5_udp, tcp},
+    outbound::SelectError,
+    tunnel::statistics::Manager,
 };
 
 type InboundKey = (SocketAddr, Protocol);
+
+pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io::Result<()> {
+    let mut tasks = JoinSet::new();
+    let manager = Arc::new(Manager::default());
+    let controller_address = config.controller;
+    let (runtime, mut failures) =
+        Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
+    let ticker = Arc::clone(&manager);
+    tasks.spawn(async move {
+        ticker.tick().await;
+        Ok(())
+    });
+    if let Some(address) = controller_address {
+        let listener = TcpListener::bind(address).await.map_err(|error| {
+            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
+        })?;
+        tasks.spawn(controller::serve(
+            listener,
+            Arc::clone(&runtime),
+            Arc::clone(&manager),
+        ));
+    }
+    tokio::select! {
+        result = tasks.join_next() => match result {
+            Some(result) => result?,
+            None => Err(io::Error::other("runtime stopped")),
+        },
+        result = failures.recv() => Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
+    }
+}
 
 pub struct Snapshot {
     pub config: Arc<Config>,
@@ -51,6 +82,8 @@ impl Runtime {
         config_path: PathBuf,
     ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<io::Error>)> {
         let (failures, receiver) = mpsc::unbounded_channel();
+        config.restore_proxy_selection();
+        config.initialize_proxy_providers().await;
         config.initialize_rule_providers().await;
         let resolver = config.dns.as_ref().map(|dns| Arc::new(Resolver::new(dns)));
         let runtime = Arc::new(Self {
@@ -83,10 +116,25 @@ impl Runtime {
         Arc::clone(&self.current.read().unwrap())
     }
 
+    pub fn select_proxy(&self, name: &str, member: &str) -> Result<(), SelectError> {
+        let current = self.current.read().unwrap();
+        let config = &current.config;
+        config
+            .outbounds
+            .select(name, member, config.log_level() >= LogLevel::Warning)
+    }
+
     pub async fn refresh_rule_provider(&self, name: &str) -> Option<io::Result<()>> {
         let _active = Arc::clone(&self.provider_updates).read_owned().await;
         let snapshot = self.snapshot();
         let provider = snapshot.config.rule_providers.get(name)?;
+        Some(provider.refresh().await)
+    }
+
+    pub async fn refresh_proxy_provider(&self, name: &str) -> Option<io::Result<()>> {
+        let _active = Arc::clone(&self.provider_updates).read_owned().await;
+        let snapshot = self.snapshot();
+        let provider = snapshot.config.outbounds.providers.get(name)?;
         Some(provider.refresh().await)
     }
 
@@ -147,15 +195,20 @@ impl Runtime {
         let (result, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _provider_updates = updates.write_owned().await;
+            config.initialize_proxy_providers().await;
             config.initialize_rule_providers().await;
             let resolver = config.dns.as_ref().map(|dns| Arc::new(Resolver::new(dns)));
             if let (Some(resolver), Some(previous)) = (&resolver, &previous_resolver) {
                 resolver.inherit(previous);
             }
-            *runtime.current.write().unwrap() = Arc::new(Snapshot {
-                config: Arc::new(config),
-                resolver,
-            });
+            {
+                let mut current = runtime.current.write().unwrap();
+                config.restore_proxy_selection();
+                *current = Arc::new(Snapshot {
+                    config: Arc::new(config),
+                    resolver,
+                });
+            }
             runtime.replace(&mut services, prepared);
             let _ = result.send(());
         });
@@ -227,6 +280,14 @@ impl Runtime {
                 config.rule_providers[&name].watch().await;
             });
         }
+        for name in config.outbounds.providers.keys() {
+            let name = name.clone();
+            let config = Arc::clone(&config);
+            let updates = Arc::clone(&self.provider_updates);
+            services.providers.spawn(async move {
+                config.outbounds.providers[&name].watch(&updates).await;
+            });
+        }
     }
 
     fn spawn_inbound(
@@ -236,14 +297,14 @@ impl Runtime {
         tcp: TcpListener,
         udp: Option<UdpSocket>,
     ) {
-        let mut tasks = vec![self.supervise(proxy::listen(
+        let mut tasks = vec![self.supervise(tcp::listen(
             tcp,
             key.1,
             Arc::clone(self),
             Arc::clone(&self.manager),
         ))];
         if let Some(udp) = udp {
-            tasks.push(self.supervise(udp::listen(
+            tasks.push(self.supervise(socks5_udp::listen(
                 udp,
                 Arc::clone(self),
                 Arc::clone(&self.manager),

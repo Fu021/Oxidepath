@@ -1,0 +1,150 @@
+pub(crate) mod http;
+pub(crate) mod statistics;
+
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+};
+
+use tokio::{io::BufReader, net::TcpStream};
+use tokio_util::either::Either;
+
+use crate::{
+    config::Config,
+    dns::{MappedHost, Resolver},
+    outbound::{Entry, Policy, Selection, Stream},
+    rules::RuleTable,
+};
+
+pub(crate) enum Network {
+    Tcp,
+    Udp,
+}
+
+pub(crate) struct Target {
+    pub host: String,
+    pub port: u16,
+}
+
+pub(crate) struct Route {
+    pub target: Target,
+    pub selection: Selection,
+    pub rule: Option<(&'static str, String)>,
+    pub host: String,
+    pub destination: Option<IpAddr>,
+    pub dns_mode: &'static str,
+}
+
+pub(crate) type TcpTunnel = Either<Stream, Box<BufReader<Stream>>>;
+
+pub(crate) async fn dial(
+    route: &Route,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    let endpoint = match &route.selection.policy {
+        Policy::Proxy(proxy) => match proxy.as_ref() {
+            Entry::Socks5(proxy) => &proxy.server,
+            Entry::Http(proxy) => &proxy.server,
+        },
+        _ => &route.target,
+    };
+    let stream = dial_endpoint(endpoint, config, resolver).await?;
+    let remote = stream.peer_addr()?.ip().to_canonical();
+    let stream = match &route.selection.policy {
+        Policy::Proxy(proxy) => match proxy.as_ref() {
+            Entry::Socks5(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
+            Entry::Http(proxy) => {
+                Either::Right(Box::new(proxy.connect(stream, &route.target).await?))
+            }
+        },
+        _ => Either::Left(Either::Left(stream)),
+    };
+    Ok((stream, remote))
+}
+
+pub(crate) async fn dial_endpoint(
+    endpoint: &Target,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) -> io::Result<TcpStream> {
+    let mut addresses = config
+        .lookup(&endpoint.host, endpoint.port, resolver)
+        .await?;
+    addresses.retain(|address| {
+        !config.listeners.iter().any(|(local, _)| local == address)
+            && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
+    });
+    TcpStream::connect(addresses.as_slice()).await
+}
+
+pub(crate) async fn route_target(
+    mut target: Target,
+    source: SocketAddr,
+    config: &Config,
+    resolver: Option<&Resolver>,
+    network: Network,
+) -> io::Result<Option<Route>> {
+    target.host = target.host.trim_end_matches('.').to_owned();
+    let literal = target
+        .host
+        .parse::<IpAddr>()
+        .ok()
+        .map(|address| address.to_canonical());
+    let mapping = match literal.zip(resolver) {
+        Some((address, resolver)) => resolver.recover_host(address)?,
+        None => None,
+    };
+    let (host, destination, dial_ip) = match &mapping {
+        Some(MappedHost::Fake(name)) => {
+            let (_, address) = config.hosts.resolve(name);
+            (name.as_str(), address, address)
+        }
+        Some(MappedHost::Real(name)) => {
+            let (alias, address) = config.hosts.resolve(name);
+            let host = if address.is_some() { name } else { alias };
+            (host, address.or(literal), address)
+        }
+        None if literal.is_some() => ("", literal, literal),
+        None => {
+            let (host, address) = config.hosts.resolve(&target.host);
+            (host, address, address)
+        }
+    };
+    let decision = RuleTable::policy(
+        config,
+        host,
+        target.port,
+        source,
+        destination,
+        resolver,
+        network,
+    )
+    .await;
+    if matches!(decision.selection.policy, Policy::Reject) {
+        return Ok(None);
+    }
+    let dns_mode = if dial_ip.is_some() && !host.is_empty() {
+        "hosts"
+    } else {
+        match &mapping {
+            Some(MappedHost::Fake(_)) => "fake-ip",
+            Some(MappedHost::Real(_)) => "redir-host",
+            None => "normal",
+        }
+    };
+    let host = host.to_owned();
+    if let Some(address) = dial_ip {
+        target.host = address.to_string();
+    } else if !host.is_empty() {
+        target.host.clone_from(&host);
+    }
+    Ok(Some(Route {
+        target,
+        selection: decision.selection,
+        rule: decision.rule,
+        host,
+        destination: decision.destination,
+        dns_mode,
+    }))
+}

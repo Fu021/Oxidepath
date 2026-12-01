@@ -7,6 +7,7 @@ use std::{
 };
 
 use tokio::{
+    io::AsyncReadExt,
     net::UdpSocket,
     sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
@@ -14,12 +15,17 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Protocol},
+    config::Config,
     dns::Resolver,
-    proxy::{Route, Target, route_target},
+    outbound::{Entry, Policy, Socks5Association, Stream},
     runtime::Runtime,
-    statistics::{Guard, Manager, Metadata},
+    tunnel::{
+        Network, Route, Target, dial_endpoint, route_target,
+        statistics::{Guard, Manager, Metadata},
+    },
 };
+
+use super::Protocol;
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -169,11 +175,56 @@ impl Relay {
     }
 }
 
-async fn receive(socket: &Option<UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
     match socket {
         Some(socket) => socket.recv_from(buffer).await,
         None => future::pending().await,
     }
+}
+
+async fn association_closed(control: Option<&mut Stream>) {
+    let Some(control) = control else {
+        return future::pending().await;
+    };
+    let mut buffer = [0; 512];
+    while let Ok(1..) = control.read(&mut buffer).await {}
+}
+
+async fn send_direct(
+    socket: &mut Option<UdpSocket>,
+    address: SocketAddr,
+    payload: &[u8],
+) -> io::Result<usize> {
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            let bind = if address.is_ipv4() {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            } else {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            };
+            socket.insert(UdpSocket::bind(bind).await?)
+        }
+    };
+    socket.send_to(payload, address).await
+}
+
+async fn send_reply(
+    listener: &UdpSocket,
+    peer: SocketAddr,
+    source: SocketAddr,
+    payload: &[u8],
+    reverse: &HashMap<IpAddr, IpAddr>,
+    guard: Option<&Guard>,
+) {
+    if let Some(guard) = guard {
+        guard.downloaded(payload.len());
+    }
+    let source = SocketAddr::new(
+        *reverse.get(&source.ip()).unwrap_or(&source.ip()),
+        source.port(),
+    );
+    let _ = listener.send_to(&encode(source, payload), peer).await;
 }
 
 async fn cancelled(guard: &mut Option<Guard>) {
@@ -195,16 +246,23 @@ async fn run_session(
 ) {
     let mut ipv4 = None;
     let mut ipv6 = None;
+    let mut association: Option<Socks5Association> = None;
     let mut first = true;
     let mut destinations = HashMap::<String, IpAddr>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
     let mut buffer4 = vec![0; MAX_PACKET];
     let mut buffer6 = vec![0; MAX_PACKET];
+    let mut proxy_buffer = Vec::new();
     let mut expires = Instant::now() + IDLE_TIMEOUT;
     let mut guard: Option<Guard> = None;
     loop {
+        let (relay, control) = match &mut association {
+            Some(association) => (Some(&association.socket), Some(&mut association.control)),
+            None => (None, None),
+        };
         tokio::select! {
             _ = cancelled(&mut guard) => break,
+            _ = association_closed(control) => break,
             result = timeout_at(expires, receiver.recv()) => {
                 let Ok(Some(packet)) = result else { break };
                 let original_ip = packet.target.host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
@@ -212,12 +270,15 @@ async fn run_session(
                 let mut target = packet.target;
                 let mut route_info = None;
                 if first {
-                    let Ok(Ok(Some(Route {target: routed, host, dns_mode, rule, ..}))) = tokio::time::timeout(
+                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        route_target(target, peer, &config, resolver.as_deref()),
+                        route_target(target, peer, &config, resolver.as_deref(), Network::Udp),
                     ).await else { break };
+                    if matches!(&selection.policy, Policy::Proxy(proxy) if matches!(proxy.as_ref(), Entry::Http(_))) {
+                        break;
+                    }
                     target = routed;
-                    route_info = Some((host, dns_mode, rule));
+                    route_info = Some((selection, host, dns_mode, rule));
                 } else if let Some(ip) = destinations.get(&destination_key) {
                     target.host = ip.to_string();
                 } else if let Some(ip) = original_ip
@@ -243,6 +304,7 @@ async fn run_session(
                 let addresses = match tokio::select! {
                     biased;
                     _ = cancelled(&mut guard) => break,
+                    _ = association_closed(association.as_mut().map(|association| &mut association.control)) => break,
                     result = lookup => result,
                 } {
                     Ok(Ok(addresses)) => addresses,
@@ -253,49 +315,72 @@ async fn run_session(
                         *local == *address && matches!(protocol, Protocol::Mixed | Protocol::Socks5)
                     }) && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
                 }) else { continue };
-                let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
-                if socket.is_none() {
-                    let bind = if address.is_ipv4() {
-                        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-                    } else {
-                        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-                    };
-                    *socket = UdpSocket::bind(bind).await.ok();
-                }
-                if let Some(socket) = socket
-                    && socket.send_to(&packet.payload, address).await.is_ok()
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::Socks5(proxy) = entry.as_ref()
                 {
-                    if let Some((host, dns_mode, rule)) = route_info {
-                        let Ok(inbound) = listener.local_addr() else { break };
-                        guard = Some(manager.register(Metadata {
-                            source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote: None,
-                            network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
-                            host, dns_mode, rule,
-                        }));
-                    }
-                    if let Some(guard) = &guard {
-                        guard.uploaded(packet.payload.len());
-                    }
-                    destinations.entry(destination_key).or_insert(address.ip());
-                    if let Some(original_ip) = original_ip {
-                        reverse.entry(address.ip()).or_insert(original_ip);
-                    }
-                    first = false;
-                    expires = Instant::now() + IDLE_TIMEOUT;
+                    let open = async {
+                        let control = dial_endpoint(&proxy.server, &config, resolver.as_deref()).await?;
+                        proxy.associate(control).await
+                    };
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    association = Some(opened);
+                    proxy_buffer.resize(MAX_PACKET, 0);
                 }
-            }
-            result = receive(&ipv4, &mut buffer4) => {
-                let Ok((size, source)) = result else { break };
-                if let Some(guard) = &guard { guard.downloaded(size); }
-                let source = SocketAddr::new(*reverse.get(&source.ip()).unwrap_or(&source.ip()), source.port());
-                let _ = listener.send_to(&encode(source, &buffer4[..size]), peer).await;
+                if let Some(association) = &association {
+                    if association.socket.send(&encode(address, &packet.payload)).await.is_err() {
+                        break;
+                    }
+                } else {
+                    let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
+                    if send_direct(socket, address, &packet.payload).await.is_err() {
+                        continue;
+                    }
+                }
+                if let Some((selection, host, dns_mode, rule)) = route_info {
+                    let Ok(inbound) = listener.local_addr() else { break };
+                    let remote = match &selection.policy {
+                        Policy::Proxy(entry) => match entry.as_ref() {
+                            Entry::Socks5(proxy) => proxy.server.host.clone(),
+                            Entry::Http(proxy) => proxy.server.host.clone(),
+                        },
+                        _ => String::new(),
+                    };
+                    guard = Some(manager.register(Metadata {
+                        source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
+                        proxy: selection.policy.name(), groups: &selection.groups, provider: &selection.provider,
+                        network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
+                        host, dns_mode, rule,
+                    }));
+                }
+                if let Some(guard) = &guard {
+                    guard.uploaded(packet.payload.len());
+                }
+                destinations.entry(destination_key).or_insert(address.ip());
+                if let Some(original_ip) = original_ip {
+                    reverse.entry(address.ip()).or_insert(original_ip);
+                }
+                first = false;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
-            result = receive(&ipv6, &mut buffer6) => {
+            result = receive(ipv4.as_ref(), &mut buffer4) => {
                 let Ok((size, source)) = result else { break };
-                if let Some(guard) = &guard { guard.downloaded(size); }
-                let source = SocketAddr::new(*reverse.get(&source.ip()).unwrap_or(&source.ip()), source.port());
-                let _ = listener.send_to(&encode(source, &buffer6[..size]), peer).await;
+                send_reply(&listener, peer, source, &buffer4[..size], &reverse, guard.as_ref()).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive(ipv6.as_ref(), &mut buffer6) => {
+                let Ok((size, source)) = result else { break };
+                send_reply(&listener, peer, source, &buffer6[..size], &reverse, guard.as_ref()).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive(relay, &mut proxy_buffer) => {
+                let Ok((size, _)) = result else { break };
+                let Some(packet) = parse(&proxy_buffer[..size]) else { break };
+                let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
+                let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
+                send_reply(&listener, peer, source, &packet.payload, &reverse, guard.as_ref()).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }

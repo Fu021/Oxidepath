@@ -1,0 +1,227 @@
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+};
+
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+};
+use tokio_util::either::Either;
+
+use crate::tunnel::{Target, statistics::make_id};
+
+use super::tls::{self, Stream};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct Socks5Options {
+    name: String,
+    server: String,
+    port: u16,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    tls: bool,
+    #[serde(default)]
+    skip_cert_verify: bool,
+    #[serde(default)]
+    name_cert_verify: String,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    certificate: String,
+    #[serde(default)]
+    private_key: String,
+    #[serde(default)]
+    udp: bool,
+}
+
+pub(crate) struct Socks5 {
+    pub name: String,
+    pub id: String,
+    pub server: Target,
+    pub udp: bool,
+    credentials: Option<(String, String)>,
+    tls: Option<tls::Client>,
+}
+
+pub(crate) struct Socks5Association {
+    pub socket: UdpSocket,
+    pub control: Stream,
+}
+
+impl Socks5 {
+    pub fn new(options: Socks5Options, directory: &Path) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
+            return Err(invalid(
+                "SOCKS5 outbounds require a name, server and nonzero port",
+            ));
+        }
+        if options.username.len() > 255 || options.password.len() > 255 {
+            return Err(invalid("SOCKS5 credentials exceed 255 bytes"));
+        }
+        let tls = options
+            .tls
+            .then(|| {
+                tls::Client::new(
+                    &options.server,
+                    directory,
+                    tls::Options {
+                        skip_cert_verify: options.skip_cert_verify,
+                        name_cert_verify: &options.name_cert_verify,
+                        fingerprint: &options.fingerprint,
+                        certificate: &options.certificate,
+                        private_key: &options.private_key,
+                    },
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            id: make_id(),
+            name: options.name,
+            server: Target {
+                host: options.server,
+                port: options.port,
+            },
+            udp: options.udp,
+            credentials: (!options.username.is_empty())
+                .then_some((options.username, options.password)),
+            tls,
+        })
+    }
+
+    pub async fn connect(&self, stream: TcpStream, target: &Target) -> io::Result<Stream> {
+        let mut stream = self.transport(stream).await?;
+        self.handshake(&mut stream, 1, target).await?;
+        Ok(stream)
+    }
+
+    pub async fn associate(&self, stream: TcpStream) -> io::Result<Socks5Association> {
+        let peer = stream.peer_addr()?.ip().to_canonical();
+        let mut control = self.transport(stream).await?;
+        let target = Target {
+            host: Ipv4Addr::UNSPECIFIED.to_string(),
+            port: 0,
+        };
+        let mut relay = self
+            .handshake(&mut control, 3, &target)
+            .await?
+            .ok_or_else(|| invalid_reply("upstream SOCKS5 UDP relay requires an IP address"))?;
+        if relay.ip().is_unspecified() {
+            relay.set_ip(peer);
+        }
+        let socket = UdpSocket::bind(if relay.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        })
+        .await?;
+        socket.connect(relay).await?;
+        Ok(Socks5Association { socket, control })
+    }
+
+    async fn transport(&self, stream: TcpStream) -> io::Result<Stream> {
+        match &self.tls {
+            Some(tls) => tls.connect(stream).await,
+            None => Ok(Either::Left(stream)),
+        }
+    }
+
+    async fn handshake(
+        &self,
+        stream: &mut Stream,
+        command: u8,
+        target: &Target,
+    ) -> io::Result<Option<SocketAddr>> {
+        let method = if self.credentials.is_some() { 2 } else { 0 };
+        stream.write_all(&[5, 1, method]).await?;
+        stream.flush().await?;
+        let mut response = [0; 2];
+        stream.read_exact(&mut response).await?;
+        if response != [5, method] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "upstream SOCKS5 server declined the offered authentication method",
+            ));
+        }
+        if let Some((username, password)) = &self.credentials {
+            let mut auth = vec![1, username.len() as u8];
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            stream.write_all(&auth).await?;
+            stream.flush().await?;
+            stream.read_exact(&mut response).await?;
+            if response != [1, 0] {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "upstream SOCKS5 authentication failed",
+                ));
+            }
+        }
+
+        let mut request = vec![5, command, 0];
+        match target.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                request.push(1);
+                request.extend_from_slice(&ip.octets());
+            }
+            Ok(IpAddr::V6(ip)) => {
+                request.push(4);
+                request.extend_from_slice(&ip.octets());
+            }
+            Err(_) => {
+                let host = target.host.as_bytes();
+                let length = u8::try_from(host.len()).ok().filter(|length| *length != 0);
+                let length = length.ok_or_else(|| invalid_reply("invalid SOCKS5 target length"))?;
+                request.extend_from_slice(&[3, length]);
+                request.extend_from_slice(host);
+            }
+        }
+        request.extend_from_slice(&target.port.to_be_bytes());
+        stream.write_all(&request).await?;
+        stream.flush().await?;
+
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply).await?;
+        let [version, status, reserved, address_type] = reply;
+        if version != 5 || reserved != 0 {
+            return Err(invalid_reply("invalid upstream SOCKS5 reply"));
+        }
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "upstream SOCKS5 request failed ({status})"
+            )));
+        }
+        let address = match address_type {
+            1 => {
+                let mut address = [0; 4];
+                stream.read_exact(&mut address).await?;
+                Some(IpAddr::from(address))
+            }
+            3 => {
+                let length = usize::from(stream.read_u8().await?);
+                stream.read_exact(&mut [0; 255][..length]).await?;
+                None
+            }
+            4 => {
+                let mut address = [0; 16];
+                stream.read_exact(&mut address).await?;
+                Some(IpAddr::from(address).to_canonical())
+            }
+            _ => return Err(invalid_reply("invalid upstream SOCKS5 address type")),
+        };
+        let port = stream.read_u16().await?;
+        Ok(address.map(|address| SocketAddr::new(address, port)))
+    }
+}
+
+fn invalid_reply(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
