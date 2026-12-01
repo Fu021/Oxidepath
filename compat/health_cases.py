@@ -271,7 +271,13 @@ class HealthRelay(socketserver.StreamRequestHandler):
             self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
         host, port = target.rsplit(":", 1)
-        with socket.create_connection((host, int(port)), timeout=TIMEOUT) as upstream:
+        try:
+            upstream = socket.create_connection(
+                (self.server.target_host or host, int(port)), timeout=TIMEOUT,
+            )
+        except ConnectionError:
+            return
+        with upstream:
             self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             active = [self.connection, upstream]
             while active:
@@ -289,11 +295,12 @@ class HealthRelay(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def health_relay():
+def health_relay(target_host=None):
     with socketserver.ThreadingTCPServer((LOOPBACK, 0), HealthRelay) as server:
         server.daemon_threads = True
         server.enabled = True
         server.requests = queue.Queue()
+        server.target_host = target_host
         worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         try:

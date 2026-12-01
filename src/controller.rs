@@ -231,7 +231,9 @@ fn group_view(outbounds: &Outbounds, group: &Group) -> Value {
                 .collect::<Vec<_>>()
         ),
     );
-    fields.insert("now".into(), json!(now));
+    if kind != GroupType::LoadBalance {
+        fields.insert("now".into(), json!(now));
+    }
     fields.insert("hidden".into(), json!(group.options.hidden));
     fields.insert("icon".into(), json!(group.options.icon));
     fields.insert("testUrl".into(), json!(group.test_url()));
@@ -241,7 +243,9 @@ fn group_view(outbounds: &Outbounds, group: &Group) -> Value {
             "expectedStatus".into(),
             json!(group.options.expected_status.input()),
         );
-        fields.insert("fixed".into(), json!(fixed));
+        if kind.can_pin() {
+            fields.insert("fixed".into(), json!(fixed));
+        }
     }
     group.health.view(&mut view);
     view
@@ -321,7 +325,7 @@ async fn group_delay(
     let Some(group) = outbounds.group(&name) else {
         return error(StatusCode::NOT_FOUND, "Resource not found");
     };
-    if group.options.kind() != GroupType::Select {
+    if group.options.kind().can_pin() {
         clear_group_selection(Arc::clone(&snapshot), name).await;
     }
     let Some(mut query) = DelayQuery::parse(&request, false) else {
@@ -409,7 +413,7 @@ async fn delete_proxy(
     let outbounds = &snapshot.config.outbounds;
     if outbounds
         .group(&name)
-        .is_some_and(|group| group.options.kind() != GroupType::Select)
+        .is_some_and(|group| group.options.kind().can_pin())
     {
         clear_group_selection(snapshot, name).await;
         StatusCode::NO_CONTENT.into_response()

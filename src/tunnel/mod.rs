@@ -13,7 +13,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{MappedHost, Resolver},
-    outbound::{Entry, Policy, Selection, ShadowsocksStream, Stream},
+    outbound::{Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream},
     rules::{Decision, RuleTable},
 };
 
@@ -30,6 +30,24 @@ pub(crate) struct RouteSource<'a> {
     pub name: &'a str,
     pub proxy: &'a str,
     pub rule: &'a str,
+    pub user: &'a str,
+}
+
+impl<'a> RouteSource<'a> {
+    pub fn selection_context(
+        self,
+        host: &'a str,
+        destination: Option<IpAddr>,
+        network: Network,
+    ) -> SelectionContext<'a> {
+        SelectionContext {
+            host,
+            destination,
+            source: Some(self.address.ip().to_canonical()),
+            user: self.user,
+            network: Some(network),
+        }
+    }
 }
 
 pub(crate) struct Target {
@@ -150,7 +168,10 @@ pub(crate) async fn route_target(
                 format!("proxy {:?} not found", source.proxy),
             ));
         }
-        let selection = config.outbounds.resolve(source.proxy);
+        let selection = config.outbounds.resolve(
+            source.proxy,
+            source.selection_context(host, destination, network),
+        );
         if matches!(network, Network::Udp) && !selection.udp {
             return Ok(None);
         }

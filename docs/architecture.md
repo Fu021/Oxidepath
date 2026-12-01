@@ -25,6 +25,7 @@ Oxidepath/
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
+│   │   ├── load_balance.rs     轮询、一致性哈希和会话黏性
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
@@ -63,6 +64,7 @@ Oxidepath/
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
+│   ├── load_balance_cases.py    轮询、域名与用户绑定、故障恢复差分
 │   ├── logical_rule_cases.py    逻辑规则、嵌套子表和控制器差分
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── policy_cases.py          保留策略、代理组切换和 UDP 差分

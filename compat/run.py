@@ -33,6 +33,7 @@ from http_inbound_cases import (
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from inbound_cases import exercise_inbound, exercise_socks4
+from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
@@ -547,6 +548,10 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_lazy_provider(binary, running_service, echo_origin, probe))
     results.update(exercise_provider_group_url(binary, running_service))
+    results.update(exercise_load_balance(
+        binary, running_service, check_config, echo_origin, wait_for_forwarding, probe,
+        open_local, socks_address, PAYLOAD, REPLY,
+    ))
     results.update(exercise_http_outbound(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

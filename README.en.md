@@ -10,13 +10,13 @@ Oxidepath is an experimental Rust proxy core targeting behavioral compatibility 
 | --- | --- |
 | Inbounds | HTTP forwarding and CONNECT, SOCKS4/4a CONNECT and SOCKS5 TCP/UDP, with mixed, dedicated or named listeners, TCP user authentication, LAN binding and TCP source filtering |
 | Outbounds | SOCKS5 TCP/UDP, HTTP CONNECT, Trojan TCP/UDP, and Shadowsocks AEAD TCP/UDP. SOCKS5, HTTP CONNECT, and Trojan support TLS |
-| Routing | Domain, CIDR, port range, TCP/UDP, inbound name and rule-set matching, with logical conditions, nested sub-rules, `DIRECT`, `REJECT`, `PASS`, `PASS-RULE`, configured outbounds, `select`, `url-test` and `fallback` proxy groups, and global mode |
+| Routing | Domain, CIDR, port range, TCP/UDP, inbound name and rule-set matching, with logical conditions, nested sub-rules, `DIRECT`, `REJECT`, `PASS`, `PASS-RULE`, configured outbounds, `select`, `url-test`, `fallback` and `load-balance` proxy groups, and global mode |
 | DNS | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, upstream selection by domain and rule set, domain and CIDR fallback filters, static hosts, TTL cache, in-memory fake IPs and `redir-host` |
 | Rule providers | Inline, file and HTTP(S) sources, YAML, text and MRS v1, caching and scheduled refresh |
 | Proxy providers | Inline, local file and HTTP(S) YAML nodes, with proxy groups, name filters, caching, refresh and basic health checks |
 | Controller | Loopback REST/WebSocket, proxy group switching and selection persistence, delay tests, rule and connection statistics, rule toggles and config reload |
 
-Other inbound and outbound proxy protocols, `load-balance` groups, other subscription formats, TUN, transparent proxying, DoQ and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for verified cases and health-check limitations.
+Other inbound and outbound proxy protocols, other subscription formats, TUN, transparent proxying, DoQ and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for verified cases.
 
 ## Install
 

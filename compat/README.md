@@ -18,7 +18,7 @@
 | Trojan 出站 | 标准 TCP/TLS 传输、IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一 TLS 会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | WebSocket、gRPC、Reality、ECH、TLS 指纹、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和原生 UDP，IPv4/IPv6 和域名目标，内联订阅、`select` 组与控制器列表 | AEAD-2022、其他密码套件、插件和 UDP over TCP |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
-| 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留；`fallback` 定期探测、故障切换与恢复、`url-test` 基础测速选择 | `load-balance`、测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、更多正则与内置策略边界 |
+| 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
 | DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
@@ -45,6 +45,8 @@ HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证�
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
 健康检查用例使用本机 HEAD 源站和真正转发的 HTTP CONNECT 上游，验证测速历史、预期状态码、重定向不跟随、超时、订阅懒检查、组注册测试 URL，以及 `fallback` 的故障切换、恢复、固定选择和两条路径上的端到端载荷。`url-test` 覆盖基本选择与组测速。超出这些用例的时序和故障行为仍待差分。
+
+负载均衡用例覆盖嵌套选择组中的 TCP 轮询、独立 UDP 会话轮询、`disable-udp` 规则回退、同一可注册域名的子域名归组，以及两种哈希策略下认证用户访问不同目标时的节点稳定性。轮询与一致性哈希验证了跳过故障节点，轮询还验证了恢复后重新加入。两种内核分别在进程内初始化哈希种子，差分比较分配是否稳定和失效时的行为。Oxidepath 将 `psl` 的公共后缀数据编入二进制。
 
 HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定向透传、Host 路由、逐跳请求头和响应头过滤、保活、上游主动关闭、101 升级、两类出站、HTTPS 源站证书校验及控制器断连。Oxidepath 使用 HTTP/1.1 连接源站。HTTP/2 源站协商、自动重试和完整的 HTTP/1.0 转发边界仍待差分。
 

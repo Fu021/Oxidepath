@@ -26,10 +26,10 @@ use url::{Position, Url};
 use crate::{
     ranges::U16Ranges,
     runtime::Snapshot,
-    tunnel::{Target, dial_policy},
+    tunnel::{Network, Target, dial_policy},
 };
 
-use super::{Group, Member, Policy, connect_origin, group::invalid};
+use super::{Member, Policy, SelectionContext, connect_origin, group::invalid};
 
 const HISTORY_LIMIT: usize = 10;
 
@@ -111,6 +111,10 @@ struct History {
 }
 
 impl HealthHistory {
+    fn record(&self, url: &str, delay: u16, expected: bool) {
+        self.0.write().unwrap().record(url, delay, expected);
+    }
+
     pub fn view(&self, proxy: &mut serde_json::Value) {
         let history = self.0.read().unwrap();
         proxy["alive"] = history.overall.is_alive().into();
@@ -215,17 +219,12 @@ pub(crate) struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    async fn run(
-        &self,
-        snapshot: &Snapshot,
-        policy: &Policy,
-        group: Option<&Group>,
-    ) -> Result<u16, ProbeError> {
+    pub async fn member(&self, snapshot: &Snapshot, member: Member<'_>) -> Result<u16, ProbeError> {
         let start = Instant::now();
         let result = if self.timeout.is_zero() {
             Err(ProbeError::Timeout)
         } else {
-            match timeout(self.timeout, http_head(snapshot, policy, self.url)).await {
+            match timeout(self.timeout, http_head(snapshot, &member, self.url)).await {
                 Ok(Ok(status)) => {
                     let elapsed = start.elapsed().as_millis().clamp(1, u16::MAX.into()) as u16;
                     Ok((elapsed, self.expected.matches(status)))
@@ -235,21 +234,20 @@ impl Probe<'_> {
             }
         };
         let (delay, expected) = result.as_ref().copied().unwrap_or_default();
-        let history = match group {
-            Some(group) => &group.health,
-            None => snapshot.config.outbounds.policy_health(policy),
-        };
-        history.0.write().unwrap().record(self.url, delay, expected);
-        result.map(|(delay, _)| delay)
-    }
-
-    pub async fn member(&self, snapshot: &Snapshot, member: Member<'_>) -> Result<u16, ProbeError> {
         let outbounds = &snapshot.config.outbounds;
-        let (policy, group) = match member {
-            Member::Named(name) => (outbounds.resolve(name).policy, outbounds.group(name)),
-            Member::Provider { entry, .. } => (Policy::Proxy(entry), None),
-        };
-        self.run(snapshot, &policy, group).await
+        match member {
+            Member::Named(name) => match outbounds.group(name) {
+                Some(group) => group.health.record(self.url, delay, expected),
+                None => {
+                    let policy = outbounds.leaf(name).expect("validated outbound name");
+                    outbounds
+                        .policy_health(&policy)
+                        .record(self.url, delay, expected);
+                }
+            },
+            Member::Provider { entry, .. } => entry.health().record(self.url, delay, expected),
+        }
+        result.map(|(delay, _)| delay)
     }
 
     async fn named_member(
@@ -286,7 +284,7 @@ impl Probe<'_> {
     }
 }
 
-async fn http_head(snapshot: &Snapshot, policy: &Policy, url: &str) -> io::Result<u16> {
+async fn http_head(snapshot: &Snapshot, member: &Member<'_>, url: &str) -> io::Result<u16> {
     let url = Url::parse(url).map_err(invalid)?;
     let tls = match url.scheme() {
         "http" => false,
@@ -299,6 +297,24 @@ async fn http_head(snapshot: &Snapshot, policy: &Policy, url: &str) -> io::Resul
         None => return Err(invalid("missing probe host")),
     };
     let (alias, address) = snapshot.config.hosts.resolve(&host);
+    let policy = match member {
+        Member::Named(name) => {
+            snapshot
+                .config
+                .outbounds
+                .resolve(
+                    name,
+                    SelectionContext {
+                        host: &host,
+                        destination: host.parse().ok(),
+                        network: Some(Network::Tcp),
+                        ..SelectionContext::default()
+                    },
+                )
+                .policy
+        }
+        Member::Provider { entry, .. } => Policy::Proxy(std::sync::Arc::clone(entry)),
+    };
     let target = Target {
         host: address.map_or_else(|| alias.to_owned(), |ip| ip.to_string()),
         port: url.port_or_known_default().unwrap(),
@@ -311,7 +327,7 @@ async fn http_head(snapshot: &Snapshot, policy: &Policy, url: &str) -> io::Resul
         .body(Empty::<Bytes>::new())
         .map_err(invalid)?;
     let (stream, _) = dial_policy(
-        policy,
+        &policy,
         &target,
         &snapshot.config,
         snapshot.resolver.as_deref(),

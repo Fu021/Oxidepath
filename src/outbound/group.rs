@@ -8,6 +8,7 @@ use crate::{runtime::Snapshot, tunnel::statistics::make_id};
 use super::{
     ExpectedStatus, HealthHistory, Member, Probe,
     health::{CheckSchedule, check_timeout},
+    load_balance::{HashKey, LoadBalance, Strategy},
     provider::Filters,
 };
 
@@ -20,6 +21,7 @@ pub(crate) enum GroupType {
     Select,
     UrlTest,
     Fallback,
+    LoadBalance,
 }
 
 impl GroupType {
@@ -28,7 +30,12 @@ impl GroupType {
             Self::Select => "Selector",
             Self::UrlTest => "URLTest",
             Self::Fallback => "Fallback",
+            Self::LoadBalance => "LoadBalance",
         }
+    }
+
+    pub fn can_pin(self) -> bool {
+        matches!(self, Self::UrlTest | Self::Fallback)
     }
 }
 
@@ -58,12 +65,20 @@ pub(crate) struct GroupOptions {
     pub lazy: Option<bool>,
     pub expected_status: ExpectedStatus,
     pub tolerance: u16,
+    strategy: Option<Strategy>,
+    hash_key: HashKey,
 }
 
 impl GroupOptions {
     pub fn validate(&self) -> io::Result<()> {
         if self.kind.is_none() || self.name.is_empty() {
             return Err(invalid("proxy groups require a name and type"));
+        }
+        if self.kind() == GroupType::LoadBalance
+            && self.strategy == Some(Strategy::RoundRobin)
+            && self.hash_key != HashKey::Default
+        {
+            return Err(invalid("round-robin does not support hash-key"));
         }
         Ok(())
     }
@@ -80,6 +95,7 @@ pub(crate) struct Group {
     pub health: HealthHistory,
     pub implicit: bool,
     pub filters: Filters,
+    pub(super) load_balance: Option<LoadBalance>,
     schedule: CheckSchedule,
     fastest: Mutex<Option<(Instant, String)>>,
 }
@@ -91,6 +107,8 @@ impl Group {
         filters: Filters,
         implicit: bool,
     ) -> Self {
+        let load_balance = (options.kind() == GroupType::LoadBalance)
+            .then(|| LoadBalance::new(options.strategy.unwrap_or_default(), options.hash_key));
         Self {
             options,
             members,
@@ -98,6 +116,7 @@ impl Group {
             id: make_id(),
             health: HealthHistory::default(),
             filters,
+            load_balance,
             schedule: CheckSchedule::default(),
             fastest: Mutex::default(),
         }

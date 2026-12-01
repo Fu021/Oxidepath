@@ -223,6 +223,8 @@ rules:
 
 健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
+将组类型改为 `load-balance` 后，可用 `strategy: round-robin` 在健康成员之间轮询。默认策略 `consistent-hashing` 按可注册域名或目标 IP 分配。`sticky-sessions` 将客户端源 IP 与目标一起用于分配，缓存绑定最多保留十分钟。两种哈希策略都可设置 `hash-key: in-user`，使具有相同入站认证用户名的连接在访问不同目标时共用节点。未认证的连接沿用所选策略的默认键。
+
 ## 加载规则集
 
 ```yaml

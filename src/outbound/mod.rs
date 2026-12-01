@@ -1,6 +1,7 @@
 mod group;
 mod health;
 mod http;
+mod load_balance;
 mod provider;
 mod shadowsocks;
 mod socks5;
@@ -31,7 +32,7 @@ pub(crate) use tls::{Stream, connect_origin};
 pub(crate) use trojan::TrojanAssociation;
 use trojan::{Trojan, TrojanOptions};
 
-use crate::tunnel::Target;
+use crate::tunnel::{Network, Target};
 
 const RESERVED: &[&str] = &[
     "DIRECT",
@@ -205,6 +206,15 @@ pub(crate) struct Selection {
     pub groups: Vec<String>,
     pub provider: String,
     pub udp: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SelectionContext<'a> {
+    pub host: &'a str,
+    pub destination: Option<IpAddr>,
+    pub source: Option<IpAddr>,
+    pub user: &'a str,
+    pub network: Option<Network>,
 }
 
 impl Selection {
@@ -504,13 +514,22 @@ impl Outbounds {
     }
 
     pub fn group_status<'a>(&self, group: &'a Group) -> (Vec<Member<'a>>, String, bool, String) {
-        let selected = self.selected.read().unwrap();
         let members = self.group_members(group);
-        let member = self.selected_member(&members, group, &selected);
+        if group.options.kind() == GroupType::LoadBalance {
+            return (
+                members,
+                String::new(),
+                !group.options.disable_udp,
+                String::new(),
+            );
+        }
+        let selected = self.selected.read().unwrap();
+        let context = SelectionContext::default();
+        let member = self.selected_member(&members, group, &selected, context, false);
         let now = member.name().to_owned();
         let udp = !group.options.disable_udp
             && match member {
-                Member::Named(name) => self.resolve_selected(name, &selected, false).udp,
+                Member::Named(name) => self.resolve_selected(name, &selected, context, false).udp,
                 Member::Provider { entry, .. } => entry.supports_udp(),
             };
         let fixed = selected
@@ -520,7 +539,7 @@ impl Outbounds {
         (members, now, udp, fixed)
     }
 
-    pub fn resolve(&self, name: &str) -> Selection {
+    pub fn resolve(&self, name: &str, context: SelectionContext<'_>) -> Selection {
         if let Some(policy) = self.leaf(name) {
             return Selection {
                 udp: policy.supports_udp(),
@@ -529,7 +548,7 @@ impl Outbounds {
                 provider: String::new(),
             };
         }
-        self.resolve_selected(name, &self.selected.read().unwrap(), true)
+        self.resolve_selected(name, &self.selected.read().unwrap(), context, true)
     }
 
     pub fn policy_health<'a>(&'a self, policy: &'a Policy) -> &'a HealthHistory {
@@ -547,24 +566,30 @@ impl Outbounds {
         &self,
         name: &str,
         selected: &HashMap<String, String>,
+        context: SelectionContext<'_>,
         touch: bool,
     ) -> Selection {
         let mut name = name;
         let mut groups = Vec::new();
         let mut udp = true;
+        let mut check_member_udp = true;
         let mut provider = String::new();
         let mut resolved = None;
         while let Some(group) = self.group(name) {
             groups.push(group.options.name.clone());
-            udp &= !group.options.disable_udp;
-            if touch {
+            if check_member_udp {
+                udp &= !group.options.disable_udp;
+                check_member_udp = group.options.kind() != GroupType::LoadBalance;
+            }
+            let touch_group = touch && (context.network != Some(Network::Udp) || udp);
+            if touch_group {
                 group.touch();
                 for name in &group.options.use_providers {
                     self.providers[name].touch();
                 }
             }
             let members = self.group_members(group);
-            match self.selected_member(&members, group, selected) {
+            match self.selected_member(&members, group, selected, context, touch_group) {
                 Member::Named(member_name) => name = member_name,
                 Member::Provider {
                     entry,
@@ -577,7 +602,7 @@ impl Outbounds {
             }
         }
         let policy = resolved.unwrap_or_else(|| self.leaf(name).expect("validated outbound name"));
-        udp &= policy.supports_udp();
+        udp &= !check_member_udp || policy.supports_udp();
         Selection {
             policy,
             groups,
@@ -591,6 +616,8 @@ impl Outbounds {
         members: &'a [Member<'b>],
         group: &Group,
         selected: &HashMap<String, String>,
+        context: SelectionContext<'_>,
+        touch: bool,
     ) -> &'a Member<'b> {
         let desired = selected.get(&group.options.name);
         let status = |member: &Member<'_>| {
@@ -624,6 +651,13 @@ impl Outbounds {
             GroupType::UrlTest => {
                 group.fastest(members, desired.map_or("", String::as_str), status)
             }
+            GroupType::LoadBalance => {
+                group
+                    .load_balance
+                    .as_ref()
+                    .unwrap()
+                    .select(members, context, touch, |member| status(member).0)
+            }
         }
     }
 
@@ -648,6 +682,9 @@ impl Outbounds {
                 SelectError::UnknownProxy
             }
         })?;
+        if group.options.kind() == GroupType::LoadBalance {
+            return Err(SelectError::NotSelector);
+        }
         if !self
             .group_members(group)
             .iter()

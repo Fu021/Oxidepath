@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
-    outbound::{Outbounds, Policy, Selection},
+    outbound::{Outbounds, Policy, Selection, SelectionContext},
     ranges::U16Ranges,
     tunnel::{Network, RouteSource},
 };
@@ -336,7 +336,7 @@ impl Rule {
         }
         let outbounds = &flow.config.outbounds;
         let Some(target) = self.sub_rule_target() else {
-            return Some(outbounds.resolve(&self.policy));
+            return Some(outbounds.resolve(&self.policy, flow.selection_context()));
         };
         let tables = &flow.config.sub_rules;
         let mut pending = vec![tables.get(target)?.0.iter()];
@@ -351,7 +351,7 @@ impl Rule {
             if let Some(target) = rule.sub_rule_target() {
                 pending.push(tables[target].0.iter());
             } else {
-                let selection = outbounds.resolve(&rule.policy);
+                let selection = outbounds.resolve(&rule.policy, flow.selection_context());
                 if !matches!(selection.policy, Policy::PassRule) {
                     return Some(selection);
                 }
@@ -497,7 +497,7 @@ impl RuleTable {
             Mode::Direct => {}
             Mode::Global => {
                 return Decision {
-                    selection: config.outbounds.resolve("GLOBAL"),
+                    selection: config.outbounds.resolve("GLOBAL", flow.selection_context()),
                     rule: None,
                     destination: flow.destination,
                 };
@@ -549,6 +549,11 @@ struct RuleContext<'a> {
 }
 
 impl RuleContext<'_> {
+    fn selection_context(&self) -> SelectionContext<'_> {
+        self.source
+            .selection_context(self.host, self.destination, self.network)
+    }
+
     fn address(&self, source: bool) -> Option<IpAddr> {
         if source {
             Some(self.source.address.ip().to_canonical())
