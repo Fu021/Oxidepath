@@ -103,6 +103,7 @@ def exercise_udp(binary, running_proxy, open_local, socks_request, socks_address
             with udp_socket() as rejected, udp_socket() as by_name:
                 results["udp-reject"] = dropped(rejected, proxy, origin, b"\0\0\0" + origin_addr + PAYLOAD)
                 round_trip(by_name, proxy, origin, domain_addr, origin_addr)
+                round_trip(by_name, proxy, origin, domain_addr, origin_addr, payload=b"cached host")
                 results["udp-domain"] = {"replied-with-ip": True}
             round_trip(client, proxy, first, first_addr, first_addr)
             results["udp-after-malformed"] = {"forwarded": True}
@@ -127,6 +128,7 @@ def exercise_udp(binary, running_proxy, open_local, socks_request, socks_address
                     fake_host = dns_query(dns_port, "dial.test.", "A")["answers"][0][-1]
                     fake_addr = socks_address(fake_host, origin_port)
                     round_trip(client, proxy, origin, fake_addr, fake_addr)
+                    round_trip(client, proxy, origin, fake_addr, fake_addr, payload=b"cached fake-ip")
                     results["udp-fake-ip"] = {"restored-source": True}
                     with udp_socket() as missing:
                         unknown = socks_address("198.18.0.200", origin_port)
@@ -144,6 +146,7 @@ def exercise_udp(binary, running_proxy, open_local, socks_request, socks_address
             with udp_socket() as ready_client:
                 wait_for_udp(ready_client, proxy, ready, ready_addr)
             round_trip(client, proxy, origin, domain_addr, origin_addr)
+            round_trip(client, proxy, origin, domain_addr, origin_addr, payload=b"cached DNS")
             results["udp-domain-dns"] = {
                 "forwarded": True,
                 "queried-a": upstream.queries[("udp", "dial.test.", 1)] > 0,

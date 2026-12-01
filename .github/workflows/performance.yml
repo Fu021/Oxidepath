@@ -2,7 +2,7 @@ name: Performance comparison
 
 on:
   push:
-    branches: [perf/next-pass]
+    branches: [perf/tcp-udp]
     paths:
       - .github/workflows/performance.yml
       - benchmarks/*.py
@@ -15,7 +15,7 @@ on:
       baseline_ref:
         description: Git ref for the unchanged Oxidepath build
         required: true
-        default: ea2447928ca013c3aa0ae65a6b12153acc2e4015
+        default: 89e952dfb1a5d50db60916204da89e509fbf7802
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         replica: [1, 2]
     env:
-      BASELINE_REF: ${{ inputs.baseline_ref || 'ea2447928ca013c3aa0ae65a6b12153acc2e4015' }}
+      BASELINE_REF: ${{ inputs.baseline_ref || '89e952dfb1a5d50db60916204da89e509fbf7802' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -91,7 +91,8 @@ jobs:
           python3 benchmarks/bench.py \
             --candidate "$RUNNER_TEMP/oxidepath-candidate-target/release/oxidepath" \
             --baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath" \
-            --rounds 6 --seconds 2 --warmup 0.5 --udp-rate 10000 --udp-rate 40000 \
+            --rounds 6 --seconds 2 --warmup 0.5 \
+            --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
             > "$RUNNER_TEMP/benchmark-results/benchmark.json"
       - name: Save raw rounds and build revisions
         if: always()
