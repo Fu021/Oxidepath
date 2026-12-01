@@ -19,16 +19,17 @@
 在 Linux x86-64 或 ARM64 上从仓库根目录运行，需要 Python 3.11 以上及 GNU `strip`。固定版参考归档由脚本按 [版本锁定文件](../compat/reference.json) 下载并校验 SHA-256，也可传入 `--reference-archive /path/to/archive.gz`。以下命令在待测提交上运行，与四机 [性能工作流](../.github/workflows/performance.yml) 使用相同负载参数。基线和候选使用独立的 Cargo 构建目录。
 
 ```sh
-mkdir -p .cache/benchmark-ea24479
-git archive ea24479 | tar -x -C .cache/benchmark-ea24479
+mkdir -p .cache/benchmark-72c9be4
+git archive 72c9be4 | tar -x -C .cache/benchmark-72c9be4
 cargo +1.89.0 build --release --locked \
-  --manifest-path .cache/benchmark-ea24479/Cargo.toml \
-  --target-dir .cache/benchmark-ea24479/target
+  --manifest-path .cache/benchmark-72c9be4/Cargo.toml \
+  --target-dir .cache/benchmark-72c9be4/target
 cargo +1.89.0 build --release --locked --target-dir target
 GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
   --candidate target/release/oxidepath \
-  --baseline .cache/benchmark-ea24479/target/release/oxidepath \
-  --rounds 6 --seconds 2 --warmup 0.5 --udp-rate 10000 --udp-rate 40000 \
+  --baseline .cache/benchmark-72c9be4/target/release/oxidepath \
+  --rounds 6 --seconds 2 --warmup 0.5 \
+  --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
   > .cache/benchmark.json
 ```
 
@@ -47,6 +48,8 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 | [独立构建](../benchmarks/results/actions-46682886184/) | `2e784db` 隔离构建目录并校验哈希。两台各完成 252 项，另两台因 mihomo 建立持有连接失败而停在 192 项。 |
 | [缓存快照](../benchmarks/results/actions-46686419873/) | `753f83f` 缓存静态快照字段、减少 UUID 分配，持有连接改绑 `127.0.0.2`。四台各完成 252 项，原版在两台合计发生 235 次并发建连失败。 |
 | [精简计量](../benchmarks/results/actions-46688199732/) | `2fdbf87` 用累计量差值更新每秒速率，去掉转发时重复的全局原子累加。四台各完成 252 项，建连、TCP 流及 DNS 均通过。 |
+| [TCP 就绪通知](../benchmarks/results/actions-46704135206/) | `f680e5e` 直接轮询就绪状态。四台各完成 252 项，4 KiB 吞吐相对 main 无稳定改善，后续撤回。1 台的三方 DNS 共记录 1,978 次错误，1 台原版并发建连失败 46 次。 |
+| [UDP 缓存与阶梯](../benchmarks/results/actions-46705212500/) | `59ac892` 复用回包缓冲并缓存目的地址，另增加 2 万和 3 万包负载档；含上述已撤回的 TCP 试验。四台各完成 300 项，1 台原版并发建连失败 16 次。3 万包档候选的 CPU 比 main 低约 6% / 8%，比原版低约 48% / 32%；4 万包档 ARM64 发流不足，不能按目标速率作等负载比较。 |
 
 早期本机试验的参数和逐轮数据也可直接查看。
 
