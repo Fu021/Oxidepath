@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
@@ -221,12 +222,12 @@ impl Drop for Guard {
     }
 }
 
-pub struct Metered<'a, Stream> {
+pub struct Metered<Stream, Meter = Guard> {
     pub stream: Stream,
-    pub guard: &'a Guard,
+    pub guard: Meter,
 }
 
-impl<Stream: AsyncRead + Unpin> AsyncRead for Metered<'_, Stream> {
+impl<Stream: AsyncRead + Unpin, Meter: Borrow<Guard> + Unpin> AsyncRead for Metered<Stream, Meter> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -235,13 +236,17 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for Metered<'_, Stream> {
         let before = buffer.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(context, buffer);
         if matches!(result, Poll::Ready(Ok(()))) {
-            self.guard.downloaded(buffer.filled().len() - before);
+            self.guard
+                .borrow()
+                .downloaded(buffer.filled().len() - before);
         }
         result
     }
 }
 
-impl<Stream: AsyncWrite + Unpin> AsyncWrite for Metered<'_, Stream> {
+impl<Stream: AsyncWrite + Unpin, Meter: Borrow<Guard> + Unpin> AsyncWrite
+    for Metered<Stream, Meter>
+{
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -249,7 +254,7 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Metered<'_, Stream> {
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(context, buffer);
         if let Poll::Ready(Ok(amount)) = result {
-            self.guard.uploaded(amount);
+            self.guard.borrow().uploaded(amount);
         }
         result
     }

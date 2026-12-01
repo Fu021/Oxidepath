@@ -36,7 +36,7 @@ oxidepath -t -f config.yaml
 oxidepath -f config.yaml
 ```
 
-客户端可使用 `http://127.0.0.1:7890` 建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
+客户端可使用 `http://127.0.0.1:7890` 转发 HTTP 请求或建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
 ## 入站认证与局域网监听
 
@@ -53,7 +53,7 @@ authentication:
 skip-auth-prefixes: [192.168.1.20/32]
 ```
 
-用本机地址替换示例中的 `bind-address`。HTTP CONNECT 使用 Basic 认证，SOCKS5 TCP 握手使用用户名和密码。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
+用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。SOCKS5 TCP 握手使用用户名和密码。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 

@@ -20,7 +20,7 @@ use http::{Http, HttpOptions};
 pub(crate) use provider::{ProxyProvider, RawProvider};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
-pub(crate) use tls::Stream;
+pub(crate) use tls::{Stream, connect_origin};
 
 const RESERVED: &[&str] = &[
     "DIRECT",

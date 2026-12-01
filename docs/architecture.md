@@ -15,7 +15,8 @@ Oxidepath/
 │   ├── inbound/
 │   │   ├── mod.rs               入站类型
 │   │   ├── access.rs            绑定地址、TCP 来源限制和凭据校验
-│   │   ├── tcp.rs               HTTP CONNECT、SOCKS4/4a、SOCKS5 和混合 TCP 监听
+│   │   ├── http.rs              HTTP 正向代理、CONNECT 和协议升级
+│   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
 │   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
 │   ├── outbound/
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
@@ -42,6 +43,7 @@ Oxidepath/
 ├── compat/
 │   ├── run.py                   固定版二进制黑盒差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
+│   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分

@@ -19,6 +19,9 @@ from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercis
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
 from group_cases import exercise_groups, exercise_group_udp
+from http_inbound_cases import (
+    exercise_http_inbound, exercise_http_inbound_outbound, exercise_http_inbound_tls,
+)
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from inbound_cases import exercise_inbound, exercise_socks4
 from mrs_cases import exercise_mrs, mrs_fixtures
@@ -453,6 +456,9 @@ def exercise(binary, mrs):
     ))
     results.update(exercise_inbound(binary, running_service, socks_address))
     results.update(exercise_socks4(binary, running_service))
+    results.update(exercise_http_inbound(binary, running_service))
+    results.update(exercise_http_inbound_outbound(binary, running_service))
+    results.update(exercise_http_inbound_tls(binary, running_service))
     results.update(exercise_controller(
         binary, running_proxy, echo_origin, wait_for_forwarding, probe
     ))

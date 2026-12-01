@@ -1,0 +1,402 @@
+use std::{convert::Infallible, io, num::NonZeroUsize, sync::Arc};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
+    body::{Bytes, Incoming},
+    client::conn::http1::{self, SendRequest},
+    ext::ReasonPhrase,
+    header::{self, HeaderName, HeaderValue},
+    http::uri::{Authority, Scheme},
+    server,
+    service::service_fn,
+    upgrade::{self, OnUpgrade},
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use lru::LruCache;
+use tokio::{
+    io::{BufReader, copy_bidirectional},
+    net::TcpStream,
+    sync::{Mutex, watch},
+    time::timeout,
+};
+use tokio_util::either::Either;
+
+use crate::{
+    outbound::connect_origin,
+    runtime::Snapshot,
+    tunnel::{Target, statistics::Manager},
+};
+
+use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, relay};
+
+const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+const MAX_IDLE_ORIGINS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+
+struct Upstream {
+    sender: SendRequest<Incoming>,
+    cancelled: watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct State {
+    trusted: bool,
+    user: String,
+    origins: LruCache<(Scheme, Authority), Upstream>,
+}
+
+struct Proxy {
+    peer: Peer,
+    snapshot: Arc<Snapshot>,
+    manager: Arc<Manager>,
+    state: Mutex<State>,
+}
+
+fn authenticate(headers: &HeaderMap, proxy: &Proxy) -> (Option<StatusCode>, String) {
+    let encoded = headers
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|value| value.as_bytes().split_at_checked(6))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Basic "))
+        .map_or(&[][..], |(_, value)| value);
+    let decoded = STANDARD.decode(encoded).ok();
+    let offered = decoded.as_deref().and_then(|value| {
+        let separator = value.iter().position(|byte| *byte == b':')?;
+        let user = std::str::from_utf8(&value[..separator]).ok()?;
+        Some((user, &value[separator + 1..]))
+    });
+    let users = proxy
+        .snapshot
+        .config
+        .inbound
+        .credentials(proxy.peer.source.ip());
+    let status = users.and_then(|users| {
+        if encoded.is_empty() {
+            Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        } else if offered.is_some_and(|(user, password)| users.verify(user, password)) {
+            None
+        } else {
+            Some(StatusCode::FORBIDDEN)
+        }
+    });
+    (status, offered.map_or("", |(user, _)| user).to_owned())
+}
+
+fn target(authority: &Authority, default_port: Option<u16>) -> Option<Target> {
+    let host = authority.host();
+    let port = if host == authority.as_str() {
+        default_port?
+    } else {
+        authority.port_u16()?
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    Some(Target {
+        host: host.to_owned(),
+        port,
+    })
+}
+
+fn header_has_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+fn strip_proxy_headers(headers: &mut HeaderMap) {
+    headers.remove(PROXY_CONNECTION);
+    headers.remove(header::PROXY_AUTHENTICATE);
+    headers.remove(header::PROXY_AUTHORIZATION);
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let nominated = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect::<Vec<_>>();
+    for name in nominated {
+        headers.remove(name);
+    }
+    strip_proxy_headers(headers);
+    headers.remove(header::CONNECTION);
+    headers.remove(header::TE);
+    headers.remove("trailers");
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::UPGRADE);
+}
+
+fn status(code: StatusCode) -> Response<Body> {
+    let mut response = Response::new(
+        Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() = code;
+    if code == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        response.headers_mut().insert(
+            header::PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic"),
+        );
+    }
+    response
+}
+
+fn persistence(response: &mut Response<Body>, keep: bool) {
+    let headers = response.headers_mut();
+    if keep {
+        headers.insert(PROXY_CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=4"));
+    } else {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+impl Proxy {
+    async fn respond(&self, mut request: Request<Incoming>) -> Response<Body> {
+        let keep = request
+            .headers()
+            .get(PROXY_CONNECTION)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"keep-alive"));
+        let (authorization, user) = authenticate(request.headers(), self);
+        let mut state = self.state.lock().await;
+        if authorization.is_none() {
+            state.trusted = true;
+        }
+        let mut response = match authorization.filter(|_| !state.trusted) {
+            Some(code) => status(code),
+            None if request.method() == Method::CONNECT => {
+                return self.connect(&mut request, user);
+            }
+            None => {
+                if state.user != user {
+                    state.origins.clear();
+                    state.user = user;
+                }
+                match self.forward(request, &mut state).await {
+                    Ok(response) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                        return response;
+                    }
+                    Ok(response) => response,
+                    Err(code) => status(code),
+                }
+            }
+        };
+        persistence(&mut response, keep);
+        response
+    }
+
+    fn connect(&self, request: &mut Request<Incoming>, user: String) -> Response<Body> {
+        let Some(target) = request
+            .uri()
+            .authority()
+            .and_then(|addr| target(addr, None))
+        else {
+            let mut response = status(StatusCode::BAD_REQUEST);
+            persistence(&mut response, false);
+            return response;
+        };
+        let peer = self.peer;
+        let snapshot = Arc::clone(&self.snapshot);
+        let manager = Arc::clone(&self.manager);
+        let upgraded = upgrade::on(request);
+        tokio::spawn(async move {
+            if let Ok(client) = upgraded.await
+                && let Ok(parts) = client.downcast::<TokioIo<BufReader<TcpStream>>>()
+                && let Ok(origin) = peer.open(target, &snapshot, &manager, "HTTPS", &user).await
+            {
+                let _ = relay(parts.io.into_inner(), origin, &parts.read_buf).await;
+            }
+        });
+        let mut response = status(StatusCode::OK);
+        response
+            .extensions_mut()
+            .insert(ReasonPhrase::from_static(b"Connection established"));
+        response
+    }
+
+    async fn dial(&self, target: Target, user: &str, secure: bool) -> io::Result<Upstream> {
+        let server_name = secure.then(|| target.host.clone());
+        let stream = self
+            .peer
+            .open(target, &self.snapshot, &self.manager, "HTTP", user)
+            .await?;
+        let mut cancelled = stream.guard.cancelled.clone();
+        let io = match server_name {
+            Some(name) => Either::Right(Box::new(
+                timeout(DIAL_TIMEOUT, connect_origin(stream, &name)).await??,
+            )),
+            None => Either::Left(stream),
+        };
+        let (sender, connection) = http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(io::Error::other)?;
+        let watch = cancelled.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = connection.with_upgrades() => {}
+                _ = cancelled.changed() => {}
+            }
+        });
+        Ok(Upstream {
+            sender,
+            cancelled: watch,
+            task,
+        })
+    }
+
+    async fn forward(
+        &self,
+        mut request: Request<Incoming>,
+        state: &mut State,
+    ) -> Result<Response<Body>, StatusCode> {
+        let upgrade = header_has_token(request.headers(), header::CONNECTION, "upgrade")
+            && request.headers().contains_key(header::UPGRADE);
+        let uri_authority = request
+            .uri()
+            .authority()
+            .cloned()
+            .or_else(|| {
+                upgrade
+                    .then(|| request.headers().get(header::HOST))?
+                    .and_then(|value| Authority::try_from(value.as_bytes()).ok())
+            })
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let scheme = match request.uri().scheme() {
+            Some(scheme) => scheme.clone(),
+            None if upgrade => Scheme::HTTP,
+            None => return Err(StatusCode::BAD_REQUEST),
+        };
+        let secure = scheme == Scheme::HTTPS && !upgrade;
+        let default_port = if secure {
+            443
+        } else if scheme == Scheme::HTTP || upgrade {
+            80
+        } else {
+            return Err(StatusCode::BAD_GATEWAY);
+        };
+        let authority = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| Authority::try_from(value.as_bytes()).ok())
+            .unwrap_or(uri_authority);
+        let target = target(&authority, Some(default_port)).ok_or(StatusCode::BAD_REQUEST)?;
+        let host = if target.port == 80 {
+            authority.host()
+        } else {
+            authority.as_str()
+        };
+        let host = HeaderValue::from_str(host).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let path = request.uri().path_and_query().cloned();
+        *request.uri_mut() = if let Some(path) = path {
+            Uri::from(path)
+        } else {
+            Uri::from_static("/")
+        };
+        *request.version_mut() = Version::HTTP_11;
+        if upgrade {
+            strip_proxy_headers(request.headers_mut());
+        } else {
+            strip_hop_headers(request.headers_mut());
+        }
+        request.headers_mut().insert(header::HOST, host);
+        let client_upgrade = upgrade.then(|| upgrade::on(&mut request));
+        let key = (scheme, authority);
+        let cached = state.origins.pop(&key);
+        let mut upstream = match cached.filter(|entry| !upgrade && !entry.sender.is_closed()) {
+            Some(entry) => entry,
+            None => self
+                .dial(target, &state.user, secure)
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?,
+        };
+        upstream
+            .sender
+            .ready()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let mut response = upstream
+            .sender
+            .send_request(request)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        response.extensions_mut().remove::<ReasonPhrase>();
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let client = client_upgrade.ok_or(StatusCode::BAD_GATEWAY)?;
+            let origin = upgrade::on(&mut response);
+            upgrade_relay(client, origin, upstream);
+            strip_proxy_headers(response.headers_mut());
+        } else {
+            state.origins.put(key, upstream);
+            strip_hop_headers(response.headers_mut());
+            if upgrade {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+        }
+        Ok(response.map(BodyExt::boxed_unsync))
+    }
+}
+
+fn upgrade_relay(client: OnUpgrade, origin: OnUpgrade, upstream: Upstream) {
+    tokio::spawn(async move {
+        let mut cancelled = upstream.cancelled.clone();
+        tokio::select! {
+            _ = async {
+                if let (Ok(client), Ok(origin)) = tokio::join!(client, origin) {
+                    let _ = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
+                }
+            } => {}
+            _ = cancelled.changed() => {}
+        }
+    });
+}
+
+pub(super) async fn serve(
+    client: BufReader<TcpStream>,
+    peer: Peer,
+    snapshot: Arc<Snapshot>,
+    manager: Arc<Manager>,
+) -> io::Result<()> {
+    let proxy = Proxy {
+        peer,
+        snapshot,
+        manager,
+        state: Mutex::new(State {
+            trusted: false,
+            user: String::new(),
+            origins: LruCache::new(MAX_IDLE_ORIGINS),
+        }),
+    };
+    server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .half_close(true)
+        .max_headers(128)
+        .max_header_size(32 * 1024)
+        .auto_date_header(false)
+        .serve_connection(
+            TokioIo::new(client),
+            service_fn(|request| async { Ok::<_, Infallible>(proxy.respond(request).await) }),
+        )
+        .with_upgrades()
+        .await
+        .map_err(io::Error::other)
+}

@@ -2,7 +2,7 @@
 
 [文档导航](../docs/README.md)
 
-同机转发的内存、吞吐、延迟和 CPU 对比见[性能基准](../docs/benchmark.md)。
+同机 TCP/UDP 转发、短连接和 DNS 的吞吐、延迟、内存与 CPU 对比见[性能基准](../docs/benchmark.md)。
 
 行为基准为 mihomo `v1.19.34`，提交 `0455d0d28c4526937380505153e65a843d8612e8`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
@@ -11,7 +11,7 @@
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
-| TCP 入站 | 独立和混合端口，HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | 普通 HTTP 转发、命名监听器、更多认证与绑定边界 |
+| TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | 命名监听器、HTTP 重试和协议边界、更多认证与绑定边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`RULE-SET` 和 `MATCH`，支持 `DIRECT`、`REJECT`、命名 SOCKS5/HTTP 出站和 `select` 组 | 更多规则类型和参数、端口范围、地理数据、进程规则、更多策略 |
@@ -32,6 +32,8 @@ MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确�
 SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验证证书失败时代理服务器未收到 SOCKS5 请求，同时覆盖指纹固定和双向 TLS 下的 TCP 转发及 UDP 中继。
 
 HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证和请求头，并验证响应头后紧随的数据完整到达客户端。传入 `--candidate` 时，也会让 Oxidepath 与固定版 mihomo 互相作为 CONNECT 上游。规则模式遇到 HTTP 出站时继续匹配 UDP 规则。全局模式选中 HTTP 出站时，会丢弃新到的 IPv4 和 IPv6 UDP 会话。Oxidepath 将上游响应头限制在 64 KiB 和 128 个字段。
+
+HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定向透传、Host 路由、逐跳请求头和响应头过滤、保活、上游主动关闭、101 升级、两类出站、HTTPS 源站证书校验及控制器断连。Oxidepath 使用 HTTP/1.1 连接源站。HTTP/2 源站协商、自动重试和完整的 HTTP/1.0 转发边界仍待差分。
 
 UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客户端队列最多保存 128 个报文。负载下的资源限制、IPv4 与 IPv6 混用时的源端口行为，以及 60 秒过期阈值仍待差分测试。
 

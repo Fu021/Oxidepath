@@ -6,7 +6,10 @@ use std::{
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
@@ -34,6 +37,25 @@ static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     roots
 });
+
+static ORIGIN_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
+    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("TLS provider supports the default versions")
+        .with_root_certificates(Arc::new(NATIVE_ROOTS.clone()))
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+});
+
+pub(crate) async fn connect_origin<Stream>(
+    stream: Stream,
+    name: &str,
+) -> io::Result<TlsStream<Stream>>
+where
+    Stream: AsyncRead + AsyncWrite + Unpin,
+{
+    ORIGIN_CONNECTOR.connect(parse_name(name)?, stream).await
+}
 
 pub(super) struct Options<'a> {
     pub skip_cert_verify: bool,
