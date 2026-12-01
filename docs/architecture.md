@@ -12,6 +12,7 @@ Oxidepath/
 │   ├── config.rs                YAML 解码、配置校验和运行设置
 │   ├── runtime.rs               配置快照、服务启动、热重载和任务监督
 │   ├── controller.rs            REST 和 WebSocket 控制器
+│   ├── ranges.rs                端口和 HTTP 状态码范围语法
 │   ├── inbound/
 │   │   ├── mod.rs               入站类型
 │   │   ├── access.rs            绑定地址、TCP 来源限制和凭据校验
@@ -65,6 +66,7 @@ Oxidepath/
 │   ├── logical_rule_cases.py    逻辑规则、嵌套子表和控制器差分
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── policy_cases.py          保留策略、代理组切换和 UDP 差分
+│   ├── port_rule_cases.py       端口范围、TCP/UDP 类型和规则集组合差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分

@@ -16,6 +16,7 @@ use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
     outbound::{Outbounds, Policy, Selection},
+    ranges::U16Ranges,
     tunnel::{Network, RouteSource},
 };
 
@@ -30,7 +31,12 @@ pub struct Decision {
 
 pub enum Condition {
     Any,
-    DestinationPort(u16),
+    Port {
+        kind: PortKind,
+        ranges: U16Ranges,
+        payload: String,
+    },
+    Network(Network),
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
@@ -43,6 +49,12 @@ pub enum Condition {
         source: bool,
         no_resolve: bool,
     },
+}
+
+pub enum PortKind {
+    Destination,
+    Source,
+    Inbound,
 }
 
 enum Match {
@@ -78,7 +90,22 @@ impl Condition {
     fn description(&self) -> (&'static str, String) {
         match self {
             Self::Any => ("Match", String::new()),
-            Self::DestinationPort(port) => ("DstPort", port.to_string()),
+            Self::Port { kind, payload, .. } => (
+                match kind {
+                    PortKind::Destination => "DstPort",
+                    PortKind::Source => "SrcPort",
+                    PortKind::Inbound => "InPort",
+                },
+                payload.clone(),
+            ),
+            Self::Network(network) => (
+                "Network",
+                match network {
+                    Network::Tcp => "tcp",
+                    Network::Udp => "udp",
+                }
+                .into(),
+            ),
             Self::Domain(domain) => ("Domain", domain.clone()),
             Self::DomainSuffix(domain) => ("DomainSuffix", domain.clone()),
             Self::DomainKeyword(domain) => ("DomainKeyword", domain.clone()),
@@ -97,7 +124,26 @@ impl Condition {
             return Err("missing rule payload".into());
         }
         Ok(match kind {
-            "DST-PORT" => Self::DestinationPort(payload.parse()?),
+            "DST-PORT" | "SRC-PORT" | "IN-PORT" => {
+                let ranges = U16Ranges::parse(payload)?;
+                if ranges.is_empty() {
+                    return Err("missing port range".into());
+                }
+                Self::Port {
+                    kind: match kind {
+                        "SRC-PORT" => PortKind::Source,
+                        "IN-PORT" => PortKind::Inbound,
+                        _ => PortKind::Destination,
+                    },
+                    ranges,
+                    payload: payload.to_owned(),
+                }
+            }
+            "NETWORK" => Self::Network(match payload.to_ascii_uppercase().as_str() {
+                "TCP" => Network::Tcp,
+                "UDP" => Network::Udp,
+                _ => return Err("unsupported network type, only TCP/UDP".into()),
+            }),
             "DOMAIN" => Self::Domain(lower_simple(payload)),
             "DOMAIN-SUFFIX" => Self::DomainSuffix(lower_simple(payload)),
             "DOMAIN-KEYWORD" => Self::DomainKeyword(lower_simple(payload)),
@@ -137,14 +183,14 @@ impl Condition {
     async fn matches(&self, flow: &mut RuleContext<'_>, swap: bool, allow_resolve: bool) -> bool {
         match self {
             Self::Any => true,
-            Self::DestinationPort(expected) => {
-                *expected
-                    == if swap {
-                        flow.source.address.port()
-                    } else {
-                        flow.port
-                    }
-            }
+            Self::Port { kind, ranges, .. } => ranges.contains(match (kind, swap) {
+                (PortKind::Destination, false) | (PortKind::Source, true) => flow.port,
+                (PortKind::Source, false) | (PortKind::Destination, true) => {
+                    flow.source.address.port()
+                }
+                (PortKind::Inbound, _) => flow.source.inbound_port,
+            }),
+            Self::Network(network) => *network == flow.network,
             Self::Domain(_) | Self::DomainSuffix(_) | Self::DomainKeyword(_) => {
                 self.matches_domain(flow.host)
             }
@@ -443,6 +489,7 @@ impl RuleTable {
             host,
             port,
             source,
+            network,
             destination,
             attempted: destination.is_some(),
         };
@@ -496,6 +543,7 @@ struct RuleContext<'a> {
     host: &'a str,
     port: u16,
     source: RouteSource<'a>,
+    network: Network,
     destination: Option<IpAddr>,
     attempted: bool,
 }

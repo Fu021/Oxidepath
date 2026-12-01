@@ -38,6 +38,7 @@ from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
+from port_rule_cases import exercise_port_rules
 from trojan_cases import exercise_trojan
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
@@ -536,9 +537,14 @@ def exercise(binary, mrs, reference):
     results.update(exercise_group_udp(
         binary, running_service, echo_origin, wait_for_forwarding, socks_address,
     ))
+    results.update(exercise_port_rules(
+        binary, running_service, check_config, echo_origin, wait_for_forwarding, probe, socks_address,
+    ))
     results.update(exercise_health_controller(binary, running_service))
     results.update(exercise_automatic_health(binary, running_service))
-    results.update(exercise_health_failover(binary, running_service, echo_origin, probe))
+    results.update(exercise_health_failover(
+        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
     results.update(exercise_lazy_provider(binary, running_service, echo_origin, probe))
     results.update(exercise_provider_group_url(binary, running_service))
     results.update(exercise_http_outbound(

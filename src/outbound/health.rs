@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    ops::RangeInclusive,
     pin::pin,
     sync::{Mutex, RwLock},
     time::Duration,
@@ -25,6 +24,7 @@ use tokio_util::either::Either;
 use url::{Position, Url};
 
 use crate::{
+    ranges::U16Ranges,
     runtime::Snapshot,
     tunnel::{Target, dial_policy},
 };
@@ -44,62 +44,20 @@ pub(super) fn check_timeout(milliseconds: u32) -> Duration {
 #[derive(Clone, Default)]
 pub(crate) struct ExpectedStatus {
     input: String,
-    ranges: Vec<RangeInclusive<u16>>,
+    ranges: U16Ranges,
 }
 
 impl ExpectedStatus {
     pub fn parse(input: &str) -> io::Result<Self> {
         let input = input.trim();
-        if input.is_empty() || input == "*" {
-            return Ok(Self::default());
-        }
-        let mut ranges = Vec::new();
-        for (index, segment) in input.split(['/', ',']).enumerate() {
-            if index >= 28 {
-                return Err(invalid("too many expected status ranges"));
-            }
-            if segment.is_empty() {
-                continue;
-            }
-            let parse = |bound: &str| -> io::Result<u16> {
-                bound
-                    .trim_matches(['[', ']', ' '])
-                    .parse::<u64>()
-                    .map(|number| number as u16)
-                    .map_err(invalid)
-            };
-            let segment = segment.trim();
-            let (start, end) = if segment.is_empty() {
-                (0, 0)
-            } else if let Some((start, end)) = segment.split_once('-') {
-                (parse(start)?, parse(end)?)
-            } else {
-                let status = parse(segment)?;
-                (status, status)
-            };
-            ranges.push(start.min(end)..=start.max(end));
-        }
         Ok(Self {
             input: input.to_owned(),
-            ranges,
+            ranges: U16Ranges::parse(input)?,
         })
     }
 
     pub fn label(&self) -> String {
-        if self.ranges.is_empty() {
-            return "*".into();
-        }
-        self.ranges
-            .iter()
-            .map(|range| {
-                if range.start() == range.end() {
-                    range.start().to_string()
-                } else {
-                    format!("{}-{}", range.start(), range.end())
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/")
+        self.ranges.to_string()
     }
 
     pub fn input(&self) -> &str {
@@ -111,7 +69,7 @@ impl ExpectedStatus {
     }
 
     fn matches(&self, status: u16) -> bool {
-        self.ranges.is_empty() || self.ranges.iter().any(|range| range.contains(&status))
+        self.ranges.is_empty() || self.ranges.contains(status)
     }
 }
 

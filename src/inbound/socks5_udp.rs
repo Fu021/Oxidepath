@@ -278,6 +278,10 @@ async fn run_session(
 ) {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_deref();
+    let Ok(address_in) = listener.local_addr() else {
+        return;
+    };
+    let source = inbound.route_source(peer, address_in.port(), Network::Udp);
     let mut ipv4 = None;
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
@@ -310,7 +314,7 @@ async fn run_session(
                 if first {
                     let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        route_target(target, inbound.route_source(peer, Network::Udp), config, resolver, Network::Udp),
+                        route_target(target, source, config, resolver, Network::Udp),
                     ).await else { break };
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
                         matches!(proxy.as_ref(), Entry::Http(_))
@@ -446,8 +450,6 @@ async fn run_session(
                     }
                 }
                 if let Some((selection, host, dns_mode, rule)) = route_info {
-                    let Ok(address_in) = listener.local_addr() else { break };
-                    let source = inbound.route_source(peer, Network::Udp);
                     let remote = match &selection.policy {
                         Policy::Proxy(entry) => entry.server().host.clone(),
                         _ => String::new(),

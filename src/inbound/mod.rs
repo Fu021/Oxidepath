@@ -101,16 +101,23 @@ enum Listener {
 }
 
 impl Listener {
-    fn route_source(&self, address: SocketAddr, network: Network) -> RouteSource<'_> {
+    fn route_source(
+        &self,
+        address: SocketAddr,
+        inbound_port: u16,
+        network: Network,
+    ) -> RouteSource<'_> {
         match self {
             Self::Default(protocol) => RouteSource {
                 address,
+                inbound_port,
                 name: protocol.route_name(network),
                 proxy: "",
                 rule: "",
             },
             Self::Named(listener) => RouteSource {
                 address,
+                inbound_port,
                 name: &listener.name,
                 proxy: &listener.proxy,
                 rule: &listener.rule,
@@ -162,7 +169,9 @@ impl Peer {
     ) -> io::Result<Metered<TcpTunnel>> {
         let config = &snapshot.config;
         let resolver = snapshot.resolver.as_deref();
-        let source = self.listener.route_source(self.source, Network::Tcp);
+        let source = self
+            .listener
+            .route_source(self.source, self.inbound.port(), Network::Tcp);
         let route = route_target(target, source, config, resolver, Network::Tcp)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;

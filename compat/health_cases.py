@@ -19,8 +19,6 @@ class HealthOrigin(BaseHTTPRequestHandler):
         self.server.requests.put((self.command, self.path))
         if self.path == "/slow":
             time.sleep(0.3)
-        if self.path == "/auto-slow":
-            time.sleep(0.06)
         try:
             self.send_response(
                 self.server.auto_status if self.path == "/auto"
@@ -220,14 +218,16 @@ def exercise_automatic_health(binary, running_service):
                 "expected": group_state("Failover")["expectedStatus"],
             }
             origin.auto_status = 500
-            wait_for(lambda: has_url(proxy_state("DIRECT"), False), "failed status")
+            wait_for(lambda: has_url(proxy_state("DIRECT"), False)
+                     and has_url(proxy_state("COMPATIBLE"), False), "failed status")
             results["health-automatic-unexpected"] = {
                 "direct-overall": proxy_state("DIRECT")["alive"],
                 "direct-url": proxy_state("DIRECT")["extra"][url]["alive"],
                 "fallback": group_state("Failover")["now"],
             }
             origin.auto_status = 204
-            wait_for(lambda: has_url(proxy_state("DIRECT"), True), "recovered status")
+            wait_for(lambda: has_url(proxy_state("DIRECT"), True)
+                     and has_url(proxy_state("COMPATIBLE"), True), "recovered status")
             results["health-automatic-recovered"] = group_state("Failover")["now"]
             fixed = request(controller, "/proxies/Failover", method="PUT", value={"name": "COMPATIBLE"})
             results["health-automatic-fixed"] = {
@@ -303,10 +303,14 @@ def health_relay():
             worker.join()
 
 
-def exercise_health_failover(binary, running_service, echo_origin, probe):
+def exercise_health_failover(binary, running_service, echo_origin, wait_for_forwarding, probe):
     results = {}
-    with health_origin() as origin, health_relay() as relay, echo_origin() as destination:
+    with (
+        health_origin() as origin, health_relay() as relay,
+        echo_origin() as destination, echo_origin() as ready,
+    ):
         proxy, controller = available_ports(2)
+        ready_port = ready.server_address[1]
         url = f"http://{LOOPBACK}:{origin.server_port}/auto"
         group = {
             "name": "Failover", "type": "fallback", "proxies": ["Relay", "DIRECT"],
@@ -315,24 +319,27 @@ def exercise_health_failover(binary, running_service, echo_origin, probe):
         config = (
             f"mixed-port: {proxy}\nexternal-controller: '{LOOPBACK}:{controller}'\n"
             f"secret: {json.dumps(SECRET)}\nproxies: {json.dumps([definition(relay, 'Relay')])}\n"
-            f"proxy-groups: {json.dumps([group])}\nrules: ['MATCH,Failover']\n"
+            f"proxy-groups: {json.dumps([group])}\n"
+            f"rules: ['DST-PORT,{ready_port},DIRECT', 'MATCH,Failover']\n"
         )
         with running_service(binary, config, proxy):
             wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
             def state():
                 return request(controller, "/group/Failover")["body"]["now"]
             def health():
                 return request(controller, "/proxies/Relay")["body"]["extra"].get(url, {})
             wait_for(lambda: health().get("alive") is True, "healthy relay")
             results["health-failover-initial"] = state()
-            wait_for(lambda: relay.requests.qsize() >= 1, "initial CONNECT")
-            relay.requests.get(timeout=TIMEOUT)
             target_port = destination.server_address[1]
+            payload = probe(proxy, LOOPBACK, target_port, "socks5", "DIRECT")["payload"]
+            relay_target = ("CONNECT", f"{LOOPBACK}:{target_port}")
+            observed = []
+            while not relay.requests.empty():
+                observed.append(relay.requests.get_nowait())
             results["health-failover-forwarding"] = {
-                "payload": probe(proxy, LOOPBACK, target_port, "socks5", "DIRECT")["payload"],
-                "relay-target": relay.requests.get(timeout=TIMEOUT) == (
-                    "CONNECT", f"{LOOPBACK}:{target_port}"
-                ),
+                "payload": payload,
+                "relay-target": relay_target in observed,
             }
             relay.enabled = False
             wait_for(lambda: health().get("alive") is False, "failed relay")

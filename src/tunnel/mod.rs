@@ -17,6 +17,7 @@ use crate::{
     rules::{Decision, RuleTable},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Network {
     Tcp,
     Udp,
@@ -25,6 +26,7 @@ pub(crate) enum Network {
 #[derive(Clone, Copy)]
 pub(crate) struct RouteSource<'a> {
     pub address: SocketAddr,
+    pub inbound_port: u16,
     pub name: &'a str,
     pub proxy: &'a str,
     pub rule: &'a str,
