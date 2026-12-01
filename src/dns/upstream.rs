@@ -18,6 +18,10 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use super::{DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, lookup_addresses, read_frame, write_frame};
 use crate::outbound::connect_origin;
 
+mod http;
+
+use http::HttpServer;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Udp,
@@ -35,6 +39,7 @@ struct NumericServer {
 enum Server {
     Numeric(NumericServer),
     NamedTls { host: Arc<str>, port: u16 },
+    Http(Arc<HttpServer>),
 }
 
 impl Server {
@@ -44,6 +49,7 @@ impl Server {
             "udp" => (Transport::Udp, 53),
             "tcp" => (Transport::Tcp, 53),
             "tls" => (Transport::Tls, 853),
+            "http" | "https" => return Ok(Self::Http(Arc::new(HttpServer::parse(value)?))),
             _ => return Err(format!("unsupported DNS upstream transport {transport:?}").into()),
         };
         let bare = address
@@ -73,9 +79,12 @@ impl Server {
     }
 
     fn check_listen(&self, listen: Option<SocketAddr>, field: &str) -> Result<(), Box<dyn Error>> {
-        if let Self::Numeric(server) = self
-            && Some(server.address) == listen
-        {
+        let address = match self {
+            Self::Numeric(server) => Some(server.address),
+            Self::Http(server) => server.address(),
+            Self::NamedTls { .. } => None,
+        };
+        if address.is_some() && address == listen {
             return Err(format!("dns.{field} points to dns.listen").into());
         }
         Ok(())
@@ -83,12 +92,13 @@ impl Server {
 
     async fn exchange(
         self,
-        bootstrap: &Bootstrap,
+        bootstrap: &Arc<Bootstrap>,
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
         match self {
             Self::Numeric(server) => server.exchange(packet, request).await,
+            Self::Http(server) => server.exchange(Some(bootstrap), request).await,
             Self::NamedTls { host, port } => {
                 let addresses = bootstrap.addresses(&host, port).await;
                 if addresses.is_empty() {
@@ -110,11 +120,26 @@ pub(super) struct Upstreams {
 }
 
 struct Bootstrap {
-    servers: Vec<NumericServer>,
+    servers: Vec<BootstrapServer>,
     listen: Option<SocketAddr>,
     ipv6: bool,
     cache: OnceLock<QueryCache>,
     cache_size: NonZeroUsize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum BootstrapServer {
+    Numeric(NumericServer),
+    Http(Arc<HttpServer>),
+}
+
+impl BootstrapServer {
+    async fn exchange(self, packet: &[u8], request: &Message) -> io::Result<Message> {
+        match self {
+            Self::Numeric(server) => server.exchange(packet, request).await,
+            Self::Http(server) => server.exchange(None, request).await,
+        }
+    }
 }
 
 impl Upstreams {
@@ -127,7 +152,8 @@ impl Upstreams {
     ) -> Result<Self, Box<dyn Error>> {
         if primary.is_empty() {
             return Err(
-                "dns.nameserver requires at least one explicit UDP, TCP, or TLS server".into(),
+                "dns.nameserver requires at least one explicit UDP, TCP, TLS, or HTTP(S) server"
+                    .into(),
             );
         }
         if bootstrap.is_empty() {
@@ -145,8 +171,10 @@ impl Upstreams {
         for value in bootstrap {
             let server = Server::parse(value)?;
             server.check_listen(listen, "default-nameserver")?;
-            let Server::Numeric(server) = server else {
-                return Err("dns.default-nameserver requires numeric addresses".into());
+            let server = match server {
+                Server::Numeric(server) => BootstrapServer::Numeric(server),
+                Server::Http(server) if server.address().is_some() => BootstrapServer::Http(server),
+                _ => return Err("dns.default-nameserver requires numeric addresses".into()),
             };
             if !bootstrap_servers.contains(&server) {
                 bootstrap_servers.push(server);
