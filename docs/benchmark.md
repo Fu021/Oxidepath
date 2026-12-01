@@ -64,6 +64,15 @@ cp .cache/benchmark-baseline/target/release/oxidepath .cache/oxidepath-before
 | [16 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-16.json)及 [256 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-256.json) | 分别建立 16 和 256 条连接，读取控制器快照。两批各 1 轮、计时 0.2 秒、预热 0.2 秒。 | 三个二进制都返回了预期连接数，随后使用 256 条连接复测。 |
 | [15:22 延迟生成元数据](../benchmarks/results/2026-12-01-linux-aarch64-next-metadata.json) | 注册时仅保存结构化元数据，查询时再构造 JSON。单客户端、64 并发和 256 条活跃连接，6 轮、计时 2 秒、预热 0.5 秒，共 66 次试验。[原型补丁](../benchmarks/results/2026-12-01-next-lazy-metadata.patch) | 并发建连 CPU 为 430 → 404 微秒/次，活跃连接峰值 RSS 为 19.52 → 18.34 MiB，快照 P99 为 5.74 → 5.86 毫秒。 |
 | [15:31 四台 runner 首跑，优化对照无效](../benchmarks/results/actions-46679714437/) | 两台 x86-64、两台 AArch64，各 6 轮，测量 TCP、UDP、DNS、连接快照和体积。每台运行 252 次试验。 | 所有机器的候选与基线 SHA-256 相同。两个源码树共用 Cargo 构建目录，复用了基线二进制。原始报告留档用于诊断。修复后两个构建目录独立，且同一二进制会在测量前报错。 |
+| [15:49 四台 runner 独立构建，部分中断](../benchmarks/results/actions-46682886184/) | 候选 `2e784db`，基线 `ea24479`。相同四机矩阵和 6 轮参数。单独构建并验证两个二进制 SHA-256 不同。 | 两台各完成 252 次测量，另两台各完成 192 次。中断均在 mihomo 建立持有连接时发生。已完成的 256 连接快照 P99 为 1.35 / 1.20 毫秒，原版为 2.84 / 2.23 毫秒（x86-64 / ARM64）。x86-64 第一台的原版并发建连同时记录了 67 次失败。 |
+| [16:04 缓存连接快照字段](../benchmarks/results/actions-46686419873/) | 候选 `753f83f`，基线 `ea24479`。静态元数据和启动时间仅在第一次查询时序列化，UUID 单次分配。持有连接客户端绑定 `127.0.0.2`，快照移到场景末尾。 | 四台各完成 252 次测量。快照 P99 相对原版下降 61% / 64%。单客户端建连 CPU 下降 64% / 60%，4 KiB 顺序回显吞吐低 18% / 5%（x86-64 / ARM64）。 |
+
+每批四机对照的子目录保留原始 `benchmark.json`、源码提交 `build.json` 和各项非零错误计数 `audit.json`。对应的 `tcp.png`、`dns-udp.png`、`cpu.png` 和 `memory-size.png` 标明三种二进制、各项优劣方向、纳入该项的 runner 台数和全轮次范围。也可使用 Matplotlib 和支持简体中文的字体复绘并输出审计计数。
+
+```sh
+python3 benchmarks/plot.py benchmarks/results/actions-46682886184 \
+  --font /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+```
 
 ## 2026 年 12 月 1 日连接元数据优化
 
@@ -77,6 +86,23 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 ```
 
 本机原型对照的直连速率在单客户端场景为 450–2,418 次/秒，64 并发场景为 482–1,980 次/秒。性能工作流为 x86-64 和 AArch64 各安排两台 runner，每台独立交错测量固定版 mihomo、`ea24479` 和候选版。两台同架构 runner 共用 Cargo 缓存，由第一台写入。产物保留各轮 JSON 及构建提交。[工作流配置](../.github/workflows/performance.yml)
+
+### 四机复测
+
+每台运行 6 轮，持续场景计时 2 秒、预热 0.5 秒。四流下载和 DNS 分别使用 4 和 8 个客户端，UDP 目标每秒 1 万及 4 万包，载荷 1,200 字节。同架构数据取两个 runner 各自中位数的中位数。[原始数据](../benchmarks/results/actions-46686419873/) · [TCP](../benchmarks/results/actions-46686419873/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46686419873/dns-udp.png) · [CPU](../benchmarks/results/actions-46686419873/cpu.png) · [内存及体积](../benchmarks/results/actions-46686419873/memory-size.png)
+
+| 指标 | x86-64 原版 / main / 当前 | ARM64 原版 / main / 当前 |
+| --- | ---: | ---: |
+| 256 连接快照 P99（毫秒）↓ | 2.53 / 3.40 / 0.98 | 2.55 / 3.31 / 0.91 |
+| 256 连接快照峰值 PSS（MiB）↓ | 51.02 / 18.74 / 15.46 | 49.58 / 18.05 / 14.55 |
+| 四流下载有效吞吐（Gbit/s）↑ | 62.68 / 62.95 / 62.84 | 44.30 / 48.14 / 48.28 |
+| 四流下载 CPU（秒/GiB）↓ | 0.0894 / 0.0812 / 0.0819 | 0.1471 / 0.1202 / 0.1182 |
+| 4 KiB 顺序回显（Mbit/s）↑ | 785 / 703 / 647 | 468 / 442 / 445 |
+| TCP 空闲 RSS（MiB）↓ | 38.74 / 8.72 / 8.73 | 38.41 / 7.41 / 7.21 |
+| 剥离后二进制（MiB）↓ | 59.08 / 14.47 / 14.49 | 54.63 / 12.39 / 12.39 |
+| 剥离后 gzip（MiB）↓ | 21.52 / 5.63 / 5.64 | 19.59 / 5.21 / 5.22 |
+
+四台均完成快照和 DNS。单客户端建连和持续下载无失败。原版的 64 并发建连在两台分别失败 169 和 66 次，计算速率时只计成功连接。ARM64 的 4 万包档实际发流为原版 314、当前版 347 Mbit/s，且两者丢包率中位数分别为 0.16% 和 5.20%。实际负载不同，该档用于观察饱和表现。[计数核对](../benchmarks/results/actions-46686419873/audit.json)
 
 ## 2026 年 12 月 1 日转发优化
 
