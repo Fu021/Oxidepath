@@ -23,10 +23,11 @@ python3 -m compat.rust_anything.check
 
 已有官方压缩包时可传入 `--reference-archive /path/to/archive.gz`，运行前仍校验 SHA-256。传入 `--observe` 可查看基准结果。Rust Anything 需要 C 编译器，脚本会自行下载固定版工具和基准源码。具体观测范围和运行方式见[兼容性矩阵](compat/README.md)。
 
-性能对比使用优化构建、同一主机和相同负载。复跑入口、指标定义和首轮结果见[性能基准](docs/benchmark.md)。
+性能对比使用优化构建、同一主机和相同负载。运行 `python3 benchmarks/bench.py`，参数、指标定义和历次结果见[性能基准](docs/benchmark.md)。
 
 ## 目录和文档
 
 - `src/` 存放 Rust 内核。新协议、规则和运行时改动按[架构与目录](docs/architecture.md)中的职责归入对应模块。`compat/` 存放差分用例、固定版本和预期结果。`.github/workflows/compat.yml` 负责两种 Linux 架构的 CI。
+- `benchmarks/` 存放性能基准脚本，`benchmarks/results/` 保留逐轮原始数据。基准从 `compat/` 复用固定版资产锁和回环测试工具。
 - 文档以中文撰写。主 `README.md` 面向外部读者，介绍项目、安装入口和当前支持范围，同时维护互链的 `README.en.md`。开发约定写在本文件。详细用法通过 `docs/` 导航，兼容细节写在 `compat/README.md`。
 - `Cargo.lock` 随应用提交。本地配置、下载缓存、凭据及构建产物保留在忽略路径。

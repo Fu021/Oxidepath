@@ -2,7 +2,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import gzip
 import hashlib
+from itertools import permutations
 import json
 import math
 import os
@@ -19,8 +21,13 @@ import tempfile
 import threading
 import time
 
+COMPAT_DIR = Path(__file__).resolve().parents[1] / "compat"
+sys.path.insert(0, str(COMPAT_DIR))
+
+from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
+from dns_cases import dns_config
 from reload_cases import available_ports
-from run import LOOPBACK, ROOT, TIMEOUT, install_reference, running_process, socks_address, socks_request
+from run import LOOPBACK, TIMEOUT, install_reference, running_process, socks_address, socks_request
 
 
 CONFIG = """\
@@ -35,6 +42,15 @@ UDP_HEADER = b"\0\0\0"
 SAMPLE_INTERVAL = 0.1
 UDP_DRAIN_SECONDS = 0.25
 TCP_LATENCY_REQUESTS = 200
+TCP_TRANSFERS = {
+    "tcp-64m": (64 * 1024 * 1024, 1),
+    "tcp-1m": (1024 * 1024, 10),
+    "tcp-4k": (4096, 10_000),
+}
+DNS_SETTINGS = {
+    "dns": "  enhanced-mode: normal\n",
+    "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n",
+}
 
 
 class TcpOrigin(socketserver.BaseRequestHandler):
@@ -51,6 +67,10 @@ class TcpOrigin(socketserver.BaseRequestHandler):
                     self.request.sendall(payload)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+
+
+class TcpServer(socketserver.ThreadingTCPServer):
+    request_queue_size = 128
 
 
 class UdpOrigin(socketserver.BaseRequestHandler):
@@ -71,7 +91,7 @@ def origin(server_type, handler):
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
-            yield server.server_address[1]
+            yield server
         finally:
             server.shutdown()
             thread.join()
@@ -142,6 +162,70 @@ def tcp_latency(proxy, target, requests):
     except OSError:
         pass
     return {"completed": len(samples), "requested": requests, "rtt_ms": percentiles(samples)}
+
+
+def tcp_transfers(proxy, target, payload_size, requests):
+    chunk = BLOCK[:min(payload_size, len(BLOCK))]
+    received = bytearray(len(chunk))
+
+    def send(client):
+        for _ in range(payload_size // len(chunk)):
+            client.sendall(chunk)
+
+    def receive(stream):
+        for _ in range(payload_size // len(chunk)):
+            if stream.readinto(received) != len(chunk) or received != chunk:
+                raise OSError("incomplete or invalid TCP echo")
+
+    elapsed = 0.0
+    if payload_size == 4096:
+        with tcp_client(proxy, target) as (client, stream):
+            client.sendall(b"E")
+            started = time.monotonic()
+            for _ in range(requests):
+                send(client)
+                receive(stream)
+            elapsed = time.monotonic() - started
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for _ in range(requests):
+                with tcp_client(proxy, target) as (client, stream):
+                    client.sendall(b"E")
+                    started = time.monotonic()
+                    sender = pool.submit(send, client)
+                    receive(stream)
+                    sender.result()
+                    elapsed += time.monotonic() - started
+    total = payload_size * requests
+    return {"seconds": elapsed, "received_bytes": total, "completed": requests,
+            "goodput_mbps": total * 8 / elapsed / 1e6}
+
+
+def tcp_connections(proxy, target, seconds, workers):
+    def connect(deadline):
+        samples = []
+        failures = 0
+        while (started := time.monotonic()) < deadline:
+            try:
+                with tcp_client(proxy, target) as (client, stream):
+                    client.sendall(b"E\x5a")
+                    if stream.read(1) != b"\x5a":
+                        raise OSError("invalid TCP connect+echo response")
+            except OSError:
+                failures += 1
+            else:
+                samples.append((time.monotonic() - started) * 1e3)
+        return samples, failures
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(connect, start + seconds) for _ in range(workers)]
+        results = [future.result() for future in futures]
+    duration = time.monotonic() - start
+    samples = [sample for worker_samples, _ in results for sample in worker_samples]
+    return {"seconds": duration, "completed": len(samples),
+            "failed_connections": sum(failures for _, failures in results),
+            "connections_per_second": len(samples) / duration, "rtt_ms": percentiles(samples)}
 
 
 @contextmanager
@@ -231,7 +315,8 @@ def udp_echo(client, header, seconds, rate, payload_size):
 
 def cpu_seconds(pid):
     stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
+    ticks = os.sysconf("SC_CLK_TCK")
+    return int(stat[11]) / ticks, int(stat[12]) / ticks
 
 
 def memory_kib(pid):
@@ -256,19 +341,29 @@ def measure(process, work):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         sampler = pool.submit(sample)
-        before = cpu_seconds(process.pid)
+        user_before, system_before = cpu_seconds(process.pid)
         start = time.monotonic()
         try:
             result = work()
             elapsed = time.monotonic() - start
-            cpu = cpu_seconds(process.pid) - before
+            user_after, system_after = cpu_seconds(process.pid)
         finally:
             stop.set()
         sampler.result()
     samples.append(memory_kib(process.pid))
+    user = user_after - user_before
+    system = system_after - system_before
+    cpu = user + system
+    active_cpu = bool(result.get("received_bytes") or result.get("completed"))
     return result | {
         "cpu_seconds": cpu, "process_sample_seconds": elapsed, "cpu_cores": cpu / elapsed,
-        "cpu_seconds_per_gib": cpu * 2**30 / result["received_bytes"] if result.get("received_bytes") else None,
+        "cpu_user_seconds": user, "cpu_system_seconds": system,
+        "cpu_counter_resolution_seconds": 1 / os.sysconf("SC_CLK_TCK"),
+        "cpu_quantized": active_cpu and cpu < 20 / os.sysconf("SC_CLK_TCK"),
+        "cpu_seconds_per_gib": cpu * 2**30 / result["received_bytes"]
+        if result.get("received_bytes") and cpu >= 20 / os.sysconf("SC_CLK_TCK") else None,
+        "cpu_us_per_operation": cpu * 1e6 / result["completed"]
+        if result.get("completed") and cpu >= 20 / os.sysconf("SC_CLK_TCK") else None,
         "memory_samples": len(samples),
         "memory_kib": {
             name: {"median": statistics.median(sample[name] for sample in samples),
@@ -278,9 +373,18 @@ def measure(process, work):
     }
 
 
-def trial(binary, target, args, udp_rate=None):
-    proxy = available_ports(1)[0] if binary else None
-    service = running_process(binary, CONFIG.format(port=proxy), proxy) if binary else nullcontext((None, None))
+def trial(binary, server, args, scenario, udp_rate):
+    target = server.server_address[1]
+    if not binary:
+        proxy = None
+        service = nullcontext((None, None))
+    elif scenario in DNS_SETTINGS:
+        with dns_config(server, False, settings=DNS_SETTINGS[scenario]) as (config, proxy):
+            service = running_process(binary, "log-level: silent\n" + config, proxy)
+    else:
+        proxy = available_ports(1)[0]
+        service = running_process(binary, CONFIG.format(port=proxy), proxy)
+
     with service as (_, process):
         result = {}
         if process:
@@ -290,13 +394,13 @@ def trial(binary, target, args, udp_rate=None):
 
             result["idle"] = measure(process, idle)
 
-        if udp_rate is None:
+        if scenario == "tcp":
             warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
                 raise RuntimeError(f"TCP warm-up failed: {warmup}")
             result["load"] = measure(process, lambda: tcp_download(proxy, target, args.seconds, args.tcp_streams))
             result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS)
-        else:
+        elif udp_rate is not None:
             with udp_client(proxy, target) as (client, header):
                 warmup = udp_echo(client, header, args.warmup, udp_rate, args.udp_payload)
                 if not warmup["received_bytes"]:
@@ -304,14 +408,69 @@ def trial(binary, target, args, udp_rate=None):
                 result["load"] = measure(process, lambda: udp_echo(
                     client, header, args.seconds, udp_rate, args.udp_payload,
                 ))
+        elif scenario in DNS_SETTINGS:
+            port = proxy or target
+            fake_ip = scenario == "dns-fake-ip"
+            warmup, _ = dns_load(port, args.warmup, args.dns_workers, "warmup", fake_ip)
+            if not warmup["completed"]:
+                raise RuntimeError(f"DNS warm-up received no valid replies: {warmup}")
+
+            def dns_measurement():
+                before = server.queries
+                load, samples = dns_load(port, args.seconds, args.dns_workers, "sample", fake_ip)
+                return load | {"rtt_ms": percentiles(samples), "upstream_queries": server.queries - before}
+
+            result["load"] = measure(process, dns_measurement)
+        elif scenario in TCP_TRANSFERS:
+            payload, requests = TCP_TRANSFERS[scenario]
+            tcp_transfers(proxy, target, payload, requests)
+            result["load"] = measure(process, lambda: tcp_transfers(proxy, target, payload, requests))
+        else:
+            workers = 1 if scenario == "tcp-connect" else args.connection_workers
+            warmup = tcp_connections(proxy, target, args.warmup, workers)
+            if not warmup["completed"]:
+                raise RuntimeError(f"TCP connect warm-up received no valid replies: {warmup}")
+            result["load"] = measure(process, lambda: tcp_connections(proxy, target, args.seconds, workers))
         return result
 
 
-def binary_info(path):
+def binary_info(path, temporary):
     with path.open("rb") as source:
         sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     version = subprocess.check_output([path, "-v"], text=True, timeout=TIMEOUT).strip()
-    return {"version": version, "sha256": sha256}
+    stripped = temporary / "stripped"
+    subprocess.run(["strip", "--strip-all", "-o", stripped, path], check=True)
+    data = stripped.read_bytes()
+    return {"version": version, "sha256": sha256, "artifact_bytes": path.stat().st_size,
+            "stripped_bytes": len(data), "stripped_gzip_bytes": len(gzip.compress(data, mtime=0))}
+
+
+def cpu_affinity_load():
+    entries = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        fields = line.split()
+        if not fields[0].startswith("cpu") or not fields[0][3:].isdigit():
+            continue
+        cpu = int(fields[0][3:])
+        if cpu in os.sched_getaffinity(0):
+            ticks = [int(value) for value in fields[1:9]]
+            entries[cpu] = (sum(ticks), ticks[3] + ticks[4])
+    return entries
+
+
+def cpu_busy_fraction(before, after):
+    total = sum(after[cpu][0] - previous[0] for cpu, previous in before.items())
+    idle = sum(after[cpu][1] - previous[1] for cpu, previous in before.items())
+    return (total - idle) / total if total else None
+
+
+def metric_summary(values):
+    iqr = 0
+    if len(values) > 1:
+        lower, _, upper = statistics.quantiles(values, n=4, method="inclusive")
+        iqr = upper - lower
+    return {"n": len(values), "median": statistics.median(values), "min": min(values),
+            "max": max(values), "iqr": iqr}
 
 
 def summarize(runs):
@@ -319,20 +478,31 @@ def summarize(runs):
     for run in runs:
         key = f'{run["scenario"]}/{run["binary"]}'
         load = run["load"]
-        metrics = {"goodput_mbps": load["goodput_mbps"]}
+        metrics = {"host_cpu_busy_fraction": run["host_cpu_busy_fraction"]}
+        metrics |= {name: load[name] for name in ("goodput_mbps", "connections_per_second", "queries_per_second")
+                   if name in load}
+        latency = load.get("rtt_ms", {})
         if run["workload"] == "udp":
             for name in ("offered_mbps", "loss_pct", "missed_schedule", "send_errors", "invalid_replies", "late"):
                 metrics[name] = load[name]
-            latency = load["rtt_ms"]
-        else:
+        elif run["workload"] == "tcp":
             metrics["failed_streams"] = load["failed_streams"]
             metrics["incomplete_latency_requests"] = run["latency"]["requested"] - run["latency"]["completed"]
             latency = run["latency"]["rtt_ms"]
+        elif run["workload"] in DNS_SETTINGS:
+            metrics |= {name: load[name] for name in ("errors", "timeouts", "upstream_queries")}
+        elif "failed_connections" in load:
+            metrics["failed_connections"] = load["failed_connections"]
         metrics.update({f"rtt_{name}_ms": value for name, value in latency.items()})
         if run["binary"] != "direct":
             metrics |= {
                 "cpu_cores": load["cpu_cores"],
+                "cpu_user_seconds": load["cpu_user_seconds"],
+                "cpu_system_seconds": load["cpu_system_seconds"],
                 "cpu_seconds_per_gib": load["cpu_seconds_per_gib"],
+                "cpu_us_per_operation": load["cpu_us_per_operation"],
+                "cpu_quantized": int(load["cpu_quantized"]),
+                "idle_cpu_cores": run["idle"]["cpu_cores"],
             }
             for memory in ("rss", "pss"):
                 key_kib = f"{memory}_kib"
@@ -343,8 +513,7 @@ def summarize(runs):
             if value is not None:
                 summary.setdefault(key, {}).setdefault(name, []).append(value)
     return {
-        key: {name: {"median": statistics.median(values), "min": min(values), "max": max(values)}
-              for name, values in metrics.items()}
+        key: {name: metric_summary(values) for name, values in metrics.items()}
         for key, metrics in summary.items()
     }
 
@@ -352,11 +521,17 @@ def summarize(runs):
 def main():
     parser = argparse.ArgumentParser(description="Compare loopback proxy performance against the locked reference.")
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
+    parser.add_argument("--baseline", type=Path, help="optional unchanged Oxidepath release for interleaved comparison")
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
+    parser.add_argument("--scenario", action="append",
+                        choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate", *DNS_SETTINGS),
+                        help="workload to run (repeatable, default: all)")
     parser.add_argument("--tcp-streams", type=int, default=4)
+    parser.add_argument("--connection-workers", type=int, default=64)
+    parser.add_argument("--dns-workers", type=int, default=8)
     parser.add_argument("--udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="target request rate (repeatable, default: 10000)")
     parser.add_argument("--udp-payload", type=int, default=1200,
@@ -365,23 +540,29 @@ def main():
     args.udp_rate = list(dict.fromkeys(args.udp_rate or [10_000]))
     if platform.system() != "Linux":
         parser.error("process measurements require Linux /proc")
-    if not args.candidate.is_file():
-        parser.error("build the candidate with cargo build --release --locked")
+    for path in (args.candidate, args.baseline):
+        if path is not None and not path.is_file():
+            parser.error(f"missing release binary: {path}")
     for name in ("seconds", "warmup"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name} must be finite and positive")
-    if min(args.rounds, args.tcp_streams, *args.udp_rate) < 1 or not 8 <= args.udp_payload <= 65_497:
+    counts = (args.rounds, args.tcp_streams, args.connection_workers, args.dns_workers, *args.udp_rate)
+    if min(counts) < 1 or not 8 <= args.udp_payload <= 65_497:
         parser.error("use positive counts and a UDP payload between 8 and 65497 bytes")
     with tempfile.TemporaryDirectory(prefix="oxidepath-bench-") as temporary:
+        temporary = Path(temporary)
         candidate = args.candidate.resolve()
-        reference = install_reference(args.reference_archive, Path(temporary))
+        reference = install_reference(args.reference_archive, temporary)
         binaries = {"direct": None, "mihomo": reference, "oxidepath": candidate}
-        reference_lock = json.loads((ROOT / "reference.json").read_text(encoding="utf-8"))
+        if args.baseline is not None:
+            binaries["baseline"] = args.baseline.resolve()
+        orders = list(permutations(name for name in binaries if binaries[name] is not None))
+        reference_lock = json.loads((COMPAT_DIR / "reference.json").read_text(encoding="utf-8"))
         machine = f"linux-{platform.machine().lower()}"
         cpu_info = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0].splitlines()
         cpu_fields = (line.partition(":")[::2] for line in cpu_info)
         report = {
-            "schema_version": 1,
+            "schema_version": 2,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "environment": {
                 "architecture": platform.machine(), "kernel": platform.release(),
@@ -394,28 +575,46 @@ def main():
             "parameters": {
                 "rounds": args.rounds, "seconds": args.seconds, "warmup": args.warmup,
                 "tcp_streams": args.tcp_streams, "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
+                "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,
+                "dns_timeout_seconds": QUERY_TIMEOUT, "dns_origin_ttl_seconds": CACHE_TTL,
+                "tcp_transfers": TCP_TRANSFERS,
                 "tcp_latency_requests": TCP_LATENCY_REQUESTS,
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
             },
             "proxy_config": CONFIG,
+            "dns_config": {"ipv6": False, "use-system-hosts": False, "settings": DNS_SETTINGS,
+                           "listen": f"{LOOPBACK}:<dns-port>", "nameserver": f"udp://{LOOPBACK}:<origin-port>"},
             "reference": {
                 "version": reference_lock["version"], "commit": reference_lock["commit"],
                 "archive": reference_lock["assets"][machine],
             },
-            "binaries": {name: binary_info(path) for name, path in binaries.items() if path},
+            "binaries": {name: binary_info(path, temporary) for name, path in binaries.items() if path},
             "runs": [],
         }
-        scenarios = [("tcp", None, socketserver.ThreadingTCPServer, TcpOrigin)]
-        scenarios.extend(("udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
-        for workload, udp_rate, server_type, handler in scenarios:
-            scenario = "tcp" if udp_rate is None else f"udp-{udp_rate}"
-            with origin(server_type, handler) as target:
+        scenarios = [("tcp", "tcp", None, TcpServer, TcpOrigin)]
+        scenarios.extend((f"udp-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
+        scenarios.extend((name, name, None, TcpServer, TcpOrigin)
+                         for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
+        scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
+        for scenario, workload, udp_rate, server_type, handler in scenarios:
+            if args.scenario and workload not in args.scenario:
+                continue
+            with origin(server_type, handler) as server:
                 for index in range(args.rounds):
-                    order = ("direct", "mihomo", "oxidepath") if index % 2 == 0 else ("direct", "oxidepath", "mihomo")
-                    for name in order:
-                        result = trial(binaries[name], target, args, udp_rate)
-                        print(f"{scenario} {index + 1}/{args.rounds} {name}: "
-                              f'{result["load"]["goodput_mbps"]:.1f} Mbit/s', file=sys.stderr, flush=True)
+                    for name in ("direct", *orders[index % len(orders)]):
+                        if name == "direct" and scenario == "dns-fake-ip":
+                            continue
+                        before = cpu_affinity_load()
+                        result = trial(binaries[name], server, args, scenario, udp_rate)
+                        result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
+                        load = result["load"]
+                        if "goodput_mbps" in load:
+                            speed = f'{load["goodput_mbps"]:.1f} Mbit/s'
+                        elif workload in DNS_SETTINGS:
+                            speed = f'{load["queries_per_second"]:.1f} replies/s'
+                        else:
+                            speed = f'{load["connections_per_second"]:.1f} completed connections/s'
+                        print(f"{scenario} {index + 1}/{args.rounds} {name}: {speed}", file=sys.stderr, flush=True)
                         report["runs"].append({
                             "round": index + 1, "scenario": scenario,
                             "workload": workload, "binary": name,
