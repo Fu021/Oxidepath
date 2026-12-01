@@ -6,7 +6,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, copy_bidirectional, sink},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, sink},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -19,7 +19,8 @@ use crate::{
         Network, Target, dial,
         http::read_header,
         route_target,
-        statistics::{Manager, Metadata, Metered},
+        statistics::{Manager, Metadata},
+        tcp_relay::relay,
     },
 };
 
@@ -192,6 +193,7 @@ async fn handle(
     manager: &Arc<Manager>,
     protocol: Protocol,
 ) -> io::Result<()> {
+    stream.set_nodelay(true)?;
     let source = stream.peer_addr()?;
     let inbound = stream.local_addr()?;
     let inbound_name = protocol.inbound_name();
@@ -229,12 +231,8 @@ async fn handle(
     };
     let guard = manager.register(metadata);
     let mut cancelled = guard.cancelled.clone();
-    let mut origin = Metered {
-        stream: origin,
-        guard: &guard,
-    };
     tokio::select! {
-        result = copy_bidirectional(&mut client, &mut origin) => { result?; }
+        result = relay(client, origin, &guard) => result?,
         _ = cancelled.changed() => {}
     }
     Ok(())

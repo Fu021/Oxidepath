@@ -4,18 +4,32 @@
 
 ## 复跑
 
-在 Linux x86-64 或 AArch64 上从仓库根目录运行，需要 Python 3.11 以上及可用的回环 TCP/UDP 端口。使用官方冻结归档和 Oxidepath 的优化构建。脚本按 `compat/reference.json` 下载并验证归档，也可以用 `--reference-archive /path/to/archive.gz` 指定本地副本。
+在 Linux x86-64 或 AArch64 上从仓库根目录运行，需要 Python 3.11 以上、GNU `strip` 和可用的回环 TCP/UDP 端口。使用官方冻结归档和 Oxidepath 的优化构建。脚本按 `compat/reference.json` 下载并验证归档，也可以用 `--reference-archive /path/to/archive.gz` 指定本地副本。
 
 ```sh
 cargo +1.89.0 build --release --locked
 mkdir -p .cache
 GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 compat/bench.py \
-  --rounds 5 --seconds 5 --warmup 1 --tcp-streams 4 \
+  --rounds 3 --seconds 10 --warmup 1 --tcp-streams 4 \
   --udp-rate 10000 --udp-rate 40000 --udp-payload 1200 \
   > .cache/benchmark.json
 ```
 
-在同一台机器上串行比较直连、mihomo 和 Oxidepath。两个代理均使用无认证混合端口及 `MATCH,DIRECT`，客户端走 SOCKS5，各轮调换两个代理的顺序。每项代理试验启动一个新进程，先采空闲数据，再预热并计时。JSON 保留实际试验顺序、各轮数据、汇总中位数及最小值和最大值，并记录环境、参数、归档校验和及二进制 SHA-256。本测试覆盖 IPv4 回环上的代理转发路径。直连值用于观察同机负载发生器和回显端的能力。测试在本机运行，兼容性 CI 继续运行差分和组件回放。
+用 `--scenario tcp --scenario tcp-64m` 可单独复跑持续下载和 64 MiB 回显。若手头保留了优化前的发布构建，传入 `--baseline .cache/oxidepath-before` 可在同一次测试里交错比较两个 Oxidepath 构建和 mihomo。六轮会覆盖三种代理二进制的全部运行顺序。
+
+复建本文的优化前版本可在独立目录解包提交 `758baca`：
+
+```sh
+mkdir -p .cache/benchmark-baseline
+git archive 758baca | tar -x -C .cache/benchmark-baseline
+cargo +1.89.0 build --release --locked \
+  --manifest-path .cache/benchmark-baseline/Cargo.toml
+cp .cache/benchmark-baseline/target/release/oxidepath .cache/oxidepath-before
+```
+
+转发场景使用无认证混合端口及 `MATCH,DIRECT`，客户端走 SOCKS5。每项代理试验启动一个新进程，先采空闲数据，再预热并计时。JSON 保留试验顺序、各轮数据、中位数、最小值、最大值和四分位距（IQR），并记录环境、参数、归档校验和及二进制 SHA-256。直连值用于观察同机负载发生器和回显端的能力。兼容性 CI 继续运行差分和组件回放。
+
+定长回显、建连、DNS 和资源指标参考了 [meow-rs README](https://github.com/meow-rs/meow-rs#benchmarks)和[短传输复测](https://github.com/meow-rs/meow-rs/blob/main/docs/benchmarks/tcp-throughput-746.md)。本仓库使用固定版 mihomo 和 Linux 回环，并同时保留持续下载、普通 DNS 及 UDP 转发测量。DNS 使用本仓库的 Python 客户端和八并发，与 meow-rs 的不同实现和六十四并发口径不能直接比较。
 
 ## 测量口径
 
@@ -23,16 +37,67 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 compat/bench.py \
 | --- | --- |
 | TCP 有效吞吐 | 并发 SOCKS5 CONNECT 下载的应用数据字节数除以实际计时，单位 Mbit/s。计时包含建连，报告提前断开的流。直连使用同一数据源和计时方式。 |
 | TCP 延迟 | 吞吐测试结束后，单连接顺序发起 200 次 7 字节回显，记录 RTT 的 P50、P95、P99 和未完成次数。 |
+| TCP 定长回显 | 单次 64 MiB、十次独立连接的 1 MiB 全双工回显，以及一条连接上的 10,000 次 4 KiB 顺序回显。吞吐按成功核对的回显字节数计算，SOCKS5 握手在吞吐计时之外。 |
+| TCP 建连 | 从建立 TCP 连接到校验 1 字节回显。单客户端报告 P50、P95、P99，64 并发报告每秒成功建连数。超时、提前断开和错误回显计入失败数。 |
+| DNS | 向本机 DNS 监听器发 UDP A 查询，每个客户端交替查询预热域名和唯一域名，记录 QPS、延迟、失败和上游请求数。普通 DNS 使用本机应答服务，fake-IP 场景校验分配地址的网段。 |
 | UDP 有效吞吐 | 单客户端按设置的包速率收发回显，从预热到计时保持同一 UDP 套接字及 SOCKS5 控制连接。按计时内收到且校验通过的应用载荷计入有效吞吐，去掉 SOCKS5 报头。 |
 | UDP 延迟和丢包 | 结束后再接收 250 毫秒。记录迟到回复、已发送但截止时仍无有效回复的比例、发送错误、无效回复及发生器错过的发包计划。RTT 分位数包含迟到回复。 |
-| 内存 | 每 100 毫秒读取代理进程的 `/proc/<pid>/smaps_rollup`，记录 RSS 和 PSS 的中位数及采样峰值。内存值以 KiB 表示。 |
-| CPU | 代理进程 `/proc/<pid>/stat` 中用户态与内核态时间的增量，报告 CPU 秒数、平均占用核心数和每 GiB 收到的有效数据所需的 CPU 秒数。UDP 的 CPU 计时包含收发两向处理和 250 毫秒接收窗口。 |
+| 内存 | 每 100 毫秒读取代理进程的 `/proc/<pid>/smaps_rollup`，记录 RSS 和 PSS 的中位数及采样峰值，单位 KiB。短于采样周期的瞬时峰值需结合持续下载和并发建连场景观察。RSS 和 PSS 仅覆盖进程映射。 |
+| CPU | 代理进程 `/proc/<pid>/stat` 中用户态与内核态时间的增量，报告平均占用核心数、每 GiB 有效载荷或每次成功操作的 CPU 开销。UDP 的 CPU 计时包含收发两向及 250 毫秒接收窗口。少于 20 个 CPU 记账周期时只保留原始值并标记 `cpu_quantized`，不计算单位工作量的 CPU 指标。每次试验同时记录可用 CPU 的整机忙碌比例，包括发生器、回显端和其他进程。 |
+| 体积 | 实测二进制原始文件、`strip --strip-all` 后的副本及对该副本统一执行 gzip 9 后的字节数。 |
 
 吞吐发生器与回显端也占用同一主机的 CPU，UDP 高负载下用实际发包量和 `missed_schedule` 判断发生器是否跟上目标速率。多轮区间用于识别此环境下的波动。真实网络、加密出站和不同客户端规模需要单独测量。
 
-## 2026 年 12 月 1 日对比
+## 实验记录
 
-本次在 4 核 Arm Neoverse-N1 主机上运行，内核 `7.0.0-1017-oracle`，Python `3.12.3`。Oxidepath `0.1.0-alpha.2` 使用 Rust `1.89.0` 优化构建，mihomo 使用 `v1.19.34` 官方 Linux AArch64 二进制。两个运行时各配置 4 个 worker，参数与复跑命令一致。每项负载各跑 5 轮，共 45 次试验。[原始 JSON](../compat/results/2026-12-01-linux-aarch64.json)
+下表按开始时间排列。每份 JSON 的 `runs` 按执行顺序保留每轮每项试验，`summary` 汇总各指标的中位数和区间。对照版本、二进制哈希、运行环境和测试参数均保存在各批 JSON 中。
+
+| 批次（UTC） | 方案与负载 | 结果摘要 |
+| --- | --- | --- |
+| [13:52 扩展基线](../compat/results/2026-12-01-linux-aarch64-meow-baseline.json) | 使用提交 `758baca` 的发布构建，加入定长回显、建连、普通 DNS 和资源指标。覆盖 TCP、普通 DNS 和两档 UDP。3 轮、持续负载 2 秒、预热 0.5 秒，共 81 次试验。 | 四流下载为 10.37 对 11.90 Gbit/s，CPU 秒/GiB 为 0.916 对 0.176（Oxidepath / mihomo）。优先验证长流的 CPU 开销。 |
+| [13:58 转发原型](../compat/results/2026-12-01-linux-aarch64-relay-interim.json) | 用启用 Linux 管道转发的中间构建，与原始发布构建和 mihomo 交错对比。覆盖四流下载、三种回显和 fake-IP DNS。3 轮、持续负载 3 秒、预热 0.5 秒，共 57 次试验。 | 四流 CPU 秒/GiB 为 0.852 → 0.164，mihomo 为 0.179。64 MiB 回显为 2.04 → 4.89 Gbit/s，mihomo 为 3.94。中间构建的源码快照未归档，JSON 记录了该构建的 SHA-256。 |
+| [14:05 完整对照](../compat/results/2026-12-01-linux-aarch64-relay.json) | 最终转发实现，启用 `TCP_NODELAY`、thin LTO 和符号剥离。与原始发布构建和 mihomo 交错测量全部场景。3 轮、持续负载 3 秒、预热 0.5 秒，共 117 次试验。 | 四流 CPU 秒/GiB 为 0.751 → 0.165，mihomo 为 0.178。四流吞吐仍低于 mihomo，64 MiB 回显超过 mihomo。CPU、内存、体积和各场景结果见下表和原始数据。 |
+| [14:28 短连接复测](../compat/results/2026-12-01-linux-aarch64-short.json) | 沿用完整对照的三个二进制，集中测量 4 KiB 回显、单客户端建连和 64 并发建连。6 轮、持续负载 1.5 秒、预热 0.25 秒，共 72 次试验。 | 64 并发建连为 718 → 956 次/秒，mihomo 为 685。4 KiB 和并发建连的区间均重叠，单客户端建连 P99 仍高于 mihomo。 |
+
+## 2026 年 12 月 1 日转发优化
+
+在同一 4 核 Arm Neoverse-N1 主机上，对优化前、优化后和固定版 mihomo 交错运行。三个代理使用 4 个运行时 worker，建连使用 64 并发，DNS 使用 8 并发。复跑完整对照时，在上方命令中加上 `--baseline .cache/oxidepath-before`，并设置 `--seconds 3 --warmup 0.5`。该机器测试开始时 1 分钟平均负载为 4.70，试验时还存在其他负载，以下区间和整机忙碌比例均应结合原始数据判断。[完整原始数据](../compat/results/2026-12-01-linux-aarch64-relay.json)
+
+| 指标（三轮中位数） | mihomo | 优化前 | 优化后 |
+| --- | ---: | ---: | ---: |
+| 四流持续下载（Gbit/s） | 22.43 | 15.70 | 17.01 |
+| 四流持续下载平均 CPU 核心数 | 0.466 | 1.461 | 0.326 |
+| 四流持续下载用户态 / 内核态 CPU 秒 | 0.11 / 1.29 | 0.34 / 4.05 | 0.04 / 0.96 |
+| 四流持续下载 CPU 秒/GiB | 0.178 | 0.751 | 0.165 |
+| 64 MiB 回显（Gbit/s） | 9.64 | 3.35 | 10.64 |
+| 1 MiB 回显（Gbit/s） | 3.94 | 0.30 | 6.05 |
+| 4 KiB 回显（Mbit/s） | 330.8 | 375.7 | 263.2 |
+| 单客户端建连及回显 P99（毫秒） | 1.03 | 3.88 | 3.95 |
+| 64 并发建连（次/秒） | 911 | 750 | 748 |
+| 普通 DNS（次/秒） | 8,474 | 9,981 | 11,292 |
+| fake-IP DNS（次/秒） | 13,036 | 15,240 | 15,179 |
+| TCP 空闲 RSS / PSS（MiB） | 36.77 / 36.77 | 6.94 / 5.43 | 6.91 / 5.40 |
+| TCP 负载峰值 RSS / PSS（MiB） | 37.49 / 37.48 | 7.32 / 5.80 | 7.40 / 5.89 |
+| 剥离后二进制 / gzip（MiB） | 54.63 / 19.59 | 11.64 / 4.92 | 11.95 / 5.03 |
+
+四流下载的 CPU 开销相对旧版下降约 78%，与 mihomo 接近；绝对吞吐中位数低于 mihomo。64 MiB 回显在三轮中分别为 10.52、10.92、10.64 Gbit/s，旧版为 3.28、3.35、3.63 Gbit/s。1 MiB、4 KiB、建连和 DNS 的各轮波动较大：例如优化后 4 KiB 为 258–390 Mbit/s，mihomo 为 264–384 Mbit/s，不能据此断言稳定差距。UDP 4 万包档三方发包量不同且均存在丢包，该档不用于宣称代理吞吐领先。
+
+优化在 Linux 明文 TCP 使用内核管道转发长流，并保留缓冲路径、半关闭和连接计量。TLS、其他平台及不能使用内核转发的路径仍使用常规转发。每个进入快速路径的方向独立创建管道，请求的容量上限为 1 MiB。管道和套接字的内核内存不计入进程 RSS/PSS。新发布构建启用 thin LTO 并剥离符号，原始构建产物由 15.67 MiB 降为 11.95 MiB。统一剥离符号后，优化版比旧版大约 0.31 MiB，gzip 后大约 0.11 MiB。
+
+### 短连接复测
+
+单独选择 `--scenario tcp-4k --scenario tcp-connect --scenario tcp-connection-rate`，使用 `--rounds 6 --seconds 1.5 --warmup 0.25`。覆盖三种代理二进制的六种运行顺序，计时内所有建连和回显成功。4 KiB 和 64 并发建连的中位数在本次测试高于 mihomo，三轮对照中低于 mihomo。两批的区间都重叠。单客户端建连尾延迟中位数在两批均高于 mihomo。[六轮原始数据](../compat/results/2026-12-01-linux-aarch64-short.json)
+
+| 指标（中位数及六轮范围） | mihomo | 优化前 | 优化后 |
+| --- | ---: | ---: | ---: |
+| 4 KiB 回显（Mbit/s） | 284（18–409） | 301（28–392） | 316（35–401） |
+| 64 并发建连（次/秒） | 685（503–966） | 718（573–985） | 956（510–1,119） |
+| 64 并发建连（CPU 微秒/次） | 702（666–774） | 455（415–474） | 426（405–433） |
+| 单客户端建连及回显 P99（毫秒） | 2.26（1.30–8.08） | 3.09（0.91–6.80） | 4.35（1.04–7.11） |
+
+## 2026 年 12 月 1 日早期对比
+
+本次在 4 核 Arm Neoverse-N1 主机上运行，内核 `7.0.0-1017-oracle`，Python `3.12.3`。Oxidepath `0.1.0-alpha.2` 使用 Rust `1.89.0` 优化构建，mihomo 使用 `v1.19.34` 官方 Linux AArch64 二进制。两个运行时各配置 4 个 worker；选择 TCP 和两档 UDP，每项负载预热 1 秒、计时 5 秒，跑 5 轮，共 45 次试验。[原始 JSON](../compat/results/2026-12-01-linux-aarch64.json)
 
 | 指标（五轮中位数） | mihomo | Oxidepath |
 | --- | ---: | ---: |

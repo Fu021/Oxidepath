@@ -1,5 +1,6 @@
 pub(crate) mod http;
 pub(crate) mod statistics;
+pub(crate) mod tcp_relay;
 
 use std::{
     io,
@@ -75,7 +76,9 @@ pub(crate) async fn dial_endpoint(
         !config.listeners.iter().any(|(local, _)| local == address)
             && config.dns.as_ref().and_then(|dns| dns.listen) != Some(*address)
     });
-    TcpStream::connect(addresses.as_slice()).await
+    let stream = TcpStream::connect(addresses.as_slice()).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
 pub(crate) async fn route_target(

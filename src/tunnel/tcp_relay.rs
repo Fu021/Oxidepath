@@ -1,0 +1,285 @@
+use std::io;
+
+use tokio::{
+    io::{BufReader, copy_bidirectional},
+    net::TcpStream,
+};
+
+use super::{
+    TcpTunnel,
+    statistics::{Guard, Metered},
+};
+
+pub(crate) async fn relay(
+    mut client: BufReader<TcpStream>,
+    mut origin: TcpTunnel,
+    guard: &Guard,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let tokio_util::either::Either::Left(tokio_util::either::Either::Left(origin)) = &origin {
+        return linux::relay(&client, origin, guard).await;
+    }
+
+    let mut origin = Metered {
+        stream: &mut origin,
+        guard,
+    };
+    copy_bidirectional(&mut client, &mut origin).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+
+    use rustix::{
+        io::{Errno, read},
+        net::{RecvFlags, SendFlags, Shutdown, recv, send, shutdown},
+        pipe::{PipeFlags, SpliceFlags, fcntl_setpipe_size, pipe_with, splice},
+    };
+    use tokio::{
+        io::{BufReader, Interest},
+        net::TcpStream,
+    };
+
+    use super::Guard;
+
+    const BUFFER_SIZE: usize = 8 * 1024;
+    const SPLICE_THRESHOLD: usize = 64 * 1024;
+    const PIPE_SIZE: usize = 1024 * 1024;
+    const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
+
+    pub(super) async fn relay(
+        client: &BufReader<TcpStream>,
+        origin: &TcpStream,
+        guard: &Guard,
+    ) -> io::Result<()> {
+        let buffered = client.buffer();
+        let client = client.get_ref();
+        tokio::try_join!(
+            transfer(
+                client,
+                origin,
+                buffered,
+                |_| {},
+                |count| guard.uploaded(count)
+            ),
+            transfer(origin, client, &[], |count| guard.downloaded(count), |_| {}),
+        )?;
+        Ok(())
+    }
+
+    async fn transfer(
+        source: &TcpStream,
+        destination: &TcpStream,
+        buffered: &[u8],
+        on_read: impl Fn(usize),
+        on_write: impl Fn(usize),
+    ) -> io::Result<()> {
+        write(destination, buffered, &on_write).await?;
+        let mut consecutive = 0;
+        let mut splice_available = true;
+        let mut buffer = Box::new([0; BUFFER_SIZE]);
+        loop {
+            let count = source
+                .async_io(Interest::READABLE, || {
+                    retry(|| {
+                        recv(source, &mut buffer[..], RecvFlags::empty()).map(|(_, count)| count)
+                    })
+                })
+                .await?;
+            if count == 0 {
+                break;
+            }
+            on_read(count);
+            write(destination, &buffer[..count], &on_write).await?;
+            if splice_available {
+                consecutive = if count == BUFFER_SIZE {
+                    consecutive + count
+                } else {
+                    0
+                };
+                if consecutive >= SPLICE_THRESHOLD {
+                    if splice_transfer(source, destination, &mut buffer, &on_read, &on_write)
+                        .await?
+                    {
+                        break;
+                    }
+                    splice_available = false;
+                }
+            }
+        }
+        retry(|| shutdown(destination, Shutdown::Write))
+    }
+
+    async fn write(
+        destination: &TcpStream,
+        mut data: &[u8],
+        on_write: &impl Fn(usize),
+    ) -> io::Result<()> {
+        while !data.is_empty() {
+            let count = destination
+                .async_io(Interest::WRITABLE, || {
+                    retry(|| send(destination, data, SendFlags::NOSIGNAL))
+                })
+                .await?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            on_write(count);
+            data = &data[count..];
+        }
+        Ok(())
+    }
+
+    async fn splice_transfer(
+        source: &TcpStream,
+        destination: &TcpStream,
+        buffer: &mut [u8; BUFFER_SIZE],
+        on_read: &impl Fn(usize),
+        on_write: &impl Fn(usize),
+    ) -> io::Result<bool> {
+        let Ok((reader, writer)) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC) else {
+            return Ok(false);
+        };
+        let capacity = fcntl_setpipe_size(&writer, PIPE_SIZE).unwrap_or(PIPE_SIZE);
+        loop {
+            let mut pending = match source
+                .async_io(Interest::READABLE, || {
+                    retry(|| splice(source, None, &writer, None, capacity, SPLICE_FLAGS))
+                })
+                .await
+            {
+                Ok(0) => return Ok(true),
+                Ok(count) => count,
+                Err(error) if unsupported(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            on_read(pending);
+            while pending > 0 {
+                let count = match destination
+                    .async_io(Interest::WRITABLE, || {
+                        retry(|| splice(&reader, None, destination, None, pending, SPLICE_FLAGS))
+                    })
+                    .await
+                {
+                    Ok(count) => count,
+                    Err(error) if unsupported(&error) => {
+                        while pending > 0 {
+                            let limit = pending.min(buffer.len());
+                            let count = retry(|| read(&reader, &mut buffer[..limit]))?;
+                            if count == 0 {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                            write(destination, &buffer[..count], on_write).await?;
+                            pending -= count;
+                        }
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if count == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                on_write(count);
+                pending -= count;
+            }
+        }
+    }
+
+    fn retry<T>(mut operation: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
+        loop {
+            match operation() {
+                Err(Errno::INTR) => continue,
+                result => return result.map_err(io::Error::from),
+            }
+        }
+    }
+
+    fn unsupported(error: &io::Error) -> bool {
+        error.raw_os_error().is_some_and(|code| {
+            matches!(
+                Errno::from_raw_os_error(code),
+                Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::PERM
+            )
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::{cell::Cell, io, time::Duration};
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+            time::timeout,
+        };
+
+        use super::{SPLICE_THRESHOLD, transfer};
+
+        async fn pair() -> io::Result<(TcpStream, TcpStream)> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let dialed = TcpStream::connect(listener.local_addr()?).await?;
+            let (accepted, _) = listener.accept().await?;
+            Ok((dialed, accepted))
+        }
+
+        #[tokio::test]
+        async fn preserves_buffered_bytes_and_reverse_traffic_after_half_close() -> io::Result<()> {
+            let (mut downstream, client) = pair().await?;
+            let (mut upstream, origin) = pair().await?;
+            let buffered = b"buffered application data";
+            let payload = (0..16 * SPLICE_THRESHOLD)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            let uploaded = Cell::new(0);
+            let downloaded = Cell::new(0);
+            let response = b"response after EOF";
+
+            timeout(Duration::from_secs(5), async {
+                let client_side = async {
+                    downstream.write_all(&payload).await?;
+                    downstream.shutdown().await?;
+                    let mut received = Vec::new();
+                    downstream.read_to_end(&mut received).await?;
+                    assert_eq!(received, response);
+                    Ok(())
+                };
+                let origin_side = async {
+                    let mut received = Vec::new();
+                    upstream.read_to_end(&mut received).await?;
+                    assert_eq!(received.len(), buffered.len() + payload.len());
+                    assert_eq!(&received[..buffered.len()], buffered);
+                    assert_eq!(&received[buffered.len()..], payload);
+                    upstream.write_all(response).await?;
+                    upstream.shutdown().await
+                };
+                tokio::try_join!(
+                    client_side,
+                    origin_side,
+                    transfer(
+                        &client,
+                        &origin,
+                        buffered,
+                        |_| {},
+                        |count| {
+                            uploaded.set(uploaded.get() + count);
+                        }
+                    ),
+                    transfer(
+                        &origin,
+                        &client,
+                        &[],
+                        |count| downloaded.set(downloaded.get() + count),
+                        |_| {}
+                    ),
+                )
+            })
+            .await??;
+
+            assert_eq!(uploaded.get(), buffered.len() + payload.len());
+            assert_eq!(downloaded.get(), response.len());
+            Ok(())
+        }
+    }
+}

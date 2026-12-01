@@ -26,7 +26,8 @@ Oxidepath/
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
-│   │   └── statistics.rs        连接跟踪、计量及关闭
+│   │   ├── statistics.rs        连接跟踪、计量及关闭
+│   │   └── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
 │   ├── rules/
 │   │   ├── mod.rs               规则解析、匹配和命中统计
 │   │   └── provider/
@@ -42,7 +43,8 @@ Oxidepath/
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
-│   ├── bench.py                 同机 TCP/UDP 性能对比
+│   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
+│   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端
 │   ├── results/                 性能基准原始报告
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── docs/                        文档导航、使用指南、架构和性能基准
