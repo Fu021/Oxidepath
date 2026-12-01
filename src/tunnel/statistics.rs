@@ -1,18 +1,22 @@
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -23,38 +27,139 @@ pub struct Manager {
     connections: Mutex<HashMap<String, Arc<Connection>>>,
     upload: AtomicU64,
     download: AtomicU64,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
     upload_rate: AtomicU64,
     download_rate: AtomicU64,
 }
 
-pub struct Metadata<'a> {
+pub struct Metadata {
     pub source: SocketAddr,
     pub inbound: SocketAddr,
     pub network: &'static str,
     pub inbound_type: &'static str,
-    pub inbound_name: &'a str,
-    pub inbound_user: &'a str,
-    pub special_proxy: &'a str,
-    pub special_rules: &'a str,
+    pub inbound_name: Cow<'static, str>,
+    pub inbound_user: String,
+    pub special_proxy: String,
+    pub special_rules: String,
     pub host: String,
     pub destination: Option<IpAddr>,
     pub destination_port: u16,
     pub remote: String,
-    pub proxy: &'a str,
-    pub groups: &'a [String],
-    pub provider: &'a str,
+    pub proxy: String,
+    pub groups: Vec<String>,
+    pub provider: String,
     pub dns_mode: &'static str,
     pub rule: Option<(&'static str, String)>,
 }
 
 pub struct Connection {
     id: String,
-    info: Value,
+    metadata: Metadata,
+    start: SystemTime,
+    snapshot_fields: OnceLock<serde_json::Result<SnapshotFields>>,
     upload: AtomicU64,
     download: AtomicU64,
     cancel: watch::Sender<bool>,
+}
+
+struct SnapshotFields {
+    metadata: Box<RawValue>,
+    start: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    upload_total: u64,
+    download_total: u64,
+    #[serde(serialize_with = "serialize_connections")]
+    connections: Vec<Arc<Connection>>,
+    memory: u64,
+}
+
+fn serialize_connections<S: Serializer>(
+    connections: &[Arc<Connection>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if connections.is_empty() {
+        serializer.serialize_none()
+    } else {
+        serializer.collect_seq(connections.iter().map(Arc::as_ref))
+    }
+}
+
+impl Serialize for Metadata {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut object = serializer.serialize_struct("Metadata", 25)?;
+        object.serialize_field("network", self.network)?;
+        object.serialize_field("type", self.inbound_type)?;
+        object.serialize_field("sourceIP", &self.source.ip().to_canonical().to_string())?;
+        object.serialize_field(
+            "destinationIP",
+            &self
+                .destination
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+        )?;
+        object.serialize_field("sourceGeoIP", &None::<()>)?;
+        object.serialize_field("destinationGeoIP", &None::<()>)?;
+        object.serialize_field("sourceIPASN", "")?;
+        object.serialize_field("destinationIPASN", "")?;
+        object.serialize_field("sourcePort", &self.source.port().to_string())?;
+        object.serialize_field("destinationPort", &self.destination_port.to_string())?;
+        object.serialize_field("inboundIP", &self.inbound.ip().to_canonical().to_string())?;
+        object.serialize_field("inboundPort", &self.inbound.port().to_string())?;
+        object.serialize_field("inboundName", &self.inbound_name)?;
+        object.serialize_field("inboundUser", &self.inbound_user)?;
+        object.serialize_field("rematchName", "")?;
+        object.serialize_field("host", &self.host)?;
+        object.serialize_field("dnsMode", self.dns_mode)?;
+        object.serialize_field("uid", &0)?;
+        object.serialize_field("process", "")?;
+        object.serialize_field("processPath", "")?;
+        object.serialize_field("specialProxy", &self.special_proxy)?;
+        object.serialize_field("specialRules", &self.special_rules)?;
+        object.serialize_field("remoteDestination", &self.remote)?;
+        object.serialize_field("dscp", &0)?;
+        object.serialize_field("sniffHost", "")?;
+        object.end()
+    }
+}
+
+impl Serialize for Connection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self
+            .snapshot_fields
+            .get_or_init(|| {
+                Ok(SnapshotFields {
+                    metadata: to_raw_value(&self.metadata)?,
+                    start: chrono::DateTime::<chrono::Utc>::from(self.start)
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                })
+            })
+            .as_ref()
+            .map_err(serde::ser::Error::custom)?;
+        let (rule, payload) = self
+            .metadata
+            .rule
+            .as_ref()
+            .map_or(("", ""), |(rule, payload)| (*rule, payload.as_str()));
+        let chains = std::iter::once(self.metadata.proxy.as_str())
+            .chain(self.metadata.groups.iter().rev().map(String::as_str))
+            .collect::<Vec<_>>();
+        let mut provider_chains = vec![""; chains.len()];
+        provider_chains[0] = &self.metadata.provider;
+        let mut object = serializer.serialize_struct("Connection", 9)?;
+        object.serialize_field("id", &self.id)?;
+        object.serialize_field("metadata", &fields.metadata)?;
+        object.serialize_field("start", &fields.start)?;
+        object.serialize_field("chains", &chains)?;
+        object.serialize_field("providerChains", &provider_chains)?;
+        object.serialize_field("rule", rule)?;
+        object.serialize_field("rulePayload", payload)?;
+        object.serialize_field("upload", &self.upload.load(Ordering::Relaxed))?;
+        object.serialize_field("download", &self.download.load(Ordering::Relaxed))?;
+        object.end()
+    }
 }
 
 pub struct Guard {
@@ -64,57 +169,31 @@ pub struct Guard {
 }
 
 pub fn make_id() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes: [u8; 16] = rand::random();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.into_iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id
 }
 
 impl Manager {
-    pub fn register(self: &Arc<Self>, metadata: Metadata<'_>) -> Guard {
+    pub fn register(self: &Arc<Self>, metadata: Metadata) -> Guard {
         let id = make_id();
-        let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-        let (rule, payload) = metadata.rule.unwrap_or_default();
+        let start = SystemTime::now();
         let (cancel, cancelled) = watch::channel(false);
-        let chains = std::iter::once(metadata.proxy)
-            .chain(metadata.groups.iter().rev().map(String::as_str))
-            .collect::<Vec<_>>();
-        let mut provider_chains = vec![""; chains.len()];
-        provider_chains[0] = metadata.provider;
         let connection = Arc::new(Connection {
             id: id.clone(),
-            info: json!({
-                "id": id,
-                "metadata": {
-                    "network": metadata.network, "type": metadata.inbound_type,
-                    "sourceIP": metadata.source.ip().to_canonical().to_string(),
-                    "destinationIP": metadata.destination.map(|ip| ip.to_string()).unwrap_or_default(),
-                    "sourceGeoIP": null, "destinationGeoIP": null, "sourceIPASN": "", "destinationIPASN": "",
-                    "sourcePort": metadata.source.port().to_string(),
-                    "destinationPort": metadata.destination_port.to_string(),
-                    "inboundIP": metadata.inbound.ip().to_canonical().to_string(),
-                    "inboundPort": metadata.inbound.port().to_string(),
-                    "inboundName": metadata.inbound_name, "inboundUser": metadata.inbound_user, "rematchName": "",
-                    "host": metadata.host, "dnsMode": metadata.dns_mode, "uid": 0, "process": "",
-                    "processPath": "", "specialProxy": metadata.special_proxy, "specialRules": metadata.special_rules,
-                    "remoteDestination": metadata.remote,
-                    "dscp": 0, "sniffHost": ""
-                },
-                "start": start, "chains": chains, "providerChains": provider_chains,
-                "rule": rule, "rulePayload": payload
-            }),
+            metadata,
+            start,
+            snapshot_fields: OnceLock::new(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             cancel,
@@ -130,23 +209,20 @@ impl Manager {
         }
     }
 
-    pub fn snapshot(&self) -> Value {
-        let connections = self.connections.lock().unwrap();
-        let entries = connections
+    pub fn snapshot(&self) -> impl Serialize + use<> {
+        let connections = self
+            .connections
+            .lock()
+            .unwrap()
             .values()
-            .map(|connection| {
-                let mut info = connection.info.clone();
-                info["upload"] = json!(connection.upload.load(Ordering::Relaxed));
-                info["download"] = json!(connection.download.load(Ordering::Relaxed));
-                info
-            })
+            .cloned()
             .collect::<Vec<_>>();
-        json!({
-            "uploadTotal": self.upload.load(Ordering::Relaxed),
-            "downloadTotal": self.download.load(Ordering::Relaxed),
-            "connections": if entries.is_empty() { None } else { Some(entries) },
-            "memory": 0
-        })
+        Snapshot {
+            upload_total: self.upload.load(Ordering::Relaxed),
+            download_total: self.download.load(Ordering::Relaxed),
+            connections,
+            memory: 0,
+        }
     }
 
     pub fn traffic(&self) -> Value {
@@ -160,17 +236,19 @@ impl Manager {
 
     pub async fn tick(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut previous_upload = 0;
+        let mut previous_download = 0;
         interval.tick().await;
         loop {
             interval.tick().await;
-            self.upload_rate.store(
-                self.upload_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.download_rate.store(
-                self.download_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            let upload = self.upload.load(Ordering::Relaxed);
+            let download = self.download.load(Ordering::Relaxed);
+            self.upload_rate
+                .store(upload.wrapping_sub(previous_upload), Ordering::Relaxed);
+            self.download_rate
+                .store(download.wrapping_sub(previous_download), Ordering::Relaxed);
+            previous_upload = upload;
+            previous_download = download;
         }
     }
 
@@ -196,9 +274,6 @@ impl Guard {
         self.manager
             .upload
             .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .upload_temp
-            .fetch_add(amount as u64, Ordering::Relaxed);
     }
 
     pub fn downloaded(&self, amount: usize) {
@@ -207,9 +282,6 @@ impl Guard {
             .fetch_add(amount as u64, Ordering::Relaxed);
         self.manager
             .download
-            .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .download_temp
             .fetch_add(amount as u64, Ordering::Relaxed);
     }
 }

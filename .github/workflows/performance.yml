@@ -1,0 +1,102 @@
+name: Performance comparison
+
+on:
+  push:
+    branches: [perf/next-pass]
+    paths:
+      - .github/workflows/performance.yml
+      - benchmarks/*.py
+      - compat/**
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Git ref for the unchanged Oxidepath build
+        required: true
+        default: ea2447928ca013c3aa0ae65a6b12153acc2e4015
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.os }} replica ${{ matrix.replica }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        replica: [1, 2]
+    env:
+      BASELINE_REF: ${{ inputs.baseline_ref || 'ea2447928ca013c3aa0ae65a6b12153acc2e4015' }}
+      GOMAXPROCS: 4
+      TOKIO_WORKER_THREADS: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-baseline-target/release
+            ${{ runner.temp }}/oxidepath-candidate-target/release
+          key: perf-v2-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            perf-v2-${{ matrix.os }}-rust1.89.0-
+      - name: Build baseline and candidate
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          mkdir -p "$RUNNER_TEMP/oxidepath-baseline"
+          baseline_commit=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          git archive "$baseline_commit" | tar -x -C "$RUNNER_TEMP/oxidepath-baseline"
+          baseline_target="$RUNNER_TEMP/oxidepath-baseline-target"
+          candidate_target="$RUNNER_TEMP/oxidepath-candidate-target"
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
+            --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
+          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked
+          baseline_binary="$baseline_target/release/oxidepath"
+          candidate_binary="$candidate_target/release/oxidepath"
+          if cmp -s "$baseline_binary" "$candidate_binary"; then
+            echo "::error::Baseline and candidate produced identical binaries"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/benchmark-results"
+          jq -n --arg baseline "$baseline_commit" --arg candidate "$GITHUB_SHA" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg replica "${{ matrix.replica }}" \
+            '{baseline: $baseline, candidate: $candidate, run: $run, attempt: $attempt, replica: $replica}' \
+            > "$RUNNER_TEMP/benchmark-results/build.json"
+      - name: Save Cargo cache
+        if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-baseline-target/release
+            ${{ runner.temp }}/oxidepath-candidate-target/release
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Measure network and resource use
+        run: |
+          python3 benchmarks/bench.py \
+            --candidate "$RUNNER_TEMP/oxidepath-candidate-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath" \
+            --rounds 6 --seconds 2 --warmup 0.5 --udp-rate 10000 --udp-rate 40000 \
+            > "$RUNNER_TEMP/benchmark-results/benchmark.json"
+      - name: Save raw rounds and build revisions
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: performance-${{ matrix.os }}-${{ matrix.replica }}
+          path: ${{ runner.temp }}/benchmark-results/
+          retention-days: 30

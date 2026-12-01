@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -53,6 +54,13 @@ impl Protocol {
             Self::Mixed => "DEFAULT-MIXED",
         }
     }
+
+    fn route_name(self, network: Network) -> &'static str {
+        match network {
+            Network::Tcp => self.inbound_name(),
+            Network::Udp => Self::Socks5.inbound_name(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -97,10 +105,7 @@ impl Listener {
         match self {
             Self::Default(protocol) => RouteSource {
                 address,
-                name: match network {
-                    Network::Tcp => protocol.inbound_name(),
-                    Network::Udp => Protocol::Socks5.inbound_name(),
-                },
+                name: protocol.route_name(network),
                 proxy: "",
                 rule: "",
             },
@@ -110,6 +115,13 @@ impl Listener {
                 proxy: &listener.proxy,
                 rule: &listener.rule,
             },
+        }
+    }
+
+    fn metadata_name(&self, network: Network) -> Cow<'static, str> {
+        match self {
+            Self::Default(protocol) => Cow::Borrowed(protocol.route_name(network)),
+            Self::Named(listener) => Cow::Owned(listener.name.to_string()),
         }
     }
 
@@ -162,15 +174,15 @@ impl Peer {
             destination: route.destination,
             destination_port,
             remote: remote.to_string(),
-            proxy: route.selection.policy.name(),
-            groups: &route.selection.groups,
-            provider: &route.selection.provider,
+            proxy: route.selection.policy.name().to_owned(),
+            groups: route.selection.groups,
+            provider: route.selection.provider,
             network: "tcp",
             inbound_type,
-            inbound_name: source.name,
-            inbound_user: user,
-            special_proxy: source.proxy,
-            special_rules: source.rule,
+            inbound_name: self.listener.metadata_name(Network::Tcp),
+            inbound_user: user.to_owned(),
+            special_proxy: source.proxy.to_owned(),
+            special_rules: source.rule.to_owned(),
             host: route.host,
             dns_mode: route.dns_mode,
             rule: route.rule,
