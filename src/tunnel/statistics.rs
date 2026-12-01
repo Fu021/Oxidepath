@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -13,7 +13,10 @@ use std::{
 };
 
 use serde::{Serialize, Serializer, ser::SerializeStruct};
-use serde_json::{Value, json};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -52,9 +55,15 @@ pub struct Connection {
     id: String,
     metadata: Metadata,
     start: SystemTime,
+    snapshot_fields: OnceLock<serde_json::Result<SnapshotFields>>,
     upload: AtomicU64,
     download: AtomicU64,
     cancel: watch::Sender<bool>,
+}
+
+struct SnapshotFields {
+    metadata: Box<RawValue>,
+    start: String,
 }
 
 #[derive(Serialize)]
@@ -118,8 +127,17 @@ impl Serialize for Metadata {
 
 impl Serialize for Connection {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let start = chrono::DateTime::<chrono::Utc>::from(self.start)
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        let fields = self
+            .snapshot_fields
+            .get_or_init(|| {
+                Ok(SnapshotFields {
+                    metadata: to_raw_value(&self.metadata)?,
+                    start: chrono::DateTime::<chrono::Utc>::from(self.start)
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                })
+            })
+            .as_ref()
+            .map_err(serde::ser::Error::custom)?;
         let (rule, payload) = self
             .metadata
             .rule
@@ -132,8 +150,8 @@ impl Serialize for Connection {
         provider_chains[0] = &self.metadata.provider;
         let mut object = serializer.serialize_struct("Connection", 9)?;
         object.serialize_field("id", &self.id)?;
-        object.serialize_field("metadata", &self.metadata)?;
-        object.serialize_field("start", &start)?;
+        object.serialize_field("metadata", &fields.metadata)?;
+        object.serialize_field("start", &fields.start)?;
         object.serialize_field("chains", &chains)?;
         object.serialize_field("providerChains", &provider_chains)?;
         object.serialize_field("rule", rule)?;
@@ -151,21 +169,19 @@ pub struct Guard {
 }
 
 pub fn make_id() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes: [u8; 16] = rand::random();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.into_iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id
 }
 
 impl Manager {
@@ -177,6 +193,7 @@ impl Manager {
             id: id.clone(),
             metadata,
             start,
+            snapshot_fields: OnceLock::new(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             cancel,

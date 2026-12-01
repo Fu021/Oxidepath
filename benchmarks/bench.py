@@ -106,8 +106,10 @@ def origin(server_type, handler):
 
 
 @contextmanager
-def tcp_client(proxy, target):
-    with socket.create_connection((LOOPBACK, proxy or target), timeout=TIMEOUT) as client:
+def tcp_client(proxy, target, source_address=None):
+    with socket.create_connection(
+        (LOOPBACK, proxy or target), timeout=TIMEOUT, source_address=source_address,
+    ) as client:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with client.makefile("rb") as stream:
             if proxy is not None:
@@ -240,7 +242,7 @@ def tcp_connections(proxy, target, seconds, workers):
 def held_connections(proxy, target, count):
     with ExitStack() as clients:
         for index in range(count):
-            client, stream = clients.enter_context(tcp_client(proxy, target))
+            client, stream = clients.enter_context(tcp_client(proxy, target, ("127.0.0.2", 0)))
             client.sendall(b"E\x5a")
             reply = stream.read(1)
             if reply != b"\x5a":
@@ -656,8 +658,8 @@ def main():
         scenarios.extend((f"udp-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
-        scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
+        scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         trial_info = {}
         try:
             for scenario, workload, udp_rate, server_type, handler in scenarios:
