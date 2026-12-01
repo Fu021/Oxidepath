@@ -79,8 +79,11 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("port".into(), json!(port(Protocol::HttpConnect)));
     fields.insert("socks-port".into(), json!(port(Protocol::Socks5)));
     fields.insert("mixed-port".into(), json!(port(Protocol::Mixed)));
-    fields.insert("allow-lan".into(), json!(false));
-    fields.insert("bind-address".into(), json!("*"));
+    fields.insert("allow-lan".into(), json!(config.inbound.lan.enabled));
+    fields.insert(
+        "bind-address".into(),
+        json!(config.inbound.lan.bind_address),
+    );
     Json(value)
 }
 

@@ -13,6 +13,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
@@ -104,6 +105,7 @@ pub async fn listen(
     socket: UdpSocket,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    stop: CancellationToken,
 ) -> io::Result<()> {
     let relay = Relay {
         sessions: Arc::default(),
@@ -115,7 +117,14 @@ pub async fn listen(
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
     loop {
-        let (size, peer) = relay.listener.recv_from(&mut buffer).await?;
+        let (size, peer) = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                tasks.shutdown().await;
+                return Ok(());
+            }
+            result = relay.listener.recv_from(&mut buffer) => result?,
+        };
         let Some(packet) = parse(&buffer[..size]) else {
             continue;
         };
@@ -352,7 +361,7 @@ async fn run_session(
                         source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
                         proxy: selection.policy.name(), groups: &selection.groups, provider: &selection.provider,
                         network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
-                        host, dns_mode, rule,
+                        inbound_user: "", host, dns_mode, rule,
                     }));
                 }
                 if let Some(guard) = &guard {

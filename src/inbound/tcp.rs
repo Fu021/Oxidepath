@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, copy_bidirectional, sink},
     net::{TcpListener, TcpStream},
@@ -23,7 +24,7 @@ use crate::{
     },
 };
 
-use super::Protocol;
+use super::{Protocol, access::Credentials};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,37 +66,120 @@ impl Target {
     }
 }
 
-async fn http_connect(client: &mut BufReader<TcpStream>) -> io::Result<Target> {
-    let header = read_header(client, MAX_HTTP_HEADER).await?;
-    let mut fields = [httparse::EMPTY_HEADER; 128];
-    let mut request = httparse::Request::new(&mut fields);
-    let status = request
-        .parse(&header)
-        .map_err(|_| invalid_request("invalid HTTP request"))?;
-    if status.is_partial() {
-        return Err(invalid_request("incomplete HTTP request"));
-    }
-    let version = request
-        .version
-        .ok_or_else(|| invalid_request("missing HTTP version"))?;
-    if request.method != Some("CONNECT") {
-        let reply = format!(
-            "HTTP/1.{version} 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        client.write_all(reply.as_bytes()).await?;
-        return Err(invalid_request("only HTTP CONNECT is supported"));
-    }
-
-    let authority = request
-        .path
-        .ok_or_else(|| invalid_request("missing CONNECT authority"))?;
-    let target = Target::from_authority(authority)?;
-    let reply = format!("HTTP/1.{version} 200 Connection established\r\n\r\n");
-    client.write_all(reply.as_bytes()).await?;
-    Ok(target)
+fn http_credentials(encoded: &[u8]) -> Option<(String, Vec<u8>)> {
+    let decoded = STANDARD.decode(encoded).ok()?;
+    let separator = decoded.iter().position(|byte| *byte == b':')?;
+    let username = std::str::from_utf8(&decoded[..separator]).ok()?.to_owned();
+    Some((username, decoded[separator + 1..].to_vec()))
 }
 
-async fn socks5_connect(client: &mut BufReader<TcpStream>) -> io::Result<Request> {
+async fn http_connect(
+    client: &mut BufReader<TcpStream>,
+    credentials: Option<&Credentials>,
+) -> io::Result<(Request, String)> {
+    loop {
+        let header = read_header(client, MAX_HTTP_HEADER).await?;
+        let mut fields = [httparse::EMPTY_HEADER; 128];
+        let mut request = httparse::Request::new(&mut fields);
+        let status = request
+            .parse(&header)
+            .map_err(|_| invalid_request("invalid HTTP request"))?;
+        if status.is_partial() {
+            return Err(invalid_request("incomplete HTTP request"));
+        }
+        let version = request
+            .version
+            .ok_or_else(|| invalid_request("missing HTTP version"))?;
+        let field = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|field| field.name.eq_ignore_ascii_case(name))
+                .map(|field| field.value)
+        };
+        let encoded = field("proxy-authorization")
+            .and_then(|value| value.split_at_checked(6))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Basic "))
+            .map_or(&[][..], |(_, encoded)| encoded);
+        let offered = http_credentials(encoded);
+        if let Some(credentials) = credentials
+            && !offered
+                .as_ref()
+                .is_some_and(|(user, password)| credentials.verify(user, password))
+        {
+            let status = if encoded.is_empty() {
+                "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic"
+            } else {
+                "403 Forbidden"
+            };
+            let retry = field("proxy-connection")
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"keep-alive"));
+            let reply = if retry {
+                format!(
+                    "HTTP/1.{version} {status}\r\nContent-Length: 0\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nKeep-Alive: timeout=4\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "HTTP/1.{version} {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            client.write_all(reply.as_bytes()).await?;
+            if retry {
+                continue;
+            }
+            return Err(invalid_request("HTTP proxy authentication failed"));
+        }
+        if request.method != Some("CONNECT") {
+            let reply = format!(
+                "HTTP/1.{version} 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(reply.as_bytes()).await?;
+            return Err(invalid_request("only HTTP CONNECT is supported"));
+        }
+        let authority = request
+            .path
+            .ok_or_else(|| invalid_request("missing CONNECT authority"))?;
+        let target = Target::from_authority(authority)?;
+        let reply = format!("HTTP/1.{version} 200 Connection established\r\n\r\n");
+        client.write_all(reply.as_bytes()).await?;
+        return Ok((
+            Request::Connect(target),
+            offered.map_or_else(String::new, |(user, _)| user),
+        ));
+    }
+}
+
+async fn socks5_authenticate(
+    client: &mut BufReader<TcpStream>,
+    credentials: Option<&Credentials>,
+) -> io::Result<String> {
+    client.write_all(&[5, 2]).await?;
+    let mut header = [0; 2];
+    client.read_exact(&mut header).await?;
+    let mut username = vec![0; usize::from(header[1])];
+    if username.is_empty() {
+        client.write_all(&[1, 1]).await?;
+        return Err(invalid_request("empty SOCKS5 username"));
+    }
+    client.read_exact(&mut username).await?;
+    let mut password = vec![0; usize::from(client.read_u8().await?)];
+    client.read_exact(&mut password).await?;
+    if password.is_empty()
+        || credentials.is_some_and(|users| {
+            !std::str::from_utf8(&username).is_ok_and(|user| users.verify(user, &password))
+        })
+    {
+        client.write_all(&[1, 1]).await?;
+        return Err(invalid_request("SOCKS5 authentication failed"));
+    }
+    client.write_all(&[1, 0]).await?;
+    Ok(String::from_utf8_lossy(&username).into_owned())
+}
+
+async fn socks5_connect(
+    client: &mut BufReader<TcpStream>,
+    credentials: Option<&Credentials>,
+) -> io::Result<(Request, String)> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
     if greeting[0] != 5 {
@@ -104,11 +188,12 @@ async fn socks5_connect(client: &mut BufReader<TcpStream>) -> io::Result<Request
     let mut methods = [0; 255];
     let methods = &mut methods[..usize::from(greeting[1])];
     client.read_exact(methods).await?;
-    if !methods.contains(&0) {
-        client.write_all(&[5, 255]).await?;
-        return Err(invalid_request("no supported SOCKS5 authentication method"));
-    }
-    client.write_all(&[5, 0]).await?;
+    let user = if credentials.is_some() || methods == [2] {
+        socks5_authenticate(client, credentials).await?
+    } else {
+        client.write_all(&[5, 0]).await?;
+        String::new()
+    };
 
     let mut request = [0; 4];
     client.read_exact(&mut request).await?;
@@ -158,17 +243,19 @@ async fn socks5_connect(client: &mut BufReader<TcpStream>) -> io::Result<Request
     }
     reply.extend(local.port().to_be_bytes());
     client.write_all(&reply).await?;
-    Ok(if command == 3 {
+    let request = if command == 3 {
         Request::UdpAssociate
     } else {
         Request::Connect(Target { host, port })
-    })
+    };
+    Ok((request, user))
 }
 
 async fn handshake(
     client: &mut BufReader<TcpStream>,
     protocol: Protocol,
-) -> io::Result<(Request, Protocol)> {
+    credentials: Option<&Credentials>,
+) -> io::Result<(Request, Protocol, String)> {
     let protocol = if protocol == Protocol::Mixed {
         match client.fill_buf().await?.first() {
             Some(5) => Protocol::Socks5,
@@ -178,11 +265,11 @@ async fn handshake(
     } else {
         protocol
     };
-    let request = match protocol {
-        Protocol::Socks5 => socks5_connect(client).await,
-        _ => http_connect(client).await.map(Request::Connect),
+    let (request, user) = match protocol {
+        Protocol::Socks5 => socks5_connect(client, credentials).await,
+        _ => http_connect(client, credentials).await,
     }?;
-    Ok((request, protocol))
+    Ok((request, protocol, user))
 }
 
 async fn handle(
@@ -196,8 +283,12 @@ async fn handle(
     let inbound = stream.local_addr()?;
     let inbound_name = protocol.inbound_name();
     let mut client = BufReader::new(stream);
-    let (request, protocol) =
-        timeout(HANDSHAKE_TIMEOUT, handshake(&mut client, protocol)).await??;
+    let credentials = config.inbound.credentials(source.ip());
+    let (request, protocol, user) = timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake(&mut client, protocol, credentials),
+    )
+    .await??;
     let Request::Connect(target) = request else {
         copy(&mut client, &mut sink()).await?;
         return Ok(());
@@ -223,6 +314,7 @@ async fn handle(
             "HTTPS"
         },
         inbound_name,
+        inbound_user: &user,
         host: route.host,
         dns_mode: route.dns_mode,
         rule: route.rule,
@@ -249,6 +341,9 @@ pub async fn listen(
     loop {
         let (stream, peer) = listener.accept().await?;
         let snapshot = runtime.snapshot();
+        if !snapshot.config.inbound.lan.allows(peer.ip()) {
+            continue;
+        }
         let manager = Arc::clone(&manager);
         tokio::spawn(async move {
             if let Err(error) = handle(

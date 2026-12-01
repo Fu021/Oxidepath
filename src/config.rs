@@ -2,12 +2,13 @@ use std::{
     collections::HashMap,
     error::Error,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::RwLock,
 };
 
 use futures_util::future::join_all;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::net::lookup_host;
 
@@ -16,7 +17,10 @@ use crate::{
         DnsConfig, RawDnsConfig, Resolver,
         hosts::{Hosts, RawHost},
     },
-    inbound::Protocol,
+    inbound::{
+        Protocol,
+        access::{Access, Lan},
+    },
     outbound::{GroupOptions, Outbounds, RawOutbound, RawProvider as RawProxyProvider},
     rules::{
         RuleTable,
@@ -51,6 +55,11 @@ struct RawConfig {
     socks_port: u16,
     mixed_port: u16,
     allow_lan: bool,
+    bind_address: Option<String>,
+    lan_allowed_ips: Option<Vec<IpNet>>,
+    lan_disallowed_ips: Vec<IpNet>,
+    skip_auth_prefixes: Vec<IpNet>,
+    authentication: Vec<String>,
     mode: Mode,
     log_level: LogLevel,
     rules: Vec<String>,
@@ -75,6 +84,7 @@ struct RawProfile {
 
 pub struct Config {
     pub listeners: Vec<(SocketAddr, Protocol)>,
+    pub inbound: Access,
     pub hosts: Hosts,
     pub dns: Option<DnsConfig>,
     pub controller: Option<SocketAddr>,
@@ -104,9 +114,15 @@ pub struct SettingsPatch {
 impl Config {
     pub fn parse(input: &str, directory: &Path) -> Result<Self, Box<dyn Error>> {
         let raw: RawConfig = serde_saphyr::from_str(input)?;
-        if raw.allow_lan {
-            return Err("allow-lan: true is unavailable in this alpha".into());
-        }
+        let lan = Lan {
+            enabled: raw.allow_lan,
+            bind_address: raw.bind_address.unwrap_or_else(|| "*".to_owned()),
+            allowed: raw.lan_allowed_ips,
+            denied: raw.lan_disallowed_ips,
+            skip_auth: raw.skip_auth_prefixes,
+        };
+        let address = lan.address()?;
+        let inbound = Access::new(lan, raw.authentication);
         let listeners = [
             (raw.port, Protocol::HttpConnect),
             (raw.socks_port, Protocol::Socks5),
@@ -114,7 +130,7 @@ impl Config {
         ]
         .into_iter()
         .filter(|(port, _)| *port != 0)
-        .map(|(port, protocol)| (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), protocol))
+        .map(|(port, protocol)| (SocketAddr::new(address, port), protocol))
         .collect();
         let etag_support = raw.etag_support.unwrap_or(true);
         let rule_providers = raw
@@ -147,6 +163,7 @@ impl Config {
         };
         Ok(Self {
             listeners,
+            inbound,
             hosts: Hosts::parse(raw.hosts)?,
             dns: raw.dns.parse(ipv6)?,
             controller,

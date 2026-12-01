@@ -14,6 +14,7 @@ Oxidepath/
 │   ├── controller.rs            REST 和 WebSocket 控制器
 │   ├── inbound/
 │   │   ├── mod.rs               入站类型
+│   │   ├── access.rs            绑定地址、TCP 来源限制和凭据校验
 │   │   ├── tcp.rs               HTTP CONNECT、SOCKS5 和混合 TCP 监听
 │   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
 │   ├── outbound/
@@ -41,6 +42,7 @@ Oxidepath/
 │   ├── run.py                   固定版二进制黑盒差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
+│   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   ├── bench.py                 同机 TCP/UDP 性能对比
 │   ├── results/                 性能基准原始报告
