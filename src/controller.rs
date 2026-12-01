@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -457,12 +458,12 @@ async fn proxy_provider_member(
     error(StatusCode::NOT_FOUND, "Resource not found")
 }
 
-async fn websocket_stream(
+async fn websocket_stream<Report: Serialize>(
     mut socket: WebSocket,
     manager: Arc<Manager>,
     delay: Duration,
     send_initial: bool,
-    report: fn(&Manager) -> Value,
+    report: fn(&Manager) -> Report,
 ) {
     let mut interval = tokio::time::interval(delay);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -472,7 +473,10 @@ async fn websocket_stream(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let message = format!("{}\n", report(&manager));
+                let Ok(mut message) = serde_json::to_string(&report(&manager)) else {
+                    break;
+                };
+                message.push('\n');
                 if !matches!(tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(message.into()))).await, Ok(Ok(()))) {
                     break;
                 }

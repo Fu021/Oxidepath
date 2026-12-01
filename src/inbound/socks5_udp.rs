@@ -359,9 +359,9 @@ async fn run_session(
                     };
                     guard = Some(manager.register(Metadata {
                         source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
-                        proxy: selection.policy.name(), groups: &selection.groups, provider: &selection.provider,
+                        proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
                         network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
-                        inbound_user: "", host, dns_mode, rule,
+                        inbound_user: String::new(), host, dns_mode, rule,
                     }));
                 }
                 if let Some(guard) = &guard {

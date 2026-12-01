@@ -1,9 +1,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import gzip
 import hashlib
+from http.client import HTTPConnection
 from itertools import permutations
 import json
 import math
@@ -42,6 +43,7 @@ UDP_HEADER = b"\0\0\0"
 SAMPLE_INTERVAL = 0.1
 UDP_DRAIN_SECONDS = 0.25
 TCP_LATENCY_REQUESTS = 200
+SNAPSHOT_INTERVAL = 0.1
 TCP_TRANSFERS = {
     "tcp-64m": (64 * 1024 * 1024, 1),
     "tcp-1m": (1024 * 1024, 10),
@@ -54,8 +56,10 @@ DNS_SETTINGS = {
 
 
 class TcpOrigin(socketserver.BaseRequestHandler):
+    timeout = TIMEOUT
+
     def handle(self):
-        self.request.settimeout(TIMEOUT)
+        self.request.settimeout(self.timeout)
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             command = self.request.recv(1)
@@ -71,6 +75,10 @@ class TcpOrigin(socketserver.BaseRequestHandler):
 
 class TcpServer(socketserver.ThreadingTCPServer):
     request_queue_size = 128
+
+
+class HeldTcpOrigin(TcpOrigin):
+    timeout = None
 
 
 class UdpOrigin(socketserver.BaseRequestHandler):
@@ -229,6 +237,40 @@ def tcp_connections(proxy, target, seconds, workers):
 
 
 @contextmanager
+def held_connections(proxy, target, count):
+    with ExitStack() as clients:
+        for index in range(count):
+            client, stream = clients.enter_context(tcp_client(proxy, target))
+            client.sendall(b"E\x5a")
+            reply = stream.read(1)
+            if reply != b"\x5a":
+                raise OSError(f"invalid echo on held connection {index + 1}/{count}: {reply!r}")
+        yield
+
+
+def tcp_snapshots(controller, seconds, count):
+    samples = []
+    connection = HTTPConnection(LOOPBACK, controller, timeout=TIMEOUT)
+    start = time.monotonic()
+    deadline = start + seconds
+    try:
+        while (started := time.monotonic()) < deadline:
+            connection.request("GET", "/connections")
+            response = connection.getresponse()
+            payload = response.read()
+            elapsed = time.monotonic() - started
+            if response.status != 200 or len(json.loads(payload)["connections"] or []) != count:
+                raise OSError("unexpected active connection snapshot")
+            samples.append(elapsed * 1e3)
+            time.sleep(max(0, min(started + SNAPSHOT_INTERVAL, deadline) - time.monotonic()))
+    finally:
+        connection.close()
+    duration = time.monotonic() - start
+    return {"seconds": duration, "completed": len(samples), "active_connections": count,
+            "snapshots_per_second": len(samples) / duration, "rtt_ms": percentiles(samples)}
+
+
+@contextmanager
 def udp_client(proxy, target):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.connect((LOOPBACK, target if proxy is None else proxy))
@@ -375,6 +417,7 @@ def measure(process, work):
 
 def trial(binary, server, args, scenario, udp_rate):
     target = server.server_address[1]
+    controller = None
     if not binary:
         proxy = None
         service = nullcontext((None, None))
@@ -382,8 +425,13 @@ def trial(binary, server, args, scenario, udp_rate):
         with dns_config(server, False, settings=DNS_SETTINGS[scenario]) as (config, proxy):
             service = running_process(binary, "log-level: silent\n" + config, proxy)
     else:
-        proxy = available_ports(1)[0]
-        service = running_process(binary, CONFIG.format(port=proxy), proxy)
+        ports = available_ports(2 if scenario == "tcp-active" else 1)
+        proxy = ports[0]
+        config = CONFIG.format(port=proxy)
+        if scenario == "tcp-active":
+            controller = ports[1]
+            config += f"external-controller: '{LOOPBACK}:{controller}'\n"
+        service = running_process(binary, config, proxy)
 
     with service as (_, process):
         result = {}
@@ -425,6 +473,12 @@ def trial(binary, server, args, scenario, udp_rate):
             payload, requests = TCP_TRANSFERS[scenario]
             tcp_transfers(proxy, target, payload, requests)
             result["load"] = measure(process, lambda: tcp_transfers(proxy, target, payload, requests))
+        elif scenario == "tcp-active":
+            with held_connections(proxy, target, args.active_connections):
+                tcp_snapshots(controller, args.warmup, args.active_connections)
+                result["load"] = measure(process, lambda: tcp_snapshots(
+                    controller, args.seconds, args.active_connections,
+                ))
         else:
             workers = 1 if scenario == "tcp-connect" else args.connection_workers
             warmup = tcp_connections(proxy, target, args.warmup, workers)
@@ -479,8 +533,11 @@ def summarize(runs):
         key = f'{run["scenario"]}/{run["binary"]}'
         load = run["load"]
         metrics = {"host_cpu_busy_fraction": run["host_cpu_busy_fraction"]}
-        metrics |= {name: load[name] for name in ("goodput_mbps", "connections_per_second", "queries_per_second")
-                   if name in load}
+        metrics |= {
+            name: load[name]
+            for name in ("goodput_mbps", "connections_per_second", "queries_per_second", "snapshots_per_second")
+            if name in load
+        }
         latency = load.get("rtt_ms", {})
         if run["workload"] == "udp":
             for name in ("offered_mbps", "loss_pct", "missed_schedule", "send_errors", "invalid_replies", "late"):
@@ -527,10 +584,12 @@ def main():
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
-                        choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate", *DNS_SETTINGS),
+                        choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate",
+                                 "tcp-active", *DNS_SETTINGS),
                         help="workload to run (repeatable, default: all)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--connection-workers", type=int, default=64)
+    parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
     parser.add_argument("--udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="target request rate (repeatable, default: 10000)")
@@ -546,7 +605,8 @@ def main():
     for name in ("seconds", "warmup"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name} must be finite and positive")
-    counts = (args.rounds, args.tcp_streams, args.connection_workers, args.dns_workers, *args.udp_rate)
+    counts = (args.rounds, args.tcp_streams, args.connection_workers, args.active_connections,
+              args.dns_workers, *args.udp_rate)
     if min(counts) < 1 or not 8 <= args.udp_payload <= 65_497:
         parser.error("use positive counts and a UDP payload between 8 and 65497 bytes")
     with tempfile.TemporaryDirectory(prefix="oxidepath-bench-") as temporary:
@@ -576,6 +636,7 @@ def main():
                 "rounds": args.rounds, "seconds": args.seconds, "warmup": args.warmup,
                 "tcp_streams": args.tcp_streams, "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
                 "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,
+                "active_connections": args.active_connections, "snapshot_interval_seconds": SNAPSHOT_INTERVAL,
                 "dns_timeout_seconds": QUERY_TIMEOUT, "dns_origin_ttl_seconds": CACHE_TTL,
                 "tcp_transfers": TCP_TRANSFERS,
                 "tcp_latency_requests": TCP_LATENCY_REQUESTS,
@@ -595,33 +656,41 @@ def main():
         scenarios.extend((f"udp-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
+        scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
-        for scenario, workload, udp_rate, server_type, handler in scenarios:
-            if args.scenario and workload not in args.scenario:
-                continue
-            with origin(server_type, handler) as server:
-                for index in range(args.rounds):
-                    for name in ("direct", *orders[index % len(orders)]):
-                        if name == "direct" and scenario == "dns-fake-ip":
-                            continue
-                        before = cpu_affinity_load()
-                        result = trial(binaries[name], server, args, scenario, udp_rate)
-                        result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
-                        load = result["load"]
-                        if "goodput_mbps" in load:
-                            speed = f'{load["goodput_mbps"]:.1f} Mbit/s'
-                        elif workload in DNS_SETTINGS:
-                            speed = f'{load["queries_per_second"]:.1f} replies/s'
-                        else:
-                            speed = f'{load["connections_per_second"]:.1f} completed connections/s'
-                        print(f"{scenario} {index + 1}/{args.rounds} {name}: {speed}", file=sys.stderr, flush=True)
-                        report["runs"].append({
-                            "round": index + 1, "scenario": scenario,
-                            "workload": workload, "binary": name,
-                        } | result)
-        report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        report["summary"] = summarize(report["runs"])
-        print(json.dumps(report, indent=2, allow_nan=False))
+        trial_info = {}
+        try:
+            for scenario, workload, udp_rate, server_type, handler in scenarios:
+                if args.scenario and workload not in args.scenario:
+                    continue
+                with origin(server_type, handler) as server:
+                    for index in range(args.rounds):
+                        for name in ("direct", *orders[index % len(orders)]):
+                            if name == "direct" and scenario in {"dns-fake-ip", "tcp-active"}:
+                                continue
+                            trial_info = {"round": index + 1, "scenario": scenario,
+                                          "workload": workload, "binary": name}
+                            before = cpu_affinity_load()
+                            result = trial(binaries[name], server, args, scenario, udp_rate)
+                            result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
+                            report["runs"].append(trial_info | result)
+                            load = result["load"]
+                            if "goodput_mbps" in load:
+                                speed = f'{load["goodput_mbps"]:.1f} Mbit/s'
+                            elif workload in DNS_SETTINGS:
+                                speed = f'{load["queries_per_second"]:.1f} replies/s'
+                            elif workload == "tcp-active":
+                                speed = f'{load["rtt_ms"]["p99"]:.2f} ms snapshot P99'
+                            else:
+                                speed = f'{load["connections_per_second"]:.1f} completed connections/s'
+                            print(f"{scenario} {index + 1}/{args.rounds} {name}: {speed}", file=sys.stderr, flush=True)
+        except (Exception, KeyboardInterrupt) as error:
+            report["failure"] = trial_info | {"type": type(error).__name__, "message": str(error)}
+            raise
+        finally:
+            report["finished_at"] = datetime.now(timezone.utc).isoformat()
+            report["summary"] = summarize(report["runs"])
+            print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

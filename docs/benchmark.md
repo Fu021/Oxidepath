@@ -39,6 +39,7 @@ cp .cache/benchmark-baseline/target/release/oxidepath .cache/oxidepath-before
 | TCP 延迟 | 吞吐测试结束后，单连接顺序发起 200 次 7 字节回显，记录 RTT 的 P50、P95、P99 和未完成次数。 |
 | TCP 定长回显 | 单次 64 MiB、十次独立连接的 1 MiB 全双工回显，以及一条连接上的 10,000 次 4 KiB 顺序回显。吞吐按成功核对的回显字节数计算，SOCKS5 握手在吞吐计时之外。 |
 | TCP 建连 | 从建立 TCP 连接到校验 1 字节回显。单客户端报告 P50、P95、P99，64 并发报告每秒成功建连数。超时、提前断开和错误回显计入失败数。 |
+| TCP 活跃连接快照 | `tcp-active` 先建立并核对 `--active-connections` 条 TCP 隧道，默认 256 条。保持连接打开，每 100 毫秒通过同一条 HTTP 连接读取 `/connections`，核对返回的连接数。报告快照请求的 P50、P95、P99，以及采样时的代理进程 CPU 和内存。建立隧道的时间排除在快照计时之外。 |
 | DNS | 向本机 DNS 监听器发 UDP A 查询，每个客户端交替查询预热域名和唯一域名，记录 QPS、延迟、失败和上游请求数。普通 DNS 使用本机应答服务，fake-IP 场景校验分配地址的网段。 |
 | UDP 有效吞吐 | 单客户端按设置的包速率收发回显，从预热到计时保持同一 UDP 套接字及 SOCKS5 控制连接。按计时内收到且校验通过的应用载荷计入有效吞吐，去掉 SOCKS5 报头。 |
 | UDP 延迟和丢包 | 结束后再接收 250 毫秒。记录迟到回复、已发送但截止时仍无有效回复的比例、发送错误、无效回复及发生器错过的发包计划。RTT 分位数包含迟到回复。 |
@@ -58,6 +59,23 @@ cp .cache/benchmark-baseline/target/release/oxidepath .cache/oxidepath-before
 | [13:58 转发原型](../benchmarks/results/2026-12-01-linux-aarch64-relay-interim.json) | 用启用 Linux 管道转发的中间构建，与原始发布构建和 mihomo 交错对比。覆盖四流下载、三种回显和 fake-IP DNS。3 轮、持续负载 3 秒、预热 0.5 秒，共 57 次试验。 | 四流 CPU 秒/GiB 为 0.852 → 0.164，mihomo 为 0.179。64 MiB 回显为 2.04 → 4.89 Gbit/s，mihomo 为 3.94。中间构建的源码快照未归档，JSON 记录了该构建的 SHA-256。 |
 | [14:05 完整对照](../benchmarks/results/2026-12-01-linux-aarch64-relay.json) | 最终转发实现，启用 `TCP_NODELAY`、thin LTO 和符号剥离。与原始发布构建和 mihomo 交错测量全部场景。3 轮、持续负载 3 秒、预热 0.5 秒，共 117 次试验。 | 四流 CPU 秒/GiB 为 0.751 → 0.165，mihomo 为 0.178。四流吞吐仍低于 mihomo，64 MiB 回显超过 mihomo。CPU、内存、体积和各场景结果见下表和原始数据。 |
 | [14:28 短连接复测](../benchmarks/results/2026-12-01-linux-aarch64-short.json) | 沿用完整对照的三个二进制，集中测量 4 KiB 回显、单客户端建连和 64 并发建连。6 轮、持续负载 1.5 秒、预热 0.25 秒，共 72 次试验。 | 64 并发建连为 718 → 956 次/秒，mihomo 为 685。4 KiB 和并发建连的区间均重叠，单客户端建连 P99 仍高于 mihomo。 |
+| [15:13 合并后基线](../benchmarks/results/2026-12-01-linux-aarch64-next-main.json) | 使用 `ea24479` 的发布构建，比较单客户端和 64 并发建连。4 轮、计时 2 秒、预热 0.5 秒，共 24 次试验。 | 并发建连 CPU 为 433 对 702 微秒/次，单客户端 P99 为 2.57 对 1.29 毫秒（Oxidepath / mihomo）。 |
+| [原型对照首次尝试](../benchmarks/results/2026-12-01-linux-aarch64-next-aborted.md) | 延迟生成连接元数据。两个建连场景均跑完 6 轮，首次测试活跃连接时回显失败。 | 下次运行前调整了基准报告，试验中断时也写出已完成轮次和出错位置。该批仅有终端已打印的建连速率。 |
+| [16 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-16.json)及 [256 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-256.json) | 分别建立 16 和 256 条连接，读取控制器快照。两批各 1 轮、计时 0.2 秒、预热 0.2 秒。 | 三个二进制都返回了预期连接数，随后使用 256 条连接复测。 |
+| [15:22 延迟生成元数据](../benchmarks/results/2026-12-01-linux-aarch64-next-metadata.json) | 注册时仅保存结构化元数据，查询时再构造 JSON。单客户端、64 并发和 256 条活跃连接，6 轮、计时 2 秒、预热 0.5 秒，共 66 次试验。[原型补丁](../benchmarks/results/2026-12-01-next-lazy-metadata.patch) | 并发建连 CPU 为 430 → 404 微秒/次，活跃连接峰值 RSS 为 19.52 → 18.34 MiB，快照 P99 为 5.74 → 5.86 毫秒。 |
+
+## 2026 年 12 月 1 日连接元数据优化
+
+使用提交 `ea24479` 的发布构建作为本轮基线。可按前文命令解包该提交并构建旧版。原型补丁针对该提交，应用后构建即可复跑原型。两种方案都在控制器请求时生成快照，直接序列化方案进一步省去中间 JSON 树。快照读出活跃连接引用后释放注册表锁，再序列化连接。
+
+```sh
+GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
+  --baseline .cache/oxidepath-before \
+  --rounds 6 --seconds 2 --warmup 0.5 \
+  --scenario tcp-connect --scenario tcp-connection-rate --scenario tcp-active
+```
+
+本机原型对照的直连速率在单客户端场景为 450–2,418 次/秒，64 并发场景为 482–1,980 次/秒。性能工作流为 x86-64 和 AArch64 各安排两台 runner，每台独立交错测量固定版 mihomo、`ea24479` 和候选版。两台同架构 runner 共用 Cargo 缓存，由第一台写入。产物保留各轮 JSON 及构建提交。[工作流配置](../.github/workflows/performance.yml)
 
 ## 2026 年 12 月 1 日转发优化
 

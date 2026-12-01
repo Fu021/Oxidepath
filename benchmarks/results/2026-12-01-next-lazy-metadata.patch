@@ -1,0 +1,178 @@
+diff --git a/src/inbound/mod.rs b/src/inbound/mod.rs
+index 663da12..faf9a5e 100644
+--- a/src/inbound/mod.rs
++++ b/src/inbound/mod.rs
+@@ -69,13 +69,13 @@ impl Peer {
+             destination: route.destination,
+             destination_port,
+             remote: remote.to_string(),
+-            proxy: route.selection.policy.name(),
+-            groups: &route.selection.groups,
+-            provider: &route.selection.provider,
++            proxy: route.selection.policy.name().to_owned(),
++            groups: route.selection.groups,
++            provider: route.selection.provider,
+             network: "tcp",
+             inbound_type,
+             inbound_name: self.inbound_name,
+-            inbound_user: user,
++            inbound_user: user.to_owned(),
+             host: route.host,
+             dns_mode: route.dns_mode,
+             rule: route.rule,
+diff --git a/src/inbound/socks5_udp.rs b/src/inbound/socks5_udp.rs
+index b2b7d3f..ed51e64 100644
+--- a/src/inbound/socks5_udp.rs
++++ b/src/inbound/socks5_udp.rs
+@@ -359,9 +359,9 @@ async fn run_session(
+                     };
+                     guard = Some(manager.register(Metadata {
+                         source: peer, inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
+-                        proxy: selection.policy.name(), groups: &selection.groups, provider: &selection.provider,
++                        proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
+                         network: "udp", inbound_type: "Socks5", inbound_name: Protocol::Socks5.inbound_name(),
+-                        inbound_user: "", host, dns_mode, rule,
++                        inbound_user: String::new(), host, dns_mode, rule,
+                     }));
+                 }
+                 if let Some(guard) = &guard {
+diff --git a/src/tunnel/statistics.rs b/src/tunnel/statistics.rs
+index 731fbdd..9d89307 100644
+--- a/src/tunnel/statistics.rs
++++ b/src/tunnel/statistics.rs
+@@ -29,27 +29,28 @@ pub struct Manager {
+     download_rate: AtomicU64,
+ }
+
+-pub struct Metadata<'a> {
++pub struct Metadata {
+     pub source: SocketAddr,
+     pub inbound: SocketAddr,
+     pub network: &'static str,
+     pub inbound_type: &'static str,
+     pub inbound_name: &'static str,
+-    pub inbound_user: &'a str,
++    pub inbound_user: String,
+     pub host: String,
+     pub destination: Option<IpAddr>,
+     pub destination_port: u16,
+     pub remote: String,
+-    pub proxy: &'a str,
+-    pub groups: &'a [String],
+-    pub provider: &'a str,
++    pub proxy: String,
++    pub groups: Vec<String>,
++    pub provider: String,
+     pub dns_mode: &'static str,
+     pub rule: Option<(&'static str, String)>,
+ }
+
+ pub struct Connection {
+     id: String,
+-    info: Value,
++    metadata: Metadata,
++    start: SystemTime,
+     upload: AtomicU64,
+     download: AtomicU64,
+     cancel: watch::Sender<bool>,
+@@ -80,39 +81,14 @@ pub fn make_id() -> String {
+ }
+
+ impl Manager {
+-    pub fn register(self: &Arc<Self>, metadata: Metadata<'_>) -> Guard {
++    pub fn register(self: &Arc<Self>, metadata: Metadata) -> Guard {
+         let id = make_id();
+-        let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
+-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+-        let (rule, payload) = metadata.rule.unwrap_or_default();
++        let start = SystemTime::now();
+         let (cancel, cancelled) = watch::channel(false);
+-        let chains = std::iter::once(metadata.proxy)
+-            .chain(metadata.groups.iter().rev().map(String::as_str))
+-            .collect::<Vec<_>>();
+-        let mut provider_chains = vec![""; chains.len()];
+-        provider_chains[0] = metadata.provider;
+         let connection = Arc::new(Connection {
+             id: id.clone(),
+-            info: json!({
+-                "id": id,
+-                "metadata": {
+-                    "network": metadata.network, "type": metadata.inbound_type,
+-                    "sourceIP": metadata.source.ip().to_canonical().to_string(),
+-                    "destinationIP": metadata.destination.map(|ip| ip.to_string()).unwrap_or_default(),
+-                    "sourceGeoIP": null, "destinationGeoIP": null, "sourceIPASN": "", "destinationIPASN": "",
+-                    "sourcePort": metadata.source.port().to_string(),
+-                    "destinationPort": metadata.destination_port.to_string(),
+-                    "inboundIP": metadata.inbound.ip().to_canonical().to_string(),
+-                    "inboundPort": metadata.inbound.port().to_string(),
+-                    "inboundName": metadata.inbound_name, "inboundUser": metadata.inbound_user, "rematchName": "",
+-                    "host": metadata.host, "dnsMode": metadata.dns_mode, "uid": 0, "process": "",
+-                    "processPath": "", "specialProxy": "", "specialRules": "",
+-                    "remoteDestination": metadata.remote,
+-                    "dscp": 0, "sniffHost": ""
+-                },
+-                "start": start, "chains": chains, "providerChains": provider_chains,
+-                "rule": rule, "rulePayload": payload
+-            }),
++            metadata,
++            start,
+             upload: AtomicU64::new(0),
+             download: AtomicU64::new(0),
+             cancel,
+@@ -129,14 +105,50 @@ impl Manager {
+     }
+
+     pub fn snapshot(&self) -> Value {
+-        let connections = self.connections.lock().unwrap();
+-        let entries = connections
++        let connections = self
++            .connections
++            .lock()
++            .unwrap()
+             .values()
++            .cloned()
++            .collect::<Vec<_>>();
++        let entries = connections
++            .into_iter()
+             .map(|connection| {
+-                let mut info = connection.info.clone();
+-                info["upload"] = json!(connection.upload.load(Ordering::Relaxed));
+-                info["download"] = json!(connection.download.load(Ordering::Relaxed));
+-                info
++                let metadata = &connection.metadata;
++                let start = chrono::DateTime::<chrono::Utc>::from(connection.start)
++                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
++                let (rule, payload) = metadata
++                    .rule
++                    .as_ref()
++                    .map_or(("", ""), |(rule, payload)| (*rule, payload.as_str()));
++                let chains = std::iter::once(metadata.proxy.as_str())
++                    .chain(metadata.groups.iter().rev().map(String::as_str))
++                    .collect::<Vec<_>>();
++                let mut provider_chains = vec![""; chains.len()];
++                provider_chains[0] = &metadata.provider;
++                json!({
++                    "id": connection.id,
++                    "metadata": {
++                        "network": metadata.network, "type": metadata.inbound_type,
++                        "sourceIP": metadata.source.ip().to_canonical().to_string(),
++                        "destinationIP": metadata.destination.map(|ip| ip.to_string()).unwrap_or_default(),
++                        "sourceGeoIP": null, "destinationGeoIP": null, "sourceIPASN": "", "destinationIPASN": "",
++                        "sourcePort": metadata.source.port().to_string(),
++                        "destinationPort": metadata.destination_port.to_string(),
++                        "inboundIP": metadata.inbound.ip().to_canonical().to_string(),
++                        "inboundPort": metadata.inbound.port().to_string(),
++                        "inboundName": metadata.inbound_name, "inboundUser": metadata.inbound_user, "rematchName": "",
++                        "host": metadata.host, "dnsMode": metadata.dns_mode, "uid": 0, "process": "",
++                        "processPath": "", "specialProxy": "", "specialRules": "",
++                        "remoteDestination": metadata.remote,
++                        "dscp": 0, "sniffHost": ""
++                    },
++                    "start": start, "chains": chains, "providerChains": provider_chains,
++                    "rule": rule, "rulePayload": payload,
++                    "upload": connection.upload.load(Ordering::Relaxed),
++                    "download": connection.download.load(Ordering::Relaxed)
++                })
+             })
+             .collect::<Vec<_>>();
+         json!({
