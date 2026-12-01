@@ -18,10 +18,13 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 use crate::{
-    config::{Config, SettingsPatch},
+    config::{Config, LogLevel, SettingsPatch},
     inbound::Protocol,
-    outbound::{Entry, Group, Outbounds, Policy, ProxyProvider, SelectError},
-    runtime::Runtime,
+    outbound::{
+        ExpectedStatus, Group, GroupType, Member, Outbounds, Policy, Probe, ProbeError,
+        ProxyProvider, SelectError,
+    },
+    runtime::{Runtime, Snapshot},
     tunnel::statistics::{self, Manager},
 };
 
@@ -143,22 +146,18 @@ struct Proxies {
 }
 
 impl Proxies {
-    fn policy(&self, policy: &Policy, provider: &str) -> Value {
+    fn policy(&self, outbounds: &Outbounds, policy: &Policy, provider: &str) -> Value {
         let id = match policy {
             Policy::Direct => &self.direct_id,
             Policy::Reject => &self.reject_id,
             Policy::Compatible => &self.compatible_id,
             Policy::Pass => &self.pass_id,
             Policy::PassRule => &self.pass_rule_id,
-            Policy::Proxy(proxy) => match proxy.as_ref() {
-                Entry::Socks5(proxy) => &proxy.id,
-                Entry::Http(proxy) => &proxy.id,
-                Entry::Trojan(proxy) => &proxy.id,
-                Entry::Shadowsocks(proxy) => &proxy.id,
-            },
+            Policy::Proxy(proxy) => proxy.id(),
         };
         let mut view = proxy_view(policy.name(), policy.kind(), id, policy.supports_udp());
         view["provider-name"] = json!(provider);
+        outbounds.policy_health(policy).view(&mut view);
         view
     }
 
@@ -167,14 +166,14 @@ impl Proxies {
             return Some(group_view(outbounds, group));
         }
         let policy = outbounds.leaf(name)?;
-        Some(self.policy(&policy, ""))
+        Some(self.policy(outbounds, &policy, ""))
     }
 
-    fn subscription(&self, provider: &ProxyProvider) -> Value {
+    fn subscription(&self, outbounds: &Outbounds, provider: &ProxyProvider) -> Value {
         let proxies = provider
             .entries()
             .into_iter()
-            .map(|entry| self.policy(&Policy::Proxy(entry), &provider.name))
+            .map(|entry| self.policy(outbounds, &Policy::Proxy(entry), &provider.name))
             .collect::<Vec<_>>();
         let updated = provider.updated_at().map_or_else(
             || "0001-01-01T00:00:00Z".to_owned(),
@@ -185,7 +184,8 @@ impl Proxies {
         );
         json!({
             "name": provider.name, "type": "Proxy", "vehicleType": provider.kind(),
-            "proxies": proxies, "testUrl": provider.test_url, "expectedStatus": "*", "updatedAt": updated,
+            "proxies": proxies, "testUrl": provider.test_url(),
+            "expectedStatus": provider.expected_status(), "updatedAt": updated,
         })
     }
     fn provider<'a>(
@@ -194,6 +194,7 @@ impl Proxies {
         name: &str,
         members: impl Iterator<Item = &'a str>,
         test_url: &str,
+        expected_status: &str,
     ) -> Value {
         let values = members
             .filter_map(|name| self.get(outbounds, name))
@@ -201,7 +202,7 @@ impl Proxies {
         json!({
             "name": name, "type": "Proxy", "vehicleType": "Compatible",
             "proxies": values, "testUrl": test_url,
-            "expectedStatus": "*", "updatedAt": "0001-01-01T00:00:00Z"
+            "expectedStatus": expected_status, "updatedAt": "0001-01-01T00:00:00Z"
         })
     }
 }
@@ -217,8 +218,9 @@ fn proxy_view(name: &str, kind: &str, id: &str, udp: bool) -> Value {
 
 fn group_view(outbounds: &Outbounds, group: &Group) -> Value {
     let name = &group.options.name;
-    let (members, now, udp) = outbounds.group_status(group);
-    let mut view = proxy_view(name, "Selector", &group.id, udp);
+    let kind = group.options.kind();
+    let (members, now, udp, fixed) = outbounds.group_status(group);
+    let mut view = proxy_view(name, kind.label(), &group.id, udp);
     let fields = view.as_object_mut().unwrap();
     fields.insert(
         "all".into(),
@@ -234,7 +236,111 @@ fn group_view(outbounds: &Outbounds, group: &Group) -> Value {
     fields.insert("icon".into(), json!(group.options.icon));
     fields.insert("testUrl".into(), json!(group.test_url()));
     fields.insert("emptyFallback".into(), json!(group.options.empty_fallback));
+    if kind != GroupType::Select {
+        fields.insert(
+            "expectedStatus".into(),
+            json!(group.options.expected_status.input()),
+        );
+        fields.insert("fixed".into(), json!(fixed));
+    }
+    group.health.view(&mut view);
     view
+}
+
+struct DelayQuery {
+    url: String,
+    expected: ExpectedStatus,
+    timeout: Duration,
+}
+
+impl DelayQuery {
+    fn parse(request: &Request, narrow_timeout: bool) -> Option<Self> {
+        let pairs =
+            url::form_urlencoded::parse(request.uri().query()?.as_bytes()).collect::<Vec<_>>();
+        let get = |field| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == field)
+                .map_or("", |(_, value)| value.as_ref())
+        };
+        let milliseconds = if narrow_timeout {
+            i32::from(get("timeout").parse::<i16>().ok()?)
+        } else {
+            get("timeout").parse::<i32>().ok()?
+        };
+        Some(Self {
+            url: get("url").to_owned(),
+            expected: ExpectedStatus::parse(get("expected")).ok()?,
+            timeout: Duration::from_millis(milliseconds.max(0) as u64),
+        })
+    }
+
+    fn probe(&self) -> Probe<'_> {
+        Probe {
+            url: &self.url,
+            expected: &self.expected,
+            timeout: self.timeout,
+        }
+    }
+}
+
+async fn member_delay(snapshot: &Snapshot, member: Member<'_>, request: Request) -> Response {
+    let Some(query) = DelayQuery::parse(&request, true) else {
+        return error(StatusCode::BAD_REQUEST, "Request invalid");
+    };
+    drop(request);
+    match query.probe().member(snapshot, member).await {
+        Ok(delay) => Json(json!({ "delay": delay })).into_response(),
+        Err(ProbeError::Timeout) => error(StatusCode::GATEWAY_TIMEOUT, "Timeout"),
+        Err(ProbeError::Failed) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "An error occurred in the delay test",
+        ),
+    }
+}
+
+async fn proxy_delay(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    if !snapshot.config.outbounds.contains(&name) {
+        return error(StatusCode::NOT_FOUND, "Resource not found");
+    }
+    member_delay(&snapshot, Member::Named(&name), request).await
+}
+
+async fn group_delay(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    let Some(group) = outbounds.group(&name) else {
+        return error(StatusCode::NOT_FOUND, "Resource not found");
+    };
+    if group.options.kind() != GroupType::Select {
+        clear_group_selection(Arc::clone(&snapshot), name).await;
+    }
+    let Some(mut query) = DelayQuery::parse(&request, false) else {
+        return error(StatusCode::BAD_REQUEST, "Request invalid");
+    };
+    if group.options.kind() == GroupType::UrlTest {
+        query.url = group.test_url().to_owned();
+    }
+    let members = outbounds.group_members(group);
+    let limit = members.len();
+    let delays = query.probe().members(&snapshot, members, limit).await;
+    if delays.is_empty() {
+        error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "get delay: all proxies timeout",
+        )
+    } else {
+        Json(delays).into_response()
+    }
 }
 
 async fn proxies(
@@ -299,11 +405,31 @@ async fn delete_proxy(
     Extension(runtime): Extension<Arc<Runtime>>,
     Path(name): Path<String>,
 ) -> Response {
-    if runtime.snapshot().config.outbounds.contains(&name) {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    if outbounds
+        .group(&name)
+        .is_some_and(|group| group.options.kind() != GroupType::Select)
+    {
+        clear_group_selection(snapshot, name).await;
+        StatusCode::NO_CONTENT.into_response()
+    } else if outbounds.contains(&name) {
         error(StatusCode::BAD_REQUEST, "Body invalid")
     } else {
         error(StatusCode::NOT_FOUND, "Resource not found")
     }
+}
+
+async fn clear_group_selection(snapshot: Arc<Snapshot>, name: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let config = &snapshot.config;
+        if let Some(group) = config.outbounds.group(&name) {
+            config
+                .outbounds
+                .clear_selection(group, config.log_level() >= LogLevel::Warning);
+        }
+    })
+    .await;
 }
 
 async fn groups(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
@@ -367,19 +493,20 @@ async fn proxy_providers(
                     name,
                     group.options.proxies.iter().map(String::as_str),
                     group.provider_test_url(),
+                    &group.options.expected_status.label(),
                 ),
             )
         })
         .collect::<serde_json::Map<_, _>>();
     providers.insert(
         "default".into(),
-        proxies.provider(outbounds, "default", outbounds.default_members(), ""),
+        proxies.provider(outbounds, "default", outbounds.default_members(), "", "*"),
     );
     providers.extend(
         outbounds
             .providers
             .iter()
-            .map(|(name, provider)| (name.clone(), proxies.subscription(provider))),
+            .map(|(name, provider)| (name.clone(), proxies.subscription(outbounds, provider))),
     );
     Json(json!({"providers": providers}))
 }
@@ -392,10 +519,10 @@ async fn proxy_provider(
     let snapshot = runtime.snapshot();
     let outbounds = &snapshot.config.outbounds;
     if let Some(provider) = outbounds.providers.get(&name) {
-        return Json(proxies.subscription(provider)).into_response();
+        return Json(proxies.subscription(outbounds, provider)).into_response();
     }
     if name == "default" {
-        return Json(proxies.provider(outbounds, &name, outbounds.default_members(), ""))
+        return Json(proxies.provider(outbounds, &name, outbounds.default_members(), "", "*"))
             .into_response();
     }
     if let Some(group) = outbounds.group(&name)
@@ -407,6 +534,7 @@ async fn proxy_provider(
             &name,
             group.options.proxies.iter().map(String::as_str),
             group.provider_test_url(),
+            &group.options.expected_status.label(),
         ))
         .into_response();
     }
@@ -447,7 +575,9 @@ async fn proxy_provider_member(
             .into_iter()
             .find(|entry| entry.name() == member)
         {
-            Some(entry) => Json(proxies.policy(&Policy::Proxy(entry), &name)).into_response(),
+            Some(entry) => {
+                Json(proxies.policy(outbounds, &Policy::Proxy(entry), &name)).into_response()
+            }
             None => error(StatusCode::NOT_FOUND, "Resource not found"),
         };
     }
@@ -462,6 +592,47 @@ async fn proxy_provider_member(
         return Json(view).into_response();
     }
     error(StatusCode::NOT_FOUND, "Resource not found")
+}
+
+async fn proxy_provider_health(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path(name): Path<String>,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    if let Some(provider) = outbounds.providers.get(&name) {
+        provider.check_health(&snapshot).await;
+    } else if let Some(group) = outbounds
+        .group(&name)
+        .filter(|group| !group.implicit && !group.options.proxies.is_empty())
+    {
+        group.check_health(&snapshot).await;
+    } else if name != "default" {
+        return error(StatusCode::NOT_FOUND, "Resource not found");
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn proxy_provider_member_health(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Path((name, member)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let snapshot = runtime.snapshot();
+    let outbounds = &snapshot.config.outbounds;
+    let members = match outbounds.providers.get(&name) {
+        Some(provider) => provider.members(),
+        None => outbounds
+            .compatible_provider(&name)
+            .map_or_else(Vec::new, |(_, members)| members),
+    };
+    match members
+        .into_iter()
+        .find(|candidate| candidate.name() == member)
+    {
+        Some(member) => member_delay(&snapshot, member, request).await,
+        None => error(StatusCode::NOT_FOUND, "Resource not found"),
+    }
 }
 
 async fn websocket_stream<Report: Serialize>(
@@ -610,8 +781,10 @@ pub async fn serve(
             "/proxies/{name}",
             get(proxy).put(update_proxy).delete(delete_proxy),
         )
+        .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/group", get(groups))
         .route("/group/{name}", get(group))
+        .route("/group/{name}/delay", get(group_delay))
         .route("/providers/rules", get(rule_providers))
         .route(
             "/providers/rules/{name}",
@@ -625,6 +798,14 @@ pub async fn serve(
         .route(
             "/providers/proxies/{name}/{member}",
             get(proxy_provider_member),
+        )
+        .route(
+            "/providers/proxies/{name}/healthcheck",
+            get(proxy_provider_health),
+        )
+        .route(
+            "/providers/proxies/{name}/{member}/healthcheck",
+            get(proxy_provider_member_health),
         )
         .route("/connections", get(connections).delete(close_all))
         .route("/connections/{id}", axum::routing::delete(close_connection))

@@ -21,7 +21,8 @@ Oxidepath/
 │   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
 │   ├── outbound/
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
-│   │   ├── group.rs             select 组配置与成员选择
+│   │   ├── group.rs             代理组配置、健康状态与成员选择
+│   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
@@ -57,6 +58,7 @@ Oxidepath/
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分
 │   ├── dot_cases.py             DoT 上游、引导解析和证书差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
+│   ├── health_cases.py          测速、健康检查与故障切换差分
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分

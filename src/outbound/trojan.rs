@@ -43,6 +43,7 @@ pub(crate) struct TrojanOptions {
 pub(crate) struct Trojan {
     pub name: String,
     pub id: String,
+    pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
     password: String,
@@ -91,6 +92,7 @@ impl Trojan {
         }
         Ok(Self {
             id: make_id(),
+            health: Default::default(),
             name: options.name,
             server: Target {
                 host: options.server,

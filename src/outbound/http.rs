@@ -36,6 +36,7 @@ pub(crate) struct HttpOptions {
 pub(crate) struct Http {
     pub name: String,
     pub id: String,
+    pub health: super::HealthHistory,
     pub server: Target,
     headers: BTreeMap<String, String>,
     tls: Option<tls::Client>,
@@ -90,6 +91,7 @@ impl Http {
         Ok(Self {
             name: options.name,
             id: make_id(),
+            health: Default::default(),
             server: Target {
                 host: options.server,
                 port: options.port,

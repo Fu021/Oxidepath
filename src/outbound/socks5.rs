@@ -44,6 +44,7 @@ pub(crate) struct Socks5Options {
 pub(crate) struct Socks5 {
     pub name: String,
     pub id: String,
+    pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
     credentials: Option<(String, String)>,
@@ -85,6 +86,7 @@ impl Socks5 {
             .transpose()?;
         Ok(Self {
             id: make_id(),
+            health: Default::default(),
             name: options.name,
             server: Target {
                 host: options.server,

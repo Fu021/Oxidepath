@@ -51,21 +51,31 @@ pub(crate) async fn dial(
     config: &Config,
     resolver: Option<&Resolver>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
-    let endpoint = match &route.selection.policy {
+    dial_policy(&route.selection.policy, &route.target, config, resolver).await
+}
+
+pub(crate) async fn dial_policy(
+    policy: &Policy,
+    target: &Target,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    let endpoint = match policy {
         Policy::Proxy(proxy) => proxy.server(),
-        _ => &route.target,
+        Policy::Direct | Policy::Compatible => target,
+        _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
     let stream = dial_endpoint(endpoint, config, resolver).await?;
     let remote = stream.peer_addr()?.ip().to_canonical();
-    let stream = match &route.selection.policy {
+    let stream = match policy {
         Policy::Proxy(proxy) => match proxy.as_ref() {
-            Entry::Socks5(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
-            Entry::Http(proxy) => Either::Right(Either::Left(Box::new(
-                proxy.connect(stream, &route.target).await?,
-            ))),
-            Entry::Trojan(proxy) => Either::Left(proxy.connect(stream, &route.target).await?),
+            Entry::Socks5(proxy) => Either::Left(proxy.connect(stream, target).await?),
+            Entry::Http(proxy) => {
+                Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?)))
+            }
+            Entry::Trojan(proxy) => Either::Left(proxy.connect(stream, target).await?),
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Box::new(
-                proxy.connect(stream, &route.target).await?,
+                proxy.connect(stream, target).await?,
             ))),
         },
         _ => Either::Left(Either::Left(stream)),

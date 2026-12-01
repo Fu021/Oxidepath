@@ -1,4 +1,5 @@
 mod group;
+mod health;
 mod http;
 mod provider;
 mod shadowsocks;
@@ -17,8 +18,9 @@ use std::{
 
 use serde::Deserialize;
 
-use group::invalid;
-pub(crate) use group::{Group, GroupOptions};
+use group::{DEFAULT_TEST_URL, invalid};
+pub(crate) use group::{Group, GroupOptions, GroupType};
+pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
 use http::{Http, HttpOptions};
 pub(crate) use provider::{ProxyProvider, RawProvider};
 use shadowsocks::{Shadowsocks, ShadowsocksOptions};
@@ -94,6 +96,24 @@ impl Entry {
         }
     }
 
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Socks5(proxy) => &proxy.id,
+            Self::Http(proxy) => &proxy.id,
+            Self::Trojan(proxy) => &proxy.id,
+            Self::Shadowsocks(proxy) => &proxy.id,
+        }
+    }
+
+    fn health(&self) -> &HealthHistory {
+        match self {
+            Self::Socks5(proxy) => &proxy.health,
+            Self::Http(proxy) => &proxy.health,
+            Self::Trojan(proxy) => &proxy.health,
+            Self::Shadowsocks(proxy) => &proxy.health,
+        }
+    }
+
     fn parse(raw: RawOutbound, directory: &Path) -> io::Result<Self> {
         Ok(match raw {
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
@@ -134,6 +154,7 @@ pub(crate) struct Outbounds {
     groups: Vec<Group>,
     group_indices: HashMap<String, usize>,
     selected: RwLock<HashMap<String, String>>,
+    builtin_health: [HealthHistory; 5],
     selection_file: Option<PathBuf>,
     pub providers: HashMap<String, ProxyProvider>,
 }
@@ -218,6 +239,7 @@ impl Outbounds {
             groups: Vec::with_capacity(groups.len() + 1),
             group_indices: HashMap::with_capacity(groups.len() + 1),
             selected: RwLock::default(),
+            builtin_health: Default::default(),
             selection_file: store_selected.then(|| directory.join("oxidepath-selected.json")),
             providers: providers
                 .into_iter()
@@ -253,6 +275,7 @@ impl Outbounds {
             .map(|entry| entry.name())
             .collect::<Vec<_>>();
         proxy_names.sort_unstable();
+        let kinds = options.iter().map(GroupOptions::kind).collect::<Vec<_>>();
         for (index, group) in options.iter().enumerate() {
             group.validate()?;
             if RESERVED.contains(&group.name.as_str())
@@ -280,13 +303,22 @@ impl Outbounds {
                     return Err(invalid(format!("unknown proxy provider {name:?}")));
                 }
             }
-            if group.url.is_empty()
-                && let Some(url) = group.use_providers.iter().find_map(|name| {
-                    let url = &self.providers[name].test_url;
+            if group.url.is_empty() {
+                if let Some(url) = group.use_providers.iter().find_map(|name| {
+                    let url = self.providers[name].test_url();
                     (!url.is_empty()).then_some(url)
-                })
-            {
-                group.url.clone_from(url);
+                }) {
+                    group.url = url.to_owned();
+                } else if group.kind() != GroupType::Select {
+                    group.url = DEFAULT_TEST_URL.to_owned();
+                }
+            } else {
+                for name in &group.use_providers {
+                    self.providers
+                        .get_mut(name)
+                        .unwrap()
+                        .register_health_check(&group)?;
+                }
             }
             if group.empty_fallback.is_empty() {
                 group.empty_fallback = "COMPATIBLE".into();
@@ -322,12 +354,14 @@ impl Outbounds {
             for member in &group.proxies {
                 let kind = match self.leaf(member) {
                     Some(leaf) => leaf.kind(),
-                    None if self.group_indices.contains_key(member) => "Selector",
                     None => {
-                        return Err(invalid(format!(
-                            "group {:?} has unknown member {member:?}",
-                            group.name
-                        )));
+                        let index = self.group_indices.get(member).ok_or_else(|| {
+                            invalid(format!(
+                                "group {:?} has unknown member {member:?}",
+                                group.name
+                            ))
+                        })?;
+                        kinds[*index].label()
                     }
                 };
                 if filters.allowed(member, kind) {
@@ -419,7 +453,25 @@ impl Outbounds {
             )
     }
 
-    fn group_members<'a>(&self, group: &'a Group) -> Vec<Member<'a>> {
+    pub fn compatible_provider(&self, name: &str) -> Option<(&str, Vec<Member<'_>>)> {
+        if name == "default" {
+            return Some(("", self.default_members().map(Member::Named).collect()));
+        }
+        let group = self.group(name)?;
+        (!group.implicit && !group.options.proxies.is_empty()).then(|| {
+            (
+                group.provider_test_url(),
+                group
+                    .options
+                    .proxies
+                    .iter()
+                    .map(|name| Member::Named(name))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn group_members<'a>(&self, group: &'a Group) -> Vec<Member<'a>> {
         let mut members = group
             .members
             .iter()
@@ -451,17 +503,21 @@ impl Outbounds {
         members
     }
 
-    pub fn group_status<'a>(&self, group: &'a Group) -> (Vec<Member<'a>>, String, bool) {
+    pub fn group_status<'a>(&self, group: &'a Group) -> (Vec<Member<'a>>, String, bool, String) {
         let selected = self.selected.read().unwrap();
         let members = self.group_members(group);
-        let member = selected_member(&members, group, &selected);
+        let member = self.selected_member(&members, group, &selected);
         let now = member.name().to_owned();
         let udp = !group.options.disable_udp
             && match member {
-                Member::Named(name) => self.resolve_selected(name, &selected).udp,
+                Member::Named(name) => self.resolve_selected(name, &selected, false).udp,
                 Member::Provider { entry, .. } => entry.supports_udp(),
             };
-        (members, now, udp)
+        let fixed = selected
+            .get(&group.options.name)
+            .cloned()
+            .unwrap_or_default();
+        (members, now, udp, fixed)
     }
 
     pub fn resolve(&self, name: &str) -> Selection {
@@ -473,10 +529,26 @@ impl Outbounds {
                 provider: String::new(),
             };
         }
-        self.resolve_selected(name, &self.selected.read().unwrap())
+        self.resolve_selected(name, &self.selected.read().unwrap(), true)
     }
 
-    fn resolve_selected(&self, name: &str, selected: &HashMap<String, String>) -> Selection {
+    pub fn policy_health<'a>(&'a self, policy: &'a Policy) -> &'a HealthHistory {
+        match policy {
+            Policy::Direct => &self.builtin_health[0],
+            Policy::Reject => &self.builtin_health[1],
+            Policy::Compatible => &self.builtin_health[2],
+            Policy::Pass => &self.builtin_health[3],
+            Policy::PassRule => &self.builtin_health[4],
+            Policy::Proxy(entry) => entry.health(),
+        }
+    }
+
+    fn resolve_selected(
+        &self,
+        name: &str,
+        selected: &HashMap<String, String>,
+        touch: bool,
+    ) -> Selection {
         let mut name = name;
         let mut groups = Vec::new();
         let mut udp = true;
@@ -485,8 +557,14 @@ impl Outbounds {
         while let Some(group) = self.group(name) {
             groups.push(group.options.name.clone());
             udp &= !group.options.disable_udp;
+            if touch {
+                group.touch();
+                for name in &group.options.use_providers {
+                    self.providers[name].touch();
+                }
+            }
             let members = self.group_members(group);
-            match selected_member(&members, group, selected) {
+            match self.selected_member(&members, group, selected) {
                 Member::Named(member_name) => name = member_name,
                 Member::Provider {
                     entry,
@@ -505,6 +583,47 @@ impl Outbounds {
             groups,
             provider,
             udp,
+        }
+    }
+
+    fn selected_member<'a, 'b>(
+        &self,
+        members: &'a [Member<'b>],
+        group: &Group,
+        selected: &HashMap<String, String>,
+    ) -> &'a Member<'b> {
+        let desired = selected.get(&group.options.name);
+        let status = |member: &Member<'_>| {
+            let url = group.test_url();
+            match member {
+                Member::Named(name) => match self.group(name) {
+                    Some(group) => group.health.status(url),
+                    None => self
+                        .policy_health(&self.leaf(name).expect("validated group member"))
+                        .status(url),
+                },
+                Member::Provider { entry, .. } => entry.health().status(url),
+            }
+        };
+        match group.options.kind() {
+            GroupType::Select => {
+                let desired = desired.unwrap_or(&group.options.default_selected);
+                members
+                    .iter()
+                    .find(|member| member.name() == desired)
+                    .unwrap_or(&members[0])
+            }
+            GroupType::Fallback => desired
+                .and_then(|name| {
+                    members
+                        .iter()
+                        .find(|member| member.name() == name && status(member).0)
+                })
+                .or_else(|| members.iter().find(|member| status(member).0))
+                .unwrap_or(&members[0]),
+            GroupType::UrlTest => {
+                group.fastest(members, desired.map_or("", String::as_str), status)
+            }
         }
     }
 
@@ -538,13 +657,31 @@ impl Outbounds {
         }
         let mut current = self.selected.write().unwrap();
         current.insert(name.to_owned(), member.to_owned());
+        if group.options.kind() == GroupType::UrlTest {
+            group.reset_fastest();
+        }
+        self.persist_selection(&current, warn);
+        Ok(())
+    }
+
+    pub fn clear_selection(&self, group: &Group, warn: bool) {
+        let mut current = self.selected.write().unwrap();
+        let removed = current.remove(&group.options.name).is_some();
+        if group.options.kind() == GroupType::UrlTest {
+            group.reset_fastest();
+        }
+        if removed {
+            self.persist_selection(&current, warn);
+        }
+    }
+
+    fn persist_selection(&self, current: &HashMap<String, String>, warn: bool) {
         if let Some(path) = &self.selection_file
-            && let Err(error) = save_selection(path, &current)
+            && let Err(error) = save_selection(path, current)
             && warn
         {
             eprintln!("oxidepath: save proxy selection: {error}");
         }
-        Ok(())
     }
 }
 
@@ -564,20 +701,6 @@ impl Member<'_> {
             Self::Provider { entry, .. } => entry.name(),
         }
     }
-}
-
-fn selected_member<'a, 'b>(
-    members: &'a [Member<'b>],
-    group: &Group,
-    selected: &HashMap<String, String>,
-) -> &'a Member<'b> {
-    let desired = selected
-        .get(&group.options.name)
-        .unwrap_or(&group.options.default_selected);
-    members
-        .iter()
-        .find(|member| member.name() == desired)
-        .unwrap_or(&members[0])
 }
 
 fn save_selection(path: &Path, selected: &HashMap<String, String>) -> io::Result<()> {

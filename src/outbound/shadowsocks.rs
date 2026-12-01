@@ -47,6 +47,7 @@ pub(crate) struct ShadowsocksOptions {
 pub(crate) struct Shadowsocks {
     pub name: String,
     pub id: String,
+    pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
     credentials: Credentials,
@@ -147,6 +148,7 @@ impl Shadowsocks {
         Ok(Self {
             name: options.name,
             id: make_id(),
+            health: Default::default(),
             server: Target {
                 host: options.server,
                 port: options.port,

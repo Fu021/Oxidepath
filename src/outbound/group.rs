@@ -1,17 +1,35 @@
-use std::io;
+use std::{io, sync::Mutex, time::Duration};
 
 use serde::Deserialize;
+use tokio::time::Instant;
 
-use crate::tunnel::statistics::make_id;
+use crate::{runtime::Snapshot, tunnel::statistics::make_id};
 
-use super::provider::Filters;
+use super::{
+    ExpectedStatus, HealthHistory, Member, Probe,
+    health::{CheckSchedule, check_timeout},
+    provider::Filters,
+};
 
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub(super) const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum GroupType {
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GroupType {
+    #[default]
     Select,
+    UrlTest,
+    Fallback,
+}
+
+impl GroupType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Selector",
+            Self::UrlTest => "URLTest",
+            Self::Fallback => "Fallback",
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -35,6 +53,11 @@ pub(crate) struct GroupOptions {
     pub hidden: bool,
     pub icon: String,
     pub url: String,
+    pub interval: u32,
+    pub timeout: u32,
+    pub lazy: Option<bool>,
+    pub expected_status: ExpectedStatus,
+    pub tolerance: u16,
 }
 
 impl GroupOptions {
@@ -44,14 +67,21 @@ impl GroupOptions {
         }
         Ok(())
     }
+
+    pub fn kind(&self) -> GroupType {
+        self.kind.unwrap_or_default()
+    }
 }
 
 pub(crate) struct Group {
     pub options: GroupOptions,
     pub members: Vec<String>,
     pub id: String,
+    pub health: HealthHistory,
     pub implicit: bool,
     pub filters: Filters,
+    schedule: CheckSchedule,
+    fastest: Mutex<Option<(Instant, String)>>,
 }
 
 impl Group {
@@ -66,7 +96,10 @@ impl Group {
             members,
             implicit,
             id: make_id(),
+            health: HealthHistory::default(),
             filters,
+            schedule: CheckSchedule::default(),
+            fastest: Mutex::default(),
         }
     }
 
@@ -86,7 +119,7 @@ impl Group {
 
     pub fn test_url(&self) -> &str {
         match self.options.url.as_str() {
-            DEFAULT_TEST_URL => "",
+            DEFAULT_TEST_URL if self.options.kind() == GroupType::Select => "",
             url => url,
         }
     }
@@ -96,6 +129,97 @@ impl Group {
             "" => DEFAULT_TEST_URL,
             url => url,
         }
+    }
+
+    fn interval(&self) -> Duration {
+        if self.options.proxies.is_empty() || self.implicit {
+            return Duration::ZERO;
+        }
+        let seconds = match (self.options.kind(), self.options.interval) {
+            (GroupType::Select, seconds) => seconds,
+            (_, 0) => 300,
+            (_, seconds) => seconds,
+        };
+        Duration::from_secs(u64::from(seconds))
+    }
+
+    pub fn touch(&self) {
+        if self.options.lazy.unwrap_or(true) && !self.interval().is_zero() {
+            self.schedule.touch();
+        }
+    }
+
+    pub async fn watch_health(&self, snapshot: &Snapshot) {
+        self.schedule
+            .watch(self.interval(), self.options.lazy.unwrap_or(true), || {
+                self.check_health(snapshot)
+            })
+            .await;
+    }
+
+    pub async fn check_health(&self, snapshot: &Snapshot) {
+        let url = self.provider_test_url().trim();
+        if url.is_empty() {
+            return;
+        }
+        let probe = Probe {
+            url,
+            expected: &self.options.expected_status,
+            timeout: check_timeout(self.options.timeout),
+        };
+        let members = self
+            .options
+            .proxies
+            .iter()
+            .map(|name| Member::Named(name))
+            .collect();
+        probe.members(snapshot, members, 10).await;
+    }
+
+    pub fn reset_fastest(&self) {
+        if let Some((checked, _)) = self.fastest.lock().unwrap().as_mut() {
+            *checked = Instant::now() - Duration::from_secs(10);
+        }
+    }
+
+    pub(super) fn fastest<'a, 'b>(
+        &self,
+        members: &'a [Member<'b>],
+        fixed: &str,
+        status: impl Fn(&Member<'b>) -> (bool, u16),
+    ) -> &'a Member<'b> {
+        let mut fastest = self.fastest.lock().unwrap();
+        let previous = fastest.as_ref().and_then(|(checked, name)| {
+            let member = members.iter().find(|member| member.name() == name)?;
+            Some((checked.elapsed(), member))
+        });
+        if let Some((age, member)) = previous
+            && age < Duration::from_secs(10)
+        {
+            return member;
+        }
+        let selected = members
+            .iter()
+            .find(|member| member.name() == fixed && status(member).0)
+            .unwrap_or_else(|| {
+                let best = members
+                    .iter()
+                    .min_by_key(|member| status(member).1)
+                    .unwrap();
+                match previous {
+                    Some((_, current)) if current.name() != members[0].name() => {
+                        let (alive, delay) = status(current);
+                        if alive && delay <= status(best).1.wrapping_add(self.options.tolerance) {
+                            current
+                        } else {
+                            best
+                        }
+                    }
+                    _ => best,
+                }
+            });
+        *fastest = Some((Instant::now(), selected.name().to_owned()));
+        selected
     }
 }
 

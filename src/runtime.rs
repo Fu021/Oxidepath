@@ -336,21 +336,37 @@ impl Runtime {
             ];
             services.dns = Some((address, tasks));
         }
-        let config = Arc::clone(&self.snapshot().config);
+        let snapshot = self.snapshot();
+        let config = &snapshot.config;
         services.providers = JoinSet::new();
         for name in config.rule_providers.keys() {
             let name = name.clone();
-            let config = Arc::clone(&config);
+            let config = Arc::clone(config);
             services.providers.spawn(async move {
                 config.rule_providers[&name].watch().await;
             });
         }
         for name in config.outbounds.providers.keys() {
             let name = name.clone();
-            let config = Arc::clone(&config);
+            let config = Arc::clone(config);
             let updates = Arc::clone(&self.provider_updates);
+            let health_snapshot = Arc::clone(&snapshot);
+            let health_name = name.clone();
+            services.providers.spawn(async move {
+                health_snapshot.config.outbounds.providers[&health_name]
+                    .watch_health(&health_snapshot)
+                    .await;
+            });
             services.providers.spawn(async move {
                 config.outbounds.providers[&name].watch(&updates).await;
+            });
+        }
+        for (index, _) in config.outbounds.groups().iter().enumerate() {
+            let snapshot = Arc::clone(&snapshot);
+            services.providers.spawn(async move {
+                snapshot.config.outbounds.groups()[index]
+                    .watch_health(&snapshot)
+                    .await;
             });
         }
     }

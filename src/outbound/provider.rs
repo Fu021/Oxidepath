@@ -19,8 +19,13 @@ use crate::rules::provider::{
     DOWNLOAD_LIMIT, FileVersion, Store,
     remote::{Download, RemoteProvider},
 };
+use crate::runtime::Snapshot;
 
-use super::{Entry, RawOutbound, group::invalid};
+use super::{
+    Entry, ExpectedStatus, Member, Probe, RawOutbound,
+    group::{GroupOptions, invalid},
+    health::{CheckSchedule, check_timeout},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +40,16 @@ enum Vehicle {
 struct HealthCheck {
     enable: bool,
     url: String,
+    interval: u32,
+    timeout: u32,
+    lazy: Option<bool>,
+    expected_status: ExpectedStatus,
+}
+
+struct ExtraCheck {
+    url: String,
+    expected: ExpectedStatus,
+    filters: Vec<Filters>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +187,7 @@ enum Source {
 
 struct State {
     entries: Vec<Arc<Entry>>,
+    generation: u64,
     updated_at: Option<SystemTime>,
     observed: Option<FileVersion>,
     etag: Option<HeaderValue>,
@@ -180,7 +196,11 @@ struct State {
 
 pub(crate) struct ProxyProvider {
     pub name: String,
-    pub test_url: String,
+    health_check: HealthCheck,
+    health_interval: Duration,
+    extra_checks: Vec<ExtraCheck>,
+    health_schedule: CheckSchedule,
+    last_check: Mutex<Option<(u64, Instant)>>,
     source: Source,
     directory: PathBuf,
     filters: Filters,
@@ -197,11 +217,6 @@ impl ProxyProvider {
     ) -> io::Result<Self> {
         if name == "default" || name.is_empty() {
             return Err(invalid("invalid proxy provider name"));
-        }
-        if raw.health_check.enable {
-            return Err(invalid(
-                "proxy provider health checks are not yet supported",
-            ));
         }
         let filters = Filters::new(&raw.filter, &raw.exclude_filter, &raw.exclude_type)?;
         let entries = if raw.payload.is_empty() {
@@ -241,14 +256,26 @@ impl ProxyProvider {
                 )
             }
         };
+        let health_interval = match (raw.health_check.enable, raw.health_check.url.is_empty()) {
+            (true, false) => Duration::from_secs(u64::from(match raw.health_check.interval {
+                0 => 300,
+                interval => interval,
+            })),
+            _ => Duration::ZERO,
+        };
         Ok(Self {
             name,
-            test_url: raw.health_check.url,
+            health_check: raw.health_check,
+            health_interval,
+            extra_checks: Vec::new(),
+            health_schedule: CheckSchedule::default(),
+            last_check: Mutex::default(),
             source,
             directory: directory.to_owned(),
             filters,
             state: RwLock::new(State {
                 entries,
+                generation: 0,
                 updated_at,
                 observed: None,
                 etag: None,
@@ -296,6 +323,120 @@ impl ProxyProvider {
 
     pub fn entries(&self) -> Vec<Arc<Entry>> {
         self.state.read().unwrap().entries.clone()
+    }
+
+    pub fn members(&self) -> Vec<Member<'_>> {
+        self.entries()
+            .into_iter()
+            .map(|entry| Member::Provider {
+                entry,
+                provider: &self.name,
+            })
+            .collect()
+    }
+
+    pub fn test_url(&self) -> &str {
+        &self.health_check.url
+    }
+
+    pub fn expected_status(&self) -> String {
+        if self.test_url().is_empty() {
+            "*".into()
+        } else {
+            self.health_check.expected_status.label()
+        }
+    }
+
+    pub fn register_health_check(&mut self, group: &GroupOptions) -> io::Result<()> {
+        let url = group.url.trim();
+        if url.is_empty() || url == self.test_url() {
+            return Ok(());
+        }
+        if self.health_interval.is_zero() {
+            self.health_interval = Duration::from_secs(u64::from(group.interval));
+        }
+        let filter = Filters::new(group.filter.trim(), "", "")?;
+        let filters = (!filter.include.is_empty()).then_some(filter);
+        if let Some(check) = self.extra_checks.iter_mut().find(|check| check.url == url) {
+            check.filters.extend(filters);
+        } else {
+            self.extra_checks.push(ExtraCheck {
+                url: url.to_owned(),
+                expected: group.expected_status.clone(),
+                filters: filters.into_iter().collect(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn touch(&self) {
+        if self.health_check.lazy.unwrap_or(true) && !self.health_interval.is_zero() {
+            self.health_schedule.touch();
+        }
+    }
+
+    pub async fn watch_health(&self, snapshot: &Snapshot) {
+        self.health_schedule
+            .watch(
+                self.health_interval,
+                self.health_check.lazy.unwrap_or(true),
+                || self.check_health(snapshot),
+            )
+            .await;
+    }
+
+    pub async fn check_health(&self, snapshot: &Snapshot) {
+        let mut last_check = self.last_check.lock().await;
+        let (generation, members) = {
+            let state = self.state.read().unwrap();
+            if last_check.is_some_and(|(generation, checked)| {
+                generation == state.generation && checked.elapsed() < Duration::from_secs(1)
+            }) {
+                return;
+            }
+            let members = state
+                .entries
+                .iter()
+                .map(|entry| Member::Provider {
+                    entry: Arc::clone(entry),
+                    provider: &self.name,
+                })
+                .collect::<Vec<_>>();
+            (state.generation, members)
+        };
+        if members.is_empty() {
+            return;
+        }
+        let timeout = check_timeout(self.health_check.timeout);
+        let url = self.test_url().trim();
+        if !url.is_empty() {
+            let probe = Probe {
+                url,
+                expected: &self.health_check.expected_status,
+                timeout,
+            };
+            probe.members(snapshot, members.clone(), 10).await;
+        }
+        for check in &self.extra_checks {
+            let probe = Probe {
+                url: &check.url,
+                expected: &check.expected,
+                timeout,
+            };
+            let members = members
+                .iter()
+                .filter(|member| {
+                    check.filters.is_empty()
+                        || check
+                            .filters
+                            .iter()
+                            .any(|filter| filter.includes(member.name()))
+                })
+                .cloned()
+                .collect();
+            probe.members(snapshot, members, 10).await;
+        }
+        *last_check = Some((generation, Instant::now()));
     }
 
     pub fn kind(&self) -> &'static str {
@@ -388,7 +529,9 @@ impl ProxyProvider {
         let mut state = self.state.write().unwrap();
         if state.hash != Some(hash) {
             state.entries = entries;
+            state.generation = state.generation.wrapping_add(1);
             state.hash = Some(hash);
+            self.health_schedule.changed();
         }
         state.updated_at = Some(updated_at);
         state.observed = observed;

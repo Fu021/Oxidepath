@@ -193,7 +193,33 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http`，提供 `url` 和 `proxy: DIRECT`，可从 HTTP(S) 地址直连下载 YAML。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。当前不支持订阅健康检查，配置 `health-check: {enable: true}` 会被拒绝。
+订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
+
+订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
+
+```yaml
+proxy-providers:
+  nodes:
+    type: file
+    path: ./nodes.yaml
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      timeout: 5000
+      lazy: true
+      expected-status: 204
+proxy-groups:
+  - name: Egress
+    type: fallback
+    use: [nodes]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Egress
+```
+
+健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
 ## 加载规则集
 

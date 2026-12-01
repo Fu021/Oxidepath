@@ -24,6 +24,10 @@ from connection_cases import exercise_connections
 from doh_cases import exercise_doh
 from dot_cases import exercise_dot
 from group_cases import exercise_groups, exercise_group_udp
+from health_cases import (
+    exercise_automatic_health, exercise_health_controller, exercise_health_failover,
+    exercise_lazy_provider, exercise_provider_group_url,
+)
 from http_inbound_cases import (
     exercise_http_inbound, exercise_http_inbound_outbound, exercise_http_inbound_tls,
 )
@@ -532,6 +536,11 @@ def exercise(binary, mrs, reference):
     results.update(exercise_group_udp(
         binary, running_service, echo_origin, wait_for_forwarding, socks_address,
     ))
+    results.update(exercise_health_controller(binary, running_service))
+    results.update(exercise_automatic_health(binary, running_service))
+    results.update(exercise_health_failover(binary, running_service, echo_origin, probe))
+    results.update(exercise_lazy_provider(binary, running_service, echo_origin, probe))
+    results.update(exercise_provider_group_url(binary, running_service))
     results.update(exercise_http_outbound(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
