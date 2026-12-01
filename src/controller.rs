@@ -156,6 +156,12 @@ impl Proxies {
             Policy::Proxy(proxy) => proxy.id(),
         };
         let mut view = proxy_view(policy.name(), policy.kind(), id, policy.supports_udp());
+        if let Policy::Proxy(proxy) = policy
+            && let crate::outbound::Entry::Vless(proxy) = proxy.as_ref()
+        {
+            view["uot"] = true.into();
+            view["xudp"] = proxy.xudp.into();
+        }
         view["provider-name"] = json!(provider);
         outbounds.policy_health(policy).view(&mut view);
         view

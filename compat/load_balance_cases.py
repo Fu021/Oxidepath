@@ -50,6 +50,8 @@ def exercise_load_balance(
         health_relay(LOOPBACK) as second, echo_origin() as destination, echo_origin() as ready,
         udp_socket() as udp_origin, udp_socket() as balanced_udp_origin, udp_socket() as udp_client,
     ):
+        for server in (origin, first, second):
+            server.socket.listen(32)
         proxy, controller, authenticated = available_ports(3)
         target = destination.server_address[1]
         ready_port = ready.server_address[1]

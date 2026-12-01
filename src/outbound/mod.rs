@@ -7,6 +7,7 @@ mod shadowsocks;
 mod socks5;
 mod tls;
 mod trojan;
+mod vless;
 
 use std::{
     collections::HashMap,
@@ -31,6 +32,8 @@ pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::{Stream, connect_origin};
 pub(crate) use trojan::TrojanAssociation;
 use trojan::{Trojan, TrojanOptions};
+use vless::{Vless, VlessOptions};
+pub(crate) use vless::{VlessAssociation, VlessStream};
 
 use crate::tunnel::{Network, Target};
 
@@ -51,6 +54,7 @@ pub(crate) enum RawOutbound {
     Trojan(TrojanOptions),
     #[serde(rename = "ss")]
     Shadowsocks(ShadowsocksOptions),
+    Vless(VlessOptions),
 }
 
 pub(crate) enum Entry {
@@ -58,6 +62,7 @@ pub(crate) enum Entry {
     Http(Http),
     Trojan(Trojan),
     Shadowsocks(Shadowsocks),
+    Vless(Vless),
 }
 
 impl Entry {
@@ -67,6 +72,7 @@ impl Entry {
             Self::Http(proxy) => &proxy.name,
             Self::Trojan(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
+            Self::Vless(proxy) => &proxy.name,
         }
     }
 
@@ -76,6 +82,7 @@ impl Entry {
             Self::Http(_) => "Http",
             Self::Trojan(_) => "Trojan",
             Self::Shadowsocks(_) => "Shadowsocks",
+            Self::Vless(_) => "Vless",
         }
     }
 
@@ -85,6 +92,7 @@ impl Entry {
             Self::Http(_) => false,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
+            Self::Vless(proxy) => proxy.udp,
         }
     }
 
@@ -94,6 +102,7 @@ impl Entry {
             Self::Http(proxy) => &proxy.server,
             Self::Trojan(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
+            Self::Vless(proxy) => &proxy.server,
         }
     }
 
@@ -103,6 +112,7 @@ impl Entry {
             Self::Http(proxy) => &proxy.id,
             Self::Trojan(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
+            Self::Vless(proxy) => &proxy.id,
         }
     }
 
@@ -112,6 +122,7 @@ impl Entry {
             Self::Http(proxy) => &proxy.health,
             Self::Trojan(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
+            Self::Vless(proxy) => &proxy.health,
         }
     }
 
@@ -121,6 +132,7 @@ impl Entry {
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),
+            RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
         })
     }
 }

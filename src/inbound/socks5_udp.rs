@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     outbound::{
         Entry, Policy, ShadowsocksAssociation, Socks5Association, Stream, TrojanAssociation,
+        VlessAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -220,6 +221,15 @@ async fn receive_shadowsocks(
     }
 }
 
+async fn receive_vless(
+    association: Option<&mut VlessAssociation>,
+) -> io::Result<(SocketAddr, Vec<u8>)> {
+    match association {
+        Some(association) => association.receive().await,
+        None => future::pending().await,
+    }
+}
+
 async fn send_direct(
     socket: &mut Option<UdpSocket>,
     address: SocketAddr,
@@ -287,6 +297,7 @@ async fn run_session(
     let mut association: Option<Socks5Association> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
+    let mut vless: Option<VlessAssociation> = None;
     let mut first = true;
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
@@ -319,7 +330,8 @@ async fn run_session(
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
                         matches!(proxy.as_ref(), Entry::Http(_))
                             || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::Shadowsocks(proxy) if !proxy.udp)) {
+                            || matches!(proxy.as_ref(), Entry::Shadowsocks(proxy) if !proxy.udp)
+                            || matches!(proxy.as_ref(), Entry::Vless(proxy) if !proxy.udp)) {
                         break;
                     }
                     target = routed;
@@ -340,8 +352,8 @@ async fn run_session(
                         Err(_) => continue,
                     }
                 }
-                let address = if let (Some(Destination::Ip(ip)), None, None, None) =
-                    (cached, &association, &trojan, &shadowsocks)
+                let address = if let (Some(Destination::Ip(ip)), None, None, None, None) =
+                    (cached, &association, &trojan, &shadowsocks, &vless)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
@@ -418,12 +430,34 @@ async fn run_session(
                     };
                     shadowsocks = Some(opened);
                 }
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::Vless(proxy) = entry.as_ref()
+                {
+                    let open = async {
+                        let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                        proxy.associate(stream, address).await
+                    };
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    vless = Some(opened);
+                }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
                     if association.socket.send(&encoded).await.is_err() {
                         break;
                     }
                 } else if let Some(association) = &mut trojan {
+                    let sent = timeout_at(expires, association.send(address, &packet.payload));
+                    let result = tokio::select! {
+                        _ = cancelled(&mut guard) => break,
+                        result = sent => result,
+                    };
+                    if !matches!(result, Ok(Ok(()))) {
+                        break;
+                    }
+                } else if let Some(association) = &mut vless {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
                         _ = cancelled(&mut guard) => break,
@@ -504,6 +538,11 @@ async fn run_session(
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_shadowsocks(shadowsocks.as_mut()) => {
+                let Ok((source, payload)) = result else { break };
+                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive_vless(vless.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;

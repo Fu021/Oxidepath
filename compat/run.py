@@ -51,6 +51,7 @@ from remote_provider_cases import (
 from rule_provider_cases import exercise_rule_providers
 from shadowsocks_cases import exercise_shadowsocks
 from udp_cases import exercise_udp
+from vless_cases import exercise_vless
 
 
 ROOT = Path(__file__).resolve().parent
@@ -563,6 +564,9 @@ def exercise(binary, mrs, reference):
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_vless(
+        binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
+    ))
     results.update(exercise_proxy_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, check_config,

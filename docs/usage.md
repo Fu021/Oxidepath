@@ -160,6 +160,26 @@ rules:
 
 `cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。`udp: true` 启用原生 UDP。AEAD-2022、插件和 UDP over TCP 仍待实现。
 
+## 配置 VLESS 出站
+
+```yaml
+proxies:
+  - name: vless-relay
+    type: vless
+    server: proxy.example
+    port: 443
+    uuid: 20c69ac0-c42a-405d-b78e-4733c4341950
+    network: tcp
+    tls: true
+    servername: proxy.example
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,vless-relay
+  - MATCH,DIRECT
+```
+
+`uuid` 填服务器分配的 UUID。TCP 传输可使用明文或 TLS。`tls: true` 时，`servername` 默认取 `server`，证书使用系统信任库校验，`alpn` 可按服务器配置指定。`udp: true` 默认使用 XUDP，设置 `packet-encoding: packetaddr` 可切换到 packetaddr。Vision、Reality、WebSocket、gRPC、XHTTP 和其他传输方式仍待实现。
+
 ## 选择出站代理
 
 保留 SOCKS5 示例中定义 `socks-relay` 的 `proxies`，新增下方的 `proxy-groups`，并替换 `rules`。`select` 组可包含内置策略、已配置的出站和其他 `select` 组。
