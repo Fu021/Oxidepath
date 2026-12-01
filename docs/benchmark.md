@@ -4,7 +4,9 @@
 
 ## 当前重点
 
-以原版 mihomo `v1.19.34` 为同机对照。仅含 UDP 优化的候选为 `bbadba3`，分支起点 `72c9be4` 为 main 基线。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。下文按 x86-64、ARM64 顺序列出各架构的汇总中位数。
+以原版 mihomo `v1.19.34` 为同机对照。以下结果测试的是合入 Trojan 之前的候选 `bbadba3`，main 基线为 `72c9be4`。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。下文按 x86-64、ARM64 顺序列出各架构的汇总中位数。
+
+分支已合入 main `89e952d`，并适配 Trojan UDP 回包；基于该 main 和候选 `7b0fc30` 的[四机复测](https://github.com/Fu021/Oxidepath/actions/runs/46711907839)仍在运行。下列数据不能代表合并后的实测结果，待工作流完成后可下载产物。
 
 1. **UDP 3 万包档**。三方实际发流相差不到 1%，丢包率中位数均为 0%。候选 CPU 为 0.53 / 0.72 核，比原版低 46% / 34%，比 main 低 6% / 8%。回显 P95 比原版低 39% / 75%。
 2. **UDP 4 万包档**。候选丢包率为 9.09% / 1.26%，main 为 11.29% / 1.79%，原版为 3.41% / 0.05%。实际发流为候选 371 / 352、main 375 / 350、原版 363 / 331 Mbit/s。三方各有漏发，仍需在相同实际包速率下复核丢包和尾延迟。
@@ -19,15 +21,15 @@
 在 Linux x86-64 或 ARM64 上从仓库根目录运行，需要 Python 3.11 以上及 GNU `strip`。固定版参考归档由脚本按 [版本锁定文件](../compat/reference.json) 下载并校验 SHA-256，也可传入 `--reference-archive /path/to/archive.gz`。以下命令在待测提交上运行，与四机 [性能工作流](../.github/workflows/performance.yml) 使用相同负载参数。基线和候选使用独立的 Cargo 构建目录。
 
 ```sh
-mkdir -p .cache/benchmark-72c9be4
-git archive 72c9be4 | tar -x -C .cache/benchmark-72c9be4
+mkdir -p .cache/benchmark-89e952d
+git archive 89e952d | tar -x -C .cache/benchmark-89e952d
 cargo +1.89.0 build --release --locked \
-  --manifest-path .cache/benchmark-72c9be4/Cargo.toml \
-  --target-dir .cache/benchmark-72c9be4/target
+  --manifest-path .cache/benchmark-89e952d/Cargo.toml \
+  --target-dir .cache/benchmark-89e952d/target
 cargo +1.89.0 build --release --locked --target-dir target
 GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
   --candidate target/release/oxidepath \
-  --baseline .cache/benchmark-72c9be4/target/release/oxidepath \
+  --baseline .cache/benchmark-89e952d/target/release/oxidepath \
   --rounds 6 --seconds 2 --warmup 0.5 \
   --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
   > .cache/benchmark.json
