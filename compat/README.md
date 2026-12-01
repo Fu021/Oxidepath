@@ -15,7 +15,7 @@
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | TLS 入站、其他监听器类型、更多端口与绑定边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
-| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持 `DIRECT`、`REJECT`、命名 SOCKS5/HTTP 出站和 `select` 组 | `SUB-RULE` 表达式、更多规则类型和参数、端口范围、地理数据、进程规则、更多策略 |
+| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持 `AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、命名 SOCKS5/HTTP 出站和 `select` 组 | 更多规则类型和参数、端口范围、地理数据、进程规则、`PASS-RULE` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留 | 测速和健康检查、`url-test`、`fallback`、`load-balance`、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，SOCKS5/HTTP 节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留 | 其他出站协议和订阅格式、通过规则或指定代理下载、健康检查、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
@@ -29,6 +29,8 @@
 测试为子进程设置 `SKIP_SYSTEM_IPV6_CHECK=true`，使仅有 IPv6 回环地址的环境也能验证 fake-IPv6 分配。宿主机网卡地址对 mihomo 默认行为的影响属于待验证的平台差异。
 
 MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确域名、通配符、Unicode、IPv4 范围边界、IPv6、控制器列表、缓存字节一致性，以及更新无效时保留当前规则和缓存。
+
+逻辑规则用例覆盖嵌套 `AND`、`OR`、`NOT`、多层 `SUB-RULE`、空子表和未命中的回退、UDP 遇到仅支持 TCP 的出站时继续外层匹配，以及 `/rules` 与 `/connections` 中的规则类型和表达式。配置检查覆盖畸形条件、未知规则集和子表，以及直接和间接的子表循环。
 
 SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验证证书失败时代理服务器未收到 SOCKS5 请求，同时覆盖指纹固定和双向 TLS 下的 TCP 转发及 UDP 中继。
 

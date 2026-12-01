@@ -24,6 +24,7 @@ from http_inbound_cases import (
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from inbound_cases import exercise_inbound, exercise_socks4
+from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
@@ -445,6 +446,7 @@ def exercise(binary, mrs):
             binary, listener, protocol, policy, rules
         )
     results.update(exercise_routing(binary))
+    results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
     with dns_upstream() as upstream:
         results.update(exercise_dns(binary, upstream, running_service, check_config))
     results.update(exercise_dns_routing(binary))

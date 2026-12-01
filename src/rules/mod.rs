@@ -1,7 +1,8 @@
+mod logical;
 pub(crate) mod provider;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     net::{IpAddr, SocketAddr},
     sync::Mutex,
@@ -18,6 +19,7 @@ use crate::{
     tunnel::{Network, RouteSource},
 };
 
+use logical::{Logical, Operator, parse_children};
 use provider::{RuleProvider, Rules};
 
 pub struct Decision {
@@ -49,6 +51,11 @@ enum Match {
         name: String,
         source: bool,
         no_resolve: bool,
+    },
+    Logical(Logical),
+    SubRule {
+        condition: Box<Match>,
+        payload: String,
     },
 }
 
@@ -163,45 +170,99 @@ impl Condition {
     }
 }
 
-impl Rule {
+impl Match {
     fn description(&self) -> (&'static str, String) {
-        match &self.condition {
-            Match::Condition(condition) => condition.description(),
-            Match::RuleSet { name, .. } => ("RuleSet", name.clone()),
+        match self {
+            Self::Condition(condition) => condition.description(),
+            Self::RuleSet { name, .. } => ("RuleSet", name.clone()),
+            Self::Logical(logical) => logical.description(),
+            Self::SubRule { payload, .. } => ("SubRules", payload.clone()),
         }
     }
 
-    fn parse(text: &str, outbounds: &Outbounds) -> Result<Self, Box<dyn Error>> {
-        let fields = text.split(',').map(str::trim).collect::<Vec<_>>();
-        let kind = fields
-            .first()
-            .copied()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        let (condition, target) = if kind == "MATCH" {
-            (
-                Match::Condition(Condition::Any),
-                *fields.get(1).ok_or("missing target")?,
-            )
-        } else {
-            let payload = *fields.get(1).ok_or("missing rule payload")?;
-            let target = *fields.get(2).ok_or("missing target")?;
-            if payload.is_empty() {
-                return Err("missing rule payload".into());
+    fn parse(
+        kind: &str,
+        payload: &str,
+        parameters: &[&str],
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Result<Self, Box<dyn Error>> {
+        if payload.is_empty() {
+            return Err("missing rule payload".into());
+        }
+        if let Some(operator) = Operator::from_kind(kind) {
+            return Ok(Self::Logical(Logical::parse(operator, payload, providers)?));
+        }
+        Ok(match kind {
+            "SUB-RULE" => {
+                let mut children = parse_children(payload, providers)?;
+                if children.len() != 1 {
+                    return Err("SUB-RULE requires one condition".into());
+                }
+                Self::SubRule {
+                    condition: Box::new(children.remove(0)),
+                    payload: payload.to_owned(),
+                }
             }
-            let parameters = &fields[3..];
-            let condition = if kind == "RULE-SET" {
-                Match::RuleSet {
+            "RULE-SET" => {
+                if !providers.contains_key(payload) {
+                    return Err(format!("rule set [{payload}] not found").into());
+                }
+                Self::RuleSet {
                     name: payload.to_owned(),
                     source: parameters.contains(&"src"),
                     no_resolve: parameters.contains(&"no-resolve"),
                 }
-            } else {
-                Match::Condition(Condition::parse(&kind, payload, parameters)?)
-            };
-            (condition, target)
+            }
+            _ => Self::Condition(Condition::parse(kind, payload, parameters)?),
+        })
+    }
+
+    async fn matches(&self, flow: &mut RuleContext<'_>) -> bool {
+        match self {
+            Self::Condition(condition) => condition.matches(flow, false, true).await,
+            Self::RuleSet {
+                name,
+                source,
+                no_resolve,
+            } => {
+                let rules = flow.config.rule_providers[name].rules();
+                flow.matches_set(&rules, *source, !source && !no_resolve)
+                    .await
+            }
+            Self::Logical(logical) => logical.matches(flow).await,
+            Self::SubRule { condition, .. } => Box::pin(condition.matches(flow)).await,
+        }
+    }
+}
+
+impl Rule {
+    fn parse(
+        text: &str,
+        providers: &HashMap<String, RuleProvider>,
+        outbounds: &Outbounds,
+    ) -> Result<Self, Box<dyn Error>> {
+        let fields = text.split(',').map(str::trim).collect::<Vec<_>>();
+        let kind = fields[0].to_ascii_uppercase();
+        let (condition, target) = match kind.as_str() {
+            "MATCH" => (
+                Match::Condition(Condition::Any),
+                *fields.get(1).ok_or("missing target")?,
+            ),
+            "AND" | "OR" | "NOT" | "SUB-RULE" => {
+                let (&target, payload) = fields[1..].split_last().ok_or("missing target")?;
+                let condition = Match::parse(&kind, &payload.join(","), &[], providers)?;
+                (condition, target)
+            }
+            _ => {
+                let payload = *fields.get(1).ok_or("missing rule payload")?;
+                let target = *fields.get(2).ok_or("missing target")?;
+                let condition = Match::parse(&kind, payload, &fields[3..], providers)?;
+                (condition, target)
+            }
         };
-        if !outbounds.contains(target) {
+        if target.is_empty()
+            || (!matches!(condition, Match::SubRule { .. }) && !outbounds.contains(target))
+        {
             return Err(format!("unsupported policy {target:?}").into());
         }
         Ok(Self {
@@ -210,12 +271,72 @@ impl Rule {
             stats: Mutex::default(),
         })
     }
+
+    fn sub_rule_target(&self) -> Option<&str> {
+        matches!(self.condition, Match::SubRule { .. }).then_some(&self.policy)
+    }
+
+    async fn matching_policy<'config>(
+        &'config self,
+        flow: &mut RuleContext<'config>,
+    ) -> Option<&'config str> {
+        if !self.condition.matches(flow).await {
+            return None;
+        }
+        let Some(target) = self.sub_rule_target() else {
+            return Some(&self.policy);
+        };
+        let tables = &flow.config.sub_rules;
+        let mut pending = vec![tables.get(target)?.0.iter()];
+        while let Some(rules) = pending.last_mut() {
+            let Some(rule) = rules.next() else {
+                pending.pop();
+                continue;
+            };
+            if !rule.condition.matches(flow).await {
+                continue;
+            }
+            if let Some(target) = rule.sub_rule_target() {
+                pending.push(tables[target].0.iter());
+            } else {
+                return Some(&rule.policy);
+            }
+        }
+        None
+    }
 }
 
 pub(crate) struct RuleTable(Vec<Rule>);
 
 impl RuleTable {
-    pub fn parse(
+    pub fn parse_tables(
+        main: &[String],
+        sub_rules: HashMap<String, Vec<String>>,
+        providers: &HashMap<String, RuleProvider>,
+        outbounds: &Outbounds,
+    ) -> Result<(Self, HashMap<String, Self>), String> {
+        let main = Self::parse(main, providers, outbounds)?;
+        let tables = sub_rules
+            .into_iter()
+            .map(|(name, rules)| {
+                if name.is_empty() {
+                    return Err("sub-rule name is empty".into());
+                }
+                let table = Self::parse(&rules, providers, outbounds)
+                    .map_err(|error| format!("sub-rules[{name}]: {error}"))?;
+                Ok((name, table))
+            })
+            .collect::<Result<HashMap<_, _>, String>>()?;
+        for target in main.0.iter().filter_map(Rule::sub_rule_target) {
+            if !tables.contains_key(target) && !outbounds.contains(target) {
+                return Err(format!("sub-rule {target:?} not found"));
+            }
+        }
+        Self::validate_sub_rule_graph(&tables)?;
+        Ok((main, tables))
+    }
+
+    fn parse(
         texts: &[String],
         providers: &HashMap<String, RuleProvider>,
         outbounds: &Outbounds,
@@ -223,17 +344,45 @@ impl RuleTable {
         texts
             .iter()
             .map(|text| {
-                let rule = Rule::parse(text, outbounds)
-                    .map_err(|error| format!("rule {text:?}: {error}"))?;
-                if let Match::RuleSet { name, .. } = &rule.condition
-                    && !providers.contains_key(name)
-                {
-                    return Err(format!("rule {text:?}: rule set [{name}] not found"));
-                }
-                Ok(rule)
+                Rule::parse(text, providers, outbounds)
+                    .map_err(|error| format!("rule {text:?}: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Self)
+    }
+
+    fn validate_sub_rule_graph(tables: &HashMap<String, Self>) -> Result<(), String> {
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        for name in tables.keys().map(String::as_str) {
+            pending.push((name, false));
+            while let Some((name, finalizing)) = pending.pop() {
+                if finalizing {
+                    visiting.remove(name);
+                    visited.insert(name);
+                    continue;
+                }
+                if visited.contains(name) {
+                    continue;
+                }
+                if !visiting.insert(name) {
+                    return Err(format!("sub-rule cycle involving {name:?}"));
+                }
+                let table = tables
+                    .get(name)
+                    .ok_or_else(|| format!("sub-rule {name:?} not found"))?;
+                pending.push((name, true));
+                pending.extend(
+                    table
+                        .0
+                        .iter()
+                        .filter_map(Rule::sub_rule_target)
+                        .map(|target| (target, false)),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn view(&self) -> Vec<serde_json::Value> {
@@ -241,7 +390,7 @@ impl RuleTable {
             .iter()
             .enumerate()
             .map(|(index, rule)| {
-                let (kind, payload) = rule.description();
+                let (kind, payload) = rule.condition.description();
                 let stats = rule.stats.lock().unwrap();
                 let timestamp = |value: Option<SystemTime>| {
                     chrono::DateTime::<chrono::Utc>::from(value.unwrap_or(SystemTime::UNIX_EPOCH))
@@ -303,31 +452,18 @@ impl RuleTable {
                     if rule.stats.lock().unwrap().disabled {
                         continue;
                     }
-                    let matched = match &rule.condition {
-                        Match::Condition(condition) => {
-                            condition.matches(&mut flow, false, true).await
-                        }
-                        Match::RuleSet {
-                            name,
-                            source,
-                            no_resolve,
-                        } => {
-                            let rules = config.rule_providers[name].rules();
-                            flow.matches_set(&rules, *source, !source && !no_resolve)
-                                .await
-                        }
-                    };
+                    let matched = rule.matching_policy(&mut flow).await;
                     let mut stats = rule.stats.lock().unwrap();
-                    if matched {
+                    if let Some(policy) = matched {
                         stats.hit_count += 1;
                         stats.hit_at = Some(SystemTime::now());
-                        let selection = config.outbounds.resolve(&rule.policy);
+                        let selection = config.outbounds.resolve(policy);
                         if matches!(network, Network::Udp) && !selection.udp {
                             continue;
                         }
                         return Decision {
                             selection,
-                            rule: Some(rule.description()),
+                            rule: Some(rule.condition.description()),
                             destination: flow.destination,
                         };
                     }

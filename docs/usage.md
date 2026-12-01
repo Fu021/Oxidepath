@@ -176,6 +176,19 @@ rules:
 
 远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。当前规则集下载走直连。
 
+## 组合路由条件
+
+```yaml
+rules:
+  - 'SUB-RULE,(IN-NAME,local-mixed),local'
+  - MATCH,REJECT
+sub-rules:
+  local:
+    - 'AND,((DOMAIN-SUFFIX,example.test),(NOT,((DOMAIN,blocked.example.test)))),DIRECT'
+```
+
+此例将来自 `local-mixed` 的连接交给 `local` 子表。子表为空或没有匹配规则时，继续检查调用它的规则表。`AND` 要求所有条件成立，`OR` 要求至少一个条件成立，`NOT` 对单个条件取反。子表可以调用其他子表，循环引用会在配置校验时被拒绝。
+
 ## 启用 DNS
 
 ```yaml

@@ -33,6 +33,7 @@ Oxidepath/
 │   │   └── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
 │   ├── rules/
 │   │   ├── mod.rs               规则解析、匹配和命中统计
+│   │   ├── logical.rs           逻辑条件的解析、短路求值与描述
 │   │   └── provider/
 │   │       ├── mod.rs           规则集来源、缓存和刷新
 │   │       ├── remote.rs        HTTP(S) 下载与条件请求
@@ -47,6 +48,7 @@ Oxidepath/
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
+│   ├── logical_rule_cases.py    逻辑规则、嵌套子表和控制器差分
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例

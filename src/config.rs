@@ -155,19 +155,8 @@ impl Config {
             raw.profile.store_selected.unwrap_or(true),
             etag_support,
         )?;
-        let rules = RuleTable::parse(&raw.rules, &rule_providers, &outbounds)?;
-        let sub_rules = raw
-            .sub_rules
-            .into_iter()
-            .map(|(name, rules)| {
-                if name.is_empty() {
-                    return Err("sub-rule name is empty".into());
-                }
-                let rules = RuleTable::parse(&rules, &rule_providers, &outbounds)
-                    .map_err(|error| format!("sub-rules[{name}]: {error}"))?;
-                Ok((name, rules))
-            })
-            .collect::<Result<HashMap<_, _>, String>>()?;
+        let (rules, sub_rules) =
+            RuleTable::parse_tables(&raw.rules, raw.sub_rules, &rule_providers, &outbounds)?;
         let ipv6 = raw.ipv6.unwrap_or(true);
         let controller = if raw.external_controller.is_empty() {
             None
