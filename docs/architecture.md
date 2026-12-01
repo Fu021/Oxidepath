@@ -39,11 +39,13 @@ Oxidepath/
 │   │       ├── remote.rs        HTTP(S) 下载与条件请求
 │   │       └── mrs.rs           MRS 二进制规则集
 │   └── dns/
-│       ├── mod.rs               DNS 监听、上游、缓存及 fake-IP
+│       ├── mod.rs               DNS 监听、缓存及 fake-IP
+│       ├── domain.rs            域名模式校验与大小写归一化
 │       ├── hosts.rs             静态 hosts、别名和域名集合
-│       └── domain.rs            域名模式校验与大小写归一化
+│       └── upstream.rs          UDP/TCP/DoT 上游转发与引导解析
 ├── compat/
 │   ├── run.py                   固定版二进制黑盒差分
+│   ├── dot_cases.py             DoT 上游、引导解析和证书差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分

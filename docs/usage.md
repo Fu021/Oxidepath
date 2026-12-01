@@ -201,7 +201,9 @@ dns:
   nameserver: ['udp://192.0.2.53:53']
 ```
 
-将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用内存中的 IPv4 和可选 IPv6 虚假地址、TCP 路由反查，以及 `blacklist` 或 `whitelist` 模式的域名过滤。
+将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用内存中的 IPv4 和可选 IPv6 虚假地址、TCP 路由反查，以及 `blacklist` 或 `whitelist` 模式的域名过滤。
+
+DoT 上游使用 `tls://`，默认端口为 `853`。可以填写 IPv4、方括号括起的 IPv6 或域名。TLS 使用系统信任根并校验证书中的 IP 或域名。域名上游通过 `dns.default-nameserver` 解析，该字段接受以 IP 为地址的 UDP、TCP 或 DoT 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
 ## 启用控制器
 

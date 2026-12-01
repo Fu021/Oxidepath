@@ -19,6 +19,7 @@ FIXTURE = {
     ("cache.test.", 1): ("203.0.113.9", 30),
     ("truncated.test.", 1): ("203.0.113.10", 100),
     ("dial.test.", 1): (LOOPBACK, 120),
+    ("dial-v6.test.", 28): ("::1", 120),
     ("resolve-rule.test.", 1): (LOOPBACK, 120),
     ("no-resolve.test.", 1): (LOOPBACK, 120),
     ("real.filter.test.", 1): ("203.0.113.11", 120),

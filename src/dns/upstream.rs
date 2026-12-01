@@ -1,0 +1,278 @@
+use std::{
+    error::Error,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
+    sync::{Arc, OnceLock},
+};
+
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use super::{DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, lookup_addresses, read_frame, write_frame};
+use crate::outbound::connect_origin;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NumericServer {
+    address: SocketAddr,
+    transport: Transport,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Server {
+    Numeric(NumericServer),
+    NamedTls { host: Arc<str>, port: u16 },
+}
+
+impl Server {
+    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        let (transport, address) = value.split_once("://").unwrap_or(("udp", value));
+        let (transport, default_port) = match transport {
+            "udp" => (Transport::Udp, 53),
+            "tcp" => (Transport::Tcp, 53),
+            "tls" => (Transport::Tls, 853),
+            _ => return Err(format!("unsupported DNS upstream transport {transport:?}").into()),
+        };
+        let bare = address
+            .strip_prefix('[')
+            .and_then(|address| address.strip_suffix(']'))
+            .unwrap_or(address);
+        let numeric = address
+            .parse::<SocketAddr>()
+            .or_else(|_| bare.parse::<IpAddr>().map(|ip| (ip, default_port).into()));
+        if let Ok(address) = numeric {
+            return Ok(Self::Numeric(NumericServer { address, transport }));
+        }
+        if transport != Transport::Tls {
+            return Err(format!("DNS upstream requires a numeric address: {value:?}").into());
+        }
+        let (host, port) = match address.split_once(':') {
+            Some((host, port)) => (host, port.parse()?),
+            None => (address, default_port),
+        };
+        if !matches!(ServerName::try_from(host), Ok(ServerName::DnsName(_))) {
+            return Err(format!("invalid DNS-over-TLS server name: {host:?}").into());
+        }
+        Ok(Self::NamedTls {
+            host: Arc::from(host),
+            port,
+        })
+    }
+
+    fn check_listen(&self, listen: Option<SocketAddr>, field: &str) -> Result<(), Box<dyn Error>> {
+        if let Self::Numeric(server) = self
+            && Some(server.address) == listen
+        {
+            return Err(format!("dns.{field} points to dns.listen").into());
+        }
+        Ok(())
+    }
+
+    async fn exchange(
+        self,
+        bootstrap: &Bootstrap,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        match self {
+            Self::Numeric(server) => server.exchange(packet, request).await,
+            Self::NamedTls { host, port } => {
+                let addresses = bootstrap.addresses(&host, port).await;
+                if addresses.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "DNS-over-TLS server could not be resolved",
+                    ));
+                }
+                let stream = TcpStream::connect(addresses.as_slice()).await?;
+                exchange_frame(connect_origin(stream, &host).await?, packet, request).await
+            }
+        }
+    }
+}
+
+pub(super) struct Upstreams {
+    primary: Vec<Server>,
+    bootstrap: Arc<Bootstrap>,
+}
+
+struct Bootstrap {
+    servers: Vec<NumericServer>,
+    listen: Option<SocketAddr>,
+    ipv6: bool,
+    cache: OnceLock<QueryCache>,
+    cache_size: NonZeroUsize,
+}
+
+impl Upstreams {
+    pub(super) fn parse(
+        primary: &[String],
+        bootstrap: &[String],
+        listen: Option<SocketAddr>,
+        ipv6: bool,
+        cache_size: NonZeroUsize,
+    ) -> Result<Self, Box<dyn Error>> {
+        if primary.is_empty() {
+            return Err(
+                "dns.nameserver requires at least one explicit UDP, TCP, or TLS server".into(),
+            );
+        }
+        if bootstrap.is_empty() {
+            return Err("dns.default-nameserver requires at least one server".into());
+        }
+        let mut servers = Vec::new();
+        for value in primary {
+            let server = Server::parse(value)?;
+            server.check_listen(listen, "nameserver")?;
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+        let mut bootstrap_servers = Vec::new();
+        for value in bootstrap {
+            let server = Server::parse(value)?;
+            server.check_listen(listen, "default-nameserver")?;
+            let Server::Numeric(server) = server else {
+                return Err("dns.default-nameserver requires numeric addresses".into());
+            };
+            if !bootstrap_servers.contains(&server) {
+                bootstrap_servers.push(server);
+            }
+        }
+        Ok(Self {
+            primary: servers,
+            bootstrap: Arc::new(Bootstrap {
+                servers: bootstrap_servers,
+                listen,
+                ipv6,
+                cache: OnceLock::new(),
+                cache_size,
+            }),
+        })
+    }
+
+    pub(super) async fn query(&self, request: &Message) -> Option<Message> {
+        first_response(&self.primary, request, |server, packet, request| {
+            let bootstrap = Arc::clone(&self.bootstrap);
+            async move { server.exchange(&bootstrap, &packet, &request).await }
+        })
+        .await
+    }
+}
+
+impl Bootstrap {
+    async fn addresses(&self, host: &str, port: u16) -> Vec<SocketAddr> {
+        let cache = self.cache.get_or_init(|| QueryCache::new(self.cache_size));
+        lookup_addresses(host, self.ipv6, |request| async move {
+            let upstream = first_response(
+                &self.servers,
+                &request,
+                |server, packet, request| async move { server.exchange(&packet, &request).await },
+            );
+            cache.query(&request, upstream).await
+        })
+        .await
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .filter(|address| Some(*address) != self.listen)
+        .collect()
+    }
+}
+
+async fn first_response<Endpoint, Exchange>(
+    servers: &[Endpoint],
+    request: &Message,
+    exchange: impl Fn(Endpoint, Arc<[u8]>, Message) -> Exchange,
+) -> Option<Message>
+where
+    Endpoint: Clone,
+    Exchange: Future<Output = io::Result<Message>> + Send + 'static,
+{
+    let mut request = request.clone();
+    request.metadata.id = rand::random();
+    let packet: Arc<[u8]> = request.to_vec().ok()?.into();
+    let mut exchanges = JoinSet::new();
+    for server in servers {
+        let response = exchange(server.clone(), Arc::clone(&packet), request.clone());
+        exchanges.spawn(timeout(DNS_TIMEOUT, response));
+    }
+    while let Some(result) = exchanges.join_next().await {
+        if let Ok(Ok(Ok(response))) = result
+            && !matches!(
+                response.metadata.response_code,
+                ResponseCode::ServFail | ResponseCode::Refused
+            )
+        {
+            return Some(response);
+        }
+    }
+    None
+}
+
+impl NumericServer {
+    async fn exchange(self, packet: &[u8], request: &Message) -> io::Result<Message> {
+        if self.transport == Transport::Udp {
+            let local = if self.address.is_ipv4() {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            } else {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            };
+            let socket = UdpSocket::bind(local).await?;
+            socket.connect(self.address).await?;
+            socket.send(packet).await?;
+            let mut buffer = vec![0; MAX_DNS_PACKET];
+            loop {
+                let size = socket.recv(&mut buffer).await?;
+                if let Ok(response) = parse_response(&buffer[..size], request) {
+                    if !response.metadata.truncation {
+                        return Ok(response);
+                    }
+                    break;
+                }
+            }
+        }
+        let stream = TcpStream::connect(self.address).await?;
+        if self.transport == Transport::Tls {
+            let stream = connect_origin(stream, &self.address.ip().to_string()).await?;
+            exchange_frame(stream, packet, request).await
+        } else {
+            exchange_frame(stream, packet, request).await
+        }
+    }
+}
+
+async fn exchange_frame(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    packet: &[u8],
+    request: &Message,
+) -> io::Result<Message> {
+    write_frame(&mut stream, packet).await?;
+    stream.flush().await?;
+    parse_response(&read_frame(&mut stream).await?, request)
+}
+
+fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream DNS response");
+    let response = Message::from_vec(packet).map_err(|_| invalid())?;
+    if response.metadata.id != request.metadata.id
+        || response.metadata.op_code != request.metadata.op_code
+        || response.metadata.message_type != MessageType::Response
+        || response.queries != request.queries
+    {
+        return Err(invalid());
+    }
+    Ok(response)
+}

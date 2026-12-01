@@ -19,18 +19,19 @@ use ipnet::IpNet;
 use lru::LruCache;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
     sync::Semaphore,
-    task::JoinSet,
     time::timeout,
 };
 
 pub(crate) mod domain;
 pub(crate) mod hosts;
+mod upstream;
 
 use crate::config::Config;
 use hosts::{DomainSet, HostValue, Hosts};
+use upstream::Upstreams;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
@@ -65,6 +66,7 @@ pub struct RawDnsConfig {
     use_system_hosts: bool,
     enhanced_mode: EnhancedMode,
     nameserver: Vec<String>,
+    default_nameserver: Vec<String>,
     cache_max_size: NonZeroUsize,
     fake_ip_range: String,
     fake_ip_range6: String,
@@ -83,6 +85,10 @@ impl Default for RawDnsConfig {
             use_system_hosts: false,
             enhanced_mode: EnhancedMode::default(),
             nameserver: Vec::new(),
+            default_nameserver: ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             cache_max_size: NonZeroUsize::new(4096).unwrap(),
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
@@ -100,34 +106,11 @@ impl Default for RawDnsConfig {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Upstream {
-    Udp(SocketAddr),
-    Tcp(SocketAddr),
-}
-
-impl Upstream {
-    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
-        let (transport, address) = value.split_once("://").unwrap_or(("udp", value));
-        let address = match address.parse::<IpAddr>() {
-            Ok(ip) => SocketAddr::new(ip, 53),
-            Err(_) => address
-                .parse()
-                .map_err(|_| format!("dns.nameserver requires a numeric address: {value:?}"))?,
-        };
-        match transport {
-            "udp" => Ok(Self::Udp(address)),
-            "tcp" => Ok(Self::Tcp(address)),
-            _ => Err(format!("unsupported DNS upstream transport {transport:?}").into()),
-        }
-    }
-}
-
 pub struct DnsConfig {
     pub listen: Option<SocketAddr>,
     ipv6: bool,
     use_hosts: bool,
-    upstreams: Vec<Upstream>,
+    upstreams: Upstreams,
     cache_max_size: NonZeroUsize,
     map_hosts: bool,
     fake_ip: Option<FakeIpConfig>,
@@ -146,9 +129,6 @@ impl RawDnsConfig {
         if !self.enable {
             return Ok(None);
         }
-        if self.nameserver.is_empty() {
-            return Err("dns.nameserver requires at least one explicit UDP or TCP server".into());
-        }
         if self.use_system_hosts {
             return Err("dns.use-system-hosts: true is unavailable in this alpha".into());
         }
@@ -161,18 +141,13 @@ impl RawDnsConfig {
             }
             (address.port() != 0).then_some(address)
         };
-        let mut upstreams = Vec::new();
-        for value in &self.nameserver {
-            let upstream = Upstream::parse(value)?;
-            if let Some(local) = listen
-                && matches!(upstream, Upstream::Udp(address) | Upstream::Tcp(address) if address == local)
-            {
-                return Err("dns.nameserver points to dns.listen".into());
-            }
-            if !upstreams.contains(&upstream) {
-                upstreams.push(upstream);
-            }
-        }
+        let upstreams = Upstreams::parse(
+            &self.nameserver,
+            &self.default_nameserver,
+            listen,
+            ipv6,
+            self.cache_max_size,
+        )?;
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;
@@ -288,6 +263,59 @@ struct CacheKey {
     dnssec_ok: bool,
 }
 
+struct QueryCache(Mutex<LruCache<CacheKey, Cached>>);
+
+impl QueryCache {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self(Mutex::new(LruCache::new(capacity)))
+    }
+
+    async fn query(
+        &self,
+        request: &Message,
+        exchange: impl Future<Output = Option<Message>>,
+    ) -> Option<Message> {
+        let key = CacheKey {
+            question: request.queries[0].clone(),
+            checking_disabled: request.metadata.checking_disabled,
+            dnssec_ok: request
+                .edns
+                .as_ref()
+                .is_some_and(|edns| edns.flags().dnssec_ok),
+        };
+        let cacheable = request
+            .edns
+            .as_ref()
+            .is_none_or(|edns| edns.options().as_ref().is_empty())
+            && !(key.question.query_type == RecordType::TXT
+                && key.question.name.to_ascii().starts_with("_acme-challenge."));
+        if cacheable
+            && let Some(cached) = self.0.lock().unwrap().get(&key).and_then(Cached::response)
+        {
+            return Some(cached);
+        }
+
+        let mut response = exchange.await?;
+        response.edns = None;
+        response.signature = None;
+        if cacheable
+            && !response.metadata.truncation
+            && let Some(ttl) = response.all_sections().map(|record| record.ttl).min()
+            && ttl > 0
+        {
+            self.0.lock().unwrap().put(
+                key,
+                Cached {
+                    response: response.clone(),
+                    stored: Instant::now(),
+                    lifetime: Duration::from_secs(u64::from(ttl)),
+                },
+            );
+        }
+        Some(response)
+    }
+}
+
 struct Cached {
     response: Message,
     stored: Instant,
@@ -315,7 +343,7 @@ impl Cached {
 }
 
 pub struct Resolver {
-    cache: Mutex<LruCache<CacheKey, Cached>>,
+    cache: QueryCache,
     mapping: Option<Mutex<LruCache<IpAddr, HostMapping>>>,
     fake_ipv4: Option<Mutex<FakePool>>,
     fake_ipv6: Option<Mutex<FakePool>>,
@@ -335,7 +363,7 @@ pub enum MappedHost {
 impl Resolver {
     pub fn new(config: &DnsConfig) -> Self {
         Self {
-            cache: Mutex::new(LruCache::new(config.cache_max_size)),
+            cache: QueryCache::new(config.cache_max_size),
             mapping: config
                 .map_hosts
                 .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap()))),
@@ -424,109 +452,16 @@ impl Resolver {
     }
 
     pub async fn lookup(&self, host: &str, config: &DnsConfig, ipv6: bool) -> Vec<IpAddr> {
-        let Ok(mut name) = Name::from_ascii(host) else {
-            return Vec::new();
-        };
-        name.set_fqdn(true);
-        let ipv4 = self.lookup_type(name.clone(), RecordType::A, config);
-        if !ipv6 {
-            return ipv4.await;
-        }
-        let ipv6 = self.lookup_type(name, RecordType::AAAA, config);
-        tokio::pin!(ipv4, ipv6);
-        let mut addresses = tokio::select! {
-            other = &mut ipv6 => {
-                let mut addresses = ipv4.await;
-                addresses.extend(other);
-                return addresses;
-            }
-            addresses = &mut ipv4 => addresses,
-        };
-        if let Ok(other) = timeout(Duration::from_millis(100), ipv6).await {
-            addresses.extend(other);
-        }
-        addresses
-    }
-
-    async fn lookup_type(&self, name: Name, kind: RecordType, config: &DnsConfig) -> Vec<IpAddr> {
-        let mut request = Message::query();
-        request.metadata.recursion_desired = true;
-        request.add_query(Query::query(name, kind));
-        self.forward(&request, config)
-            .await
-            .filter(|response| response.metadata.response_code == ResponseCode::NoError)
-            .into_iter()
-            .flat_map(|response| response.answers)
-            .filter_map(|record| record_ip(&record))
-            .collect()
+        lookup_addresses(host, ipv6, |request| async move {
+            self.forward(&request, config).await
+        })
+        .await
     }
 
     async fn forward(&self, request: &Message, config: &DnsConfig) -> Option<Message> {
-        let key = CacheKey {
-            question: request.queries[0].clone(),
-            checking_disabled: request.metadata.checking_disabled,
-            dnssec_ok: request
-                .edns
-                .as_ref()
-                .is_some_and(|edns| edns.flags().dnssec_ok),
-        };
-        let cacheable = request
-            .edns
-            .as_ref()
-            .is_none_or(|edns| edns.options().as_ref().is_empty())
-            && !(key.question.query_type == RecordType::TXT
-                && key.question.name.to_ascii().starts_with("_acme-challenge."));
-        if cacheable
-            && let Some(cached) = self
-                .cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                .and_then(Cached::response)
-        {
-            return Some(cached);
-        }
-
-        let mut outgoing = request.clone();
-        outgoing.metadata.id = rand::random();
-        let packet: Arc<[u8]> = outgoing.to_vec().ok()?.into();
-        let mut exchanges = JoinSet::new();
-        for &server in &config.upstreams {
-            let packet = Arc::clone(&packet);
-            let outgoing = outgoing.clone();
-            exchanges.spawn(async move {
-                timeout(DNS_TIMEOUT, exchange(server, &packet, &outgoing)).await
-            });
-        }
-        while let Some(result) = exchanges.join_next().await {
-            let Ok(Ok(Ok(mut response))) = result else {
-                continue;
-            };
-            if matches!(
-                response.metadata.response_code,
-                ResponseCode::ServFail | ResponseCode::Refused
-            ) {
-                continue;
-            }
-            response.edns = None;
-            response.signature = None;
-            if cacheable
-                && !response.metadata.truncation
-                && let Some(ttl) = response.all_sections().map(|record| record.ttl).min()
-                && ttl > 0
-            {
-                self.cache.lock().unwrap().put(
-                    key,
-                    Cached {
-                        response: response.clone(),
-                        stored: Instant::now(),
-                        lifetime: Duration::from_secs(u64::from(ttl)),
-                    },
-                );
-            }
-            return Some(response);
-        }
-        None
+        self.cache
+            .query(request, config.upstreams.query(request))
+            .await
     }
 
     async fn respond(&self, packet: &[u8], config: &Config, udp: bool) -> Option<Vec<u8>> {
@@ -697,6 +632,50 @@ fn record_ip(record: &Record) -> Option<IpAddr> {
     }
 }
 
+async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
+    host: &str,
+    ipv6: bool,
+    exchange: impl Fn(Message) -> Fut,
+) -> Vec<IpAddr> {
+    let Ok(mut name) = Name::from_ascii(host) else {
+        return Vec::new();
+    };
+    name.set_fqdn(true);
+    let query = |kind| {
+        let mut request = Message::query();
+        request.metadata.recursion_desired = true;
+        request.add_query(Query::query(name.clone(), kind));
+        let response = exchange(request);
+        async move {
+            response
+                .await
+                .filter(|response| response.metadata.response_code == ResponseCode::NoError)
+                .into_iter()
+                .flat_map(|response| response.answers)
+                .filter_map(|record| record_ip(&record))
+                .collect::<Vec<_>>()
+        }
+    };
+    let ipv4 = query(RecordType::A);
+    if !ipv6 {
+        return ipv4.await;
+    }
+    let ipv6 = query(RecordType::AAAA);
+    tokio::pin!(ipv4, ipv6);
+    let mut addresses = tokio::select! {
+        other = &mut ipv6 => {
+            let mut addresses = ipv4.await;
+            addresses.extend(other);
+            return addresses;
+        }
+        addresses = &mut ipv4 => addresses,
+    };
+    if let Ok(other) = timeout(Duration::from_millis(100), ipv6).await {
+        addresses.extend(other);
+    }
+    addresses
+}
+
 fn is_unicast(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_loopback()
@@ -727,56 +706,14 @@ fn hosts_response(request: &Message, records: impl IntoIterator<Item = Record>) 
     response
 }
 
-fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream DNS response");
-    let response = Message::from_vec(packet).map_err(|_| invalid())?;
-    if response.metadata.id != request.metadata.id
-        || response.metadata.op_code != request.metadata.op_code
-        || response.metadata.message_type != MessageType::Response
-        || response.queries != request.queries
-    {
-        return Err(invalid());
-    }
-    Ok(response)
-}
-
-async fn exchange(server: Upstream, packet: &[u8], request: &Message) -> io::Result<Message> {
-    let address = match server {
-        Upstream::Udp(address) => {
-            let local = if address.is_ipv4() {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            };
-            let socket = UdpSocket::bind(local).await?;
-            socket.connect(address).await?;
-            socket.send(packet).await?;
-            let mut buffer = vec![0; MAX_DNS_PACKET];
-            loop {
-                let size = socket.recv(&mut buffer).await?;
-                if let Ok(response) = parse_response(&buffer[..size], request) {
-                    if !response.metadata.truncation {
-                        return Ok(response);
-                    }
-                    break address;
-                }
-            }
-        }
-        Upstream::Tcp(address) => address,
-    };
-    let mut stream = TcpStream::connect(address).await?;
-    write_frame(&mut stream, packet).await?;
-    parse_response(&read_frame(&mut stream).await?, request)
-}
-
-async fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let size = usize::from(stream.read_u16().await?);
     let mut packet = vec![0; size];
     stream.read_exact(&mut packet).await?;
     Ok(packet)
 }
 
-async fn write_frame(stream: &mut TcpStream, packet: &[u8]) -> io::Result<()> {
+async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> io::Result<()> {
     let size = u16::try_from(packet.len()).map_err(|_| io::ErrorKind::InvalidData)?;
     stream.write_u16(size).await?;
     stream.write_all(packet).await

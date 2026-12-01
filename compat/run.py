@@ -18,6 +18,7 @@ from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
+from dot_cases import exercise_dot
 from group_cases import exercise_groups, exercise_group_udp
 from http_inbound_cases import (
     exercise_http_inbound, exercise_http_inbound_outbound, exercise_http_inbound_tls,
@@ -451,6 +452,7 @@ def exercise(binary, mrs):
     results.update(exercise_pass_policies(binary, running_service, socks_address))
     with dns_upstream() as upstream:
         results.update(exercise_dns(binary, upstream, running_service, check_config))
+    results.update(exercise_dot(binary, running_service, check_config))
     results.update(exercise_dns_routing(binary))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
