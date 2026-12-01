@@ -47,18 +47,26 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ${{ runner.temp }}/oxidepath-target/release
-          key: perf-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            ${{ runner.temp }}/oxidepath-baseline-target/release
+            ${{ runner.temp }}/oxidepath-candidate-target/release
+          key: perf-v2-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
       - name: Build baseline and candidate
         run: |
           rustup toolchain install 1.89.0 --profile minimal
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/oxidepath-target"
           mkdir -p "$RUNNER_TEMP/oxidepath-baseline"
           baseline_commit=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
           git archive "$baseline_commit" | tar -x -C "$RUNNER_TEMP/oxidepath-baseline"
-          cargo +1.89.0 build --release --locked --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
-          cp "$CARGO_TARGET_DIR/release/oxidepath" "$RUNNER_TEMP/oxidepath-before"
-          cargo +1.89.0 build --release --locked
+          baseline_target="$RUNNER_TEMP/oxidepath-baseline-target"
+          candidate_target="$RUNNER_TEMP/oxidepath-candidate-target"
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
+            --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
+          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked
+          baseline_binary="$baseline_target/release/oxidepath"
+          candidate_binary="$candidate_target/release/oxidepath"
+          if cmp -s "$baseline_binary" "$candidate_binary"; then
+            echo "::error::Baseline and candidate produced identical binaries"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/benchmark-results"
           jq -n --arg baseline "$baseline_commit" --arg candidate "$GITHUB_SHA" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
@@ -73,13 +81,14 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ${{ runner.temp }}/oxidepath-target/release
+            ${{ runner.temp }}/oxidepath-baseline-target/release
+            ${{ runner.temp }}/oxidepath-candidate-target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Measure network and resource use
         run: |
           python3 benchmarks/bench.py \
-            --candidate "$RUNNER_TEMP/oxidepath-target/release/oxidepath" \
-            --baseline "$RUNNER_TEMP/oxidepath-before" \
+            --candidate "$RUNNER_TEMP/oxidepath-candidate-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath" \
             --rounds 6 --seconds 2 --warmup 0.5 --udp-rate 10000 --udp-rate 40000 \
             > "$RUNNER_TEMP/benchmark-results/benchmark.json"
       - name: Save raw rounds and build revisions

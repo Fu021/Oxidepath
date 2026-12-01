@@ -63,6 +63,7 @@ cp .cache/benchmark-baseline/target/release/oxidepath .cache/oxidepath-before
 | [原型对照首次尝试](../benchmarks/results/2026-12-01-linux-aarch64-next-aborted.md) | 延迟生成连接元数据。两个建连场景均跑完 6 轮，首次测试活跃连接时回显失败。 | 下次运行前调整了基准报告，试验中断时也写出已完成轮次和出错位置。该批仅有终端已打印的建连速率。 |
 | [16 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-16.json)及 [256 连接试跑](../benchmarks/results/2026-12-01-linux-aarch64-next-smoke-256.json) | 分别建立 16 和 256 条连接，读取控制器快照。两批各 1 轮、计时 0.2 秒、预热 0.2 秒。 | 三个二进制都返回了预期连接数，随后使用 256 条连接复测。 |
 | [15:22 延迟生成元数据](../benchmarks/results/2026-12-01-linux-aarch64-next-metadata.json) | 注册时仅保存结构化元数据，查询时再构造 JSON。单客户端、64 并发和 256 条活跃连接，6 轮、计时 2 秒、预热 0.5 秒，共 66 次试验。[原型补丁](../benchmarks/results/2026-12-01-next-lazy-metadata.patch) | 并发建连 CPU 为 430 → 404 微秒/次，活跃连接峰值 RSS 为 19.52 → 18.34 MiB，快照 P99 为 5.74 → 5.86 毫秒。 |
+| [15:31 四台 runner 首跑，优化对照无效](../benchmarks/results/actions-46679714437/) | 两台 x86-64、两台 AArch64，各 6 轮，测量 TCP、UDP、DNS、连接快照和体积。每台运行 252 次试验。 | 所有机器的候选与基线 SHA-256 相同。两个源码树共用 Cargo 构建目录，复用了基线二进制。原始报告留档用于诊断。修复后两个构建目录独立，且同一二进制会在测量前报错。 |
 
 ## 2026 年 12 月 1 日连接元数据优化
 
