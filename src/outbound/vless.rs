@@ -15,7 +15,6 @@ use tokio_util::either::Either;
 
 use crate::tunnel::{
     Target,
-    grpc::Stream as GrpcStream,
     statistics::make_id,
     vless::{
         PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, encode_target, parse_uuid,
@@ -24,9 +23,9 @@ use crate::tunnel::{
 };
 
 use super::{
-    grpc,
+    V2rayTransport, grpc,
     tls::{self, Stream},
-    websocket,
+    v2ray_http, websocket,
 };
 
 #[derive(Default, Deserialize)]
@@ -48,6 +47,7 @@ pub(crate) struct VlessOptions {
     network: String,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
+    http_opts: v2ray_http::Options,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -59,6 +59,7 @@ enum Transport {
     Tcp,
     WebSocket(websocket::Client),
     Grpc(grpc::Client),
+    Http(v2ray_http::Client),
 }
 
 pub(crate) struct Vless {
@@ -74,7 +75,7 @@ pub(crate) struct Vless {
 }
 
 pub(crate) struct VlessStream {
-    stream: Either<Stream, Either<Box<websocket::Transport>, Box<GrpcStream>>>,
+    stream: V2rayTransport,
     response: [u8; 2],
     response_read: usize,
     response_left: usize,
@@ -103,7 +104,7 @@ impl Vless {
             };
             return Err(invalid(message));
         }
-        if matches!(options.network.as_str(), "h2" | "http" | "xhttp") {
+        if matches!(options.network.as_str(), "h2" | "xhttp") {
             return Err(invalid("VLESS transport is not yet supported"));
         }
         if !matches!(options.encryption.as_str(), "" | "none") {
@@ -121,12 +122,13 @@ impl Vless {
                 &options.servername,
                 options.grpc_opts,
             )?),
+            "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
             _ => Transport::Tcp,
         };
         let (host_override, alpn) = match &transport {
             Transport::WebSocket(client) => (client.host_override(), Some(["http/1.1".into()])),
             Transport::Grpc(_) => (None, Some(["h2".into()])),
-            Transport::Tcp => (None, None),
+            Transport::Tcp | Transport::Http(_) => (None, None),
         };
         let tls = options
             .tls
@@ -229,8 +231,11 @@ impl Vless {
                 let mut grpc = client.connect(stream).await?;
                 grpc.write_all(&header).await?;
                 grpc.flush().await?;
-                Either::Right(Either::Right(Box::new(grpc)))
+                Either::Right(Either::Right(Either::Left(Box::new(grpc))))
             }
+            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Box::new(
+                client.connect(stream, &header).await?,
+            )))),
         };
         Ok(VlessStream {
             stream,

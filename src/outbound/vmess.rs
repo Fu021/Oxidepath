@@ -9,7 +9,6 @@ use tokio_util::either::Either;
 
 use crate::tunnel::{
     Target,
-    grpc::Stream as GrpcStream,
     statistics::make_id,
     vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
     vmess::{self, Cipher, Command},
@@ -17,9 +16,9 @@ use crate::tunnel::{
 };
 
 use super::{
-    grpc,
+    V2rayTransport, grpc,
     tls::{self, Stream},
-    websocket,
+    v2ray_http, websocket,
 };
 
 #[derive(Default, Deserialize)]
@@ -43,6 +42,7 @@ pub(crate) struct VmessOptions {
     alpn: Option<Vec<String>>,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
+    http_opts: v2ray_http::Options,
     udp: bool,
     xudp: bool,
     packet_addr: bool,
@@ -55,6 +55,7 @@ enum Transport {
     Tcp,
     Websocket(websocket::Client),
     Grpc(grpc::Client),
+    Http(v2ray_http::Client),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,8 +77,7 @@ pub(crate) struct Vmess {
     encoding: PacketEncoding,
 }
 
-pub(crate) type VmessStream =
-    vmess::Stream<Either<Stream, Either<Box<websocket::Transport>, Box<GrpcStream>>>>;
+pub(crate) type VmessStream = vmess::Stream<V2rayTransport>;
 
 pub(crate) struct VmessAssociation {
     stream: VmessStream,
@@ -125,7 +125,8 @@ impl Vmess {
                 &options.servername,
                 options.grpc_opts,
             )?),
-            "http" | "h2" | "mekya" | "mkcp" | "kcp" => {
+            "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
+            "h2" | "mekya" | "mkcp" | "kcp" => {
                 return Err(invalid("VMess transport is not yet supported"));
             }
             _ => Transport::Tcp,
@@ -133,7 +134,7 @@ impl Vmess {
         let (host_override, alpn) = match &transport {
             Transport::Websocket(client) => (client.host_override(), Some(["http/1.1".into()])),
             Transport::Grpc(_) => (None, Some(["h2".into()])),
-            Transport::Tcp => (None, None),
+            Transport::Tcp | Transport::Http(_) => (None, None),
         };
         let tls = options
             .tls
@@ -251,8 +252,11 @@ impl Vmess {
                 let mut grpc = client.connect(stream).await?;
                 grpc.write_all(&handshake.request).await?;
                 grpc.flush().await?;
-                Either::Right(Either::Right(Box::new(grpc)))
+                Either::Right(Either::Right(Either::Left(Box::new(grpc))))
             }
+            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Box::new(
+                client.connect(stream, &handshake.request).await?,
+            )))),
         };
         Ok(handshake.bind(stream))
     }

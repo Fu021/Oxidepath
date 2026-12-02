@@ -57,6 +57,7 @@ from remote_provider_cases import (
 from rule_provider_cases import exercise_rule_providers
 from shadowsocks_cases import exercise_shadowsocks
 from udp_cases import exercise_udp
+from v2ray_http_cases import exercise_v2ray_http
 from vless_cases import exercise_vless
 from vless_addons_inbound_cases import exercise_vless_addons_inbound
 from vless_grpc_cases import exercise_vless_grpc
@@ -588,6 +589,7 @@ def exercise(binary, mrs, reference):
     results.update(exercise_tuic(binary, reference, running_service, socks_address))
     results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,

@@ -11,6 +11,7 @@ mod socks5;
 mod tls;
 mod trojan;
 mod tuic;
+mod v2ray_http;
 mod vless;
 mod vmess;
 mod websocket;
@@ -25,6 +26,15 @@ use std::{
 };
 
 use serde::Deserialize;
+use tokio_util::either::Either;
+
+type V2rayTransport = Either<
+    tls::Stream,
+    Either<
+        Box<websocket::Transport>,
+        Either<Box<crate::tunnel::grpc::Stream>, Box<v2ray_http::Stream>>,
+    >,
+>;
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};
