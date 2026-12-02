@@ -14,8 +14,13 @@ on:
   workflow_dispatch:
     inputs:
       baseline_ref:
-        description: Git ref for the unmodified main build
+        description: Git ref for the main or previous-candidate build
         required: false
+      baseline_kind:
+        description: Identify the baseline as main or a previous candidate
+        type: choice
+        options: [main, previous]
+        default: main
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
@@ -38,6 +43,7 @@ jobs:
     env:
       PROFILE: ${{ inputs.profile || (github.ref_name == 'perf/modern-protocols' && 'protocols' || 'x86-stress') }}
       BASELINE_REF: ${{ inputs.baseline_ref }}
+      BASELINE_KIND: ${{ inputs.baseline_kind || 'main' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -94,6 +100,10 @@ jobs:
             features=()
             default_baseline=1f49a872c223fe45cdbb76cb2438582aef36c5d8
           fi
+          if [[ "$BASELINE_KIND" == previous && -z "$BASELINE_REF" ]]; then
+            echo "::error::A previous candidate requires an explicit baseline_ref"
+            exit 1
+          fi
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF:-$default_baseline}^{commit}")
           mkdir -p "$RUNNER_TEMP/oxidepath-main" "$RUNNER_TEMP/anytls-results"
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/oxidepath-main"
@@ -107,11 +117,11 @@ jobs:
           candidate_hash=$(sha256sum "$candidate_target/release/oxidepath" | cut -d ' ' -f1)
           jq --arg baseline "$baseline" --arg candidate "$GITHUB_SHA" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg replica "${{ matrix.replica }}" --arg profile "$PROFILE" \
+            --arg replica "${{ matrix.replica }}" --arg profile "$PROFILE" --arg baseline_kind "$BASELINE_KIND" \
             --arg baseline_hash "$baseline_hash" --arg candidate_hash "$candidate_hash" \
             '{baseline: $baseline, candidate: $candidate, meow: .,
               sha256: {baseline: $baseline_hash, candidate: $candidate_hash},
-              run: $run, attempt: $attempt, replica: $replica, profile: $profile}' \
+              run: $run, attempt: $attempt, replica: $replica, profile: $profile, baseline_kind: $baseline_kind}' \
             benchmarks/meow-lock.json > "$RUNNER_TEMP/anytls-results/build.json"
           if [[ "$baseline_hash" == "$candidate_hash" ]]; then
             echo "::error::Baseline and candidate produced identical binaries"
