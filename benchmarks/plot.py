@@ -1,17 +1,21 @@
-"""从同批 GitHub Actions 报告生成中文三方对比图。"""
+"""从同批 GitHub Actions 报告生成中文对比图。"""
 
 import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 
+from fontTools.ttLib import TTCollection
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from matplotlib.patches import Patch
+
+from bench import summarize
 
 
 BINARIES = ("mihomo", "baseline", "oxidepath")
@@ -66,8 +70,18 @@ FIGURES = {
 }
 COUNTERS = (
     "failed_streams", "failed_connections", "errors", "timeouts",
-    "send_errors", "invalid_replies", "missed_schedule",
+    "send_errors", "invalid_replies", "missed_schedule", "late", "lost",
 )
+ANYTLS_TCP = ("AnyTLS TCP 与会话复用", (
+    ("四流持续下载", "anytls-tcp", "goodput_mbps", "Gbit/s", GBIT, True),
+    ("下载客户端 CPU 开销", "anytls-tcp", "cpu_seconds_per_gib", "CPU 秒/GiB", 1, False),
+    ("下载客户端 CPU", "anytls-tcp", "cpu_cores", "核心", 1, False),
+    ("下载固定服务端 CPU", "anytls-tcp", "server_cpu_cores", "核心", 1, False),
+    ("复用短流成功速率", "anytls-reuse", "connections_per_second", "次/秒", 1, True),
+    ("复用短流客户端 CPU", "anytls-reuse", "cpu_cores", "核心", 1, False),
+    ("复用短流客户端峰值 RSS", "anytls-reuse", "load_rss_peak_kib", "MiB", MIB, False),
+    ("复用短流建连回显 P99", "anytls-reuse", "rtt_p99_ms", "毫秒", 1, False),
+))
 MEOW_METRICS = (
     ("tcp_64m", "tcp-64m", "goodput_mbps"),
     ("tcp_1m", "tcp-1m", "goodput_mbps"),
@@ -82,22 +96,59 @@ MEOW_METRICS = (
 def load_batch(directory):
     lock = json.loads((Path(__file__).resolve().parents[1] / "compat/reference.json").read_text())
     batch = []
-    for path in sorted(directory.glob("performance-*/benchmark.json")):
-        build = json.loads(path.with_name("build.json").read_text())
-        report = json.loads(path.read_text())
+    for build_path in sorted(directory.glob("performance-*/build.json")):
+        build = json.loads(build_path.read_text())
+        expected_suites = {"benchmark.json": "direct"}
+        if "compare_candidate" in build:
+            expected_suites["anytls.json"] = "anytls"
+        reports = {}
+        failures = {}
+        for filename, suite in expected_suites.items():
+            path = build_path.with_name(filename)
+            if not path.exists() or not path.stat().st_size:
+                failures[suite] = {"message": f"Missing or empty {filename}"}
+                continue
+            measured = json.loads(path.read_text())
+            if measured.get("suite", suite) != suite:
+                raise ValueError(f"{path}: unexpected suite")
+            reports[suite] = measured
+            if "failure" in measured:
+                failures[suite] = measured["failure"]
+        if not reports:
+            raise ValueError(f"{build_path.parent}: no readable benchmark reports")
+        report = next(iter(reports.values())).copy()
+        for suite, measured in reports.items():
+            for key in ("binaries", "reference", "parameters"):
+                if report[key] != measured[key]:
+                    raise ValueError(f"{build_path.parent}: mismatched {suite} {key}")
+        report["suite_runs"] = {suite: len(measured["runs"]) for suite, measured in reports.items()}
+        report["runs"] = [run for measured in reports.values() for run in measured["runs"]]
+        report["summary"] = {
+            key: value for measured in reports.values() for key, value in measured["summary"].items()
+        }
+        if "compare_candidate" in build:
+            reuse_runs = [run for run in reports.get("anytls", {}).get("runs", [])
+                          if run["scenario"] == "anytls-reuse"]
+            verified = Counter(run["round"] for run in reuse_runs if run["load"]["reuse"]["verified"])
+            paired_rounds = {index for index, count in verified.items() if count == len(report["binaries"])}
+            report["reuse_summary"] = summarize(run for run in reuse_runs if run["round"] in paired_rounds)
+            report["reuse_paired_rounds"] = len(paired_rounds)
+        if failures:
+            report["suite_failures"] = failures
+            report.setdefault("failure", next(iter(failures.values())))
         architecture = report["environment"]["architecture"]
         reference = report["reference"]
         expected = (lock["version"], lock["commit"], lock["assets"][f"linux-{architecture}"])
         if (reference["version"], reference["commit"], reference["archive"]) != expected:
-            raise ValueError(f"{path}: reference lock mismatch")
+            raise ValueError(f"{build_path.parent}: reference lock mismatch")
         if reference["version"] not in report["binaries"]["mihomo"]["version"].split():
-            raise ValueError(f"{path}: unexpected mihomo version")
-        batch.append((path.parent.name, build, report))
+            raise ValueError(f"{build_path.parent}: unexpected mihomo version")
+        batch.append((build_path.parent.name, build, report))
     if not batch:
         raise ValueError(f"{directory}: no runner reports")
     for name, build, report in batch:
-        for key in ("baseline", "candidate", "run", "attempt"):
-            if build[key] != batch[0][1][key]:
+        for key in ("baseline", "candidate", "run", "attempt", "harness", "compare_candidate"):
+            if build.get(key) != batch[0][1].get(key):
                 raise ValueError(f"{name}: mixed {key}")
         if report["parameters"] != batch[0][2]["parameters"]:
             raise ValueError(f"{name}: mixed benchmark parameters")
@@ -106,7 +157,7 @@ def load_batch(directory):
 
 def audit(batch):
     result = {}
-    for name, _, report in batch:
+    for name, build, report in batch:
         binaries = report["binaries"]
         counts = defaultdict(Counter)
         cells = set()
@@ -120,6 +171,8 @@ def audit(batch):
             for key in COUNTERS:
                 if run["load"].get(key):
                     counters[key] += run["load"][key]
+            if "reuse" in run["load"] and not run["load"]["reuse"]["verified"]:
+                counters["unverified_reuse_rounds"] += 1
             if "latency" in run:
                 incomplete = run["latency"]["requested"] - run["latency"]["completed"]
                 if incomplete:
@@ -127,21 +180,46 @@ def audit(batch):
         result[name] = {
             "runs": len(cells),
             "failure": report.get("failure"),
-            "identical_candidate": binaries["baseline"]["sha256"] == binaries["oxidepath"]["sha256"],
+            "identical_candidate": build.get("compare_candidate", True)
+            and binaries["baseline"]["sha256"] == binaries["oxidepath"]["sha256"],
             "nonzero_counters": {name: totals for name, totals in counts.items() if totals},
         }
+        if "compare_candidate" in build:
+            result[name]["suite_runs"] = report["suite_runs"]
+            result[name]["reuse_paired_rounds"] = report["reuse_paired_rounds"]
+        if "suite_failures" in report:
+            result[name]["suite_failures"] = report["suite_failures"]
     return result
+
+
+def series(build, report):
+    if not build.get("compare_candidate", True):
+        return (
+            ("mihomo", "oxidepath"), (COLORS[0], COLORS[1]),
+            (f"{LABELS[0]} {report['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}"),
+        )
+    return (
+        BINARIES, COLORS,
+        (f"{LABELS[0]} {report['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
+         f"{LABELS[2]} {build['candidate'][:7]}"),
+    )
 
 
 def collect(batch, scenario, key, scale):
     grouped = defaultdict(list)
-    for _, _, report in batch:
+    for _, build, report in batch:
+        binaries, _, _ = series(build, report)
         if scenario is None:
             values = [{field: report["binaries"][name][key] for field in ("median", "min", "max")}
-                      for name in BINARIES]
+                      for name in binaries]
         else:
-            values = [report["summary"].get(f"{scenario}/{name}", {}).get(key) for name in BINARIES]
-            if any(value is None or value["n"] != report["parameters"]["rounds"] for value in values):
+            summary = report["summary"]
+            rounds = report["parameters"]["rounds"]
+            if scenario == "anytls-reuse":
+                summary = report["reuse_summary"]
+                rounds = report["reuse_paired_rounds"]
+            values = [summary.get(f"{scenario}/{name}", {}).get(key) for name in binaries]
+            if any(value is None or value["n"] != rounds for value in values):
                 continue
         grouped[report["environment"]["architecture"]].append(values)
     return {
@@ -176,7 +254,7 @@ def plot_panel(axis, title, unit, higher, groups, font, reference=None):
     for group_index, (_, values, colors) in enumerate(groups):
         first = group_index * 4
         if not values:
-            axis.text(0.04, first + 1, "无完整三方数据", transform=axis.get_yaxis_transform(),
+            axis.text(0.04, first + 1, "无完整同机数据", transform=axis.get_yaxis_transform(),
                       fontproperties=font, color="#536175", va="center")
         for binary_index, ((point, low, high), color) in enumerate(zip(values, colors)):
             row = first + binary_index
@@ -191,13 +269,15 @@ def plot_panel(axis, title, unit, higher, groups, font, reference=None):
 
 def plot_batch(directory, batch, checks, font):
     build = batch[0][1]
+    report = batch[0][2]
+    _, colors, labels = series(build, report)
     identical = sum(check["identical_candidate"] for check in checks.values())
     interrupted = sum(bool(check["failure"]) for check in checks.values())
     notes = []
     if identical:
         notes.append(f"{identical} 台候选与基线二进制相同，Oxidepath 优化对照无效")
     if interrupted:
-        notes.append(f"{interrupted} 台中断，逐项使用完整的三方轮次")
+        notes.append(f"{interrupted} 台有测试中断，逐项使用完整的同机轮次")
     figures = dict(FIGURES)
     if {20_000, 30_000}.issubset(batch[0][2]["parameters"]["udp_rates"]):
         figures["udp-load"] = ("UDP 负载阶梯", tuple(
@@ -210,8 +290,21 @@ def plot_batch(directory, batch, checks, font):
                 ("代理 CPU", "cpu_cores", "核心", False),
             )
         ))
+    if "compare_candidate" in build:
+        figures["anytls-tcp"] = ANYTLS_TCP
+        figures["anytls-udp"] = ("AnyTLS UDP 负载阶梯", tuple(
+            (f"{rate:,} 包档{metric}", f"anytls-udp-{rate}", key, unit, 1, higher)
+            for rate in report["parameters"]["anytls_udp_rates"]
+            for metric, key, unit, higher in (
+                ("实际发流", "offered_mbps", "Mbit/s", True),
+                ("丢包率", "loss_pct", "%", False),
+                ("回显 P95", "rtt_p95_ms", "毫秒", False),
+                ("回显 P99", "rtt_p99_ms", "毫秒", False),
+            )
+        ))
     for filename, (title, metrics) in figures.items():
-        figure, axes = plt.subplots(4, 2, figsize=(12, 13), facecolor="#ffffff")
+        rows = (len(metrics) + 1) // 2
+        figure, axes = plt.subplots(rows, 2, figsize=(12, 3.25 * rows), facecolor="#ffffff")
         figure.subplots_adjust(left=0.11, right=0.97, top=0.865, bottom=0.11, wspace=0.32, hspace=0.65)
         figure.text(0.11, 0.967, title, fontproperties=font, fontsize=24, color="#14243a")
         figure.text(
@@ -220,17 +313,14 @@ def plot_batch(directory, batch, checks, font):
             fontproperties=font, fontsize=11, color="#536175",
         )
         figure.legend(
-            [Patch(facecolor=color) for color in COLORS],
-            [f"{label}  {version}" for label, version in zip(
-                LABELS, (batch[0][2]["reference"]["version"], build["baseline"][:7], build["candidate"][:7]),
-            )],
-            loc="upper left", bbox_to_anchor=(0.10, 0.922), ncol=3, frameon=False,
+            [Patch(facecolor=color) for color in colors], labels,
+            loc="upper left", bbox_to_anchor=(0.10, 0.922), ncol=len(labels), frameon=False,
             prop=FontProperties(fname=font.get_file(), size=11),
         )
         for axis, (name, scenario, key, unit, scale, higher) in zip(axes.flat, metrics):
             values, counts = collect(batch, scenario, key, scale)
             groups = [
-                (f"{label}\n{counts.get(architecture, 0)} 台", values.get(architecture, []), COLORS)
+                (f"{label}\n{counts.get(architecture, 0)} 台", values.get(architecture, []), colors)
                 for architecture, label in ARCHITECTURES.items()
             ]
             plot_panel(axis, name, unit, higher, groups, font)
@@ -258,6 +348,13 @@ def plot_batch(directory, batch, checks, font):
             caption += "\n单位开销只纳入计数达到 20 个 CPU 记账周期的完整组。快照占用受计时精度影响。"
         elif filename == "memory-size":
             caption += "\n进程 RSS/PSS 取自 smaps_rollup，包含进程映射。包体积统一按 MiB 计算。"
+        elif filename == "anytls-tcp":
+            rate = report["parameters"]["anytls_reuse_connections_per_second"]
+            paired = sum(check["reuse_paired_rounds"] for check in checks.values())
+            expected = len(batch) * report["parameters"]["rounds"]
+            caption += f"\n短流目标每秒 {rate} 次，图中使用验证复用的 {paired}/{expected} 个同机对照轮次。"
+        elif filename == "anytls-udp":
+            caption += "\nP95、P99 以收到的有效回包计算。结合实际发流和丢包率判读。"
         figure.text(0.11, 0.06, caption, fontproperties=font, fontsize=10, color="#536175")
         if notes:
             figure.text(0.11, 0.025, "。".join(notes) + "。", fontproperties=font, fontsize=10, color="#a03e22")
@@ -266,8 +363,8 @@ def plot_batch(directory, batch, checks, font):
 
 
 def plot_meow(directory, batch, source, font):
-    build = batch[0][1]
     reference_version = batch[0][2]["reference"]["version"]
+    _, colors, labels = series(batch[0][1], batch[0][2])
     figure, axes = plt.subplots(4, 2, figsize=(12, 14), facecolor="#ffffff")
     figure.subplots_adjust(left=0.14, right=0.97, top=0.865, bottom=0.09, wspace=0.37, hspace=0.55)
     figure.text(0.14, 0.966, "Oxidepath 与 meow-rs 公开基准", fontproperties=font, fontsize=23, color="#14243a")
@@ -277,10 +374,9 @@ def plot_meow(directory, batch, source, font):
         fontproperties=font, fontsize=10, color="#536175",
     )
     figure.legend(
-        [Patch(facecolor=color) for color in (*COLORS, MEOW_COLOR)],
-        [LABELS[0], f"{LABELS[1]} {build['baseline'][:7]}", f"{LABELS[2]} {build['candidate'][:7]}",
-         f"meow-rs README {source['meow_version']}"],
-        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=4, frameon=False,
+        [Patch(facecolor=color) for color in (*colors, MEOW_COLOR)],
+        (*labels, f"meow-rs README {source['meow_version']}"),
+        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(labels) + 1, frameon=False,
         prop=FontProperties(fname=font.get_file(), size=10),
     )
     metrics = {(metric[1], metric[2]): metric for _, panels in FIGURES.values() for metric in panels}
@@ -292,7 +388,7 @@ def plot_meow(directory, batch, source, font):
             points = [point for point, _, _ in values.get(architecture, [])]
             ratios = [100 * point / points[0] for point in points]
             groups.append((f"Linux {label}\n{counts.get(architecture, 0)} 台",
-                           [(ratio, ratio, ratio) for ratio in ratios], COLORS))
+                           [(ratio, ratio, ratio) for ratio in ratios], colors))
         external = source["metrics"][source_key]
         meow = 100 * external["meow"] / external["mihomo"]
         groups.append(("macOS M4 Pro\nREADME", [(100, 100, 100), (meow, meow, meow)],
@@ -326,10 +422,26 @@ def main():
         parser.error("请用 --font 指定支持简体中文的字体文件")
     batch = load_batch(args.directory)
     checks = audit(batch)
-    font = FontProperties(fname=args.font)
-    plot_batch(args.directory, batch, checks, font)
-    if args.meow_reference:
-        plot_meow(args.directory, batch, json.loads(args.meow_reference.read_text()), font)
+    with TemporaryDirectory(prefix="oxidepath-plot-font-") as temporary:
+        font_path = args.font
+        if font_path.suffix.lower() == ".ttc":
+            collection = TTCollection(font_path, lazy=True)
+            try:
+                simplified = next(
+                    (font for font in collection.fonts
+                     if "Noto Sans CJK SC" in (font["name"].getDebugName(1) or "")),
+                    None,
+                )
+                if simplified is None:
+                    parser.error("字体集合中未找到 Noto Sans CJK SC；请用 --font 指定简体中文字体文件")
+                font_path = Path(temporary) / "NotoSansCJKSC-Regular.otf"
+                simplified.save(font_path)
+            finally:
+                collection.close()
+        font = FontProperties(fname=font_path)
+        plot_batch(args.directory, batch, checks, font)
+        if args.meow_reference:
+            plot_meow(args.directory, batch, json.loads(args.meow_reference.read_text()), font)
     print(json.dumps(checks, indent=2, ensure_ascii=False))
 
 

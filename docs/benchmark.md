@@ -4,45 +4,43 @@
 
 ## 当前重点
 
-以原版 mihomo `v1.19.34` 为同机对照。以下结果测试的是合入 Trojan 之前的候选 `bbadba3`，main 基线为 `72c9be4`。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。下文按 x86-64、ARM64 顺序列出各架构的汇总中位数。
+以原版 mihomo `v1.19.34` 为同机对照。[三方复测](../benchmarks/results/actions-46881856361/)中，main 基线为 `7940c0b`，当前版本为已合入 Snell 的 `b576746`，实际构建提交 `e2e930b` 只额外修改基准脚本及工作流。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。以下按 x86-64、ARM64 顺序列出各架构两台机器中位数的中位数。
 
-适配 Trojan UDP 回包后，候选 `7b0fc30` 以 `89e952d` 为基线完成了[四机复测](https://github.com/Fu021/Oxidepath/actions/runs/46711907839)，原始产物可从工作流下载。下列数字对应合入 Trojan 之前的 `bbadba3`。本次合入 Shadowsocks 后的 `main` 尚无独立性能复测。
+1. **AnyTLS 下载是首要优化候选**。当前四流下载为 7.44 / 10.33 Gbit/s，原版为 9.13 / 13.41 Gbit/s，低 19% / 23%；客户端每 GiB 耗费 2.42 / 1.72 CPU 秒，原版为 1.42 / 1.06，高 71% / 62%。需要剖析帧解析、数据复制和流转发，尚未确认瓶颈。
+2. **AnyTLS 短流和 UDP**。在验证会话复用的 20/24 个同机轮中，三方均达到每秒 250 个短流；当前客户端 CPU 为 0.079 / 0.100 核，原版为 0.171 / 0.196 核，峰值 RSS 为 15.4 / 13.0 MiB，原版为 46.1 / 44.6 MiB。1 万包/秒 UDP 档实际发流均为 96 Mbit/s，丢包率中位数均为 0%，当前 P99 为 0.67 / 0.88 毫秒，原版为 1.56 / 1.60 毫秒。单个短流负载不是容量上限测试。
+3. **直连瓶颈待复核**。4 KiB 顺序回显当前为 443 / 443 Mbit/s，原版为 411 / 491 Mbit/s；ARM64 慢约 10%。UDP 4 万包档当前丢包率 14.16% / 2.37%，原版 10.65% / 0.15%，但实际发流分别为 343 / 347 和 317 / 323 Mbit/s，且发生器有漏发；应在相同实际包速率下复测，不能直接归因代理。64 并发建连当前比原版快约 13% / 16%，单位 CPU 开销低约 46% / 43%。
 
-1. **UDP 3 万包档**。三方实际发流相差不到 1%，丢包率中位数均为 0%。候选 CPU 为 0.53 / 0.72 核，比原版低 46% / 34%，比 main 低 6% / 8%。回显 P95 比原版低 39% / 75%。
-2. **UDP 4 万包档**。候选丢包率为 9.09% / 1.26%，main 为 11.29% / 1.79%，原版为 3.41% / 0.05%。实际发流为候选 371 / 352、main 375 / 350、原版 363 / 331 Mbit/s。三方各有漏发，仍需在相同实际包速率下复核丢包和尾延迟。
-3. **4 KiB 顺序回显**。候选 601 / 461 Mbit/s，原版 555 / 496 Mbit/s。x86-64 在不同批次有领先和落后，ARM64 这三轮持续落后约 5%–7%。直接轮询套接字就绪的方案已撤回。
-
-64 并发建连速率比原版高 17%–18%，单位 CPU 开销低 45%–53%。单客户端建连 P99 比原版低 18%–22%，TCP 空闲 RSS 低 77%–80%。包体积继续随报告归档。
-
-[TCP](../benchmarks/results/actions-46708356104/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46708356104/dns-udp.png) · [UDP 负载阶梯](../benchmarks/results/actions-46708356104/udp-load.png) · [CPU](../benchmarks/results/actions-46708356104/cpu.png) · [内存与体积](../benchmarks/results/actions-46708356104/memory-size.png)
+[AnyTLS TCP 与复用](../benchmarks/results/actions-46881856361/anytls-tcp.png) · [AnyTLS UDP](../benchmarks/results/actions-46881856361/anytls-udp.png) · [直连 TCP](../benchmarks/results/actions-46881856361/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46881856361/dns-udp.png) · [CPU](../benchmarks/results/actions-46881856361/cpu.png) · [内存与体积](../benchmarks/results/actions-46881856361/memory-size.png)
 
 ## 复跑
 
-在 Linux x86-64 或 ARM64 上从仓库根目录运行，需要 Python 3.11 以上及 GNU `strip`。固定版参考归档由脚本按 [版本锁定文件](../compat/reference.json) 下载并校验 SHA-256，也可传入 `--reference-archive /path/to/archive.gz`。以下命令在待测提交上运行，与四机 [性能工作流](../.github/workflows/performance.yml) 使用相同负载参数。基线和候选使用独立的 Cargo 构建目录。
+在 Linux x86-64 或 ARM64 上从仓库根目录运行，需要 Python 3.11 以上、GNU `strip` 和 OpenSSL。固定版参考归档由脚本按 [版本锁定文件](../compat/reference.json) 下载并校验 SHA-256，也可传入 `--reference-archive /path/to/archive.gz`。服务器本地构建按开发约定使用 `build-queue`。
 
 ```sh
-mkdir -p .cache/benchmark-89e952d
-git archive 89e952d | tar -x -C .cache/benchmark-89e952d
-cargo +1.89.0 build --release --locked \
-  --manifest-path .cache/benchmark-89e952d/Cargo.toml \
-  --target-dir .cache/benchmark-89e952d/target
-cargo +1.89.0 build --release --locked --target-dir target
-GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
-  --candidate target/release/oxidepath \
-  --baseline .cache/benchmark-89e952d/target/release/oxidepath \
-  --rounds 6 --seconds 2 --warmup 0.5 \
-  --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
-  > .cache/benchmark.json
+mkdir -p .cache/benchmark-7940c0b
+git archive 7940c0b | tar -x -C .cache/benchmark-7940c0b
+"$HOME/.local/bin/build-queue" cargo +1.89.0 build --release --locked \
+  --manifest-path .cache/benchmark-7940c0b/Cargo.toml \
+  --target-dir .cache/benchmark-7940c0b/target
+for suite in direct anytls; do
+  GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
+    --candidate .cache/benchmark-7940c0b/target/release/oxidepath \
+    --suite "$suite" --rounds 6 --seconds 2 --warmup 0.5 \
+    --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
+    > ".cache/benchmark-$suite.json"
+done
 ```
 
-加 `--scenario tcp-4k` 或 `--scenario udp` 可单独复测。六轮覆盖三个代理二进制的全部运行顺序。
+加 `--scenario tcp-4k`、`--scenario anytls-reuse` 等可单独复测对应场景。常规基准为原版和 main 两组，六轮各有三次先跑机会。需要测试不同二进制时，可为 [工作流](../.github/workflows/performance.yml) 开启 `compare_candidate`，或传 `--baseline` 指定单独构建的 main。此时六轮覆盖三组的全部运行顺序。
 
-- **网络**。转发通过回环 SOCKS5 和 `MATCH,DIRECT`。定长 TCP 校验应用层回显数据，4 KiB 场景在单连接内顺序回显 10,000 次。P99 是约 99% 请求能在该时间内完成的延迟。活跃连接快照默认每 100 毫秒查询一次 `/connections`。UDP 同时记录实际发包、漏发、有效吞吐、丢包率和延迟。
+- **直连**。通过回环 SOCKS5 和 `MATCH,DIRECT` 转发，4 KiB 场景在单连接内顺序回显 10,000 次。活跃连接快照每 100 毫秒查询一次 `/connections`。
+- **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
+- **尾延迟**。P95/P99 分别表示 95%/99% 的已完成请求能在该时间内收到响应。UDP 以有效回包的往返时间计算，结合实际发流、丢包率和漏发判读。
 - **资源**。代理 CPU 取进程用户态与内核态时间，报告平均占用核心数和单位工作量开销。内存报告代理进程 RSS/PSS 的采样中位数和峰值。体积记录原始文件、剥离后二进制及其 gzip 大小。
 
 ## 实验记录
 
-四机批次内的 `benchmark.json` 保留参数、环境、二进制哈希、每轮原始值及汇总。`build.json` 记录提交，`audit.json` 记录失败及中断。读图时按各指标标注的优劣方向和轮次范围比较。
+四机批次内的 `benchmark.json` 和 `anytls.json` 保留参数、环境、二进制哈希、每轮原始值及汇总。`build.json` 记录编译和脚本提交，`audit.json` 记录异常计数与中断。细线覆盖各轮的最小值和最大值。meow-rs 的公开对照适用于共有的直连项目。
 
 | 四机批次 | 方案与结果 |
 | --- | --- |
@@ -53,6 +51,8 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 | [TCP 就绪通知](../benchmarks/results/actions-46704135206/) | `f680e5e` 直接轮询就绪状态。四台各完成 252 项，4 KiB 吞吐相对 main 无稳定改善，后续撤回。1 台的三方 DNS 共记录 1,978 次错误，1 台原版并发建连失败 46 次。 |
 | [UDP 缓存与阶梯](../benchmarks/results/actions-46705212500/) | `59ac892` 在 TCP 试验之上复用 UDP 回包缓冲、缓存目的地址，并增加 2 万和 3 万包负载档。四台各完成 300 项，1 台原版并发建连失败 16 次。3 万包档候选的 CPU 比 main 低约 6% / 8%，比原版低约 48% / 32%。4 万包档 ARM64 实际发流在 335–354 Mbit/s。 |
 | [仅 UDP 优化](../benchmarks/results/actions-46708356104/) | `bbadba3` 撤回 TCP 试验后复测，四台各完成 300 项。原版在两台共发生 131 次并发建连失败。[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46708356057) 的 ARM64 首跑遇到回环控制端口占用，重跑通过。 |
+| [AnyTLS 首轮](../benchmarks/results/actions-46880684377/) | `7940c0b` 对比固定版 mihomo。四台各完成 222 项直连、60 项 AnyTLS。22/24 个同机轮通过复用检查，两次异常各观测到一个新连接。原版在一台 x86-64 的并发建连出现 30 次失败。 |
+| [AnyTLS 三方复测](../benchmarks/results/actions-46881856361/) | `e2e930b`（运行时代码等同 `b576746`）对比 `7940c0b` 和原版。四台各完成 300 项直连、90 项 AnyTLS；20/24 个同机轮通过复用检查。原版在两台 ARM64 并发建连合计失败 111 次；复用场景有漏发，详见审计。基准分支[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46880684333) 首次因固定版 Snell UDP 超时失败，重跑两架构通过。 |
 
 早期本机试验的参数和逐轮数据也可直接查看。
 
@@ -67,11 +67,11 @@ GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
 
 定长回显、建连和 DNS 参考 meow-rs 的负载设计。其 README 在 Apple M4 Pro、macOS 27.0.1 上测量 meow-rs `v0.21.2` 和 mihomo `v1.19.31`，12 项发布值取三轮中位数。后续在 Apple M4 上使用修正后的压测端复测，4 KiB 顺序回显比该环境的原版 mihomo 快 16.4%。[上游 README](https://github.com/meow-rs/meow-rs#benchmarks) · [上游复测](https://github.com/meow-rs/meow-rs/blob/main/docs/benchmarks/tcp-throughput-746.md)
 
-归一化图按平台分组，每组以自己的原版 mihomo 为 100。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46708356104/meow-reference.png)
+归一化图按平台分组，每组以自己的原版 mihomo 为 100。两边的宿主、原版版本、建连计时和 DNS 负载均有差异；meow-rs 未提供同口径 AnyTLS 数据。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46881856361/meow-reference.png)
 
-使用 Matplotlib 和简体中文字体复绘当前批次的图表及 meow-rs 对照。
+使用 Matplotlib、fontTools 和简体中文字体复绘当前批次的图表及 meow-rs 对照。默认从 Noto Sans CJK 字体集合中提取简体中文字形；也可用 `--font` 指定独立的简体中文字体文件。
 
 ```sh
-python3 benchmarks/plot.py benchmarks/results/actions-46708356104 \
+python3 benchmarks/plot.py benchmarks/results/actions-46881856361 \
   --meow-reference benchmarks/results/meow-rs-readme.json
 ```
