@@ -1,6 +1,8 @@
 import json
+from queue import Empty
 import select
 import socket
+import ssl
 from socketserver import BaseRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
@@ -101,6 +103,96 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
         results[f"vless-xhttp-config-{name}"] = check_config(binary, json.dumps({"proxies": [node]}))
     results.update(exercise_http1_requests(binary, reference, running_service))
     results.update(exercise_custom_layout(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_download_settings(binary, reference, running_service, check_config, socks_address))
+    return results
+
+
+def exercise_download_settings(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    with (
+        cover_site() as (_, authority, certificate, key), stream_origin() as origin,
+        stream_origin() as ready, udp_socket(timeout=TIMEOUT) as echo,
+        forward_relay(HttpTap) as upload, forward_relay(HttpTap) as download,
+    ):
+        upstream, proxy = available_ports(2, udp=True)
+        upload.upstream = download.upstream = upstream
+        download.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        download.tls_context.load_cert_chain(certificate, key)
+        download.tls_context.set_alpn_protocols(["http/1.1"])
+        upload.inspect = download.inspect = "x-split-test"
+        listener = {
+            "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
+            "users": [{"uuid": UUID}], "allow-insecure": True,
+            "xhttp-config": {"mode": "auto", "path": PATH, "x-padding-bytes": "32"},
+        }
+        server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+        node = {
+            "name": "Relay", "type": "vless", "server": LOOPBACK,
+            "port": upload.server_address[1], "uuid": UUID, "network": "xhttp",
+            "udp": True, "alpn": ["http/1.1"],
+        }
+        client = {"mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
+        options = {
+            "path": PATH, "host": "upload.test", "x-padding-bytes": "32",
+            "headers": {"X-Split-Test": "up"}, "sc-min-posts-interval-ms": "1",
+            "download-settings": {
+                "port": download.server_address[1], "tls": True, "servername": COVER_NAME,
+                "host": "download.test", "headers": {"X-Split-Test": "down"},
+            },
+        }
+        trust = {"SSL_CERT_FILE": str(authority)}
+        with running_service(reference, json.dumps(server), upstream):
+            for mode in ("auto", "stream-up", "packet-up"):
+                config = client | {"proxies": [node | {"xhttp-opts": options | {"mode": mode}}]}
+                prefix = f"vless-xhttp-download-{mode}"
+                with running_service(binary, json.dumps(config), proxy, environment=trust):
+                    wait_for_stream(proxy, ready)
+                    results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET, origin, b"split XHTTP")
+                    up = upload.requests.get(timeout=TIMEOUT)
+                    down = download.requests.get(timeout=TIMEOUT)
+                    results[f"{prefix}-wires"] = [
+                        [record[name] for name in ("method", "host", "header", "tls")]
+                        for record in (up, down)
+                    ]
+                    with udp_socket() as sender:
+                        target = socks_address(*echo.getsockname())
+                        round_trip(sender, proxy, echo, target, target)
+                    results[f"{prefix}-udp"] = True
+                for relay in (upload, download):
+                    try:
+                        while True:
+                            relay.requests.get_nowait()
+                    except Empty:
+                        pass
+            for label, upload_options, download_options in (
+                ("h2-up", {"port": upstream, "alpn": ["h2"]}, {"alpn": ["http/1.1"]}),
+                ("h2-down", {}, {"port": upstream, "alpn": ["h2"], "tls": False}),
+            ):
+                override = options["download-settings"] | download_options
+                settings = options | {"mode": "stream-up", "download-settings": override}
+                selected = node | upload_options | {"xhttp-opts": settings}
+                config = client | {"proxies": [selected]}
+                prefix = f"vless-xhttp-download-{label}"
+                with running_service(binary, json.dumps(config), proxy, environment=trust):
+                    wait_for_stream(proxy, ready)
+                    results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET, origin, b"mixed HTTP XHTTP")
+                    with udp_socket() as sender:
+                        target = socks_address(*echo.getsockname())
+                        round_trip(sender, proxy, echo, target, target)
+                    results[f"{prefix}-udp"] = True
+            for label, settings in (
+                ("wrong-sni", {"servername": "wrong.invalid"}),
+                ("wrong-path", {"path": "/wrong-xhttp-path"}),
+            ):
+                override = options["download-settings"] | settings
+                config = client | {"proxies": [
+                    node | {"xhttp-opts": options | {"mode": "stream-up", "download-settings": override}},
+                ]}
+                with running_service(binary, json.dumps(config), proxy, environment=trust):
+                    wait_for_stream(proxy, ready)
+                    results[f"vless-xhttp-download-{label}"] = rejected(proxy, TARGET, origin)
+        config = client | {"proxies": [node | {"xhttp-opts": options | {"mode": "stream-one"}}]}
+        results["vless-xhttp-download-stream-one-config"] = check_config(binary, json.dumps(config))
     return results
 
 
@@ -195,6 +287,8 @@ class HttpTap(BaseRequestHandler):
     def handle(self):
         self.request.settimeout(TIMEOUT)
         try:
+            if context := getattr(self.server, "tls_context", None):
+                self.request = context.wrap_socket(self.request, server_side=True)
             with socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT) as upstream:
                 data = bytearray()
                 while b"\r\n\r\n" not in data:
@@ -211,7 +305,7 @@ class HttpTap(BaseRequestHandler):
                 suffix = path.removeprefix(PATH + "/")
                 fields = suffix.strip("/").split("/") if suffix else []
                 padding = parse_qs(urlsplit(headers.get("referer", "")).query).get("x_padding", [""])[0]
-                self.server.requests.put({
+                record = {
                     "method": method, "version": version, "host": headers["host"],
                     "path-template": ["session", *fields[1:]] if fields else [],
                     "content-type": headers.get("content-type"),
@@ -219,7 +313,10 @@ class HttpTap(BaseRequestHandler):
                         "length" if "content-length" in headers else None
                     ),
                     "padding-length": len(padding),
-                })
+                }
+                if name := getattr(self.server, "inspect", None):
+                    record.update(header=headers.get(name), tls=bool(context))
+                self.server.requests.put(record)
                 upstream.sendall(data)
                 peers = {self.request: upstream, upstream: self.request}
                 while peers:
@@ -234,6 +331,9 @@ class HttpTap(BaseRequestHandler):
                             peers.pop(source).shutdown(socket.SHUT_WR)
         except OSError:
             return
+        finally:
+            if isinstance(self.request, ssl.SSLSocket):
+                self.request.close()
 
 
 def exercise_http1_requests(binary, reference, running_service):

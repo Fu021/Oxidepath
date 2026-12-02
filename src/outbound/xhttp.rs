@@ -30,7 +30,13 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use super::{tls, v2ray_http::escape_path};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{Target, dial_endpoint},
+};
+
+use super::{reality, tls, v2ray_http::escape_path};
 use layout::{Fields, Layout, LayoutOptions};
 
 const BUFFER_SIZE: usize = 16 * 1024;
@@ -46,8 +52,36 @@ pub(super) struct Options {
     uplink_http_method: String,
     sc_max_each_post_bytes: RangeOption,
     sc_min_posts_interval_ms: RangeOption,
+    pub download_settings: Option<DownloadSettings>,
     #[serde(flatten)]
     layout: LayoutOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct DownloadSettings {
+    path: Option<String>,
+    host: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub tls: Option<bool>,
+    pub alpn: Option<Vec<String>>,
+    pub ech_opts: Option<tls::EchOptions>,
+    pub reality_opts: Option<reality::Options>,
+    pub skip_cert_verify: Option<bool>,
+    pub name_cert_verify: Option<String>,
+    pub fingerprint: Option<String>,
+    pub certificate: Option<String>,
+    pub private_key: Option<String>,
+    pub servername: Option<String>,
+    pub client_fingerprint: Option<String>,
+}
+
+pub(super) struct DownloadEndpoint {
+    pub target: Target,
+    pub servername: String,
+    pub tls: Option<tls::TransportClient>,
 }
 
 #[derive(Deserialize)]
@@ -92,15 +126,22 @@ pub(super) struct Client {
     requests: Arc<Requests>,
     max_post_bytes: RangeInclusive<usize>,
     post_interval_ms: RangeInclusive<usize>,
+    download: Option<Box<Download>>,
 }
 
+struct Download {
+    endpoint: DownloadEndpoint,
+    requests: Requests,
+}
+
+#[derive(Clone)]
 struct Requests {
     host: Authority,
     path: String,
     method: Method,
     headers: HeaderMap,
     no_grpc_header: bool,
-    layout: Layout,
+    layout: Arc<Layout>,
     http1: bool,
 }
 
@@ -120,67 +161,55 @@ impl Client {
         default_host: &str,
         alpn: Option<&[String]>,
         reality: bool,
+        download: Option<DownloadEndpoint>,
     ) -> io::Result<Self> {
         let mode = match options.mode.as_str() {
+            "" | "auto" if reality && download.is_some() => Mode::StreamUp,
             "" | "auto" if reality => Mode::StreamOne,
             "" | "auto" | "packet-up" => Mode::PacketUp,
             "stream-one" => Mode::StreamOne,
             "stream-up" => Mode::StreamUp,
             _ => return Err(invalid("invalid XHTTP mode")),
         };
-        let http1 = matches!(alpn, Some([protocol]) if protocol == "http/1.1");
-        if matches!(alpn, Some([protocol]) if protocol == "h3") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "XHTTP over HTTP/3 is not supported",
+        if matches!(mode, Mode::StreamOne) && download.is_some() {
+            return Err(invalid(
+                "XHTTP stream-one cannot be used with download-settings",
             ));
         }
-        let host = if options.host.is_empty() {
-            if default_host.parse::<Ipv6Addr>().is_ok() {
-                format!("[{default_host}]")
-            } else {
-                default_host.to_owned()
-            }
-        } else {
-            options.host
-        };
-        let host = host.parse::<Authority>().map_err(io::Error::other)?;
-        let layout = Layout::new(options.layout)?;
-        let mut path = options.path;
-        if !path.starts_with('/') {
-            path.insert(0, '/');
-        }
-        if layout.uses_path() && !path.ends_with('/') {
-            path.push('/');
-        }
+        let http1 = protocol(alpn)? == "http/1.1";
+        let host = authority(&options.host, default_host)?;
+        let layout = Arc::new(Layout::new(options.layout)?);
+        let path = normalize_path(options.path, &layout);
         let method = if options.uplink_http_method.is_empty() {
             Method::POST
         } else {
             Method::from_bytes(options.uplink_http_method.as_bytes()).map_err(io::Error::other)?
         };
-        let mut headers = HeaderMap::new();
-        for (name, value) in options.headers {
-            headers.insert(
-                HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?,
-                HeaderValue::from_str(&value).map_err(io::Error::other)?,
-            );
-        }
-        for name in [
-            header::HOST,
-            header::CONTENT_LENGTH,
-            header::TRANSFER_ENCODING,
-        ] {
-            headers.remove(name);
-        }
         let requests = Arc::new(Requests {
             host,
             path,
             method,
-            headers,
+            headers: request_headers(options.headers)?,
             no_grpc_header: options.no_grpc_header,
             layout,
             http1,
         });
+        let download = match (download, options.download_settings) {
+            (Some(endpoint), Some(settings)) => {
+                let mut requests = (*requests).clone();
+                let host = settings.host.as_deref().unwrap_or(&options.host);
+                requests.host = authority(host, &endpoint.servername)?;
+                if let Some(path) = settings.path {
+                    requests.path = normalize_path(path, &requests.layout);
+                }
+                if let Some(headers) = settings.headers {
+                    requests.headers = request_headers(headers)?;
+                }
+                requests.http1 = protocol(settings.alpn.as_deref().or(alpn))? == "http/1.1";
+                Some(Box::new(Download { endpoint, requests }))
+            }
+            _ => None,
+        };
         let max_post_bytes = positive_range(
             options.sc_max_each_post_bytes,
             1_000_000,
@@ -196,6 +225,7 @@ impl Client {
             requests,
             max_post_bytes,
             post_interval_ms,
+            download,
         })
     }
 
@@ -208,15 +238,29 @@ impl Client {
     }
 
     pub fn requires_upload_socket(&self) -> bool {
-        self.requests.http1 && !matches!(self.mode, Mode::StreamOne)
+        self.download.is_none() && self.requests.http1 && !matches!(self.mode, Mode::StreamOne)
     }
 
     pub async fn connect(
         &self,
         socket: tls::Stream,
         upload_socket: Option<tls::Stream>,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<Stream> {
-        let mut download = handshake(socket, self.requests.http1).await?;
+        let (requests, socket, upload_socket) = match &self.download {
+            Some(download) => {
+                let endpoint = &download.endpoint;
+                let incoming = dial_endpoint(&endpoint.target, config, resolver).await?;
+                let incoming = match &endpoint.tls {
+                    Some(tls) => tls.connect(incoming, config, resolver).await?,
+                    None => tls::Stream::Left(incoming),
+                };
+                (&download.requests, incoming, Some(socket))
+            }
+            None => (self.requests.as_ref(), socket, upload_socket),
+        };
+        let mut download = handshake(socket, requests.http1).await?;
         let (writer, input) = duplex(BUFFER_SIZE);
         let (response, upload) = match self.mode {
             Mode::StreamOne => {
@@ -227,14 +271,14 @@ impl Client {
             }
             mode => {
                 let mut upload = match upload_socket {
-                    Some(socket) => handshake(socket, true).await?,
+                    Some(socket) => handshake(socket, self.requests.http1).await?,
                     None => match &download {
                         Either::Right(client) => Either::Right(client.clone()),
                         Either::Left(_) => unreachable!(),
                     },
                 };
                 let session = self.requests.layout.session_id()?;
-                let request = self.requests.make(&session, RequestKind::Download)?;
+                let request = requests.make(&session, RequestKind::Download)?;
                 let response = send(&mut download, request, true).await?;
                 let upload = match mode {
                     Mode::StreamUp => {
@@ -267,6 +311,52 @@ impl Client {
             upload,
         })
     }
+}
+
+pub(super) fn protocol(alpn: Option<&[String]>) -> io::Result<&'static str> {
+    match alpn {
+        Some([protocol]) if protocol == "http/1.1" => Ok("http/1.1"),
+        Some([protocol]) if protocol == "h3" => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "XHTTP over HTTP/3 is not supported",
+        )),
+        _ => Ok("h2"),
+    }
+}
+
+fn authority(host: &str, fallback: &str) -> io::Result<Authority> {
+    if host.is_empty() && fallback.parse::<Ipv6Addr>().is_ok() {
+        return format!("[{fallback}]").parse().map_err(io::Error::other);
+    }
+    let host = if host.is_empty() { fallback } else { host };
+    host.parse().map_err(io::Error::other)
+}
+
+fn normalize_path(mut path: String, layout: &Layout) -> String {
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    if layout.uses_path() && !path.ends_with('/') {
+        path.push('/');
+    }
+    path
+}
+
+fn request_headers(values: BTreeMap<String, String>) -> io::Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in values {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
+        if !matches!(
+            name,
+            header::HOST | header::CONTENT_LENGTH | header::TRANSFER_ENCODING
+        ) {
+            headers.insert(
+                name,
+                HeaderValue::from_str(&value).map_err(io::Error::other)?,
+            );
+        }
+    }
+    Ok(headers)
 }
 
 impl Requests {

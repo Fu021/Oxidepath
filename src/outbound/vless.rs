@@ -124,6 +124,16 @@ impl Vless {
         } else {
             &options.servername
         };
+        let download = if options.network == "xhttp" {
+            options
+                .xhttp_opts
+                .as_ref()
+                .and_then(|options| options.download_settings.as_ref())
+                .map(|settings| options.xhttp_download(settings, directory))
+                .transpose()?
+        } else {
+            None
+        };
         let transport = match options.network.as_str() {
             "ws" => Transport::WebSocket(websocket::Client::new(
                 &options.server,
@@ -143,6 +153,7 @@ impl Vless {
                 xhttp_host,
                 options.alpn.as_deref(),
                 options.reality_opts.enabled(),
+                download,
             )?),
             _ => Transport::Tcp,
         };
@@ -329,7 +340,7 @@ impl Vless {
                 } else {
                     None
                 };
-                let mut stream = client.connect(stream, upload).await?;
+                let mut stream = client.connect(stream, upload, config, resolver).await?;
                 stream.write_all(&header).await?;
                 return Ok(Either::Left(UnpaddedStream {
                     stream: Either::Right(Box::new(stream)),
@@ -341,6 +352,74 @@ impl Vless {
             stream: Either::Left(stream),
             response: ResponseHeader::default(),
         }))
+    }
+}
+
+impl VlessOptions {
+    fn xhttp_download(
+        &self,
+        settings: &xhttp::DownloadSettings,
+        directory: &Path,
+    ) -> io::Result<xhttp::DownloadEndpoint> {
+        let server = settings.server.as_deref().unwrap_or(&self.server);
+        let port = settings.port.unwrap_or(self.port);
+        let servername = settings.servername.as_deref().unwrap_or(&self.servername);
+        let servername = if servername.is_empty() {
+            server
+        } else {
+            servername
+        };
+        let use_tls = settings.tls.unwrap_or(self.tls);
+        let ech = settings
+            .ech_opts
+            .as_ref()
+            .unwrap_or(&self.ech_opts)
+            .parse(servername)?;
+        let reality = settings
+            .reality_opts
+            .as_ref()
+            .unwrap_or(&self.reality_opts)
+            .client(
+                servername,
+                settings
+                    .client_fingerprint
+                    .as_deref()
+                    .unwrap_or(&self.client_fingerprint),
+                use_tls,
+                "xhttp",
+            )?;
+        let alpn = [xhttp::protocol(settings.alpn.as_deref().or(self.alpn.as_deref()))?.to_owned()];
+        let tls = use_tls
+            .then(|| {
+                tls::TransportClient::new(
+                    servername,
+                    directory,
+                    tls::Options {
+                        skip_cert_verify: settings
+                            .skip_cert_verify
+                            .unwrap_or(self.skip_cert_verify),
+                        name_cert_verify: settings
+                            .name_cert_verify
+                            .as_deref()
+                            .unwrap_or(&self.name_cert_verify),
+                        fingerprint: settings.fingerprint.as_deref().unwrap_or(&self.fingerprint),
+                        certificate: settings.certificate.as_deref().unwrap_or(&self.certificate),
+                        private_key: settings.private_key.as_deref().unwrap_or(&self.private_key),
+                        alpn: Some(&alpn),
+                    },
+                    ech,
+                    reality,
+                )
+            })
+            .transpose()?;
+        Ok(xhttp::DownloadEndpoint {
+            target: Target {
+                host: server.into(),
+                port,
+            },
+            servername: servername.into(),
+            tls,
+        })
     }
 }
 

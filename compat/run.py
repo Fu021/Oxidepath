@@ -242,10 +242,11 @@ def running_process(binary, contents, ready_port, files=None, environment=None, 
 
 
 @contextmanager
-def running_proxy(binary, rules, listener, extra=""):
-    with socket.socket() as reservation:
-        reservation.bind((LOOPBACK, 0))
-        port = reservation.getsockname()[1]
+def running_proxy(binary, rules, listener, extra="", *, port=None):
+    if port is None:
+        with socket.socket() as reservation:
+            reservation.bind((LOOPBACK, 0))
+            port = reservation.getsockname()[1]
     contents = f"{CONFIG}{listener}: {port}\n{extra}rules:\n" + "".join(
         f"  - {rule}\n" for rule in rules
     )

@@ -386,7 +386,9 @@ XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host
 
 `xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。可启用 `x-padding-obfs-mode`，用 `x-padding-placement` 将填充放在 `header`、`queryInHeader`、`query` 或 `cookie`，并设置对应的 `x-padding-key`、`x-padding-header` 和 `x-padding-method`。会话 ID 和上行序号可通过 `session-placement`、`seq-placement` 设置在路径、请求头、查询参数或 Cookie；分包上行数据可使用 `uplink-data-placement` 放在请求体、请求头或 Cookie。`session-table` 和 `session-length` 控制会话 ID 字符表和长度。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。
 
-HTTP/3、分离下载端点和跨会话 HTTP 连接复用仍待实现。
+当上行和下行通过不同端点时，可在 `xhttp-opts.download-settings` 覆盖 `server`、`port`、`tls`、`alpn`、`servername`、`host`、`path`、`headers` 及证书和握手选项。缺省值继承上行配置。显式 `stream-one` 不能配置独立下载端点。节点在 Reality 下使用 `auto` 时，设置独立下载端点会选择 `stream-up`。
+
+HTTP/3 和跨会话 HTTP 连接复用仍待实现。
 
 ## 选择出站代理
 

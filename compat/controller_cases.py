@@ -32,11 +32,13 @@ def request(port, path, method="GET", headers=None, value=None):
 
 @contextmanager
 def controller_proxy(binary, rules, running_proxy, secret=SECRET):
-    with socket.socket() as reservation:
-        reservation.bind((LOOPBACK, 0))
-        port = reservation.getsockname()[1]
+    with socket.socket() as controller_reservation, socket.socket() as proxy_reservation:
+        controller_reservation.bind((LOOPBACK, 0))
+        proxy_reservation.bind((LOOPBACK, 0))
+        port = controller_reservation.getsockname()[1]
+        proxy_port = proxy_reservation.getsockname()[1]
     extra = f"external-controller: '{LOOPBACK}:{port}'\nsecret: {json.dumps(secret)}\n"
-    with running_proxy(binary, rules, "mixed-port", extra) as proxy:
+    with running_proxy(binary, rules, "mixed-port", extra, port=proxy_port) as proxy:
         deadline = time.monotonic() + TIMEOUT
         while True:
             try:
