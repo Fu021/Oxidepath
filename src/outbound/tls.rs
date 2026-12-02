@@ -233,7 +233,7 @@ fn matches_fingerprint(certificate: &CertificateDer<'_>, expected: &[u8; 32]) ->
     digest(&SHA256, certificate.as_ref()).as_ref() == expected
 }
 
-fn material<'a>(directory: &Path, value: &'a str) -> io::Result<Cow<'a, [u8]>> {
+pub(crate) fn material<'a>(directory: &Path, value: &'a str) -> io::Result<Cow<'a, [u8]>> {
     if value.contains("-----BEGIN ") {
         return Ok(Cow::Borrowed(value.as_bytes()));
     }

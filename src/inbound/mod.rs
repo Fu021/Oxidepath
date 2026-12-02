@@ -26,6 +26,7 @@ mod http;
 pub(crate) mod named;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
+mod vless;
 
 use self::{
     access::{Access, Credentials},
@@ -40,6 +41,7 @@ pub enum Protocol {
     HttpConnect,
     Socks5,
     Mixed,
+    Vless,
 }
 
 impl Protocol {
@@ -52,6 +54,7 @@ impl Protocol {
             Self::HttpConnect => "DEFAULT-HTTP",
             Self::Socks5 => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
+            Self::Vless => "DEFAULT-VLESS",
         }
     }
 
@@ -143,7 +146,9 @@ impl Listener {
     }
 
     fn allows(&self, access: &Access, source: IpAddr) -> bool {
-        self.users().is_some() || access.lan.allows(source)
+        matches!(self, Self::Named(listener) if listener.vless.is_some())
+            || self.users().is_some()
+            || access.lan.allows(source)
     }
 
     fn credentials<'a>(&'a self, access: &'a Access, source: IpAddr) -> Option<&'a Credentials> {

@@ -30,6 +30,7 @@ use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
+pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{Stream, connect_origin};
 pub(crate) use trojan::TrojanAssociation;
 use trojan::{Trojan, TrojanOptions};

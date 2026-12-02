@@ -52,6 +52,7 @@ from rule_provider_cases import exercise_rule_providers
 from shadowsocks_cases import exercise_shadowsocks
 from udp_cases import exercise_udp
 from vless_cases import exercise_vless
+from vless_inbound_cases import exercise_vless_inbound
 from vless_websocket_cases import exercise_vless_websocket
 
 
@@ -569,6 +570,7 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
+    results.update(exercise_vless_inbound(binary, reference, running_service, echo_origin, PAYLOAD))
     results.update(exercise_proxy_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, check_config,

@@ -19,7 +19,8 @@ Oxidepath/
 │   │   ├── http.rs              HTTP 正向代理、CONNECT 和协议升级
 │   │   ├── named.rs             命名监听器配置、端口与认证
 │   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
-│   │   └── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
+│   │   ├── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
+│   │   └── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
 │   ├── outbound/
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
@@ -37,7 +38,8 @@ Oxidepath/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
-│   │   └── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
+│   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
+│   │   └── vless.rs             VLESS UUID 映射和目标地址解析
 │   ├── rules/
 │   │   ├── mod.rs               规则解析、匹配和命中统计
 │   │   ├── logical.rs           逻辑条件的解析、短路求值与描述
@@ -75,6 +77,7 @@ Oxidepath/
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
+│   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
@@ -94,6 +97,7 @@ Oxidepath/
 | `config/`、`hub/executor/` | 解析配置并将配置应用到服务 | `config.rs`、`runtime.rs` |
 | `listener/http/`、`listener/socks/`、`listener/mixed/` | 接受连接并协商入站协议 | `inbound/` |
 | `listener/inbound/` | 按名称配置监听地址、端口和单独的接入设置 | `inbound/named.rs` |
+| `listener/sing_vless/` | VLESS 入站握手与认证 | `inbound/vless.rs` |
 | `tunnel/`、`tunnel/statistic/` | 准备目标、执行路由和记录活跃连接 | `tunnel/` |
 | `rules/`、`rules/provider/` | 匹配规则并加载、更新规则集 | `rules/`、`rules/provider/` |
 | `dns/`、`component/resolver/`、`component/fakeip/` | 解析、缓存和地址映射 | `dns/` |

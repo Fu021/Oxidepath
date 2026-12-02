@@ -207,6 +207,11 @@ async fn handle(
         inbound: stream.local_addr()?,
         listener,
     };
+    if let Listener::Named(listener) = &peer.listener
+        && let Some(server) = &listener.vless
+    {
+        return server.serve(stream, &peer, &snapshot, &manager).await;
+    }
     let mut client = BufReader::new(stream);
     if protocol == Protocol::HttpConnect {
         return http::serve(client, peer, snapshot, manager).await;

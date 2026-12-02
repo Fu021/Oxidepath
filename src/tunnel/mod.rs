@@ -1,6 +1,7 @@
 pub(crate) mod http;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
+pub(crate) mod vless;
 
 use std::{
     io,

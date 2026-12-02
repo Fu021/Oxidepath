@@ -169,7 +169,7 @@ impl Config {
         };
         Ok(Self {
             listeners,
-            named_listeners: NamedListener::parse_all(raw.listeners)?,
+            named_listeners: NamedListener::parse_all(raw.listeners, directory)?,
             inbound,
             hosts: Hosts::parse(raw.hosts)?,
             dns: raw.dns.parse(ipv6, &rule_providers)?,

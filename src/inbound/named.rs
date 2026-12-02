@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
     sync::Arc,
 };
 
 use serde::Deserialize;
 
-use super::{Binding, Protocol, access::Credentials};
+use super::{Binding, Protocol, access::Credentials, vless};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -14,6 +15,7 @@ enum Kind {
     Http,
     Socks,
     Mixed,
+    Vless,
 }
 
 #[derive(Deserialize)]
@@ -24,14 +26,23 @@ enum Ports {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct User {
-    username: String,
-    password: String,
+#[serde(untagged, deny_unknown_fields)]
+enum User {
+    Password {
+        username: String,
+        password: String,
+    },
+    Vless {
+        #[serde(default)]
+        username: String,
+        uuid: String,
+        #[serde(default)]
+        flow: String,
+    },
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct RawListener {
     #[serde(default)]
     name: String,
@@ -41,6 +52,9 @@ pub(crate) struct RawListener {
     port: Option<Ports>,
     udp: Option<bool>,
     users: Option<Vec<User>>,
+    allow_insecure: Option<bool>,
+    certificate: Option<String>,
+    private_key: Option<String>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -50,6 +64,7 @@ pub(crate) struct RawListener {
 pub(crate) struct NamedListener {
     pub name: Arc<str>,
     pub users: Option<Credentials>,
+    pub(super) vless: Option<vless::Server>,
     pub proxy: String,
     pub rule: String,
     addresses: Vec<SocketAddr>,
@@ -58,11 +73,14 @@ pub(crate) struct NamedListener {
 }
 
 impl NamedListener {
-    pub fn parse_all(listeners: Vec<RawListener>) -> Result<HashMap<Arc<str>, Arc<Self>>, String> {
+    pub fn parse_all(
+        listeners: Vec<RawListener>,
+        directory: &Path,
+    ) -> Result<HashMap<Arc<str>, Arc<Self>>, String> {
         let mut named = HashMap::new();
         for (index, raw) in listeners.into_iter().enumerate() {
-            let listener =
-                Self::parse(raw).map_err(|error| format!("listener {index}: {error}"))?;
+            let listener = Self::parse(raw, directory)
+                .map_err(|error| format!("listener {index}: {error}"))?;
             let name = Arc::clone(&listener.name);
             if named.insert(name.clone(), Arc::new(listener)).is_some() {
                 return Err(format!("listener {name:?} is the duplicate name"));
@@ -71,7 +89,7 @@ impl NamedListener {
         Ok(named)
     }
 
-    fn parse(raw: RawListener) -> Result<Self, String> {
+    fn parse(raw: RawListener, directory: &Path) -> Result<Self, String> {
         let address = match raw.listen.as_deref().filter(|listen| !listen.is_empty()) {
             Some(listen) => listen
                 .parse::<IpAddr>()
@@ -87,14 +105,60 @@ impl NamedListener {
             Kind::Http => Protocol::HttpConnect,
             Kind::Socks => Protocol::Socks5,
             Kind::Mixed => Protocol::Mixed,
+            Kind::Vless => Protocol::Vless,
+        };
+        let (users, vless) = if protocol == Protocol::Vless {
+            let users = raw
+                .users
+                .unwrap_or_default()
+                .into_iter()
+                .map(|user| match user {
+                    User::Vless {
+                        username,
+                        uuid,
+                        flow,
+                    } if flow.is_empty() => Ok((uuid, username)),
+                    User::Vless { .. } => Err("VLESS inbound flow is not yet supported"),
+                    User::Password { .. } => Err("VLESS listener users require a UUID"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let server = vless::Server::new(
+                users,
+                directory,
+                raw.certificate.as_deref().unwrap_or_default(),
+                raw.private_key.as_deref().unwrap_or_default(),
+                raw.allow_insecure.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(server))
+        } else {
+            if raw.allow_insecure.is_some()
+                || raw.certificate.is_some()
+                || raw.private_key.is_some()
+            {
+                return Err("listener TLS options require a VLESS listener".into());
+            }
+            let users = raw
+                .users
+                .map(|users| {
+                    users
+                        .into_iter()
+                        .map(|user| match user {
+                            User::Password { username, password } => Ok((username, password)),
+                            User::Vless { .. } => {
+                                Err("HTTP and SOCKS listener users require a password")
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?
+                .map(Credentials::from_pairs);
+            (users, None)
         };
         Ok(Self {
             name: raw.name.into(),
-            users: raw.users.map(|users| {
-                Credentials::from_pairs(
-                    users.into_iter().map(|user| (user.username, user.password)),
-                )
-            }),
+            users,
+            vless,
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: ports

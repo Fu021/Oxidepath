@@ -6,7 +6,6 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use aws_lc_rs::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -14,7 +13,7 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, statistics::make_id};
+use crate::tunnel::{Target, statistics::make_id, vless::parse_uuid};
 
 use super::{
     tls::{self, Stream},
@@ -467,39 +466,6 @@ fn decode_xudp_address(packet: &[u8]) -> io::Result<SocketAddr> {
         _ => return Err(invalid("invalid XUDP address")),
     };
     Ok(SocketAddr::new(ip.to_canonical(), port))
-}
-
-fn parse_uuid(text: &str) -> [u8; 16] {
-    let original = text;
-    let text = text
-        .strip_prefix('{')
-        .and_then(|text| text.strip_suffix('}'))
-        .or_else(|| text.strip_prefix("urn:uuid:"))
-        .unwrap_or(text);
-    let compact = if text.len() == 36
-        && [8, 13, 18, 23]
-            .into_iter()
-            .all(|index| text.as_bytes()[index] == b'-')
-    {
-        text.replace('-', "")
-    } else {
-        text.to_owned()
-    };
-    if compact.len() == 32 && compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut uuid = [0; 16];
-        for (index, byte) in uuid.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).unwrap();
-        }
-        return uuid;
-    }
-    let mut digest = DigestContext::new(&SHA1_FOR_LEGACY_USE_ONLY);
-    digest.update(&[0; 16]);
-    digest.update(original.as_bytes());
-    let result = digest.finish();
-    let mut uuid: [u8; 16] = result.as_ref()[..16].try_into().unwrap();
-    uuid[6] = (uuid[6] & 0x0f) | 0x50;
-    uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    uuid
 }
 
 fn invalid(message: &str) -> io::Error {

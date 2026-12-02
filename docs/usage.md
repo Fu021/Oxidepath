@@ -79,6 +79,28 @@ rules:
 
 省略 `users` 时，命名监听器继承全局 TCP 凭据、来源限制和免认证网段。设置 `users` 后使用该监听器自己的 TCP 接入设置，条目包含 `username` 和 `password`，空列表允许匿名访问。通过 `PUT /configs` 即可重载命名监听器。
 
+## 配置 VLESS 入站
+
+```yaml
+listeners:
+  - name: vless-server
+    type: vless
+    listen: 127.0.0.1
+    port: 10817
+    users:
+      - username: example
+        uuid: 20c69ac0-c42a-405d-b78e-4733c4341950
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-NAME,vless-server,DIRECT
+  - MATCH,REJECT
+```
+
+`certificate` 和 `private-key` 支持配置目录内的路径或内联 PEM。需要在回环测试中使用明文 TCP 时，去掉两项证书配置并设置 `allow-insecure: true`。部署时为每个用户配置自己的 UUID。
+
+当前入站支持基础 VLESS TCP，包括 TLS 和明文传输。UDP、WebSocket、Vision 和 Reality 入站仍待实现。
+
 ## 配置 SOCKS5 出站
 
 ```yaml
