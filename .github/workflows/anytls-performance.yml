@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, vless-base]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, vless-base]
         default: full
 
 permissions:
@@ -240,16 +240,20 @@ jobs:
             --tcp-streams 64 --anytls-seconds 1 --debug-anytls-logs \
             > "$RUNNER_TEMP/anytls-results/anytls-diagnose-64.json"
       - name: Compare AnyTLS receive buffer throughput and stress
-        if: env.PROFILE == 'anytls-receive'
+        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress'
         run: |
           status=0
+          stream_counts=(64)
+          if [[ "$PROFILE" == anytls-receive ]]; then
+            stream_counts=(1 4 8 64)
+          fi
           shared=(
             --baseline "$RUNNER_TEMP/oxidepath-main-bin"
             --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
             --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
             --anytls-seconds 3
           )
-          for streams in 1 4 8 64; do
+          for streams in "${stream_counts[@]}"; do
             python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
               "${shared[@]}" --tcp-streams "$streams" \
               > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?

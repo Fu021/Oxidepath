@@ -8,7 +8,7 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。64 流 ARM64 下载 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。诊断确认 EOF 出现在首字节前、距截止时间至少约 520 毫秒。[上传](../benchmarks/results/actions-46915763807/) · [高并发](../benchmarks/results/actions-46917925851/) · [接收缓冲试验](../benchmarks/results/actions-46925241831/) · [EOF 诊断](../benchmarks/results/actions-46930533024/) |
+| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。此前 64 流 ARM64 下载 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。双端日志将本轮首字节前 EOF 定位到公共服务端回环检测，改绑独立地址族后复测。[上传](../benchmarks/results/actions-46915763807/) · [高并发](../benchmarks/results/actions-46917925851/) · [接收缓冲试验](../benchmarks/results/actions-46925241831/) · [双端诊断](../benchmarks/results/actions-46932641541/) |
 | VLESS Vision | 32 KiB 下载缓冲让普通 TCP 目标吞吐比 main 快 **19.6% / 29.3%**。ARM64 仍比原版慢约 **8.4%**，内层 TLS 1.3 CPU/GiB 仍高于原版。[缓冲试验](../benchmarks/results/actions-46919354625/) · [直通补测](../benchmarks/results/actions-46914457719/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流比原版快 **10.6% / 5.9%**，比 meow-rs 慢 **1.5% / 2.8%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) |
 | Hysteria2 | 32 KiB 下载缓冲让四流比原版快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。CPU/GiB 比两者都低。UDP 头缓存未取得稳定收益。[基准](../benchmarks/results/actions-46913035979/) · [UDP 试验](../benchmarks/results/actions-46919354625/) · [首次中断](../benchmarks/results/actions-46911649989/) |
@@ -56,7 +56,7 @@ done
 加 `--scenario tcp-4k`、`--scenario anytls-reuse` 等可单独复测对应场景。以上命令运行原版和 main 两组，六轮各有三次先跑机会。优化分支的[工作流](../.github/workflows/performance.yml)默认开启 `compare_candidate`，本地可传 `--baseline` 指定单独构建的 main。三方对照的六轮覆盖全部运行顺序。
 
 - **直连**。通过回环 SOCKS5 和 `MATCH,DIRECT` 转发，4 KiB 场景在单连接内顺序回显 10,000 次。活跃连接快照每 100 毫秒查询一次 `/connections`。
-- **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
+- **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。TCP 流量目标绑定 `::1`，IPv4 代理链路保持独立。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
 - **尾延迟**。P95/P99 分别表示 95%/99% 的已完成请求能在该时间内收到响应。UDP 以有效回包的往返时间计算，结合实际发流、丢包率和漏发判读。
 - **资源**。代理 CPU 取进程用户态与内核态时间，报告平均占用核心数和单位工作量开销。内存报告代理进程 RSS/PSS 的采样中位数和峰值。体积记录原始文件、剥离后二进制及其 gzip 大小。
 
@@ -70,7 +70,7 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。VLESS Reality 等兼容路径就绪后分有无 Vision 两组测量。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-新图的图例和柱形统一按 **原版 mihomo → meow-rs → main 基线 → 当前版本** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 独立记录 64 流的客户端与公共服务端调试日志，诊断数据不计入性能图。
+新图的图例和柱形统一按 **原版 mihomo → meow-rs → main 基线 → 当前版本** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 
