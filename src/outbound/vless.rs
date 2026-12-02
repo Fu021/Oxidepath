@@ -11,13 +11,16 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
+use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::either::Either;
 
 use crate::tunnel::{
     Target,
     statistics::make_id,
+    vision,
     vless::{
-        PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, encode_target, parse_uuid,
+        PACKET_ADDR_HOST, ResponseHeader, decode_packet_address, encode_packet_address,
+        encode_target, parse_uuid,
     },
     xudp,
 };
@@ -72,15 +75,16 @@ pub(crate) struct Vless {
     pub udp: bool,
     pub xudp: bool,
     uuid: [u8; 16],
+    vision: bool,
     tls: Option<tls::Client>,
     transport: Transport,
 }
 
-pub(crate) struct VlessStream {
+pub(crate) type VlessStream = Either<UnpaddedStream, Box<vision::Stream>>;
+
+pub(crate) struct UnpaddedStream {
     stream: V2rayTransport,
-    response: [u8; 2],
-    response_read: usize,
-    response_left: usize,
+    response: ResponseHeader,
 }
 
 pub(crate) struct VlessAssociation {
@@ -98,14 +102,11 @@ impl Vless {
                 "VLESS outbounds require a name, server and nonzero port",
             ));
         }
-        if let Some(prefix) = options.flow.as_bytes().get(..16) {
-            let message = if prefix == b"xtls-rprx-vision" {
-                "VLESS Vision flow is not yet supported"
-            } else {
-                "invalid VLESS flow"
-            };
-            return Err(invalid(message));
-        }
+        let vision = match options.flow.as_bytes().get(..vision::FLOW.len()) {
+            Some(prefix) if prefix == vision::FLOW => true,
+            Some(_) => return Err(invalid("invalid VLESS flow")),
+            None => false,
+        };
         if options.network == "xhttp" {
             return Err(invalid("VLESS transport is not yet supported"));
         }
@@ -172,6 +173,7 @@ impl Vless {
             udp: options.udp,
             xudp,
             uuid: parse_uuid(&options.uuid),
+            vision,
             tls,
             transport,
         })
@@ -210,17 +212,43 @@ impl Vless {
         command: u8,
         target: Option<&Target>,
     ) -> io::Result<VlessStream> {
+        let mut header = Vec::with_capacity(64);
+        header.push(0);
+        header.extend_from_slice(&self.uuid);
+        if self.vision {
+            let flow_length = vision::FLOW.len() as u8;
+            header.extend_from_slice(&[flow_length + 2, 0x0a, flow_length]);
+            header.extend_from_slice(vision::FLOW);
+        } else {
+            header.push(0);
+        }
+        header.push(command);
+        if let Some(target) = target {
+            encode_target(target, &mut header)?;
+        }
+        if self.vision {
+            let tls = self
+                .tls
+                .as_ref()
+                .filter(|_| matches!(self.transport, Transport::Tcp));
+            let tls = tls.ok_or_else(|| invalid("VLESS Vision requires TLS over TCP"))?;
+            let mut stream = tls
+                .connect_stream(vision::RecordStream::new(socket))
+                .await?;
+            if stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+                return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
+            }
+            vision::append_initial(&mut header, &self.uuid);
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            return Ok(Either::Right(Box::new(vision::Stream::new(
+                stream, self.uuid,
+            ))));
+        }
         let mut stream = match &self.tls {
             Some(tls) => tls.connect(socket).await?,
             None => Stream::Left(socket),
         };
-        let mut header = Vec::with_capacity(64);
-        header.push(0);
-        header.extend_from_slice(&self.uuid);
-        header.extend_from_slice(&[0, command]);
-        if let Some(target) = target {
-            encode_target(target, &mut header)?;
-        }
         let stream = match &self.transport {
             Transport::Tcp => {
                 stream.write_all(&header).await?;
@@ -245,16 +273,14 @@ impl Vless {
                 Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
             }
         };
-        Ok(VlessStream {
+        Ok(Either::Left(UnpaddedStream {
             stream,
-            response: [0; 2],
-            response_read: 0,
-            response_left: 0,
-        })
+            response: ResponseHeader::default(),
+        }))
     }
 }
 
-impl AsyncRead for VlessStream {
+impl AsyncRead for UnpaddedStream {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -264,36 +290,12 @@ impl AsyncRead for VlessStream {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        while stream.response_read < 2 {
-            let mut input = ReadBuf::new(&mut stream.response[stream.response_read..]);
-            ready!(Pin::new(&mut stream.stream).poll_read(context, &mut input))?;
-            let count = input.filled().len();
-            if count == 0 {
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            stream.response_read += count;
-            if stream.response_read == 2 {
-                if stream.response[0] != 0 {
-                    return Poll::Ready(Err(invalid("invalid VLESS response version")));
-                }
-                stream.response_left = usize::from(stream.response[1]);
-            }
-        }
-        while stream.response_left != 0 {
-            let mut discard = [0; 255];
-            let mut input = ReadBuf::new(&mut discard[..stream.response_left]);
-            ready!(Pin::new(&mut stream.stream).poll_read(context, &mut input))?;
-            let count = input.filled().len();
-            if count == 0 {
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            stream.response_left -= count;
-        }
+        ready!(stream.response.poll_read(&mut stream.stream, context))?;
         Pin::new(&mut stream.stream).poll_read(context, output)
     }
 }
 
-impl AsyncWrite for VlessStream {
+impl AsyncWrite for UnpaddedStream {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,

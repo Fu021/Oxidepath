@@ -13,11 +13,11 @@ PAYLOAD = b"\xffoxidepath\x00UDP"
 
 
 @contextmanager
-def udp_socket(host=LOOPBACK):
+def udp_socket(host=LOOPBACK, *, timeout=UDP_WAIT):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_DGRAM) as client:
         client.bind((host, 0))
-        client.settimeout(UDP_WAIT)
+        client.settimeout(timeout)
         yield client
 
 

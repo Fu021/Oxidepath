@@ -68,6 +68,7 @@ from vless_grpc_cases import exercise_vless_grpc
 from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
+from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
 from vmess_cases import exercise_vmess
@@ -601,6 +602,9 @@ def exercise(binary, mrs, reference):
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
+    ))
+    results.update(exercise_vless_vision(
+        binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
     for direction, client, server in (

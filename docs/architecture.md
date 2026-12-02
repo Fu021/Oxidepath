@@ -43,7 +43,7 @@ Oxidepath/
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── v2ray_h2.rs          VMess 和 VLESS 共用的原生 HTTP/2 出站传输
 │   │   ├── v2ray_http.rs        VMess 和 VLESS 共用的 HTTP 出站传输
-│   │   ├── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
+│   │   ├── vless.rs             VLESS 请求、Vision 出站及 UDP 封装
 │   │   ├── vmess.rs             VMess 出站配置、传输选择和 UDP 会话
 │   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
@@ -62,7 +62,8 @@ Oxidepath/
 │   │   ├── tuic.rs              TUIC v5 认证、TCP 流和两种 UDP 中继
 │   │   ├── uot.rs               Shadowsocks 和 AnyTLS 共用的 UDP over TCP 分帧
 │   │   ├── udp_fragments.rs     QUIC 代理的 UDP 分片重组
-│   │   ├── vless.rs             VLESS 和 VMess 共用的 UUID 映射、目标地址和 packetaddr
+│   │   ├── vision.rs            VLESS Vision 填充、TLS 记录边界和直通切换
+│   │   ├── vless.rs             VLESS 响应头、UUID 映射、目标地址和 packetaddr
 │   │   ├── vmess.rs             VMess AEAD 与老式认证、密钥派生和数据帧
 │   │   ├── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
 │   │   └── xudp.rs              VLESS 和 VMess 出站共用的 XUDP 分帧
@@ -119,6 +120,7 @@ Oxidepath/
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
+│   ├── vless_vision_cases.py   VLESS Vision TCP、TLS 直通和 XUDP 差分
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
 │   ├── vmess_cases.py          VMess AEAD 出站认证、分帧、UDP 和传输差分

@@ -6,7 +6,7 @@ from controller_cases import LOOPBACK
 from reload_cases import available_ports
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
-from udp_cases import round_trip, udp_socket, wait_for_udp
+from udp_cases import START_TIMEOUT, round_trip, udp_socket
 
 
 PASSWORD = "oxidépath-trojan-transport"
@@ -95,7 +95,9 @@ def exercise_trojan_transports(client, reference, running_service, socks_address
             with (
                 running_service(reference, json.dumps(server), upstream),
                 running_service(client, json.dumps(configuration), proxy, environment=trust),
-                udp_socket() as sender, udp_socket() as first, udp_socket("::1") as second,
+                udp_socket(timeout=START_TIMEOUT) as sender,
+                udp_socket(timeout=START_TIMEOUT) as first,
+                udp_socket("::1", timeout=START_TIMEOUT) as second,
             ):
                 wait_for_stream(proxy, origin)
                 prefix = f"trojan-{name}"
@@ -106,7 +108,7 @@ def exercise_trojan_transports(client, reference, running_service, socks_address
                 results[f"{prefix}-reject-route"] = rejected(proxy, wrong_transport, origin)
                 first_addr = socks_address(*first.getsockname())
                 second_addr = socks_address(*second.getsockname()[:2])
-                peer = wait_for_udp(sender, proxy, first, first_addr)
+                peer = round_trip(sender, proxy, first, first_addr, first_addr)
                 results[f"{prefix}-udp-empty"] = round_trip(
                     sender, proxy, first, first_addr, first_addr, payload=b"",
                 ) == peer

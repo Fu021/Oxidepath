@@ -84,11 +84,16 @@ impl Client {
     }
 
     pub async fn connect(&self, stream: TcpStream) -> io::Result<Stream> {
-        let stream = self
-            .connector
+        Ok(Either::Right(Box::new(self.connect_stream(stream).await?)))
+    }
+
+    pub async fn connect_stream<Io>(&self, stream: Io) -> io::Result<TlsStream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.connector
             .connect(self.server_name.clone(), stream)
-            .await?;
-        Ok(Either::Right(Box::new(stream)))
+            .await
     }
 }
 

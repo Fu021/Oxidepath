@@ -1,14 +1,61 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll, ready},
 };
 
 use aws_lc_rs::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use super::Target;
 
 pub(crate) const PACKET_ADDR_HOST: &str = "sp.packet-addr.v2fly.arpa";
+
+#[derive(Default)]
+pub(crate) struct ResponseHeader {
+    bytes: [u8; 2],
+    received: usize,
+    addons_left: usize,
+}
+
+impl ResponseHeader {
+    pub fn poll_read(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        context: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.received < self.bytes.len() {
+            let mut input = ReadBuf::new(&mut self.bytes[self.received..]);
+            ready!(Pin::new(&mut *stream).poll_read(context, &mut input))?;
+            let count = input.filled().len();
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.received += count;
+            if self.received == self.bytes.len() {
+                if self.bytes[0] != 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid VLESS response version",
+                    )));
+                }
+                self.addons_left = usize::from(self.bytes[1]);
+            }
+        }
+        while self.addons_left != 0 {
+            let mut discard = [0; u8::MAX as usize];
+            let mut input = ReadBuf::new(&mut discard[..self.addons_left]);
+            ready!(Pin::new(&mut *stream).poll_read(context, &mut input))?;
+            let count = input.filled().len();
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.addons_left -= count;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 pub(crate) fn encode_target(target: &Target, output: &mut Vec<u8>) -> io::Result<()> {
     output.extend_from_slice(&target.port.to_be_bytes());
