@@ -230,6 +230,25 @@ AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server
 
 客户端默认复用空闲 TLS 会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。现有实现使用 Rustls，`client-fingerprint` 和 ECH 等 TLS 扩展仍待支持。
 
+## 配置 Hysteria2 出站
+
+```yaml
+proxies:
+  - name: hy2-relay
+    type: hysteria2
+    server: proxy.example
+    port: 443
+    password: your-password
+    sni: proxy.example
+rules:
+  - DOMAIN-SUFFIX,via.example,hy2-relay
+  - MATCH,DIRECT
+```
+
+客户端通过 HTTP/3 认证，在同一 QUIC 连接上承载多个 TCP 流和 UDP 会话。`sni` 默认取 `server`，`alpn` 默认协商 `h3`。可指定 `name-cert-verify`、证书 `fingerprint` 以及客户端 `certificate` 和 `private-key`。服务端允许 UDP 时即可转发数据报，`udp-mtu` 可调整出站分片大小，默认为 1197 字节，并受当前 QUIC 数据报大小限制。
+
+当前支持单端口且未配置额外混淆的节点。Salamander、Gecko、端口跳跃、`up`/`down`、ECH 和 Realm 仍待支持。
+
 ## 配置 VLESS 出站
 
 ```yaml

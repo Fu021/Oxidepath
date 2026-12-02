@@ -33,6 +33,7 @@ from http_inbound_cases import (
     exercise_http_inbound, exercise_http_inbound_outbound, exercise_http_inbound_tls,
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
+from hysteria2_cases import exercise_hysteria2
 from inbound_cases import exercise_inbound, exercise_socks4
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
@@ -576,6 +577,7 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
+    results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,

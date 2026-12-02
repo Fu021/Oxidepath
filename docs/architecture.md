@@ -31,6 +31,7 @@ Oxidepath/
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
+│   │   ├── hysteria2.rs         Hysteria2 出站配置、TLS 和端点解析
 │   │   ├── load_balance.rs     轮询、一致性哈希和会话黏性
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
@@ -46,6 +47,7 @@ Oxidepath/
 │   │   │   └── padding.rs       认证填充与服务端下发的填充方案
 │   │   ├── grpc.rs              入站与出站共享的 gRPC 分帧与 HTTP/2 流
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
+│   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
 │   │   ├── vless.rs             VLESS UUID 映射、目标地址和 packetaddr 编解码
@@ -89,6 +91,7 @@ Oxidepath/
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
+│   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
 │   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分

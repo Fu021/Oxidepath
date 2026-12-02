@@ -2,6 +2,7 @@ mod anytls;
 mod group;
 mod health;
 mod http;
+mod hysteria2;
 mod load_balance;
 mod provider;
 mod shadowsocks;
@@ -28,6 +29,7 @@ use group::{DEFAULT_TEST_URL, invalid};
 pub(crate) use group::{Group, GroupOptions, GroupType};
 pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
 use http::{Http, HttpOptions};
+use hysteria2::{Hysteria2, Hysteria2Options};
 pub(crate) use provider::{ProxyProvider, RawProvider};
 use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
@@ -58,6 +60,7 @@ pub(crate) enum RawOutbound {
     AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
     Http(HttpOptions),
+    Hysteria2(Hysteria2Options),
     Trojan(TrojanOptions),
     #[serde(rename = "ss")]
     Shadowsocks(ShadowsocksOptions),
@@ -68,6 +71,7 @@ pub(crate) enum Entry {
     AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
+    Hysteria2(Hysteria2),
     Trojan(Trojan),
     Shadowsocks(Shadowsocks),
     Vless(Vless),
@@ -79,6 +83,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.name,
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
+            Self::Hysteria2(proxy) => &proxy.name,
             Self::Trojan(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
@@ -90,6 +95,7 @@ impl Entry {
             Self::AnyTls(_) => "AnyTLS",
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
+            Self::Hysteria2(_) => "Hysteria2",
             Self::Trojan(_) => "Trojan",
             Self::Shadowsocks(_) => "Shadowsocks",
             Self::Vless(_) => "Vless",
@@ -101,6 +107,7 @@ impl Entry {
             Self::AnyTls(proxy) => proxy.udp,
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
+            Self::Hysteria2(_) => true,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
@@ -112,6 +119,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
+            Self::Hysteria2(proxy) => &proxy.server,
             Self::Trojan(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
@@ -123,6 +131,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.id,
             Self::Socks5(proxy) => &proxy.id,
             Self::Http(proxy) => &proxy.id,
+            Self::Hysteria2(proxy) => &proxy.id,
             Self::Trojan(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
@@ -134,6 +143,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.health,
             Self::Socks5(proxy) => &proxy.health,
             Self::Http(proxy) => &proxy.health,
+            Self::Hysteria2(proxy) => &proxy.health,
             Self::Trojan(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
@@ -145,6 +155,7 @@ impl Entry {
             RawOutbound::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
+            RawOutbound::Hysteria2(options) => Self::Hysteria2(Hysteria2::new(options, directory)?),
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),
             RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),

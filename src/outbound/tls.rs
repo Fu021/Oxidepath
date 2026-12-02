@@ -14,8 +14,8 @@ use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
     rustls::{
-        CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore,
-        SignatureScheme,
+        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error,
+        RootCertStore, SignatureScheme, SupportedProtocolVersion,
         client::{
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             verify_server_cert_signed_by_trust_anchor, verify_server_name,
@@ -73,56 +73,13 @@ pub(super) struct Client {
 
 impl Client {
     pub fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
-        let server_name = parse_name(server)?;
-        let name = if options.name_cert_verify.is_empty() {
-            None
-        } else {
-            Some(parse_name(options.name_cert_verify)?)
-        };
-        let check = if !options.fingerprint.is_empty() {
-            Check::Pinned(parse_fingerprint(options.fingerprint)?)
-        } else if options.skip_cert_verify && name.is_none() {
-            Check::Skip
-        } else {
-            Check::Trusted
-        };
-        let provider = default_provider();
-        let verifier = Verifier {
-            check,
-            name,
-            signatures: provider.signature_verification_algorithms,
-        };
-        let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(invalid)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier));
-        let mut config = match (options.certificate, options.private_key) {
-            ("", "") => builder.with_no_client_auth(),
-            ("", _) | (_, "") => {
-                return Err(invalid(
-                    "TLS client authentication requires certificate and private-key",
-                ));
-            }
-            (certificate, private_key) => {
-                let certificate = material(directory, certificate)?;
-                let chain = CertificateDer::pem_slice_iter(&certificate)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(invalid)?;
-                let private_key = material(directory, private_key)?;
-                let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
-                builder.with_client_auth_cert(chain, key).map_err(invalid)?
-            }
-        };
-        if let Some(protocols) = options.alpn {
-            config.alpn_protocols = protocols
-                .iter()
-                .map(|value| value.as_bytes().to_vec())
-                .collect();
-        }
         Ok(Self {
-            connector: TlsConnector::from(Arc::new(config)),
-            server_name,
+            server_name: parse_name(server)?,
+            connector: TlsConnector::from(Arc::new(client_config(
+                directory,
+                options,
+                DEFAULT_VERSIONS,
+            )?)),
         })
     }
 
@@ -133,6 +90,60 @@ impl Client {
             .await?;
         Ok(Either::Right(Box::new(stream)))
     }
+}
+
+pub(super) fn client_config(
+    directory: &Path,
+    options: Options<'_>,
+    versions: &[&'static SupportedProtocolVersion],
+) -> io::Result<ClientConfig> {
+    let name = if options.name_cert_verify.is_empty() {
+        None
+    } else {
+        Some(parse_name(options.name_cert_verify)?)
+    };
+    let check = if !options.fingerprint.is_empty() {
+        Check::Pinned(parse_fingerprint(options.fingerprint)?)
+    } else if options.skip_cert_verify && name.is_none() {
+        Check::Skip
+    } else {
+        Check::Trusted
+    };
+    let provider = default_provider();
+    let verifier = Verifier {
+        check,
+        name,
+        signatures: provider.signature_verification_algorithms,
+    };
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .map_err(invalid)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
+    let mut config = match (options.certificate, options.private_key) {
+        ("", "") => builder.with_no_client_auth(),
+        ("", _) | (_, "") => {
+            return Err(invalid(
+                "TLS client authentication requires certificate and private-key",
+            ));
+        }
+        (certificate, private_key) => {
+            let certificate = material(directory, certificate)?;
+            let chain = CertificateDer::pem_slice_iter(&certificate)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)?;
+            let private_key = material(directory, private_key)?;
+            let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
+            builder.with_client_auth_cert(chain, key).map_err(invalid)?
+        }
+    };
+    if let Some(protocols) = options.alpn {
+        config.alpn_protocols = protocols
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect();
+    }
+    Ok(config)
 }
 
 #[derive(Debug)]

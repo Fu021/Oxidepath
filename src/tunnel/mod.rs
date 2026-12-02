@@ -1,6 +1,7 @@
 pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
+pub(crate) mod hysteria2;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod vless;
@@ -71,11 +72,13 @@ pub(crate) struct Route {
     pub dns_mode: &'static str,
 }
 
+type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<hysteria2::TcpStream>>;
+
 pub(crate) type TcpTunnel = Either<
     Stream,
     Either<
         Box<BufReader<Stream>>,
-        Either<Box<ShadowsocksStream>, Either<Box<VlessStream>, Box<tokio::io::DuplexStream>>>,
+        Either<Box<ShadowsocksStream>, Either<Box<VlessStream>, MultiplexedStream>>,
     >,
 >;
 
@@ -93,19 +96,27 @@ pub(crate) async fn dial_policy(
     config: &Config,
     resolver: Option<&Resolver>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
-    if let Policy::Proxy(proxy) = policy
-        && let Entry::AnyTls(proxy) = proxy.as_ref()
-    {
-        let (stream, remote) = proxy.connect(target, config, resolver).await?;
-        return Ok((
-            Either::Right(Either::Right(Either::Right(Either::Right(Box::new(
-                stream,
-            ))))),
-            remote,
-        ));
-    }
     let endpoint = match policy {
-        Policy::Proxy(proxy) => proxy.server(),
+        Policy::Proxy(proxy) => {
+            let multiplexed = match proxy.as_ref() {
+                Entry::AnyTls(proxy) => {
+                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    Some((Either::Left(Box::new(stream)), remote))
+                }
+                Entry::Hysteria2(proxy) => {
+                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    Some((Either::Right(Box::new(stream)), remote))
+                }
+                _ => None,
+            };
+            if let Some((stream, remote)) = multiplexed {
+                return Ok((
+                    Either::Right(Either::Right(Either::Right(Either::Right(stream)))),
+                    remote,
+                ));
+            }
+            proxy.server()
+        }
         Policy::Direct | Policy::Compatible => target,
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
@@ -124,7 +135,7 @@ pub(crate) async fn dial_policy(
             Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
                 Box::new(proxy.connect(stream, target).await?),
             )))),
-            Entry::AnyTls(_) => unreachable!(),
+            Entry::AnyTls(_) | Entry::Hysteria2(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),
     };

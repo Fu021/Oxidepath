@@ -11,6 +11,7 @@
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、控制器列表 | `client-fingerprint`、ECH、ShadowTLS、ResTLS、JLS、空闲会话到期和重载的更多边界 |
+| Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | Salamander、Gecko、端口跳跃、`up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
@@ -77,6 +78,8 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化使用 Oxidepath 自己的 JSON 文件。配置补丁接口会拒绝尚未支持的字段。
 
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
+
+Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、上游目标拒绝、TCP 并发流以及 UDP 会话隔离。用例将客户端 `udp-mtu` 设为 600 字节并双向传输约 3 KB 的数据报，以触发分片和重组。
 
 ## Rust Anything 组件回放
 

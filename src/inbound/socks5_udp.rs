@@ -22,7 +22,7 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, dial_endpoint, route_target,
+        Network, Route, Target, dial_endpoint, hysteria2, route_target,
         statistics::{Guard, Manager, Metadata},
     },
 };
@@ -278,6 +278,15 @@ async fn receive_anytls(
     }
 }
 
+async fn receive_hysteria2(
+    association: Option<&mut hysteria2::Association>,
+) -> io::Result<(SocketAddr, Vec<u8>)> {
+    match association {
+        Some(association) => association.receive().await,
+        None => future::pending().await,
+    }
+}
+
 async fn send_direct(
     socket: &mut Option<UdpSocket>,
     address: SocketAddr,
@@ -345,6 +354,7 @@ pub(super) async fn run_session(
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut vless: Option<VlessAssociation> = None;
     let mut anytls: Option<AnyTlsAssociation> = None;
+    let mut hysteria2: Option<hysteria2::Association> = None;
     let mut first = true;
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
@@ -400,8 +410,8 @@ pub(super) async fn run_session(
                         Err(_) => continue,
                     }
                 }
-                let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None) =
-                    (cached, &association, &trojan, &shadowsocks, &vless, &anytls)
+                let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
+                    (cached, &association, &trojan, &shadowsocks, &vless, &anytls, &hysteria2)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
@@ -501,6 +511,16 @@ pub(super) async fn run_session(
                     };
                     anytls = Some(opened);
                 }
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::Hysteria2(proxy) = entry.as_ref()
+                {
+                    let open = proxy.associate(config, resolver);
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    hysteria2 = Some(opened);
+                }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
                     if association.socket.send(&encoded).await.is_err() {
@@ -532,6 +552,22 @@ pub(super) async fn run_session(
                     };
                     if !matches!(result, Ok(Ok(()))) {
                         break;
+                    }
+                } else if let Some(association) = &mut hysteria2 {
+                    let sent = timeout_at(expires, association.send(address, &packet.payload));
+                    let result = tokio::select! {
+                        _ = cancelled(&mut guard) => break,
+                        result = sent => result,
+                    };
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                            if first {
+                                hysteria2 = None;
+                            }
+                            continue;
+                        }
+                        _ => break,
                     }
                 } else if let Some(association) = &mut shadowsocks {
                     match association.send(address, &packet.payload).await {
@@ -615,6 +651,11 @@ pub(super) async fn run_session(
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_anytls(anytls.as_mut()) => {
+                let Ok((source, payload)) = result else { break };
+                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            result = receive_hysteria2(hysteria2.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
