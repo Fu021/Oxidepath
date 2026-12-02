@@ -26,6 +26,7 @@ import time
 COMPAT_DIR = Path(__file__).resolve().parents[1] / "compat"
 sys.path.insert(0, str(COMPAT_DIR))
 
+import bench_classic
 import bench_hysteria2
 import bench_vless
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
@@ -53,9 +54,10 @@ TCP_TRANSFERS = {
     "tcp-1m": (1024 * 1024, 10),
     "tcp-4k": (4096, 10_000),
 }
-TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13")
-TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, "anytls-upload")
-UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp")
+TCP_UPLOADS = ("anytls-upload", "classic-upload")
+TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13", "classic-tcp")
+TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, *TCP_UPLOADS)
+UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp", "classic-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
     "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n",
@@ -513,12 +515,14 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             "hysteria2": bench_hysteria2.client_config,
             "vision": bench_vless.client_config,
         }.get(args.suite, client_config)
-        environment = {"SSL_CERT_FILE": str(authority)}
+        pin = fingerprint if meow else None
+        config = (bench_classic.client_config(proxy, upstream_port, args.classic_profile)
+                  if args.suite == "classic" else make_config(proxy, upstream_port, pin))
+        environment = {"SSL_CERT_FILE": str(authority)} if authority else {}
         if relay_size is not None:
             environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
         service = running_process(
-            binary, make_config(proxy, upstream_port, fingerprint if meow else None),
-            proxy, environment=environment,
+            binary, config, proxy, environment=environment,
         )
     elif not binary:
         proxy = None
@@ -545,9 +549,9 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             result["idle"] = measure(process, idle)
 
         if scenario in TCP_STREAM_WORKLOADS:
-            upload = scenario == "anytls-upload"
+            upload = scenario in TCP_UPLOADS
             warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload)
-            retry_warmup = args.suite in {"hysteria2", "vision"} or args.anytls_relay_size
+            retry_warmup = args.suite in {"hysteria2", "vision", "classic"} or args.anytls_relay_size
             if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
                 warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload)
@@ -761,13 +765,15 @@ def main():
     parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
                         help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
-    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2", "vision"), default="direct")
+    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2", "vision", "classic"), default="direct")
+    parser.add_argument("--classic-profile", choices=bench_classic.PROFILES)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
                         choices=(*TCP_STREAM_WORKLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
-                                 "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse", "vision-short"),
+                                 "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse",
+                                 "vision-short", "classic-short"),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
@@ -787,7 +793,9 @@ def main():
     sizes = dict.fromkeys(args.anytls_relay_size or ())
     if (args.suite == "direct" and args.meow) or (args.suite != "anytls" and sizes):
         parser.error("--meow requires an encrypted suite and --anytls-relay-size requires AnyTLS")
-    suite_prefixes = ("anytls-", "hysteria2-", "vision-")
+    if bool(args.classic_profile) != (args.suite == "classic"):
+        parser.error("--classic-profile is required for the classic suite")
+    suite_prefixes = ("anytls-", "hysteria2-", "vision-", "classic-")
     if args.suite == "direct":
         invalid_scenario = any(name.startswith(suite_prefixes) for name in args.scenario or [])
     else:
@@ -909,6 +917,17 @@ def main():
                     ("vision-tls13", "vision-tls13", None, TcpServer, TlsTcpOrigin),
                     ("vision-short", "vision-short", None, TcpServer, TlsTcpOrigin),
                 ]
+            elif args.suite == "classic":
+                report["classic"] = {"server": "mihomo", "profile": args.classic_profile}
+                if args.classic_profile == "trojan":
+                    report["classic"]["tls_cert_verification"] = False
+                fixture = services.enter_context(bench_classic.classic_server(
+                    reference, temporary, args.classic_profile,
+                ))
+                scenarios = [(name, name, None, TcpServer, TcpOrigin)
+                             for name in ("classic-tcp", "classic-upload", "classic-short")]
+                scenarios.extend((f"classic-udp-{rate}", "classic-udp", rate, UdpEchoServer, UdpOrigin)
+                                 for rate in args.udp_rate)
             for scenario, workload, udp_rate, server_type, handler in scenarios:
                 if args.scenario and workload not in args.scenario:
                     continue

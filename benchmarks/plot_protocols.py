@@ -22,10 +22,22 @@ TITLES = {
     "vision-short": "VLESS Vision 内层 TLS 1.3 短连接",
     "anytls-tcp": "AnyTLS 持续下载",
     "anytls-upload": "AnyTLS 持续上传",
+    "classic-tcp": "持续下载",
+    "classic-upload": "持续上传",
+    "classic-short": "短连接",
+    "classic-udp": "UDP 回显",
+}
+PROFILES = {
+    "trojan": "Trojan TLS",
+    "ss-aes-gcm": "Shadowsocks AES-128-GCM",
+    "ss-chacha": "Shadowsocks ChaCha20-Poly1305",
+    "ss-2022": "Shadowsocks AEAD-2022 AES-128-GCM",
 }
 TCP = (
     ("下载吞吐", "goodput_mbps", "Gbit/s", 1e-3, True),
     ("客户端 CPU 开销", "cpu_seconds_per_gib", "CPU 秒/GiB", 1, False),
+    ("客户端实际 CPU 占用", "cpu_cores", "核心", 1, False),
+    ("服务端实际 CPU 占用", "server_cpu_cores", "核心", 1, False),
     ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
     ("短回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
@@ -50,7 +62,7 @@ def valid(run):
     load = run["load"]
     latency = run.get("latency")
     return (
-        not any(load.get(key) for key in ("failed_streams", "failed_connections", "send_errors"))
+        not any(load.get(key) for key in ("failed_streams", "failed_connections", "send_errors", "invalid_replies"))
         and (latency is None or latency["completed"] == latency["requested"])
         and (load.get("received_bytes", 1) > 0)
     )
@@ -66,7 +78,8 @@ def load_batch(directory, expected):
         build = json.loads(build_path.read_text()) if build_path.is_file() else {}
         checks = {}
         audit[runner.name] = {"build": build, "workloads": checks}
-        for filename in sorted(set(expected) | {path.stem for path in runner.glob("*.json")} - {"build"}):
+        measured = {path.stem for path in runner.glob("*.json")} - {"build"}
+        for filename in sorted(set(expected) | measured):
             path = runner / f"{filename}.json"
             if not path.is_file() or not path.stat().st_size:
                 checks[filename] = {"error": "missing or empty report"}
@@ -103,13 +116,23 @@ def load_batch(directory, expected):
                     })
             core = [number for number, cell in sorted(cells.items()) if set(BINARIES) <= cell.keys()]
             full = [number for number in core if "meow" in cells[number]]
+            probe = report.get("vision", {}).get("direct_probe")
+            if filename in {"vision-tls13", "vision-short"} and probe:
+                probe_matches = {
+                    name for name, check in probe.items()
+                    if check["read"] and check["write"] and check["error"] is None
+                }
+                if not set(BINARIES) <= probe_matches:
+                    core = []
+                if not set(NAMES) <= probe_matches:
+                    full = []
             checks[filename] = {
                 "counts": Counter(run["binary"] for run in report["runs"]),
                 "architecture": architecture, "intended_rounds": report["parameters"]["rounds"],
                 "paired_rounds": full or core, "four_way_paired_rounds": full,
                 "invalid_measurements": issues, "failure": report.get("failure"),
                 "trial_failures": report.get("trial_failures", []),
-                "vision_direct_probe": report.get("vision", {}).get("direct_probe"),
+                "vision_direct_probe": probe,
                 "retried_warmups": [
                     {key: run[key] for key in ("round", "binary", "failed_warmup")}
                     for run in report["runs"] if "failed_warmup" in run
@@ -117,18 +140,6 @@ def load_batch(directory, expected):
             }
             if not all(identity.values()) or not core:
                 continue
-            probe = report.get("vision", {}).get("direct_probe")
-            if filename in {"vision-tls13", "vision-short"} and probe:
-                core = [number for number in core if all(
-                    probe.get(name, {}).get("read") and probe.get(name, {}).get("write")
-                    and probe[name].get("error") is None for name in BINARIES
-                )]
-                full = [number for number in full if all(
-                    probe.get(name, {}).get("read") and probe.get(name, {}).get("write")
-                    and probe[name].get("error") is None for name in NAMES
-                )]
-                if not core:
-                    continue
             paired = full or core
             names = NAMES if full else BINARIES
             paired_summary = summarize(cells[number][name] for number in paired for name in names)
@@ -145,16 +156,18 @@ def draw(directory, filename, batch, font):
     workload = first["runs"][0]["workload"]
     stream_count = first["parameters"]["tcp_streams"]
     title = TITLES[workload]
+    if first.get("classic"):
+        title = f"{PROFILES[first['classic']['profile']]} {title}"
     panels = TCP
-    if workload == "hysteria2-udp":
+    if workload in {"hysteria2-udp", "classic-udp"}:
         panels = UDP
         title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
-    elif workload == "vision-short":
+    elif workload in {"vision-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"
     else:
         title += f" · {stream_count} 流"
-        if workload == "anytls-upload":
+        if workload in {"anytls-upload", "classic-upload"}:
             panels = UPLOAD
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
@@ -179,11 +192,11 @@ def draw(directory, filename, batch, font):
                 continue
             names = NAMES if all(replica[3] == NAMES for replica in replicas) else BINARIES
             values = []
-            comparable = [
-                [summary.get(f"{scenario}/{name}", {}).get(key) for name in names]
-                for _, _, summary, _, _, _ in replicas
-            ]
-            comparable = [replica for replica in comparable if all(replica)]
+            comparable = []
+            for _, _, summary, _, rounds, _ in replicas:
+                metrics = [summary.get(f"{scenario}/{name}", {}).get(key) for name in names]
+                if all(metric and metric["n"] == rounds for metric in metrics):
+                    comparable.append(metrics)
             for replica_values in zip(*comparable):
                 values.append(tuple(scale * stat(value[field] for value in replica_values)
                                     for field, stat in (("median", median), ("min", min), ("max", max))))
