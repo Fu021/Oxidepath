@@ -29,6 +29,13 @@ pub(super) struct Options<'a> {
 
 impl Options<'_> {
     pub fn acceptor(self, directory: &Path, alpn: Vec<Vec<u8>>) -> io::Result<Option<TlsAcceptor>> {
+        if self.certificate.is_empty()
+            && self.private_key.is_empty()
+            && self.client_auth_type.is_empty()
+            && self.client_auth_cert.is_empty()
+        {
+            return Ok(None);
+        }
         let provider = Arc::new(default_provider());
         let verifier = self.verifier(directory, &provider)?;
         let (certificate, private_key) = match (self.certificate, self.private_key) {

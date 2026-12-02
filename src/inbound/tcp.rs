@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -17,7 +17,8 @@ use crate::{
 };
 
 use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, access::Credentials, http, relay,
+    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, access::Credentials, http,
+    relay,
 };
 
 const MAX_SOCKS4_FIELD: u64 = 256;
@@ -32,7 +33,7 @@ fn invalid_request(message: &'static str) -> io::Error {
 }
 
 async fn socks5_authenticate(
-    client: &mut BufReader<TcpStream>,
+    client: &mut BufReader<impl RelayStream>,
     credentials: Option<&Credentials>,
 ) -> io::Result<String> {
     client.write_all(&[5, 2]).await?;
@@ -58,7 +59,7 @@ async fn socks5_authenticate(
     Ok(String::from_utf8_lossy(&username).into_owned())
 }
 
-async fn socks4_field(client: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+async fn socks4_field(client: &mut BufReader<impl RelayStream>) -> io::Result<Vec<u8>> {
     let mut field = Vec::new();
     client
         .take(MAX_SOCKS4_FIELD + 1)
@@ -71,7 +72,7 @@ async fn socks4_field(client: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> 
 }
 
 async fn socks4_connect(
-    client: &mut BufReader<TcpStream>,
+    client: &mut BufReader<impl RelayStream>,
     credentials: Option<&Credentials>,
 ) -> io::Result<(Request, String)> {
     let mut header = [0; 8];
@@ -120,8 +121,9 @@ async fn socks4_connect(
 }
 
 async fn socks5_connect(
-    client: &mut BufReader<TcpStream>,
+    client: &mut BufReader<impl RelayStream>,
     credentials: Option<&Credentials>,
+    local: SocketAddr,
 ) -> io::Result<(Request, String)> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
@@ -172,7 +174,6 @@ async fn socks5_connect(
         return Err(invalid_request("empty SOCKS5 host"));
     }
 
-    let local = client.get_ref().local_addr()?;
     let mut reply = vec![5, 0, 0];
     match local.ip().to_canonical() {
         IpAddr::V4(address) => {
@@ -207,12 +208,25 @@ async fn handle(
         inbound: stream.local_addr()?,
         listener,
     };
-    if let Listener::Named(listener) = &peer.listener
-        && let Some(server) = &listener.vless
-    {
-        return server.serve(stream, &peer, &snapshot, &manager).await;
+    if let Listener::Named(listener) = &peer.listener {
+        if let Some(server) = &listener.vless {
+            return server.serve(stream, &peer, &snapshot, &manager).await;
+        }
+        if let Some(tls) = &listener.tls {
+            let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+            return serve(BufReader::new(stream), peer, snapshot, manager, protocol).await;
+        }
     }
-    let mut client = BufReader::new(stream);
+    serve(BufReader::new(stream), peer, snapshot, manager, protocol).await
+}
+
+async fn serve(
+    mut client: BufReader<impl RelayStream>,
+    peer: Peer,
+    snapshot: Arc<Snapshot>,
+    manager: Arc<Manager>,
+    protocol: Protocol,
+) -> io::Result<()> {
     if protocol == Protocol::HttpConnect {
         return http::serve(client, peer, snapshot, manager).await;
     }
@@ -230,8 +244,11 @@ async fn handle(
             (request, user, "Socks4")
         }
         5 => {
-            let (request, user) =
-                timeout(HANDSHAKE_TIMEOUT, socks5_connect(&mut client, credentials)).await??;
+            let (request, user) = timeout(
+                HANDSHAKE_TIMEOUT,
+                socks5_connect(&mut client, credentials, peer.inbound),
+            )
+            .await??;
             (request, user, "Socks5")
         }
         _ if protocol == Protocol::Mixed => {

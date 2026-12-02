@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
-| 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | TLS 入站、其他监听器类型、更多端口与绑定边界 |
+| 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
@@ -41,6 +41,8 @@ MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确�
 保留策略用例覆盖 `PASS` 和 `PASS-RULE` 在顶层规则、嵌套调用和监听器直选子表中的行为，验证 `select` 组切换、HTTP 和 UDP 的转发或终止，以及控制器显示的策略类型。
 
 SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验证证书失败时代理服务器未收到 SOCKS5 请求，同时覆盖指纹固定和双向 TLS 下的 TCP 转发及 UDP 中继。
+
+命名 TLS 监听器用例比较 HTTP 正向代理和 CONNECT、SOCKS5 认证与 CONNECT，以及通过 TLS 控制连接建立 UDP ASSOCIATE 后的数据报转发。用例还验证缺少客户端证书和明文连接时的拒绝行为。
 
 HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证和请求头，并验证响应头后紧随的数据完整到达客户端。传入 `--candidate` 时，也会让 Oxidepath 与固定版 mihomo 互相作为 CONNECT 上游。规则模式遇到 HTTP 出站时继续匹配 UDP 规则。全局模式选中 HTTP 出站时，会丢弃新到的 IPv4 和 IPv6 UDP 会话。Oxidepath 将上游响应头限制在 64 KiB 和 128 个字段。
 

@@ -79,6 +79,8 @@ rules:
 
 省略 `users` 时，命名监听器继承全局 TCP 凭据、来源限制和免认证网段。设置 `users` 后使用该监听器自己的 TCP 接入设置，条目包含 `username` 和 `password`，空列表允许匿名访问。通过 `PUT /configs` 即可重载命名监听器。
 
+`http`、`socks` 和 `mixed` 监听器可同时配置 `certificate` 和 `private-key`，使 TCP 客户端通过 TLS 接入。`client-auth-type` 和 `client-auth-cert` 的用法与下文的 VLESS 监听器相同。SOCKS5 的 UDP ASSOCIATE 通过 TLS 控制连接协商，UDP 数据报仍按标准 SOCKS5 格式直接发送到监听端口。
+
 ## 配置 VLESS 入站
 
 ```yaml

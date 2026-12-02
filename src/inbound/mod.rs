@@ -7,10 +7,11 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional},
     net::TcpStream,
     time::timeout,
 };
+use tokio_rustls::server::TlsStream;
 
 use crate::{
     runtime::Snapshot,
@@ -211,8 +212,32 @@ impl Peer {
     }
 }
 
-async fn relay(
-    client: BufReader<TcpStream>,
+trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send + Sized + 'static {
+    fn transfer(
+        client: BufReader<Self>,
+        origin: Metered<TcpTunnel>,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl RelayStream for TcpStream {
+    async fn transfer(client: BufReader<Self>, origin: Metered<TcpTunnel>) -> io::Result<()> {
+        let Metered { stream, guard } = origin;
+        tcp_relay::relay(client, stream, &guard).await
+    }
+}
+
+impl RelayStream for TlsStream<TcpStream> {
+    async fn transfer(
+        mut client: BufReader<Self>,
+        mut origin: Metered<TcpTunnel>,
+    ) -> io::Result<()> {
+        copy_bidirectional(&mut client, &mut origin).await?;
+        Ok(())
+    }
+}
+
+async fn relay<Stream: RelayStream>(
+    client: BufReader<Stream>,
     mut origin: Metered<TcpTunnel>,
     prefix: &[u8],
 ) -> io::Result<()> {
@@ -223,8 +248,7 @@ async fn relay(
                 origin.write_all(prefix).await?;
                 origin.flush().await?;
             }
-            let Metered { stream, guard } = origin;
-            tcp_relay::relay(client, stream, &guard).await
+            Stream::transfer(client, origin).await
         } => result?,
         _ = cancelled.changed() => {}
     }

@@ -17,7 +17,6 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use lru::LruCache;
 use tokio::{
     io::{BufReader, copy_bidirectional},
-    net::TcpStream,
     sync::{Mutex, watch},
     time::timeout,
 };
@@ -29,7 +28,7 @@ use crate::{
     tunnel::{Target, statistics::Manager},
 };
 
-use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, relay};
+use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream, relay};
 
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const MAX_IDLE_ORIGINS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -168,7 +167,7 @@ fn persistence(response: &mut Response<Body>, keep: bool) {
 }
 
 impl Proxy {
-    async fn respond(&self, mut request: Request<Incoming>) -> Response<Body> {
+    async fn respond<Stream: RelayStream>(&self, mut request: Request<Incoming>) -> Response<Body> {
         let keep = request
             .headers()
             .get(PROXY_CONNECTION)
@@ -181,7 +180,7 @@ impl Proxy {
         let mut response = match authorization.filter(|_| !state.trusted) {
             Some(code) => status(code),
             None if request.method() == Method::CONNECT => {
-                return self.connect(&mut request, user);
+                return self.connect::<Stream>(&mut request, user);
             }
             None => {
                 if state.user != user {
@@ -201,7 +200,11 @@ impl Proxy {
         response
     }
 
-    fn connect(&self, request: &mut Request<Incoming>, user: String) -> Response<Body> {
+    fn connect<Stream: RelayStream>(
+        &self,
+        request: &mut Request<Incoming>,
+        user: String,
+    ) -> Response<Body> {
         let Some(target) = request
             .uri()
             .authority()
@@ -217,7 +220,7 @@ impl Proxy {
         let upgraded = upgrade::on(request);
         tokio::spawn(async move {
             if let Ok(client) = upgraded.await
-                && let Ok(parts) = client.downcast::<TokioIo<BufReader<TcpStream>>>()
+                && let Ok(parts) = client.downcast::<TokioIo<BufReader<Stream>>>()
                 && let Ok(origin) = peer.open(target, &snapshot, &manager, "HTTPS", &user).await
             {
                 let _ = relay(parts.io.into_inner(), origin, &parts.read_buf).await;
@@ -371,8 +374,8 @@ fn upgrade_relay(client: OnUpgrade, origin: OnUpgrade, upstream: Upstream) {
     });
 }
 
-pub(super) async fn serve(
-    client: BufReader<TcpStream>,
+pub(super) async fn serve<Stream: RelayStream>(
+    client: BufReader<Stream>,
     peer: Peer,
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
@@ -396,7 +399,9 @@ pub(super) async fn serve(
         .auto_date_header(false)
         .serve_connection(
             TokioIo::new(client),
-            service_fn(|request| async { Ok::<_, Infallible>(proxy.respond(request).await) }),
+            service_fn(|request| async {
+                Ok::<_, Infallible>(proxy.respond::<Stream>(request).await)
+            }),
         )
         .with_upgrades()
         .await

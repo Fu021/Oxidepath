@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use tokio_rustls::TlsAcceptor;
 
 use super::{Binding, Protocol, access::Credentials, tls, vless};
 
@@ -68,6 +69,7 @@ pub(crate) struct NamedListener {
     pub name: Arc<str>,
     pub users: Option<Credentials>,
     pub(super) vless: Option<vless::Server>,
+    pub(super) tls: Option<TlsAcceptor>,
     pub proxy: String,
     pub rule: String,
     addresses: Vec<SocketAddr>,
@@ -110,7 +112,13 @@ impl NamedListener {
             Kind::Mixed => Protocol::Mixed,
             Kind::Vless => Protocol::Vless,
         };
-        let (users, vless) = if protocol == Protocol::Vless {
+        let tls_options = tls::Options {
+            certificate: raw.certificate.as_deref().unwrap_or_default(),
+            private_key: raw.private_key.as_deref().unwrap_or_default(),
+            client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
+            client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
+        };
+        let (users, vless, tls) = if protocol == Protocol::Vless {
             let users = raw
                 .users
                 .unwrap_or_default()
@@ -128,26 +136,15 @@ impl NamedListener {
             let server = vless::Server::new(
                 users,
                 directory,
-                tls::Options {
-                    certificate: raw.certificate.as_deref().unwrap_or_default(),
-                    private_key: raw.private_key.as_deref().unwrap_or_default(),
-                    client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
-                    client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
-                },
+                tls_options,
                 raw.allow_insecure.unwrap_or_default(),
                 raw.ws_path.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
-            (None, Some(server))
+            (None, Some(server), None)
         } else {
-            if raw.allow_insecure.is_some()
-                || raw.certificate.is_some()
-                || raw.private_key.is_some()
-                || raw.client_auth_type.is_some()
-                || raw.client_auth_cert.is_some()
-                || raw.ws_path.is_some()
-            {
-                return Err("listener TLS options require a VLESS listener".into());
+            if raw.allow_insecure.is_some() || raw.ws_path.is_some() {
+                return Err("allow-insecure and ws-path require a VLESS listener".into());
             }
             let users = raw
                 .users
@@ -164,12 +161,16 @@ impl NamedListener {
                 })
                 .transpose()?
                 .map(Credentials::from_pairs);
-            (users, None)
+            let tls = tls_options
+                .acceptor(directory, Vec::new())
+                .map_err(|error| error.to_string())?;
+            (users, None, tls)
         };
         Ok(Self {
             name: raw.name.into(),
             users,
             vless,
+            tls,
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: ports

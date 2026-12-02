@@ -37,6 +37,7 @@ from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
+from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
@@ -502,6 +503,7 @@ def exercise(binary, mrs, reference):
     results.update(exercise_inbound(binary, running_service, socks_address))
     results.update(exercise_socks4(binary, running_service))
     results.update(exercise_named_listeners(binary, running_service, check_config, socks_address))
+    results.update(exercise_named_listener_tls(binary, running_service, socks_address))
     results.update(exercise_http_inbound(binary, running_service))
     results.update(exercise_http_inbound_outbound(binary, running_service))
     results.update(exercise_http_inbound_tls(binary, running_service))
