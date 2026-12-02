@@ -63,6 +63,8 @@ def upstream_response(packet, queries, protocol, answers=FIXTURE):
         value, ttl = answer
         if qtype == 5:
             data = wire_name(value)
+        elif qtype == 65:
+            data = value
         else:
             family = socket.AF_INET6 if qtype == 28 else socket.AF_INET
             data = socket.inet_pton(family, value)

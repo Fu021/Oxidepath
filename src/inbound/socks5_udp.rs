@@ -529,7 +529,7 @@ pub(super) async fn run_session(
                             let stream = dial_endpoint(&proxy.server, config, resolver).await?;
                             return proxy.associate_uot(stream, version, address).await;
                         }
-                        let address = config.lookup(&proxy.server.host, proxy.server.port, resolver).await?
+                        let address = config.lookup_proxy(&proxy.server.host, proxy.server.port, resolver).await?
                             .into_iter()
                             .find(|address| !config.listens_on(*address, true))
                             .ok_or(io::ErrorKind::AddrNotAvailable)?;

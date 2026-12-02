@@ -154,7 +154,7 @@ impl Hysteria2 {
         resolver: Option<&Resolver>,
     ) -> io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>> {
         let addresses = config
-            .lookup(&self.server.host, self.server.port, resolver)
+            .lookup_proxy(&self.server.host, self.server.port, resolver)
             .await?;
         Ok(addresses.into_iter().filter_map(|mut address| {
             if let Some(hopping) = &self.hopping {

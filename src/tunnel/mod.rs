@@ -145,7 +145,13 @@ pub(crate) async fn dial_policy(
         Policy::Direct | Policy::Compatible => target,
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
-    let stream = dial_endpoint(endpoint, config, resolver).await?;
+    let stream = dial_tcp(
+        endpoint,
+        config,
+        resolver,
+        matches!(policy, Policy::Proxy(_)),
+    )
+    .await?;
     let remote = stream.peer_addr()?.ip().to_canonical();
     let stream = match policy {
         Policy::Proxy(proxy) => match proxy.as_ref() {
@@ -182,9 +188,24 @@ pub(crate) async fn dial_endpoint(
     config: &Config,
     resolver: Option<&Resolver>,
 ) -> io::Result<TcpStream> {
-    let mut addresses = config
-        .lookup(&endpoint.host, endpoint.port, resolver)
-        .await?;
+    dial_tcp(endpoint, config, resolver, true).await
+}
+
+async fn dial_tcp(
+    endpoint: &Target,
+    config: &Config,
+    resolver: Option<&Resolver>,
+    proxy: bool,
+) -> io::Result<TcpStream> {
+    let mut addresses = if proxy {
+        config
+            .lookup_proxy(&endpoint.host, endpoint.port, resolver)
+            .await?
+    } else {
+        config
+            .lookup(&endpoint.host, endpoint.port, resolver)
+            .await?
+    };
     addresses.retain(|address| !config.listens_on(*address, false));
     let stream = TcpStream::connect(addresses.as_slice()).await?;
     stream.set_nodelay(true)?;

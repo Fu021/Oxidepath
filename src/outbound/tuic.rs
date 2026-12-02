@@ -174,7 +174,7 @@ impl Tuic {
         resolver: Option<&Resolver>,
     ) -> io::Result<impl Iterator<Item = SocketAddr>> {
         let addresses = config
-            .lookup(&self.server.host, self.server.port, resolver)
+            .lookup_proxy(&self.server.host, self.server.port, resolver)
             .await?;
         Ok(addresses
             .into_iter()

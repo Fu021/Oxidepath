@@ -129,8 +129,10 @@ impl Server {
 
 pub(super) struct Upstreams {
     primary: Vec<Server>,
+    proxy: Vec<Server>,
     bootstrap: Arc<Bootstrap>,
     policy: Option<Policy>,
+    proxy_policy: Option<Policy>,
     fallback: Option<Fallback>,
 }
 
@@ -183,8 +185,25 @@ impl Upstreams {
             };
             bootstrap_servers.push(server);
         }
+        let proxy = parse_servers(
+            &config.proxy_server_nameserver,
+            listen,
+            "proxy-server-nameserver",
+        )?;
+        let proxy_policy = config
+            .proxy_server_nameserver_policy
+            .take()
+            .unwrap_or_default()
+            .compile(listen, providers)?;
+        if proxy_policy.is_some() && proxy.is_empty() {
+            return Err(
+                "dns.proxy-server-nameserver-policy requires proxy-server-nameserver".into(),
+            );
+        }
         Ok(Self {
             primary: servers,
+            proxy,
+            proxy_policy,
             policy: config
                 .nameserver_policy
                 .take()
@@ -199,6 +218,25 @@ impl Upstreams {
                 cache_size: config.cache_max_size,
             }),
         })
+    }
+
+    pub(super) fn has_proxy_servers(&self) -> bool {
+        !self.proxy.is_empty()
+    }
+
+    pub(super) async fn query_proxy(
+        &self,
+        request: &Message,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<Message> {
+        if let Some(servers) = self
+            .proxy_policy
+            .as_ref()
+            .and_then(|policy| policy.servers(&request.queries[0].name, providers))
+        {
+            return self.exchange(servers, request).await;
+        }
+        self.exchange(&self.proxy, request).await
     }
 
     pub(super) async fn query(
@@ -267,6 +305,28 @@ impl Upstreams {
         })
         .await
     }
+}
+
+pub(super) async fn system_query(request: &Message) -> Option<Message> {
+    let config = tokio::fs::read_to_string("/etc/resolv.conf").await.ok()?;
+    let servers = config
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "nameserver" {
+                return None;
+            }
+            let ip = fields.next()?.parse::<IpAddr>().ok()?;
+            Some(NumericServer {
+                address: SocketAddr::new(ip, 53),
+                transport: Transport::Udp,
+            })
+        })
+        .collect::<Vec<_>>();
+    first_response(&servers, request, |server, packet, request| async move {
+        server.exchange(&packet, &request).await
+    })
+    .await
 }
 
 fn parse_servers(

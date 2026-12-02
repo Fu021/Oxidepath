@@ -12,7 +12,7 @@ use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
         DNSClass, Name, RData, Record, RecordType,
-        rdata::{A, AAAA, CNAME},
+        rdata::{A, AAAA, CNAME, svcb::SvcParamValue},
     },
 };
 use ipnet::IpNet;
@@ -66,8 +66,10 @@ pub struct RawDnsConfig {
     use_system_hosts: bool,
     enhanced_mode: EnhancedMode,
     nameserver: Vec<String>,
+    proxy_server_nameserver: Vec<String>,
     default_nameserver: Vec<String>,
     nameserver_policy: Option<RawPolicy>,
+    proxy_server_nameserver_policy: Option<RawPolicy>,
     fallback: Vec<String>,
     fallback_filter: RawFallbackFilter,
     fallback_lazy_query: bool,
@@ -89,11 +91,13 @@ impl Default for RawDnsConfig {
             use_system_hosts: false,
             enhanced_mode: EnhancedMode::default(),
             nameserver: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
             default_nameserver: ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
             nameserver_policy: None,
+            proxy_server_nameserver_policy: None,
             fallback: Vec::new(),
             fallback_filter: RawFallbackFilter::default(),
             fallback_lazy_query: false,
@@ -350,6 +354,7 @@ impl Cached {
 
 pub struct Resolver {
     cache: QueryCache,
+    proxy_cache: Option<QueryCache>,
     mapping: Option<Mutex<LruCache<IpAddr, HostMapping>>>,
     fake_ipv4: Option<Mutex<FakePool>>,
     fake_ipv6: Option<Mutex<FakePool>>,
@@ -370,6 +375,10 @@ impl Resolver {
     pub fn new(config: &DnsConfig) -> Self {
         Self {
             cache: QueryCache::new(config.cache_max_size),
+            proxy_cache: config
+                .upstreams
+                .has_proxy_servers()
+                .then(|| QueryCache::new(config.cache_max_size)),
             mapping: config
                 .map_hosts
                 .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap()))),
@@ -463,11 +472,32 @@ impl Resolver {
         config: &DnsConfig,
         providers: &HashMap<String, RuleProvider>,
         ipv6: bool,
+        proxy: bool,
     ) -> Vec<IpAddr> {
         lookup_addresses(host, ipv6, |request| async move {
-            self.forward(&request, config, providers).await
+            if proxy {
+                self.forward_proxy(&request, config, providers).await
+            } else {
+                self.forward(&request, config, providers).await
+            }
         })
         .await
+    }
+
+    async fn forward_proxy(
+        &self,
+        request: &Message,
+        config: &DnsConfig,
+        providers: &HashMap<String, RuleProvider>,
+    ) -> Option<Message> {
+        match &self.proxy_cache {
+            Some(cache) => {
+                cache
+                    .query(request, config.upstreams.query_proxy(request, providers))
+                    .await
+            }
+            None => self.forward(request, config, providers).await,
+        }
     }
 
     async fn forward(
@@ -656,20 +686,59 @@ fn record_ip(record: &Record) -> Option<IpAddr> {
     }
 }
 
+pub(crate) async fn resolve_ech(
+    host: &str,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) -> io::Result<Vec<u8>> {
+    let name = Name::from_ascii(host).map_err(io::Error::other)?;
+    let request = lookup_query(name, RecordType::HTTPS);
+    let response = match (config.dns.as_ref(), resolver) {
+        (Some(dns), Some(resolver)) => {
+            resolver
+                .forward_proxy(&request, dns, &config.rule_providers)
+                .await
+        }
+        _ => upstream::system_query(&request).await,
+    };
+    response
+        .filter(|response| response.metadata.response_code == ResponseCode::NoError)
+        .into_iter()
+        .flat_map(|response| response.answers)
+        .find_map(|record| match record.data {
+            RData::HTTPS(binding) => {
+                binding
+                    .0
+                    .svc_params
+                    .into_iter()
+                    .find_map(|(_, value)| match value {
+                        SvcParamValue::EchConfigList(list) => Some(list.0),
+                        _ => None,
+                    })
+            }
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ECH configuration in DNS"))
+}
+
+fn lookup_query(mut name: Name, kind: RecordType) -> Message {
+    name.set_fqdn(true);
+    let mut request = Message::query();
+    request.metadata.recursion_desired = true;
+    request.add_query(Query::query(name, kind));
+    request
+}
+
 async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
     host: &str,
     ipv6: bool,
     exchange: impl Fn(Message) -> Fut,
 ) -> Vec<IpAddr> {
-    let Ok(mut name) = Name::from_ascii(host) else {
+    let Ok(name) = Name::from_ascii(host) else {
         return Vec::new();
     };
-    name.set_fqdn(true);
     let query = |kind| {
-        let mut request = Message::query();
-        request.metadata.recursion_desired = true;
-        request.add_query(Query::query(name.clone(), kind));
-        let response = exchange(request);
+        let response = exchange(lookup_query(name.clone(), kind));
         async move {
             response
                 .await

@@ -36,6 +36,7 @@ pub(crate) struct AnyTlsOptions {
     fingerprint: String,
     certificate: String,
     private_key: String,
+    ech_opts: tls::EchOptions,
     shadow_tls_opts: ShadowTlsOptions,
     udp: bool,
     client_metadata: String,
@@ -54,6 +55,7 @@ struct ShadowTlsOptions {
 
 enum Transport {
     Tls(tls::Client),
+    Ech(Box<tls::EchClient>),
     ShadowTlsV1(tls::Client),
     ShadowTlsV2(tls::Client, Box<hmac::Key>),
     ShadowTlsV3(shadowtls::v3::Client),
@@ -121,7 +123,10 @@ impl AnyTls {
         let connect = async {
             let socket = dial_endpoint(&self.server, config, resolver).await?;
             let peer = socket.peer_addr()?.ip().to_canonical();
-            Ok((self.transport.connect(socket).await?, peer))
+            Ok((
+                self.transport.connect(socket, config, resolver).await?,
+                peer,
+            ))
         };
         self.session
             .open(destination, &self.password, connect)
@@ -158,6 +163,7 @@ impl Transport {
         } else {
             &options.sni
         };
+        let ech = options.ech_opts.parse(server)?;
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         if version == 3 {
             return Ok(Self::ShadowTlsV3(shadowtls::v3::Client::new(
@@ -190,7 +196,15 @@ impl Transport {
                 .or_else(|| (version != 0).then_some(default_alpn.as_slice())),
         };
         if version == 0 {
-            return Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?));
+            return match ech {
+                Some(source) => Ok(Self::Ech(Box::new(tls::EchClient::new(
+                    server,
+                    directory,
+                    tls_options,
+                    source,
+                )?))),
+                None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
+            };
         }
         let versions = if version == 1 {
             &[&TLS12]
@@ -211,9 +225,17 @@ impl Transport {
         }
     }
 
-    async fn connect(&self, socket: TcpStream) -> io::Result<anytls::Stream> {
+    async fn connect(
+        &self,
+        socket: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<anytls::Stream> {
         match self {
             Self::Tls(client) => Ok(Either::Left(client.connect(socket).await?)),
+            Self::Ech(client) => Ok(Either::Left(
+                client.connect(socket, config, resolver).await?,
+            )),
             Self::ShadowTlsV1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();
                 Ok(Either::Left(Either::Left(socket)))

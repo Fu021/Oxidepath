@@ -10,7 +10,7 @@
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
-| AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、ShadowTLS v1–v3 的 TCP 和 UDP 转发、控制器列表 | `client-fingerprint`、ECH、ResTLS、JLS、空闲会话到期和重载的更多边界 |
+| AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、ECH 内联或 DNS HTTPS 记录、ShadowTLS v1–v3 的 TCP 和 UDP 转发、控制器列表 | `client-fingerprint`、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | `up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、控制器列表 | TUIC v4、0-RTT、UDP over Stream、ECH、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | gRPC 连接复用、其他传输及 TLS 扩展 |
@@ -29,7 +29,7 @@
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
-| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
+| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、代理服务器独立上游及策略、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
 | UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 透明 UDP 入站、超时边界、生命周期与高负载测试 |
 | 控制器与存储 | 本机 REST、Bearer 与 WebSocket 令牌认证、运行配置与规则统计、出站及代理组列表、代理组切换和重载/重启后恢复、代理及组测速、订阅和单节点健康检查、测速历史、代理订阅列表和刷新、TCP/UDP 连接链和流量统计、连接关闭、`/connections` 和 `/traffic` 订阅、内联和文件配置重载、更新 TCP 认证凭据、强制更换端口和绑定地址、保持已有 TCP 流、切换 DNS 上游并保留 fake IP | 测速参数及错误文案边界、完整配置和代理列表、CORS、日志和内存订阅、更多元数据和速率统计、端口交换和监听类型切换边界、fake-IP 持久化及 mihomo 缓存迁移 |
 | 协议与平台 | 已固定 Linux x86-64 和 AArch64 行为基准 | 其他出站协议及传输互通、TUN、透明代理、各平台构建及生命周期 |
@@ -89,6 +89,8 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化使用 Oxidepath 自己的 JSON 文件。配置补丁接口会拒绝尚未支持的字段。
 
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
+
+AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。
 
 AnyTLS ShadowTLS 用例以固定版 AnyTLS 服务端和独立的 TLS 握手源验证 v1 上的 TLS 1.2，以及 v2、v3 上的 TLS 1.2 和 1.3。用例覆盖跨记录 TCP 载荷、UDP、错误证书名称、缺省版本，以及 v2、v3 拒绝错误外层密码的行为。v2 的 TLS 1.3 握手源关闭会话票据，使固定版的握手与转发切换时序稳定。v3 还验证 P-384 `HelloRetryRequest` 和会话票据。
 

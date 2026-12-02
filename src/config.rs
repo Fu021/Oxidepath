@@ -275,12 +275,33 @@ impl Config {
         port: u16,
         resolver: Option<&Resolver>,
     ) -> io::Result<Vec<SocketAddr>> {
+        self.lookup_addresses(host, port, resolver, false).await
+    }
+
+    pub async fn lookup_proxy(
+        &self,
+        host: &str,
+        port: u16,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        self.lookup_addresses(host, port, resolver, true).await
+    }
+
+    async fn lookup_addresses(
+        &self,
+        host: &str,
+        port: u16,
+        resolver: Option<&Resolver>,
+        proxy: bool,
+    ) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
         }
         let ipv6 = self.settings().ipv6;
         if let Some((dns, resolver)) = self.dns.as_ref().zip(resolver) {
-            let addresses = resolver.lookup(host, dns, &self.rule_providers, ipv6).await;
+            let addresses = resolver
+                .lookup(host, dns, &self.rule_providers, ipv6, proxy)
+                .await;
             return Ok(addresses
                 .into_iter()
                 .map(|address| SocketAddr::new(address, port))

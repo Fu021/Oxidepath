@@ -6,6 +6,8 @@ use std::{
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -17,18 +19,27 @@ use tokio_rustls::{
         CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error,
         RootCertStore, SignatureScheme, SupportedProtocolVersion,
         client::{
+            EchConfig,
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             verify_server_cert_signed_by_trust_anchor, verify_server_name,
         },
         crypto::{
-            WebPkiSupportedAlgorithms, aws_lc_rs::default_provider, verify_tls12_signature,
-            verify_tls13_signature,
+            CryptoProvider, WebPkiSupportedAlgorithms,
+            aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES},
+            verify_tls12_signature, verify_tls13_signature,
         },
-        pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+        pki_types::{
+            CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime, pem::PemObject,
+        },
         server::ParsedCertificate,
     },
 };
 use tokio_util::either::Either;
+
+use crate::{
+    config::Config,
+    dns::{Resolver, resolve_ech},
+};
 
 pub(crate) type Stream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
 
@@ -69,6 +80,93 @@ pub(super) struct Options<'a> {
 pub(super) struct Client {
     connector: TlsConnector,
     server_name: ServerName<'static>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub(super) struct EchOptions {
+    enable: bool,
+    config: String,
+    query_server_name: String,
+}
+
+pub(super) enum EchSource {
+    Inline(Vec<u8>),
+    Dns(String),
+}
+
+impl EchOptions {
+    pub fn parse(&self, name: &str) -> io::Result<Option<EchSource>> {
+        if !self.enable {
+            return Ok(None);
+        }
+        let source = if !self.config.is_empty() {
+            let encoded: Vec<_> = self
+                .config
+                .bytes()
+                .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+                .collect();
+            EchSource::Inline(STANDARD.decode(encoded).map_err(invalid)?)
+        } else {
+            let name = if self.query_server_name.is_empty() {
+                name.to_owned()
+            } else {
+                self.query_server_name.clone()
+            };
+            EchSource::Dns(name)
+        };
+        Ok(Some(source))
+    }
+}
+
+pub(super) struct EchClient {
+    server_name: ServerName<'static>,
+    settings: ClientSettings,
+    source: EchSource,
+}
+
+impl EchClient {
+    pub fn new(
+        server: &str,
+        directory: &Path,
+        options: Options<'_>,
+        source: EchSource,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            server_name: parse_name(server)?,
+            settings: ClientSettings::new(directory, options)?,
+            source,
+        })
+    }
+
+    pub async fn connect(
+        &self,
+        stream: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Stream> {
+        let bytes = match &self.source {
+            EchSource::Inline(bytes) => Cow::Borrowed(bytes.as_slice()),
+            EchSource::Dns(name) => Cow::Owned(resolve_ech(name, config, resolver).await?),
+        };
+        let ech = valid_ech(&bytes)?;
+        let config = self.settings.config(DEFAULT_VERSIONS, Some(ech))?;
+        let connector = TlsConnector::from(Arc::new(config));
+        let stream = connector.connect(self.server_name.clone(), stream).await?;
+        Ok(Either::Right(Box::new(stream)))
+    }
+}
+
+fn valid_ech(bytes: &[u8]) -> io::Result<EchConfig> {
+    let length = bytes
+        .get(..2)
+        .and_then(|prefix| <[u8; 2]>::try_from(prefix).ok())
+        .map(u16::from_be_bytes)
+        .map(usize::from);
+    if length != Some(bytes.len().saturating_sub(2)) {
+        return Err(invalid("invalid ECH configuration list length"));
+    }
+    EchConfig::new(EchConfigListBytes::from(bytes), ALL_SUPPORTED_SUITES).map_err(invalid)
 }
 
 pub(crate) struct ClientCredentials {
@@ -132,34 +230,67 @@ pub(super) fn client_config(
     options: Options<'_>,
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<ClientConfig> {
-    let provider = default_provider();
-    let verifier = Verifier {
-        certificates: CertificateCheck::new(
+    ClientSettings::new(directory, options)?.config(versions, None)
+}
+
+struct ClientSettings {
+    provider: Arc<CryptoProvider>,
+    verifier: Arc<Verifier>,
+    credentials: Option<ClientCredentials>,
+    alpn: Vec<Vec<u8>>,
+}
+
+impl ClientSettings {
+    fn new(directory: &Path, options: Options<'_>) -> io::Result<Self> {
+        let provider = Arc::new(default_provider());
+        let certificates = CertificateCheck::new(
             options.skip_cert_verify,
             options.name_cert_verify,
             options.fingerprint,
-        )?,
-        signatures: provider.signature_verification_algorithms,
-    };
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(versions)
-        .map_err(invalid)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier));
-    let mut config = match client_credentials(directory, options.certificate, options.private_key)?
-    {
-        None => builder.with_no_client_auth(),
-        Some(credentials) => builder
-            .with_client_auth_cert(credentials.certificates, credentials.private_key)
-            .map_err(invalid)?,
-    };
-    if let Some(protocols) = options.alpn {
-        config.alpn_protocols = protocols
+        )?;
+        let verifier = Arc::new(Verifier {
+            certificates,
+            signatures: provider.signature_verification_algorithms,
+        });
+        let alpn = options
+            .alpn
+            .unwrap_or_default()
             .iter()
             .map(|value| value.as_bytes().to_vec())
             .collect();
+        Ok(Self {
+            provider,
+            verifier,
+            credentials: client_credentials(directory, options.certificate, options.private_key)?,
+            alpn,
+        })
     }
-    Ok(config)
+
+    fn config(
+        &self,
+        versions: &[&'static SupportedProtocolVersion],
+        ech: Option<EchConfig>,
+    ) -> io::Result<ClientConfig> {
+        let builder = ClientConfig::builder_with_provider(self.provider.clone());
+        let builder = match ech {
+            Some(ech) => builder.with_ech(ech.into()),
+            None => builder.with_protocol_versions(versions),
+        }
+        .map_err(invalid)?
+        .dangerous()
+        .with_custom_certificate_verifier(self.verifier.clone());
+        let mut config = match &self.credentials {
+            None => builder.with_no_client_auth(),
+            Some(credentials) => builder
+                .with_client_auth_cert(
+                    credentials.certificates.clone(),
+                    credentials.private_key.clone_key(),
+                )
+                .map_err(invalid)?,
+        };
+        config.alpn_protocols = self.alpn.clone();
+        Ok(config)
+    }
 }
 
 #[derive(Debug)]
