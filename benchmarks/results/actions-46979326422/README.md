@@ -22,7 +22,7 @@
 
 四台共 **768** 条测量，**189/192** 个四方配对有效。四组长流各 32/32，无 Vision 短流 31/32，带 Vision 短流 30/32。三组剔除均发生在 x86-64 短流。无 Vision 同轮 main 和候选分别失败 3、10 次，带 Vision 的两个不同 runner 各有一组失败，来自 mihomo 的 5 次和候选的 14 次。预热无重试。构建提交、参考锁、二进制哈希和带 Vision 的双向直通探针均通过。[配对审计](audit.json)
 
-本机 1,810 项固定版差分、双向 HTTP CONNECT、两种 Reality 冒烟均通过。Reality Vision 另验证了内层 TLS 先下载 2 MiB 再上传 1 MiB，固定 mihomo、meow-rs 和候选均通过内容校验和下载直通日志检查。兼容 CI 首轮 ARM64 通过，x86-64 的 `ss-2022-blake3-aes-128-gcm-tcp-ipv6` 返回 `false`，预期为 `true`，已单独重跑 x86-64。[兼容 CI](https://github.com/Fu021/Oxidepath/actions/runs/46979250535)
+本机 1,810 项固定版差分、双向 HTTP CONNECT、两种 Reality 冒烟均通过。Reality Vision 另验证了内层 TLS 先下载 2 MiB 再上传 1 MiB，固定 mihomo、meow-rs 和候选均通过内容校验和下载直通日志检查。兼容 CI 首轮 ARM64 通过，x86-64 的 `ss-2022-blake3-aes-128-gcm-tcp-ipv6` 返回 `false`，预期为 `true`。单独重跑 x86-64 后通过 1,810 项差分、双向 HTTP CONNECT 和 Rust Anything 229/229，兼容工作流最终通过。[兼容 CI](https://github.com/Fu021/Oxidepath/actions/runs/46979250535)
 
 用指向 `fc91f52` 的分支或标签运行 `anytls-performance.yml`，选择 `reality`、`baseline_kind=main` 和 `baseline_ref=b4cbf96`。下载四台产物后运行 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-46979326422`。[性能工作流](https://github.com/Fu021/Oxidepath/actions/runs/46979326422)
 
