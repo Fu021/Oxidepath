@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -240,12 +240,15 @@ jobs:
             --tcp-streams 64 --anytls-seconds 1 --debug-anytls-logs \
             > "$RUNNER_TEMP/anytls-results/anytls-diagnose-64.json"
       - name: Compare AnyTLS receive buffer throughput and stress
-        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress' || env.PROFILE == 'anytls-tail'
+        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress' || env.PROFILE == 'anytls-tail' || env.PROFILE == 'anytls-buffer'
         run: |
           status=0
           stream_counts=(64)
           if [[ "$PROFILE" == anytls-receive ]]; then
             stream_counts=(1 4 8 64)
+          fi
+          if [[ "$PROFILE" == anytls-buffer ]]; then
+            stream_counts=(4 64)
           fi
           shared=(
             --baseline "$RUNNER_TEMP/oxidepath-main-bin"
@@ -264,6 +267,11 @@ jobs:
                 "${shared[@]}" --tcp-streams 64 --anytls-echo-probe-delay-ms "$delay" \
                 > "$RUNNER_TEMP/anytls-results/anytls-tail-64-$delay-ms.json" || status=$?
             done
+          fi
+          if [[ "$PROFILE" == anytls-buffer ]]; then
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-upload \
+              "${shared[@]}" --tcp-streams 4 \
+              > "$RUNNER_TEMP/anytls-results/anytls-upload-4.json" || status=$?
           fi
           exit "$status"
       - name: Interleave direct UDP and short TCP echo
