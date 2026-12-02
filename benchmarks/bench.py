@@ -629,6 +629,8 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             retry_warmup = args.suite in {"hysteria2", "vision", "reality", "classic"} or args.anytls_relay_size
             if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
+                if args.debug_client_logs:
+                    result["failed_warmup_log"] = (service_directory / "proxy.log").read_text(errors="replace")
                 warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload, host=host)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
                 raise RuntimeError(f"TCP warm-up failed: {warmup}; first attempt: {result.get('failed_warmup')}")
@@ -658,7 +660,7 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                     "retained": len(before & after),
                     "new_observed": len(current - observed),
                 }
-            if args.debug_client_logs and result["load"]["failed_streams"]:
+            if args.debug_client_logs and (result["load"]["failed_streams"] or "failed_warmup" in result):
                 result["client_log"] = (service_directory / "proxy.log").read_text(errors="replace")
         elif scenario == "anytls-reuse":
             warmup = tcp_reuse(proxy, target, args.warmup, host=host)
@@ -895,7 +897,7 @@ def main():
                         help="inbound protocol for fixed-size TCP transfer workloads")
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
     parser.add_argument("--debug-anytls-logs", "--debug-client-logs", dest="debug_client_logs",
-                        action="store_true", help="record AnyTLS or VMess client logs for diagnosis")
+                        action="store_true", help="record AnyTLS, Reality or VMess client logs for diagnosis")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
@@ -918,9 +920,9 @@ def main():
     if args.suite != "anytls" and sizes:
         parser.error("--anytls-relay-size requires the AnyTLS suite")
     if args.debug_client_logs and not (
-        args.suite == "anytls" or (args.suite == "classic" and args.classic_profile == "vmess-aead")
+        args.suite in {"anytls", "reality"} or (args.suite == "classic" and args.classic_profile == "vmess-aead")
     ):
-        parser.error("--debug-client-logs requires an AnyTLS or VMess AEAD workload")
+        parser.error("--debug-client-logs requires an AnyTLS, Reality or VMess AEAD workload")
     if args.udp_origin_process and not set(args.scenario or ()).intersection(UDP_WORKLOADS):
         parser.error("--udp-origin-process requires an explicit UDP workload")
     if args.anytls_echo_probe_delay_ms is not None and (
@@ -1061,7 +1063,8 @@ def main():
             elif args.suite in {"vision", "reality"}:
                 flow = bench_vless.FLOW if args.suite == "vision" or args.reality_vision else ""
                 if args.suite == "reality":
-                    start_server = partial(bench_vless.reality_server, reference, flow=flow)
+                    start_server = partial(bench_vless.reality_server, reference, flow=flow,
+                                           debug=args.debug_client_logs)
                     report["reality"] = {
                         "server": "mihomo", "flow": flow, "sni": bench_vless.COVER_NAME,
                         "client_fingerprint": "chrome",
@@ -1072,7 +1075,9 @@ def main():
                         "server": "mihomo", "outer_tls": True, "outer_tls_cert_verification": False,
                         "flow": flow,
                     }
-                fixture, _ = services.enter_context(start_server(temporary))
+                fixture, server_log = services.enter_context(start_server(temporary))
+                if args.debug_client_logs:
+                    upstream_log = server_log
                 inner = temporary / "vless-target-ca"
                 inner.mkdir()
                 tls_contexts = bench_vless.target_tls(inner)
@@ -1146,7 +1151,7 @@ def main():
             raise
         finally:
             if upstream_log is not None and upstream_log.is_file():
-                report["anytls"]["upstream_log"] = upstream_log.read_text(errors="replace")
+                report[args.suite]["upstream_log"] = upstream_log.read_text(errors="replace")
             report["finished_at"] = datetime.now(timezone.utc).isoformat()
             report["summary"] = summarize(report["runs"])
             print(json.dumps(report, indent=2, allow_nan=False))
