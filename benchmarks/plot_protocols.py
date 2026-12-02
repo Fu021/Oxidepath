@@ -1,0 +1,208 @@
+"""从加密协议同机报告生成简体中文图表和审计。"""
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+from statistics import median
+
+from bench import summarize
+from plot import (
+    ARCHITECTURES, BINARIES, CHINESE_FONT, COLORS, LABELS, MEOW_COLOR,
+    Patch, chinese_font, plot_panel, plt,
+)
+
+
+NAMES = (*BINARIES, "meow")
+TITLES = {
+    "hysteria2-tcp": "Hysteria2 持续下载",
+    "hysteria2-udp": "Hysteria2 UDP 回显",
+    "vision-tcp": "VLESS Vision 普通 TCP 目标",
+    "vision-tls13": "VLESS Vision 内层 TLS 1.3 下载",
+    "vision-short": "VLESS Vision 内层 TLS 1.3 短连接",
+    "anytls-tcp": "AnyTLS 持续下载",
+}
+TCP = (
+    ("下载吞吐", "goodput_mbps", "Gbit/s", 1e-3, True),
+    ("客户端 CPU 开销", "cpu_seconds_per_gib", "CPU 秒/GiB", 1, False),
+    ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
+    ("短回显 P99", "rtt_p99_ms", "毫秒", 1, False),
+)
+UDP = (
+    ("实际发包率", "offered_mbps", "包/秒", None, True),
+    ("丢包率", "loss_pct", "%", 1, False),
+    ("回显 P99", "rtt_p99_ms", "毫秒", 1, False),
+    ("客户端 CPU", "cpu_cores", "核心", 1, False),
+    ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
+    ("发生器漏发", "missed_schedule", "包", 1, False),
+)
+SHORT = (
+    ("建连与回显", "connections_per_second", "次/秒", 1, True),
+    ("客户端 CPU 开销", "cpu_us_per_operation", "CPU 微秒/次", 1, False),
+    ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
+    ("建连与回显 P99", "rtt_p99_ms", "毫秒", 1, False),
+)
+
+
+def valid(run):
+    load = run["load"]
+    latency = run.get("latency")
+    return (
+        not any(load.get(key) for key in ("failed_streams", "failed_connections", "send_errors"))
+        and (latency is None or latency["completed"] == latency["requested"])
+        and (load.get("received_bytes", 1) > 0)
+    )
+
+
+def load_batch(directory, expected):
+    reference = json.loads((Path(__file__).resolve().parents[1] / "compat/reference.json").read_text())
+    meow = json.loads(Path(__file__).with_name("meow-lock.json").read_text())
+    audit = {}
+    workloads = defaultdict(list)
+    for runner in sorted(directory.glob("anytls-relay-*")):
+        build_path = runner / "build.json"
+        build = json.loads(build_path.read_text()) if build_path.is_file() else {}
+        checks = {}
+        audit[runner.name] = {"build": build, "workloads": checks}
+        for filename in sorted(set(expected) | {path.stem for path in runner.glob("*.json")} - {"build"}):
+            path = runner / f"{filename}.json"
+            if not path.is_file() or not path.stat().st_size:
+                checks[filename] = {"error": "missing or empty report"}
+                continue
+            report = json.loads(path.read_text())
+            architecture = report["environment"]["architecture"]
+            lock = report["reference"]
+            binaries = report["binaries"]
+            hashes = {name: binary["sha256"] for name, binary in binaries.items()}
+            identity = {
+                "mihomo_lock_matches": (
+                    lock["version"] == reference["version"] and lock["commit"] == reference["commit"]
+                    and lock["archive"] == reference["assets"][f"linux-{architecture}"]
+                ),
+                "meow_lock_matches": (
+                    build.get("meow") == meow
+                    and binaries.get("meow", {}).get("version", "").split()[-1:]
+                    == [meow["version"].removeprefix("v")]
+                ),
+                "four_distinct_binaries": set(hashes) == set(NAMES) and len(set(hashes.values())) == len(NAMES),
+                "build_hashes_match": build.get("sha256") == {
+                    "baseline": hashes.get("baseline"), "candidate": hashes.get("oxidepath"),
+                },
+            }
+            cells = defaultdict(dict)
+            issues = []
+            for run in report["runs"]:
+                if valid(run):
+                    cells[run["round"]][run["binary"]] = run
+                else:
+                    issues.append({
+                        "round": run["round"], "binary": run["binary"],
+                        "load": run["load"], "latency": run.get("latency"),
+                    })
+            core = [number for number, cell in sorted(cells.items()) if set(BINARIES) <= cell.keys()]
+            full = [number for number in core if "meow" in cells[number]]
+            checks[filename] = {
+                "counts": Counter(run["binary"] for run in report["runs"]),
+                "architecture": architecture, "intended_rounds": report["parameters"]["rounds"],
+                "paired_rounds": full or core, "four_way_paired_rounds": full,
+                "invalid_measurements": issues, "failure": report.get("failure"),
+                "trial_failures": report.get("trial_failures", []),
+                "vision_direct_probe": report.get("vision", {}).get("direct_probe"),
+                "retried_warmups": [
+                    {key: run[key] for key in ("round", "binary", "failed_warmup")}
+                    for run in report["runs"] if "failed_warmup" in run
+                ], **identity,
+            }
+            if not all(identity.values()) or not core:
+                continue
+            probe = report.get("vision", {}).get("direct_probe")
+            if filename in {"vision-tls13", "vision-short"} and probe:
+                core = [number for number in core if all(
+                    probe.get(name, {}).get("read") and probe.get(name, {}).get("write")
+                    and probe[name].get("error") is None for name in BINARIES
+                )]
+                full = [number for number in full if all(
+                    probe.get(name, {}).get("read") and probe.get(name, {}).get("write")
+                    and probe[name].get("error") is None for name in NAMES
+                )]
+                if not core:
+                    continue
+            paired = full or core
+            names = NAMES if full else BINARIES
+            paired_summary = summarize(cells[number][name] for number in paired for name in names)
+            checks[filename]["paired_summary"] = paired_summary
+            workloads[filename].append((runner.name, report, paired_summary, names, len(paired), build))
+    if not audit:
+        raise ValueError(f"{directory}: no runner results")
+    return workloads, audit
+
+
+def draw(directory, filename, batch, font):
+    _, first, _, _, _, build = batch[0]
+    scenario = first["runs"][0]["scenario"]
+    workload = first["runs"][0]["workload"]
+    stream_count = first["parameters"]["tcp_streams"]
+    title = TITLES[workload]
+    panels = TCP
+    if workload == "hysteria2-udp":
+        panels = UDP
+        title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
+    elif workload == "vision-short":
+        panels = SHORT
+        title += f" · {first['parameters']['connection_workers']} 并发"
+    else:
+        title += f" · {stream_count} 流"
+    figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
+    figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
+                           bottom=0.11, hspace=0.74, wspace=0.35)
+    figure.suptitle(title, fontproperties=font, fontsize=19, x=0.06, y=0.97, ha="left")
+    palette = dict(zip(NAMES, (*COLORS, MEOW_COLOR)))
+    legends = (
+        f"{LABELS[0]} {first['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
+        f"{LABELS[2]} {build['candidate'][:7]}", f"meow-rs {build['meow']['version']}",
+    )
+    figure.legend([Patch(color=palette[name]) for name in NAMES], legends, loc="upper left",
+                  bbox_to_anchor=(0.055, 0.91 if len(panels) == 4 else 0.935),
+                  ncol=4, prop=font, frameon=False)
+
+    for axis, (label, key, unit, scale, higher) in zip(axes.flat, panels):
+        if scale is None:
+            scale = 1e6 / (8 * first["parameters"]["udp_payload"])
+        groups = []
+        for architecture, architecture_label in ARCHITECTURES.items():
+            replicas = [replica for replica in batch if replica[1]["environment"]["architecture"] == architecture]
+            if not replicas:
+                continue
+            names = NAMES if all(replica[3] == NAMES for replica in replicas) else BINARIES
+            values = []
+            comparable = [
+                [summary.get(f"{scenario}/{name}", {}).get(key) for name in names]
+                for _, _, summary, _, _, _ in replicas
+            ]
+            comparable = [replica for replica in comparable if all(replica)]
+            for replica_values in zip(*comparable):
+                values.append(tuple(scale * stat(value[field] for value in replica_values)
+                                    for field, stat in (("median", median), ("min", min), ("max", max))))
+            groups.append((f"{architecture_label}\n{len(comparable)} 台", values, [palette[name] for name in names]))
+        plot_panel(axis, label, unit, higher, groups, font)
+    figure.text(0.06, 0.018, "同机同轮配对。各架构取各机中位数的中位数，细线为配对样本范围。",
+                fontproperties=font, fontsize=9, color="#536175")
+    figure.savefig(directory / f"{filename}.png", dpi=144)
+    plt.close(figure)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--font", type=Path, default=CHINESE_FONT)
+    parser.add_argument("--expect", nargs="*", default=())
+    args = parser.parse_args()
+    batch, audit = load_batch(args.directory, args.expect)
+    with chinese_font(args.font) as font:
+        for filename, reports in sorted(batch.items()):
+            draw(args.directory, filename, reports, font)
+    (args.directory / "audit.json").write_text(json.dumps(audit, indent=2, ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()

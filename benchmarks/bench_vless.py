@@ -32,6 +32,27 @@ def vision_server(reference, directory):
         yield upstream, authority[0], process, None
 
 
+@contextmanager
+def vision_probe_server(reference, directory):
+    authority = certificate_authority(directory)
+    certificate, key = issue_certificate(
+        directory, authority, "vision-probe",
+        f"subjectAltName=DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
+    )
+    upstream, = available_ports(1)
+    config = {
+        "log-level": "debug",
+        "listeners": [{
+            "name": "benchmark", "type": "vless", "listen": LOOPBACK, "port": upstream,
+            "users": [{"uuid": UUID, "flow": FLOW}], "certificate": certificate.read_text(),
+            "private-key": key.read_text(),
+        }],
+        "rules": ["IN-NAME,benchmark,DIRECT", "MATCH,REJECT"],
+    }
+    with running_process(reference, json.dumps(config), upstream) as (service_dir, process):
+        yield upstream, service_dir / "proxy.log", process
+
+
 def client_config(proxy, upstream, _fingerprint):
     return json.dumps({
         "mixed-port": proxy,

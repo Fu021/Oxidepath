@@ -699,6 +699,40 @@ def balanced_orders(names):
     return orders
 
 
+def verify_vision(reference, binaries, directory, contexts):
+    directory.mkdir()
+    probe_tls, server_tls = contexts
+    checks = {}
+    with bench_vless.vision_probe_server(reference, directory) as (upstream, log, _):
+        with origin(TcpServer, TlsTcpOrigin, server_tls) as target:
+            for name, binary in binaries.items():
+                if binary is None:
+                    continue
+                proxy, = available_ports(1)
+                offset = log.stat().st_size
+                error = None
+                try:
+                    with running_process(
+                        binary, bench_vless.client_config(proxy, upstream, None), proxy,
+                    ):
+                        result = tcp_latency(proxy, target.server_address[1], 40, probe_tls)
+                        if result["completed"] != result["requested"]:
+                            result = tcp_latency(proxy, target.server_address[1], 40, probe_tls)
+                        if result["completed"] != result["requested"]:
+                            error = result
+                except (OSError, RuntimeError) as failure:
+                    error = str(failure)
+                with log.open("rb") as reader:
+                    reader.seek(offset)
+                    trace = reader.read()
+                checks[name] = {
+                    direction: f"XTLS Vision direct {direction} start".encode() in trace
+                    for direction in ("read", "write")
+                }
+                checks[name]["error"] = error
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser(description="Compare loopback proxy performance against the locked reference.")
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
@@ -845,6 +879,9 @@ def main():
                 inner = temporary / "vision-target-ca"
                 inner.mkdir()
                 tls_contexts = bench_vless.target_tls(inner)
+                report["vision"]["direct_probe"] = verify_vision(
+                    reference, binaries, temporary / "vision-direct-probe", tls_contexts,
+                )
                 scenarios = [
                     ("vision-tcp", "vision-tcp", None, TcpServer, TcpOrigin),
                     ("vision-tls13", "vision-tls13", None, TcpServer, TlsTcpOrigin),
