@@ -9,6 +9,7 @@ from http.client import HTTPConnection
 from itertools import permutations
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import platform
@@ -129,10 +130,19 @@ class UdpEchoServer(socketserver.UDPServer):
 
 
 @contextmanager
-def origin(server_type, handler, tls=None):
+def origin(server_type, handler, tls=None, *, separate_process=False):
     host = "::1" if server_type.address_family == socket.AF_INET6 else LOOPBACK
     with server_type((host, 0), handler) as server:
         server.tls = tls
+        if separate_process:
+            worker = multiprocessing.get_context("fork").Process(target=server.serve_forever)
+            worker.start()
+            try:
+                yield server
+            finally:
+                worker.terminate()
+                worker.join()
+            return
         if isinstance(server, socketserver.ThreadingTCPServer):
             server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -442,7 +452,7 @@ def udp_echo(client, header, seconds, rate, payload_size):
             continue
         for _ in range(64):
             try:
-                payload = client.recv(65535)
+                payload = client.recv(len(datagram) + 1)
             except BlockingIOError:
                 break
             received = time.monotonic()
@@ -883,6 +893,8 @@ def main():
                         help="target request rate (repeatable, default: 10000)")
     parser.add_argument("--udp-payload", type=int, default=1200,
                         help="application payload bytes per request, excluding SOCKS5 headers")
+    parser.add_argument("--udp-origin-process", action="store_true",
+                        help="run the direct UDP echo server in its own process")
     parser.add_argument("--anytls-seconds", type=float, default=4)
     parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
@@ -898,6 +910,8 @@ def main():
         args.suite == "anytls" or (args.suite == "classic" and args.classic_profile == "vmess-aead")
     ):
         parser.error("--debug-client-logs requires an AnyTLS or VMess AEAD workload")
+    if args.udp_origin_process and (args.suite != "direct" or "udp" not in (args.scenario or ())):
+        parser.error("--udp-origin-process requires the direct suite with an explicit udp workload")
     if args.anytls_echo_probe_delay_ms is not None and (
         args.anytls_echo_probe_delay_ms < 0 or args.suite != "anytls"
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
@@ -976,6 +990,7 @@ def main():
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
                 "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
                 "anytls_echo_probe_delay_ms": args.anytls_echo_probe_delay_ms,
+                "udp_origin_process": args.udp_origin_process,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
                 "proxy_run_orders": orders if relay_sizes or args.meow else None,
@@ -1062,7 +1077,8 @@ def main():
                 if args.scenario and workload not in args.scenario:
                     continue
                 client_tls, server_tls = tls_contexts if handler is TlsTcpOrigin else (None, None)
-                with origin(server_type, handler, server_tls) as server:
+                with origin(server_type, handler, server_tls,
+                            separate_process=args.udp_origin_process and workload == "udp") as server:
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):
