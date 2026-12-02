@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -99,6 +99,9 @@ jobs:
           if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
             features=()
             default_baseline=c90526dba76113019e8c6778a467ba913eaf7c2b
+          fi
+          if [[ "$PROFILE" == reality ]]; then
+            default_baseline=b4cbf967dcfd1948d9b19977391ba9271b97055c
           fi
           if [[ "$BASELINE_KIND" == previous && -z "$BASELINE_REF" ]]; then
             echo "::error::A previous candidate requires an explicit baseline_ref"
@@ -269,6 +272,27 @@ jobs:
               --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going \
               --tcp-streams 4 --connection-workers 4 --seconds 3 \
               > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
+          done
+          exit "$status"
+      - name: Interleave VLESS Reality workloads
+        if: env.PROFILE == 'reality'
+        run: |
+          status=0
+          shared=(
+            --suite reality --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --tcp-streams 4 --connection-workers 4 --seconds 3
+          )
+          for mode in plain vision; do
+            flow=()
+            if [[ "$mode" == vision ]]; then
+              flow+=(--reality-vision)
+            fi
+            for workload in tcp tls13 short; do
+              python3 benchmarks/bench.py "${shared[@]}" "${flow[@]}" --scenario "reality-$workload" \
+                > "$RUNNER_TEMP/anytls-results/reality-$mode-$workload.json" || status=$?
+            done
           done
           exit "$status"
       - name: Diagnose AnyTLS high-concurrency EOF

@@ -74,6 +74,8 @@ done
 
 `anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中第三组标为「优化前」。
 
+`reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
+
 `hysteria2-payload` 对照单片 256 字节和分片 4,096 字节的 UDP 回包，每档分别发送 1,000 和 5,000 包/秒，使用独立回显进程。配对使用下文直连 UDP 的实际发包率门槛。
 
 `anytls-tail` 测 64 流下载后的短回显。先测常规即时回显，再在 0 和 25 毫秒两档采集回显前后的上游 TCP 套接字，记录探针耗时、实际等待、保留连接数和新增端点数。快照能观察到新增连接，也可能漏掉两次采样之间消失的连接。`python3 benchmarks/analyze_anytls_tail.py benchmarks/results/actions-<运行号>` 汇总有效同轮的建连、第一条回显、P99、去掉前 12 条回显的 P99 和套接字观察。

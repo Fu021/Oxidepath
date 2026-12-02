@@ -20,6 +20,9 @@ TITLES = {
     "vision-tcp": "VLESS Vision 普通 TCP 目标",
     "vision-tls13": "VLESS Vision 内层 TLS 1.3 下载",
     "vision-short": "VLESS Vision 内层 TLS 1.3 短连接",
+    "reality-tcp": "普通 TCP 目标",
+    "reality-tls13": "内层 TLS 1.3 下载",
+    "reality-short": "内层 TLS 1.3 短连接",
     "anytls-tcp": "AnyTLS 持续下载",
     "anytls-upload": "AnyTLS 持续上传",
     "classic-tcp": "持续下载",
@@ -168,10 +171,15 @@ def load_batch(directory, expected):
                         unmatched_rate[number] = rates
                 core = [number for number in core if number not in unmatched_rate]
                 full = [number for number in full if number not in unmatched_rate]
-            probe = report.get("vision", {}).get("direct_probe")
-            if filename in {"vision-tls13", "vision-short"} and probe:
+            reality = report.get("reality")
+            probe = (reality or report.get("vision", {})).get("direct_probe")
+            require_probe = (
+                filename in {"vision-tls13", "vision-short"} and probe
+                or reality and reality["flow"] and filename.endswith(("-tls13", "-short"))
+            )
+            if require_probe:
                 probe_matches = {
-                    name for name, check in probe.items()
+                    name for name, check in (probe or {}).items()
                     if check["read"] and check["write"] and check["error"] is None
                 }
                 if not set(BINARIES) <= probe_matches:
@@ -211,13 +219,16 @@ def draw(directory, filename, batch, font):
     title = TITLES[workload]
     if first.get("classic"):
         title = f"{PROFILES[first['classic']['profile']]} {title}"
+    if first.get("reality"):
+        flow = "Vision" if first["reality"]["flow"] else "无 Vision"
+        title = f"VLESS Reality · {flow} · {title}"
     panels = TCP
     if workload in {"udp", "hysteria2-udp", "classic-udp"}:
         panels = UDP
         title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
         if workload == "hysteria2-udp":
             title += f" · {first['parameters']['udp_payload']:,} 字节"
-    elif workload in {"vision-short", "classic-short"}:
+    elif workload in {"vision-short", "reality-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"
     elif workload in {"rules-domain", "rules-cidr"}:

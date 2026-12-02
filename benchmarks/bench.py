@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import partial
 import gzip
 import hashlib
 from http.client import HTTPConnection
@@ -56,7 +57,10 @@ TCP_TRANSFERS = {
     "tcp-4k": (4096, 10_000),
 }
 TCP_UPLOADS = ("anytls-upload", "classic-upload")
-TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13", "classic-tcp")
+TCP_DOWNLOADS = (
+    "tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13",
+    "reality-tcp", "reality-tls13", "classic-tcp",
+)
 TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, *TCP_UPLOADS)
 UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp", "classic-udp")
 DNS_SETTINGS = {
@@ -573,13 +577,15 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         proxy, = available_ports(1, udp=True)
         if args.suite == "anytls":
             seconds = args.anytls_seconds
-        make_config = {
-            "hysteria2": bench_hysteria2.client_config,
-            "vision": bench_vless.client_config,
-        }.get(args.suite, client_config)
         pin = fingerprint if meow else None
-        config = (bench_classic.client_config(proxy, upstream_port, args.classic_profile)
-                  if args.suite == "classic" else make_config(proxy, upstream_port, pin))
+        if args.suite == "classic":
+            config = bench_classic.client_config(proxy, upstream_port, args.classic_profile)
+        elif args.suite in {"vision", "reality"}:
+            flow = bench_vless.FLOW if args.suite == "vision" or args.reality_vision else ""
+            config = bench_vless.client_config(proxy, upstream_port, public_key=fingerprint, flow=flow)
+        else:
+            make_config = bench_hysteria2.client_config if args.suite == "hysteria2" else client_config
+            config = make_config(proxy, upstream_port, pin)
         if args.debug_client_logs:
             diagnostic_config = json.loads(config)
             diagnostic_config["log-level"] = "debug"
@@ -620,7 +626,7 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         if scenario in TCP_STREAM_WORKLOADS:
             upload = scenario in TCP_UPLOADS
             warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload, host=host)
-            retry_warmup = args.suite in {"hysteria2", "vision", "classic"} or args.anytls_relay_size
+            retry_warmup = args.suite in {"hysteria2", "vision", "reality", "classic"} or args.anytls_relay_size
             if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
                 warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload, host=host)
@@ -827,11 +833,11 @@ def balanced_orders(names):
     return orders
 
 
-def verify_vision(reference, binaries, directory, contexts):
+def verify_vision(binaries, directory, contexts, start_server):
     directory.mkdir()
     probe_tls, server_tls = contexts
     checks = {}
-    with bench_vless.vision_probe_server(reference, directory) as (upstream, log, _):
+    with start_server(directory, debug=True) as ((upstream, authority, _, public_key), log):
         with origin(TcpServer, TlsTcpOrigin, server_tls) as target:
             for name, binary in binaries.items():
                 if binary is None:
@@ -841,8 +847,11 @@ def verify_vision(reference, binaries, directory, contexts):
                 error = None
                 try:
                     with running_process(
-                        binary, bench_vless.client_config(proxy, upstream, None), proxy,
+                        binary, bench_vless.client_config(proxy, upstream, public_key=public_key), proxy,
+                        environment={"SSL_CERT_FILE": str(authority)} if public_key else None,
                     ):
+                        if public_key:
+                            time.sleep(0.2)
                         result = tcp_latency(proxy, target.server_address[1], 40, probe_tls)
                         if result["completed"] != result["requested"]:
                             result = tcp_latency(proxy, target.server_address[1], 40, probe_tls)
@@ -869,7 +878,9 @@ def main():
     parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
                         help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
-    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2", "vision", "classic"), default="direct")
+    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2", "vision", "reality", "classic"),
+                        default="direct")
+    parser.add_argument("--reality-vision", action="store_true", help="enable Vision flow for the Reality suite")
     parser.add_argument("--classic-profile", choices=bench_classic.PROFILES)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
@@ -877,7 +888,7 @@ def main():
     parser.add_argument("--scenario", action="append",
                         choices=(*TCP_STREAM_WORKLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
                                  "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse",
-                                 "vision-short", "classic-short", *RULE_WORKLOADS),
+                                 "vision-short", "reality-short", "classic-short", *RULE_WORKLOADS),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--tcp-inbound", choices=("socks5", "http-connect"), default="socks5",
@@ -923,7 +934,9 @@ def main():
         parser.error("HTTP CONNECT requires explicitly selected fixed-size TCP workloads")
     if bool(args.classic_profile) != (args.suite == "classic"):
         parser.error("--classic-profile is required for the classic suite")
-    suite_prefixes = ("anytls-", "hysteria2-", "vision-", "classic-")
+    if args.reality_vision and args.suite != "reality":
+        parser.error("--reality-vision requires --suite reality")
+    suite_prefixes = ("anytls-", "hysteria2-", "vision-", "reality-", "classic-")
     if args.suite == "direct":
         invalid_scenario = any(name.startswith(suite_prefixes) for name in args.scenario or [])
     else:
@@ -1045,22 +1058,33 @@ def main():
                 scenarios = [("hysteria2-tcp", "hysteria2-tcp", None, TcpServer, TcpOrigin)]
                 scenarios.extend((f"hysteria2-udp-{rate}", "hysteria2-udp", rate, UdpEchoServer, UdpOrigin)
                                  for rate in args.udp_rate)
-            elif args.suite == "vision":
-                report["vision"] = {
-                    "server": "mihomo", "outer_tls": True, "outer_tls_cert_verification": False,
-                    "flow": bench_vless.FLOW,
-                }
-                fixture = services.enter_context(bench_vless.vision_server(reference, temporary))
-                inner = temporary / "vision-target-ca"
+            elif args.suite in {"vision", "reality"}:
+                flow = bench_vless.FLOW if args.suite == "vision" or args.reality_vision else ""
+                if args.suite == "reality":
+                    start_server = partial(bench_vless.reality_server, reference, flow=flow)
+                    report["reality"] = {
+                        "server": "mihomo", "flow": flow, "sni": bench_vless.COVER_NAME,
+                        "client_fingerprint": "chrome",
+                    }
+                else:
+                    start_server = partial(bench_vless.vision_server, reference)
+                    report["vision"] = {
+                        "server": "mihomo", "outer_tls": True, "outer_tls_cert_verification": False,
+                        "flow": flow,
+                    }
+                fixture, _ = services.enter_context(start_server(temporary))
+                inner = temporary / "vless-target-ca"
                 inner.mkdir()
                 tls_contexts = bench_vless.target_tls(inner)
-                report["vision"]["direct_probe"] = verify_vision(
-                    reference, binaries, temporary / "vision-direct-probe", tls_contexts,
-                )
+                if flow:
+                    report[args.suite]["direct_probe"] = verify_vision(
+                        binaries, temporary / "vision-direct-probe", tls_contexts, start_server,
+                    )
                 scenarios = [
-                    ("vision-tcp", "vision-tcp", None, TcpServer, TcpOrigin),
-                    ("vision-tls13", "vision-tls13", None, TcpServer, TlsTcpOrigin),
-                    ("vision-short", "vision-short", None, TcpServer, TlsTcpOrigin),
+                    (f"{args.suite}-{workload}", f"{args.suite}-{workload}", None, TcpServer, handler)
+                    for workload, handler in (
+                        ("tcp", TcpOrigin), ("tls13", TlsTcpOrigin), ("short", TlsTcpOrigin),
+                    )
                 ]
             elif args.suite == "classic":
                 report["classic"] = {"server": "mihomo", "profile": args.classic_profile}

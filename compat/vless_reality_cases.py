@@ -49,6 +49,19 @@ def keypair():
     return tuple(base64.urlsafe_b64encode(encoded[-32:]).rstrip(b"=").decode() for encoded in (private, public))
 
 
+def configure_cover(cover, directory):
+    authority = certificate_authority(directory)
+    certificate, key = issue_certificate(
+        directory, authority, "reality-cover",
+        f"subjectAltName=DNS:{COVER_NAME},DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
+    )
+    cover.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cover.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+    cover.tls.load_cert_chain(certificate, key)
+    cover.tls.set_alpn_protocols(["h2", "http/1.1"])
+    return authority[0], certificate, key
+
+
 def exercise_vless_reality(binary, reference, running_service, check_config, socks_address):
     results = {}
     private, public = keypair()
@@ -57,17 +70,8 @@ def exercise_vless_reality(binary, reference, running_service, check_config, soc
         tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
         stream_origin() as ready, udp_socket(timeout=TIMEOUT) as receiver, forward_relay(Cover) as cover,
     ):
-        directory = Path(temporary)
-        authority = certificate_authority(directory)
-        certificate, key = issue_certificate(
-            directory, authority, "reality-cover",
-            f"subjectAltName=DNS:{COVER_NAME},DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
-        )
-        cover.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cover.tls.minimum_version = ssl.TLSVersion.TLSv1_3
-        cover.tls.load_cert_chain(certificate, key)
-        cover.tls.set_alpn_protocols(["h2", "http/1.1"])
-        trust = {"SSL_CERT_FILE": str(authority[0])}
+        authority, certificate, key = configure_cover(cover, Path(temporary))
+        trust = {"SSL_CERT_FILE": str(authority)}
         address = socks_address(*receiver.getsockname())
         for name, network, flow in (
             ("tcp", "tcp", ""), ("vision", "tcp", FLOW), ("grpc", "grpc", ""),
@@ -125,7 +129,7 @@ def exercise_vless_reality(binary, reference, running_service, check_config, soc
                             with tls_origin(certificate, key) as inner:
                                 for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                                     results[f"{prefix}-inner-{version.name}"] = inner_tls_round_trip(
-                                        proxy, inner, authority[0], version,
+                                        proxy, inner, authority, version,
                                     )
             if name == "tcp":
                 for label, hybrid in (("standard", False), ("hybrid", True)):

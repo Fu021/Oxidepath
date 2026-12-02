@@ -384,13 +384,16 @@ def plot_batch(directory, batch, checks, font):
 
 
 def plot_meow(directory, batch, source, font):
-    reference_version = batch[0][2]["reference"]["version"]
-    binaries, colors, labels = series(batch[0][1], batch[0][2])
+    _, build, report = batch[0]
+    reference_version = report["reference"]["version"]
+    binaries, colors, labels = series(build, report)
     legend = dict(zip(binaries, zip(labels, colors)))
+    if not build.get("compare_candidate", True):
+        legend["baseline"] = legend.pop("oxidepath")
     meow_label, meow_color = DISPLAY_SERIES["meow"]
     if "meow" in legend:
         legend["meow"] = (meow_label, meow_color)
-        linux_meow_version = batch[0][2]["binaries"]["meow"]["version"].split()[-1]
+        linux_meow_version = report["binaries"]["meow"]["version"].split()[-1]
         meow_versions = f"meow-rs · Linux {linux_meow_version} · macOS {source['meow_version']}\n"
     else:
         legend["meow"] = (f"{meow_label} README {source['meow_version']}", meow_color)
