@@ -18,13 +18,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     outbound::{
         AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association, Stream,
-        TrojanAssociation, VlessAssociation, VmessAssociation,
+        TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
         Network, Route, Target, dial_endpoint, hysteria2, route_target,
         statistics::{Guard, Manager, Metadata},
-        tuic,
     },
 };
 
@@ -145,7 +144,7 @@ impl FramedAssociation {
 
 enum QuicAssociation {
     Hysteria2(hysteria2::Association),
-    Tuic(tuic::Association),
+    Tuic(TuicAssociation),
 }
 
 impl QuicAssociation {
@@ -575,7 +574,7 @@ pub(super) async fn run_session(
                     let open = async {
                         match entry.as_ref() {
                             Entry::Hysteria2(proxy) => proxy.associate(config, resolver).await.map(QuicAssociation::Hysteria2),
-                            Entry::Tuic(proxy) => proxy.associate(config, resolver).await.map(QuicAssociation::Tuic),
+                            Entry::Tuic(proxy) => proxy.associate(address, config, resolver).await.map(QuicAssociation::Tuic),
                             _ => unreachable!(),
                         }
                     };

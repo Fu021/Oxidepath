@@ -306,7 +306,9 @@ rules:
 
 TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`，使用 Quinn 的相应实现。
 
-TUIC v4 的 `token`、0-RTT、UDP over Stream 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
+设置 `udp-over-stream: true` 可使用 QUIC 双向流传输 UDP，`udp-over-stream-version` 支持 `1` 和 `2`，默认版本为 `1`。
+
+TUIC v4 的 `token`、0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
 ## 配置 VMess 出站
 

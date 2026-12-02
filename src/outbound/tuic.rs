@@ -18,6 +18,7 @@ use crate::{
         Target, quic,
         statistics::make_id,
         tuic::{Association, Client, RelayMode},
+        uot,
         vless::parse_standard_uuid,
     },
 };
@@ -45,6 +46,8 @@ pub(crate) struct TuicOptions {
     congestion_controller: String,
     heartbeat_interval: u64,
     disable_mtu_discovery: bool,
+    udp_over_stream: bool,
+    udp_over_stream_version: i64,
 }
 
 pub(crate) struct Tuic {
@@ -54,6 +57,12 @@ pub(crate) struct Tuic {
     pub server: Target,
     server_name: String,
     client: Client,
+    uot: Option<uot::Version>,
+}
+
+pub(crate) enum TuicAssociation {
+    Native(Association),
+    Uot(uot::Association<quic::Stream>),
 }
 
 impl Tuic {
@@ -70,6 +79,11 @@ impl Tuic {
         };
         ServerName::try_from(server_name.as_str()).map_err(invalid)?;
         let _ = options.ech_opts.parse(&server_name)?;
+        let version = match options.udp_over_stream_version {
+            0 | 1 => uot::Version::V1,
+            2 => uot::Version::V2,
+            _ => return Err(invalid("unsupported TUIC UDP over Stream version")),
+        };
         let mut tls = tls::client_config(
             directory,
             tls::Options {
@@ -135,6 +149,7 @@ impl Tuic {
                 port: options.port,
             },
             server_name,
+            uot: options.udp_over_stream.then_some(version),
             client: Client::new(
                 config,
                 parse_standard_uuid(&options.uuid).unwrap_or_default(),
@@ -161,13 +176,23 @@ impl Tuic {
 
     pub async fn associate(
         &self,
+        address: SocketAddr,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<Association> {
-        self.client
-            .session(self.addresses(config, resolver), &self.server_name)
-            .await?
-            .associate()
+    ) -> io::Result<TuicAssociation> {
+        if let Some(version) = self.uot {
+            let (stream, _) = self.connect(&version.target(), config, resolver).await?;
+            Ok(TuicAssociation::Uot(uot::Association::new(
+                stream, version, address,
+            )))
+        } else {
+            Ok(TuicAssociation::Native(
+                self.client
+                    .session(self.addresses(config, resolver), &self.server_name)
+                    .await?
+                    .associate()?,
+            ))
+        }
     }
 
     async fn addresses(
@@ -181,5 +206,21 @@ impl Tuic {
         Ok(addresses
             .into_iter()
             .filter(|address| !config.listens_on(*address, true)))
+    }
+}
+
+impl TuicAssociation {
+    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Native(association) => association.send(address, payload).await,
+            Self::Uot(association) => association.send(address, payload).await,
+        }
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        match self {
+            Self::Native(association) => association.receive().await,
+            Self::Uot(association) => association.receive().await,
+        }
     }
 }
