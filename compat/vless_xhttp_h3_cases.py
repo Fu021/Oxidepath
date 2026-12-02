@@ -48,7 +48,7 @@ def exercise_vless_xhttp_h3(binary, reference, fixture, running_service, check_c
         stream_origin() as ready, udp_socket(timeout=TIMEOUT) as first,
         udp_socket(timeout=TIMEOUT) as second,
     ):
-        upstream, proxy = available_ports(2, udp=True)
+        upstream, = available_ports(1, udp=True)
         listener = {
             "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
             "users": [{"uuid": UUID}], "allow-insecure": True,
@@ -58,6 +58,7 @@ def exercise_vless_xhttp_h3(binary, reference, fixture, running_service, check_c
         with running_service(reference, json.dumps(server), upstream), forwarder(
             fixture, upstream, certificate, key,
         ) as quic_port:
+            proxy, = available_ports(1, udp=True)
             node = {
                 "name": "Relay", "type": "vless", "server": LOOPBACK, "port": quic_port,
                 "uuid": UUID, "network": "xhttp", "udp": True, "alpn": ["h3"],

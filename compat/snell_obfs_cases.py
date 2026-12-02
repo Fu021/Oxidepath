@@ -97,11 +97,14 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
                 ) == peer
             with socket.create_server((LOOPBACK, 0)) as wire:
                 wire_port = wire.getsockname()[1]
-                wire_config = configuration | {"proxies": [node | {"port": wire_port}]}
+                wire_proxy, = available_ports(1, udp=True)
+                wire_config = configuration | {
+                    "mixed-port": wire_proxy, "proxies": [node | {"port": wire_port}],
+                }
                 expected_host = server_obfs["host"]
                 if mode == "http":
                     expected_host = f"{expected_host}:{wire_port}"
-                with running_service(binary, json.dumps(wire_config), proxy):
-                    wait_for_stream(proxy, ready)
-                    results[f"{prefix}-host"] = observed_obfs_host(proxy, wire, mode) == expected_host
+                with running_service(binary, json.dumps(wire_config), wire_proxy):
+                    wait_for_stream(wire_proxy, ready)
+                    results[f"{prefix}-host"] = observed_obfs_host(wire_proxy, wire, mode) == expected_host
     return results
