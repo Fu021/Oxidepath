@@ -101,7 +101,7 @@ mod linux {
     ) -> io::Result<()> {
         let switched = {
             let mut upload = BufferedDirection::new(BUFFER_SIZE);
-            let mut download = BufferedDirection::new(VLESS_DOWNLOAD_BUFFER);
+            let mut download = BufferedDirection::new(BUFFER_SIZE);
             poll_fn(|context| {
                 let can_switch = |upload: &BufferedDirection,
                                   download: &BufferedDirection,
