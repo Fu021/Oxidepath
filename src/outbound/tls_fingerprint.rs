@@ -26,7 +26,11 @@ use rustls_shaped::{
 };
 use tokio::net::TcpStream;
 
-use crate::{config::Config, dns::Resolver, tunnel::shaped_tls};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{shadowtls, shaped_tls},
+};
 
 use super::tls;
 
@@ -243,7 +247,15 @@ struct Definition {
 #[derive(Debug)]
 struct ClientHello {
     profile: Profile,
-    ech: bool,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mode {
+    Tls,
+    Ech,
+    ShadowTlsV2,
+    ShadowTlsV3,
 }
 
 impl ClientHelloCustomizer for ClientHello {
@@ -252,8 +264,11 @@ impl ClientHelloCustomizer for ClientHello {
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let definition = self.profile.definition();
+        let ech = self.mode == Mode::Ech;
+        let shadow_v2 = self.mode == Mode::ShadowTlsV2;
+        let shadow_v3 = self.mode == Mode::ShadowTlsV3;
         let mut shares = vec![NamedGroup::X25519];
-        if definition.hybrid_share {
+        if definition.hybrid_share && !shadow_v2 {
             shares.insert(0, NamedGroup::X25519MLKEM768);
         }
         if definition.p256_share {
@@ -268,10 +283,10 @@ impl ClientHelloCustomizer for ClientHello {
             .map(CipherSuite::from)
             .collect::<Vec<_>>();
         let group_marker = grease(rng.random());
-        let groups = (definition.grease && !self.ech)
+        let groups = (definition.grease && !ech)
             .then_some(group_marker)
             .into_iter()
-            .chain(definition.hybrid_share.then_some(HYBRID))
+            .chain((definition.hybrid_share && !shadow_v2).then_some(HYBRID))
             .chain(definition.groups.iter().copied())
             .map(NamedGroup::from)
             .collect::<Vec<_>>();
@@ -279,12 +294,13 @@ impl ClientHelloCustomizer for ClientHello {
         if definition.order.contains(&35) {
             forced = forced.with_session_ticket_request();
         }
-        if definition.order.contains(&18) {
+        if shadow_v3 || definition.order.contains(&18) {
             forced = forced.with_signed_certificate_timestamp_empty();
         }
         let raw = definition
             .order
             .iter()
+            .filter(|_| !shadow_v3)
             .filter_map(|extension| {
                 let data: &[u8] = match extension {
                     28 => b"\x40\x01",
@@ -299,7 +315,7 @@ impl ClientHelloCustomizer for ClientHello {
             .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(ciphers)?)
             .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?)
             .with_forced_extensions(forced);
-        if self.ech {
+        if ech {
             let selectable = &context.crypto_provider.kx_groups;
             let groups = groups
                 .into_iter()
@@ -331,19 +347,16 @@ impl ClientHelloCustomizer for ClientHello {
                 .chain(definition.versions.iter().copied())
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
-            let signature_length = (definition.signatures.len() * 2) as u16;
-            let signature_data = signature_length
-                .to_be_bytes()
-                .into_iter()
-                .chain(
-                    definition
-                        .signatures
-                        .iter()
-                        .flat_map(|code| code.to_be_bytes()),
-                )
-                .collect();
-            let mut exact = vec![ClientHelloExactExtension::new(13, signature_data)?];
-            if definition.order.contains(&ECH) {
+            let mut exact = vec![signature_extension(13, definition.signatures)?];
+            if shadow_v3 {
+                exact.push(signature_extension(
+                    50,
+                    &[
+                        0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503,
+                        0x0603, 0x0201, 0x0203,
+                    ],
+                )?);
+            } else if definition.order.contains(&ECH) {
                 let (aead, length) = if definition.shuffle {
                     (1, 144 + 32 * rng.random_range(0..4))
                 } else {
@@ -369,34 +382,45 @@ impl ClientHelloCustomizer for ClientHello {
         if !definition.order.contains(&45) {
             plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![45])?);
         }
-        let mut order = definition.order.to_vec();
-        if definition.shuffle {
+        let mut order = if shadow_v3 {
+            let mut order = vec![0, 11, 35, 0xff01, 23, 18, 5, 10, 13, 50, 16, 43, 51, 45];
+            order.retain(|extension| {
+                !matches!(extension, 35 | 45) || definition.order.contains(extension)
+            });
+            order
+        } else {
+            definition.order.to_vec()
+        };
+        if definition.shuffle && !shadow_v3 {
             order.shuffle(&mut rng);
         }
         order.push(44);
         if definition.grease {
-            let first_extension = grease(rng.random());
-            let mut last_extension = grease(rng.random());
-            if last_extension == first_extension {
-                last_extension ^= 0x1010;
-            }
             let mut grease_plan = ClientHelloGreasePlan::new(group_marker)?
                 .with_cipher_suite_position(0)
-                .with_key_share_position(0)
-                .with_extension(ClientHelloGreaseExtension::new(first_extension, 0, vec![])?)?
-                .with_extension(ClientHelloGreaseExtension::new(
-                    last_extension,
-                    order.len(),
-                    vec![0],
-                )?)?;
-            if self.ech {
+                .with_key_share_position(0);
+            if !shadow_v3 {
+                let first_extension = grease(rng.random());
+                let mut last_extension = grease(rng.random());
+                if last_extension == first_extension {
+                    last_extension ^= 0x1010;
+                }
+                grease_plan = grease_plan
+                    .with_extension(ClientHelloGreaseExtension::new(first_extension, 0, vec![])?)?
+                    .with_extension(ClientHelloGreaseExtension::new(
+                        last_extension,
+                        order.len(),
+                        vec![0],
+                    )?)?;
+            }
+            if ech {
                 grease_plan = grease_plan
                     .with_supported_group_position(0)
                     .with_supported_version_position(0);
             }
             plan = plan.with_grease(grease_plan);
         }
-        if definition.padding && !self.ech {
+        if definition.padding && matches!(self.mode, Mode::Tls | Mode::ShadowTlsV2) {
             order.push(21);
             plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
         }
@@ -404,6 +428,19 @@ impl ClientHelloCustomizer for ClientHello {
             ClientHelloExtensionOrder::try_from(order)?,
         )))
     }
+}
+
+fn signature_extension(
+    extension: u16,
+    signatures: &[u16],
+) -> Result<ClientHelloExactExtension, Error> {
+    let length = (signatures.len() * 2) as u16;
+    let data = length
+        .to_be_bytes()
+        .into_iter()
+        .chain(signatures.iter().flat_map(|code| code.to_be_bytes()))
+        .collect();
+    ClientHelloExactExtension::new(extension, data)
 }
 
 fn grease_ech(rng: &mut impl Rng, aead: u8, payload_length: u16) -> Result<Vec<u8>, Error> {
@@ -467,14 +504,7 @@ impl Client {
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let check = tls::CertificateCheck::new(
-            options.skip_cert_verify,
-            options.name_cert_verify,
-            options.fingerprint,
-        )?;
-        let credentials =
-            tls::client_credentials(directory, options.certificate, options.private_key)?;
-        let settings = shaped_tls::ClientSettings::new(check, credentials);
+        let settings = client_settings(directory, &options)?;
         let transport = match ech {
             Some(source) => Transport::Ech {
                 settings,
@@ -492,12 +522,8 @@ impl Client {
         ech: Option<&[u8]>,
     ) -> io::Result<Arc<ClientConfig>> {
         let mut config = settings.config(ech)?;
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        config.cert_decompressors = profile.definition().decompressors.to_vec();
-        config.client_hello_customizer = Some(Arc::new(ClientHello {
-            profile,
-            ech: ech.is_some(),
-        }));
+        let mode = if ech.is_some() { Mode::Ech } else { Mode::Tls };
+        configure(&mut config, profile, mode);
         Ok(Arc::new(config))
     }
 
@@ -526,4 +552,64 @@ impl Client {
         };
         shaped_tls::Stream::connect(socket, tls, self.name.clone()).await
     }
+}
+
+pub(super) struct ShadowV2Client {
+    config: Arc<ClientConfig>,
+    name: ServerName<'static>,
+}
+
+impl ShadowV2Client {
+    pub(super) fn new(
+        name: &str,
+        directory: &Path,
+        options: tls::Options<'_>,
+        profile: Profile,
+    ) -> io::Result<Self> {
+        let name = ServerName::try_from(name.to_owned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut config = client_settings(directory, &options)?.config(None)?;
+        configure(&mut config, profile, Mode::ShadowTlsV2);
+        if let Some([protocol]) = options.alpn
+            && protocol == "http/1.1"
+        {
+            config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        }
+        Ok(Self {
+            config: Arc::new(config),
+            name,
+        })
+    }
+
+    pub(super) async fn connect(
+        &self,
+        stream: shadowtls::V2Handshake,
+    ) -> io::Result<shadowtls::V2Stream> {
+        let stream =
+            shaped_tls::Stream::connect(stream, Arc::clone(&self.config), self.name.clone())
+                .await?;
+        let (handshake, tls) = stream.into_inner();
+        handshake.into_shaped_stream(tls)
+    }
+}
+
+fn client_settings(
+    directory: &Path,
+    options: &tls::Options<'_>,
+) -> io::Result<shaped_tls::ClientSettings> {
+    let check = tls::CertificateCheck::new(
+        options.skip_cert_verify,
+        options.name_cert_verify,
+        options.fingerprint,
+    )?;
+    let credentials = tls::client_credentials(directory, options.certificate, options.private_key)?;
+    Ok(shaped_tls::ClientSettings::new(check, credentials))
+}
+
+pub(super) fn configure(config: &mut ClientConfig, profile: Profile, mode: Mode) {
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    if mode != Mode::ShadowTlsV3 {
+        config.cert_decompressors = profile.definition().decompressors.to_vec();
+    }
+    config.client_hello_customizer = Some(Arc::new(ClientHello { profile, mode }));
 }

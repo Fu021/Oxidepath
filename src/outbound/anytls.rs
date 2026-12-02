@@ -17,7 +17,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, anytls, dial_endpoint, shadowtls, statistics::make_id, uot},
+    tunnel::{Target, anytls, dial_endpoint, shadowtls, shaped_tls, statistics::make_id, uot},
 };
 
 use super::{encode_socks_address, tls, tls_fingerprint};
@@ -60,6 +60,7 @@ enum Transport {
     Ech(Box<tls::EchClient>),
     ShadowTlsV1(tls::Client),
     ShadowTlsV2(tls::Client, Box<hmac::Key>),
+    ShadowTlsV2Fingerprint(tls_fingerprint::ShadowV2Client, Box<hmac::Key>),
     ShadowTlsV3(shadowtls::v3::Client),
 }
 
@@ -166,29 +167,42 @@ impl Transport {
             &options.sni
         };
         let ech = options.ech_opts.parse(server)?;
-        let profile = tls_fingerprint::Profile::parse(&options.client_fingerprint)?;
-        if profile.is_some() && version != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "AnyTLS client fingerprints with ShadowTLS are not supported",
-            ));
-        }
+        let profile = if version == 1 {
+            None
+        } else {
+            tls_fingerprint::Profile::parse(&options.client_fingerprint)?
+        };
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         if version == 3 {
+            let mut config = shaped_tls::ClientSettings::new(
+                tls::CertificateCheck::new(
+                    options.skip_cert_verify,
+                    &options.name_cert_verify,
+                    &options.fingerprint,
+                )?,
+                tls::client_credentials(directory, &options.certificate, &options.private_key)?,
+            )
+            .config(None)?;
+            config.cert_decompressors.clear();
+            config.cert_compressors.clear();
+            let alpn = options.alpn.as_deref().unwrap_or(&default_alpn);
+            if let Some(profile) = profile {
+                tls_fingerprint::configure(
+                    &mut config,
+                    profile,
+                    tls_fingerprint::Mode::ShadowTlsV3,
+                );
+            }
+            if profile.is_none() || matches!(alpn, [protocol] if protocol == "http/1.1") {
+                config.alpn_protocols = alpn
+                    .iter()
+                    .map(|protocol| protocol.as_bytes().to_vec())
+                    .collect();
+            }
             return Ok(Self::ShadowTlsV3(shadowtls::v3::Client::new(
                 shadowtls::v3::Options {
                     name: server,
-                    check: tls::CertificateCheck::new(
-                        options.skip_cert_verify,
-                        &options.name_cert_verify,
-                        &options.fingerprint,
-                    )?,
-                    credentials: tls::client_credentials(
-                        directory,
-                        &options.certificate,
-                        &options.private_key,
-                    )?,
-                    alpn: options.alpn.as_deref().unwrap_or(&default_alpn),
+                    config,
                     password: &shadow.password,
                 },
             )?));
@@ -223,6 +237,15 @@ impl Transport {
                 )?))),
                 None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
             };
+        }
+        if let Some(profile) = profile {
+            let client =
+                tls_fingerprint::ShadowV2Client::new(server, directory, tls_options, profile)?;
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                shadow.password.as_bytes(),
+            );
+            return Ok(Self::ShadowTlsV2Fingerprint(client, Box::new(key)));
         }
         let versions = if version == 1 {
             &[&TLS12]
@@ -266,6 +289,12 @@ impl Transport {
                 let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
                 Ok(Either::Right(Either::Left(Box::new(
                     handshake.into_stream(tls)?,
+                ))))
+            }
+            Self::ShadowTlsV2Fingerprint(client, key) => {
+                let handshake = shadowtls::V2Handshake::new(socket, key);
+                Ok(Either::Right(Either::Left(Box::new(
+                    client.connect(handshake).await?,
                 ))))
             }
             Self::ShadowTlsV3(client) => Ok(Either::Right(Either::Right(Either::Left(Box::new(

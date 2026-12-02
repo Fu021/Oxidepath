@@ -24,11 +24,6 @@ use tokio_util::{
     codec::{Decoder, Encoder, Framed},
 };
 
-use crate::{
-    outbound::{CertificateCheck, ClientCredentials},
-    tunnel::shaped_tls,
-};
-
 use super::{APPLICATION_DATA, MAX_PAYLOAD, RECORD_HEADER, RecordCodec, RecordStream, take_record};
 
 const SESSION_START: usize = 39;
@@ -51,30 +46,22 @@ pub(crate) struct Client {
 
 pub(crate) struct Options<'a> {
     pub name: &'a str,
-    pub check: CertificateCheck,
-    pub credentials: Option<ClientCredentials>,
-    pub alpn: &'a [String],
+    pub config: ClientConfig,
     pub password: &'a str,
 }
 
 impl Client {
     pub fn new(options: Options<'_>) -> io::Result<Self> {
         let name = parse_name(options.name)?;
-        let mut config =
-            shaped_tls::ClientSettings::new(options.check, options.credentials).config(None)?;
-        config.alpn_protocols = options
-            .alpn
-            .iter()
-            .map(|protocol| protocol.as_bytes().to_vec())
-            .collect();
-        config.cert_decompressors.clear();
-        config.cert_compressors.clear();
+        let mut config = options.config;
         let key = Arc::new(hmac::Key::new(
             hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
             options.password.as_bytes(),
         ));
+        let customizer = config.client_hello_customizer.take();
         config.client_hello_customizer = Some(Arc::new(ClientHelloAuth {
-            key: Arc::clone(&key),
+            finalizer: Arc::new(SessionProof(Arc::clone(&key))),
+            customizer,
         }));
         Ok(Self {
             config: Arc::new(config),
@@ -190,32 +177,39 @@ impl Handshake {
     }
 }
 
+#[derive(Debug)]
 struct ClientHelloAuth {
-    key: Arc<hmac::Key>,
-}
-
-impl std::fmt::Debug for ClientHelloAuth {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        output.write_str("ShadowTLS v3 ClientHello authentication")
-    }
+    finalizer: Arc<SessionProof>,
+    customizer: Option<Arc<dyn ClientHelloCustomizer>>,
 }
 
 impl ClientHelloCustomizer for ClientHelloAuth {
     fn build_client_hello_plan(
         &self,
-        _context: ClientHelloContext<'_>,
+        context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
+        let plan = match &self.customizer {
+            Some(customizer) => customizer
+                .build_client_hello_plan(context)?
+                .unwrap_or_default(),
+            None => ClientHelloPlan::new(),
+        };
         Ok(Some(
-            ClientHelloPlan::new()
-                .with_session_id(ClientHelloSessionId::try_from(vec![0; 32])?)
-                .with_finalizer(Arc::new(Self {
-                    key: Arc::clone(&self.key),
-                })),
+            plan.with_session_id(ClientHelloSessionId::try_from(vec![0; 32])?)
+                .with_finalizer(self.finalizer.clone()),
         ))
     }
 }
 
-impl FinalizesClientHello for ClientHelloAuth {
+struct SessionProof(Arc<hmac::Key>);
+
+impl std::fmt::Debug for SessionProof {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("ShadowTLS v3 session proof")
+    }
+}
+
+impl FinalizesClientHello for SessionProof {
     fn finalize_client_hello(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
         if bytes.len() < SESSION_END || bytes[SESSION_START - 1] != 32 {
             return Err(Error::General("invalid ShadowTLS v3 ClientHello".into()));
@@ -226,7 +220,7 @@ impl FinalizesClientHello for ClientHelloAuth {
         rand::fill(&mut bytes[SESSION_START..AUTH_START])
             .map_err(|_| Error::General("ShadowTLS v3 randomness unavailable".into()))?;
         bytes[AUTH_START..SESSION_END].fill(0);
-        let proof = hmac::sign(&self.key, bytes);
+        let proof = hmac::sign(&self.0, bytes);
         bytes[AUTH_START..SESSION_END].copy_from_slice(&proof.as_ref()[..AUTH_LENGTH]);
         Ok(())
     }

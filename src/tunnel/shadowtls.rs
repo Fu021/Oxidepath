@@ -8,6 +8,7 @@ use std::{
 
 use aws_lc_rs::hmac;
 use futures_util::{Sink, Stream as FuturesStream};
+use rustls_shaped as shaped;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -39,6 +40,20 @@ impl V2Handshake {
     }
 
     pub fn into_stream(self, tls: ClientConnection) -> io::Result<V2Stream> {
+        self.finish(
+            (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3))
+                .then(|| OuterConnection::Standard(Box::new(tls))),
+        )
+    }
+
+    pub fn into_shaped_stream(self, tls: shaped::ClientConnection) -> io::Result<V2Stream> {
+        self.finish(
+            (tls.protocol_version() == Some(shaped::ProtocolVersion::TLSv1_3))
+                .then(|| OuterConnection::Shaped(Box::new(tls))),
+        )
+    }
+
+    fn finish(self, outer_tls: Option<OuterConnection>) -> io::Result<V2Stream> {
         if !self.received.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -48,8 +63,6 @@ impl V2Handshake {
         let proof = self.transcript.sign().as_ref()[..PROOF_LEN]
             .try_into()
             .unwrap();
-        let outer_tls =
-            (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3)).then(|| Box::new(tls));
         Ok(RecordStream {
             framed: self.framed.map_codec(|_| Records {
                 proof: Some(proof),
@@ -174,7 +187,12 @@ impl<Codec: RecordCodec> AsyncWrite for RecordStream<Codec> {
 
 pub(crate) struct Records {
     proof: Option<[u8; PROOF_LEN]>,
-    outer_tls: Option<Box<ClientConnection>>,
+    outer_tls: Option<OuterConnection>,
+}
+
+enum OuterConnection {
+    Standard(Box<ClientConnection>),
+    Shaped(Box<shaped::ClientConnection>),
 }
 
 impl RecordCodec for Records {
@@ -208,14 +226,24 @@ impl Decoder for Records {
     }
 }
 
-fn consume_outer_record(tls: &mut ClientConnection, record: &[u8]) -> bool {
+fn consume_outer_record(tls: &mut OuterConnection, record: &[u8]) -> bool {
     let mut input = Cursor::new(record);
     while input.position() < record.len() as u64 {
-        if !matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
-            || !tls
-                .process_new_packets()
-                .is_ok_and(|state| state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed())
-        {
+        let consumed = match tls {
+            OuterConnection::Standard(tls) => {
+                matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
+                    && tls.process_new_packets().is_ok_and(|state| {
+                        state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
+                    })
+            }
+            OuterConnection::Shaped(tls) => {
+                matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
+                    && tls.process_new_packets().is_ok_and(|state| {
+                        state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
+                    })
+            }
+        };
+        if !consumed {
             return false;
         }
     }
