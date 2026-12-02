@@ -65,6 +65,7 @@ from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
+from vmess_cases import exercise_vmess
 
 
 ROOT = Path(__file__).resolve().parent
@@ -584,6 +585,7 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, socks_address, check_config,
     ))
     results.update(exercise_tuic(binary, reference, running_service, socks_address))
+    results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,

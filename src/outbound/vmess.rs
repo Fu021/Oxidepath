@@ -1,0 +1,308 @@
+use std::{io, net::SocketAddr, path::Path};
+
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_util::either::Either;
+
+use crate::tunnel::{
+    Target,
+    grpc::Stream as GrpcStream,
+    statistics::make_id,
+    vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
+    vmess::{self, Cipher, Command},
+    xudp,
+};
+
+use super::{
+    grpc,
+    tls::{self, Stream},
+    websocket,
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct VmessOptions {
+    name: String,
+    server: String,
+    port: u16,
+    uuid: String,
+    #[serde(rename = "alterId")]
+    alter_id: i64,
+    cipher: String,
+    network: String,
+    tls: bool,
+    servername: String,
+    skip_cert_verify: bool,
+    name_cert_verify: String,
+    fingerprint: String,
+    certificate: String,
+    private_key: String,
+    alpn: Option<Vec<String>>,
+    ws_opts: websocket::Options,
+    grpc_opts: grpc::Options,
+    udp: bool,
+    xudp: bool,
+    packet_addr: bool,
+    packet_encoding: String,
+    global_padding: bool,
+    authenticated_length: bool,
+}
+
+enum Transport {
+    Tcp,
+    Websocket(websocket::Client),
+    Grpc(grpc::Client),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacketEncoding {
+    Fixed,
+    PacketAddr,
+    Xudp,
+}
+
+pub(crate) struct Vmess {
+    pub name: String,
+    pub id: String,
+    pub health: super::HealthHistory,
+    pub server: Target,
+    pub udp: bool,
+    client: vmess::Client,
+    tls: Option<tls::Client>,
+    transport: Transport,
+    encoding: PacketEncoding,
+}
+
+pub(crate) type VmessStream =
+    vmess::Stream<Either<Stream, Either<Box<websocket::Transport>, Box<GrpcStream>>>>;
+
+pub(crate) struct VmessAssociation {
+    stream: VmessStream,
+    encoding: PacketEncoding,
+    destination: SocketAddr,
+    first: bool,
+    received: Vec<u8>,
+}
+
+impl Vmess {
+    pub fn new(options: VmessOptions, directory: &Path) -> io::Result<Self> {
+        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
+            return Err(invalid(
+                "VMess outbounds require a name, server and nonzero port",
+            ));
+        }
+        let cipher = match options.cipher.to_ascii_lowercase().as_str() {
+            "auto"
+                if cfg!(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    target_arch = "s390x"
+                )) =>
+            {
+                Cipher::AesGcm
+            }
+            "aes-128-gcm" => Cipher::AesGcm,
+            "auto" | "chacha20-poly1305" => Cipher::ChaCha20,
+            "none" | "zero" => Cipher::None,
+            _ => return Err(invalid("unsupported VMess cipher")),
+        };
+        if options.alter_id > 0 {
+            return Err(invalid("legacy VMess alterId is not yet supported"));
+        }
+        if options.authenticated_length && cipher != Cipher::None {
+            return Err(invalid("VMess authenticated-length is not yet supported"));
+        }
+        let transport = match options.network.as_str() {
+            "ws" => Transport::Websocket(websocket::Client::new(
+                &options.server,
+                options.tls,
+                options.ws_opts,
+            )?),
+            "grpc" => Transport::Grpc(grpc::Client::new(
+                &options.server,
+                options.port,
+                &options.servername,
+                options.grpc_opts,
+            )?),
+            "http" | "h2" | "mekya" | "mkcp" | "kcp" => {
+                return Err(invalid("VMess transport is not yet supported"));
+            }
+            _ => Transport::Tcp,
+        };
+        let (host_override, alpn) = match &transport {
+            Transport::Websocket(client) => (client.host_override(), Some(["http/1.1".into()])),
+            Transport::Grpc(_) => (None, Some(["h2".into()])),
+            Transport::Tcp => (None, None),
+        };
+        let tls = options
+            .tls
+            .then(|| {
+                tls::Client::new(
+                    if options.servername.is_empty() {
+                        host_override.unwrap_or(&options.server)
+                    } else {
+                        &options.servername
+                    },
+                    directory,
+                    tls::Options {
+                        skip_cert_verify: options.skip_cert_verify,
+                        name_cert_verify: &options.name_cert_verify,
+                        fingerprint: &options.fingerprint,
+                        certificate: &options.certificate,
+                        private_key: &options.private_key,
+                        alpn: alpn
+                            .as_ref()
+                            .map(|values| values.as_slice())
+                            .or(options.alpn.as_deref()),
+                    },
+                )
+            })
+            .transpose()?;
+        let encoding = if options.xudp || options.packet_encoding == "xudp" {
+            PacketEncoding::Xudp
+        } else if options.packet_addr
+            || matches!(options.packet_encoding.as_str(), "packetaddr" | "packet")
+        {
+            PacketEncoding::PacketAddr
+        } else {
+            PacketEncoding::Fixed
+        };
+        Ok(Self {
+            name: options.name,
+            id: make_id(),
+            health: Default::default(),
+            server: Target {
+                host: options.server,
+                port: options.port,
+            },
+            udp: options.udp,
+            client: vmess::Client::new(parse_uuid(&options.uuid), cipher, options.global_padding)?,
+            tls,
+            transport,
+            encoding,
+        })
+    }
+
+    pub fn xudp(&self) -> bool {
+        self.encoding == PacketEncoding::Xudp
+    }
+
+    pub async fn connect(&self, socket: TcpStream, target: &Target) -> io::Result<VmessStream> {
+        self.open(socket, Command::Connect(target)).await
+    }
+
+    pub async fn associate(
+        &self,
+        socket: TcpStream,
+        destination: SocketAddr,
+    ) -> io::Result<VmessAssociation> {
+        let target = match self.encoding {
+            PacketEncoding::Fixed => Target {
+                host: destination.ip().to_string(),
+                port: destination.port(),
+            },
+            PacketEncoding::PacketAddr => Target {
+                host: PACKET_ADDR_HOST.into(),
+                port: 443,
+            },
+            PacketEncoding::Xudp => {
+                return Ok(
+                    self.association(self.open(socket, Command::Multiplex).await?, destination)
+                );
+            }
+        };
+        let stream = self.open(socket, Command::Datagram(&target)).await?;
+        Ok(self.association(stream, destination))
+    }
+
+    fn association(&self, stream: VmessStream, destination: SocketAddr) -> VmessAssociation {
+        VmessAssociation {
+            stream,
+            encoding: self.encoding,
+            destination,
+            first: true,
+            received: Vec::new(),
+        }
+    }
+
+    async fn open(&self, socket: TcpStream, command: Command<'_>) -> io::Result<VmessStream> {
+        let handshake = self.client.handshake(command)?;
+        let mut stream = match &self.tls {
+            Some(tls) => tls.connect(socket).await?,
+            None => Stream::Left(socket),
+        };
+        let stream = match &self.transport {
+            Transport::Tcp => {
+                stream.write_all(&handshake.request).await?;
+                stream.flush().await?;
+                Either::Left(stream)
+            }
+            Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
+                client.connect(stream, &handshake.request).await?,
+            ))),
+            Transport::Grpc(client) => {
+                let mut grpc = client.connect(stream).await?;
+                grpc.write_all(&handshake.request).await?;
+                grpc.flush().await?;
+                Either::Right(Either::Right(Box::new(grpc)))
+            }
+        };
+        Ok(handshake.bind(stream))
+    }
+}
+
+impl VmessAssociation {
+    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match self.encoding {
+            PacketEncoding::Fixed => self.stream.send_packet(payload).await,
+            PacketEncoding::PacketAddr => {
+                let mut datagram = Vec::with_capacity(payload.len() + 19);
+                encode_packet_address(address, &mut datagram);
+                datagram.extend_from_slice(payload);
+                self.stream.send_packet(&datagram).await
+            }
+            PacketEncoding::Xudp => {
+                let mut frame = Vec::with_capacity(payload.len() + 28);
+                xudp::encode(address, payload, self.first, &mut frame)?;
+                self.stream.write_all(&frame).await?;
+                self.stream.flush().await?;
+                self.first = false;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        match self.encoding {
+            PacketEncoding::Fixed => Ok((
+                self.destination,
+                self.stream.receive_packet().await?.to_vec(),
+            )),
+            PacketEncoding::PacketAddr => {
+                let datagram = self.stream.receive_packet().await?;
+                let (address, offset) = decode_packet_address(&datagram)?;
+                Ok((address, datagram[offset..].to_vec()))
+            }
+            PacketEncoding::Xudp => loop {
+                if let Some((address, consumed, payload)) =
+                    xudp::decode(&self.received, self.destination)?
+                {
+                    let payload = payload.to_vec();
+                    self.received.drain(..consumed);
+                    if !payload.is_empty() {
+                        return Ok((address, payload));
+                    }
+                } else if self.stream.read_buf(&mut self.received).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            },
+        }
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}

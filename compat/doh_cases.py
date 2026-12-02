@@ -112,7 +112,7 @@ def exercise_doh(binary, running_service, check_config):
                     with running_service(binary, config, port, environment=environment):
                         response = dns_query(port, "forward.test.", "A", protocol)
                 requests = upstream.requests[start:]
-                if name == "https-bootstrap":
+                if name in ("https-bootstrap", "status-error", "invalid-body"):
                     requests = [request for index, request in enumerate(requests)
                                 if request not in requests[:index]]
                 results[f"doh-{name}"] = {

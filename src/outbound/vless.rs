@@ -1,12 +1,11 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     path::Path,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 
-use axum::http::{HeaderValue, Uri};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -15,14 +14,17 @@ use tokio::{
 use tokio_util::either::Either;
 
 use crate::tunnel::{
-    Target, grpc,
+    Target,
+    grpc::Stream as GrpcStream,
     statistics::make_id,
     vless::{
-        PACKET_ADDR_HOST, decode_packet_address, encode_ip, encode_packet_address, parse_uuid,
+        PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, encode_target, parse_uuid,
     },
+    xudp,
 };
 
 use super::{
+    grpc,
     tls::{self, Stream},
     websocket,
 };
@@ -45,7 +47,7 @@ pub(crate) struct VlessOptions {
     alpn: Option<Vec<String>>,
     network: String,
     ws_opts: websocket::Options,
-    grpc_opts: GrpcOptions,
+    grpc_opts: grpc::Options,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -53,17 +55,10 @@ pub(crate) struct VlessOptions {
     packet_encoding: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-struct GrpcOptions {
-    grpc_service_name: String,
-    grpc_user_agent: String,
-}
-
 enum Transport {
     Tcp,
     WebSocket(websocket::Client),
-    Grpc { uri: Uri, user_agent: HeaderValue },
+    Grpc(grpc::Client),
 }
 
 pub(crate) struct Vless {
@@ -79,7 +74,7 @@ pub(crate) struct Vless {
 }
 
 pub(crate) struct VlessStream {
-    stream: Either<Stream, Either<Box<websocket::Transport>, Box<grpc::Stream>>>,
+    stream: Either<Stream, Either<Box<websocket::Transport>, Box<GrpcStream>>>,
     response: [u8; 2],
     response_read: usize,
     response_left: usize,
@@ -120,38 +115,17 @@ impl Vless {
                 options.tls,
                 options.ws_opts,
             )?),
-            "grpc" => {
-                let service = if options.grpc_opts.grpc_service_name.is_empty() {
-                    "GunService"
-                } else {
-                    &options.grpc_opts.grpc_service_name
-                };
-                let authority = if !options.servername.is_empty() {
-                    options.servername.clone()
-                } else if options.server.parse::<Ipv6Addr>().is_ok() {
-                    format!("[{}]:{}", options.server, options.port)
-                } else {
-                    format!("{}:{}", options.server, options.port)
-                };
-                let uri = Uri::builder()
-                    .scheme("https")
-                    .authority(authority)
-                    .path_and_query(grpc::service_path(service))
-                    .build()
-                    .map_err(io::Error::other)?;
-                let user_agent = if options.grpc_opts.grpc_user_agent.is_empty() {
-                    HeaderValue::from_static("grpc-go/1.36.0")
-                } else {
-                    HeaderValue::from_str(&options.grpc_opts.grpc_user_agent)
-                        .map_err(io::Error::other)?
-                };
-                Transport::Grpc { uri, user_agent }
-            }
+            "grpc" => Transport::Grpc(grpc::Client::new(
+                &options.server,
+                options.port,
+                &options.servername,
+                options.grpc_opts,
+            )?),
             _ => Transport::Tcp,
         };
         let (host_override, alpn) = match &transport {
             Transport::WebSocket(client) => (client.host_override(), Some(["http/1.1".into()])),
-            Transport::Grpc { .. } => (None, Some(["h2".into()])),
+            Transport::Grpc(_) => (None, Some(["h2".into()])),
             Transport::Tcp => (None, None),
         };
         let tls = options
@@ -240,8 +214,7 @@ impl Vless {
         header.extend_from_slice(&self.uuid);
         header.extend_from_slice(&[0, command]);
         if let Some(target) = target {
-            header.extend_from_slice(&target.port.to_be_bytes());
-            encode_host(&target.host, &mut header)?;
+            encode_target(target, &mut header)?;
         }
         let stream = match &self.transport {
             Transport::Tcp => {
@@ -252,13 +225,8 @@ impl Vless {
             Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
                 websocket.connect(stream, &header).await?,
             ))),
-            Transport::Grpc { uri, user_agent } => {
-                if let Either::Right(tls) = &stream
-                    && tls.get_ref().1.alpn_protocol() != Some(b"h2")
-                {
-                    return Err(invalid("gRPC upstream did not negotiate HTTP/2"));
-                }
-                let mut grpc = grpc::connect(stream, uri.clone(), user_agent.clone()).await?;
+            Transport::Grpc(client) => {
+                let mut grpc = client.connect(stream).await?;
                 grpc.write_all(&header).await?;
                 grpc.flush().await?;
                 Either::Right(Either::Right(Box::new(grpc)))
@@ -334,22 +302,15 @@ impl VlessAssociation {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(payload.len() + 32);
         if self.xudp {
-            let mut header = vec![0, 0, if self.first { 1 } else { 2 }, 1, 2];
-            header.extend_from_slice(&address.port().to_be_bytes());
-            encode_ip(address.ip(), &mut header);
-            frame.extend_from_slice(&(header.len() as u16).to_be_bytes());
-            frame.extend_from_slice(&header);
-            let length =
-                u16::try_from(payload.len()).map_err(|_| invalid("VLESS UDP packet too large"))?;
-            frame.extend_from_slice(&length.to_be_bytes());
+            xudp::encode(address, payload, self.first, &mut frame)?;
         } else {
             let length = payload.len() + if address.is_ipv4() { 7 } else { 19 };
             let length =
                 u16::try_from(length).map_err(|_| invalid("VLESS UDP packet too large"))?;
             frame.extend_from_slice(&length.to_be_bytes());
             encode_packet_address(address, &mut frame);
+            frame.extend_from_slice(payload);
         }
-        frame.extend_from_slice(payload);
         self.stream.write_all(&frame).await?;
         self.stream.flush().await?;
         self.first = false;
@@ -358,9 +319,12 @@ impl VlessAssociation {
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
-            if let Some((address, length, payload)) =
-                decode_packet(&self.received, self.xudp, self.destination)?
-            {
+            let packet = if self.xudp {
+                xudp::decode(&self.received, self.destination)?
+            } else {
+                decode_packet(&self.received)?
+            };
+            if let Some((address, length, payload)) = packet {
                 if payload.is_empty() {
                     self.received.drain(..length);
                     continue;
@@ -376,100 +340,16 @@ impl VlessAssociation {
     }
 }
 
-fn decode_packet(
-    buffer: &[u8],
-    xudp: bool,
-    destination: SocketAddr,
-) -> io::Result<Option<(SocketAddr, usize, &[u8])>> {
+fn decode_packet(buffer: &[u8]) -> io::Result<Option<(SocketAddr, usize, &[u8])>> {
     let Some(length) = buffer.get(..2) else {
         return Ok(None);
     };
     let length = usize::from(u16::from_be_bytes(length.try_into().unwrap()));
-    if xudp {
-        if length < 4 {
-            return Err(invalid("invalid XUDP frame"));
-        }
-        let Some(header) = buffer.get(2..2 + length) else {
-            return Ok(None);
-        };
-        if header[2] == 3 || header[3] & 2 != 0 {
-            return Err(io::ErrorKind::ConnectionReset.into());
-        }
-        if !matches!(header[2], 2 | 4) {
-            return Err(invalid("invalid XUDP status"));
-        }
-        let address = if header[2] == 2 && length > 4 {
-            decode_xudp_address(
-                header
-                    .get(5..)
-                    .ok_or_else(|| invalid("invalid XUDP address"))?,
-            )?
-        } else {
-            destination
-        };
-        if header[3] & 1 == 0 {
-            return Ok(Some((address, 2 + length, &[])));
-        }
-        let Some(payload_length) = buffer.get(2 + length..4 + length) else {
-            return Ok(None);
-        };
-        let payload_length = usize::from(u16::from_be_bytes(payload_length.try_into().unwrap()));
-        let Some(payload) = buffer.get(4 + length..4 + length + payload_length) else {
-            return Ok(None);
-        };
-        Ok(Some((address, 4 + length + payload_length, payload)))
-    } else {
-        let Some(packet) = buffer.get(2..2 + length) else {
-            return Ok(None);
-        };
-        let (address, offset) = decode_packet_address(packet)?;
-        Ok(Some((address, 2 + length, &packet[offset..])))
-    }
-}
-
-fn encode_host(host: &str, output: &mut Vec<u8>) -> io::Result<()> {
-    match host.parse::<IpAddr>() {
-        Ok(address) => encode_ip(address, output),
-        Err(_) => {
-            let length = u8::try_from(host.len())
-                .ok()
-                .filter(|length| *length != 0)
-                .ok_or_else(|| invalid("invalid VLESS domain"))?;
-            output.extend_from_slice(&[2, length]);
-            output.extend_from_slice(host.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-fn decode_xudp_address(packet: &[u8]) -> io::Result<SocketAddr> {
-    let port = u16::from_be_bytes(
-        packet
-            .get(..2)
-            .ok_or_else(|| invalid("short XUDP port"))?
-            .try_into()
-            .unwrap(),
-    );
-    let ip = match packet.get(2) {
-        Some(1) => IpAddr::V4(Ipv4Addr::from(
-            <[u8; 4]>::try_from(
-                packet
-                    .get(3..7)
-                    .ok_or_else(|| invalid("short XUDP address"))?,
-            )
-            .unwrap(),
-        )),
-        Some(3) => IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(
-                packet
-                    .get(3..19)
-                    .ok_or_else(|| invalid("short XUDP address"))?,
-            )
-            .unwrap(),
-        )),
-        _ => return Err(invalid("invalid XUDP address")),
+    let Some(packet) = buffer.get(2..2 + length) else {
+        return Ok(None);
     };
-    Ok(SocketAddr::new(ip.to_canonical(), port))
+    let (address, offset) = decode_packet_address(packet)?;
+    Ok(Some((address, 2 + length, &packet[offset..])))
 }
 
 fn invalid(message: &str) -> io::Error {

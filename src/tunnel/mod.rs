@@ -8,7 +8,9 @@ pub(crate) mod tcp_relay;
 pub(crate) mod tuic;
 mod udp_fragments;
 pub(crate) mod vless;
+pub(crate) mod vmess;
 pub(crate) mod websocket;
+pub(crate) mod xudp;
 
 use std::{
     io,
@@ -23,6 +25,7 @@ use crate::{
     dns::{MappedHost, Resolver},
     outbound::{
         Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream, VlessStream,
+        VmessStream,
     },
     rules::{Decision, RuleTable},
 };
@@ -76,12 +79,13 @@ pub(crate) struct Route {
 }
 
 type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<quic::Stream>>;
+type V2rayStream = Either<Box<VlessStream>, Box<VmessStream>>;
 
 pub(crate) type TcpTunnel = Either<
     Stream,
     Either<
         Box<BufReader<Stream>>,
-        Either<Box<ShadowsocksStream>, Either<Box<VlessStream>, MultiplexedStream>>,
+        Either<Box<ShadowsocksStream>, Either<V2rayStream, MultiplexedStream>>,
     >,
 >;
 
@@ -140,7 +144,10 @@ pub(crate) async fn dial_policy(
                 proxy.connect(stream, target).await?,
             )))),
             Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Box::new(proxy.connect(stream, target).await?),
+                Either::Left(Box::new(proxy.connect(stream, target).await?)),
+            )))),
+            Entry::Vmess(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
+                Either::Right(Box::new(proxy.connect(stream, target).await?)),
             )))),
             Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Tuic(_) => unreachable!(),
         },

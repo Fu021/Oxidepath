@@ -271,6 +271,32 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 TUIC v4 的 `token`、0-RTT、UDP over Stream、ECH 和 QUIC 连接池仍待支持。
 
+## 配置 VMess 出站
+
+```yaml
+proxies:
+  - name: vmess-relay
+    type: vmess
+    server: proxy.example
+    port: 443
+    uuid: 20c69ac0-c42a-405d-b78e-4733c4341950
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: proxy.example
+    udp: true
+    packet-encoding: xudp
+rules:
+  - DOMAIN-SUFFIX,via.example,vmess-relay
+  - MATCH,DIRECT
+```
+
+`alterId: 0` 使用 VMess AEAD 认证。`cipher` 支持 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`none` 和 `zero`。AES-GCM 与 ChaCha20-Poly1305 可通过 `global-padding: true` 启用数据帧填充。
+
+VMess 默认使用 TCP，也可通过 `network: ws` 或 `network: grpc` 指定传输。WebSocket 路径与请求头通过 `ws-opts` 设置，gRPC 服务名通过 `grpc-opts.grpc-service-name` 设置。`udp: true` 默认将一个会话绑定到首个目标。设置 `packet-encoding: xudp` 或 `packet-encoding: packetaddr` 可在同一会话内转发多个目标。
+
+兼容性矩阵记录了老式 `alterId`、`aes-128-cfb` 和其他 VMess 选项的支持情况。
+
 ## 配置 VLESS 出站
 
 ```yaml

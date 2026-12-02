@@ -10,6 +10,24 @@ use super::Target;
 
 pub(crate) const PACKET_ADDR_HOST: &str = "sp.packet-addr.v2fly.arpa";
 
+pub(crate) fn encode_target(target: &Target, output: &mut Vec<u8>) -> io::Result<()> {
+    output.extend_from_slice(&target.port.to_be_bytes());
+    match target.host.parse::<IpAddr>() {
+        Ok(address) => encode_ip(address, output),
+        Err(_) => {
+            let length = u8::try_from(target.host.len())
+                .ok()
+                .filter(|length| *length != 0)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid target domain")
+                })?;
+            output.extend_from_slice(&[2, length]);
+            output.extend_from_slice(target.host.as_bytes());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn read_target(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Target> {
     let port = stream.read_u16().await?;
     let host = match stream.read_u8().await? {

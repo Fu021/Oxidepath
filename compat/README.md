@@ -13,6 +13,7 @@
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、控制器列表 | `client-fingerprint`、ECH、ShadowTLS、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、Salamander 与 Gecko、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 端口跳跃、`up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、控制器列表 | TUIC v4、0-RTT、UDP over Stream、ECH、QUIC 连接池及更多拥塞控制、证书和重连边界 |
+| VMess 出站 | AEAD 认证与 UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，帧填充，TCP/TLS、WebSocket/WSS 和 TLS gRPC，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | 老式 `alterId`、`aes-128-cfb`、`authenticated-length`、HTTP/H2、WebSocket early data、gRPC 连接复用、其他传输及 TLS 扩展 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
@@ -83,6 +84,8 @@ AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误
 Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、上游目标拒绝、TCP 并发流以及 UDP 会话隔离。用例将客户端 `udp-mtu` 设为 600 字节并双向传输约 3 KB 的数据报，以触发分片和重组。Salamander 和 Gecko 用例另外检查配置校验、TCP、分片 UDP 与错误混淆密码。
 
 TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`native` 将出站分片载荷限制为 600 字节，`quic` 使用单向流传送完整数据报，两种模式均往返传输约 3 KB 的载荷。
+
+VMess 用例使用固定版服务端，验证五种 `cipher` 配置、超过单帧长度的 TCP 载荷、数据帧填充、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。
 
 ## Rust Anything 组件回放
 

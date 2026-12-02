@@ -28,6 +28,7 @@ Oxidepath/
 │   ├── outbound/
 │   │   ├── anytls.rs           AnyTLS 出站 TLS 配置、认证与 UoT v2
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
+│   │   ├── grpc.rs              VMess 和 VLESS 的 gRPC 出站参数与拨号
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
@@ -40,6 +41,7 @@ Oxidepath/
 │   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
+│   │   ├── vmess.rs             VMess 出站配置、传输选择和 UDP 会话
 │   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
@@ -56,8 +58,10 @@ Oxidepath/
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
 │   │   ├── tuic.rs              TUIC v5 认证、TCP 流和两种 UDP 中继
 │   │   ├── udp_fragments.rs     QUIC 代理的 UDP 分片重组
-│   │   ├── vless.rs             VLESS UUID 映射、目标地址和 packetaddr 编解码
-│   │   └── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
+│   │   ├── vless.rs             VLESS 和 VMess 共用的 UUID 映射、目标地址和 packetaddr
+│   │   ├── vmess.rs             VMess AEAD 认证、密钥派生与数据帧
+│   │   ├── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
+│   │   └── xudp.rs              VLESS 和 VMess 出站共用的 XUDP 分帧
 │   ├── rules/
 │   │   ├── mod.rs               规则解析、匹配和命中统计
 │   │   ├── logical.rs           逻辑条件的解析、短路求值与描述
@@ -108,6 +112,7 @@ Oxidepath/
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
+│   ├── vmess_cases.py          VMess AEAD 出站认证、分帧、UDP 和传输差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
