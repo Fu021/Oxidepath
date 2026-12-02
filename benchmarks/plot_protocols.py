@@ -139,9 +139,8 @@ def load_batch(directory, expected):
             if filename.startswith("direct-udp-"):
                 target_rate = int(filename.rsplit("-", 1)[1])
                 seconds = report["parameters"]["seconds"]
-                for number in core:
-                    involved = NAMES if number in full else BINARIES
-                    rates = {name: cells[number][name]["load"]["sent"] / seconds for name in involved}
+                for number in full:
+                    rates = {name: cells[number][name]["load"]["sent"] / seconds for name in NAMES}
                     if min(rates.values()) < 0.95 * target_rate or max(rates.values()) - min(rates.values()) > 0.02 * target_rate:
                         unmatched_rate[number] = rates
                 core = [number for number in core if number not in unmatched_rate]
@@ -156,10 +155,11 @@ def load_batch(directory, expected):
                     core = []
                 if not set(NAMES) <= probe_matches:
                     full = []
+            paired = full if compared == NAMES else core
             checks[filename] = {
                 "counts": Counter(run["binary"] for run in report["runs"]),
                 "architecture": architecture, "intended_rounds": report["parameters"]["rounds"],
-                "paired_rounds": full or core, "four_way_paired_rounds": full,
+                "paired_rounds": paired, "four_way_paired_rounds": full,
                 "invalid_measurements": issues, "failure": report.get("failure"),
                 "trial_failures": report.get("trial_failures", []),
                 "vision_direct_probe": probe,
@@ -170,13 +170,11 @@ def load_batch(directory, expected):
                     for run in report["runs"] if "failed_warmup" in run
                 ], **identity,
             }
-            if not all(identity.values()) or not core:
+            if not all(identity.values()) or not paired:
                 continue
-            paired = full or core
-            names = NAMES if full else BINARIES
-            paired_summary = summarize(cells[number][name] for number in paired for name in names)
+            paired_summary = summarize(cells[number][name] for number in paired for name in compared)
             checks[filename]["paired_summary"] = paired_summary
-            workloads[filename].append((runner.name, report, paired_summary, names, len(paired), build))
+            workloads[filename].append((runner.name, report, paired_summary, compared, len(paired), build))
     if not audit:
         raise ValueError(f"{directory}: no runner results")
     return workloads, audit
