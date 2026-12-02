@@ -10,7 +10,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria2::{Association, Client},
+        hysteria2::{Association, Client, Obfuscation},
         quic,
         statistics::make_id,
     },
@@ -31,6 +31,12 @@ pub(crate) struct Hysteria2Options {
     certificate: String,
     private_key: String,
     udp_mtu: usize,
+    #[serde(rename = "udp")]
+    _udp: bool,
+    obfs: String,
+    obfs_password: String,
+    obfs_min_packet_size: i64,
+    obfs_max_packet_size: i64,
 }
 
 pub(crate) struct Hysteria2 {
@@ -50,6 +56,12 @@ impl Hysteria2 {
                 "Hysteria2 outbounds require a name, server and nonzero port",
             ));
         }
+        let obfuscation = Obfuscation::new(
+            &options.obfs,
+            &options.obfs_password,
+            options.obfs_min_packet_size,
+            options.obfs_max_packet_size,
+        )?;
         let server_name = if options.sni.is_empty() {
             options.server.clone()
         } else {
@@ -85,7 +97,7 @@ impl Hysteria2 {
             },
             password,
             server_name,
-            client: Client::new(tls, options.udp_mtu),
+            client: Client::new(tls, options.udp_mtu, obfuscation),
         })
     }
 

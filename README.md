@@ -9,7 +9,7 @@ Oxidepath 是一个实验性的 Rust 代理内核，以 mihomo `v1.19.34` 为固
 | 范围 | 开发版 `0.1.0-alpha.2` |
 | --- | --- |
 | 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT、SOCKS5 TCP/UDP、Trojan TCP/UDP，以及支持 XUDP/packetaddr 的 VLESS TCP、WebSocket、HTTP Upgrade 和 gRPC。HTTP、SOCKS、mixed、Trojan 和 VLESS 命名监听器支持双向 TLS。HTTP 和 SOCKS 支持 TCP 用户认证、局域网监听和来源限制 |
-| 出站 | SOCKS5 TCP/UDP、HTTP CONNECT、Trojan TCP/UDP、Shadowsocks AEAD TCP/UDP、AnyTLS TCP/UDP 与会话复用、Hysteria2 基础 QUIC TCP/UDP、TUIC v5 TCP/UDP，以及 VLESS 的 TCP、WebSocket、HTTP Upgrade 和 gRPC 传输与 XUDP/packetaddr 中继。SOCKS5、HTTP CONNECT、Trojan 和 VLESS 支持 TLS |
+| 出站 | SOCKS5 TCP/UDP、HTTP CONNECT、Trojan TCP/UDP、Shadowsocks AEAD TCP/UDP、AnyTLS TCP/UDP 与会话复用、Hysteria2 QUIC TCP/UDP 与 Salamander 和 Gecko、TUIC v5 TCP/UDP，以及 VLESS 的 TCP、WebSocket、HTTP Upgrade 和 gRPC 传输与 XUDP/packetaddr 中继。SOCKS5、HTTP CONNECT、Trojan 和 VLESS 支持 TLS |
 | 路由 | 域名、CIDR、端口范围、TCP/UDP、入站名称和规则集匹配，支持逻辑条件、嵌套子规则、`DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、已配置的出站、`select`、`url-test`、`fallback`、`load-balance` 代理组和全局模式 |
 | DNS | UDP/TCP 监听、UDP/TCP/DoT/DoH 上游、按域名和规则集选择上游、域名和 CIDR 回退过滤、静态 hosts、TTL 缓存、内存 fake-IP 和 `redir-host` |
 | 规则集 | 内联、本地文件、HTTP(S)，支持 YAML、文本和 MRS v1、缓存与定时刷新 |

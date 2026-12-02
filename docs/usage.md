@@ -247,7 +247,9 @@ rules:
 
 客户端通过 HTTP/3 认证，在同一 QUIC 连接上承载多个 TCP 流和 UDP 会话。`sni` 默认取 `server`，`alpn` 默认协商 `h3`。可指定 `name-cert-verify`、证书 `fingerprint` 以及客户端 `certificate` 和 `private-key`。服务端允许 UDP 时即可转发数据报，`udp-mtu` 可调整出站分片大小，默认为 1197 字节，并受当前 QUIC 数据报大小限制。
 
-当前支持单端口且未配置额外混淆的节点。Salamander、Gecko、端口跳跃、`up`/`down`、ECH 和 Realm 仍待支持。
+使用混淆的节点需设置 `obfs: salamander` 或 `obfs: gecko`，以及与服务端相同的 `obfs-password`。Gecko 可通过 `obfs-min-packet-size` 和 `obfs-max-packet-size` 设置填充后的包大小范围，默认分别为 512 和 1200 字节。
+
+当前支持单端口。端口跳跃、`up`/`down`、ECH 和 Realm 仍待支持。
 
 ## 配置 TUIC v5 出站
 

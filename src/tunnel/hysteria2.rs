@@ -1,3 +1,5 @@
+mod obfs;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -25,6 +27,7 @@ use super::{
     Target, quic,
     udp_fragments::{Fragment, Reassembly},
 };
+pub(crate) use obfs::Obfuscation;
 
 const MAX_ADDRESS: usize = 2048;
 const MAX_MESSAGE: usize = 2048;
@@ -39,6 +42,7 @@ pub(crate) struct Client {
     config: quinn::ClientConfig,
     session: AsyncMutex<Option<Arc<Session>>>,
     udp_mtu: usize,
+    obfuscation: Option<Obfuscation>,
 }
 
 pub(crate) struct Session {
@@ -66,7 +70,7 @@ pub(crate) struct Association {
 }
 
 impl Client {
-    pub fn new(tls: QuicClientConfig, udp_mtu: usize) -> Self {
+    pub fn new(tls: QuicClientConfig, udp_mtu: usize, obfuscation: Option<Obfuscation>) -> Self {
         let mut config = quinn::ClientConfig::new(Arc::new(tls));
         let mut transport = TransportConfig::default();
         transport
@@ -83,6 +87,7 @@ impl Client {
             } else {
                 udp_mtu
             },
+            obfuscation,
         }
     }
 
@@ -114,7 +119,13 @@ impl Client {
         server_name: &str,
         password: &HeaderValue,
     ) -> io::Result<Session> {
-        let (endpoint, connection) = quic::connect(&self.config, address, server_name).await?;
+        let (endpoint, connection) = match &self.obfuscation {
+            Some(obfuscation) => {
+                let endpoint = obfuscation.endpoint(address)?;
+                quic::connect_endpoint(endpoint, &self.config, address, server_name).await?
+            }
+            None => quic::connect(&self.config, address, server_name).await?,
+        };
         let (mut driver, mut sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
                 .await

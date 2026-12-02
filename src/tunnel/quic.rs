@@ -14,12 +14,24 @@ pub(crate) async fn connect(
     address: SocketAddr,
     server_name: &str,
 ) -> io::Result<(Endpoint, Connection)> {
-    let bind = if address.is_ipv4() {
+    let endpoint = Endpoint::client(bind_address(address))?;
+    connect_endpoint(endpoint, config, address, server_name).await
+}
+
+pub(super) fn bind_address(address: SocketAddr) -> SocketAddr {
+    if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let endpoint = Endpoint::client(bind)?;
+    }
+}
+
+pub(super) async fn connect_endpoint(
+    endpoint: Endpoint,
+    config: &ClientConfig,
+    address: SocketAddr,
+    server_name: &str,
+) -> io::Result<(Endpoint, Connection)> {
     let connection = endpoint
         .connect_with(config.clone(), address, server_name)
         .map_err(io::Error::other)?
