@@ -99,7 +99,9 @@ rules:
 
 `certificate` 和 `private-key` 支持配置目录内的路径或内联 PEM。需要在回环测试中使用明文 TCP 时，去掉两项证书配置并设置 `allow-insecure: true`。部署时为每个用户配置自己的 UUID。
 
-当前入站支持基础 VLESS TCP，包括 TLS 和明文传输。UDP、WebSocket、Vision 和 Reality 入站仍待实现。
+在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。
+
+UDP、Vision 和 Reality 入站仍待实现。
 
 ## 配置 SOCKS5 出站
 

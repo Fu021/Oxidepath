@@ -1,37 +1,21 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    net::Ipv6Addr,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
+use std::{collections::BTreeMap, io, net::Ipv6Addr};
 
-use axum::{
-    body::Bytes,
-    http::{HeaderMap, HeaderName, HeaderValue},
-};
-use futures_util::{Sink, Stream as FuturesStream};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Error, Message,
-        error::ProtocolError,
-        handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
-    },
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio_tungstenite::tungstenite::{
+    handshake::{client::generate_key, derive_accept_key},
+    protocol::Role,
 };
 use tokio_util::either::Either;
 use url::Url;
 
-use crate::tunnel::http::read_header;
+use crate::tunnel::{http::read_header, websocket::Websocket};
 
 use super::tls::Stream;
 
 const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
-const MAX_WRITE: usize = 64 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -52,12 +36,7 @@ pub(super) struct Client {
     fast_open: bool,
 }
 
-pub(super) type Transport = Either<BufReader<Stream>, Websocket>;
-
-pub(super) struct Websocket {
-    socket: WebSocketStream<BufReader<Stream>>,
-    received: Bytes,
-}
+pub(super) type Transport = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
 
 impl Client {
     pub fn new(server: &str, tls: bool, options: Options) -> io::Result<Self> {
@@ -165,10 +144,7 @@ impl Client {
         let mut transport = if self.raw_upgrade {
             Either::Left(stream)
         } else {
-            Either::Right(Websocket {
-                socket: WebSocketStream::from_raw_socket(stream, Role::Client, None).await,
-                received: Bytes::new(),
-            })
+            Either::Right(Websocket::new(stream, Role::Client).await)
         };
         if !self.fast_open {
             transport.write_all(initial).await?;
@@ -208,68 +184,6 @@ fn check_response(header: &[u8], key: Option<&str>) -> io::Result<()> {
         return Err(invalid("invalid Sec-WebSocket-Accept response"));
     }
     Ok(())
-}
-
-impl AsyncRead for Websocket {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        while self.received.is_empty() {
-            match ready!(Pin::new(&mut self.socket).poll_next(context)) {
-                Some(Ok(Message::Binary(data))) => self.received = data,
-                Some(Ok(Message::Text(data))) => self.received = data.into(),
-                Some(Ok(Message::Close(_))) => {
-                    ready!(Pin::new(&mut self.socket).poll_flush(context))
-                        .map_err(io::Error::other)?;
-                    return Poll::Ready(Ok(()));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) | None => {
-                    return Poll::Ready(Ok(()));
-                }
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-            }
-        }
-        let count = output.remaining().min(self.received.len());
-        output.put_slice(&self.received.split_to(count));
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for Websocket {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let count = input.len().min(MAX_WRITE);
-        if count == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut socket = Pin::new(&mut self.socket);
-        ready!(socket.as_mut().poll_ready(context)).map_err(io::Error::other)?;
-        socket
-            .start_send(Message::Binary(Bytes::copy_from_slice(&input[..count])))
-            .map_err(io::Error::other)?;
-        Poll::Ready(Ok(count))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket)
-            .poll_flush(context)
-            .map_err(io::Error::other)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket)
-            .poll_close(context)
-            .map_err(io::Error::other)
-    }
 }
 
 fn invalid(message: &str) -> io::Error {

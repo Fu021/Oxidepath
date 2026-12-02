@@ -27,6 +27,7 @@ pub(crate) mod named;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
 mod vless;
+mod websocket;
 
 use self::{
     access::{Access, Credentials},

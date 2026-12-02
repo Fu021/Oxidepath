@@ -7,6 +7,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use axum::body::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf, copy_bidirectional},
     net::TcpStream,
@@ -31,11 +32,12 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer};
+use super::{HANDSHAKE_TIMEOUT, Peer, websocket};
 
 pub(super) struct Server {
     users: HashMap<[u8; 16], String>,
     tls: Option<TlsAcceptor>,
+    websocket_path: String,
 }
 
 impl Server {
@@ -45,7 +47,11 @@ impl Server {
         certificate: &str,
         private_key: &str,
         allow_insecure: bool,
+        websocket_path: String,
     ) -> io::Result<Self> {
+        if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
+            return Err(invalid("VLESS ws-path must start with a slash"));
+        }
         let tls = match (certificate, private_key) {
             ("", "") if allow_insecure => None,
             ("", "") => return Err(invalid("VLESS listener requires TLS or allow-insecure")),
@@ -59,12 +65,15 @@ impl Server {
                     .map_err(io::Error::other)?;
                 let private_key = tls_material(directory, private_key)?;
                 let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(io::Error::other)?;
-                let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+                let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
                     .with_safe_default_protocol_versions()
                     .map_err(io::Error::other)?
                     .with_no_client_auth()
                     .with_single_cert(chain, key)
                     .map_err(io::Error::other)?;
+                if !websocket_path.is_empty() {
+                    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                }
                 Some(TlsAcceptor::from(Arc::new(config)))
             }
         };
@@ -72,7 +81,11 @@ impl Server {
             .into_iter()
             .map(|(uuid, name)| (parse_uuid(&uuid), name))
             .collect();
-        Ok(Self { users, tls })
+        Ok(Self {
+            users,
+            tls,
+            websocket_path,
+        })
     }
 
     pub async fn serve(
@@ -88,7 +101,17 @@ impl Server {
             } else {
                 Either::Left(stream)
             };
-            let mut stream = BufReader::new(stream);
+            let stream = BufReader::new(stream);
+            let (transport, early_data) = if self.websocket_path.is_empty() {
+                (Either::Left(stream), Bytes::new())
+            } else {
+                websocket::accept(stream, &self.websocket_path).await?
+            };
+            let mut stream = Response {
+                stream: transport,
+                early_data,
+                header_written: 0,
+            };
             let mut header = [0; 19];
             stream.read_exact(&mut header).await?;
             if header[0] != 0 || header[17] != 0 || header[18] != 1 {
@@ -99,14 +122,7 @@ impl Server {
                 io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user")
             })?;
             let target = read_target(&mut stream).await?;
-            Ok((
-                Response {
-                    stream,
-                    header_written: 0,
-                },
-                user,
-                target,
-            ))
+            Ok((stream, user, target))
         })
         .await??;
         let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;
@@ -123,6 +139,7 @@ impl Server {
 
 struct Response<Stream> {
     stream: Stream,
+    early_data: Bytes,
     header_written: usize,
 }
 
@@ -132,6 +149,11 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for Response<Stream> {
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.early_data.is_empty() {
+            let count = output.remaining().min(self.early_data.len());
+            output.put_slice(&self.early_data.split_to(count));
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.stream).poll_read(context, output)
     }
 }

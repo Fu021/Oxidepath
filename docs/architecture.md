@@ -20,7 +20,8 @@ Oxidepath/
 │   │   ├── named.rs             命名监听器配置、端口与认证
 │   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
 │   │   ├── socks5_udp.rs        SOCKS5 UDP 封装与会话中继
-│   │   └── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
+│   │   ├── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
+│   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
 │   ├── outbound/
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
@@ -39,7 +40,8 @@ Oxidepath/
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
-│   │   └── vless.rs             VLESS UUID 映射和目标地址解析
+│   │   ├── vless.rs             VLESS UUID 映射和目标地址解析
+│   │   └── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
 │   ├── rules/
 │   │   ├── mod.rs               规则解析、匹配和命中统计
 │   │   ├── logical.rs           逻辑条件的解析、短路求值与描述
@@ -78,7 +80,8 @@ Oxidepath/
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
-│   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 差分
+│   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
+│   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比

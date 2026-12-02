@@ -55,6 +55,7 @@ pub(crate) struct RawListener {
     allow_insecure: Option<bool>,
     certificate: Option<String>,
     private_key: Option<String>,
+    ws_path: Option<String>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -128,6 +129,7 @@ impl NamedListener {
                 raw.certificate.as_deref().unwrap_or_default(),
                 raw.private_key.as_deref().unwrap_or_default(),
                 raw.allow_insecure.unwrap_or_default(),
+                raw.ws_path.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
             (None, Some(server))
@@ -135,6 +137,7 @@ impl NamedListener {
             if raw.allow_insecure.is_some()
                 || raw.certificate.is_some()
                 || raw.private_key.is_some()
+                || raw.ws_path.is_some()
             {
                 return Err("listener TLS options require a VLESS listener".into());
             }

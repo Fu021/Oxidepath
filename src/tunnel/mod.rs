@@ -2,6 +2,7 @@ pub(crate) mod http;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod vless;
+pub(crate) mod websocket;
 
 use std::{
     io,
