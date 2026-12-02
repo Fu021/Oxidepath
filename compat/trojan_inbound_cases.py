@@ -32,6 +32,18 @@ def plain_probe(port, request_header, payload):
                 return ""
 
 
+def mtls_probe(port, context, request_header, timeout=TIMEOUT):
+    payload = b"mutual TLS"
+    try:
+        with socket.create_connection((LOOPBACK, port), timeout) as client:
+            with context.wrap_socket(client, server_hostname="trojan-inbound.test") as secured:
+                with secured.makefile("rb") as stream:
+                    secured.sendall(request_header + payload)
+                    return stream.read(len(payload)) == payload
+    except (ConnectionError, ssl.SSLError):
+        return False
+
+
 def exercise_trojan_inbound(binary, reference, running_service, socks_address):
     results = {}
     with (
@@ -48,7 +60,7 @@ def exercise_trojan_inbound(binary, reference, running_service, socks_address):
         client_cert, client_key = issue_certificate(
             directory, authority, "trojan-client", "extendedKeyUsage=clientAuth\n",
         )
-        upstream, proxy, controller = available_ports(3)
+        upstream, proxy, controller = available_ports(3, udp=True)
         listener = {
             "name": "server", "type": "trojan", "listen": LOOPBACK, "port": upstream,
             "users": [{"username": "client", "password": PASSWORD}],
@@ -153,17 +165,19 @@ def exercise_trojan_inbound(binary, reference, running_service, socks_address):
             ]
         tls |= {"client-auth-cert": authority[0].read_text()}
         with running_service(binary, json.dumps(base | {"listeners": [tls]}), upstream, files=files):
-            for name, chain in (("missing", None), ("valid", (client_cert, client_key))):
-                context = ssl.create_default_context(cafile=authority[0])
-                if chain is not None:
-                    context.load_cert_chain(*chain)
+            trusted = ssl.create_default_context(cafile=authority[0])
+            trusted.load_cert_chain(client_cert, client_key)
+            deadline = time.monotonic() + TIMEOUT
+            while time.monotonic() < deadline:
                 try:
-                    with socket.create_connection((LOOPBACK, upstream), TIMEOUT) as client:
-                        with context.wrap_socket(client, server_hostname="trojan-inbound.test") as secured:
-                            with secured.makefile("rb") as stream:
-                                secured.sendall(valid + b"mutual TLS")
-                                echoed = stream.read(10) == b"mutual TLS"
-                except (ConnectionError, ssl.SSLError):
-                    echoed = False
-                results[f"trojan-inbound-mtls-{name}-certificate"] = echoed
+                    if mtls_probe(upstream, trusted, valid, timeout=0.2):
+                        break
+                except TimeoutError:
+                    pass
+                time.sleep(0.02)
+            else:
+                raise TimeoutError("Trojan mTLS inbound did not finish starting")
+            missing = ssl.create_default_context(cafile=authority[0])
+            results["trojan-inbound-mtls-missing-certificate"] = mtls_probe(upstream, missing, valid)
+            results["trojan-inbound-mtls-valid-certificate"] = mtls_probe(upstream, trusted, valid)
     return results

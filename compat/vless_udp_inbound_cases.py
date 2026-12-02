@@ -40,7 +40,7 @@ def fixed_udp(upstream, origin):
 
 def exercise_udp_inbound(binary, reference, running_service, socks_address):
     results = {}
-    upstream, proxy, controller = available_ports(3)
+    upstream, controller = available_ports(2)
     listener = {
         "type": "vless", "name": "server", "listen": LOOPBACK, "port": upstream,
         "users": [{"username": "udp-user", "uuid": UUID}], "allow-insecure": True,
@@ -81,25 +81,24 @@ def exercise_udp_inbound(binary, reference, running_service, socks_address):
                 "name": "Relay", "type": "vless", "server": LOOPBACK, "port": upstream,
                 "uuid": UUID, "udp": True, "packet-encoding": encoding,
             }
-            config = {"mixed-port": proxy, "proxies": [outbound], "rules": ["MATCH,Relay"]}
-            with (
-                udp_socket() as client, udp_socket() as other,
-                running_service(reference, json.dumps(config), proxy),
-            ):
-                first_address = socks_address(*first.getsockname())
-                second_address = socks_address(*second.getsockname())
-                ipv6_address = socks_address(*ipv6.getsockname()[:2])
-                peer = wait_for_udp(client, proxy, first, first_address)
-                results[f"vless-inbound-{encoding}-multitarget"] = (
-                    round_trip(client, proxy, second, second_address, second_address) == peer
-                )
-                results[f"vless-inbound-{encoding}-ipv6"] = (
-                    round_trip(client, proxy, ipv6, ipv6_address, ipv6_address, b"x" * 1400)[0]
-                    == "::1"
-                )
-                results[f"vless-inbound-{encoding}-independent"] = (
-                    round_trip(other, proxy, first, first_address, first_address) != peer
-                )
+            with udp_socket() as client, udp_socket() as other:
+                proxy, = available_ports(1, udp=True)
+                config = {"mixed-port": proxy, "proxies": [outbound], "rules": ["MATCH,Relay"]}
+                with running_service(reference, json.dumps(config), proxy):
+                    first_address = socks_address(*first.getsockname())
+                    second_address = socks_address(*second.getsockname())
+                    ipv6_address = socks_address(*ipv6.getsockname()[:2])
+                    peer = wait_for_udp(client, proxy, first, first_address)
+                    results[f"vless-inbound-{encoding}-multitarget"] = (
+                        round_trip(client, proxy, second, second_address, second_address) == peer
+                    )
+                    results[f"vless-inbound-{encoding}-ipv6"] = (
+                        round_trip(client, proxy, ipv6, ipv6_address, ipv6_address, b"x" * 1400)[0]
+                        == "::1"
+                    )
+                    results[f"vless-inbound-{encoding}-independent"] = (
+                        round_trip(other, proxy, first, first_address, first_address) != peer
+                    )
     with tempfile.TemporaryDirectory() as temporary, udp_socket() as origin:
         directory = Path(temporary)
         authority = certificate_authority(directory)
@@ -120,17 +119,16 @@ def exercise_udp_inbound(binary, reference, running_service, socks_address):
                     "tls": True, "network": "ws",
                     "ws-opts": {"path": "/udp?ed=8", "headers": {"Host": "udp-inbound.test"}},
                 }
-                client_config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,Relay"]}
-                with (
-                    udp_socket() as client,
-                    running_service(
+                with udp_socket() as client:
+                    proxy, = available_ports(1, udp=True)
+                    client_config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,Relay"]}
+                    with running_service(
                         reference, json.dumps(client_config), proxy,
                         environment={"SSL_CERT_FILE": str(authority[0])},
-                    ),
-                ):
-                    address = socks_address(*origin.getsockname())
-                    peer = wait_for_udp(client, proxy, origin, address)
-                    results[f"vless-inbound-wss-{encoding}"] = (
-                        round_trip(client, proxy, origin, address, address, b"wss-udp") == peer
-                    )
+                    ):
+                        address = socks_address(*origin.getsockname())
+                        peer = wait_for_udp(client, proxy, origin, address)
+                        results[f"vless-inbound-wss-{encoding}"] = (
+                            round_trip(client, proxy, origin, address, address, b"wss-udp") == peer
+                        )
     return results
