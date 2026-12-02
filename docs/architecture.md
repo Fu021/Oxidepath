@@ -56,6 +56,7 @@ Oxidepath/
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
 │   │   ├── hysteria2/
+│   │   │   ├── hop.rs           QUIC 会话内的 UDP 目标端口跳跃
 │   │   │   └── obfs.rs          Salamander 编解码与 Gecko 分片重组
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
 │   │   ├── snell/
@@ -119,6 +120,7 @@ Oxidepath/
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
+│   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── v2ray_h2_cases.py       VMess 和 VLESS 原生 HTTP/2 出站传输差分

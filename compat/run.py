@@ -34,6 +34,7 @@ from http_inbound_cases import (
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from hysteria2_cases import exercise_hysteria2
+from hysteria2_hop_cases import exercise_hysteria2_hop
 from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from inbound_cases import exercise_inbound, exercise_socks4
 from load_balance_cases import exercise_load_balance
@@ -593,6 +594,9 @@ def exercise(binary, mrs, reference):
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_obfs(
         binary, reference, running_service, socks_address, check_config,
+    ))
+    results.update(exercise_hysteria2_hop(
+        binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_tuic(binary, reference, running_service, socks_address))
     results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))

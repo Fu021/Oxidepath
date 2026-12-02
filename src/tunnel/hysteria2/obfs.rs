@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     io::{self, IoSliceMut},
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -14,12 +14,10 @@ use std::{
 
 use blake2::{Blake2b, Digest, digest::consts::U32};
 use quinn::{
-    AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpPoller,
+    AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 use rand::Rng;
-
-use crate::tunnel::quic::bind_address;
 
 const SALT_SIZE: usize = 8;
 const GECKO_FLAG: u8 = 0x80;
@@ -72,13 +70,13 @@ impl Obfuscation {
         }))
     }
 
-    pub fn endpoint(&self, remote: SocketAddr) -> io::Result<Endpoint> {
-        let socket = UdpSocket::bind(bind_address(remote))?;
-        socket.set_nonblocking(true)?;
-        let runtime = Arc::new(TokioRuntime);
-        let socket = runtime.wrap_udp_socket(socket)?;
+    pub(super) fn wrap(
+        &self,
+        socket: Arc<dyn AsyncUdpSocket>,
+        remote: SocketAddr,
+    ) -> Arc<dyn AsyncUdpSocket> {
         let wire = vec![0; MAX_WIRE_SIZE * socket.max_receive_segments()];
-        let socket = ObfuscatedSocket {
+        Arc::new(ObfuscatedSocket {
             socket,
             remote,
             codec: self.clone(),
@@ -88,13 +86,7 @@ impl Obfuscation {
                 wire,
                 ..ReceiveState::default()
             }),
-        };
-        Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
-            None,
-            Arc::new(socket),
-            runtime,
-        )
+        })
     }
 
     fn encode(&self, packet: &[u8]) -> Vec<u8> {

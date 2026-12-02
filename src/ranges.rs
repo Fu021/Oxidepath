@@ -41,6 +41,10 @@ impl U16Ranges {
     pub fn contains(&self, value: u16) -> bool {
         self.0.iter().any(|range| range.contains(&value))
     }
+
+    pub fn values(&self) -> impl Iterator<Item = u16> + '_ {
+        self.0.iter().cloned().flatten()
+    }
 }
 
 impl fmt::Display for U16Ranges {

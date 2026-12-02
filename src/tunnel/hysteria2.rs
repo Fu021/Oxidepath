@@ -1,10 +1,11 @@
+mod hop;
 mod obfs;
 
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, pending},
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, UdpSocket},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -15,7 +16,10 @@ use std::{
 };
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
-use quinn::{Connection, Endpoint, RecvStream, TransportConfig, crypto::rustls::QuicClientConfig};
+use quinn::{
+    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
+    TransportConfig, crypto::rustls::QuicClientConfig,
+};
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
@@ -27,6 +31,7 @@ use super::{
     Target, quic,
     udp_fragments::{Fragment, Reassembly},
 };
+pub(crate) use hop::PortHopping;
 pub(crate) use obfs::Obfuscation;
 
 const MAX_ADDRESS: usize = 2048;
@@ -93,7 +98,9 @@ impl Client {
 
     pub async fn session(
         &self,
-        addresses: impl Future<Output = io::Result<impl Iterator<Item = SocketAddr>>>,
+        addresses: impl Future<
+            Output = io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>>,
+        >,
         server_name: &str,
         password: &HeaderValue,
     ) -> io::Result<Arc<Session>> {
@@ -104,8 +111,11 @@ impl Client {
             return Ok(Arc::clone(session));
         }
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
-        for address in addresses.await? {
-            match self.authenticate(address, server_name, password).await {
+        for (address, hopping) in addresses.await? {
+            match self
+                .authenticate(address, server_name, password, hopping)
+                .await
+            {
                 Ok(session) => return Ok(Arc::clone(current.insert(Arc::new(session)))),
                 Err(error) => failure = error,
             }
@@ -118,13 +128,16 @@ impl Client {
         address: SocketAddr,
         server_name: &str,
         password: &HeaderValue,
+        hopping: Option<PortHopping>,
     ) -> io::Result<Session> {
-        let (endpoint, connection) = match &self.obfuscation {
-            Some(obfuscation) => {
-                let endpoint = obfuscation.endpoint(address)?;
-                quic::connect_endpoint(endpoint, &self.config, address, server_name).await?
+        let (endpoint, hopping_socket) = self.endpoint(address, hopping)?;
+        let (endpoint, connection) =
+            quic::connect_endpoint(endpoint, &self.config, address, server_name).await?;
+        let hop_loop = async move {
+            match hopping_socket {
+                Some(socket) => socket.hop().await,
+                None => pending::<()>().await,
             }
-            None => quic::connect(&self.config, address, server_name).await?,
         };
         let (mut driver, mut sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
@@ -169,13 +182,10 @@ impl Client {
             let receivers = Arc::clone(&receivers);
             tokio::spawn(async move {
                 let _sender = sender;
-                if udp {
-                    tokio::select! {
-                        _ = driver.wait_idle() => {},
-                        _ = dispatch(&connection, &receivers) => {},
-                    }
-                } else {
-                    driver.wait_idle().await;
+                tokio::select! {
+                    _ = driver.wait_idle() => {},
+                    _ = dispatch(&connection, &receivers), if udp => {},
+                    _ = hop_loop => {},
                 }
                 connection.close(quinn::VarInt::from_u32(0), b"");
                 receivers.lock().unwrap().clear();
@@ -191,6 +201,31 @@ impl Client {
             udp,
             udp_mtu: self.udp_mtu,
         })
+    }
+
+    fn endpoint(
+        &self,
+        address: SocketAddr,
+        hopping: Option<PortHopping>,
+    ) -> io::Result<(Endpoint, Option<Arc<hop::Socket>>)> {
+        if hopping.is_none() && self.obfuscation.is_none() {
+            return Ok((Endpoint::client(quic::bind_address(address))?, None));
+        }
+        let socket = UdpSocket::bind(quic::bind_address(address))?;
+        socket.set_nonblocking(true)?;
+        let runtime = Arc::new(TokioRuntime);
+        let mut socket = runtime.wrap_udp_socket(socket)?;
+        let hopping = hopping
+            .map(|hopping| Arc::new(hop::Socket::new(Arc::clone(&socket), address, hopping)));
+        if let Some(hopping) = &hopping {
+            socket = Arc::clone(hopping) as Arc<dyn AsyncUdpSocket>;
+        }
+        if let Some(obfuscation) = &self.obfuscation {
+            socket = obfuscation.wrap(socket, address);
+        }
+        let endpoint =
+            Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)?;
+        Ok((endpoint, hopping))
     }
 }
 

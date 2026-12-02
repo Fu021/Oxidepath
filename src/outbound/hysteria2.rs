@@ -1,7 +1,11 @@
-use std::{io, net::IpAddr, path::Path};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use hyper::header::HeaderValue;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
 use super::{HealthHistory, group::invalid, tls};
@@ -10,7 +14,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria2::{Association, Client, Obfuscation},
+        hysteria2::{Association, Client, Obfuscation, PortHopping},
         quic,
         statistics::make_id,
     },
@@ -22,6 +26,10 @@ pub(crate) struct Hysteria2Options {
     name: String,
     server: String,
     port: u16,
+    #[serde(deserialize_with = "range_argument")]
+    ports: String,
+    #[serde(deserialize_with = "range_argument")]
+    hop_interval: String,
     password: String,
     sni: String,
     alpn: Vec<String>,
@@ -47,13 +55,18 @@ pub(crate) struct Hysteria2 {
     password: HeaderValue,
     server_name: String,
     client: Client,
+    hopping: Option<PortHopping>,
 }
 
 impl Hysteria2 {
     pub fn new(options: Hysteria2Options, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
+        let hopping = PortHopping::parse(&options.ports, &options.hop_interval)?;
+        if options.name.is_empty()
+            || options.server.is_empty()
+            || options.port == 0 && hopping.is_none()
+        {
             return Err(invalid(
-                "Hysteria2 outbounds require a name, server and nonzero port",
+                "Hysteria2 outbounds require a name, server and port or ports",
             ));
         }
         let obfuscation = Obfuscation::new(
@@ -98,6 +111,7 @@ impl Hysteria2 {
             password,
             server_name,
             client: Client::new(tls, options.udp_mtu, obfuscation),
+            hopping,
         })
     }
 
@@ -138,12 +152,37 @@ impl Hysteria2 {
         &self,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<impl Iterator<Item = std::net::SocketAddr>> {
+    ) -> io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>> {
         let addresses = config
             .lookup(&self.server.host, self.server.port, resolver)
             .await?;
-        Ok(addresses
-            .into_iter()
-            .filter(|address| !config.listens_on(*address, true)))
+        Ok(addresses.into_iter().filter_map(|mut address| {
+            if let Some(hopping) = &self.hopping {
+                let hopping = hopping.allowed(|port| {
+                    !config.listens_on(SocketAddr::new(address.ip(), port), true)
+                })?;
+                address.set_port(hopping.choose_port());
+                Some((address, Some(hopping)))
+            } else {
+                (!config.listens_on(address, true)).then_some((address, None))
+            }
+        }))
     }
+}
+
+fn range_argument<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(i64),
+        Unsigned(u64),
+    }
+
+    Ok(match Option::<Value>::deserialize(input)? {
+        Some(Value::Text(value)) => value,
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Unsigned(value)) => value.to_string(),
+        None => String::new(),
+    })
 }

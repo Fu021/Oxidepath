@@ -274,7 +274,7 @@ rules:
 
 使用混淆的节点需设置 `obfs: salamander` 或 `obfs: gecko`，以及与服务端相同的 `obfs-password`。Gecko 可通过 `obfs-min-packet-size` 和 `obfs-max-packet-size` 设置填充后的包大小范围，默认分别为 512 和 1200 字节。
 
-当前支持单端口。端口跳跃、`up`/`down`、ECH 和 Realm 仍待支持。
+上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。`up`/`down`、ECH 和 Realm 仍待支持。
 
 ## 配置 TUIC v5 出站
 
