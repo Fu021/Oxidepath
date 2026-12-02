@@ -6,7 +6,13 @@
 
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
-四机六轮中有 17/24 个复用轮次的六组全部通过同机复用检查；复用图只使用这些配对轮次。两台 x86 的高并发负载分别在 8 流和 64 流预热中断，完整低并发结果和中断数据均保留，正在独立补测；ARM64 一台的 64 流 main 出现 7 个连接失败，该台完整 64 流对比从图中剔除。本机独立 `strace` 三轮中，32 KiB 每 GiB 的客户端写调用中位数约 3.30 万次，8 KiB 为 13.14 万次；追踪存在扰动，性能结论取未追踪 runner。64 KiB 专项兼容性首跑遇一次 ShadowTLS UDP 超时，8 KiB 对照及 64 KiB 重跑各通过 41 项 AnyTLS 专项差分；默认构建两架构各通过 1,461 项全量差分。
+首轮有 17/24 个同机轮次的六组都通过复用检查，复用图只使用这些配对轮次。两台 x86 的高并发负载分别在 8 流和 64 流预热中断。ARM64 一台的 64 流 main 出现 7 个连接失败，该台完整 64 流对比从图中剔除。本机独立 `strace` 三轮中，32 KiB 每 GiB 的客户端写调用中位数约 3.30 万次，8 KiB 为 13.14 万次。性能结论使用未追踪的 runner。64 KiB 专项兼容性首跑遇一次 ShadowTLS UDP 超时，8 KiB 对照及 64 KiB 重跑各通过 41 项 AnyTLS 专项差分。
+
+**x86-64 补测。** [两机八流](../benchmarks/results/actions-46901432443/relay-8-streams.png)中，32 KiB 达到 10.39 Gbit/s，8 KiB 为 7.85，原版为 9.80，meow-rs 为 5.79。32 KiB 客户端 CPU 为 1.45 秒/GiB，8 KiB 为 2.29，原版为 1.37。两台的 64 流预热各重试一次后仍有提前 EOF，分别出现在 32 KiB 和 8 KiB。原始和审计保留了已完成轮次与错误，64 流 x86-64 尚无完整配对结论。[补测目录](../benchmarks/results/actions-46901432443/)
+
+32 KiB 正式构建 `9ec5e75` 本地通过 41 项 AnyTLS 专项差分，[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46901432537) 两架构各通过 1,461 项全量差分和 Rust Anything 门禁。其他协议待兼容开发完成后，再按下行写调用/GiB、吞吐、CPU/GiB 和高并发 RSS 分别验证。
+
+### 直连与上一轮 AnyTLS
 
 以原版 mihomo `v1.19.34` 和固定的 main `b576746` 为同机对照。[本轮候选](../benchmarks/results/actions-46887864169/) `004a35a` 直接从接收缓冲区转发 AnyTLS 载荷，并把会话内双工缓冲上限从 16 KiB 提到 64 KiB。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。以下按 x86-64、ARM64 顺序列出各架构两台机器中位数的中位数。
 
@@ -44,9 +50,9 @@ done
 
 ### AnyTLS 下载转发实验
 
-[独立工作流](../.github/workflows/anytls-performance.yml) 在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
+[独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
 
-本地复跑用 `build-queue` 构建 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计写调用大小和次数，也记录上游读粒度。追踪会扰动负载，吞吐和 CPU 使用未追踪的报告。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计。
+本地复跑用 `build-queue` 构建 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计套接字读写调用的大小和次数。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计，x86 补测目录加 `--streams 8 64`。
 
 ## 实验记录
 
@@ -81,7 +87,7 @@ done
 
 定长回显、建连和 DNS 参考 meow-rs 的负载设计。其 README 在 Apple M4 Pro、macOS 27.0.1 上测量 meow-rs `v0.21.2` 和 mihomo `v1.19.31`，12 项发布值取三轮中位数。后续在 Apple M4 上使用修正后的压测端复测，4 KiB 顺序回显比该环境的原版 mihomo 快 16.4%。[上游 README](https://github.com/meow-rs/meow-rs/blob/46f1887e954173d86ed26abef7b8e9013a3fa31d/README.md#benchmarks) · [上游复测](https://github.com/meow-rs/meow-rs/blob/46f1887e954173d86ed26abef7b8e9013a3fa31d/docs/benchmarks/tcp-throughput-746.md)
 
-归一化图按平台分组，每组以自己的原版 mihomo 为 100。ARM64 上 Oxidepath 的 4 KiB 回显为 92，meow-rs README 为 99；64 并发建连分别为 114 和 123。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。meow-rs 的公开表覆盖直连及 DNS，AnyTLS 基准比较固定版 mihomo 与两个 Oxidepath 构建。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46887864169/meow-reference.png)
+归一化图按平台分组，每组以自己的原版 mihomo 为 100。ARM64 上 Oxidepath 的 4 KiB 回显为 92，meow-rs README 为 99。64 并发建连分别为 114 和 123。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。meow-rs 的公开表覆盖直连及 DNS。AnyTLS 使用 `v0.30.0` 的 Linux 发布二进制另跑同机对照。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46887864169/meow-reference.png)
 
 使用 Matplotlib、fontTools 和简体中文字体复绘当前批次的图表及 meow-rs 对照。默认从 Noto Sans CJK 字体集合中提取简体中文字形，也可用 `--font` 指定独立的简体中文字体文件。
 

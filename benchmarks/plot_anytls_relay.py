@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from statistics import median
 
+from bench import summarize
 from plot import ARCHITECTURES, CHINESE_FONT, chinese_font, plot_panel, plt, Patch
 
 
@@ -28,7 +29,7 @@ PANELS = (
 )
 
 
-def load(directory):
+def load(directory, stream_counts):
     reference = json.loads((Path(__file__).resolve().parents[1] / "compat/reference.json").read_text())
     meow = json.loads(Path(__file__).with_name("meow-lock.json").read_text())
     reports = defaultdict(list)
@@ -37,7 +38,7 @@ def load(directory):
         build_file = runner / "build.json"
         build = json.loads(build_file.read_text()) if build_file.is_file() else {}
         audit[runner.name] = {"build": build, "workloads": {}}
-        for streams in STREAMS:
+        for streams in stream_counts:
             filename = f"streams-{streams}.json"
             path = runner / filename
             if not path.is_file() or not path.stat().st_size:
@@ -72,7 +73,6 @@ def load(directory):
                                and run["load"]["reuse"]["verified"]
                                for run in reuse) for name in SERIES)
                 ]
-                from bench import summarize
                 report["reuse_paired_rounds"] = paired
                 report["reuse_paired_summary"] = summarize(
                     [run for run in reuse if run["round"] in paired]
@@ -113,10 +113,12 @@ def load(directory):
     return reports, audit
 
 
-def grouped(reports, key, scale):
+def grouped(reports, key, scale, architectures):
     colors = [color for _, color in SERIES.values()]
     groups = []
     for architecture, label in ARCHITECTURES.items():
+        if architecture not in architectures:
+            continue
         summaries = [report["summary"] for report in reports
                      if report["environment"]["architecture"] == architecture]
         matches = (
@@ -134,14 +136,14 @@ def grouped(reports, key, scale):
     return groups
 
 
-def draw(directory, reports, streams, font):
+def draw(directory, reports, streams, font, architectures):
     figure, axes = plt.subplots(2, 3, figsize=(15, 9))
     figure.suptitle(f"AnyTLS 下载转发 · {streams} 条并发流", fontproperties=font, fontsize=20, y=0.96)
     handles = [Patch(facecolor=color, label=label, alpha=0.8) for label, color in SERIES.values()]
     figure.legend(handles=handles, prop=font, loc="upper center", ncol=6,
                   bbox_to_anchor=(0.5, 0.91), frameon=False)
     for axis, (title, key, unit, scale, higher) in zip(axes.flat, PANELS):
-        plot_panel(axis, title, unit, higher, grouped(reports, key, scale), font)
+        plot_panel(axis, title, unit, higher, grouped(reports, key, scale, architectures), font)
     figure.text(0.04, 0.025, "圆点为各机中位数的中位数，细线覆盖每轮最小值和最大值。",
                 fontproperties=font, fontsize=9, color="#536175")
     figure.subplots_adjust(left=0.085, right=0.98, top=0.84, bottom=0.09, hspace=0.43, wspace=0.43)
@@ -186,11 +188,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--font", type=Path, default=CHINESE_FONT)
+    parser.add_argument("--streams", nargs="+", type=int, choices=STREAMS, default=STREAMS)
     args = parser.parse_args()
-    reports, audit = load(args.directory)
+    reports, audit = load(args.directory, args.streams)
+    architectures = {workload["architecture"] for runner in audit.values()
+                     for workload in runner["workloads"].values() if "architecture" in workload}
     with chinese_font(args.font) as font:
         for streams, data in sorted(reports.items()):
-            draw(args.directory, data, streams, font)
+            draw(args.directory, data, streams, font, architectures)
         if any(report.get("reuse_paired_rounds") for report in reports.get(4, [])):
             draw_reuse(args.directory, reports[4], font)
     print(json.dumps(audit, indent=2, ensure_ascii=False))
