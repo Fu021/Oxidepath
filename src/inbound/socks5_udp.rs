@@ -512,7 +512,7 @@ pub(super) async fn run_session(
                 {
                     let open = async {
                         let stream = dial_endpoint(&proxy.server, config, resolver).await?;
-                        proxy.associate(stream, address).await
+                        proxy.associate(stream, address, config, resolver).await
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;

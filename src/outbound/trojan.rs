@@ -12,7 +12,11 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, statistics::make_id};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{Target, statistics::make_id},
+};
 
 use super::{
     encode_socks_address, grpc,
@@ -53,6 +57,7 @@ pub(crate) struct TrojanOptions {
     network: String,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
+    ech_opts: tls::EchOptions,
     udp: bool,
 }
 
@@ -63,7 +68,7 @@ pub(crate) struct Trojan {
     pub server: Target,
     pub udp: bool,
     password: [u8; 56],
-    tls: tls::Client,
+    tls: TransportTls,
     transport: Transport,
 }
 
@@ -71,6 +76,11 @@ enum Transport {
     Tcp,
     Websocket(Box<websocket::Client>),
     Grpc(Box<grpc::Client>),
+}
+
+enum TransportTls {
+    Standard(tls::Client),
+    Ech(Box<tls::EchClient>),
 }
 
 pub(crate) type TrojanTransport =
@@ -120,18 +130,23 @@ impl Trojan {
         } else {
             options.alpn.as_ref().unwrap_or(&default_alpn)
         };
-        let tls = tls::Client::new(
-            server_name,
-            directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: Some(alpn),
-            },
-        )?;
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: Some(alpn),
+        };
+        let tls = match options.ech_opts.parse(server_name)? {
+            Some(source) => TransportTls::Ech(Box::new(tls::EchClient::new(
+                server_name,
+                directory,
+                tls_options,
+                source,
+            )?)),
+            None => TransportTls::Standard(tls::Client::new(server_name, directory, tls_options)?),
+        };
         Ok(Self {
             id: make_id(),
             health: Default::default(),
@@ -147,20 +162,28 @@ impl Trojan {
         })
     }
 
-    pub async fn connect(&self, stream: TcpStream, target: &Target) -> io::Result<TrojanStream> {
-        self.open(stream, 1, target).await
+    pub async fn connect(
+        &self,
+        stream: TcpStream,
+        target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<TrojanStream> {
+        self.open(stream, 1, target, config, resolver).await
     }
 
     pub async fn associate(
         &self,
         stream: TcpStream,
         address: SocketAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<TrojanAssociation> {
         let target = Target {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        let stream = self.open(stream, 3, &target).await?;
+        let stream = self.open(stream, 3, &target, config, resolver).await?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(TrojanAssociation {
             reader,
@@ -174,8 +197,13 @@ impl Trojan {
         stream: TcpStream,
         command: u8,
         target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<TrojanStream> {
-        let stream = self.tls.connect(stream).await?;
+        let stream = match &self.tls {
+            TransportTls::Standard(client) => client.connect(stream).await?,
+            TransportTls::Ech(client) => client.connect(stream, config, resolver).await?,
+        };
         let mut header = Vec::with_capacity(96);
         header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");

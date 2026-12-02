@@ -160,7 +160,7 @@ pub(crate) async fn dial_policy(
             Entry::Http(proxy) => {
                 Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?)))
             }
-            Entry::Trojan(proxy) => match proxy.connect(stream, target).await? {
+            Entry::Trojan(proxy) => match proxy.connect(stream, target, config, resolver).await? {
                 Either::Left(stream) => Either::Left(stream),
                 Either::Right(stream) => Either::Right(Either::Right(Either::Right(Either::Left(
                     Either::Right(Either::Right(Either::Left(stream))),

@@ -121,6 +121,7 @@ Oxidepath/
 │   ├── snell_obfs_cases.py      Snell simple-obfs 的握手与转发差分
 │   ├── snell_profile_cases.py   Snell v6 多组 PSK 的整形差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
+│   ├── trojan_ech_cases.py     Trojan ECH 握手、转发和 DNS 差分
 │   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
