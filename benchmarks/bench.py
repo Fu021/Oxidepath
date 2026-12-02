@@ -894,7 +894,7 @@ def main():
     parser.add_argument("--udp-payload", type=int, default=1200,
                         help="application payload bytes per request, excluding SOCKS5 headers")
     parser.add_argument("--udp-origin-process", action="store_true",
-                        help="run the direct UDP echo server in its own process")
+                        help="run the UDP echo server in its own process")
     parser.add_argument("--anytls-seconds", type=float, default=4)
     parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
@@ -910,8 +910,8 @@ def main():
         args.suite == "anytls" or (args.suite == "classic" and args.classic_profile == "vmess-aead")
     ):
         parser.error("--debug-client-logs requires an AnyTLS or VMess AEAD workload")
-    if args.udp_origin_process and (args.suite != "direct" or "udp" not in (args.scenario or ())):
-        parser.error("--udp-origin-process requires the direct suite with an explicit udp workload")
+    if args.udp_origin_process and not set(args.scenario or ()).intersection(UDP_WORKLOADS):
+        parser.error("--udp-origin-process requires an explicit UDP workload")
     if args.anytls_echo_probe_delay_ms is not None and (
         args.anytls_echo_probe_delay_ms < 0 or args.suite != "anytls"
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
@@ -1078,7 +1078,7 @@ def main():
                     continue
                 client_tls, server_tls = tls_contexts if handler is TlsTcpOrigin else (None, None)
                 with origin(server_type, handler, server_tls,
-                            separate_process=args.udp_origin_process and workload == "udp") as server:
+                            separate_process=args.udp_origin_process and workload in UDP_WORKLOADS) as server:
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):

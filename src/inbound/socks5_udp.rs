@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use hyper::body::Bytes;
 use tokio::{
     io::AsyncReadExt,
     net::UdpSocket,
@@ -155,7 +156,7 @@ impl QuicAssociation {
         }
     }
 
-    async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+    async fn receive(&mut self) -> io::Result<(SocketAddr, Bytes)> {
         match self {
             Self::Hysteria2(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
@@ -325,7 +326,7 @@ async fn receive_anytls(
 
 async fn receive_quic(
     association: Option<&mut QuicAssociation>,
-) -> io::Result<(SocketAddr, Vec<u8>)> {
+) -> io::Result<(SocketAddr, Bytes)> {
     match association {
         Some(association) => association.receive().await,
         None => future::pending().await,

@@ -31,12 +31,12 @@ impl Reassembly {
         }
     }
 
-    pub fn receive(&mut self, fragment: Fragment) -> Option<(SocketAddr, Vec<u8>)> {
+    pub fn receive(&mut self, fragment: Fragment) -> Option<(SocketAddr, Bytes)> {
         if fragment.index >= fragment.count || fragment.payload.len() > self.limit {
             return None;
         }
         if fragment.count == 1 {
-            return Some((fragment.source?, fragment.payload.to_vec()));
+            return Some((fragment.source?, fragment.payload));
         }
         let datagram = self
             .packets
@@ -69,6 +69,6 @@ impl Reassembly {
         for part in datagram.parts.into_iter().flatten() {
             payload.extend_from_slice(&part);
         }
-        Some((source, payload))
+        Some((source, payload.into()))
     }
 }

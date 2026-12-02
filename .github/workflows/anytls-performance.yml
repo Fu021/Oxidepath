@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, vision-isolate, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -98,7 +98,7 @@ jobs:
           default_baseline=74b9571ee0d7302a6771b8dc574cd0511ed2c483
           if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
             features=()
-            default_baseline=1f49a872c223fe45cdbb76cb2438582aef36c5d8
+            default_baseline=811b5bcb4475d08d1c91ad017e11b94453e5ba6b
           fi
           if [[ "$BASELINE_KIND" == previous && -z "$BASELINE_REF" ]]; then
             echo "::error::A previous candidate requires an explicit baseline_ref"
@@ -221,6 +221,24 @@ jobs:
                 > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
             done
           fi
+          exit "$status"
+      - name: Compare Hysteria2 UDP datagram sizes
+        if: env.PROFILE == 'hysteria2-payload'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --seconds 4 --udp-origin-process
+          )
+          for payload in 256 4096; do
+            for rate in 1000 5000; do
+              python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-udp \
+                "${shared[@]}" --udp-payload "$payload" --udp-rate "$rate" \
+                > "$RUNNER_TEMP/anytls-results/hysteria2-udp-$payload-bytes-$rate.json" || status=$?
+            done
+          done
           exit "$status"
       - name: Compare VLESS basic download buffer
         if: env.PROFILE == 'vless-base'

@@ -157,7 +157,9 @@ def load_batch(directory, expected):
             core = [number for number, cell in sorted(cells.items()) if set(BINARIES) <= cell.keys()]
             full = [number for number in core if "meow" in cells[number]]
             unmatched_rate = {}
-            if filename.startswith("direct-udp-"):
+            if filename.startswith("direct-udp-") or (
+                build.get("profile") == "hysteria2-payload" and filename.startswith("hysteria2-udp-")
+            ):
                 target_rate = int(filename.rsplit("-", 1)[1])
                 seconds = report["parameters"]["seconds"]
                 for number in full:
@@ -213,6 +215,8 @@ def draw(directory, filename, batch, font):
     if workload in {"udp", "hysteria2-udp", "classic-udp"}:
         panels = UDP
         title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
+        if workload == "hysteria2-udp":
+            title += f" · {first['parameters']['udp_payload']:,} 字节"
     elif workload in {"vision-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"
