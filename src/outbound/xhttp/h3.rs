@@ -16,7 +16,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use rand::Rng;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until, timeout_at},
 };
 use tokio_rustls::rustls::{ClientConfig, version::TLS13};
@@ -27,7 +27,7 @@ use crate::{
     tunnel::{Target, quic},
 };
 
-use super::{BUFFER_SIZE, Mode, RequestBody, RequestKind, Requests, invalid, tls};
+use super::{BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, invalid, tls};
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type Bidi = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -74,11 +74,11 @@ impl H3Endpoint {
         })
     }
 
-    async fn connect(
+    pub(super) async fn connect(
         &self,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<(quinn::Endpoint, quinn::Connection, IpAddr)> {
+    ) -> io::Result<(Arc<Session>, IpAddr)> {
         let tls = match &self.tls {
             Tls::Disabled => return Err(invalid("XHTTP HTTP/3 requires TLS without Reality")),
             Tls::Standard(tls) => tls.clone(),
@@ -94,12 +94,50 @@ impl H3Endpoint {
         {
             match quic::connect(&tls, address, &self.servername).await {
                 Ok((endpoint, connection)) => {
-                    return Ok((endpoint, connection, address.ip().to_canonical()));
+                    let (mut driver, sender) =
+                        h3::client::new(h3_quinn::Connection::new(connection))
+                            .await
+                            .map_err(io::Error::other)?;
+                    let driver = tokio::spawn(async move {
+                        driver.wait_idle().await;
+                    });
+                    let session = Session {
+                        sender,
+                        driver,
+                        _endpoint: endpoint,
+                    };
+                    return Ok((Arc::new(session), address.ip().to_canonical()));
                 }
                 Err(failure) => error = Some(failure),
             }
         }
         Err(error.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
+    }
+}
+
+pub(super) struct Session {
+    sender: Sender,
+    driver: JoinHandle<()>,
+    _endpoint: quinn::Endpoint,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+pub(super) enum Link {
+    Tcp(super::Connection),
+    Quic(Arc<Session>),
+}
+
+impl Link {
+    fn session(&self) -> Option<Arc<Session>> {
+        match self {
+            Self::Tcp(_) => None,
+            Self::Quic(session) => Some(Arc::clone(session)),
+        }
     }
 }
 
@@ -121,86 +159,141 @@ fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
 pub(in crate::outbound) struct Stream {
     inner: DuplexStream,
     tasks: JoinSet<io::Result<()>>,
-    _sender: Sender,
-    _endpoint: quinn::Endpoint,
+    _sessions: [Option<Arc<Session>>; 2],
 }
 
 impl Stream {
     pub(super) async fn connect(
-        endpoint: &H3Endpoint,
-        mode: Mode,
-        requests: Arc<Requests>,
-        max_post_bytes: RangeInclusive<usize>,
-        post_interval_ms: RangeInclusive<usize>,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<(Self, IpAddr)> {
-        let (endpoint, connection, remote) = endpoint.connect(config, resolver).await?;
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
-            .await
-            .map_err(io::Error::other)?;
+        upload: Link,
+        download: Option<(Link, &Requests)>,
+        client: &Client,
+    ) -> io::Result<Self> {
+        let sessions = [
+            upload.session(),
+            download.as_ref().and_then(|(link, _)| link.session()),
+        ];
         let mut tasks = JoinSet::new();
-        tasks.spawn(async move { Err(io::Error::other(driver.wait_idle().await)) });
         let (inner, bridge) = duplex(BUFFER_SIZE);
         let (input, output) = tokio::io::split(bridge);
-        match mode {
+        let requests = &client.requests;
+        match client.mode {
             Mode::StreamOne => {
-                let (mut request, body) = requests
-                    .make("", RequestKind::Stream(super::full_body(Bytes::new())))?
-                    .into_parts();
-                request.headers.remove(axum::http::header::CONTENT_LENGTH);
-                drop(body);
-                let stream = sender
-                    .send_request(Request::from_parts(request, ()))
-                    .await
-                    .map_err(io::Error::other)?;
+                let Link::Quic(upload) = upload else {
+                    return Err(invalid("missing XHTTP HTTP/3 stream-one endpoint"));
+                };
+                let request =
+                    requests.make("", RequestKind::Stream(super::full_body(Bytes::new())))?;
+                let stream = start(&mut upload.sender.clone(), request).await?;
                 let (send, receive) = stream.split();
                 tasks.spawn(send_stream(send, input));
                 tasks.spawn(receive_stream(receive, output, false));
             }
             mode => {
                 let session = requests.layout.session_id()?;
-                let download =
-                    start(&mut sender, requests.make(&session, RequestKind::Download)?).await?;
-                let (mut download_send, download_receive) = download.split();
-                download_send.finish().await.map_err(io::Error::other)?;
-                tasks.spawn(receive_stream(download_receive, output, true));
-                match mode {
-                    Mode::StreamUp => {
-                        let request = requests.make(
-                            &session,
-                            RequestKind::Stream(super::full_body(Bytes::new())),
-                        )?;
-                        let upload = start(&mut sender, request).await?;
-                        let (send, receive) = upload.split();
-                        tasks.spawn(send_stream(send, input));
-                        tasks.spawn(discard_stream(receive, false));
+                let (download, download_requests) = match download {
+                    Some(download) => download,
+                    None => {
+                        let Link::Quic(upload) = &upload else {
+                            return Err(invalid("missing XHTTP HTTP/3 download endpoint"));
+                        };
+                        (Link::Quic(Arc::clone(upload)), requests.as_ref())
                     }
-                    Mode::PacketUp => {
-                        let limit = rand::rng().random_range(max_post_bytes).max(1);
-                        tasks.spawn(packet_upload(
-                            sender.clone(),
-                            requests,
-                            input,
-                            session,
-                            limit,
-                            post_interval_ms,
-                        ));
+                };
+                let request = download_requests.make(&session, RequestKind::Download)?;
+                match download {
+                    Link::Tcp(mut download) => {
+                        let response = super::send(&mut download, request, true).await?;
+                        tasks.spawn(receive_http(response, output));
                     }
-                    Mode::StreamOne => unreachable!(),
+                    Link::Quic(download) => {
+                        let mut stream = start(&mut download.sender.clone(), request).await?;
+                        stream.finish().await.map_err(io::Error::other)?;
+                        let (_, receive) = stream.split();
+                        tasks.spawn(receive_stream(receive, output, true));
+                    }
+                }
+                tasks.spawn(run_upload(
+                    upload,
+                    mode,
+                    Arc::clone(requests),
+                    input,
+                    session,
+                    client.max_post_bytes.clone(),
+                    client.post_interval_ms.clone(),
+                ));
+            }
+        }
+        Ok(Self {
+            inner,
+            tasks,
+            _sessions: sessions,
+        })
+    }
+}
+
+async fn run_upload(
+    upload: Link,
+    mode: Mode,
+    requests: Arc<Requests>,
+    input: tokio::io::ReadHalf<DuplexStream>,
+    session: String,
+    max_post_bytes: RangeInclusive<usize>,
+    post_interval_ms: RangeInclusive<usize>,
+) -> io::Result<()> {
+    match mode {
+        Mode::StreamUp => match upload {
+            Link::Tcp(mut upload) => {
+                let request =
+                    requests.make(&session, RequestKind::Stream(super::stream_body(input)))?;
+                let body = super::send(&mut upload, request, false).await?.await?;
+                super::discard(body).await
+            }
+            Link::Quic(upload) => {
+                let request = requests.make(
+                    &session,
+                    RequestKind::Stream(super::full_body(Bytes::new())),
+                )?;
+                let stream = start(&mut upload.sender.clone(), request).await?;
+                let (send, receive) = stream.split();
+                tokio::try_join!(send_stream(send, input), discard_stream(receive, false))?;
+                Ok(())
+            }
+        },
+        Mode::PacketUp => {
+            let limit = rand::rng().random_range(max_post_bytes).max(1);
+            match upload {
+                Link::Tcp(upload) => {
+                    super::packet_upload(upload, requests, input, session, limit, post_interval_ms)
+                        .await
+                }
+                Link::Quic(upload) => {
+                    packet_upload(
+                        upload.sender.clone(),
+                        requests,
+                        input,
+                        session,
+                        limit,
+                        post_interval_ms,
+                    )
+                    .await
                 }
             }
         }
-        Ok((
-            Self {
-                inner,
-                tasks,
-                _sender: sender,
-                _endpoint: endpoint,
-            },
-            remote,
-        ))
+        Mode::StreamOne => unreachable!(),
     }
+}
+
+async fn receive_http(
+    response: super::Response,
+    mut output: tokio::io::WriteHalf<DuplexStream>,
+) -> io::Result<()> {
+    let mut body = response.await?;
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
+            output.write_all(&data).await?;
+        }
+    }
+    output.shutdown().await
 }
 
 async fn start(sender: &mut Sender, request: Request<RequestBody>) -> io::Result<Bidi> {

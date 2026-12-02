@@ -81,9 +81,16 @@ pub(super) struct DownloadSettings {
 }
 
 pub(super) struct DownloadEndpoint {
-    pub target: Target,
     pub servername: String,
-    pub tls: Option<tls::TransportClient>,
+    pub transport: DownloadTransport,
+}
+
+pub(super) enum DownloadTransport {
+    Tcp {
+        target: Target,
+        tls: Option<tls::TransportClient>,
+    },
+    Quic(Box<H3Endpoint>),
 }
 
 #[derive(Deserialize)]
@@ -135,6 +142,25 @@ pub(super) struct Client {
 struct Download {
     endpoint: DownloadEndpoint,
     requests: Requests,
+}
+
+impl Download {
+    async fn connect(&self, config: &Config, resolver: Option<&Resolver>) -> io::Result<h3::Link> {
+        match &self.endpoint.transport {
+            DownloadTransport::Quic(endpoint) => {
+                let (session, _) = endpoint.connect(config, resolver).await?;
+                Ok(h3::Link::Quic(session))
+            }
+            DownloadTransport::Tcp { target, tls } => {
+                let socket = dial_endpoint(target, config, resolver).await?;
+                let socket = match tls {
+                    Some(tls) => tls.connect(socket, config, resolver).await?,
+                    None => tls::Stream::Left(socket),
+                };
+                Ok(h3::Link::Tcp(handshake(socket, self.requests.http1).await?))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -257,25 +283,19 @@ impl Client {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<(Either<Stream, h3::Stream>, std::net::IpAddr)> {
-        if self.download.is_some() {
-            return Err(invalid(
-                "XHTTP HTTP/3 with separate download is not yet supported",
-            ));
-        }
         let endpoint = self
             .h3
             .as_ref()
             .ok_or_else(|| invalid("missing XHTTP HTTP/3 endpoint"))?;
-        let (stream, remote) = h3::Stream::connect(
-            endpoint,
-            self.mode,
-            Arc::clone(&self.requests),
-            self.max_post_bytes.clone(),
-            self.post_interval_ms.clone(),
-            config,
-            resolver,
-        )
-        .await?;
+        let (upload, remote) = endpoint.connect(config, resolver).await?;
+        let download = match &self.download {
+            Some(download) => Some((
+                download.connect(config, resolver).await?,
+                &download.requests,
+            )),
+            None => None,
+        };
+        let stream = h3::Stream::connect(h3::Link::Quic(upload), download, self).await?;
         Ok((Either::Right(stream), remote))
     }
 
@@ -285,20 +305,27 @@ impl Client {
         upload_socket: Option<tls::Stream>,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<Stream> {
-        let (requests, socket, upload_socket) = match &self.download {
-            Some(download) => {
-                let endpoint = &download.endpoint;
-                let incoming = dial_endpoint(&endpoint.target, config, resolver).await?;
-                let incoming = match &endpoint.tls {
-                    Some(tls) => tls.connect(incoming, config, resolver).await?,
-                    None => tls::Stream::Left(incoming),
-                };
-                (&download.requests, incoming, Some(socket))
-            }
-            None => (self.requests.as_ref(), socket, upload_socket),
+    ) -> io::Result<Either<Stream, h3::Stream>> {
+        let (requests, mut download, upload_socket) = match &self.download {
+            Some(download) => match download.connect(config, resolver).await? {
+                h3::Link::Tcp(connection) => (&download.requests, connection, Some(socket)),
+                connection @ h3::Link::Quic(_) => {
+                    let upload = handshake(socket, self.requests.http1).await?;
+                    let stream = h3::Stream::connect(
+                        h3::Link::Tcp(upload),
+                        Some((connection, &download.requests)),
+                        self,
+                    )
+                    .await?;
+                    return Ok(Either::Right(stream));
+                }
+            },
+            None => (
+                self.requests.as_ref(),
+                handshake(socket, self.requests.http1).await?,
+                upload_socket,
+            ),
         };
-        let mut download = handshake(socket, requests.http1).await?;
         let (writer, input) = duplex(BUFFER_SIZE);
         let (response, upload) = match self.mode {
             Mode::StreamOne => {
@@ -341,13 +368,13 @@ impl Client {
                 (response, Some(upload))
             }
         };
-        Ok(Stream {
+        Ok(Either::Left(Stream {
             writer,
             response: Some(response),
             body: None,
             pending: Bytes::new(),
             upload,
-        })
+        }))
     }
 }
 
@@ -494,7 +521,7 @@ fn full_body(bytes: Bytes) -> RequestBody {
         .boxed_unsync()
 }
 
-fn stream_body(input: DuplexStream) -> RequestBody {
+fn stream_body(input: impl AsyncRead + Unpin + Send + 'static) -> RequestBody {
     StreamBody::new(stream::try_unfold(input, |mut input| async move {
         let mut buffer = Vec::with_capacity(BUFFER_SIZE);
         if input.read_buf(&mut buffer).await? == 0 {
@@ -508,7 +535,7 @@ fn stream_body(input: DuplexStream) -> RequestBody {
 async fn packet_upload(
     mut upload: Connection,
     requests: Arc<Requests>,
-    mut input: DuplexStream,
+    mut input: impl AsyncRead + Unpin,
     session: String,
     limit: usize,
     interval: RangeInclusive<usize>,

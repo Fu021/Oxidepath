@@ -21,11 +21,26 @@ type Failure = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Http3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
+#[derive(Clone, Copy)]
+enum Requests {
+    Any,
+    Upload,
+    Download,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [bind, upstream, certificate, key] = args.as_slice() else {
-        return Err("usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY".into());
+    let [bind, upstream, certificate, key, rest @ ..] = args.as_slice() else {
+        return Err(
+            "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download]".into(),
+        );
+    };
+    let requests = match rest {
+        [] => Requests::Any,
+        [role] if role == "upload" => Requests::Upload,
+        [role] if role == "download" => Requests::Download,
+        _ => return Err("invalid XHTTP HTTP/3 fixture role".into()),
     };
     let upstream: SocketAddr = upstream.parse()?;
     let certificates =
@@ -41,7 +56,7 @@ async fn main() -> Result<(), Failure> {
     println!("{}", endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {
-            if let Err(error) = receive(incoming, upstream).await {
+            if let Err(error) = receive(incoming, upstream, requests).await {
                 eprintln!("{error}");
             }
         });
@@ -49,13 +64,29 @@ async fn main() -> Result<(), Failure> {
     Ok(())
 }
 
-async fn receive(incoming: quinn::Incoming, upstream: SocketAddr) -> Result<(), Failure> {
+async fn receive(
+    incoming: quinn::Incoming,
+    upstream: SocketAddr,
+    requests: Requests,
+) -> Result<(), Failure> {
     let quic = incoming.await?;
     let mut connection = h3::server::Connection::new(h3_quinn::Connection::new(quic)).await?;
     while let Some(request) = connection.accept().await? {
         tokio::spawn(async move {
             let result = async {
-                let (request, stream) = request.resolve_request().await?;
+                let (request, mut stream) = request.resolve_request().await?;
+                let allowed = match requests {
+                    Requests::Any => true,
+                    Requests::Upload => request.method() != Method::GET,
+                    Requests::Download => request.method() == Method::GET,
+                };
+                if !allowed {
+                    stream
+                        .send_response(Response::builder().status(405).body(())?)
+                        .await?;
+                    stream.finish().await?;
+                    return Ok(());
+                }
                 forward(request, stream, upstream).await
             }
             .await;

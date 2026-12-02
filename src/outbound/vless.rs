@@ -414,7 +414,7 @@ impl Vless {
                 let mut stream = client.connect(stream, upload, config, resolver).await?;
                 stream.write_all(&header).await?;
                 return Ok(Either::Left(UnpaddedStream {
-                    stream: Either::Right(Box::new(Either::Left(stream))),
+                    stream: Either::Right(Box::new(stream)),
                     response: ResponseHeader::default(),
                 }));
             }
@@ -472,56 +472,53 @@ impl VlessOptions {
             .as_ref()
             .unwrap_or(&self.ech_opts)
             .parse(servername)?;
-        let reality = settings
-            .reality_opts
-            .as_ref()
-            .unwrap_or(&self.reality_opts)
-            .client(
-                servername,
-                settings
-                    .client_fingerprint
-                    .as_deref()
-                    .unwrap_or(&self.client_fingerprint),
-                use_tls,
-                "xhttp",
-            )?;
+        let reality_options = settings.reality_opts.as_ref().unwrap_or(&self.reality_opts);
+        let reality = reality_options.client(
+            servername,
+            settings
+                .client_fingerprint
+                .as_deref()
+                .unwrap_or(&self.client_fingerprint),
+            use_tls,
+            "xhttp",
+        )?;
         let protocol = xhttp::protocol(settings.alpn.as_deref().or(self.alpn.as_deref()));
-        if protocol == "h3" && xhttp::protocol(self.alpn.as_deref()) != "h3" {
-            return Err(invalid(
-                "XHTTP HTTP/3 with separate download is not yet supported",
-            ));
-        }
         let alpn = [protocol.to_owned()];
-        let tls = use_tls
-            .then(|| {
-                tls::TransportClient::new(
-                    servername,
-                    directory,
-                    tls::Options {
-                        skip_cert_verify: settings
-                            .skip_cert_verify
-                            .unwrap_or(self.skip_cert_verify),
-                        name_cert_verify: settings
-                            .name_cert_verify
-                            .as_deref()
-                            .unwrap_or(&self.name_cert_verify),
-                        fingerprint: settings.fingerprint.as_deref().unwrap_or(&self.fingerprint),
-                        certificate: settings.certificate.as_deref().unwrap_or(&self.certificate),
-                        private_key: settings.private_key.as_deref().unwrap_or(&self.private_key),
-                        alpn: Some(&alpn),
-                    },
-                    ech,
-                    reality,
-                )
-            })
-            .transpose()?;
+        let tls_options = tls::Options {
+            skip_cert_verify: settings.skip_cert_verify.unwrap_or(self.skip_cert_verify),
+            name_cert_verify: settings
+                .name_cert_verify
+                .as_deref()
+                .unwrap_or(&self.name_cert_verify),
+            fingerprint: settings.fingerprint.as_deref().unwrap_or(&self.fingerprint),
+            certificate: settings.certificate.as_deref().unwrap_or(&self.certificate),
+            private_key: settings.private_key.as_deref().unwrap_or(&self.private_key),
+            alpn: Some(&alpn),
+        };
+        let target = Target {
+            host: server.into(),
+            port,
+        };
+        let transport = if protocol == "h3" {
+            xhttp::DownloadTransport::Quic(Box::new(xhttp::h3::H3Endpoint::new(
+                target,
+                servername,
+                use_tls && !reality_options.enabled(),
+                directory,
+                tls_options,
+                ech,
+            )?))
+        } else {
+            let tls = use_tls
+                .then(|| {
+                    tls::TransportClient::new(servername, directory, tls_options, ech, reality)
+                })
+                .transpose()?;
+            xhttp::DownloadTransport::Tcp { target, tls }
+        };
         Ok(xhttp::DownloadEndpoint {
-            target: Target {
-                host: server.into(),
-                port,
-            },
             servername: servername.into(),
-            tls,
+            transport,
         })
     }
 }

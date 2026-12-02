@@ -84,7 +84,7 @@ from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
 from vless_xhttp_cases import exercise_vless_xhttp
-from vless_xhttp_h3_cases import exercise_vless_xhttp_h3
+from vless_xhttp_h3_cases import exercise_vless_xhttp_h3, exercise_xhttp_h3_download
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 
@@ -657,6 +657,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
     results.update(exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_xhttp_h3(
+        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_xhttp_h3_download(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
     for direction, client, server in (
