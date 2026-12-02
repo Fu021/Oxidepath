@@ -24,6 +24,7 @@ const DIRECT: u8 = 2;
 
 pub(crate) struct RecordStream {
     socket: TcpStream,
+    preserve_record_boundaries: bool,
     header: [u8; TLS_HEADER],
     header_read: usize,
     remaining: usize,
@@ -33,6 +34,7 @@ impl RecordStream {
     pub fn new(socket: TcpStream) -> Self {
         Self {
             socket,
+            preserve_record_boundaries: true,
             header: [0; TLS_HEADER],
             header_read: 0,
             remaining: 0,
@@ -47,6 +49,9 @@ impl AsyncRead for RecordStream {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        if !stream.preserve_record_boundaries {
+            return Pin::new(&mut stream.socket).poll_read(context, output);
+        }
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -165,6 +170,9 @@ impl Stream {
         self.first_frame = false;
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
+        if mode == Mode::Tls {
+            self.tls.get_mut().0.preserve_record_boundaries = false;
+        }
         Ok(None)
     }
 
