@@ -244,6 +244,7 @@ impl Session {
             send,
             ReceiveStream::Response(Box::pin(read_response(receive))),
             Arc::clone(self) as Arc<dyn Send + Sync>,
+            32 * 1024,
         ))
     }
 

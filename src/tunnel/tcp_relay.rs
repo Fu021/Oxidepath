@@ -23,14 +23,17 @@ pub(crate) async fn relay(
         return linux::relay(&client, origin, guard).await;
     }
 
-    let anytls = matches!(&origin, Right(Right(Right(Right(Left(_))))));
+    let download_buffer = match &origin {
+        Right(Right(Right(Right(Left(_))))) => Some(anytls_download_buffer()),
+        Right(Right(Right(Right(Right(stream))))) => Some(stream.download_buffer),
+        _ => None,
+    };
     let mut origin = Metered {
         stream: &mut origin,
         guard,
     };
-    if anytls {
-        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, anytls_download_buffer())
-            .await?;
+    if let Some(download_buffer) = download_buffer {
+        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, download_buffer).await?;
     } else {
         copy_bidirectional(&mut client, &mut origin).await?;
     }

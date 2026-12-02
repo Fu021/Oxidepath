@@ -27,6 +27,7 @@ COMPAT_DIR = Path(__file__).resolve().parents[1] / "compat"
 sys.path.insert(0, str(COMPAT_DIR))
 
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
+import bench_hysteria2
 from dns_cases import dns_config
 from reload_cases import available_ports
 from run import LOOPBACK, TIMEOUT, install_reference, running_process, socks_address, socks_request
@@ -51,6 +52,8 @@ TCP_TRANSFERS = {
     "tcp-1m": (1024 * 1024, 10),
     "tcp-4k": (4096, 10_000),
 }
+TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp")
+UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
     "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n",
@@ -459,20 +462,22 @@ def measure(process, work, upstream=None):
     }
 
 
-def trial(binary, server, args, scenario, udp_rate, anytls, *, relay_size=None, meow=False):
+def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False):
     target = server.server_address[1]
     controller = None
     upstream = None
     seconds = args.seconds
-    if anytls:
-        upstream_port, authority, upstream, fingerprint = anytls
+    if fixture:
+        upstream_port, authority, upstream, fingerprint = fixture
         proxy, = available_ports(1, udp=True)
-        seconds = args.anytls_seconds
+        if args.suite == "anytls":
+            seconds = args.anytls_seconds
+        make_config = bench_hysteria2.client_config if args.suite == "hysteria2" else client_config
         environment = {"SSL_CERT_FILE": str(authority)}
         if relay_size is not None:
             environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
         service = running_process(
-            binary, client_config(proxy, upstream_port, fingerprint if meow else None),
+            binary, make_config(proxy, upstream_port, fingerprint if meow else None),
             proxy, environment=environment,
         )
     elif not binary:
@@ -499,9 +504,10 @@ def trial(binary, server, args, scenario, udp_rate, anytls, *, relay_size=None, 
 
             result["idle"] = measure(process, idle)
 
-        if scenario in ("tcp", "anytls-tcp"):
+        if scenario in TCP_DOWNLOADS:
             warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
-            if anytls and args.anytls_relay_size and (not warmup["received_bytes"] or warmup["failed_streams"]):
+            retry_warmup = args.suite == "hysteria2" or args.anytls_relay_size
+            if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
                 warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
@@ -612,10 +618,10 @@ def summarize(runs):
             if name in load
         }
         latency = load.get("rtt_ms", {})
-        if run["workload"] in ("udp", "anytls-udp"):
+        if run["workload"] in UDP_WORKLOADS:
             for name in ("offered_mbps", "loss_pct", "missed_schedule", "send_errors", "invalid_replies", "late"):
                 metrics[name] = load[name]
-        elif run["workload"] in ("tcp", "anytls-tcp"):
+        elif run["workload"] in TCP_DOWNLOADS:
             metrics["failed_streams"] = load["failed_streams"]
             metrics["incomplete_latency_requests"] = run["latency"]["requested"] - run["latency"]["completed"]
             latency = run["latency"]["rtt_ms"]
@@ -672,17 +678,18 @@ def main():
     parser = argparse.ArgumentParser(description="Compare loopback proxy performance against the locked reference.")
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
     parser.add_argument("--baseline", type=Path, help="optional unchanged Oxidepath release for interleaved comparison")
-    parser.add_argument("--meow", type=Path, help="optional meow-rs AnyTLS client release")
+    parser.add_argument("--meow", type=Path, help="optional meow-rs release for encrypted suites")
     parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
                         help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
-    parser.add_argument("--suite", choices=("direct", "anytls"), default="direct")
+    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2"), default="direct")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
                         choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate",
-                                 "tcp-active", *DNS_SETTINGS, "anytls-tcp", "anytls-reuse", "anytls-udp"),
+                                 "tcp-active", *DNS_SETTINGS, "anytls-tcp", "anytls-reuse", "anytls-udp",
+                                 "hysteria2-tcp", "hysteria2-udp"),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--connection-workers", type=int, default=64)
@@ -699,9 +706,14 @@ def main():
     args.udp_rate = list(dict.fromkeys(args.udp_rate or [10_000]))
     args.anytls_udp_rate = list(dict.fromkeys(args.anytls_udp_rate or [1_000, 5_000, 10_000]))
     sizes = dict.fromkeys(args.anytls_relay_size or ())
-    if args.suite != "anytls" and (args.meow or sizes):
-        parser.error("--meow and --anytls-relay-size require the AnyTLS suite")
-    if any(name.startswith("anytls-") != (args.suite == "anytls") for name in args.scenario or []):
+    if (args.suite == "direct" and args.meow) or (args.suite != "anytls" and sizes):
+        parser.error("--meow requires an encrypted suite and --anytls-relay-size requires AnyTLS")
+    suite_prefixes = ("anytls-", "hysteria2-")
+    if args.suite == "direct":
+        invalid_scenario = any(name.startswith(suite_prefixes) for name in args.scenario or [])
+    else:
+        invalid_scenario = any(not name.startswith(f"{args.suite}-") for name in args.scenario or [])
+    if invalid_scenario:
         parser.error("each --scenario must belong to the chosen --suite")
     if platform.system() != "Linux":
         parser.error("process measurements require Linux /proc")
@@ -777,7 +789,7 @@ def main():
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
-        anytls = None
+        fixture = None
         trial_info = {}
         try:
             if args.suite == "anytls":
@@ -785,27 +797,33 @@ def main():
                     "server": "mihomo", "sni": NAME, "session": SESSION_OPTIONS,
                     "server_padding": PADDING.decode(),
                 }
-                anytls = services.enter_context(anytls_server(reference, temporary))
+                fixture = services.enter_context(anytls_server(reference, temporary))
                 scenarios = [
                     ("anytls-tcp", "anytls-tcp", None, TcpServer, TcpOrigin),
                     ("anytls-reuse", "anytls-reuse", None, TcpServer, TcpOrigin),
                     *((f"anytls-udp-{rate}", "anytls-udp", rate, UdpEchoServer, UdpOrigin)
                       for rate in args.anytls_udp_rate),
                 ]
+            elif args.suite == "hysteria2":
+                report["hysteria2"] = {"server": "mihomo", "sni": bench_hysteria2.NAME}
+                fixture = services.enter_context(bench_hysteria2.hysteria2_server(reference, temporary))
+                scenarios = [("hysteria2-tcp", "hysteria2-tcp", None, TcpServer, TcpOrigin)]
+                scenarios.extend((f"hysteria2-udp-{rate}", "hysteria2-udp", rate, UdpEchoServer, UdpOrigin)
+                                 for rate in args.udp_rate)
             for scenario, workload, udp_rate, server_type, handler in scenarios:
                 if args.scenario and workload not in args.scenario:
                     continue
                 with origin(server_type, handler) as server:
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
-                        for name in order if anytls else ("direct", *order):
+                        for name in order if fixture else ("direct", *order):
                             if name == "direct" and scenario in {"dns-fake-ip", "tcp-active"}:
                                 continue
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}
                             before = cpu_affinity_load()
                             result = trial(
-                                binaries[name], server, args, scenario, udp_rate, anytls,
+                                binaries[name], server, args, scenario, udp_rate, fixture,
                                 relay_size=relay_sizes.get(name), meow=name == "meow",
                             )
                             result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
