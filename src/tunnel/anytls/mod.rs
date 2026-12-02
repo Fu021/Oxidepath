@@ -18,11 +18,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    either::Either,
-    sync::CancellationToken,
-};
+use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
 use super::{shadowtls, shaped_tls};
@@ -150,7 +146,7 @@ impl Client {
         let session = Session {
             incoming: Incoming {
                 reader,
-                buffered: BytesMut::with_capacity(BUFFER_LEN),
+                buffered: Vec::with_capacity(BUFFER_LEN),
                 offset: 0,
                 version: 0,
                 padding: Arc::clone(&self.pool.padding),
@@ -309,7 +305,7 @@ impl Session {
 
 struct Incoming {
     reader: ReadHalf<Stream>,
-    buffered: BytesMut,
+    buffered: Vec<u8>,
     offset: usize,
     version: u8,
     padding: Padding,
@@ -337,7 +333,7 @@ impl Incoming {
                     });
                 }
             }
-            self.buffered.advance(self.offset);
+            self.buffered.drain(..self.offset);
             self.offset = 0;
             self.buffered.reserve(BUFFER_LEN);
             if self.reader.read_buf(&mut self.buffered).await? == 0 {
