@@ -10,7 +10,7 @@
 | --- | --- |
 | AnyTLS | 接收缓冲游标首轮降低 64 流后短回显 P99 **35% / 43%**，四机复测方向不一致，ARM64 四流 P99 两台均升高，已撤回。复测 ARM64 64 流吞吐比 mihomo 低约 **15%**，CPU/GiB 高约 **39%**。继续拆分短流建连与回显开销。[四机复测](../benchmarks/results/actions-46948546324/) · [首轮](../benchmarks/results/actions-46944561758/) · [会话快照](../benchmarks/results/actions-46936373573/) |
 | VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
-| VLESS Reality | 带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**，吞吐慢 **2.4% / 1.2%**。ARM64 普通 TCP 比 mihomo 慢 **5.5%–6.5%**、比 meow-rs 慢约 **14%**。带 Vision 短流 CPU/次比 main 高 **1.7% / 3.4%**。[四方对照](../benchmarks/results/actions-46979326422/) |
+| VLESS Reality | 带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**，吞吐慢 **2.4% / 1.2%**。ARM64 普通 TCP 比 mihomo 慢 **5.5%–6.5%**、比 meow-rs 慢约 **14%**。32 KiB 预读虽将本机上游读调用减半，四机独立对照 ARM64 普通 TCP 吞吐下降 **4.6%**、CPU/GiB 升 **5.1%**，已撤回。[四方基线](../benchmarks/results/actions-46979326422/) · [预读对照](../benchmarks/results/actions-46987577299/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
 | Hysteria2 | 32 KiB 下载缓冲四流复测比 mihomo 快 **34.6% / 33.8%**，比 meow-rs 慢 **3.6% / 9.2%**，CPU/GiB 比两者低。UDP 单片回包缓冲复用未降低 CPU，4,096 字节 5k 档 P99 升 **8% / 15%**，已撤回。保留新包长基准。[四流下载](../benchmarks/results/actions-46937300029/) · [UDP 包长对照](../benchmarks/results/actions-46952445890/) |
 | 直连 | 独立回显进程补齐 ARM64 35k、40k 各 **8/8** 个等发包率配对。40k 四方丢包中位数均为 0%，当前 CPU 比 mihomo 低 **37% / 24%**；ARM64 SOCKS5 / HTTP CONNECT 4 KiB 吞吐仍约低 **9%**。[四机复测](../benchmarks/results/actions-46941742760/) · [旧负载阶梯](../benchmarks/results/actions-46925241917/) |
@@ -75,7 +75,7 @@ done
 
 `anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中第三组标为「优化前」。
 
-`reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
+`reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。`reality-plain` 只跑无 Vision 三个场景。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
 
 `hysteria2-payload` 对照单片 256 字节和分片 4,096 字节的 UDP 回包，每档分别发送 1,000 和 5,000 包/秒，使用独立回显进程。配对使用下文直连 UDP 的实际发包率门槛。
 

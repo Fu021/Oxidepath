@@ -293,12 +293,6 @@ impl Vless {
             Transport::Tcp => {
                 stream.write_all(&header).await?;
                 stream.flush().await?;
-                if command == 1
-                    && let Stream::Right(secured) = &mut stream
-                    && let Either::Right(reality) = secured.as_mut()
-                {
-                    reality.batch_socket_reads();
-                }
                 Either::Left(stream)
             }
             Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
