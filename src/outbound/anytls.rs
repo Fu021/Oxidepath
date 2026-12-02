@@ -17,7 +17,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, anytls, dial_endpoint, shadowtls, statistics::make_id, uot},
+    tunnel::{Target, anytls, dial_endpoint, shadowtls, shaped_tls, statistics::make_id, uot},
 };
 
 use super::{encode_socks_address, tls, tls_fingerprint};
@@ -166,29 +166,48 @@ impl Transport {
             &options.sni
         };
         let ech = options.ech_opts.parse(server)?;
-        let profile = tls_fingerprint::Profile::parse(&options.client_fingerprint)?;
-        if profile.is_some() && version != 0 {
+        let profile = if version == 1 {
+            None
+        } else {
+            tls_fingerprint::Profile::parse(&options.client_fingerprint)?
+        };
+        if profile.is_some() && version == 2 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "AnyTLS client fingerprints with ShadowTLS are not supported",
+                "AnyTLS client fingerprints with ShadowTLS v2 are not supported",
             ));
         }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         if version == 3 {
+            let mut config = shaped_tls::ClientSettings::new(
+                tls::CertificateCheck::new(
+                    options.skip_cert_verify,
+                    &options.name_cert_verify,
+                    &options.fingerprint,
+                )?,
+                tls::client_credentials(directory, &options.certificate, &options.private_key)?,
+            )
+            .config(None)?;
+            config.cert_decompressors.clear();
+            config.cert_compressors.clear();
+            let alpn = options.alpn.as_deref().unwrap_or(&default_alpn);
+            if let Some(profile) = profile {
+                tls_fingerprint::configure(
+                    &mut config,
+                    profile,
+                    tls_fingerprint::Mode::ShadowTlsV3,
+                );
+            }
+            if profile.is_none() || matches!(alpn, [protocol] if protocol == "http/1.1") {
+                config.alpn_protocols = alpn
+                    .iter()
+                    .map(|protocol| protocol.as_bytes().to_vec())
+                    .collect();
+            }
             return Ok(Self::ShadowTlsV3(shadowtls::v3::Client::new(
                 shadowtls::v3::Options {
                     name: server,
-                    check: tls::CertificateCheck::new(
-                        options.skip_cert_verify,
-                        &options.name_cert_verify,
-                        &options.fingerprint,
-                    )?,
-                    credentials: tls::client_credentials(
-                        directory,
-                        &options.certificate,
-                        &options.private_key,
-                    )?,
-                    alpn: options.alpn.as_deref().unwrap_or(&default_alpn),
+                    config,
                     password: &shadow.password,
                 },
             )?));
