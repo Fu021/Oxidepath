@@ -475,5 +475,76 @@ mod linux {
             assert_eq!(downloaded.get(), response.len());
             Ok(())
         }
+
+        #[tokio::test]
+        async fn vision_transition_flushes_partial_writes_before_switching() -> io::Result<()> {
+            use std::task::Poll;
+
+            use tokio::io::{AsyncWrite, duplex};
+
+            use super::BufferedDirection;
+
+            struct FlushRequired {
+                staged: Vec<u8>,
+                flushed: Vec<u8>,
+            }
+
+            impl AsyncWrite for FlushRequired {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                    input: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    let count = input.len().min(3);
+                    self.staged.extend_from_slice(&input[..count]);
+                    Poll::Ready(Ok(count))
+                }
+
+                fn poll_flush(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    let staged = std::mem::take(&mut self.staged);
+                    self.flushed.extend(staged);
+                    Poll::Ready(Ok(()))
+                }
+
+                fn poll_shutdown(
+                    self: std::pin::Pin<&mut Self>,
+                    context: &mut std::task::Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    self.poll_flush(context)
+                }
+            }
+
+            let payload = b"transition data";
+            let (mut writer, mut reader) = duplex(64);
+            writer.write_all(payload).await?;
+            let mut destination = FlushRequired {
+                staged: Vec::new(),
+                flushed: Vec::new(),
+            };
+            let mut transfer = BufferedDirection::new(64);
+            let sent = Cell::new(0);
+            loop {
+                std::future::poll_fn(|context| {
+                    transfer.poll_step(
+                        context,
+                        &mut reader,
+                        &mut destination,
+                        |_| {},
+                        |count| sent.set(sent.get() + count),
+                    )
+                })
+                .await?;
+                if transfer.can_switch() {
+                    break;
+                }
+            }
+            assert_eq!(sent.get(), payload.len());
+            assert_eq!(destination.flushed, payload);
+            assert!(destination.staged.is_empty());
+            Ok(())
+        }
     }
 }
