@@ -145,15 +145,23 @@ impl EchClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Stream> {
+        let config = self.config(config, resolver).await?;
+        let connector = TlsConnector::from(Arc::new(config));
+        let stream = connector.connect(self.server_name.clone(), stream).await?;
+        Ok(Either::Right(Box::new(stream)))
+    }
+
+    pub(super) async fn config(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<ClientConfig> {
         let bytes = match &self.source {
             EchSource::Inline(bytes) => Cow::Borrowed(bytes.as_slice()),
             EchSource::Dns(name) => Cow::Owned(resolve_ech(name, config, resolver).await?),
         };
         let ech = valid_ech(&bytes)?;
-        let config = self.settings.config(DEFAULT_VERSIONS, Some(ech))?;
-        let connector = TlsConnector::from(Arc::new(config));
-        let stream = connector.connect(self.server_name.clone(), stream).await?;
-        Ok(Either::Right(Box::new(stream)))
+        self.settings.config(DEFAULT_VERSIONS, Some(ech))
     }
 }
 

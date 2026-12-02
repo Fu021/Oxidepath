@@ -47,6 +47,7 @@ from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
+from quic_ech_cases import exercise_quic_ech
 from trojan_cases import exercise_trojan
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
@@ -607,6 +608,9 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_tuic(binary, reference, running_service, socks_address))
+    results.update(exercise_quic_ech(
+        binary, reference, running_service, check_config, socks_address,
+    ))
     results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))

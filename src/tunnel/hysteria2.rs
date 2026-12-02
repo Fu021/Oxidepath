@@ -12,13 +12,11 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
 };
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
-    TransportConfig, crypto::rustls::QuicClientConfig,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -44,7 +42,6 @@ const RECEIVE_QUEUE: usize = 64;
 type Receivers = Mutex<HashMap<u32, mpsc::Sender<Bytes>>>;
 
 pub(crate) struct Client {
-    config: quinn::ClientConfig,
     session: AsyncMutex<Option<Arc<Session>>>,
     udp_mtu: usize,
     obfuscation: Option<Obfuscation>,
@@ -75,17 +72,8 @@ pub(crate) struct Association {
 }
 
 impl Client {
-    pub fn new(tls: QuicClientConfig, udp_mtu: usize, obfuscation: Option<Obfuscation>) -> Self {
-        let mut config = quinn::ClientConfig::new(Arc::new(tls));
-        let mut transport = TransportConfig::default();
-        transport
-            .stream_receive_window((8 * 1024 * 1024u32).into())
-            .receive_window((20 * 1024 * 1024u32).into())
-            .keep_alive_interval(Some(Duration::from_secs(10)))
-            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        config.transport_config(Arc::new(transport));
+    pub fn new(udp_mtu: usize, obfuscation: Option<Obfuscation>) -> Self {
         Self {
-            config,
             session: AsyncMutex::new(None),
             udp_mtu: if udp_mtu == 0 {
                 DEFAULT_UDP_MTU
@@ -101,6 +89,7 @@ impl Client {
         addresses: impl Future<
             Output = io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>>,
         >,
+        config: impl Future<Output = io::Result<quinn::ClientConfig>>,
         server_name: &str,
         password: &HeaderValue,
     ) -> io::Result<Arc<Session>> {
@@ -110,10 +99,12 @@ impl Client {
         {
             return Ok(Arc::clone(session));
         }
+        let addresses = addresses.await?;
+        let config = config.await?;
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
-        for (address, hopping) in addresses.await? {
+        for (address, hopping) in addresses {
             match self
-                .authenticate(address, server_name, password, hopping)
+                .authenticate(&config, address, server_name, password, hopping)
                 .await
             {
                 Ok(session) => return Ok(Arc::clone(current.insert(Arc::new(session)))),
@@ -125,6 +116,7 @@ impl Client {
 
     async fn authenticate(
         &self,
+        config: &quinn::ClientConfig,
         address: SocketAddr,
         server_name: &str,
         password: &HeaderValue,
@@ -132,7 +124,7 @@ impl Client {
     ) -> io::Result<Session> {
         let (endpoint, hopping_socket) = self.endpoint(address, hopping)?;
         let (endpoint, connection) =
-            quic::connect_endpoint(endpoint, &self.config, address, server_name).await?;
+            quic::connect_endpoint(endpoint, config, address, server_name).await?;
         let hop_loop = async move {
             match hopping_socket {
                 Some(socket) => socket.hop().await,

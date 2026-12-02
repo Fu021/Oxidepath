@@ -127,6 +127,7 @@ Oxidepath/
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
+│   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── v2ray_h2_cases.py       VMess 和 VLESS 原生 HTTP/2 出站传输差分
 │   ├── v2ray_http_cases.py     VMess 和 VLESS HTTP 出站传输差分

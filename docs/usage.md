@@ -284,7 +284,9 @@ rules:
 
 使用混淆的节点需设置 `obfs: salamander` 或 `obfs: gecko`，以及与服务端相同的 `obfs-password`。Gecko 可通过 `obfs-min-packet-size` 和 `obfs-max-packet-size` 设置填充后的包大小范围，默认分别为 512 和 1200 字节。
 
-上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。`up`/`down`、ECH 和 Realm 仍待支持。
+上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。`up`/`down` 和 Realm 仍待支持。
+
+上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 
 ## 配置 TUIC v5 出站
 
@@ -304,7 +306,7 @@ rules:
 
 TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`，使用 Quinn 的相应实现。
 
-TUIC v4 的 `token`、0-RTT、UDP over Stream、ECH 和 QUIC 连接池仍待支持。
+TUIC v4 的 `token`、0-RTT、UDP over Stream 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
 ## 配置 VMess 出站
 

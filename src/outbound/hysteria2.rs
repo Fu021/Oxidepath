@@ -2,11 +2,14 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 use hyper::header::HeaderValue;
+use quinn::{TransportConfig, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, Deserializer};
-use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
+use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
 use super::{HealthHistory, group::invalid, tls};
 use crate::{
@@ -33,6 +36,7 @@ pub(crate) struct Hysteria2Options {
     password: String,
     sni: String,
     alpn: Vec<String>,
+    ech_opts: tls::EchOptions,
     skip_cert_verify: bool,
     name_cert_verify: String,
     fingerprint: String,
@@ -55,7 +59,16 @@ pub(crate) struct Hysteria2 {
     password: HeaderValue,
     server_name: String,
     client: Client,
+    tls: Tls,
     hopping: Option<PortHopping>,
+}
+
+enum Tls {
+    Standard(quinn::ClientConfig),
+    Ech {
+        client: Box<tls::EchClient>,
+        transport: Arc<TransportConfig>,
+    },
 }
 
 impl Hysteria2 {
@@ -84,22 +97,41 @@ impl Hysteria2 {
         let mut password = HeaderValue::from_str(&options.password)
             .map_err(|_| invalid("invalid Hysteria2 password header"))?;
         password.set_sensitive(true);
-        let mut tls = tls::client_config(
-            directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: Some(&options.alpn),
+        let default_alpn = ["h3".to_owned()];
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: Some(if options.alpn.is_empty() {
+                &default_alpn
+            } else {
+                &options.alpn
+            }),
+        };
+        let mut transport = TransportConfig::default();
+        transport
+            .stream_receive_window((8 * 1024 * 1024u32).into())
+            .receive_window((20 * 1024 * 1024u32).into())
+            .keep_alive_interval(Some(Duration::from_secs(10)))
+            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let transport = Arc::new(transport);
+        let tls = match options.ech_opts.parse(&server_name)? {
+            Some(source) => Tls::Ech {
+                client: Box::new(tls::EchClient::new(
+                    &server_name,
+                    directory,
+                    tls_options,
+                    source,
+                )?),
+                transport,
             },
-            &[&TLS13],
-        )?;
-        if tls.alpn_protocols.is_empty() {
-            tls.alpn_protocols.push(b"h3".to_vec());
-        }
-        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(invalid)?;
+            None => Tls::Standard(quic_config(
+                tls::client_config(directory, tls_options, &[&TLS13])?,
+                transport,
+            )?),
+        };
         Ok(Self {
             name: options.name,
             id: make_id(),
@@ -110,7 +142,8 @@ impl Hysteria2 {
             },
             password,
             server_name,
-            client: Client::new(tls, options.udp_mtu, obfuscation),
+            client: Client::new(options.udp_mtu, obfuscation),
+            tls,
             hopping,
         })
     }
@@ -125,6 +158,7 @@ impl Hysteria2 {
             .client
             .session(
                 self.addresses(config, resolver),
+                self.tls.config(config, resolver),
                 &self.server_name,
                 &self.password,
             )
@@ -141,6 +175,7 @@ impl Hysteria2 {
         self.client
             .session(
                 self.addresses(config, resolver),
+                self.tls.config(config, resolver),
                 &self.server_name,
                 &self.password,
             )
@@ -168,6 +203,32 @@ impl Hysteria2 {
             }
         }))
     }
+}
+
+impl Tls {
+    async fn config(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<quinn::ClientConfig> {
+        match self {
+            Self::Standard(config) => Ok(config.clone()),
+            Self::Ech { client, transport } => quic_config(
+                client.config(config, resolver).await?,
+                Arc::clone(transport),
+            ),
+        }
+    }
+}
+
+fn quic_config(
+    tls: ClientConfig,
+    transport: Arc<TransportConfig>,
+) -> io::Result<quinn::ClientConfig> {
+    let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(tls));
+    config.transport_config(transport);
+    Ok(config)
 }
 
 fn range_argument<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {

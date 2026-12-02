@@ -11,8 +11,8 @@
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、ECH 内联或 DNS HTTPS 记录、ShadowTLS v1–v3 的 TCP 和 UDP 转发、控制器列表 | `client-fingerprint`、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
-| Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | `up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
-| TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、控制器列表 | TUIC v4、0-RTT、UDP over Stream、ECH、QUIC 连接池及更多拥塞控制、证书和重连边界 |
+| Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | `up`/`down`、QUIC 调优选项、Realm 及更多重连和丢包边界 |
+| TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、UDP over Stream、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | gRPC 连接复用、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，控制器列表 | ShadowTLS、Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
@@ -97,6 +97,8 @@ AnyTLS ShadowTLS 用例以固定版 AnyTLS 服务端和独立的 TLS 握手源�
 Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、上游目标拒绝、TCP 并发流以及 UDP 会话隔离。用例将客户端 `udp-mtu` 设为 600 字节并双向传输约 3 KB 的数据报，以触发分片和重组。Salamander 和 Gecko 用例另外检查配置校验、TCP、分片 UDP 与错误混淆密码。
 
 Hysteria2 端口跳跃用例验证 `ports` 列表和区间、`hop-interval` 配置，以及同一客户端 UDP 地址切换上游端口后保持原 TCP 流和 UDP 关联。覆盖普通 QUIC、IPv4 上的 Salamander 和 IPv6 上的 Gecko。
+
+QUIC ECH 用例使用固定版 Hysteria2 和 TUIC 服务端。Hysteria2 在内联配置和 DNS HTTPS 记录下验证 TCP 转发，在内联模式下验证 UDP，并检查错误密钥和畸形列表被拒绝。固定版 TUIC 解析 `ech-opts`，握手仍使用普通 TLS。差分覆盖该行为及非法 Base64 的配置拒绝。
 
 TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`native` 将出站分片载荷限制为 600 字节，`quic` 使用单向流传送完整数据报，两种模式均往返传输约 3 KB 的载荷。
 

@@ -33,6 +33,7 @@ pub(crate) struct TuicOptions {
     password: String,
     sni: String,
     alpn: Option<Vec<String>>,
+    ech_opts: tls::EchOptions,
     disable_sni: bool,
     skip_cert_verify: bool,
     name_cert_verify: String,
@@ -68,6 +69,7 @@ impl Tuic {
             options.sni
         };
         ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        let _ = options.ech_opts.parse(&server_name)?;
         let mut tls = tls::client_config(
             directory,
             tls::Options {
