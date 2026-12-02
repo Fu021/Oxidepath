@@ -140,6 +140,26 @@ impl Stream {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn direct_socket(&self) -> Option<&TcpStream> {
+        let (record, tls) = self.tls.get_ref();
+        (self.read_mode == Mode::Direct
+            && self.write_mode == Mode::Direct
+            && self.content_read == self.content.len()
+            && !self.drain_tls
+            && self.outgoing.is_empty()
+            && !self.switch_after_flush
+            && record.header_read == 0
+            && record.remaining == 0
+            && !tls.wants_write())
+        .then_some(&record.socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn continues_tls(&self) -> bool {
+        self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
+    }
+
     fn read_frame(&mut self) -> io::Result<Option<usize>> {
         let prefix = if self.first_frame { self.uuid.len() } else { 0 };
         let start = prefix + FRAME_HEADER;

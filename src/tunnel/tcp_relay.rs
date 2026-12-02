@@ -23,6 +23,12 @@ pub(crate) async fn relay(
     if let Left(Left(origin)) = &origin {
         return linux::relay(&client, origin, guard).await;
     }
+    #[cfg(target_os = "linux")]
+    if let Right(Right(Right(Left(Left(origin))))) = &mut origin
+        && let Right(vision) = origin.as_mut()
+    {
+        return linux::relay_vision(&mut client, vision, guard).await;
+    }
 
     let download_buffer = match &origin {
         Right(Right(Right(Right(Left(_))))) => Some(anytls_download_buffer()),
@@ -63,7 +69,12 @@ fn anytls_download_buffer() -> usize {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io;
+    use std::{
+        future::poll_fn,
+        io,
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
 
     use rustix::{
         io::{Errno, read},
@@ -71,16 +82,166 @@ mod linux {
         pipe::{PipeFlags, SpliceFlags, fcntl_setpipe_size, pipe_with, splice},
     };
     use tokio::{
-        io::{BufReader, Interest},
+        io::{AsyncRead, AsyncWrite, BufReader, Interest, ReadBuf, copy_bidirectional_with_sizes},
         net::TcpStream,
     };
 
-    use super::Guard;
+    use super::{Guard, Metered, VLESS_DOWNLOAD_BUFFER};
+    use crate::tunnel::vision;
 
     const BUFFER_SIZE: usize = 8 * 1024;
     const SPLICE_THRESHOLD: usize = 64 * 1024;
     const PIPE_SIZE: usize = 1024 * 1024;
     const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
+
+    pub(super) async fn relay_vision(
+        client: &mut BufReader<TcpStream>,
+        origin: &mut vision::Stream,
+        guard: &Guard,
+    ) -> io::Result<()> {
+        let switched = {
+            let mut upload = BufferedDirection::new(BUFFER_SIZE);
+            let mut download = BufferedDirection::new(VLESS_DOWNLOAD_BUFFER);
+            poll_fn(|context| {
+                let can_switch = |upload: &BufferedDirection,
+                                  download: &BufferedDirection,
+                                  origin: &vision::Stream| {
+                    upload.can_switch()
+                        && download.can_switch()
+                        && (origin.direct_socket().is_some() || origin.continues_tls())
+                };
+                for _ in 0..16 {
+                    if upload.closed && download.closed {
+                        return Poll::Ready(Ok::<_, io::Error>(false));
+                    }
+                    if can_switch(&upload, &download, origin) {
+                        return Poll::Ready(Ok(true));
+                    }
+                    let uploaded = upload.poll_step(
+                        context,
+                        client,
+                        origin,
+                        |_| {},
+                        |count| guard.uploaded(count),
+                    )?;
+                    let downloaded = download.poll_step(
+                        context,
+                        origin,
+                        client,
+                        |count| guard.downloaded(count),
+                        |_| {},
+                    )?;
+                    if !matches!(uploaded, Poll::Ready(true))
+                        && !matches!(downloaded, Poll::Ready(true))
+                    {
+                        if can_switch(&upload, &download, origin) {
+                            return Poll::Ready(Ok(true));
+                        }
+                        return Poll::Pending;
+                    }
+                }
+                context.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await?
+        };
+        if switched {
+            if let Some(socket) = origin.direct_socket() {
+                return relay(client, socket, guard).await;
+            }
+            copy_bidirectional_with_sizes(
+                client,
+                &mut Metered {
+                    stream: origin,
+                    guard,
+                },
+                BUFFER_SIZE,
+                VLESS_DOWNLOAD_BUFFER,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    struct BufferedDirection {
+        buffer: Box<[u8]>,
+        start: usize,
+        end: usize,
+        flushing: bool,
+        eof: bool,
+        closed: bool,
+    }
+
+    impl BufferedDirection {
+        fn new(size: usize) -> Self {
+            Self {
+                buffer: vec![0; size].into_boxed_slice(),
+                start: 0,
+                end: 0,
+                flushing: false,
+                eof: false,
+                closed: false,
+            }
+        }
+
+        fn can_switch(&self) -> bool {
+            !self.eof && !self.flushing && self.start == self.end
+        }
+
+        fn poll_step(
+            &mut self,
+            context: &mut Context<'_>,
+            source: &mut (impl AsyncRead + Unpin),
+            destination: &mut (impl AsyncWrite + Unpin),
+            on_read: impl Fn(usize),
+            on_write: impl Fn(usize),
+        ) -> Poll<io::Result<bool>> {
+            if self.closed {
+                return Poll::Ready(Ok(false));
+            }
+            let mut destination = Pin::new(destination);
+            if self.flushing {
+                ready!(destination.poll_flush(context))?;
+                self.flushing = false;
+                return Poll::Ready(Ok(true));
+            }
+            if self.can_switch() {
+                let mut read = ReadBuf::new(&mut self.buffer);
+                match Pin::new(source).poll_read(context, &mut read) {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => {
+                        ready!(destination.as_mut().poll_flush(context))?;
+                        return Poll::Pending;
+                    }
+                }
+                self.start = 0;
+                self.end = read.filled().len();
+                self.eof = self.end == 0;
+                on_read(self.end);
+            }
+            if self.eof {
+                ready!(destination.poll_shutdown(context))?;
+                self.closed = true;
+            } else {
+                let count = ready!(
+                    destination
+                        .as_mut()
+                        .poll_write(context, &self.buffer[self.start..self.end])
+                )?;
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.start += count;
+                on_write(count);
+                self.flushing = self.start == self.end;
+                if self.flushing {
+                    ready!(destination.poll_flush(context))?;
+                    self.flushing = false;
+                }
+            }
+            Poll::Ready(Ok(true))
+        }
+    }
 
     pub(super) async fn relay(
         client: &BufReader<TcpStream>,

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from hashlib import shake_256
 import json
 from pathlib import Path
 import socket
@@ -52,6 +53,10 @@ def inner_tls_round_trip(proxy, origin, ca, version):
     context = ssl.create_default_context(cafile=str(ca))
     context.minimum_version = context.maximum_version = version
     target = f"{LOOPBACK}:{origin}"
+    payload = (
+        shake_256(b"vless-vision-inner-tls").digest(512 * 1024)
+        if version == ssl.TLSVersion.TLSv1_3 else STREAM_PAYLOAD
+    )
     with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         with client.makefile("rb") as stream:
@@ -61,7 +66,7 @@ def inner_tls_round_trip(proxy, origin, ca, version):
                 pass
         with context.wrap_socket(client, server_hostname=SERVER_NAME) as connection:
             with connection.makefile("rb") as stream:
-                for message in (b"first", STREAM_PAYLOAD, b"last"):
+                for message in (b"first", payload, b"last"):
                     connection.sendall(message)
                     if stream.read(len(message)) != message:
                         return None
