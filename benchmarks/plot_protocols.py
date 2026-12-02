@@ -110,9 +110,14 @@ def load_batch(directory, expected):
             if report["parameters"].get("debug_client_logs"):
                 checks[filename] = {
                     "diagnostic_only": True,
-                    "reason": "client debug logging changes benchmark cost",
+                    "reason": "debug logging changes benchmark cost",
                     "failure": report.get("failure"),
                     "trial_failures": report.get("trial_failures", []),
+                    "failed_downloads": [
+                        {key: run[key] for key in ("round", "binary")}
+                        | {"stream_failure_samples": run["load"].get("stream_failure_samples", [])}
+                        for run in report["runs"] if run["load"].get("failed_streams")
+                    ],
                 }
                 continue
             architecture = report["environment"]["architecture"]

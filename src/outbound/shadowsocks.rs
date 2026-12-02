@@ -18,7 +18,7 @@ use aws_lc_rs::{
 use serde::Deserialize;
 use shadowsocks::crypto::CipherKind;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
 };
 use tokio_util::either::Either;
@@ -31,7 +31,6 @@ const MAX_KEY: usize = 32;
 const MAX_CHUNK: usize = 0x3fff;
 const MAX_DATAGRAM: usize = 65507;
 const LENGTH_RECORD: usize = 2 + MAX_TAG_LEN;
-const READ_BUFFER: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -215,7 +214,7 @@ impl Shadowsocks {
         let mut address = Vec::new();
         encode_socks_address(target, &mut address)?;
         let mut stream = LegacyStream {
-            socket: BufReader::with_capacity(READ_BUFFER, socket),
+            socket,
             credentials: credentials.clone(),
             reader: StreamReader {
                 key: None,
@@ -376,7 +375,7 @@ fn crypto_error() -> io::Error {
 }
 
 pub(crate) struct LegacyStream {
-    socket: BufReader<TcpStream>,
+    socket: TcpStream,
     credentials: Credentials,
     reader: StreamReader,
     writer: StreamWriter,
@@ -399,7 +398,7 @@ struct StreamReader {
 impl StreamReader {
     fn poll_read(
         &mut self,
-        socket: &mut BufReader<TcpStream>,
+        socket: &mut TcpStream,
         credentials: &Credentials,
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
@@ -505,7 +504,7 @@ impl StreamWriter {
 
     fn poll_drain(
         &mut self,
-        socket: &mut BufReader<TcpStream>,
+        socket: &mut TcpStream,
         context: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         while self.offset < self.frame.len() {

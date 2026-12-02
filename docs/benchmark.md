@@ -4,23 +4,17 @@
 
 ## 当前重点
 
-**加密协议四机对照。** Hysteria2 下载缓冲从 8 KiB 提到 32 KiB，四流比 main 快 **8.1% / 6.6%**，比原版 mihomo 快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。客户端每 GiB CPU 比原版低 **48.3% / 45.2%**，比 meow-rs 低 **17.2% / 11.7%**。以上按 x86-64、ARM64 排列。Vision 减少填充帧复制的收益未稳定出现，补测确认双向直通后撤回该方案。AnyTLS 64 流两批分别完成 11/16 和 15/16 个四方有效配对，ARM64 吞吐仍低于原版。[首轮数据与简体图](../benchmarks/results/actions-46913035979/) · [Vision 直通补测](../benchmarks/results/actions-46914457719/) · [首次中断](../benchmarks/results/actions-46911649989/)
+双架构数值依次为 x86-64、ARM64。优先观察吞吐、单位流量 CPU、RSS 和尾延迟，包体积只记录。
 
-**AnyTLS 上传帧复用。** 四流吞吐 **2.88 / 3.05 Gbit/s**，相对 main 提升约 **1.3% / 0.3%**。客户端 CPU/GiB 比 main 低 **12.6% / 6.9%**，x86-64 比原版低 7.1%，ARM64 比原版高 15.0%。ARM64 峰值 RSS 为 **14.8 MiB**，和 main 接近。候选通过两架构兼容 CI，同批也复验了 Hysteria2 下载提升。[方案、原始数据与简体图](../benchmarks/results/actions-46915763807/)
-
-**Vision 下载缓冲。** 普通 TCP 目标使用 32 KiB 缓冲，吞吐比 main 快 **19.6% / 29.3%**，CPU/GiB 低 **30.4% / 27.2%**。x86-64 吞吐接近原版，ARM64 仍慢约 8.4%。内层 TLS 1.3 CPU 明显下降，仍高于原版。同期 Hysteria2 UDP 头缓存收益不稳定，已撤回。[方案、原始数据与简体图](../benchmarks/results/actions-46919354625/)
-
-**近期复测。** AnyTLS 64 流保留 **13/16** 个四方配对，ARM64 当前 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。候选和 meow-rs 仍观测到预热提前 EOF。Trojan 与 SOCKS5 UDP 的两项候选收益未稳定复现，已撤回。直连 40k 只有 **4/16** 轮达到同实际发包率要求，后续加入 35k 档。[高并发](../benchmarks/results/actions-46917925851/) · [Trojan 与 Shadowsocks](../benchmarks/results/actions-46917924401/) · [直连](../benchmarks/results/actions-46920239468/)
-
-**DNS 与规则基线。** 首轮热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**，复测保持同样的相对顺序。20k 域名和 CIDR 的建连加回显快于原版；x86-64 相对 meow-rs 的名次在两轮互换。[首轮](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/)
-
-**DNS 名称复用实验。** 避免重复转换域名后，缓存和 fake-IP 查询与 main 接近，收益未跨架构稳定复现，已撤回。[四机数据](../benchmarks/results/actions-46925241774/)
-
-**AnyTLS 接收缓冲实验。** 32 KiB 初始接收缓冲未稳定降低下载 CPU/GiB，ARM64 单流单位开销上升，已撤回。64 流有 **25/32** 个四方配对。诊断复测在同一台 x86-64 观察到四种实现均发生预热提前 EOF，下一步结合失败相对截止时间定位。[四机数据](../benchmarks/results/actions-46925241831/) · [诊断日志](../benchmarks/results/actions-46928592201/)
-
-**直连负载阶梯。** 35k UDP 的 x86-64 轮次全部通过实际发包率配对，当前 CPU **0.562 核**、原版 **1.077 核**；ARM64 没有合格配对。ARM64 SOCKS5 4 KiB 当前 **458 Mbit/s**，原版 **491**。[四机数据](../benchmarks/results/actions-46925241917/)
-
-**补充协议基线。** TUIC v5 四流比原版快 **25% / 29%**，CPU/GiB 低约 **43% / 40%**。基础 VLESS 与 Snell 留下了有效四方长流和 UDP 基线。VMess 的两秒长流出现提前 EOF，需缩短窗口补测。[四机数据](../benchmarks/results/actions-46922727129/)
+| 场景 | 已验证的结果与剩余差距 |
+| --- | --- |
+| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。64 流 ARM64 下载 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。诊断确认 EOF 出现在首字节前、距截止时间至少约 520 毫秒。[上传](../benchmarks/results/actions-46915763807/) · [高并发](../benchmarks/results/actions-46917925851/) · [接收缓冲试验](../benchmarks/results/actions-46925241831/) · [EOF 诊断](../benchmarks/results/actions-46930533024/) |
+| VLESS Vision | 32 KiB 下载缓冲让普通 TCP 目标吞吐比 main 快 **19.6% / 29.3%**。ARM64 仍比原版慢约 **8.4%**，内层 TLS 1.3 CPU/GiB 仍高于原版。[缓冲试验](../benchmarks/results/actions-46919354625/) · [直通补测](../benchmarks/results/actions-46914457719/) |
+| 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流比原版快 **10.6% / 5.9%**，比 meow-rs 慢 **1.5% / 2.8%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) |
+| Hysteria2 | 32 KiB 下载缓冲让四流比原版快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。CPU/GiB 比两者都低。UDP 头缓存未取得稳定收益。[基准](../benchmarks/results/actions-46913035979/) · [UDP 试验](../benchmarks/results/actions-46919354625/) · [首次中断](../benchmarks/results/actions-46911649989/) |
+| 直连 | x86-64 在 35k UDP 同发包率下，当前用 **0.562 核**，原版 **1.077 核**。ARM64 35k、40k 发包率不足。ARM64 SOCKS5 4 KiB 当前 **458 Mbit/s**，原版 **491**。[负载阶梯](../benchmarks/results/actions-46925241917/) · [前轮](../benchmarks/results/actions-46920239468/) |
+| DNS 与规则 | 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。域名转换复用无稳定收益。[基准](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/) · [名称复用](../benchmarks/results/actions-46925241774/) |
+| 其他协议 | TUIC v5 四流比原版快 **25% / 29%**，CPU/GiB 低约 **43% / 40%**。VMess 0.5 秒窗口 **16/16** 组有效，ARM64 吞吐仍比原版慢 **12.5%**。传统 Shadowsocks 读缓冲未取得稳定跨架构收益，已撤回。[补充基线](../benchmarks/results/actions-46922727129/) · [VMess 短窗口](../benchmarks/results/actions-46926590127/) · [Shadowsocks 与 Trojan](../benchmarks/results/actions-46925879847/) |
 
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
@@ -76,7 +70,7 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。VLESS Reality 等兼容路径就绪后分有无 Vision 两组测量。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-新图的图例和柱形统一按 **原版 mihomo → meow-rs → main 基线 → 当前版本** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 独立记录 64 流调试日志，诊断数据不计入性能图。
+新图的图例和柱形统一按 **原版 mihomo → meow-rs → main 基线 → 当前版本** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 独立记录 64 流的客户端与公共服务端调试日志，诊断数据不计入性能图。
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 

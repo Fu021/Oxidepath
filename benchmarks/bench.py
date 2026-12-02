@@ -585,7 +585,7 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             config += f"external-controller: '{LOOPBACK}:{controller}'\n"
         service = running_process(binary, config, proxy)
 
-    with service as (_, process):
+    with service as (service_directory, process):
         result = {}
         if process:
             def idle():
@@ -607,6 +607,8 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 process, lambda: tcp_streams(proxy, target, seconds, args.tcp_streams, tls, upload), upstream,
             )
             result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS, tls)
+            if args.debug_client_logs and result["load"]["failed_streams"]:
+                result["client_log"] = (service_directory / "proxy.log").read_text(errors="replace")
         elif scenario == "anytls-reuse":
             warmup = tcp_reuse(proxy, target, args.warmup)
             if not warmup["completed"] or warmup["failed_connections"]:
@@ -831,8 +833,8 @@ def main():
     parser.add_argument("--tcp-inbound", choices=("socks5", "http-connect"), default="socks5",
                         help="inbound protocol for fixed-size TCP transfer workloads")
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
-    parser.add_argument("--debug-client-logs", action="store_true",
-                        help="enable diagnostic client logs; do not compare throughput")
+    parser.add_argument("--debug-anytls-logs", "--debug-client-logs", dest="debug_client_logs",
+                        action="store_true", help="record AnyTLS client and upstream logs for diagnosis")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
@@ -851,7 +853,7 @@ def main():
     if args.suite != "anytls" and sizes:
         parser.error("--anytls-relay-size requires the AnyTLS suite")
     if args.debug_client_logs and args.suite != "anytls":
-        parser.error("--debug-client-logs requires the AnyTLS suite")
+        parser.error("--debug-anytls-logs requires the AnyTLS suite")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -949,6 +951,7 @@ def main():
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         fixture = None
         tls_contexts = None
+        upstream_log = None
         trial_info = {}
         try:
             if args.suite == "anytls":
@@ -956,7 +959,12 @@ def main():
                     "server": "mihomo", "sni": NAME, "session": SESSION_OPTIONS,
                     "server_padding": PADDING.decode(),
                 }
-                fixture = services.enter_context(anytls_server(reference, temporary))
+                log_directory = temporary / "anytls-upstream" if args.debug_client_logs else None
+                if log_directory is not None:
+                    upstream_log = log_directory / "proxy.log"
+                fixture = services.enter_context(anytls_server(
+                    reference, temporary, log_directory=log_directory,
+                ))
                 scenarios = [
                     ("anytls-tcp", "anytls-tcp", None, TcpServer, TcpOrigin),
                     ("anytls-reuse", "anytls-reuse", None, TcpServer, TcpOrigin),
@@ -1011,6 +1019,8 @@ def main():
                                 continue
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}
+                            if upstream_log is not None:
+                                trial_info["upstream_log_offset"] = upstream_log.stat().st_size
                             before = cpu_affinity_load()
                             try:
                                 result = trial(
@@ -1044,6 +1054,8 @@ def main():
             report["failure"] = trial_info | {"type": type(error).__name__, "message": str(error)}
             raise
         finally:
+            if upstream_log is not None and upstream_log.is_file():
+                report["anytls"]["upstream_log"] = upstream_log.read_text(errors="replace")
             report["finished_at"] = datetime.now(timezone.utc).isoformat()
             report["summary"] = summarize(report["runs"])
             print(json.dumps(report, indent=2, allow_nan=False))
