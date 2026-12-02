@@ -23,7 +23,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -211,33 +211,27 @@ impl Entry {
 }
 
 pub(crate) fn encode_socks_address(target: &Target, header: &mut Vec<u8>) -> io::Result<()> {
-    if let Ok(ip) = target.host.parse::<IpAddr>() {
-        encode_socks_socket(SocketAddr::new(ip, target.port), header);
-    } else {
-        let host = target.host.as_bytes();
-        let length = u8::try_from(host.len())
-            .ok()
-            .filter(|length| *length != 0)
-            .ok_or_else(|| invalid("invalid SOCKS address host length"))?;
-        header.extend_from_slice(&[3, length]);
-        header.extend_from_slice(host);
-        header.extend_from_slice(&target.port.to_be_bytes());
-    }
-    Ok(())
-}
-
-fn encode_socks_socket(address: SocketAddr, header: &mut Vec<u8>) {
-    match address.ip() {
-        IpAddr::V4(ip) => {
+    match target.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
             header.push(1);
             header.extend_from_slice(&ip.octets());
         }
-        IpAddr::V6(ip) => {
+        Ok(IpAddr::V6(ip)) => {
             header.push(4);
             header.extend_from_slice(&ip.octets());
         }
+        Err(_) => {
+            let host = target.host.as_bytes();
+            let length = u8::try_from(host.len())
+                .ok()
+                .filter(|length| *length != 0)
+                .ok_or_else(|| invalid("invalid SOCKS address host length"))?;
+            header.extend_from_slice(&[3, length]);
+            header.extend_from_slice(host);
+        }
     }
-    header.extend_from_slice(&address.port().to_be_bytes());
+    header.extend_from_slice(&target.port.to_be_bytes());
+    Ok(())
 }
 
 pub(crate) struct Outbounds {

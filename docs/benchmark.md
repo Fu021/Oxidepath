@@ -10,6 +10,10 @@
 
 **Vision 下载缓冲。** 普通 TCP 目标使用 32 KiB 缓冲，吞吐比 main 快 **19.6% / 29.3%**，CPU/GiB 低 **30.4% / 27.2%**。x86-64 吞吐接近原版，ARM64 仍慢约 8.4%。内层 TLS 1.3 CPU 明显下降，仍高于原版。同期 Hysteria2 UDP 头缓存收益不稳定，已撤回。[方案、原始数据与简体图](../benchmarks/results/actions-46919354625/)
 
+**近期复测。** AnyTLS 64 流保留 **13/16** 个四方配对，ARM64 当前 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。候选和 meow-rs 仍观测到预热提前 EOF。Trojan 与 SOCKS5 UDP 的两项候选收益未稳定复现，已撤回。直连 40k 只有 **4/16** 轮达到同实际发包率要求，后续加入 35k 档。[高并发](../benchmarks/results/actions-46917925851/) · [Trojan 与 Shadowsocks](../benchmarks/results/actions-46917924401/) · [直连](../benchmarks/results/actions-46920239468/)
+
+**DNS 与规则基线。** 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。20k 域名和 CIDR 的建连加回显均快于两项参考，峰值 RSS 也更低。[四机数据](../benchmarks/results/actions-46922728875/)
+
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
 首轮有 17/24 个同机轮次的六组都通过复用检查，复用图只使用这些配对轮次。两台 x86 的高并发负载分别在 8 流和 64 流预热中断。ARM64 一台的 64 流 main 出现 7 个连接失败，该台完整 64 流对比从图中剔除。本机独立 `strace` 三轮中，32 KiB 每 GiB 的客户端写调用中位数约 3.30 万次，8 KiB 为 13.14 万次。性能结论使用未追踪的 runner。64 KiB 专项兼容性首跑遇一次 ShadowTLS UDP 超时，8 KiB 对照及 64 KiB 重跑各通过 41 项 AnyTLS 专项差分。
@@ -64,7 +68,7 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。VLESS Reality 等兼容路径就绪后分有无 Vision 两组测量。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-`direct` 分别测 SOCKS5 的 3 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
+`direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 
 `additional` 测 VMess AEAD、VLESS TCP/TLS、Snell v3 和 TUIC v5 的四流下载及 UDP 回显。锁定版 meow-rs 缺少 TUIC 客户端，TUIC 使用其余三方。`dns-rules` 分开测 DNS 热缓存、fake-IP，以及 1,000 / 20,000 条域名或 CIDR 的现有规则集匹配路径。规则基准计入真实 SOCKS5 建连和短回显，名单用不合并的 CIDR 项。
 

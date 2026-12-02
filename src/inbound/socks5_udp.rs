@@ -191,7 +191,6 @@ pub async fn listen(
     };
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
-    let mut last_session: Option<(SocketAddr, mpsc::Sender<Packet>)> = None;
     loop {
         let (size, peer) = tokio::select! {
             biased;
@@ -201,21 +200,13 @@ pub async fn listen(
             }
             result = relay.listener.recv_from(&mut buffer) => result?,
         };
-        let Some(mut packet) = parse(&buffer[..size]) else {
+        let Some(packet) = parse(&buffer[..size]) else {
             continue;
         };
-        if let Some((last_peer, sender)) = &last_session
-            && *last_peer == peer
-        {
-            match sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                Err(mpsc::error::TrySendError::Closed(returned)) => packet = returned,
-            }
-        }
         let mut session_map = relay.sessions.lock().await;
         if let Some(sender) = session_map.get(&peer) {
             match sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
                 Err(mpsc::error::TrySendError::Closed(packet)) => {
                     session_map.remove(&peer);
                     relay.start_session(packet, peer, &mut session_map, &mut tasks);
@@ -224,7 +215,6 @@ pub async fn listen(
         } else {
             relay.start_session(packet, peer, &mut session_map, &mut tasks);
         }
-        last_session = session_map.get(&peer).cloned().map(|sender| (peer, sender));
     }
 }
 

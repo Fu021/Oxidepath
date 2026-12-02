@@ -15,7 +15,7 @@ use tokio_util::either::Either;
 use crate::tunnel::{Target, statistics::make_id};
 
 use super::{
-    encode_socks_address, encode_socks_socket, grpc,
+    encode_socks_address, grpc,
     tls::{self, Stream},
     websocket,
 };
@@ -81,7 +81,6 @@ pub(crate) struct TrojanAssociation {
     reader: ReadHalf<TrojanStream>,
     writer: WriteHalf<TrojanStream>,
     received: Vec<u8>,
-    send_buffer: Vec<u8>,
 }
 
 impl Trojan {
@@ -167,7 +166,6 @@ impl Trojan {
             reader,
             writer,
             received: Vec::with_capacity(UDP_FRAME_LIMIT + MAX_UDP_HEADER),
-            send_buffer: Vec::new(),
         })
     }
 
@@ -206,18 +204,20 @@ impl Trojan {
 
 impl TrojanAssociation {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        let target = Target {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
         for chunk in payload
             .chunks(UDP_FRAME_LIMIT)
             .chain(payload.is_empty().then_some(&[][..]))
         {
-            let frame = &mut self.send_buffer;
-            frame.clear();
-            frame.reserve(chunk.len() + MAX_UDP_HEADER);
-            encode_socks_socket(address, frame);
+            let mut frame = Vec::with_capacity(chunk.len() + MAX_UDP_HEADER);
+            encode_socks_address(&target, &mut frame)?;
             frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             frame.extend_from_slice(b"\r\n");
             frame.extend_from_slice(chunk);
-            self.writer.write_all(frame).await?;
+            self.writer.write_all(&frame).await?;
         }
         self.writer.flush().await
     }
