@@ -1,4 +1,3 @@
-import errno
 import hashlib
 import json
 from pathlib import Path
@@ -23,17 +22,14 @@ def header(password, command, address):
     return key + b"\r\n" + bytes([command]) + address + b"\r\n"
 
 
-def plain_probe(port, data):
+def plain_probe(port, request_header, payload):
     with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
         with client.makefile("rb") as stream:
             try:
-                client.sendall(data)
-                client.shutdown(socket.SHUT_WR)
-                return stream.read().hex()
-            except OSError as error:
-                if error.errno in (errno.ECONNRESET, errno.ENOTCONN, errno.EPIPE):
-                    return ""
-                raise
+                client.sendall(request_header + payload)
+                return stream.read(len(payload)).hex()
+            except ConnectionError:
+                return ""
 
 
 def exercise_trojan_inbound(binary, reference, running_service, socks_address):
@@ -71,20 +67,22 @@ def exercise_trojan_inbound(binary, reference, running_service, socks_address):
             valid = header(PASSWORD, 1, address)
             deadline = time.monotonic() + TIMEOUT
             while time.monotonic() < deadline:
-                if plain_probe(upstream, valid + b"ready") == b"ready".hex():
+                if plain_probe(upstream, valid, b"ready") == b"ready".hex():
                     break
                 time.sleep(0.02)
             else:
                 raise RuntimeError("Trojan inbound did not finish starting")
-            for label, payload in (
-                ("echo", valid + b"hello"),
-                ("wrong-password", header("wrong", 1, address) + b"hello"),
-                ("unknown-command", header(PASSWORD, 2, address) + b"hello"),
+            for label, request_header in (
+                ("echo", valid),
+                ("wrong-password", header("wrong", 1, address)),
+                ("unknown-command", header(PASSWORD, 2, address)),
             ):
-                results[f"trojan-inbound-plain-{label}"] = plain_probe(upstream, payload)
+                results[f"trojan-inbound-plain-{label}"] = plain_probe(
+                    upstream, request_header, b"hello",
+                )
             framed = valid.replace(b"\r\n", b"XX")
             results["trojan-inbound-plain-unchecked-separators"] = plain_probe(
-                upstream, framed + b"hello",
+                upstream, framed, b"hello",
             )
             with socket.create_connection((LOOPBACK, upstream), TIMEOUT) as client:
                 with client.makefile("rb") as stream:

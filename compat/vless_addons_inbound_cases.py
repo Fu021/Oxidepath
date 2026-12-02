@@ -1,11 +1,23 @@
 import json
+import socket
+import time
 import uuid
 
-from controller_cases import LOOPBACK
+from controller_cases import LOOPBACK, TIMEOUT
 from reload_cases import available_ports
 from shadowsocks_cases import stream_origin
 from vless_cases import UUID
-from vless_inbound_cases import raw_probe, request_header
+from vless_inbound_cases import request_header
+
+
+def echoes(port, header, payload):
+    with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
+        with client.makefile("rb") as stream:
+            try:
+                client.sendall(header + payload)
+                return stream.read(2 + len(payload)) == b"\0\0" + payload
+            except ConnectionError:
+                return False
 
 
 def exercise_vless_addons_inbound(binary, running_service):
@@ -21,6 +33,13 @@ def exercise_vless_addons_inbound(binary, running_service):
         }
         header = request_header(uuid.UUID(UUID), LOOPBACK, origin)
         with running_service(binary, json.dumps(config), port):
+            deadline = time.monotonic() + TIMEOUT
+            while time.monotonic() < deadline:
+                if echoes(port, header, b"ready"):
+                    break
+                time.sleep(0.02)
+            else:
+                raise RuntimeError("VLESS add-on listener did not finish starting")
             for label, addons in (
                 ("seed", b"\x12\x03abc"),
                 ("empty-flow", b"\x0a\x00"),
@@ -40,6 +59,5 @@ def exercise_vless_addons_inbound(binary, running_service):
                 ("invalid-varint", b"\x18\x80"),
             ):
                 request = header[:17] + bytes([len(addons)]) + addons + header[18:]
-                reply = raw_probe(port, request, b"addons")
-                results[f"vless-inbound-addons-{label}"] = reply == b"\0\0addons".hex()
+                results[f"vless-inbound-addons-{label}"] = echoes(port, request, b"addons")
     return results
