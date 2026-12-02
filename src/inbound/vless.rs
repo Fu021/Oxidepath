@@ -90,14 +90,24 @@ impl Server {
             };
             let mut header = [0; 19];
             stream.read_exact(&mut header).await?;
-            if header[0] != 0 || header[17] != 0 {
-                return Err(invalid("unsupported VLESS version or add-ons"));
+            if header[0] != 0 {
+                return Err(invalid("unsupported VLESS version"));
             }
             let uuid: [u8; 16] = header[1..17].try_into().unwrap();
             let user = self.users.get(&uuid).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user")
             })?;
-            let request = match header[18] {
+            let command = if header[17] == 0 {
+                header[18]
+            } else {
+                let mut buffer = [0; 255];
+                let addons = &mut buffer[..usize::from(header[17])];
+                addons[0] = header[18];
+                stream.read_exact(&mut addons[1..]).await?;
+                validate_addons(addons)?;
+                stream.read_u8().await?
+            };
+            let request = match command {
                 1 => Request::Tcp(read_target(&mut stream).await?),
                 2 => {
                     let target = read_target(&mut stream).await?;
@@ -129,6 +139,76 @@ impl Server {
         }
         Ok(())
     }
+}
+
+fn validate_addons(mut input: &[u8]) -> io::Result<()> {
+    let mut flow = "";
+    skip_fields(&mut input, None, &mut flow)?;
+    if flow.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("VLESS flow is not yet supported"))
+    }
+}
+
+fn skip_fields<'a>(input: &mut &'a [u8], group: Option<u64>, flow: &mut &'a str) -> io::Result<()> {
+    while !input.is_empty() {
+        let key = read_varint(input)?;
+        let number = key >> 3;
+        if number == 0 || number > 0x1fff_ffff {
+            return Err(invalid("invalid VLESS add-on field"));
+        }
+        match key & 7 {
+            0 => {
+                read_varint(input)?;
+            }
+            1 => {
+                read_bytes(input, 8)?;
+            }
+            2 => {
+                let length = usize::try_from(read_varint(input)?)
+                    .map_err(|_| invalid("invalid VLESS add-on length"))?;
+                let bytes = read_bytes(input, length)?;
+                if number == 1 && group.is_none() {
+                    *flow =
+                        std::str::from_utf8(bytes).map_err(|_| invalid("invalid VLESS flow"))?;
+                }
+            }
+            3 => skip_fields(input, Some(number), flow)?,
+            4 if group == Some(number) => return Ok(()),
+            5 => {
+                read_bytes(input, 4)?;
+            }
+            _ => return Err(invalid("invalid VLESS add-on wire type")),
+        }
+    }
+    if group.is_some() {
+        return Err(invalid("unterminated VLESS add-on group"));
+    }
+    Ok(())
+}
+
+fn read_varint(input: &mut &[u8]) -> io::Result<u64> {
+    let mut value = 0_u64;
+    for shift in (0..=63).step_by(7) {
+        let byte = read_bytes(input, 1)?[0];
+        if shift == 63 && byte > 1 {
+            return Err(invalid("invalid VLESS add-on varint"));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(invalid("invalid VLESS add-on varint"))
+}
+
+fn read_bytes<'a>(input: &mut &'a [u8], length: usize) -> io::Result<&'a [u8]> {
+    let (value, rest) = input
+        .split_at_checked(length)
+        .ok_or_else(|| invalid("truncated VLESS add-on"))?;
+    *input = rest;
+    Ok(value)
 }
 
 enum Request {

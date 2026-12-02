@@ -82,6 +82,7 @@ Oxidepath/
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
+│   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
