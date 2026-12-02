@@ -8,9 +8,9 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。此前 64 流 ARM64 下载 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。双端日志将本轮首字节前 EOF 定位到公共服务端回环检测，改绑独立地址族后复测。[上传](../benchmarks/results/actions-46915763807/) · [高并发](../benchmarks/results/actions-46917925851/) · [接收缓冲试验](../benchmarks/results/actions-46925241831/) · [双端诊断](../benchmarks/results/actions-46932641541/) |
+| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。修正公共服务端的回环地址冲突后，64 流 **32/32** 组有效。ARM64 吞吐比原版低 **16.7%**，CPU/GiB 高 **45.5%**。两架构下载后短回显 P99 仍偏高。[上传](../benchmarks/results/actions-46915763807/) · [接收缓冲试验](../benchmarks/results/actions-46925241831/) · [双端诊断](../benchmarks/results/actions-46932641541/) · [64 流四方对照](../benchmarks/results/actions-46933325039/) |
 | VLESS Vision | 32 KiB 下载缓冲让普通 TCP 目标吞吐比 main 快 **19.6% / 29.3%**。ARM64 仍比原版慢约 **8.4%**，内层 TLS 1.3 CPU/GiB 仍高于原版。[缓冲试验](../benchmarks/results/actions-46919354625/) · [直通补测](../benchmarks/results/actions-46914457719/) |
-| 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流比原版快 **10.6% / 5.9%**，比 meow-rs 慢 **1.5% / 2.8%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) |
+| 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
 | Hysteria2 | 32 KiB 下载缓冲让四流比原版快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。CPU/GiB 比两者都低。UDP 头缓存未取得稳定收益。[基准](../benchmarks/results/actions-46913035979/) · [UDP 试验](../benchmarks/results/actions-46919354625/) · [首次中断](../benchmarks/results/actions-46911649989/) |
 | 直连 | x86-64 在 35k UDP 同发包率下，当前用 **0.562 核**，原版 **1.077 核**。ARM64 35k、40k 发包率不足。ARM64 SOCKS5 4 KiB 当前 **458 Mbit/s**，原版 **491**。[负载阶梯](../benchmarks/results/actions-46925241917/) · [前轮](../benchmarks/results/actions-46920239468/) |
 | DNS 与规则 | 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。域名转换复用无稳定收益。[基准](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/) · [名称复用](../benchmarks/results/actions-46925241774/) |
