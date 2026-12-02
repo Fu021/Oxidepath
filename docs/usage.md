@@ -192,7 +192,9 @@ Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验�
 
 设置 `network: ws` 可使用 TLS WebSocket，`ws-opts.path` 和 `ws-opts.headers` 需与上游配置一致。路径可追加 `?ed=1024` 启用 WebSocket early data。`ws-opts.v2ray-http-upgrade: true` 切换到 HTTP Upgrade，可搭配 `ws-opts.v2ray-http-upgrade-fast-open: true`。
 
-设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。Reality、ECH 以及 gRPC 连接池和保活选项待实现。
+设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。Reality、TLS 客户端指纹以及 gRPC 连接池和保活选项待实现。
+
+上游支持 ECH 时可设置 `ech-opts.enable: true`，适用于 TCP/TLS、WebSocket 和 gRPC。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略时客户端查询 `sni` 对应的 DNS HTTPS 记录，也可通过 `ech-opts.query-server-name` 覆盖查询名。
 
 ## 配置 Shadowsocks 出站
 

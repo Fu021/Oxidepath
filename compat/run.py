@@ -50,6 +50,7 @@ from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
 from quic_ech_cases import exercise_quic_ech
 from trojan_cases import exercise_trojan
+from trojan_ech_cases import exercise_trojan_ech
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
 from tuic_cases import exercise_tuic
@@ -596,6 +597,9 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_trojan(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
+    ))
+    results.update(exercise_trojan_ech(
+        binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))

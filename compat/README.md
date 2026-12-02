@@ -22,7 +22,7 @@
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC 连接生命周期和异常帧边界、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
-| Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality、ECH、TLS 客户端指纹、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
+| Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality、TLS 客户端指纹及其与 ECH 的组合、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
 | VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP 和 gRPC，外层 TLS 1.3 的 Vision、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality、原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
@@ -75,6 +75,8 @@ VLESS 客户端证书用例分别使用 TLS 1.2 和 TLS 1.3，比较无证书、
 VLESS 附加字段用例验证 Seed、空 Flow、未知 Protobuf 字段、重复 Flow、截断和畸形编码。非空 Flow 仍需对应的流控实现。
 
 Trojan 入站用例使用固定版出站与 TLS 监听器互通，并以回环明文客户端验证认证、命令和握手分隔符。数据报用例比较单条 TCP 会话的多目标转发、会话隔离、IPv6、空载荷及大回包分块。双向 TLS 用例比较有无受信任客户端证书的转发结果。
+
+Trojan ECH 用例在 TCP/TLS、WebSocket 和 gRPC 上检查 ClientHello 的掩护名称和 ECH 密文，并使用固定版服务端比较 TCP/UDP 转发及错误密钥拒绝。TCP/TLS 用例另覆盖 DNS HTTPS 记录、查询名覆盖和无效配置。
 
 UDP 入站用例检查固定目标数据报的长度前缀和连接元数据，并通过固定版客户端验证 XUDP 与 packetaddr 的多目标、IPv6、客户端会话隔离，以及带 early data 的 WSS 转发。
 
