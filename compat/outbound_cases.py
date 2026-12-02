@@ -97,7 +97,7 @@ def exercise_outbound(
         socks_upstream() as plain, socks_upstream((b"test-user", b"test-password")) as secured,
         echo_origin() as ready, udp_socket() as udp_origin, udp_socket() as udp_client,
     ):
-        proxy, controller = available_ports(2)
+        proxy, controller = available_ports(2, udp=True)
         definition = {"type": "socks5", "server": LOOPBACK, "port": plain.server_address[1]}
         proxies = [
             {"name": "Plain", **definition},
@@ -226,7 +226,7 @@ def exercise_outbound_tls(
         results = {}
 
         def configuration(upstream, options):
-            proxy, = available_ports(1)
+            proxy, = available_ports(1, udp=True)
             definition = {
                 "name": "TlsProxy", "type": "socks5", "server": LOOPBACK,
                 "port": upstream.server_address[1], "tls": True,
@@ -332,7 +332,7 @@ def exercise_outbound_udp(
         socks_upstream((b"test-user", b"test-password"), udp_relay=relay) as upstream,
         echo_origin() as ready,
     ):
-        proxy, controller = available_ports(2)
+        proxy, controller = available_ports(2, udp=True)
         client.settimeout(TIMEOUT)
         relay.settimeout(TIMEOUT)
         alternate_client.settimeout(TIMEOUT)
