@@ -56,6 +56,7 @@ use trojan::{Trojan, TrojanOptions};
 pub(crate) use trojan::{
     TrojanAssociation, TrojanTransport, UDP_FRAME_LIMIT, password_key as trojan_password_key,
 };
+pub(crate) use tuic::TuicAssociation;
 use tuic::{Tuic, TuicOptions};
 use vless::{Vless, VlessOptions};
 pub(crate) use vless::{VlessAssociation, VlessStream};

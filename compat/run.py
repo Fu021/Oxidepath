@@ -52,6 +52,7 @@ from trojan_cases import exercise_trojan
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
 from tuic_cases import exercise_tuic
+from tuic_uot_cases import exercise_tuic_uot
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
@@ -611,6 +612,9 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_tuic(binary, reference, running_service, socks_address))
+    results.update(exercise_tuic_uot(
+        binary, reference, running_service, check_config, socks_address,
+    ))
     results.update(exercise_quic_ech(
         binary, reference, running_service, check_config, socks_address,
     ))
