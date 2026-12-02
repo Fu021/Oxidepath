@@ -13,7 +13,7 @@ from shutil import which
 from tempfile import TemporaryDirectory
 
 from bench import (
-    TcpOrigin, TcpServer, available_ports, install_reference, origin, running_process, tcp_download,
+    TcpOrigin, TcpServer, available_ports, install_reference, origin, running_process, tcp_streams,
 )
 from bench_anytls import anytls_server, client_config
 
@@ -80,7 +80,7 @@ def probe(binary, root, relay_size, anytls, target, seconds):
             "OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB": str(relay_size),
         }
         with running_process(wrapper, client_config(proxy, upstream), proxy, environment=environment):
-            download = tcp_download(proxy, target, seconds, 1)
+            download = tcp_streams(proxy, target, seconds, 1)
         if download["failed_streams"] or not download["received_bytes"]:
             raise RuntimeError(f"traced download failed: {download}")
         return {"size_kib": relay_size, "received_bytes": download["received_bytes"],

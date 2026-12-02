@@ -230,7 +230,7 @@ impl Session {
                 .then(|| Instant::now() + Duration::from_secs(3));
             append_frame(&mut packet, SYN, id, &[]);
             append_frame(&mut packet, PUSH, id, &open.destination);
-            let result = self.outgoing.control(packet).await;
+            let result = self.outgoing.control(&mut packet).await;
             let written = result.is_ok();
             if open.ready.send(result).is_err() || !written {
                 return;
@@ -255,7 +255,7 @@ impl Session {
                 return;
             };
             id = next_id;
-            packet = Vec::new();
+            packet.clear();
         }
     }
 
@@ -425,31 +425,33 @@ impl Outgoing {
     async fn relay(
         &mut self,
         id: u32,
-        mut local: ReadHalf<DuplexStream>,
+        local: ReadHalf<DuplexStream>,
         finished: &CancellationToken,
         mut heartbeats: mpsc::Receiver<u32>,
     ) -> io::Result<()> {
-        let mut data = vec![0; BUFFER_LEN];
+        let mut packet = Vec::with_capacity(HEADER_LEN + BUFFER_LEN);
+        let mut local = local.take(BUFFER_LEN as u64);
         loop {
+            packet.resize(HEADER_LEN, 0);
+            local.set_limit(BUFFER_LEN as u64);
             tokio::select! {
                 biased;
                 _ = finished.cancelled() => return Ok(()),
                 Some(heartbeat) = heartbeats.recv() => {
                     self.send_control(HEART_RESPONSE, heartbeat).await?;
                 }
-                read = local.read(&mut data) => {
+                read = local.read_buf(&mut packet) => {
                     let count = read?;
                     if count == 0 {
                         self.send_control(FIN, id).await?;
                         finished.cancel();
                         return Ok(());
                     }
-                    let mut packet = Vec::with_capacity(HEADER_LEN + count);
-                    append_frame(&mut packet, PUSH, id, &data[..count]);
+                    packet[..HEADER_LEN].copy_from_slice(&frame_header(PUSH, id, count));
                     tokio::select! {
                         biased;
                         _ = finished.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
-                        result = self.write(packet) => result?,
+                        result = self.write(&mut packet) => result?,
                     }
                 }
             }
@@ -459,14 +461,14 @@ impl Outgoing {
     async fn send_control(&mut self, command: u8, id: u32) -> io::Result<()> {
         let mut packet = Vec::with_capacity(HEADER_LEN);
         append_frame(&mut packet, command, id, &[]);
-        self.control(packet).await
+        self.control(&mut packet).await
     }
 
-    async fn control(&mut self, packet: Vec<u8>) -> io::Result<()> {
+    async fn control(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
         timeout(CONTROL_TIMEOUT, self.write(packet)).await?
     }
 
-    async fn write(&mut self, packet: Vec<u8>) -> io::Result<()> {
+    async fn write(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
         self.packet = self.packet.saturating_add(1);
         let scheme = self.padding.read().unwrap().clone();
         scheme.write(&mut self.writer, self.packet, packet).await
@@ -481,10 +483,15 @@ async fn wait_deadline(deadline: Option<Instant>) {
 }
 
 fn append_frame(output: &mut Vec<u8>, command: u8, id: u32, data: &[u8]) {
-    output.push(command);
-    output.extend_from_slice(&id.to_be_bytes());
-    output.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    output.extend_from_slice(&frame_header(command, id, data.len()));
     output.extend_from_slice(data);
+}
+
+fn frame_header(command: u8, id: u32, length: usize) -> [u8; HEADER_LEN] {
+    let mut header = [command; HEADER_LEN];
+    header[1..5].copy_from_slice(&id.to_be_bytes());
+    header[5..].copy_from_slice(&(length as u16).to_be_bytes());
+    header
 }
 
 fn remote_error(data: &[u8]) -> io::Error {

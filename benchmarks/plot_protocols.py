@@ -21,6 +21,7 @@ TITLES = {
     "vision-tls13": "VLESS Vision 内层 TLS 1.3 下载",
     "vision-short": "VLESS Vision 内层 TLS 1.3 短连接",
     "anytls-tcp": "AnyTLS 持续下载",
+    "anytls-upload": "AnyTLS 持续上传",
 }
 TCP = (
     ("下载吞吐", "goodput_mbps", "Gbit/s", 1e-3, True),
@@ -28,6 +29,7 @@ TCP = (
     ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
     ("短回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
+UPLOAD = (("上传吞吐", *TCP[0][1:]), *TCP[1:])
 UDP = (
     ("实际发包率", "offered_mbps", "包/秒", None, True),
     ("丢包率", "loss_pct", "%", 1, False),
@@ -152,6 +154,8 @@ def draw(directory, filename, batch, font):
         title += f" · {first['parameters']['connection_workers']} 并发"
     else:
         title += f" · {stream_count} 流"
+        if workload == "anytls-upload":
+            panels = UPLOAD
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)

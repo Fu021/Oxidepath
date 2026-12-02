@@ -80,12 +80,12 @@ impl Scheme {
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
         index: u32,
-        mut packet: Vec<u8>,
+        packet: &mut Vec<u8>,
     ) -> io::Result<()> {
+        let mut written = 0;
         if index < self.stop
             && let Some(sizes) = self.sizes.get(&index)
         {
-            let mut written = 0;
             for size in sizes {
                 let remaining = packet.len() - written;
                 let Some(size) = size.sample() else {
@@ -101,7 +101,7 @@ impl Scheme {
                     if let Some(padding) = size.checked_sub(remaining + HEADER_LEN)
                         && padding != 0
                     {
-                        append_frame(&mut packet, WASTE, 0, &vec![0; padding]);
+                        append_frame(packet, WASTE, 0, &vec![0; padding]);
                     }
                     write_record(writer, &packet[written..]).await?;
                     written = packet.len();
@@ -111,10 +111,9 @@ impl Scheme {
                     write_record(writer, &padding).await?;
                 }
             }
-            packet.drain(..written);
         }
-        if !packet.is_empty() {
-            write_record(writer, &packet).await?;
+        if written < packet.len() {
+            write_record(writer, &packet[written..]).await?;
         }
         Ok(())
     }

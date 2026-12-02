@@ -54,6 +54,7 @@ TCP_TRANSFERS = {
     "tcp-4k": (4096, 10_000),
 }
 TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13")
+TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, "anytls-upload")
 UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
@@ -72,6 +73,16 @@ class TcpOrigin(socketserver.BaseRequestHandler):
             if command == b"D":
                 while True:
                     self.request.sendall(BLOCK)
+            elif command == b"U":
+                buffer = memoryview(bytearray(len(BLOCK)))
+                while True:
+                    received = 0
+                    while received < len(buffer):
+                        count = self.request.recv_into(buffer[received:])
+                        if not count:
+                            return
+                        received += count
+                    self.request.sendall(b"A" if buffer == BLOCK else b"X")
             elif command == b"E":
                 while payload := self.request.recv(len(BLOCK)):
                     self.request.sendall(payload)
@@ -140,11 +151,19 @@ def tcp_client(proxy, target, source_address=None, tls=None):
         yield client, stack.enter_context(client.makefile("rb"))
 
 
-def tcp_download(proxy, target, seconds, streams, tls=None):
-    def download(deadline):
+def tcp_streams(proxy, target, seconds, streams, tls=None, upload=False):
+    def transfer(deadline):
         count = 0
         try:
-            with tcp_client(proxy, target, tls=tls) as (client, _):
+            with tcp_client(proxy, target, tls=tls) as (client, stream):
+                if upload:
+                    client.sendall(b"U")
+                    while time.monotonic() < deadline:
+                        client.sendall(BLOCK)
+                        if stream.read(1) != b"A":
+                            return count, "invalid or missing upload acknowledgment"
+                        count += len(BLOCK)
+                    return count, None
                 client.sendall(b"D")
                 buffer = bytearray(len(BLOCK))
                 while time.monotonic() < deadline:
@@ -160,7 +179,7 @@ def tcp_download(proxy, target, seconds, streams, tls=None):
 
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=streams) as pool:
-        workers = [pool.submit(download, start + seconds) for _ in range(streams)]
+        workers = [pool.submit(transfer, start + seconds) for _ in range(streams)]
         results = [worker.result() for worker in workers]
     duration = time.monotonic() - start
     received = sum(count for count, _ in results)
@@ -525,16 +544,17 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
 
             result["idle"] = measure(process, idle)
 
-        if scenario in TCP_DOWNLOADS:
-            warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams, tls)
+        if scenario in TCP_STREAM_WORKLOADS:
+            upload = scenario == "anytls-upload"
+            warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload)
             retry_warmup = args.suite in {"hysteria2", "vision"} or args.anytls_relay_size
             if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
-                warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams, tls)
+                warmup = tcp_streams(proxy, target, args.warmup, args.tcp_streams, tls, upload)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
                 raise RuntimeError(f"TCP warm-up failed: {warmup}; first attempt: {result.get('failed_warmup')}")
             result["load"] = measure(
-                process, lambda: tcp_download(proxy, target, seconds, args.tcp_streams, tls), upstream,
+                process, lambda: tcp_streams(proxy, target, seconds, args.tcp_streams, tls, upload), upstream,
             )
             result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS, tls)
         elif scenario == "anytls-reuse":
@@ -646,7 +666,7 @@ def summarize(runs):
         if run["workload"] in UDP_WORKLOADS:
             for name in ("offered_mbps", "loss_pct", "missed_schedule", "send_errors", "invalid_replies", "late"):
                 metrics[name] = load[name]
-        elif run["workload"] in TCP_DOWNLOADS:
+        elif run["workload"] in TCP_STREAM_WORKLOADS:
             metrics["failed_streams"] = load["failed_streams"]
             metrics["incomplete_latency_requests"] = run["latency"]["requested"] - run["latency"]["completed"]
             latency = run["latency"]["rtt_ms"]
@@ -746,7 +766,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
-                        choices=(*TCP_DOWNLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
+                        choices=(*TCP_STREAM_WORKLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
                                  "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse", "vision-short"),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
@@ -864,6 +884,8 @@ def main():
                     *((f"anytls-udp-{rate}", "anytls-udp", rate, UdpEchoServer, UdpOrigin)
                       for rate in args.anytls_udp_rate),
                 ]
+                if args.scenario and "anytls-upload" in args.scenario:
+                    scenarios.append(("anytls-upload", "anytls-upload", None, TcpServer, TcpOrigin))
             elif args.suite == "hysteria2":
                 report["hysteria2"] = {"server": "mihomo", "sni": bench_hysteria2.NAME}
                 fixture = services.enter_context(bench_hysteria2.hysteria2_server(reference, temporary))
