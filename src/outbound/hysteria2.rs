@@ -10,7 +10,8 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria2::{Association, Client, TcpStream},
+        hysteria2::{Association, Client},
+        quic,
         statistics::make_id,
     },
 };
@@ -93,7 +94,7 @@ impl Hysteria2 {
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<(TcpStream, IpAddr)> {
+    ) -> io::Result<(quic::Stream, IpAddr)> {
         let session = self
             .client
             .session(

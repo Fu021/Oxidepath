@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import errno
 import json
 import socket
 import time
@@ -12,12 +13,23 @@ def update(port, **kwargs):
     return request(port, "/configs", "PUT", value=kwargs)
 
 
-def available_ports(count):
+def available_ports(count, *, udp=False):
     with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
-        for reservation in sockets:
+        ports = []
+        while len(ports) < count:
+            reservation = stack.enter_context(socket.socket())
             reservation.bind((LOOPBACK, 0))
-        return [reservation.getsockname()[1] for reservation in sockets]
+            port = reservation.getsockname()[1]
+            if udp:
+                datagram = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+                try:
+                    datagram.bind((LOOPBACK, port))
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+            ports.append(port)
+        return ports
 
 
 def payload(proxy, ready, policy):

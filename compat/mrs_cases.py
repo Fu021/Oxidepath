@@ -26,8 +26,8 @@ def mrs_fixtures(reference, directory):
 
 
 def exercise_mrs(binary, fixtures, running_service, echo_origin, wait_for_forwarding, probe):
-    proxy, controller = available_ports(2)
     with rule_origin() as server, echo_origin() as origin, echo_origin() as ready:
+        proxy, controller = available_ports(2)
         remote_port = server.server_address[1]
         remote = f"http://{LOOPBACK}:{remote_port}/rule.mrs"
         set_response(server, "/rule.mrs", fixtures["domains"], '"first"')

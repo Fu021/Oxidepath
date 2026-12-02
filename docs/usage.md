@@ -249,6 +249,26 @@ rules:
 
 当前支持单端口且未配置额外混淆的节点。Salamander、Gecko、端口跳跃、`up`/`down`、ECH 和 Realm 仍待支持。
 
+## 配置 TUIC v5 出站
+
+```yaml
+proxies:
+  - name: tuic-relay
+    type: tuic
+    server: proxy.example
+    port: 443
+    uuid: 20c69ac0-c42a-405d-b78e-4733c4341950
+    password: your-password
+    udp-relay-mode: native
+rules:
+  - DOMAIN-SUFFIX,via.example,tuic-relay
+  - MATCH,DIRECT
+```
+
+TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`，使用 Quinn 的相应实现。
+
+TUIC v4 的 `token`、0-RTT、UDP over Stream、ECH 和 QUIC 连接池仍待支持。
+
 ## 配置 VLESS 出站
 
 ```yaml

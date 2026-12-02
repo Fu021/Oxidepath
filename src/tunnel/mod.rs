@@ -2,8 +2,11 @@ pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
+pub(crate) mod quic;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
+pub(crate) mod tuic;
+mod udp_fragments;
 pub(crate) mod vless;
 pub(crate) mod websocket;
 
@@ -72,7 +75,7 @@ pub(crate) struct Route {
     pub dns_mode: &'static str,
 }
 
-type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<hysteria2::TcpStream>>;
+type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<quic::Stream>>;
 
 pub(crate) type TcpTunnel = Either<
     Stream,
@@ -107,6 +110,10 @@ pub(crate) async fn dial_policy(
                     let (stream, remote) = proxy.connect(target, config, resolver).await?;
                     Some((Either::Right(Box::new(stream)), remote))
                 }
+                Entry::Tuic(proxy) => {
+                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    Some((Either::Right(Box::new(stream)), remote))
+                }
                 _ => None,
             };
             if let Some((stream, remote)) = multiplexed {
@@ -135,7 +142,7 @@ pub(crate) async fn dial_policy(
             Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
                 Box::new(proxy.connect(stream, target).await?),
             )))),
-            Entry::AnyTls(_) | Entry::Hysteria2(_) => unreachable!(),
+            Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Tuic(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),
     };

@@ -38,6 +38,7 @@ Oxidepath/
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
 │   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
+│   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
 │   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
@@ -48,8 +49,11 @@ Oxidepath/
 │   │   ├── grpc.rs              入站与出站共享的 gRPC 分帧与 HTTP/2 流
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
+│   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
+│   │   ├── tuic.rs              TUIC v5 认证、TCP 流和两种 UDP 中继
+│   │   ├── udp_fragments.rs     QUIC 代理的 UDP 分片重组
 │   │   ├── vless.rs             VLESS UUID 映射、目标地址和 packetaddr 编解码
 │   │   └── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
 │   ├── rules/
@@ -92,6 +96,7 @@ Oxidepath/
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
+│   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
 │   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分

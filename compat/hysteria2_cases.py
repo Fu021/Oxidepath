@@ -42,7 +42,7 @@ def exercise_hysteria2(client, reference, running_service, socks_address):
         )
         pem = certificate.read_text()
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-        upstream, mutual, ready, proxy, controller = available_ports(5)
+        upstream, mutual, ready, proxy, controller = available_ports(5, udp=True)
         server = {
             "name": "upstream", "type": "hysteria2", "listen": LOOPBACK, "port": upstream,
             "users": {"test": PASSWORD}, "certificate": pem, "private-key": key.read_text(),

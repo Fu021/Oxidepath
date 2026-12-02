@@ -24,6 +24,7 @@ use crate::{
     tunnel::{
         Network, Route, Target, dial_endpoint, hysteria2, route_target,
         statistics::{Guard, Manager, Metadata},
+        tuic,
     },
 };
 
@@ -116,6 +117,27 @@ fn encode(packet: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
 enum Destination {
     Ip(IpAddr),
     HostsLookup(String),
+}
+
+enum QuicAssociation {
+    Hysteria2(hysteria2::Association),
+    Tuic(tuic::Association),
+}
+
+impl QuicAssociation {
+    async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Hysteria2(association) => association.send(address, payload).await,
+            Self::Tuic(association) => association.send(address, payload).await,
+        }
+    }
+
+    async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        match self {
+            Self::Hysteria2(association) => association.receive().await,
+            Self::Tuic(association) => association.receive().await,
+        }
+    }
 }
 
 type Sessions = Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>;
@@ -278,8 +300,8 @@ async fn receive_anytls(
     }
 }
 
-async fn receive_hysteria2(
-    association: Option<&mut hysteria2::Association>,
+async fn receive_quic(
+    association: Option<&mut QuicAssociation>,
 ) -> io::Result<(SocketAddr, Vec<u8>)> {
     match association {
         Some(association) => association.receive().await,
@@ -354,7 +376,7 @@ pub(super) async fn run_session(
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut vless: Option<VlessAssociation> = None;
     let mut anytls: Option<AnyTlsAssociation> = None;
-    let mut hysteria2: Option<hysteria2::Association> = None;
+    let mut quic = None;
     let mut first = true;
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
@@ -411,7 +433,7 @@ pub(super) async fn run_session(
                     }
                 }
                 let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
-                    (cached, &association, &trojan, &shadowsocks, &vless, &anytls, &hysteria2)
+                    (cached, &association, &trojan, &shadowsocks, &vless, &anytls, &quic)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
@@ -513,13 +535,19 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Hysteria2(proxy) = entry.as_ref()
+                    && matches!(entry.as_ref(), Entry::Hysteria2(_) | Entry::Tuic(_))
                 {
-                    let open = proxy.associate(config, resolver);
+                    let open = async {
+                        match entry.as_ref() {
+                            Entry::Hysteria2(proxy) => proxy.associate(config, resolver).await.map(QuicAssociation::Hysteria2),
+                            Entry::Tuic(proxy) => proxy.associate(config, resolver).await.map(QuicAssociation::Tuic),
+                            _ => unreachable!(),
+                        }
+                    };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };
-                    hysteria2 = Some(opened);
+                    quic = Some(opened);
                 }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
@@ -553,7 +581,7 @@ pub(super) async fn run_session(
                     if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
-                } else if let Some(association) = &mut hysteria2 {
+                } else if let Some(association) = &mut quic {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
                         _ = cancelled(&mut guard) => break,
@@ -563,7 +591,7 @@ pub(super) async fn run_session(
                         Ok(Ok(())) => {}
                         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
                             if first {
-                                hysteria2 = None;
+                                quic = None;
                             }
                             continue;
                         }
@@ -655,7 +683,7 @@ pub(super) async fn run_session(
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
-            result = receive_hysteria2(hysteria2.as_mut()) => {
+            result = receive_quic(quic.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;

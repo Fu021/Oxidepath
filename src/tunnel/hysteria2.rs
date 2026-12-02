@@ -2,8 +2,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZeroUsize,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -14,18 +13,18 @@ use std::{
 };
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
-use lru::LruCache;
-use quinn::{
-    Connection, Endpoint, RecvStream, SendStream, TransportConfig, crypto::rustls::QuicClientConfig,
-};
+use quinn::{Connection, Endpoint, RecvStream, TransportConfig, crypto::rustls::QuicClientConfig};
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
     sync::{Mutex as AsyncMutex, mpsc},
     task::AbortHandle,
 };
 
-use super::Target;
+use super::{
+    Target, quic,
+    udp_fragments::{Fragment, Reassembly},
+};
 
 const MAX_ADDRESS: usize = 2048;
 const MAX_MESSAGE: usize = 2048;
@@ -52,12 +51,6 @@ pub(crate) struct Session {
     udp_mtu: usize,
 }
 
-pub(crate) struct TcpStream {
-    send: SendStream,
-    receive: ReceiveStream,
-    _session: Arc<Session>,
-}
-
 enum ReceiveStream {
     Response(Pin<Box<dyn Future<Output = io::Result<RecvStream>> + Send>>),
     Data(RecvStream),
@@ -69,14 +62,7 @@ pub(crate) struct Association {
     id: u32,
     next_packet: u16,
     receiver: mpsc::Receiver<Bytes>,
-    fragments: LruCache<u16, Fragments>,
-}
-
-struct Fragments {
-    source: SocketAddr,
-    parts: Vec<Option<Bytes>>,
-    remaining: usize,
-    size: usize,
+    fragments: Reassembly,
 }
 
 impl Client {
@@ -128,18 +114,7 @@ impl Client {
         server_name: &str,
         password: &HeaderValue,
     ) -> io::Result<Session> {
-        let bind = if address.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let mut endpoint = Endpoint::client(bind)?;
-        endpoint.set_default_client_config(self.config.clone());
-        let connection = endpoint
-            .connect(address, server_name)
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
+        let (endpoint, connection) = quic::connect(&self.config, address, server_name).await?;
         let (mut driver, mut sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
                 .await
@@ -213,7 +188,7 @@ impl Session {
         self.connection.remote_address().ip().to_canonical()
     }
 
-    pub async fn connect(self: &Arc<Self>, target: &Target) -> io::Result<TcpStream> {
+    pub async fn connect(self: &Arc<Self>, target: &Target) -> io::Result<quic::Stream> {
         let address = if target.host.contains(':') {
             format!("[{}]:{}", target.host, target.port)
         } else {
@@ -227,11 +202,11 @@ impl Session {
         write_string(&mut request, padding(64..512).as_bytes());
         let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
         send.write_all(&request).await.map_err(io::Error::from)?;
-        Ok(TcpStream {
+        Ok(quic::Stream::new(
             send,
-            receive: ReceiveStream::Response(Box::pin(read_response(receive))),
-            _session: Arc::clone(self),
-        })
+            ReceiveStream::Response(Box::pin(read_response(receive))),
+            Arc::clone(self) as Arc<dyn Send + Sync>,
+        ))
     }
 
     pub fn associate(self: &Arc<Self>) -> io::Result<Association> {
@@ -250,7 +225,7 @@ impl Session {
             id,
             next_packet: 0,
             receiver,
-            fragments: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            fragments: Reassembly::new(MAX_DATAGRAM),
         })
     }
 }
@@ -262,7 +237,7 @@ impl Drop for Session {
     }
 }
 
-impl AsyncRead for TcpStream {
+impl AsyncRead for ReceiveStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -271,38 +246,20 @@ impl AsyncRead for TcpStream {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let ReceiveStream::Response(response) = &mut self.receive {
+        if let Self::Response(response) = &mut *self {
             match std::task::ready!(response.as_mut().poll(context)) {
-                Ok(stream) => self.receive = ReceiveStream::Data(stream),
+                Ok(stream) => *self = Self::Data(stream),
                 Err(error) => {
-                    self.receive = ReceiveStream::Failed;
+                    *self = Self::Failed;
                     return Poll::Ready(Err(error));
                 }
             }
         }
-        match &mut self.receive {
-            ReceiveStream::Data(stream) => Pin::new(stream).poll_read(context, buffer),
-            ReceiveStream::Failed => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
-            ReceiveStream::Response(_) => unreachable!(),
+        match &mut *self {
+            Self::Data(stream) => Pin::new(stream).poll_read(context, buffer),
+            Self::Failed => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+            Self::Response(_) => unreachable!(),
         }
-    }
-}
-
-impl AsyncWrite for TcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), context, data)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(context)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(context)
     }
 }
 
@@ -345,42 +302,11 @@ impl Association {
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         while let Some(frame) = self.receiver.recv().await {
-            let Some((id, index, count, source, offset)) = parse_datagram(&frame) else {
+            let Some(fragment) = parse_datagram(frame) else {
                 continue;
             };
-            let payload = frame.slice(offset..);
-            if payload.len() > MAX_DATAGRAM {
-                continue;
-            }
-            if count == 1 {
-                return Ok((source, payload.to_vec()));
-            }
-            let fragments = self.fragments.get_or_insert_mut(id, || Fragments {
-                source,
-                parts: vec![None; count],
-                remaining: count,
-                size: 0,
-            });
-            if fragments.source != source || fragments.parts.len() != count {
-                continue;
-            }
-            if fragments.parts[index].is_some() {
-                continue;
-            }
-            fragments.size += payload.len();
-            if fragments.size > MAX_DATAGRAM {
-                self.fragments.pop(&id);
-                continue;
-            }
-            fragments.parts[index] = Some(payload);
-            fragments.remaining -= 1;
-            if fragments.remaining == 0 {
-                let fragments = self.fragments.pop(&id).unwrap();
-                let mut payload = Vec::with_capacity(fragments.size);
-                for part in fragments.parts.into_iter().flatten() {
-                    payload.extend_from_slice(&part);
-                }
-                return Ok((source, payload));
+            if let Some(packet) = self.fragments.receive(fragment) {
+                return Ok(packet);
             }
         }
         Err(io::ErrorKind::BrokenPipe.into())
@@ -407,13 +333,10 @@ async fn dispatch(connection: &Connection, receivers: &Receivers) {
     }
 }
 
-fn parse_datagram(frame: &[u8]) -> Option<(u16, usize, usize, SocketAddr, usize)> {
+fn parse_datagram(frame: Bytes) -> Option<Fragment> {
     let id = u16::from_be_bytes(frame.get(4..6)?.try_into().ok()?);
     let index = usize::from(*frame.get(6)?);
     let count = usize::from(*frame.get(7)?);
-    if index >= count {
-        return None;
-    }
     let start = 8 + varint_width(*frame.get(8)?);
     let length = usize::try_from(decode_varint(frame.get(8..start)?)).ok()?;
     if length > MAX_ADDRESS {
@@ -424,13 +347,13 @@ fn parse_datagram(frame: &[u8]) -> Option<(u16, usize, usize, SocketAddr, usize)
         .ok()?
         .parse()
         .ok()?;
-    Some((
-        id,
+    Some(Fragment {
+        packet: id,
         index,
         count,
-        SocketAddr::new(address.ip().to_canonical(), address.port()),
-        end,
-    ))
+        source: Some(SocketAddr::new(address.ip().to_canonical(), address.port())),
+        payload: frame.slice(end..),
+    })
 }
 
 fn padding(range: std::ops::Range<usize>) -> String {
