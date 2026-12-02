@@ -1,0 +1,328 @@
+mod profile;
+mod record;
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, ready},
+    time::{Duration, Instant},
+};
+
+use futures_util::{Sink, SinkExt, Stream as FuturesStream, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
+};
+use tokio_util::{
+    bytes::{Buf, Bytes},
+    codec::Framed,
+};
+
+use super::Target;
+use record::{Codec, Mode, PACKET_LIMIT};
+
+pub(crate) enum Version {
+    V1,
+    V2,
+    V3,
+    V4,
+    V6,
+    V6Unshaped,
+    V6Raw,
+}
+
+pub(crate) struct Stream {
+    framed: Option<Transport>,
+    remaining: Bytes,
+    ended: bool,
+    response_pending: bool,
+    pool: Option<Arc<Pool>>,
+    sent_end: bool,
+    flushed_end: bool,
+}
+
+type Transport = Box<Framed<TcpStream, Codec>>;
+
+#[derive(Default)]
+pub(crate) struct Pool(Mutex<Vec<(Instant, Transport)>>);
+
+impl Pool {
+    fn put(&self, transport: Transport) {
+        let now = Instant::now();
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|(finished, _)| now.duration_since(*finished) < Duration::from_secs(15));
+        if entries.len() < 10 {
+            entries.push((now, transport));
+        }
+    }
+
+    fn take(&self) -> Option<Transport> {
+        let now = Instant::now();
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|(finished, _)| now.duration_since(*finished) < Duration::from_secs(15));
+        entries.pop().map(|(_, transport)| transport)
+    }
+}
+
+pub(crate) struct Association {
+    stream: Stream,
+}
+
+impl Version {
+    fn mode(&self) -> Mode {
+        match self {
+            Self::V1 => Mode::LegacyChaCha20,
+            Self::V2 | Self::V3 => Mode::LegacyAes128,
+            Self::V4 => Mode::V4,
+            Self::V6 => Mode::V6,
+            Self::V6Unshaped => Mode::V6Unshaped,
+            Self::V6Raw => Mode::V6Raw,
+        }
+    }
+}
+
+impl Stream {
+    pub async fn connect(
+        dial: impl Future<Output = io::Result<TcpStream>>,
+        psk: Bytes,
+        version: &Version,
+        target: &Target,
+        pool: Option<Arc<Pool>>,
+    ) -> io::Result<(Self, IpAddr)> {
+        let host = target.host.as_bytes();
+        let length = u8::try_from(host.len())
+            .ok()
+            .filter(|length| *length != 0)
+            .ok_or_else(|| invalid("invalid Snell target host"))?;
+        let mut header = Vec::with_capacity(host.len() + 6);
+        header.extend_from_slice(&[1, if pool.is_some() { 5 } else { 1 }, 0, length]);
+        header.extend_from_slice(host);
+        header.extend_from_slice(&target.port.to_be_bytes());
+        let transport = match pool.as_ref().and_then(|pool| pool.take()) {
+            Some(transport) => transport,
+            None => Box::new(Framed::new(dial.await?, Codec::new(version.mode(), psk))),
+        };
+        let remote = transport.get_ref().peer_addr()?.ip().to_canonical();
+        let mut stream = Self::new(transport, pool);
+        stream.write_all(&header).await?;
+        stream.flush().await?;
+        Ok((stream, remote))
+    }
+
+    pub async fn associate(
+        socket: TcpStream,
+        psk: Bytes,
+        version: &Version,
+    ) -> io::Result<Association> {
+        let transport = Box::new(Framed::new(socket, Codec::new(version.mode(), psk)));
+        let mut stream = Self::new(transport, None);
+        stream.write_all(&[1, 6, 0]).await?;
+        stream.flush().await?;
+        stream.read_reply().await?;
+        Ok(Association { stream })
+    }
+
+    fn new(framed: Transport, pool: Option<Arc<Pool>>) -> Self {
+        Self {
+            framed: Some(framed),
+            remaining: Bytes::new(),
+            ended: false,
+            response_pending: true,
+            pool,
+            sent_end: false,
+            flushed_end: false,
+        }
+    }
+
+    fn transport(&mut self) -> &mut Framed<TcpStream, Codec> {
+        self.framed.as_mut().unwrap()
+    }
+
+    async fn read_reply(&mut self) -> io::Result<()> {
+        while self.response_pending {
+            let frame = self
+                .transport()
+                .next()
+                .await
+                .transpose()?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            self.remaining = frame;
+            self.check_response()?;
+        }
+        Ok(())
+    }
+
+    fn check_response(&mut self) -> io::Result<()> {
+        if !self.response_pending || self.remaining.is_empty() {
+            return Ok(());
+        }
+        self.response_pending = false;
+        let command = self.remaining[0];
+        self.remaining.advance(1);
+        match command {
+            0 => Ok(()),
+            2 => Err(io::Error::other("Snell server rejected the request")),
+            _ => Err(invalid("invalid Snell response command")),
+        }
+    }
+
+    async fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.transport().send(frame).await
+    }
+
+    async fn receive_frame(&mut self) -> io::Result<Bytes> {
+        if !self.remaining.is_empty() {
+            return Ok(std::mem::take(&mut self.remaining));
+        }
+        self.transport()
+            .next()
+            .await
+            .transpose()?
+            .ok_or(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.ended
+            && self.flushed_end
+            && let Some(pool) = &self.pool
+            && let Some(transport) = self.framed.take()
+        {
+            pool.put(transport);
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        if output.remaining() == 0 || stream.ended {
+            return Poll::Ready(Ok(()));
+        }
+        while stream.remaining.is_empty() {
+            match ready!(Pin::new(stream.transport()).poll_next(context)) {
+                None => return Poll::Ready(Ok(())),
+                Some(Err(error)) => return Poll::Ready(Err(error)),
+                Some(Ok(frame)) if frame.is_empty() => {
+                    stream.ended = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Some(Ok(frame)) => stream.remaining = frame,
+            }
+            stream.check_response()?;
+        }
+        let count = stream.remaining.len().min(output.remaining());
+        output.put_slice(&stream.remaining[..count]);
+        stream.remaining.advance(count);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let stream = self.get_mut();
+        if stream.sent_end {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let transport = stream.transport();
+        ready!(Sink::<&[u8]>::poll_ready(
+            Pin::new(&mut *transport),
+            context
+        ))?;
+        let length = input
+            .len()
+            .min(transport.codec_mut().stream_limit(Instant::now()));
+        Sink::<&[u8]>::start_send(Pin::new(transport), &input[..length])?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Sink::<&[u8]>::poll_flush(Pin::new(self.get_mut().transport()), context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        let reusable = stream.pool.is_some();
+        if reusable && !stream.sent_end {
+            let transport = stream.transport();
+            ready!(Sink::<&[u8]>::poll_ready(
+                Pin::new(&mut *transport),
+                context
+            ))?;
+            Sink::<&[u8]>::start_send(Pin::new(transport), &[])?;
+            stream.sent_end = true;
+        }
+        ready!(Sink::<&[u8]>::poll_flush(
+            Pin::new(stream.transport()),
+            context
+        ))?;
+        if reusable {
+            stream.flushed_end = true;
+            Poll::Ready(Ok(()))
+        } else {
+            Pin::new(stream.transport().get_mut()).poll_shutdown(context)
+        }
+    }
+}
+
+impl Association {
+    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(payload.len() + 21);
+        frame.extend_from_slice(&[1, 0]);
+        match address.ip() {
+            IpAddr::V4(ip) => {
+                frame.push(4);
+                frame.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                frame.push(6);
+                frame.extend_from_slice(&ip.octets());
+            }
+        }
+        frame.extend_from_slice(&address.port().to_be_bytes());
+        frame.extend_from_slice(payload);
+        if frame.len() > PACKET_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Snell UDP packet too large",
+            ));
+        }
+        self.stream.send_frame(&frame).await
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        let frame = self.stream.receive_frame().await?;
+        let (address, offset) = match frame.first() {
+            Some(4) if frame.len() >= 7 => (
+                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&frame[1..5]).unwrap())),
+                5,
+            ),
+            Some(6) if frame.len() >= 19 => (
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&frame[1..17]).unwrap()))
+                    .to_canonical(),
+                17,
+            ),
+            _ => return Err(invalid("invalid Snell UDP response")),
+        };
+        let port = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
+        Ok((SocketAddr::new(address, port), frame[offset + 2..].to_vec()))
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

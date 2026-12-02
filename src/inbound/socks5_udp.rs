@@ -119,14 +119,16 @@ enum Destination {
     HostsLookup(String),
 }
 
-enum V2rayAssociation {
+enum FramedAssociation {
+    Snell(Box<crate::tunnel::snell::Association>),
     Vless(VlessAssociation),
     Vmess(Box<VmessAssociation>),
 }
 
-impl V2rayAssociation {
+impl FramedAssociation {
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
+            Self::Snell(association) => association.send(address, payload).await,
             Self::Vless(association) => association.send(address, payload).await,
             Self::Vmess(association) => association.send(address, payload).await,
         }
@@ -134,6 +136,7 @@ impl V2rayAssociation {
 
     async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         match self {
+            Self::Snell(association) => association.receive().await,
             Self::Vless(association) => association.receive().await,
             Self::Vmess(association) => association.receive().await,
         }
@@ -303,8 +306,8 @@ async fn receive_shadowsocks(
     }
 }
 
-async fn receive_v2ray(
-    association: Option<&mut V2rayAssociation>,
+async fn receive_framed(
+    association: Option<&mut FramedAssociation>,
 ) -> io::Result<(SocketAddr, Vec<u8>)> {
     match association {
         Some(association) => association.receive().await,
@@ -395,7 +398,7 @@ pub(super) async fn run_session(
     let mut association: Option<Socks5Association> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
-    let mut v2ray = None;
+    let mut framed = None;
     let mut anytls: Option<AnyTlsAssociation> = None;
     let mut quic = None;
     let mut first = true;
@@ -431,6 +434,7 @@ pub(super) async fn run_session(
                         matches!(proxy.as_ref(), Entry::Http(_))
                             || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)
                             || matches!(proxy.as_ref(), Entry::Shadowsocks(proxy) if !proxy.udp)
+                            || matches!(proxy.as_ref(), Entry::Snell(proxy) if !proxy.udp)
                             || matches!(proxy.as_ref(), Entry::Vless(proxy) if !proxy.udp)
                             || matches!(proxy.as_ref(), Entry::Vmess(proxy) if !proxy.udp)
                             || matches!(proxy.as_ref(), Entry::AnyTls(proxy) if !proxy.udp)) {
@@ -455,7 +459,7 @@ pub(super) async fn run_session(
                     }
                 }
                 let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
-                    (cached, &association, &trojan, &shadowsocks, &v2ray, &anytls, &quic)
+                    (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &quic)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
@@ -538,20 +542,21 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.as_ref(), Entry::Vless(_) | Entry::Vmess(_))
+                    && matches!(entry.as_ref(), Entry::Snell(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
                         let stream = dial_endpoint(entry.server(), config, resolver).await?;
                         match entry.as_ref() {
-                            Entry::Vless(proxy) => proxy.associate(stream, address).await.map(V2rayAssociation::Vless),
-                            Entry::Vmess(proxy) => proxy.associate(stream, address).await.map(Box::new).map(V2rayAssociation::Vmess),
+                            Entry::Snell(proxy) => Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell),
+                            Entry::Vless(proxy) => proxy.associate(stream, address).await.map(FramedAssociation::Vless),
+                            Entry::Vmess(proxy) => proxy.associate(stream, address).await.map(Box::new).map(FramedAssociation::Vmess),
                             _ => unreachable!(),
                         }
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };
-                    v2ray = Some(opened);
+                    framed = Some(opened);
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
@@ -593,7 +598,7 @@ pub(super) async fn run_session(
                     if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
-                } else if let Some(association) = &mut v2ray {
+                } else if let Some(association) = &mut framed {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
                         _ = cancelled(&mut guard) => break,
@@ -603,7 +608,7 @@ pub(super) async fn run_session(
                         Ok(Ok(())) => {}
                         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
                             if first {
-                                v2ray = None;
+                                framed = None;
                             }
                             continue;
                         }
@@ -715,7 +720,7 @@ pub(super) async fn run_session(
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
-            result = receive_v2ray(v2ray.as_mut()) => {
+            result = receive_framed(framed.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;

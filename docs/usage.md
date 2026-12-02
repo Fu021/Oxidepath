@@ -216,6 +216,23 @@ AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密�
 
 `udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。AEAD-2022 的 AES-CCM 和插件待实现。
 
+## 配置 Snell 出站
+
+```yaml
+proxies:
+  - name: snell-relay
+    type: snell
+    server: proxy.example
+    port: 443
+    psk: replace-with-server-psk
+    version: 6
+    udp: true
+rules:
+  - MATCH,snell-relay
+```
+
+`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。`obfs-opts` 插件待实现。
+
 ## 配置 AnyTLS 出站
 
 ```yaml

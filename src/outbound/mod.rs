@@ -8,6 +8,7 @@ mod load_balance;
 mod provider;
 mod shadowsocks;
 mod shadowsocks2022;
+mod snell;
 mod socks5;
 mod tls;
 mod trojan;
@@ -46,6 +47,7 @@ use hysteria2::{Hysteria2, Hysteria2Options};
 pub(crate) use provider::{ProxyProvider, RawProvider};
 use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
+use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::material as tls_material;
@@ -83,6 +85,7 @@ pub(crate) enum RawOutbound {
     Tuic(TuicOptions),
     #[serde(rename = "ss")]
     Shadowsocks(ShadowsocksOptions),
+    Snell(SnellOptions),
     Vless(VlessOptions),
     Vmess(VmessOptions),
 }
@@ -95,6 +98,7 @@ pub(crate) enum Entry {
     Trojan(Trojan),
     Tuic(Tuic),
     Shadowsocks(Shadowsocks),
+    Snell(Snell),
     Vless(Vless),
     Vmess(Box<Vmess>),
 }
@@ -109,6 +113,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.name,
             Self::Tuic(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
+            Self::Snell(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
         }
@@ -123,6 +128,7 @@ impl Entry {
             Self::Trojan(_) => "Trojan",
             Self::Tuic(_) => "Tuic",
             Self::Shadowsocks(_) => "Shadowsocks",
+            Self::Snell(_) => "Snell",
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
         }
@@ -136,6 +142,7 @@ impl Entry {
             Self::Hysteria2(_) | Self::Tuic(_) => true,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
+            Self::Snell(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
         }
@@ -150,6 +157,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.server,
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
+            Self::Snell(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
         }
@@ -164,6 +172,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.id,
             Self::Tuic(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
+            Self::Snell(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
         }
@@ -178,6 +187,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.health,
             Self::Tuic(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
+            Self::Snell(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
         }
@@ -192,6 +202,7 @@ impl Entry {
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawOutbound::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
             RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),
+            RawOutbound::Snell(options) => Self::Snell(Snell::new(options)?),
             RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawOutbound::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
         })

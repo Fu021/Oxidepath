@@ -3,6 +3,7 @@ pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
 pub(crate) mod quic;
+pub(crate) mod snell;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod tuic;
@@ -81,7 +82,8 @@ pub(crate) struct Route {
 }
 
 type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<quic::Stream>>;
-type FramedStream = Either<Box<VlessStream>, Either<Box<VmessStream>, TrojanTransport>>;
+type FramedStream =
+    Either<Box<VlessStream>, Either<Box<VmessStream>, Either<TrojanTransport, Box<snell::Stream>>>>;
 
 pub(crate) type TcpTunnel = Either<
     Stream,
@@ -107,6 +109,15 @@ pub(crate) async fn dial_policy(
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
+            if let Entry::Snell(proxy) = proxy.as_ref() {
+                let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
+                return Ok((
+                    Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
+                        Either::Right(Either::Right(Box::new(stream))),
+                    ))))),
+                    remote,
+                ));
+            }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) = proxy.connect(target, config, resolver).await?;
@@ -144,7 +155,7 @@ pub(crate) async fn dial_policy(
             Entry::Trojan(proxy) => match proxy.connect(stream, target).await? {
                 Either::Left(stream) => Either::Left(stream),
                 Either::Right(stream) => Either::Right(Either::Right(Either::Right(Either::Left(
-                    Either::Right(Either::Right(stream)),
+                    Either::Right(Either::Right(Either::Left(stream))),
                 )))),
             },
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
@@ -156,7 +167,9 @@ pub(crate) async fn dial_policy(
             Entry::Vmess(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
                 Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?))),
             )))),
-            Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Tuic(_) => unreachable!(),
+            Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Snell(_) | Entry::Tuic(_) => {
+                unreachable!()
+            }
         },
         _ => Either::Left(Either::Left(stream)),
     };

@@ -59,6 +59,7 @@ from rule_provider_cases import exercise_rule_providers
 from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
+from snell_cases import exercise_snell
 from udp_cases import exercise_udp
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
@@ -600,6 +601,7 @@ def exercise(binary, mrs, reference):
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))

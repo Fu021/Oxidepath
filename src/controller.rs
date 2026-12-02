@@ -167,7 +167,7 @@ impl Proxies {
                     view["uot"] = true.into();
                     view["xudp"] = proxy.xudp().into();
                 }
-                Entry::AnyTls(_) => view["uot"] = true.into(),
+                Entry::AnyTls(_) | Entry::Snell(_) => view["uot"] = true.into(),
                 Entry::Shadowsocks(proxy) if proxy.uot.is_some() => view["uot"] = true.into(),
                 _ => {}
             }
