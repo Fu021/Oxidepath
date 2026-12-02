@@ -99,6 +99,8 @@ rules:
 
 `certificate` 和 `private-key` 支持配置目录内的路径或内联 PEM。需要在回环测试中使用明文 TCP 时，去掉两项证书配置并设置 `allow-insecure: true`。部署时为每个用户配置自己的 UUID。
 
+要启用双向 TLS，可设置 `client-auth-type: require-and-verify`，并用 `client-auth-cert` 指定签发客户端证书的 CA。该字段支持配置目录内的路径或内联 PEM。只设置 `client-auth-cert` 时，监听器也会要求并验证客户端证书。`verify-if-given` 允许客户端省略证书，提交证书时会验证信任链。`request` 则请求客户端证书，`require-any` 要求客户端提交证书，这两种模式均跳过信任链校验。VLESS 连接仍使用配置中的 UUID 认证用户。
+
 在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。
 
 VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux、Vision 和 Reality 入站仍待实现。

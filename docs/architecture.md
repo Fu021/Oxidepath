@@ -20,6 +20,7 @@ Oxidepath/
 │   │   ├── named.rs             命名监听器配置、端口与认证
 │   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
 │   │   ├── socks5_udp.rs        SOCKS5 UDP 封装与共享数据报会话中继
+│   │   ├── tls.rs               入站 TLS 和客户端证书验证
 │   │   ├── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
 │   │   ├── vless_udp.rs         VLESS 固定目标 UDP、XUDP 和 packetaddr 入站分帧
 │   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
@@ -81,6 +82,7 @@ Oxidepath/
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
+│   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分

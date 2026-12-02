@@ -7,7 +7,7 @@ use std::{
 
 use serde::Deserialize;
 
-use super::{Binding, Protocol, access::Credentials, vless};
+use super::{Binding, Protocol, access::Credentials, tls, vless};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +55,8 @@ pub(crate) struct RawListener {
     allow_insecure: Option<bool>,
     certificate: Option<String>,
     private_key: Option<String>,
+    client_auth_type: Option<String>,
+    client_auth_cert: Option<String>,
     ws_path: Option<String>,
     #[serde(default)]
     proxy: String,
@@ -126,8 +128,12 @@ impl NamedListener {
             let server = vless::Server::new(
                 users,
                 directory,
-                raw.certificate.as_deref().unwrap_or_default(),
-                raw.private_key.as_deref().unwrap_or_default(),
+                tls::Options {
+                    certificate: raw.certificate.as_deref().unwrap_or_default(),
+                    private_key: raw.private_key.as_deref().unwrap_or_default(),
+                    client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
+                    client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
+                },
                 raw.allow_insecure.unwrap_or_default(),
                 raw.ws_path.unwrap_or_default(),
             )
@@ -137,6 +143,8 @@ impl NamedListener {
             if raw.allow_insecure.is_some()
                 || raw.certificate.is_some()
                 || raw.private_key.is_some()
+                || raw.client_auth_type.is_some()
+                || raw.client_auth_cert.is_some()
                 || raw.ws_path.is_some()
             {
                 return Err("listener TLS options require a VLESS listener".into());

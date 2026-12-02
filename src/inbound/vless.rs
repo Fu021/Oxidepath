@@ -13,18 +13,10 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        crypto::aws_lc_rs::default_provider,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    },
-};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
 
 use crate::{
-    outbound::tls_material,
     runtime::Snapshot,
     tunnel::{
         Target,
@@ -33,7 +25,7 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, vless_udp, websocket};
+use super::{HANDSHAKE_TIMEOUT, Peer, tls, vless_udp, websocket};
 
 pub(super) struct Server {
     users: HashMap<[u8; 16], String>,
@@ -45,39 +37,22 @@ impl Server {
     pub fn new(
         users: Vec<(String, String)>,
         directory: &Path,
-        certificate: &str,
-        private_key: &str,
+        tls_options: tls::Options<'_>,
         allow_insecure: bool,
         websocket_path: String,
     ) -> io::Result<Self> {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("VLESS ws-path must start with a slash"));
         }
-        let tls = match (certificate, private_key) {
-            ("", "") if allow_insecure => None,
-            ("", "") => return Err(invalid("VLESS listener requires TLS or allow-insecure")),
-            ("", _) | (_, "") => {
-                return Err(invalid("VLESS TLS requires certificate and private-key"));
-            }
-            (certificate, private_key) => {
-                let certificate = tls_material(directory, certificate)?;
-                let chain = CertificateDer::pem_slice_iter(&certificate)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(io::Error::other)?;
-                let private_key = tls_material(directory, private_key)?;
-                let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(io::Error::other)?;
-                let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-                    .with_safe_default_protocol_versions()
-                    .map_err(io::Error::other)?
-                    .with_no_client_auth()
-                    .with_single_cert(chain, key)
-                    .map_err(io::Error::other)?;
-                if !websocket_path.is_empty() {
-                    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-                }
-                Some(TlsAcceptor::from(Arc::new(config)))
-            }
+        let alpn = if websocket_path.is_empty() {
+            Vec::new()
+        } else {
+            vec![b"http/1.1".to_vec()]
         };
+        let tls = tls_options.acceptor(directory, alpn)?;
+        if tls.is_none() && !allow_insecure {
+            return Err(invalid("VLESS listener requires TLS or allow-insecure"));
+        }
         let users = users
             .into_iter()
             .map(|(uuid, name)| (parse_uuid(&uuid), name))
