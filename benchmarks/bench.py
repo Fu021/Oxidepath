@@ -32,7 +32,7 @@ import bench_vless
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
-from run import LOOPBACK, TIMEOUT, install_reference, running_process, socks_address, socks_request
+from run import LOOPBACK, TIMEOUT, http_connect, install_reference, running_process, socks_address, socks_request
 from bench_anytls import NAME, PADDING, REUSE_RATE, SESSION_OPTIONS, anytls_server, client_config, upstream_sockets
 
 
@@ -137,20 +137,27 @@ def origin(server_type, handler, tls=None):
 
 
 @contextmanager
-def tcp_client(proxy, target, source_address=None, tls=None):
+def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5"):
     with ExitStack() as stack:
         client = stack.enter_context(socket.create_connection(
             (LOOPBACK, proxy or target), timeout=TIMEOUT, source_address=source_address,
         ))
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        stream = stack.enter_context(client.makefile("rb"))
         if proxy is not None:
-            with client.makefile("rb") as stream:
+            if inbound == "http-connect":
+                reply = http_connect(client, stream, LOOPBACK, target, "1.1", payload=b"")
+                if not reply or reply[0].split()[1:2] != ["200"]:
+                    raise OSError(f"HTTP CONNECT failed: {reply}")
+            else:
                 reply = socks_request(client, stream, 1, LOOPBACK, target)
                 if reply.get("header") != "05000001":
                     raise OSError(f"SOCKS5 CONNECT failed: {reply}")
         if tls:
+            stream.close()
             client = stack.enter_context(tls.wrap_socket(client, server_hostname=bench_vless.SERVER_NAME))
-        yield client, stack.enter_context(client.makefile("rb"))
+            stream = stack.enter_context(client.makefile("rb"))
+        yield client, stream
 
 
 def tcp_streams(proxy, target, seconds, streams, tls=None, upload=False):
@@ -219,7 +226,7 @@ def tcp_latency(proxy, target, requests, tls=None):
     return {"completed": len(samples), "requested": requests, "rtt_ms": percentiles(samples)}
 
 
-def tcp_transfers(proxy, target, payload_size, requests):
+def tcp_transfers(proxy, target, payload_size, requests, inbound="socks5"):
     chunk = BLOCK[:min(payload_size, len(BLOCK))]
     received = bytearray(len(chunk))
 
@@ -233,18 +240,23 @@ def tcp_transfers(proxy, target, payload_size, requests):
                 raise OSError("incomplete or invalid TCP echo")
 
     elapsed = 0.0
+    timings = {}
     if payload_size == 4096:
-        with tcp_client(proxy, target) as (client, stream):
+        with tcp_client(proxy, target, inbound=inbound) as (client, stream):
             client.sendall(b"E")
+            samples = []
             started = time.monotonic()
             for _ in range(requests):
+                before = time.monotonic()
                 send(client)
                 receive(stream)
+                samples.append((time.monotonic() - before) * 1e3)
             elapsed = time.monotonic() - started
+            timings["rtt_ms"] = percentiles(samples)
     else:
         with ThreadPoolExecutor(max_workers=1) as pool:
             for _ in range(requests):
-                with tcp_client(proxy, target) as (client, stream):
+                with tcp_client(proxy, target, inbound=inbound) as (client, stream):
                     client.sendall(b"E")
                     started = time.monotonic()
                     sender = pool.submit(send, client)
@@ -253,7 +265,7 @@ def tcp_transfers(proxy, target, payload_size, requests):
                     elapsed += time.monotonic() - started
     total = payload_size * requests
     return {"seconds": elapsed, "received_bytes": total, "completed": requests,
-            "goodput_mbps": total * 8 / elapsed / 1e6}
+            "goodput_mbps": total * 8 / elapsed / 1e6, **timings}
 
 
 def tcp_connections(proxy, target, seconds, workers, tls=None):
@@ -376,6 +388,7 @@ def udp_client(proxy, target):
 
 def udp_echo(client, header, seconds, rate, payload_size):
     padding = b"\xa5" * (payload_size - 8)
+    datagram = bytearray(header + b"\0" * 8 + padding)
     scheduled = max(1, round(seconds * rate))
     attempts = sent = send_errors = timely = invalid_replies = 0
     pending = {}
@@ -392,8 +405,9 @@ def udp_echo(client, header, seconds, rate, payload_size):
             while sequence < due and (timestamp := time.monotonic()) < deadline:
                 attempts += 1
                 packet_id = first_sequence + sequence
+                struct.pack_into("!Q", datagram, len(header), packet_id)
                 try:
-                    client.send(header + struct.pack("!Q", packet_id) + padding)
+                    client.send(datagram)
                 except OSError:
                     send_errors += 1
                 else:
@@ -597,8 +611,10 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             result["load"] = measure(process, dns_measurement)
         elif scenario in TCP_TRANSFERS:
             payload, requests = TCP_TRANSFERS[scenario]
-            tcp_transfers(proxy, target, payload, requests)
-            result["load"] = measure(process, lambda: tcp_transfers(proxy, target, payload, requests))
+            tcp_transfers(proxy, target, payload, requests, args.tcp_inbound)
+            result["load"] = measure(
+                process, lambda: tcp_transfers(proxy, target, payload, requests, args.tcp_inbound),
+            )
         elif scenario == "tcp-active":
             with held_connections(proxy, target, args.active_connections):
                 tcp_snapshots(controller, args.warmup, args.active_connections)
@@ -761,7 +777,7 @@ def main():
     parser = argparse.ArgumentParser(description="Compare loopback proxy performance against the locked reference.")
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
     parser.add_argument("--baseline", type=Path, help="optional unchanged Oxidepath release for interleaved comparison")
-    parser.add_argument("--meow", type=Path, help="optional meow-rs release for encrypted suites")
+    parser.add_argument("--meow", type=Path, help="optional meow-rs release")
     parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
                         help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
@@ -776,6 +792,8 @@ def main():
                                  "vision-short", "classic-short"),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
+    parser.add_argument("--tcp-inbound", choices=("socks5", "http-connect"), default="socks5",
+                        help="inbound protocol for fixed-size TCP transfer workloads")
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
@@ -791,8 +809,12 @@ def main():
     args.udp_rate = list(dict.fromkeys(args.udp_rate or [10_000]))
     args.anytls_udp_rate = list(dict.fromkeys(args.anytls_udp_rate or [1_000, 5_000, 10_000]))
     sizes = dict.fromkeys(args.anytls_relay_size or ())
-    if (args.suite == "direct" and args.meow) or (args.suite != "anytls" and sizes):
-        parser.error("--meow requires an encrypted suite and --anytls-relay-size requires AnyTLS")
+    if args.suite != "anytls" and sizes:
+        parser.error("--anytls-relay-size requires the AnyTLS suite")
+    if args.tcp_inbound == "http-connect" and (
+        not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
+    ):
+        parser.error("HTTP CONNECT requires explicitly selected fixed-size TCP workloads")
     if bool(args.classic_profile) != (args.suite == "classic"):
         parser.error("--classic-profile is required for the classic suite")
     suite_prefixes = ("anytls-", "hysteria2-", "vision-", "classic-")
@@ -848,7 +870,8 @@ def main():
             },
             "parameters": {
                 "rounds": args.rounds, "seconds": args.seconds, "warmup": args.warmup,
-                "tcp_streams": args.tcp_streams, "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
+                "tcp_streams": args.tcp_streams, "tcp_inbound": args.tcp_inbound,
+                "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
                 "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,
                 "active_connections": args.active_connections, "snapshot_interval_seconds": SNAPSHOT_INTERVAL,
                 "dns_timeout_seconds": QUERY_TIMEOUT, "dns_origin_ttl_seconds": CACHE_TTL,

@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct]
         default: full
 
 permissions:
@@ -211,6 +211,26 @@ jobs:
                 > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
             done
           fi
+          exit "$status"
+      - name: Interleave direct UDP and short TCP echo
+        if: env.PROFILE == 'direct'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going
+          )
+          for rate in 30000 40000; do
+            python3 benchmarks/bench.py --suite direct --scenario udp "${shared[@]}" \
+              --udp-rate "$rate" --seconds 4 \
+              > "$RUNNER_TEMP/anytls-results/direct-udp-$rate.json" || status=$?
+          done
+          for inbound in socks5 http-connect; do
+            python3 benchmarks/bench.py --suite direct --scenario tcp-4k "${shared[@]}" \
+              --tcp-inbound "$inbound" \
+              > "$RUNNER_TEMP/anytls-results/direct-tcp-4k-$inbound.json" || status=$?
+          done
           exit "$status"
       - name: Save raw rounds and build revisions
         if: always()

@@ -26,6 +26,8 @@ TITLES = {
     "classic-upload": "持续上传",
     "classic-short": "短连接",
     "classic-udp": "UDP 回显",
+    "udp": "SOCKS5 直连 UDP 回显",
+    "tcp-4k": "直连 4 KiB 顺序回显",
 }
 PROFILES = {
     "trojan": "Trojan TLS",
@@ -42,6 +44,7 @@ TCP = (
     ("短回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
 UPLOAD = (("上传吞吐", *TCP[0][1:]), *TCP[1:])
+ECHO = (("回显吞吐", "goodput_mbps", "Mbit/s", 1, True), TCP[2], TCP[4], TCP[5])
 UDP = (
     ("实际发包率", "offered_mbps", "包/秒", None, True),
     ("丢包率", "loss_pct", "%", 1, False),
@@ -116,6 +119,17 @@ def load_batch(directory, expected):
                     })
             core = [number for number, cell in sorted(cells.items()) if set(BINARIES) <= cell.keys()]
             full = [number for number in core if "meow" in cells[number]]
+            unmatched_rate = {}
+            if filename.startswith("direct-udp-"):
+                target_rate = int(filename.rsplit("-", 1)[1])
+                seconds = report["parameters"]["seconds"]
+                for number in core:
+                    involved = NAMES if number in full else BINARIES
+                    rates = {name: cells[number][name]["load"]["sent"] / seconds for name in involved}
+                    if min(rates.values()) < 0.95 * target_rate or max(rates.values()) - min(rates.values()) > 0.02 * target_rate:
+                        unmatched_rate[number] = rates
+                core = [number for number in core if number not in unmatched_rate]
+                full = [number for number in full if number not in unmatched_rate]
             probe = report.get("vision", {}).get("direct_probe")
             if filename in {"vision-tls13", "vision-short"} and probe:
                 probe_matches = {
@@ -133,6 +147,7 @@ def load_batch(directory, expected):
                 "invalid_measurements": issues, "failure": report.get("failure"),
                 "trial_failures": report.get("trial_failures", []),
                 "vision_direct_probe": probe,
+                "unmatched_offered_rate_pps": unmatched_rate,
                 "retried_warmups": [
                     {key: run[key] for key in ("round", "binary", "failed_warmup")}
                     for run in report["runs"] if "failed_warmup" in run
@@ -159,12 +174,16 @@ def draw(directory, filename, batch, font):
     if first.get("classic"):
         title = f"{PROFILES[first['classic']['profile']]} {title}"
     panels = TCP
-    if workload in {"hysteria2-udp", "classic-udp"}:
+    if workload in {"udp", "hysteria2-udp", "classic-udp"}:
         panels = UDP
         title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
     elif workload in {"vision-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"
+    elif workload == "tcp-4k":
+        panels = ECHO
+        inbound = "HTTP CONNECT" if first["parameters"]["tcp_inbound"] == "http-connect" else "SOCKS5"
+        title += f" · {inbound}"
     else:
         title += f" · {stream_count} 流"
         if workload in {"anytls-upload", "classic-upload"}:

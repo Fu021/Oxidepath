@@ -248,14 +248,14 @@ def running_proxy(binary, rules, listener, extra=""):
         yield port
 
 
-def http_connect(client, stream, host, target, http_version):
+def http_connect(client, stream, host, target, http_version, *, payload=PAYLOAD):
     address = f"[{host}]" if ":" in host else host
     authority = f"{address}:{target}"
     request = (
         f"CONNECT {authority} HTTP/{http_version}\r\nHost: {authority}\r\n\r\n"
         .encode("ascii")
     )
-    client.sendall(request + PAYLOAD)
+    client.sendall(request + payload)
     headers = []
     while (line := stream.readline()) not in (b"", b"\r\n"):
         headers.append(line.decode("ascii").rstrip("\r\n"))
