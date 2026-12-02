@@ -550,6 +550,10 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         pin = fingerprint if meow else None
         config = (bench_classic.client_config(proxy, upstream_port, args.classic_profile)
                   if args.suite == "classic" else make_config(proxy, upstream_port, pin))
+        if args.debug_client_logs:
+            diagnostic_config = json.loads(config)
+            diagnostic_config["log-level"] = "debug"
+            config = json.dumps(diagnostic_config)
         environment = {"SSL_CERT_FILE": str(authority)} if authority else {}
         if relay_size is not None:
             environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
@@ -820,6 +824,8 @@ def main():
     parser.add_argument("--tcp-inbound", choices=("socks5", "http-connect"), default="socks5",
                         help="inbound protocol for fixed-size TCP transfer workloads")
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
+    parser.add_argument("--debug-client-logs", action="store_true",
+                        help="enable diagnostic client logs; do not compare throughput")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
@@ -837,6 +843,8 @@ def main():
     sizes = dict.fromkeys(args.anytls_relay_size or ())
     if args.suite != "anytls" and sizes:
         parser.error("--anytls-relay-size requires the AnyTLS suite")
+    if args.debug_client_logs and args.suite != "anytls":
+        parser.error("--debug-client-logs requires the AnyTLS suite")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -898,6 +906,7 @@ def main():
             },
             "parameters": {
                 "rounds": args.rounds, "seconds": args.seconds, "warmup": args.warmup,
+                "debug_client_logs": args.debug_client_logs,
                 "tcp_streams": args.tcp_streams, "tcp_inbound": args.tcp_inbound,
                 "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
                 "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,

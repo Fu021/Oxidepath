@@ -103,6 +103,14 @@ def load_batch(directory, expected):
                 checks[filename] = {"error": "missing or empty report"}
                 continue
             report = json.loads(path.read_text())
+            if report["parameters"].get("debug_client_logs"):
+                checks[filename] = {
+                    "diagnostic_only": True,
+                    "reason": "client debug logging changes benchmark cost",
+                    "failure": report.get("failure"),
+                    "trial_failures": report.get("trial_failures", []),
+                }
+                continue
             architecture = report["environment"]["architecture"]
             lock = report["reference"]
             binaries = report["binaries"]
