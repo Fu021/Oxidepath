@@ -8,7 +8,7 @@ use std::{
 use serde::Deserialize;
 use tokio_rustls::TlsAcceptor;
 
-use super::{Binding, Protocol, access::Credentials, tls, vless};
+use super::{Binding, Protocol, access::Credentials, tls, trojan, vless};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,6 +16,7 @@ enum Kind {
     Http,
     Socks,
     Mixed,
+    Trojan,
     Vless,
 }
 
@@ -30,7 +31,7 @@ enum Ports {
 #[serde(untagged, deny_unknown_fields)]
 enum User {
     Password {
-        username: String,
+        username: Option<String>,
         password: String,
     },
     Vless {
@@ -65,10 +66,15 @@ pub(crate) struct RawListener {
     rule: String,
 }
 
+pub(super) enum Server {
+    Trojan(trojan::Server),
+    Vless(vless::Server),
+}
+
 pub(crate) struct NamedListener {
     pub name: Arc<str>,
     pub users: Option<Credentials>,
-    pub(super) vless: Option<vless::Server>,
+    pub(super) server: Option<Server>,
     pub(super) tls: Option<TlsAcceptor>,
     pub proxy: String,
     pub rule: String,
@@ -110,6 +116,7 @@ impl NamedListener {
             Kind::Http => Protocol::HttpConnect,
             Kind::Socks => Protocol::Socks5,
             Kind::Mixed => Protocol::Mixed,
+            Kind::Trojan => Protocol::Trojan,
             Kind::Vless => Protocol::Vless,
         };
         let tls_options = tls::Options {
@@ -118,7 +125,7 @@ impl NamedListener {
             client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
         };
-        let (users, vless, tls) = if protocol == Protocol::Vless {
+        let (users, server, tls) = if protocol == Protocol::Vless {
             let users = raw
                 .users
                 .unwrap_or_default()
@@ -141,7 +148,30 @@ impl NamedListener {
                 raw.ws_path.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
-            (None, Some(server), None)
+            (None, Some(Server::Vless(server)), None)
+        } else if protocol == Protocol::Trojan {
+            if raw.ws_path.is_some_and(|path| !path.is_empty()) {
+                return Err("Trojan ws-path is not yet supported".into());
+            }
+            let users = raw
+                .users
+                .unwrap_or_default()
+                .into_iter()
+                .map(|user| match user {
+                    User::Password { username, password } => {
+                        Ok((username.unwrap_or_default(), password))
+                    }
+                    User::Vless { .. } => Err("Trojan listener users require a password"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let server = trojan::Server::new(
+                users,
+                directory,
+                tls_options,
+                raw.allow_insecure.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Trojan(server)), None)
         } else {
             if raw.allow_insecure.is_some() || raw.ws_path.is_some() {
                 return Err("allow-insecure and ws-path require a VLESS listener".into());
@@ -152,7 +182,10 @@ impl NamedListener {
                     users
                         .into_iter()
                         .map(|user| match user {
-                            User::Password { username, password } => Ok((username, password)),
+                            User::Password { username, password } => Ok((
+                                username.ok_or("listener users require a username")?,
+                                password,
+                            )),
                             User::Vless { .. } => {
                                 Err("HTTP and SOCKS listener users require a password")
                             }
@@ -169,7 +202,7 @@ impl NamedListener {
         Ok(Self {
             name: raw.name.into(),
             users,
-            vless,
+            server,
             tls,
             proxy: raw.proxy,
             rule: raw.rule,

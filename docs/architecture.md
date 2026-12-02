@@ -21,6 +21,7 @@ Oxidepath/
 │   │   ├── tcp.rs               HTTP/SOCKS 协议分流以及 SOCKS4/4a、SOCKS5 握手
 │   │   ├── socks5_udp.rs        SOCKS5 UDP 封装与共享数据报会话中继
 │   │   ├── tls.rs               入站 TLS 和客户端证书验证
+│   │   ├── trojan.rs            Trojan 监听、密码校验和 UDP 分帧
 │   │   ├── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
 │   │   ├── vless_udp.rs         VLESS 固定目标 UDP、XUDP 和 packetaddr 入站分帧
 │   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
@@ -81,6 +82,7 @@ Oxidepath/
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
+│   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
@@ -107,6 +109,7 @@ Oxidepath/
 | `listener/http/`、`listener/socks/`、`listener/mixed/` | 接受连接并协商入站协议 | `inbound/` |
 | `listener/inbound/` | 按名称配置监听地址、端口和单独的接入设置 | `inbound/named.rs` |
 | `listener/sing_vless/` | VLESS 入站握手与认证 | `inbound/vless.rs` |
+| `listener/trojan/` | Trojan 入站握手与认证 | `inbound/trojan.rs` |
 | `tunnel/`、`tunnel/statistic/` | 准备目标、执行路由和记录活跃连接 | `tunnel/` |
 | `rules/`、`rules/provider/` | 匹配规则并加载、更新规则集 | `rules/`、`rules/provider/` |
 | `dns/`、`component/resolver/`、`component/fakeip/` | 解析、缓存和地址映射 | `dns/` |

@@ -32,8 +32,8 @@ use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{Stream, connect_origin};
-pub(crate) use trojan::TrojanAssociation;
 use trojan::{Trojan, TrojanOptions};
+pub(crate) use trojan::{TrojanAssociation, UDP_FRAME_LIMIT, password_key as trojan_password_key};
 use vless::{Vless, VlessOptions};
 pub(crate) use vless::{VlessAssociation, VlessStream};
 
@@ -139,7 +139,7 @@ impl Entry {
     }
 }
 
-fn encode_socks_address(target: &Target, header: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn encode_socks_address(target: &Target, header: &mut Vec<u8>) -> io::Result<()> {
     match target.host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
             header.push(1);

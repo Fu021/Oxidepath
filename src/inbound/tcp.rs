@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, sink},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy, sink},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, access::Credentials, http,
-    relay,
+    named::Server, relay,
 };
 
 const MAX_SOCKS4_FIELD: u64 = 256;
@@ -150,6 +150,32 @@ async fn socks5_connect(
         client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(invalid_request("unsupported SOCKS5 command"));
     }
+    let target = read_socks_target(client, address_type).await?;
+    let mut reply = vec![5, 0, 0];
+    match local.ip().to_canonical() {
+        IpAddr::V4(address) => {
+            reply.push(1);
+            reply.extend(address.octets());
+        }
+        IpAddr::V6(address) => {
+            reply.push(4);
+            reply.extend(address.octets());
+        }
+    }
+    reply.extend(local.port().to_be_bytes());
+    client.write_all(&reply).await?;
+    let request = if command == 3 {
+        Request::UdpAssociate
+    } else {
+        Request::Connect(target)
+    };
+    Ok((request, user))
+}
+
+pub(super) async fn read_socks_target(
+    client: &mut (impl AsyncRead + Unpin),
+    address_type: u8,
+) -> io::Result<Target> {
     let host = match address_type {
         1 => {
             let mut address = [0; 4];
@@ -174,25 +200,7 @@ async fn socks5_connect(
         return Err(invalid_request("empty SOCKS5 host"));
     }
 
-    let mut reply = vec![5, 0, 0];
-    match local.ip().to_canonical() {
-        IpAddr::V4(address) => {
-            reply.push(1);
-            reply.extend(address.octets());
-        }
-        IpAddr::V6(address) => {
-            reply.push(4);
-            reply.extend(address.octets());
-        }
-    }
-    reply.extend(local.port().to_be_bytes());
-    client.write_all(&reply).await?;
-    let request = if command == 3 {
-        Request::UdpAssociate
-    } else {
-        Request::Connect(Target { host, port })
-    };
-    Ok((request, user))
+    Ok(Target { host, port })
 }
 
 async fn handle(
@@ -209,8 +217,11 @@ async fn handle(
         listener,
     };
     if let Listener::Named(listener) = &peer.listener {
-        if let Some(server) = &listener.vless {
-            return server.serve(stream, &peer, &snapshot, &manager).await;
+        if let Some(server) = &listener.server {
+            return match server {
+                Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
+                Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
+            };
         }
         if let Some(tls) = &listener.tls {
             let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;

@@ -107,6 +107,26 @@ rules:
 
 VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux、Vision 和 Reality 入站仍待实现。
 
+## 配置 Trojan 入站
+
+```yaml
+listeners:
+  - name: trojan-server
+    type: trojan
+    listen: 127.0.0.1
+    port: 10818
+    users:
+      - username: example
+        password: replace-with-a-strong-password
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-NAME,trojan-server,DIRECT
+  - MATCH,REJECT
+```
+
+Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手。
+
 ## 配置 SOCKS5 出站
 
 ```yaml

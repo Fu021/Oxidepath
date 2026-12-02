@@ -1,5 +1,4 @@
 use std::{
-    fmt::Write,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
@@ -19,8 +18,21 @@ use super::{
     tls::{self, Stream},
 };
 
-const UDP_FRAME_LIMIT: usize = 8192;
+pub(crate) const UDP_FRAME_LIMIT: usize = 8192;
 const MAX_UDP_HEADER: usize = 1 + 16 + 2 + 2 + 2;
+
+pub(crate) fn password_key(password: &str) -> [u8; 56] {
+    let mut key = [0; 56];
+    let hex = b"0123456789abcdef";
+    for (output, byte) in key
+        .chunks_exact_mut(2)
+        .zip(digest(&SHA224, password.as_bytes()).as_ref())
+    {
+        output[0] = hex[usize::from(byte >> 4)];
+        output[1] = hex[usize::from(byte & 0x0f)];
+    }
+    key
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -46,7 +58,7 @@ pub(crate) struct Trojan {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
-    password: String,
+    password: [u8; 56],
     tls: tls::Client,
 }
 
@@ -86,10 +98,6 @@ impl Trojan {
                 alpn: Some(options.alpn.as_deref().unwrap_or(&default_alpn)),
             },
         )?;
-        let mut password = String::with_capacity(56);
-        for byte in digest(&SHA224, options.password.as_bytes()).as_ref() {
-            write!(password, "{byte:02x}").unwrap();
-        }
         Ok(Self {
             id: make_id(),
             health: Default::default(),
@@ -99,7 +107,7 @@ impl Trojan {
                 port: options.port,
             },
             udp: options.udp,
-            password,
+            password: password_key(&options.password),
             tls,
         })
     }
@@ -129,7 +137,7 @@ impl Trojan {
     async fn open(&self, stream: TcpStream, command: u8, target: &Target) -> io::Result<Stream> {
         let mut stream = self.tls.connect(stream).await?;
         let mut header = Vec::with_capacity(96);
-        header.extend_from_slice(self.password.as_bytes());
+        header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");
         header.push(command);
         encode_socks_address(target, &mut header)?;

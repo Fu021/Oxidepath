@@ -28,6 +28,7 @@ pub(crate) mod named;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
 mod tls;
+mod trojan;
 mod vless;
 mod vless_udp;
 mod websocket;
@@ -45,6 +46,7 @@ pub enum Protocol {
     HttpConnect,
     Socks5,
     Mixed,
+    Trojan,
     Vless,
 }
 
@@ -58,6 +60,7 @@ impl Protocol {
             Self::HttpConnect => "DEFAULT-HTTP",
             Self::Socks5 => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
+            Self::Trojan => "DEFAULT-TROJAN",
             Self::Vless => "DEFAULT-VLESS",
         }
     }
@@ -150,7 +153,7 @@ impl Listener {
     }
 
     fn allows(&self, access: &Access, source: IpAddr) -> bool {
-        matches!(self, Self::Named(listener) if listener.vless.is_some())
+        matches!(self, Self::Named(listener) if listener.server.is_some())
             || self.users().is_some()
             || access.lan.allows(source)
     }

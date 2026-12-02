@@ -42,6 +42,7 @@ from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_ou
 from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
 from trojan_cases import exercise_trojan
+from trojan_inbound_cases import exercise_trojan_inbound
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
@@ -571,6 +572,7 @@ def exercise(binary, mrs, reference):
     results.update(exercise_trojan(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
+    results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
