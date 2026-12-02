@@ -1,0 +1,1793 @@
+{
+  "schema_version": 3,
+  "suite": "direct",
+  "started_at": "2026-12-02T18:44:18.462327+00:00",
+  "environment": {
+    "architecture": "aarch64",
+    "kernel": "7.0.0-1020-azure",
+    "cpu_affinity": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "python": "3.12.3",
+    "cpu": {
+      "CPU implementer": "0x41",
+      "CPU part": "0xd49"
+    },
+    "initial_load_average": [
+      1.541015625,
+      1.9248046875,
+      1.25
+    ],
+    "runtime_workers": {
+      "GOMAXPROCS": "4",
+      "TOKIO_WORKER_THREADS": "4"
+    }
+  },
+  "parameters": {
+    "rounds": 4,
+    "seconds": 4,
+    "warmup": 0.5,
+    "debug_client_logs": false,
+    "tcp_streams": 4,
+    "tcp_inbound": "http-connect",
+    "udp_rates": [
+      10000
+    ],
+    "udp_payload": 1200,
+    "connection_workers": 64,
+    "dns_workers": 8,
+    "rule_count": 10000,
+    "active_connections": 256,
+    "snapshot_interval_seconds": 0.1,
+    "dns_timeout_seconds": 0.5,
+    "dns_origin_ttl_seconds": 300,
+    "tcp_transfers": {
+      "tcp-64m": [
+        67108864,
+        1
+      ],
+      "tcp-1m": [
+        1048576,
+        10
+      ],
+      "tcp-4k": [
+        4096,
+        10000
+      ]
+    },
+    "tcp_latency_requests": 200,
+    "memory_sample_seconds": 0.1,
+    "udp_drain_seconds": 0.25,
+    "anytls_seconds": 4,
+    "anytls_udp_rates": [
+      1000,
+      5000,
+      10000
+    ],
+    "anytls_echo_probe_delay_ms": null,
+    "udp_origin_process": false,
+    "anytls_reuse_connections_per_second": 250,
+    "anytls_relay_download_kib": {},
+    "proxy_run_orders": [
+      [
+        "mihomo",
+        "oxidepath",
+        "meow",
+        "baseline"
+      ],
+      [
+        "oxidepath",
+        "baseline",
+        "mihomo",
+        "meow"
+      ],
+      [
+        "baseline",
+        "meow",
+        "oxidepath",
+        "mihomo"
+      ],
+      [
+        "meow",
+        "mihomo",
+        "baseline",
+        "oxidepath"
+      ]
+    ]
+  },
+  "proxy_config": "mixed-port: {port}\nallow-lan: false\nlog-level: silent\nmode: rule\nrules: ['MATCH,DIRECT']\n",
+  "dns_config": {
+    "ipv6": false,
+    "use-system-hosts": false,
+    "settings": {
+      "dns": "  enhanced-mode: normal\n",
+      "dns-cached": "  enhanced-mode: normal\n",
+      "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n"
+    },
+    "listen": "127.0.0.1:<dns-port>",
+    "nameserver": "udp://127.0.0.1:<origin-port>"
+  },
+  "reference": {
+    "version": "v1.19.34",
+    "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+    "archive": {
+      "name": "mihomo-linux-arm64-v1.19.34.gz",
+      "sha256": "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f"
+    }
+  },
+  "binaries": {
+    "mihomo": {
+      "version": "Mihomo Meta v1.19.34 linux arm64 with go1.26.11 Wed Nov 11 06:48:46 UTC 2026\nUse tags: with_gvisor",
+      "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+      "artifact_bytes": 57344126,
+      "stripped_bytes": 57281520,
+      "stripped_gzip_bytes": 20545284
+    },
+    "oxidepath": {
+      "version": "oxidepath 0.1.0-alpha.2",
+      "sha256": "308c4cd67a69a5c0e71612a53aae069620786178e8b88fc00464cea456b7ca3d",
+      "artifact_bytes": 21775952,
+      "stripped_bytes": 21775952,
+      "stripped_gzip_bytes": 9084100
+    },
+    "baseline": {
+      "version": "oxidepath 0.1.0-alpha.2",
+      "sha256": "40858bd5604fb8281c41591aa9f2d651a2fc5a3ea2181a016e1257a3e663ee9f",
+      "artifact_bytes": 21710416,
+      "stripped_bytes": 21710416,
+      "stripped_gzip_bytes": 9081834
+    },
+    "meow": {
+      "version": "Meow Meta 0.30.0",
+      "sha256": "39851163c44e54055adf89d71624e6223802a44150cc7bb0f0873d6a0b5f4a46",
+      "artifact_bytes": 15924816,
+      "stripped_bytes": 15924808,
+      "stripped_gzip_bytes": 7883246
+    }
+  },
+  "runs": [
+    {
+      "round": 1,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "direct",
+      "load": {
+        "seconds": 0.33217496999998275,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 986.4680653091261,
+        "rtt_ms": {
+          "p50": 0.03268099999331753,
+          "p95": 0.03574499999103864,
+          "p99": 0.04140900000493275
+        }
+      },
+      "host_cpu_busy_fraction": 0.23938223938223938
+    },
+    {
+      "round": 1,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5001878919999854,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 39156.0,
+            "peak": 39156
+          },
+          "pss_kib": {
+            "median": 39148.0,
+            "peak": 39148
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.6710432240000728,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 488.31429672548853,
+        "rtt_ms": {
+          "p50": 0.06618499992327997,
+          "p95": 0.07369599995854514,
+          "p99": 0.08468000009997922
+        },
+        "cpu_seconds": 0.35,
+        "process_sample_seconds": 0.6725234799999953,
+        "cpu_cores": 0.5204279261744176,
+        "cpu_user_seconds": 0.06,
+        "cpu_system_seconds": 0.29,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.17504,
+        "cpu_us_per_operation": 35.0,
+        "memory_samples": 8,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 39112.0,
+            "peak": 39112
+          },
+          "pss_kib": {
+            "median": 39104.0,
+            "peak": 39104
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.19834710743801653
+    },
+    {
+      "round": 1,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000947009999663,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 10280.0,
+            "peak": 10280
+          },
+          "pss_kib": {
+            "median": 8782.0,
+            "peak": 8782
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7149181370000406,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 458.34618404705736,
+        "rtt_ms": {
+          "p50": 0.07055900005070725,
+          "p95": 0.07813499996700557,
+          "p99": 0.08471199998894008
+        },
+        "cpu_seconds": 0.37,
+        "process_sample_seconds": 0.7164321980000068,
+        "cpu_cores": 0.5164480337886719,
+        "cpu_user_seconds": 0.04999999999999999,
+        "cpu_system_seconds": 0.32,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.699328,
+        "cpu_us_per_operation": 37.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12092,
+            "peak": 12092
+          },
+          "pss_kib": {
+            "median": 10594,
+            "peak": 10594
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18417639429312582
+    },
+    {
+      "round": 1,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000730379999823,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13924.0,
+            "peak": 13924
+          },
+          "pss_kib": {
+            "median": 12340.0,
+            "peak": 12340
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7530471320000061,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 435.13876632093377,
+        "rtt_ms": {
+          "p50": 0.0741620000326293,
+          "p95": 0.0826829999596157,
+          "p99": 0.08921100004499749
+        },
+        "cpu_seconds": 0.43999999999999995,
+        "process_sample_seconds": 0.7543974810000691,
+        "cpu_cores": 0.5832469103909423,
+        "cpu_user_seconds": 0.07999999999999999,
+        "cpu_system_seconds": 0.35999999999999993,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 11.534335999999998,
+        "cpu_us_per_operation": 43.99999999999999,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 14456,
+            "peak": 14456
+          },
+          "pss_kib": {
+            "median": 12872,
+            "peak": 12872
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.19874213836477989
+    },
+    {
+      "round": 1,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.500116387999924,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 9904.0,
+            "peak": 9904
+          },
+          "pss_kib": {
+            "median": 8395.0,
+            "peak": 8395
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.753360773000054,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 434.95760828520935,
+        "rtt_ms": {
+          "p50": 0.07445799997185532,
+          "p95": 0.08158700006788422,
+          "p99": 0.08757800003422744
+        },
+        "cpu_seconds": 0.42,
+        "process_sample_seconds": 0.7548675499999717,
+        "cpu_cores": 0.5563889983083995,
+        "cpu_user_seconds": 0.07,
+        "cpu_system_seconds": 0.35,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 11.010048,
+        "cpu_us_per_operation": 42.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 11656,
+            "peak": 11656
+          },
+          "pss_kib": {
+            "median": 10147,
+            "peak": 10147
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18836915297092288
+    },
+    {
+      "round": 2,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "direct",
+      "load": {
+        "seconds": 0.3475435259999813,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 942.8459329149399,
+        "rtt_ms": {
+          "p50": 0.034097000025212765,
+          "p95": 0.038336999978128006,
+          "p99": 0.04387299998143135
+        }
+      },
+      "host_cpu_busy_fraction": 0.23773584905660378
+    },
+    {
+      "round": 2,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000756270000011,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 10168.0,
+            "peak": 10168
+          },
+          "pss_kib": {
+            "median": 8670.0,
+            "peak": 8670
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7204157369999393,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 454.8484759155499,
+        "rtt_ms": {
+          "p50": 0.07106600003226049,
+          "p95": 0.07889799996974034,
+          "p99": 0.08547400000225025
+        },
+        "cpu_seconds": 0.38,
+        "process_sample_seconds": 0.7220168170000534,
+        "cpu_cores": 0.526303530683513,
+        "cpu_user_seconds": 0.049999999999999996,
+        "cpu_system_seconds": 0.33,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.961472,
+        "cpu_us_per_operation": 38.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12044,
+            "peak": 12044
+          },
+          "pss_kib": {
+            "median": 10546,
+            "peak": 10546
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18652849740932642
+    },
+    {
+      "round": 2,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5002001829999472,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 9908.0,
+            "peak": 9908
+          },
+          "pss_kib": {
+            "median": 8399.0,
+            "peak": 8399
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.717634596000039,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 456.61120830353923,
+        "rtt_ms": {
+          "p50": 0.07095400007983699,
+          "p95": 0.07852199996705167,
+          "p99": 0.08557000001019333
+        },
+        "cpu_seconds": 0.38,
+        "process_sample_seconds": 0.719019215000003,
+        "cpu_cores": 0.5284976980761195,
+        "cpu_user_seconds": 0.049999999999999996,
+        "cpu_system_seconds": 0.33,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.961472,
+        "cpu_us_per_operation": 38.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 11356,
+            "peak": 11356
+          },
+          "pss_kib": {
+            "median": 9847,
+            "peak": 9847
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18831168831168832
+    },
+    {
+      "round": 2,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000767869998981,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 37976.0,
+            "peak": 37976
+          },
+          "pss_kib": {
+            "median": 37968.0,
+            "peak": 37968
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.6628637349999735,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 494.3399113545005,
+        "rtt_ms": {
+          "p50": 0.06553699995492934,
+          "p95": 0.07227399999010231,
+          "p99": 0.08469799990962201
+        },
+        "cpu_seconds": 0.33999999999999997,
+        "process_sample_seconds": 0.6643605560000196,
+        "cpu_cores": 0.5117702984160756,
+        "cpu_user_seconds": 0.04000000000000001,
+        "cpu_system_seconds": 0.3,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 8.912896,
+        "cpu_us_per_operation": 33.99999999999999,
+        "memory_samples": 8,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 38948.0,
+            "peak": 38956
+          },
+          "pss_kib": {
+            "median": 38940.0,
+            "peak": 38948
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.19583333333333333
+    },
+    {
+      "round": 2,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5001040610000018,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13928.0,
+            "peak": 13928
+          },
+          "pss_kib": {
+            "median": 12344.0,
+            "peak": 12344
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7356252509999877,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 445.4441980540517,
+        "rtt_ms": {
+          "p50": 0.07267399996635504,
+          "p95": 0.0800819999540181,
+          "p99": 0.0865549999389259
+        },
+        "cpu_seconds": 0.42000000000000004,
+        "process_sample_seconds": 0.7369833159999644,
+        "cpu_cores": 0.5698907843390315,
+        "cpu_user_seconds": 0.11000000000000001,
+        "cpu_system_seconds": 0.31,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 11.010048000000001,
+        "cpu_us_per_operation": 42.00000000000001,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 14480,
+            "peak": 14480
+          },
+          "pss_kib": {
+            "median": 12896,
+            "peak": 12896
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.1953727506426735
+    },
+    {
+      "round": 3,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "direct",
+      "load": {
+        "seconds": 0.3436983520000467,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 953.39415534921,
+        "rtt_ms": {
+          "p50": 0.03366500004631234,
+          "p95": 0.03820899996753724,
+          "p99": 0.045200999920780305
+        }
+      },
+      "host_cpu_busy_fraction": 0.2536764705882353
+    },
+    {
+      "round": 3,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.500103612000089,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 9908.0,
+            "peak": 9908
+          },
+          "pss_kib": {
+            "median": 8399.0,
+            "peak": 8399
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7232096530000263,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 453.0912974415015,
+        "rtt_ms": {
+          "p50": 0.07124900002963841,
+          "p95": 0.07888899995123211,
+          "p99": 0.08728199998131458
+        },
+        "cpu_seconds": 0.37,
+        "process_sample_seconds": 0.7246258720000469,
+        "cpu_cores": 0.5106083211999586,
+        "cpu_user_seconds": 0.049999999999999996,
+        "cpu_system_seconds": 0.32,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.699328,
+        "cpu_us_per_operation": 37.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 11356,
+            "peak": 11356
+          },
+          "pss_kib": {
+            "median": 9847,
+            "peak": 9847
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.1864406779661017
+    },
+    {
+      "round": 3,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000855749999573,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13912.0,
+            "peak": 13912
+          },
+          "pss_kib": {
+            "median": 12332.0,
+            "peak": 12332
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7320394179999994,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 447.62616867716304,
+        "rtt_ms": {
+          "p50": 0.07221800001389056,
+          "p95": 0.07981800001743977,
+          "p99": 0.08687399997597822
+        },
+        "cpu_seconds": 0.43,
+        "process_sample_seconds": 0.7333906520000255,
+        "cpu_cores": 0.5863178086976558,
+        "cpu_user_seconds": 0.09999999999999999,
+        "cpu_system_seconds": 0.33,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 11.272192,
+        "cpu_us_per_operation": 43.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 14472,
+            "peak": 14472
+          },
+          "pss_kib": {
+            "median": 12892,
+            "peak": 12892
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.1932555123216602
+    },
+    {
+      "round": 3,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5002778419999458,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 10288.0,
+            "peak": 10288
+          },
+          "pss_kib": {
+            "median": 8779.0,
+            "peak": 8779
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7350235710000561,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 445.80883243535465,
+        "rtt_ms": {
+          "p50": 0.07264900000336638,
+          "p95": 0.07959300000948133,
+          "p99": 0.08595400004196563
+        },
+        "cpu_seconds": 0.38,
+        "process_sample_seconds": 0.7365719349999154,
+        "cpu_cores": 0.5159034466878564,
+        "cpu_user_seconds": 0.049999999999999996,
+        "cpu_system_seconds": 0.33,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.961472,
+        "cpu_us_per_operation": 38.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12104,
+            "peak": 12104
+          },
+          "pss_kib": {
+            "median": 10595,
+            "peak": 10595
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.1856594110115237
+    },
+    {
+      "round": 3,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5001791369999182,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 39124.0,
+            "peak": 39124
+          },
+          "pss_kib": {
+            "median": 39116.0,
+            "peak": 39116
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.6554597409999587,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 499.9239152355822,
+        "rtt_ms": {
+          "p50": 0.0649539999812987,
+          "p95": 0.07193800001914497,
+          "p99": 0.08031300001221098
+        },
+        "cpu_seconds": 0.35,
+        "process_sample_seconds": 0.6569202639999503,
+        "cpu_cores": 0.532789166631685,
+        "cpu_user_seconds": 0.06999999999999999,
+        "cpu_system_seconds": 0.27999999999999997,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.17504,
+        "cpu_us_per_operation": 35.0,
+        "memory_samples": 8,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 38908.0,
+            "peak": 38908
+          },
+          "pss_kib": {
+            "median": 38900.0,
+            "peak": 38900
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.19193324061196107
+    },
+    {
+      "round": 4,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "direct",
+      "load": {
+        "seconds": 0.3343879000000243,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 979.9397645667688,
+        "rtt_ms": {
+          "p50": 0.032913000040935,
+          "p95": 0.03667199996471027,
+          "p99": 0.04176000004463276
+        }
+      },
+      "host_cpu_busy_fraction": 0.25
+    },
+    {
+      "round": 4,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000754630000301,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13924.0,
+            "peak": 13924
+          },
+          "pss_kib": {
+            "median": 12340.0,
+            "peak": 12340
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7434202189999723,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 440.7735916044707,
+        "rtt_ms": {
+          "p50": 0.07302999995317805,
+          "p95": 0.08182299995951325,
+          "p99": 0.0910080000267044
+        },
+        "cpu_seconds": 0.43999999999999995,
+        "process_sample_seconds": 0.7447951289999537,
+        "cpu_cores": 0.5907664844569993,
+        "cpu_user_seconds": 0.09,
+        "cpu_system_seconds": 0.3499999999999999,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 11.534335999999998,
+        "cpu_us_per_operation": 43.99999999999999,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 14524,
+            "peak": 14524
+          },
+          "pss_kib": {
+            "median": 12940,
+            "peak": 12940
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.20100502512562815
+    },
+    {
+      "round": 4,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5000685239999711,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 39984.0,
+            "peak": 39984
+          },
+          "pss_kib": {
+            "median": 39976.0,
+            "peak": 39976
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.6596725900000138,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 496.7312648233469,
+        "rtt_ms": {
+          "p50": 0.06527799996547401,
+          "p95": 0.07216700009848864,
+          "p99": 0.0819040000124005
+        },
+        "cpu_seconds": 0.35,
+        "process_sample_seconds": 0.6611412760000803,
+        "cpu_cores": 0.5293876100392761,
+        "cpu_user_seconds": 0.039999999999999994,
+        "cpu_system_seconds": 0.31,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.17504,
+        "cpu_us_per_operation": 35.0,
+        "memory_samples": 8,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 39412.0,
+            "peak": 39412
+          },
+          "pss_kib": {
+            "median": 39404.0,
+            "peak": 39404
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18907563025210083
+    },
+    {
+      "round": 4,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5001211439999906,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 9896.0,
+            "peak": 9896
+          },
+          "pss_kib": {
+            "median": 8390.0,
+            "peak": 8390
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7206783770000129,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 454.6827134789894,
+        "rtt_ms": {
+          "p50": 0.0711509999291593,
+          "p95": 0.07953499994073354,
+          "p99": 0.0874639999892679
+        },
+        "cpu_seconds": 0.38,
+        "process_sample_seconds": 0.7220774560000791,
+        "cpu_cores": 0.5262593324890597,
+        "cpu_user_seconds": 0.06,
+        "cpu_system_seconds": 0.32,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 9.961472,
+        "cpu_us_per_operation": 38.0,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 11348,
+            "peak": 11348
+          },
+          "pss_kib": {
+            "median": 9842,
+            "peak": 9842
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.1830238726790451
+    },
+    {
+      "round": 4,
+      "scenario": "tcp-4k",
+      "workload": "tcp-4k",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.5001043900000468,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 6,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 10292.0,
+            "peak": 10292
+          },
+          "pss_kib": {
+            "median": 8783.0,
+            "peak": 8783
+          }
+        }
+      },
+      "load": {
+        "seconds": 0.7456127290000722,
+        "received_bytes": 40960000,
+        "completed": 10000,
+        "goodput_mbps": 439.4774757124194,
+        "rtt_ms": {
+          "p50": 0.07370299999820418,
+          "p95": 0.08118400000967085,
+          "p99": 0.08789599996816833
+        },
+        "cpu_seconds": 0.38999999999999996,
+        "process_sample_seconds": 0.7470018249999839,
+        "cpu_cores": 0.5220870778997204,
+        "cpu_user_seconds": 0.04,
+        "cpu_system_seconds": 0.35,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 10.223615999999998,
+        "cpu_us_per_operation": 38.99999999999999,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 11804,
+            "peak": 11804
+          },
+          "pss_kib": {
+            "median": 10295,
+            "peak": 10295
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.18646232439335889
+    }
+  ],
+  "finished_at": "2026-12-02T18:44:52.490521+00:00",
+  "summary": {
+    "tcp-4k/direct": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.24469111969111967,
+        "min": 0.23773584905660378,
+        "max": 0.2536764705882353,
+        "iqr": 0.011948475846228324
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 966.6669599579893,
+        "min": 942.8459329149399,
+        "max": 986.4680653091261,
+        "iqr": 30.81474001171557
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.03328900004362367,
+        "min": 0.03268099999331753,
+        "max": 0.034097000025212765,
+        "iqr": 0.0009180000120068144
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 0.03744049996612375,
+        "min": 0.03574499999103864,
+        "max": 0.038336999978128006,
+        "iqr": 0.0018007499988925701
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 0.042816500013032055,
+        "min": 0.04140900000493275,
+        "max": 0.045200999920780305,
+        "iqr": 0.0025327499315608293
+      }
+    },
+    "tcp-4k/mihomo": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.1938832869726472,
+        "min": 0.18907563025210083,
+        "max": 0.19834710743801653,
+        "iqr": 0.005242938837508121
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 495.5355880889237,
+        "min": 488.31429672548853,
+        "max": 499.9239152355822,
+        "iqr": 4.695919729158277
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.06540749996020168,
+        "min": 0.0649539999812987,
+        "max": 0.06618499992327997,
+        "iqr": 0.00050199997758682
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 0.07222050004429548,
+        "min": 0.07193800001914497,
+        "max": 0.07369599995854514,
+        "iqr": 0.0005197499035602959
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 0.08329200005618986,
+        "min": 0.08031300001221098,
+        "max": 0.08469799990962201,
+        "iqr": 0.0031782500400368008
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.5249077681068468,
+        "min": 0.5117702984160756,
+        "max": 0.532789166631685,
+        "iqr": 0.011974479952546302
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 0.05,
+        "min": 0.039999999999999994,
+        "max": 0.06999999999999999,
+        "iqr": 0.022499999999999992
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 0.295,
+        "min": 0.27999999999999997,
+        "max": 0.31,
+        "iqr": 0.015000000000000013
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 9.17504,
+        "min": 8.912896,
+        "max": 9.17504,
+        "iqr": 0.06553599999999982
+      },
+      "cpu_us_per_operation": {
+        "n": 4,
+        "median": 35.0,
+        "min": 33.99999999999999,
+        "max": 35.0,
+        "iqr": 0.25
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 1.31072,
+        "min": 1.0485759999999997,
+        "max": 1.8350079999999998,
+        "iqr": 0.5898239999999997
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 7.733248,
+        "min": 7.340031999999999,
+        "max": 8.126464,
+        "iqr": 0.3932160000000007
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 39140.0,
+        "min": 37976.0,
+        "max": 39984.0,
+        "iqr": 526.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 39030.0,
+        "min": 38908.0,
+        "max": 39412.0,
+        "iqr": 249.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 39034.0,
+        "min": 38908,
+        "max": 39412,
+        "iqr": 243.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 39132.0,
+        "min": 37968.0,
+        "max": 39976.0,
+        "iqr": 526.0
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 39022.0,
+        "min": 38900.0,
+        "max": 39404.0,
+        "iqr": 249.0
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 39026.0,
+        "min": 38900,
+        "max": 39404,
+        "iqr": 243.0
+      }
+    },
+    "tcp-4k/oxidepath": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.1860608677024413,
+        "min": 0.18417639429312582,
+        "max": 0.18652849740932642,
+        "iqr": 0.0011902108154265567
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 450.32865417545224,
+        "min": 439.4774757124194,
+        "max": 458.34618404705736,
+        "iqr": 11.49690969380589
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.07185750001781344,
+        "min": 0.07055900005070725,
+        "max": 0.07370299999820418,
+        "iqr": 0.0019732499652036495
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 0.07924549998961083,
+        "min": 0.07813499996700557,
+        "max": 0.08118400000967085,
+        "iqr": 0.0012835000404720631
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 0.08571400002210794,
+        "min": 0.08471199998894008,
+        "max": 0.08789599996816833,
+        "iqr": 0.0011560000245935953
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.5192675558441961,
+        "min": 0.5159034466878564,
+        "max": 0.526303530683513,
+        "iqr": 0.006829304082200616
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 0.04999999999999999,
+        "min": 0.04,
+        "max": 0.049999999999999996,
+        "iqr": 0.0025000000000000022
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 0.33,
+        "min": 0.32,
+        "max": 0.35,
+        "iqr": 0.007499999999999951
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 9.961472,
+        "min": 9.699328,
+        "max": 10.223615999999998,
+        "iqr": 0.13107199999999963
+      },
+      "cpu_us_per_operation": {
+        "n": 4,
+        "median": 38.0,
+        "min": 37.0,
+        "max": 38.99999999999999,
+        "iqr": 0.5
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 1.3107199999999999,
+        "min": 1.048576,
+        "max": 1.3107199999999999,
+        "iqr": 0.06553600000000026
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 8.650752,
+        "min": 8.388608,
+        "max": 9.17504,
+        "iqr": 0.19660799999999945
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 10284.0,
+        "min": 10168.0,
+        "max": 10292.0,
+        "iqr": 37.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 12068.0,
+        "min": 11804,
+        "max": 12104,
+        "iqr": 111.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 12068.0,
+        "min": 11804,
+        "max": 12104,
+        "iqr": 111.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 8780.5,
+        "min": 8670.0,
+        "max": 8783.0,
+        "iqr": 30.5
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 10570.0,
+        "min": 10295,
+        "max": 10595,
+        "iqr": 111.0
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 10570.0,
+        "min": 10295,
+        "max": 10595,
+        "iqr": 111.0
+      }
+    },
+    "tcp-4k/meow": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.1970574445037267,
+        "min": 0.1932555123216602,
+        "max": 0.20100502512562815,
+        "iqr": 0.0044644189925717725
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 443.1088948292612,
+        "min": 435.13876632093377,
+        "max": 447.62616867716304,
+        "iqr": 6.624805426243142
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.07285199995976654,
+        "min": 0.07221800001389056,
+        "max": 0.0741620000326293,
+        "iqr": 0.0007529999948019395
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 0.08095249995676568,
+        "min": 0.07981800001743977,
+        "max": 0.0826829999596157,
+        "iqr": 0.0020219999896653462
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 0.08804250001048786,
+        "min": 0.0865549999389259,
+        "max": 0.0910080000267044,
+        "iqr": 0.002866000073709074
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.5847823595442991,
+        "min": 0.5698907843390315,
+        "max": 0.5907664844569993,
+        "iqr": 0.0075220987595271405
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 0.095,
+        "min": 0.07999999999999999,
+        "max": 0.11000000000000001,
+        "iqr": 0.015000000000000013
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 0.33999999999999997,
+        "min": 0.31,
+        "max": 0.35999999999999993,
+        "iqr": 0.027499999999999913
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 11.403264,
+        "min": 11.010048000000001,
+        "max": 11.534335999999998,
+        "iqr": 0.3276799999999991
+      },
+      "cpu_us_per_operation": {
+        "n": 4,
+        "median": 43.5,
+        "min": 42.00000000000001,
+        "max": 43.99999999999999,
+        "iqr": 1.249999999999993
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 2.490368,
+        "min": 2.0971519999999995,
+        "max": 2.8835840000000004,
+        "iqr": 0.39321600000000023
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 8.912896,
+        "min": 8.126464,
+        "max": 9.437183999999998,
+        "iqr": 0.7208959999999962
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 13924.0,
+        "min": 13912.0,
+        "max": 13928.0,
+        "iqr": 4.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 14476.0,
+        "min": 14456,
+        "max": 14524,
+        "iqr": 23.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 14476.0,
+        "min": 14456,
+        "max": 14524,
+        "iqr": 23.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 12340.0,
+        "min": 12332.0,
+        "max": 12344.0,
+        "iqr": 3.0
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 12894.0,
+        "min": 12872,
+        "max": 12940,
+        "iqr": 20.0
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 12894.0,
+        "min": 12872,
+        "max": 12940,
+        "iqr": 20.0
+      }
+    },
+    "tcp-4k/baseline": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.187376183138895,
+        "min": 0.1830238726790451,
+        "max": 0.18836915297092288,
+        "iqr": 0.0027395778321594177
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 453.88700546024546,
+        "min": 434.95760828520935,
+        "max": 456.61120830353923,
+        "iqr": 6.606962032698391
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.07119999997939885,
+        "min": 0.07095400007983699,
+        "max": 0.07445799997185532,
+        "iqr": 0.000949500048363916
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 0.07921199994598283,
+        "min": 0.07852199996705167,
+        "max": 0.08158700006788422,
+        "iqr": 0.0012507500173342123
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 0.08737299998529124,
+        "min": 0.08557000001019333,
+        "max": 0.08757800003422744,
+        "iqr": 0.0006385000119735196
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.5273785152825896,
+        "min": 0.5106083211999586,
+        "max": 0.5563889983083995,
+        "iqr": 0.013123943467405197
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 0.05499999999999999,
+        "min": 0.049999999999999996,
+        "max": 0.07,
+        "iqr": 0.012500000000000004
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 0.325,
+        "min": 0.32,
+        "max": 0.35,
+        "iqr": 0.014999999999999958
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 9.961472,
+        "min": 9.699328,
+        "max": 11.010048,
+        "iqr": 0.3276799999999991
+      },
+      "cpu_us_per_operation": {
+        "n": 4,
+        "median": 38.0,
+        "min": 37.0,
+        "max": 42.0,
+        "iqr": 1.25
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 1.441792,
+        "min": 1.3107199999999999,
+        "max": 1.8350080000000002,
+        "iqr": 0.3276800000000002
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 8.519680000000001,
+        "min": 8.388608,
+        "max": 9.17504,
+        "iqr": 0.3932160000000007
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 9906.0,
+        "min": 9896.0,
+        "max": 9908.0,
+        "iqr": 6.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 11356.0,
+        "min": 11348,
+        "max": 11656,
+        "iqr": 77.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 11356.0,
+        "min": 11348,
+        "max": 11656,
+        "iqr": 77.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 8397.0,
+        "min": 8390.0,
+        "max": 8399.0,
+        "iqr": 5.25
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 9847.0,
+        "min": 9842,
+        "max": 10147,
+        "iqr": 76.25
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 9847.0,
+        "min": 9842,
+        "max": 10147,
+        "iqr": 76.25
+      }
+    }
+  }
+}
