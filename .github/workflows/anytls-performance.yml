@@ -1,0 +1,123 @@
+name: AnyTLS relay performance
+
+on:
+  push:
+    branches: [perf/anytls-relay]
+    paths:
+      - .github/workflows/anytls-performance.yml
+      - benchmarks/bench*.py
+      - benchmarks/meow-lock.json
+      - compat/**
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Git ref for the unmodified main build
+        required: true
+        default: 74b9571ee0d7302a6771b8dc574cd0511ed2c483
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.os }} replica ${{ matrix.replica }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        replica: [1, 2]
+    env:
+      BASELINE_REF: ${{ inputs.baseline_ref || '74b9571ee0d7302a6771b8dc574cd0511ed2c483' }}
+      GOMAXPROCS: 4
+      TOKIO_WORKER_THREADS: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/meow-cache
+          key: meow-${{ runner.arch }}-${{ hashFiles('benchmarks/meow-lock.json') }}
+      - name: Verify fixed meow-rs release
+        run: |
+          version=$(jq -er .version benchmarks/meow-lock.json)
+          arch=$(uname -m)
+          digest=$(jq -er --arg arch "$arch" '.sha256[$arch]' benchmarks/meow-lock.json)
+          name="meow-${version}-${arch}-unknown-linux-gnu"
+          archive="$RUNNER_TEMP/meow-cache/$name.tar.gz"
+          mkdir -p "$RUNNER_TEMP/meow-cache"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/meow-rs/meow-rs/releases/download/$version/$name.tar.gz" \
+              --output "$archive"
+          fi
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 "$name/meow"
+          "$RUNNER_TEMP/meow" -v
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-target/release
+          key: anytls-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            anytls-relay-${{ matrix.os }}-rust1.89.0-
+      - name: Build main and relay experiment
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          mkdir -p "$RUNNER_TEMP/oxidepath-main" "$RUNNER_TEMP/anytls-results"
+          git archive "$baseline" | tar -x -C "$RUNNER_TEMP/oxidepath-main"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/oxidepath-relay-target"
+          cargo +1.89.0 build --release --locked \
+            --manifest-path "$RUNNER_TEMP/oxidepath-main/Cargo.toml"
+          cp "$CARGO_TARGET_DIR/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
+          cargo +1.89.0 build --release --locked --features bench-anytls-relay
+          jq --arg baseline "$baseline" --arg candidate "$GITHUB_SHA" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg replica "${{ matrix.replica }}" \
+            '{baseline: $baseline, candidate: $candidate, meow: .,
+              run: $run, attempt: $attempt, replica: $replica}' \
+            benchmarks/meow-lock.json > "$RUNNER_TEMP/anytls-results/build.json"
+      - name: Cache Cargo build
+        if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-target/release
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Interleave relay sizes and release binaries
+        run: |
+          for streams in 4 1 8 64; do
+            scenarios=(--scenario anytls-tcp)
+            if [[ "$streams" == 4 ]]; then
+              scenarios+=(--scenario anytls-reuse)
+            fi
+            python3 benchmarks/bench.py --suite anytls "${scenarios[@]}" \
+              --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+              --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+              --meow "$RUNNER_TEMP/meow" --tcp-streams "$streams" \
+              --anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64 \
+              --rounds 6 --warmup 0.5 --anytls-seconds 3 \
+              > "$RUNNER_TEMP/anytls-results/streams-$streams.json"
+          done
+      - name: Save raw rounds and build revisions
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: anytls-relay-${{ matrix.os }}-${{ matrix.replica }}
+          path: ${{ runner.temp }}/anytls-results/
+          retention-days: 30

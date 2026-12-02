@@ -1,8 +1,10 @@
 """Loopback fixtures shared by the AnyTLS benchmark workloads."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
+import ssl
 
 from anytls_cases import PADDING, PASSWORD
 from reload_cases import available_ports
@@ -38,17 +40,19 @@ def anytls_server(reference, directory):
         "rules": ["IN-NAME,benchmark,DIRECT", "MATCH,REJECT"],
     }
     with running_process(reference, json.dumps(config), upstream) as (_, process):
-        yield upstream, authority[0], process
+        leaf = ssl.PEM_cert_to_DER_cert(certificate.read_text())
+        yield upstream, authority[0], process, hashlib.sha256(leaf).hexdigest()
 
 
-def client_config(proxy, upstream):
+def client_config(proxy, upstream, fingerprint=None):
+    options = {"fingerprint": fingerprint} if fingerprint else {}
     return json.dumps({
         "mixed-port": proxy,
         "log-level": "silent",
         "allow-lan": False,
         "proxies": [{
             "name": "Relay", "type": "anytls", "server": LOOPBACK, "port": upstream,
-            "password": PASSWORD, "sni": NAME, "udp": True, **SESSION_OPTIONS,
+            "password": PASSWORD, "sni": NAME, "udp": True, **SESSION_OPTIONS, **options,
         }],
         "rules": ["MATCH,Relay"],
     })

@@ -455,18 +455,21 @@ def measure(process, work, upstream=None):
     }
 
 
-def trial(binary, server, args, scenario, udp_rate, anytls):
+def trial(binary, server, args, scenario, udp_rate, anytls, *, relay_size=None, meow=False):
     target = server.server_address[1]
     controller = None
     upstream = None
     seconds = args.seconds
     if anytls:
-        upstream_port, authority, upstream = anytls
+        upstream_port, authority, upstream, fingerprint = anytls
         proxy, = available_ports(1)
         seconds = args.anytls_seconds
+        environment = {"SSL_CERT_FILE": str(authority)}
+        if relay_size is not None:
+            environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
         service = running_process(
-            binary, client_config(proxy, upstream_port), proxy,
-            environment={"SSL_CERT_FILE": str(authority)},
+            binary, client_config(proxy, upstream_port, fingerprint if meow else None),
+            proxy, environment=environment,
         )
     elif not binary:
         proxy = None
@@ -629,6 +632,11 @@ def summarize(runs):
                 "cpu_quantized": int(load["cpu_quantized"]),
                 "idle_cpu_cores": run["idle"]["cpu_cores"],
             }
+            if load["cpu_seconds_per_gib"] is not None:
+                for phase in ("user", "system"):
+                    metrics[f"cpu_{phase}_seconds_per_gib"] = (
+                        load[f"cpu_{phase}_seconds"] * 2**30 / load["received_bytes"]
+                    )
             for memory in ("rss", "pss"):
                 key_kib = f"{memory}_kib"
                 metrics[f"idle_{key_kib}"] = run["idle"]["memory_kib"][key_kib]["median"]
@@ -643,10 +651,23 @@ def summarize(runs):
     }
 
 
+def balanced_orders(names):
+    size = len(names)
+    offsets = [0, *(offset for pair in zip(range(1, size), range(size - 1, 0, -1))
+                    for offset in pair)][:size]
+    orders = [tuple(names[(first + offset) % size] for offset in offsets) for first in range(size)]
+    if size % 2:
+        orders.extend(order[::-1] for order in orders[:])
+    return orders
+
+
 def main():
     parser = argparse.ArgumentParser(description="Compare loopback proxy performance against the locked reference.")
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
     parser.add_argument("--baseline", type=Path, help="optional unchanged Oxidepath release for interleaved comparison")
+    parser.add_argument("--meow", type=Path, help="optional meow-rs AnyTLS client release")
+    parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
+                        help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--suite", choices=("direct", "anytls"), default="direct")
     parser.add_argument("--rounds", type=int, default=3)
@@ -670,11 +691,14 @@ def main():
     args = parser.parse_args()
     args.udp_rate = list(dict.fromkeys(args.udp_rate or [10_000]))
     args.anytls_udp_rate = list(dict.fromkeys(args.anytls_udp_rate or [1_000, 5_000, 10_000]))
+    sizes = dict.fromkeys(args.anytls_relay_size or ())
+    if args.suite != "anytls" and (args.meow or sizes):
+        parser.error("--meow and --anytls-relay-size require the AnyTLS suite")
     if any(name.startswith("anytls-") != (args.suite == "anytls") for name in args.scenario or []):
         parser.error("each --scenario must belong to the chosen --suite")
     if platform.system() != "Linux":
         parser.error("process measurements require Linux /proc")
-    for path in (args.candidate, args.baseline):
+    for path in (args.candidate, args.baseline, args.meow):
         if path is not None and not path.is_file():
             parser.error(f"missing release binary: {path}")
     for name in ("seconds", "warmup", "anytls_seconds"):
@@ -691,7 +715,15 @@ def main():
         binaries = {"direct": None, "mihomo": reference, "oxidepath": candidate}
         if args.baseline is not None:
             binaries["baseline"] = args.baseline.resolve()
-        orders = list(permutations(name for name in binaries if binaries[name] is not None))
+        relay_sizes = {f"relay-{size}": size for size in sizes}
+        if relay_sizes:
+            del binaries["oxidepath"]
+            binaries.update(dict.fromkeys(relay_sizes, candidate))
+        if args.meow is not None:
+            binaries["meow"] = args.meow.resolve()
+        names = tuple(name for name, path in binaries.items() if path is not None)
+        orders = balanced_orders(names) if relay_sizes or args.meow else list(permutations(names))
+        binary_details = {path: binary_info(path, temporary) for path in set(binaries.values()) if path}
         reference_lock = json.loads((COMPAT_DIR / "reference.json").read_text(encoding="utf-8"))
         machine = f"linux-{platform.machine().lower()}"
         cpu_info = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0].splitlines()
@@ -719,6 +751,8 @@ def main():
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
                 "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
+                "anytls_relay_download_kib": relay_sizes,
+                "proxy_run_orders": orders if relay_sizes or args.meow else None,
             },
             "proxy_config": CONFIG,
             "dns_config": {"ipv6": False, "use-system-hosts": False, "settings": DNS_SETTINGS,
@@ -727,7 +761,7 @@ def main():
                 "version": reference_lock["version"], "commit": reference_lock["commit"],
                 "archive": reference_lock["assets"][machine],
             },
-            "binaries": {name: binary_info(path, temporary) for name, path in binaries.items() if path},
+            "binaries": {name: binary_details[path] for name, path in binaries.items() if path},
             "runs": [],
         }
         scenarios = [("tcp", "tcp", None, TcpServer, TcpOrigin)]
@@ -763,7 +797,10 @@ def main():
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}
                             before = cpu_affinity_load()
-                            result = trial(binaries[name], server, args, scenario, udp_rate, anytls)
+                            result = trial(
+                                binaries[name], server, args, scenario, udp_rate, anytls,
+                                relay_size=relay_sizes.get(name), meow=name == "meow",
+                            )
                             result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
                             report["runs"].append(trial_info | result)
                             load = result["load"]
