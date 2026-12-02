@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use hyper::body::Bytes;
 use quinn::{TransportConfig, congestion, crypto::rustls::QuicClientConfig};
 use serde::Deserialize;
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
@@ -217,10 +218,13 @@ impl TuicAssociation {
         }
     }
 
-    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Bytes)> {
         match self {
             Self::Native(association) => association.receive().await,
-            Self::Uot(association) => association.receive().await,
+            Self::Uot(association) => {
+                let (address, payload) = association.receive().await?;
+                Ok((address, payload.into()))
+            }
         }
     }
 }
