@@ -26,6 +26,7 @@ Oxidepath/
 │   │   ├── vless_udp.rs         VLESS 固定目标 UDP、XUDP 和 packetaddr 入站分帧
 │   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
 │   ├── outbound/
+│   │   ├── anytls.rs           AnyTLS 出站 TLS 配置、认证与 UoT v2
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
@@ -40,6 +41,9 @@ Oxidepath/
 │   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
+│   │   ├── anytls/
+│   │   │   ├── mod.rs           AnyTLS 会话、心跳和流复用
+│   │   │   └── padding.rs       认证填充与服务端下发的填充方案
 │   │   ├── grpc.rs              入站与出站共享的 gRPC 分帧与 HTTP/2 流
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
@@ -84,6 +88,7 @@ Oxidepath/
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
+│   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
 │   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分

@@ -1,3 +1,4 @@
+mod anytls;
 mod group;
 mod health;
 mod http;
@@ -21,6 +22,8 @@ use std::{
 
 use serde::Deserialize;
 
+pub(crate) use anytls::AnyTlsAssociation;
+use anytls::{AnyTls, AnyTlsOptions};
 use group::{DEFAULT_TEST_URL, invalid};
 pub(crate) use group::{Group, GroupOptions, GroupType};
 pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
@@ -51,6 +54,8 @@ const RESERVED: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(crate) enum RawOutbound {
+    #[serde(rename = "anytls")]
+    AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
     Http(HttpOptions),
     Trojan(TrojanOptions),
@@ -60,6 +65,7 @@ pub(crate) enum RawOutbound {
 }
 
 pub(crate) enum Entry {
+    AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
     Trojan(Trojan),
@@ -70,6 +76,7 @@ pub(crate) enum Entry {
 impl Entry {
     pub(crate) fn name(&self) -> &str {
         match self {
+            Self::AnyTls(proxy) => &proxy.name,
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
             Self::Trojan(proxy) => &proxy.name,
@@ -80,6 +87,7 @@ impl Entry {
 
     fn kind(&self) -> &'static str {
         match self {
+            Self::AnyTls(_) => "AnyTLS",
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
             Self::Trojan(_) => "Trojan",
@@ -90,6 +98,7 @@ impl Entry {
 
     fn supports_udp(&self) -> bool {
         match self {
+            Self::AnyTls(proxy) => proxy.udp,
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
             Self::Trojan(proxy) => proxy.udp,
@@ -100,6 +109,7 @@ impl Entry {
 
     pub(crate) fn server(&self) -> &Target {
         match self {
+            Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
             Self::Trojan(proxy) => &proxy.server,
@@ -110,6 +120,7 @@ impl Entry {
 
     pub fn id(&self) -> &str {
         match self {
+            Self::AnyTls(proxy) => &proxy.id,
             Self::Socks5(proxy) => &proxy.id,
             Self::Http(proxy) => &proxy.id,
             Self::Trojan(proxy) => &proxy.id,
@@ -120,6 +131,7 @@ impl Entry {
 
     fn health(&self) -> &HealthHistory {
         match self {
+            Self::AnyTls(proxy) => &proxy.health,
             Self::Socks5(proxy) => &proxy.health,
             Self::Http(proxy) => &proxy.health,
             Self::Trojan(proxy) => &proxy.health,
@@ -130,6 +142,7 @@ impl Entry {
 
     fn parse(raw: RawOutbound, directory: &Path) -> io::Result<Self> {
         Ok(match raw {
+            RawOutbound::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),

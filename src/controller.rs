@@ -162,6 +162,11 @@ impl Proxies {
             view["uot"] = true.into();
             view["xudp"] = proxy.xudp.into();
         }
+        if let Policy::Proxy(proxy) = policy
+            && let crate::outbound::Entry::AnyTls(_) = proxy.as_ref()
+        {
+            view["uot"] = true.into();
+        }
         view["provider-name"] = json!(provider);
         outbounds.policy_health(policy).view(&mut view);
         view

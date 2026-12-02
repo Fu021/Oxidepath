@@ -1,3 +1,4 @@
+pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod statistics;
@@ -72,7 +73,10 @@ pub(crate) struct Route {
 
 pub(crate) type TcpTunnel = Either<
     Stream,
-    Either<Box<BufReader<Stream>>, Either<Box<ShadowsocksStream>, Box<VlessStream>>>,
+    Either<
+        Box<BufReader<Stream>>,
+        Either<Box<ShadowsocksStream>, Either<Box<VlessStream>, Box<tokio::io::DuplexStream>>>,
+    >,
 >;
 
 pub(crate) async fn dial(
@@ -89,6 +93,17 @@ pub(crate) async fn dial_policy(
     config: &Config,
     resolver: Option<&Resolver>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
+    if let Policy::Proxy(proxy) = policy
+        && let Entry::AnyTls(proxy) = proxy.as_ref()
+    {
+        let (stream, remote) = proxy.connect(target, config, resolver).await?;
+        return Ok((
+            Either::Right(Either::Right(Either::Right(Either::Right(Box::new(
+                stream,
+            ))))),
+            remote,
+        ));
+    }
     let endpoint = match policy {
         Policy::Proxy(proxy) => proxy.server(),
         Policy::Direct | Policy::Compatible => target,
@@ -106,9 +121,10 @@ pub(crate) async fn dial_policy(
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
                 proxy.connect(stream, target).await?,
             )))),
-            Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Box::new(
-                proxy.connect(stream, target).await?,
+            Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
+                Box::new(proxy.connect(stream, target).await?),
             )))),
+            Entry::AnyTls(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),
     };

@@ -210,6 +210,26 @@ rules:
 
 `cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。`udp: true` 启用原生 UDP。AEAD-2022、插件和 UDP over TCP 仍待实现。
 
+## 配置 AnyTLS 出站
+
+```yaml
+proxies:
+  - name: anytls-relay
+    type: anytls
+    server: proxy.example
+    port: 443
+    password: your-password
+    sni: proxy.example
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,anytls-relay
+  - MATCH,DIRECT
+```
+
+AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server`。可指定 `alpn`、`name-cert-verify`、证书 `fingerprint` 及客户端 `certificate` 和 `private-key`。`udp: true` 启用 UoT v2。
+
+客户端默认复用空闲 TLS 会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。现有实现使用 Rustls，`client-fingerprint` 和 ECH 等 TLS 扩展仍待支持。
+
 ## 配置 VLESS 出站
 
 ```yaml
