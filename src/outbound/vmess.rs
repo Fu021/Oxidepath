@@ -30,7 +30,7 @@ pub(crate) struct VmessOptions {
     port: u16,
     uuid: String,
     #[serde(rename = "alterId")]
-    alter_id: i64,
+    alter_id: Option<i64>,
     cipher: String,
     network: String,
     tls: bool,
@@ -104,17 +104,15 @@ impl Vmess {
             {
                 Cipher::AesGcm
             }
+            "aes-128-cfb" => Cipher::AesCfb,
             "aes-128-gcm" => Cipher::AesGcm,
             "auto" | "chacha20-poly1305" => Cipher::ChaCha20,
             "none" | "zero" => Cipher::None,
             _ => return Err(invalid("unsupported VMess cipher")),
         };
-        if options.alter_id > 0 {
-            return Err(invalid("legacy VMess alterId is not yet supported"));
-        }
-        if options.authenticated_length && cipher != Cipher::None {
-            return Err(invalid("VMess authenticated-length is not yet supported"));
-        }
+        let alter_id = options
+            .alter_id
+            .ok_or_else(|| invalid("VMess outbounds require alterId"))?;
         let transport = match options.network.as_str() {
             "ws" => Transport::Websocket(websocket::Client::new(
                 &options.server,
@@ -179,7 +177,13 @@ impl Vmess {
                 port: options.port,
             },
             udp: options.udp,
-            client: vmess::Client::new(parse_uuid(&options.uuid), cipher, options.global_padding)?,
+            client: vmess::Client::new(
+                parse_uuid(&options.uuid),
+                cipher,
+                alter_id > 0,
+                options.global_padding,
+                options.authenticated_length,
+            )?,
             tls,
             transport,
             encoding,

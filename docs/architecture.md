@@ -59,7 +59,7 @@ Oxidepath/
 │   │   ├── tuic.rs              TUIC v5 认证、TCP 流和两种 UDP 中继
 │   │   ├── udp_fragments.rs     QUIC 代理的 UDP 分片重组
 │   │   ├── vless.rs             VLESS 和 VMess 共用的 UUID 映射、目标地址和 packetaddr
-│   │   ├── vmess.rs             VMess AEAD 认证、密钥派生与数据帧
+│   │   ├── vmess.rs             VMess AEAD 与老式认证、密钥派生和数据帧
 │   │   ├── websocket.rs         入站与出站共享的 WebSocket 数据帧转发
 │   │   └── xudp.rs              VLESS 和 VMess 出站共用的 XUDP 分帧
 │   ├── rules/
@@ -113,6 +113,7 @@ Oxidepath/
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
 │   ├── vmess_cases.py          VMess AEAD 出站认证、分帧、UDP 和传输差分
+│   ├── vmess_options_cases.py  VMess 老式认证、CFB、长度认证和传输选项差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比

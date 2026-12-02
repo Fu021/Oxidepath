@@ -13,7 +13,7 @@
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、控制器列表 | `client-fingerprint`、ECH、ShadowTLS、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、Salamander 与 Gecko、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 端口跳跃、`up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、控制器列表 | TUIC v4、0-RTT、UDP over Stream、ECH、QUIC 连接池及更多拥塞控制、证书和重连边界 |
-| VMess 出站 | AEAD 认证与 UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，帧填充，TCP/TLS、WebSocket/WSS 和 TLS gRPC，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | 老式 `alterId`、`aes-128-cfb`、`authenticated-length`、HTTP/H2、WebSocket early data、gRPC 连接复用、其他传输及 TLS 扩展 |
+| VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP Upgrade Fast Open、gRPC 明文与 TLS，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | HTTP/H2、gRPC 连接复用、其他传输及 TLS 扩展 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
@@ -23,7 +23,7 @@
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | 标准 TCP/TLS 传输、IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一 TLS 会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | WebSocket、gRPC、Reality、ECH、TLS 指纹、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和原生 UDP，IPv4/IPv6 和域名目标，内联订阅、`select` 组与控制器列表 | AEAD-2022、其他密码套件、插件和 UDP over TCP |
-| VLESS 出站 | TCP、WebSocket、HTTP Upgrade 和 gRPC，UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Vision、Reality、WebSocket early data、HTTP、原生 HTTP/2 传输、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
+| VLESS 出站 | TCP、WebSocket 与 early data、HTTP Upgrade 和 gRPC，UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Vision、Reality、HTTP、原生 HTTP/2 传输、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
@@ -55,7 +55,7 @@ Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游�
 
 VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半关闭和 UDP 多目标转发，并在 TLS 上重复验证 XUDP 和 packetaddr。独立的 TLS 夹具记录 SNI、ALPN 和请求头，分段发送 VLESS 响应头及附加数据，验证客户端能完整收到应用载荷。
 
-VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。HTTP Upgrade Fast Open 用例进一步观察上游发送 `101` 前能否收到 VLESS 请求头。
+VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。early data 用例检查路径后缀、自定义头及 `ed` 查询参数。HTTP Upgrade Fast Open 用例观察上游发送 `101` 前能否收到 VLESS 请求头。
 
 VLESS gRPC 用例分别验证 Oxidepath 出站和入站与固定版互通。明文 HTTP/2 和 TLS 均覆盖默认及自定义服务路径、错误服务名拒绝、共用监听端口的 WebSocket、跨多个 HTTP/2 帧的 TCP 载荷、IPv6，以及 XUDP 和 packetaddr 的多目标转发。
 
@@ -85,7 +85,7 @@ Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、�
 
 TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`native` 将出站分片载荷限制为 600 字节，`quic` 使用单向流传送完整数据报，两种模式均往返传输约 3 KB 的载荷。
 
-VMess 用例使用固定版服务端，验证五种 `cipher` 配置、超过单帧长度的 TCP 载荷、数据帧填充、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。
+VMess 用例使用固定版服务端，验证 `cipher` 配置、老式认证、超过单帧长度的 TCP 载荷、数据帧填充和长度认证、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。传输选项用例验证明文 gRPC、WebSocket early data 和 HTTP Upgrade Fast Open。
 
 ## Rust Anything 组件回放
 

@@ -71,6 +71,10 @@ def exercise_vless_websocket(binary, reference, running_service, socks_address):
         trust = {"SSL_CERT_FILE": str(authority[0])}
         for label, extra in (
             ("ws", {}),
+            ("ws-early-data-path", {"max-early-data": 8}),
+            ("ws-early-data-header", {
+                "max-early-data": 8, "early-data-header-name": "X-Route",
+            }),
             ("http-upgrade", {"v2ray-http-upgrade": True}),
             ("http-upgrade-fast-open", {
                 "v2ray-http-upgrade": True, "v2ray-http-upgrade-fast-open": True,
@@ -100,6 +104,9 @@ def exercise_vless_websocket(binary, reference, running_service, socks_address):
 
         for label, options, ws_options, security, environment in (
             ("ws", {}, {}, {"allow-insecure": True}, {}),
+            ("ws-early-data", {}, {"path": "/vless?ed=8&mode=fixture"}, {
+                "allow-insecure": True,
+            }, {}),
             ("wss", {"tls": True, "alpn": ["h2"]}, {}, {
                 "certificate": certificate.read_text(), "private-key": key.read_text(),
             }, trust),

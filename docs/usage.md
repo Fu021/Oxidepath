@@ -291,11 +291,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-`alterId: 0` 使用 VMess AEAD 认证。`cipher` 支持 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`none` 和 `zero`。AES-GCM 与 ChaCha20-Poly1305 可通过 `global-padding: true` 启用数据帧填充。
+`alterId` 为必填项。`alterId: 0` 使用 VMess AEAD 认证，正数使用老式认证。`cipher` 支持 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none` 和 `zero`。AES-GCM 与 ChaCha20-Poly1305 可通过 `global-padding: true` 启用数据帧填充，通过 `authenticated-length: true` 启用长度认证。
 
 VMess 默认使用 TCP，也可通过 `network: ws` 或 `network: grpc` 指定传输。WebSocket 路径与请求头通过 `ws-opts` 设置，gRPC 服务名通过 `grpc-opts.grpc-service-name` 设置。`udp: true` 默认将一个会话绑定到首个目标。设置 `packet-encoding: xudp` 或 `packet-encoding: packetaddr` 可在同一会话内转发多个目标。
 
-兼容性矩阵记录了老式 `alterId`、`aes-128-cfb` 和其他 VMess 选项的支持情况。
+VMess 和 VLESS 复用下节的 WebSocket early data 和 HTTP Upgrade 设置。VMess 的 gRPC 可使用明文 HTTP/2，或通过 `tls: true` 启用 TLS。
 
 ## 配置 VLESS 出站
 
@@ -319,9 +319,11 @@ rules:
 
 WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.headers` 中填写服务端要求的路径及请求头。WSS 使用 HTTP/1.1 升级，SNI 默认取 `ws-opts.headers.Host`，未设置该头时用 `server`。HTTP Upgrade 节点设置 `ws-opts.v2ray-http-upgrade: true`，并可通过 `ws-opts.v2ray-http-upgrade-fast-open: true` 提前发送 VLESS 请求头。
 
+`ws-opts.max-early-data` 设置可随握手发送的字节数。默认将编码后的数据追加到路径，也可通过 `ws-opts.early-data-header-name` 指定请求头。路径中的 `?ed=2048` 会覆盖这两项，使用 `Sec-WebSocket-Protocol` 请求头发送最多 2048 字节。
+
 gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。每条代理流目前使用独立的 HTTP/2 连接，连接池和保活参数仍待实现。
 
-Vision、Reality、WebSocket early data、原生 HTTP/2、XHTTP 和其他传输方式仍待实现。
+Vision、Reality、原生 HTTP/2、XHTTP 和其他传输方式仍待实现。
 
 ## 选择出站代理
 

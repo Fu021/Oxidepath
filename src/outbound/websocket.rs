@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, io, net::Ipv6Addr};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::Deserialize;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -23,17 +24,25 @@ pub(super) struct Options {
     path: String,
     headers: BTreeMap<String, String>,
     max_early_data: i64,
+    early_data_header_name: String,
     v2ray_http_upgrade: bool,
     v2ray_http_upgrade_fast_open: bool,
 }
 
 pub(super) struct Client {
     path: String,
+    query: Option<String>,
     headers: HeaderMap,
     server: String,
     tls: bool,
     raw_upgrade: bool,
     fast_open: bool,
+    early_data: Option<EarlyData>,
+}
+
+struct EarlyData {
+    limit: usize,
+    header: Option<HeaderName>,
 }
 
 pub(super) type Transport = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
@@ -46,9 +55,25 @@ impl Client {
             .query_pairs()
             .find(|(name, _)| name == "ed")
             .and_then(|(_, value)| value.parse::<i64>().ok());
-        if query_limit.unwrap_or(options.max_early_data) > 0 {
-            return Err(invalid("WebSocket early data is not yet supported"));
-        }
+        let limit = query_limit.unwrap_or(options.max_early_data);
+        let early_data = if limit > 0 {
+            let header = if query_limit.is_some() {
+                Some(HeaderName::from_static("sec-websocket-protocol"))
+            } else if options.early_data_header_name.is_empty() {
+                None
+            } else {
+                Some(
+                    HeaderName::from_bytes(options.early_data_header_name.as_bytes())
+                        .map_err(io::Error::other)?,
+                )
+            };
+            Some(EarlyData {
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
+                header,
+            })
+        } else {
+            None
+        };
         if query_limit.is_some() {
             let pairs: Vec<_> = url
                 .query_pairs()
@@ -60,11 +85,6 @@ impl Client {
                 url.query_pairs_mut().extend_pairs(pairs);
             }
         }
-        let mut path = url.path().to_owned();
-        if let Some(query) = url.query().filter(|query| !query.is_empty()) {
-            path.push('?');
-            path.push_str(query);
-        }
         let mut headers = HeaderMap::new();
         for (name, value) in options.headers {
             headers.insert(
@@ -73,12 +93,17 @@ impl Client {
             );
         }
         Ok(Self {
-            path,
+            path: url.path().to_owned(),
+            query: url
+                .query()
+                .filter(|query| !query.is_empty())
+                .map(str::to_owned),
             headers,
             server: server.to_owned(),
             tls,
             raw_upgrade: options.v2ray_http_upgrade,
             fast_open: options.v2ray_http_upgrade && options.v2ray_http_upgrade_fast_open,
+            early_data,
         })
     }
 
@@ -124,7 +149,26 @@ impl Client {
             headers.insert("sec-websocket-key", HeaderValue::from_str(key).unwrap());
         }
 
-        let mut request = format!("GET {} HTTP/1.1\r\n", self.path).into_bytes();
+        let mut path = self.path.clone();
+        let mut initial = initial;
+        if let Some(early_data) = &self.early_data {
+            let (early, remaining) = initial.split_at(initial.len().min(early_data.limit));
+            let encoded = URL_SAFE_NO_PAD.encode(early);
+            if let Some(header) = &early_data.header {
+                headers.insert(
+                    header.clone(),
+                    HeaderValue::from_str(&encoded).map_err(io::Error::other)?,
+                );
+            } else {
+                path.push_str(&encoded);
+            }
+            initial = remaining;
+        }
+        if let Some(query) = &self.query {
+            path.push('?');
+            path.push_str(query);
+        }
+        let mut request = format!("GET {path} HTTP/1.1\r\n").into_bytes();
         for (name, value) in &headers {
             request.extend_from_slice(name.as_str().as_bytes());
             request.extend_from_slice(b": ");
