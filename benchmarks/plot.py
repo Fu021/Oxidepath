@@ -20,10 +20,14 @@ from bench import summarize
 
 
 BINARIES = ("mihomo", "baseline", "oxidepath")
-LABELS = ("原版 mihomo", "main 基线", "当前版本")
-COLORS = ("#707887", "#3876c3", "#00866a")
+DISPLAY_SERIES = {
+    "mihomo": ("原版 mihomo", "#707887"),
+    "meow": ("meow-rs", "#8157ae"),
+    "baseline": ("main 基线", "#3876c3"),
+    "oxidepath": ("当前版本", "#00866a"),
+}
+LABELS, COLORS = zip(*(DISPLAY_SERIES[name] for name in BINARIES))
 ARCHITECTURES = {"x86_64": "x86-64", "aarch64": "ARM64"}
-MEOW_COLOR = "#8157ae"
 CHINESE_FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 GBIT = 1e-3
 MIB = 1 / 1024
@@ -373,6 +377,10 @@ def plot_batch(directory, batch, checks, font):
 def plot_meow(directory, batch, source, font):
     reference_version = batch[0][2]["reference"]["version"]
     _, colors, labels = series(batch[0][1], batch[0][2])
+    legend = dict(zip(BINARIES, zip(labels, colors)))
+    meow_label, meow_color = DISPLAY_SERIES["meow"]
+    legend["meow"] = (f"{meow_label} README {source['meow_version']}", meow_color)
+    entries = [legend[name] for name in DISPLAY_SERIES if name in legend]
     figure, axes = plt.subplots(4, 2, figsize=(12, 14), facecolor="#ffffff")
     figure.subplots_adjust(left=0.14, right=0.97, top=0.865, bottom=0.09, wspace=0.37, hspace=0.55)
     figure.text(0.14, 0.966, "Oxidepath 与 meow-rs 公开基准", fontproperties=font, fontsize=23, color="#14243a")
@@ -382,9 +390,8 @@ def plot_meow(directory, batch, source, font):
         fontproperties=font, fontsize=10, color="#536175",
     )
     figure.legend(
-        [Patch(facecolor=color) for color in (colors[0], MEOW_COLOR, *colors[1:])],
-        (labels[0], f"meow-rs README {source['meow_version']}", *labels[1:]),
-        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(labels) + 1, frameon=False,
+        [Patch(facecolor=color) for _, color in entries], [label for label, _ in entries],
+        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(entries), frameon=False,
         prop=FontProperties(fname=font.get_file(), size=10),
     )
     metrics = {(metric[1], metric[2]): metric for _, panels in FIGURES.values() for metric in panels}
@@ -400,7 +407,7 @@ def plot_meow(directory, batch, source, font):
         external = source["metrics"][source_key]
         meow = 100 * external["meow"] / external["mihomo"]
         groups.append(("macOS M4 Pro\nREADME", [(100, 100, 100), (meow, meow, meow)],
-                       (COLORS[0], MEOW_COLOR)))
+                       (colors[0], meow_color)))
         plot_panel(axis, title, "本组原版 mihomo = 100", higher, groups, font, reference=100)
     notes = axes.flat[-1]
     notes.axis("off")

@@ -8,13 +8,12 @@ from statistics import median
 
 from bench import summarize
 from plot import (
-    ARCHITECTURES, BINARIES, CHINESE_FONT, COLORS, LABELS, MEOW_COLOR,
+    ARCHITECTURES, BINARIES, CHINESE_FONT, DISPLAY_SERIES,
     Patch, chinese_font, plot_panel, plt,
 )
 
 
 NAMES = (*BINARIES, "meow")
-DISPLAY_ORDER = ("mihomo", "meow", "baseline", "oxidepath")
 TITLES = {
     "hysteria2-tcp": "Hysteria2 持续下载",
     "hysteria2-udp": "Hysteria2 UDP 回显",
@@ -226,16 +225,19 @@ def draw(directory, filename, batch, font):
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)
     figure.suptitle(title, fontproperties=font, fontsize=19, x=0.06, y=0.97, ha="left")
-    palette = dict(zip(NAMES, (*COLORS, MEOW_COLOR)))
-    legends = dict(zip(NAMES, (
-        f"{LABELS[0]} {first['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
-        f"{LABELS[2]} {build['candidate'][:7]}", f"meow-rs {build['meow']['version']}",
-    )))
-    compared = [name for name in DISPLAY_ORDER if name in batch[0][3]]
-    figure.legend([Patch(color=palette[name]) for name in compared], [legends[name] for name in compared],
+    versions = {
+        "mihomo": first["reference"]["version"],
+        "meow": build["meow"]["version"],
+        "baseline": build["baseline"][:7],
+        "oxidepath": build["candidate"][:7],
+    }
+    compared = [name for name in DISPLAY_SERIES if name in batch[0][3]]
+    colors = [DISPLAY_SERIES[name][1] for name in compared]
+    labels = [f"{DISPLAY_SERIES[name][0]} {versions[name]}" for name in compared]
+    figure.legend([Patch(color=color) for color in colors], labels,
                   loc="upper left",
                   bbox_to_anchor=(0.055, 0.91 if len(panels) == 4 else 0.935),
-                  ncol=4, prop=font, frameon=False)
+                  ncol=len(labels), prop=font, frameon=False)
 
     for axis, (label, key, unit, scale, higher) in zip(axes.flat, panels):
         if scale is None:
@@ -254,7 +256,7 @@ def draw(directory, filename, batch, font):
             for replica_values in zip(*comparable):
                 values.append(tuple(scale * stat(value[field] for value in replica_values)
                                     for field, stat in (("median", median), ("min", min), ("max", max))))
-            groups.append((f"{architecture_label}\n{len(comparable)} 台", values, [palette[name] for name in compared]))
+            groups.append((f"{architecture_label}\n{len(comparable)} 台", values, colors))
         plot_panel(axis, label, unit, higher, groups, font)
     note = "同机同轮配对。各架构取各机中位数的中位数，细线为配对样本范围。"
     if first.get("classic", {}).get("profile") == "tuic-v5":
