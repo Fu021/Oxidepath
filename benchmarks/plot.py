@@ -382,8 +382,8 @@ def plot_meow(directory, batch, source, font):
         fontproperties=font, fontsize=10, color="#536175",
     )
     figure.legend(
-        [Patch(facecolor=color) for color in (*colors, MEOW_COLOR)],
-        (*labels, f"meow-rs README {source['meow_version']}"),
+        [Patch(facecolor=color) for color in (colors[0], MEOW_COLOR, *colors[1:])],
+        (labels[0], f"meow-rs README {source['meow_version']}", *labels[1:]),
         loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(labels) + 1, frameon=False,
         prop=FontProperties(fname=font.get_file(), size=10),
     )

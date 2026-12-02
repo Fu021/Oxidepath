@@ -14,6 +14,10 @@
 
 **DNS 与规则基线。** 首轮热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**，复测保持同样的相对顺序。20k 域名和 CIDR 的建连加回显快于原版；x86-64 相对 meow-rs 的名次在两轮互换。[首轮](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/)
 
+**DNS 名称复用实验。** 避免重复转换域名后，缓存和 fake-IP 查询与 main 接近，收益未跨架构稳定复现，已撤回。[四机数据](../benchmarks/results/actions-46925241774/)
+
+**AnyTLS 接收缓冲实验。** 32 KiB 初始接收缓冲未稳定降低下载 CPU/GiB，ARM64 单流单位开销上升，已撤回。64 流有 **25/32** 个四方配对，四种实现均出现预热提前 EOF，另用诊断档采集日志。[四机数据](../benchmarks/results/actions-46925241831/)
+
 **补充协议基线。** TUIC v5 四流比原版快 **25% / 29%**，CPU/GiB 低约 **43% / 40%**。基础 VLESS 与 Snell 留下了有效四方长流和 UDP 基线。VMess 的两秒长流出现提前 EOF，需缩短窗口补测。[四机数据](../benchmarks/results/actions-46922727129/)
 
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。

@@ -14,6 +14,7 @@ from plot import (
 
 
 NAMES = (*BINARIES, "meow")
+DISPLAY_ORDER = ("mihomo", "meow", "baseline", "oxidepath")
 TITLES = {
     "hysteria2-tcp": "Hysteria2 持续下载",
     "hysteria2-udp": "Hysteria2 UDP 回显",
@@ -69,7 +70,11 @@ SHORT = (
     ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
     ("建连与回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
-DNS = (("有效查询", "queries_per_second", "次/秒", 1, True), *SHORT[1:])
+DNS = (
+    ("有效查询", "queries_per_second", "次/秒", 1, True),
+    *SHORT[1:-1],
+    ("DNS 查询 P99", "rtt_p99_ms", "毫秒", 1, False),
+)
 
 
 def valid(run):
@@ -222,12 +227,13 @@ def draw(directory, filename, batch, font):
                            bottom=0.11, hspace=0.74, wspace=0.35)
     figure.suptitle(title, fontproperties=font, fontsize=19, x=0.06, y=0.97, ha="left")
     palette = dict(zip(NAMES, (*COLORS, MEOW_COLOR)))
-    legends = (
+    legends = dict(zip(NAMES, (
         f"{LABELS[0]} {first['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
         f"{LABELS[2]} {build['candidate'][:7]}", f"meow-rs {build['meow']['version']}",
-    )
-    compared = NAMES if any(replica[3] == NAMES for replica in batch) else BINARIES
-    figure.legend([Patch(color=palette[name]) for name in compared], legends[:len(compared)], loc="upper left",
+    )))
+    compared = [name for name in DISPLAY_ORDER if name in batch[0][3]]
+    figure.legend([Patch(color=palette[name]) for name in compared], [legends[name] for name in compared],
+                  loc="upper left",
                   bbox_to_anchor=(0.055, 0.91 if len(panels) == 4 else 0.935),
                   ncol=4, prop=font, frameon=False)
 
@@ -239,17 +245,16 @@ def draw(directory, filename, batch, font):
             replicas = [replica for replica in batch if replica[1]["environment"]["architecture"] == architecture]
             if not replicas:
                 continue
-            names = NAMES if all(replica[3] == NAMES for replica in replicas) else BINARIES
             values = []
             comparable = []
             for _, _, summary, _, rounds, _ in replicas:
-                metrics = [summary.get(f"{scenario}/{name}", {}).get(key) for name in names]
+                metrics = [summary.get(f"{scenario}/{name}", {}).get(key) for name in compared]
                 if all(metric and metric["n"] == rounds for metric in metrics):
                     comparable.append(metrics)
             for replica_values in zip(*comparable):
                 values.append(tuple(scale * stat(value[field] for value in replica_values)
                                     for field, stat in (("median", median), ("min", min), ("max", max))))
-            groups.append((f"{architecture_label}\n{len(comparable)} 台", values, [palette[name] for name in names]))
+            groups.append((f"{architecture_label}\n{len(comparable)} 台", values, [palette[name] for name in compared]))
         plot_panel(axis, label, unit, higher, groups, font)
     note = "同机同轮配对。各架构取各机中位数的中位数，细线为配对样本范围。"
     if first.get("classic", {}).get("profile") == "tuic-v5":

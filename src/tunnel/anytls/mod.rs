@@ -36,7 +36,6 @@ const HEART_RESPONSE: u8 = 9;
 const SERVER_SETTINGS: u8 = 10;
 const HEADER_LEN: usize = 7;
 const BUFFER_LEN: usize = 16 * 1024;
-const RECEIVE_BUFFER_LEN: usize = 32 * 1024;
 const STREAM_BUFFER_LEN: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -145,7 +144,7 @@ impl Client {
         let session = Session {
             incoming: Incoming {
                 reader,
-                buffered: Vec::with_capacity(RECEIVE_BUFFER_LEN),
+                buffered: Vec::with_capacity(BUFFER_LEN),
                 offset: 0,
                 version: 0,
                 padding: Arc::clone(&self.pool.padding),
@@ -320,26 +319,21 @@ impl Incoming {
     async fn read(&mut self) -> io::Result<Frame> {
         loop {
             let data = &self.buffered[self.offset..];
-            let mut missing = HEADER_LEN.saturating_sub(data.len());
             if data.len() >= HEADER_LEN {
                 let length = usize::from(u16::from_be_bytes([data[5], data[6]]));
-                let frame_len = HEADER_LEN + length;
-                if data.len() >= frame_len {
+                if data.len() >= HEADER_LEN + length {
                     let start = self.offset + HEADER_LEN;
-                    self.offset += frame_len;
+                    self.offset += HEADER_LEN + length;
                     return Ok(Frame {
                         command: data[0],
                         id: u32::from_be_bytes(data[1..5].try_into().unwrap()),
                         payload: start..self.offset,
                     });
                 }
-                missing = frame_len - data.len();
             }
-            if self.offset != 0 {
-                self.buffered.drain(..self.offset);
-                self.offset = 0;
-            }
-            self.buffered.reserve(missing);
+            self.buffered.drain(..self.offset);
+            self.offset = 0;
+            self.buffered.reserve(BUFFER_LEN);
             if self.reader.read_buf(&mut self.buffered).await? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }

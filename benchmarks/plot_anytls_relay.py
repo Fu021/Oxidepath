@@ -12,11 +12,11 @@ from plot import ARCHITECTURES, CHINESE_FONT, chinese_font, plot_panel, plt, Pat
 
 SERIES = {
     "mihomo": ("原版 mihomo", "#707887"),
+    "meow": ("meow-rs", "#8157ae"),
     "baseline": ("main 基线", "#3876c3"),
     "relay-8": ("当前版本 8 KiB", "#649989"),
     "relay-32": ("当前版本 32 KiB", "#018878"),
     "relay-64": ("当前版本 64 KiB", "#135847"),
-    "meow": ("meow-rs", "#8157ae"),
 }
 STREAMS = (1, 4, 8, 64)
 PANELS = (
