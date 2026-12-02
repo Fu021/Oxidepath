@@ -8,6 +8,7 @@ mod socks5;
 mod tls;
 mod trojan;
 mod vless;
+mod websocket;
 
 use std::{
     collections::HashMap,

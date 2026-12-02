@@ -12,10 +12,14 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
+use tokio_util::either::Either;
 
 use crate::tunnel::{Target, statistics::make_id};
 
-use super::tls::{self, Stream};
+use super::{
+    tls::{self, Stream},
+    websocket,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -34,6 +38,7 @@ pub(crate) struct VlessOptions {
     private_key: String,
     alpn: Option<Vec<String>>,
     network: String,
+    ws_opts: websocket::Options,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -50,10 +55,11 @@ pub(crate) struct Vless {
     pub xudp: bool,
     uuid: [u8; 16],
     tls: Option<tls::Client>,
+    websocket: Option<websocket::Client>,
 }
 
 pub(crate) struct VlessStream {
-    stream: Stream,
+    stream: Either<Stream, Box<websocket::Transport>>,
     response: [u8; 2],
     response_read: usize,
     response_left: usize,
@@ -82,21 +88,25 @@ impl Vless {
             };
             return Err(invalid(message));
         }
-        if matches!(
-            options.network.as_str(),
-            "ws" | "grpc" | "h2" | "http" | "xhttp"
-        ) {
+        if matches!(options.network.as_str(), "grpc" | "h2" | "http" | "xhttp") {
             return Err(invalid("VLESS transport is not yet supported"));
         }
         if !matches!(options.encryption.as_str(), "" | "none") {
             return Err(invalid("VLESS encryption is not yet supported"));
         }
+        let websocket = (options.network == "ws")
+            .then(|| websocket::Client::new(&options.server, options.tls, options.ws_opts))
+            .transpose()?;
+        let ws_alpn = ["http/1.1".to_owned()];
         let tls = options
             .tls
             .then(|| {
                 tls::Client::new(
                     if options.servername.is_empty() {
-                        &options.server
+                        websocket
+                            .as_ref()
+                            .and_then(websocket::Client::host_override)
+                            .unwrap_or(&options.server)
                     } else {
                         &options.servername
                     },
@@ -107,7 +117,11 @@ impl Vless {
                         fingerprint: &options.fingerprint,
                         certificate: &options.certificate,
                         private_key: &options.private_key,
-                        alpn: options.alpn.as_deref(),
+                        alpn: if websocket.is_some() {
+                            Some(&ws_alpn)
+                        } else {
+                            options.alpn.as_deref()
+                        },
                     },
                 )
             })
@@ -128,6 +142,7 @@ impl Vless {
             xudp,
             uuid: parse_uuid(&options.uuid),
             tls,
+            websocket,
         })
     }
 
@@ -176,8 +191,13 @@ impl Vless {
             header.extend_from_slice(&target.port.to_be_bytes());
             encode_host(&target.host, &mut header)?;
         }
-        stream.write_all(&header).await?;
-        stream.flush().await?;
+        let stream = if let Some(websocket) = &self.websocket {
+            Either::Right(Box::new(websocket.connect(stream, &header).await?))
+        } else {
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            Either::Left(stream)
+        };
         Ok(VlessStream {
             stream,
             response: [0; 2],

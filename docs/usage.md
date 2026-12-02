@@ -178,7 +178,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-`uuid` 填服务器分配的 UUID。TCP 传输可使用明文或 TLS。`tls: true` 时，`servername` 默认取 `server`，证书使用系统信任库校验，`alpn` 可按服务器配置指定。`udp: true` 默认使用 XUDP，设置 `packet-encoding: packetaddr` 可切换到 packetaddr。Vision、Reality、WebSocket、gRPC、XHTTP 和其他传输方式仍待实现。
+`uuid` 填服务器分配的 UUID。TCP 传输可使用明文或 TLS。`tls: true` 时，`servername` 默认取 `server`，证书使用系统信任库校验，TCP 传输的 `alpn` 可按服务器配置指定。`udp: true` 默认使用 XUDP，设置 `packet-encoding: packetaddr` 可切换到 packetaddr。
+
+WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.headers` 中填写服务端要求的路径及请求头。WSS 使用 HTTP/1.1 升级，SNI 默认取 `ws-opts.headers.Host`，未设置该头时用 `server`。HTTP Upgrade 节点设置 `ws-opts.v2ray-http-upgrade: true`，并可通过 `ws-opts.v2ray-http-upgrade-fast-open: true` 提前发送 VLESS 请求头。
+
+Vision、Reality、WebSocket early data、gRPC、XHTTP 和其他传输方式仍待实现。
 
 ## 选择出站代理
 

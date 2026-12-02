@@ -31,7 +31,8 @@ Oxidepath/
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
 │   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
-│   │   └── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
+│   │   ├── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
+│   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
@@ -74,6 +75,7 @@ Oxidepath/
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
+│   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
