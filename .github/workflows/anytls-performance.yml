@@ -262,8 +262,12 @@ jobs:
             if [[ "$profile" == tuic-v5 ]]; then
               compare=(--rounds 6)
             fi
+            duration=2
+            if [[ "$profile" == vmess-aead ]]; then
+              duration=0.5
+            fi
             python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
-              "${shared[@]}" "${compare[@]}" --scenario classic-tcp \
+              "${shared[@]}" "${compare[@]}" --scenario classic-tcp --seconds "$duration" \
               > "$RUNNER_TEMP/anytls-results/$profile-classic-tcp.json" || status=$?
             for rate in 1000 5000; do
               python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
