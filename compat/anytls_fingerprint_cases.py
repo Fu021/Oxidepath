@@ -47,7 +47,7 @@ def read_hello(upstream):
     return data
 
 
-def observe_hello(upstream, *, ordered=False):
+def observe_hello(upstream, *, ordered=False, ech_id=None):
     hello = read_hello(upstream)
     session_length = hello[38]
     offset = 39 + session_length
@@ -109,19 +109,28 @@ def observe_hello(upstream, *, ordered=False):
     }
     if ordered:
         result["extension-order"] = extension_order
+    if ech_id is not None:
+        result["ech-encrypted"] = (
+            len(ech) >= 8
+            and ech[:5] == b"\x00\x00\x01\x00\x01"
+            and ech[5] == ech_id
+            and enc_length == 32
+            and encrypted_length > 16
+            and len(ech) == encrypted_length_offset + 2 + encrypted_length
+        )
     for code, name in ((28, "record-size-limit"), (34, "delegated-credentials")):
         if code in extensions:
             result[name] = extensions[code].hex()
     return result
 
 
-def request_hello(wire, proxy, socks_address, *, ordered):
+def request_hello(wire, proxy, socks_address, *, ordered, ech_id=None):
     with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
         client.sendall(b"\x05\x01\x00")
         if stream.read(2) != b"\x05\x00":
             raise ValueError("SOCKS5 did not accept no authentication")
         client.sendall(b"\x05\x01\x00" + socks_address(LOOPBACK, 443) + b"fingerprint")
-        return observe_hello(wire, ordered=ordered)
+        return observe_hello(wire, ordered=ordered, ech_id=ech_id)
 
 
 def exercise_anytls_fingerprints(binary, reference, running_service, check_config, socks_address):

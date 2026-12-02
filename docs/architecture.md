@@ -124,7 +124,7 @@ Oxidepath/
 │   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
-│   ├── anytls_ech_cases.py     AnyTLS ECH 与代理服务器 DNS 差分
+│   ├── anytls_ech_cases.py     AnyTLS ECH、浏览器指纹组合与代理服务器 DNS 差分
 │   ├── anytls_fingerprint_cases.py AnyTLS 浏览器握手和转发差分
 │   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分

@@ -1,11 +1,13 @@
 import base64
 import json
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import tempfile
 
 from anytls_cases import PASSWORD, rejects
+from anytls_fingerprint_cases import CHROME, FINGERPRINTS, request_hello
 from controller_cases import LOOPBACK, TIMEOUT
 from dns_cases import dns_upstream, upstream_response
 from reload_cases import available_ports
@@ -18,6 +20,7 @@ PRIVATE_NAME = "anytls-ech.test"
 COVER_NAME = "anytls-cover.test"
 PROXY_HOST = "anytls-upstream.test"
 DIRECT_HOST = "anytls-direct.test"
+ECH_FINGERPRINTS = (*CHROME, "firefox", "firefox120")
 
 
 def ech_keypair(reference):
@@ -70,6 +73,8 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
             "name": "Relay", "type": "anytls", "server": LOOPBACK, "port": upstream,
             "password": PASSWORD, "sni": PRIVATE_NAME, "udp": True,
         }
+        target = "anytls-target.invalid"
+        udp_port = datagram.getsockname()[1]
         options = [
             ("disabled", {"enable": False, "config": "invalid!"}, True),
             ("inline", {"enable": True, "config": config}, True),
@@ -106,7 +111,6 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
                         PROXY_HOST: [upstream_url(policy)],
                     }
                     selected["server"] = PROXY_HOST
-                udp_port = datagram.getsockname()[1]
                 contents = {
                     "mixed-port": proxy, "dns": dns,
                     "proxies": [selected],
@@ -114,7 +118,6 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
                 }
                 with running_service(binary, json.dumps(contents), proxy, environment=environment):
                     wait_for_stream(proxy, ready)
-                    target = "anytls-target.invalid"
                     if success:
                         passed = stream_probe(proxy, target, origin, b"anytls-ech")
                     else:
@@ -128,6 +131,61 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
                         results["anytls-ech-dns-direct"] = stream_probe(
                             proxy, DIRECT_HOST, ready, b"direct",
                         )
+            for fingerprint in FINGERPRINTS:
+                prefix = f"anytls-ech-fingerprint-{fingerprint}"
+                selected = node | {
+                    "client-fingerprint": fingerprint,
+                    "ech-opts": {"enable": True, "config": config},
+                }
+                results[f"{prefix}-config"] = check_config(
+                    binary, json.dumps({"proxies": [selected]}),
+                )
+                contents = {
+                    "mixed-port": proxy, "proxies": [selected],
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
+                if fingerprint in ECH_FINGERPRINTS:
+                    with socket.create_server((LOOPBACK, 0)) as wire:
+                        wire.settimeout(TIMEOUT)
+                        wire_config = contents | {"proxies": [
+                            selected | {"port": wire.getsockname()[1]},
+                        ]}
+                        with running_service(binary, json.dumps(wire_config), proxy):
+                            wait_for_stream(proxy, ready)
+                            hello = request_hello(
+                                wire, proxy, socks_address, ordered=False,
+                                ech_id=base64.b64decode(config)[6],
+                            )
+                            results[f"{prefix}-outer"] = {
+                                key: hello[key] for key in (
+                                    "sni", "key-shares", "alpn", "cert-compression", "ech-encrypted",
+                                )
+                            }
+                    with running_service(binary, json.dumps(contents), proxy, environment=environment):
+                        wait_for_stream(proxy, ready)
+                        results[f"{prefix}-tcp"] = stream_probe(
+                            proxy, target, origin, bytes(range(256)) * 256,
+                        )
+                        address = socks_address(LOOPBACK, udp_port)
+                        round_trip(client, proxy, datagram, address, address)
+                        results[f"{prefix}-udp"] = True
+                    selected["ech-opts"] = {"enable": True, "config": other_config}
+                with running_service(binary, json.dumps(contents), proxy, environment=environment):
+                    wait_for_stream(proxy, ready)
+                    results[f"{prefix}-rejected"] = rejects(proxy, target, origin)
+            contents = {
+                "mixed-port": proxy,
+                "dns": {"enable": True, "nameserver": [upstream_url(primary)]},
+                "proxies": [node | {
+                    "client-fingerprint": "firefox", "ech-opts": {"enable": True},
+                }],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+            }
+            with running_service(binary, json.dumps(contents), proxy, environment=environment):
+                wait_for_stream(proxy, ready)
+                results["anytls-ech-fingerprint-firefox-dns"] = stream_probe(
+                    proxy, target, origin, b"anytls-ech-dns",
+                )
         results["anytls-ech-dns-private-name"] = primary.queries["udp", f"{PRIVATE_NAME}.", 65] > 0
         results["anytls-ech-dns-dedicated"] = (
             policy.queries["udp", "anytls-override.test.", 65] > 0

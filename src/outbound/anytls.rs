@@ -167,10 +167,10 @@ impl Transport {
         };
         let ech = options.ech_opts.parse(server)?;
         let profile = tls_fingerprint::Profile::parse(&options.client_fingerprint)?;
-        if profile.is_some() && (version != 0 || ech.is_some()) {
+        if profile.is_some() && version != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "AnyTLS client fingerprints with ECH or ShadowTLS are not supported",
+                "AnyTLS client fingerprints with ShadowTLS are not supported",
             ));
         }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
@@ -211,6 +211,7 @@ impl Transport {
                     directory,
                     tls_options,
                     profile,
+                    ech,
                 )?));
             }
             return match ech {
@@ -254,7 +255,7 @@ impl Transport {
                 client.connect(socket, config, resolver).await?,
             )),
             Self::Fingerprint(client) => Ok(Either::Right(Either::Right(Either::Right(Box::new(
-                client.connect(socket).await?,
+                client.connect(socket, config, resolver).await?,
             ))))),
             Self::ShadowTlsV1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();

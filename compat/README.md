@@ -10,7 +10,7 @@
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
-| AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`、ECH 内联或 DNS HTTPS 记录、ShadowTLS v1–v3 的 TCP 和 UDP 转发、控制器列表 | `android`、`360`、旧版 Chrome 变体、`randomized`、指纹与 ECH 或 ShadowTLS 组合、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
+| AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`、ECH 内联或 DNS HTTPS 记录、Chrome 和 Firefox 指纹与 ECH 的转发、ShadowTLS v1–v3 的 TCP 和 UDP 转发、控制器列表 | `android`、`360`、旧版 Chrome 变体、`randomized`、指纹与 ShadowTLS 的组合、ECH 外层扩展排列和完整线缆差分、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | `up`/`down`、QUIC 调优选项、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | gRPC 连接复用、其他传输及 TLS 扩展 |
@@ -90,7 +90,7 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
 
-AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。
+AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。与浏览器指纹组合时，覆盖 Chrome 和 Firefox 各两个版本的外层 SNI、ECH 密文、密钥交换、ALPN、证书压缩及实际转发，同时验证 Safari、iOS、Edge 和 QQ 组合的连接失败行为。
 
 AnyTLS 客户端指纹用例检查九种浏览器 ClientHello 的密码套件、密钥交换组、扩展、GREASE 位置、ALPN 和证书压缩选项，并核对固定顺序的扩展。转发差分覆盖跨记录 TCP 载荷、UDP、错误证书名称、TLS 1.2 及 TLS 1.3 握手重试。`random` 用例核对同一进程内多次连接使用同一个已支持的指纹。
 
