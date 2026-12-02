@@ -6,6 +6,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use axum::http::{HeaderValue, Uri};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -14,7 +15,7 @@ use tokio::{
 use tokio_util::either::Either;
 
 use crate::tunnel::{
-    Target,
+    Target, grpc,
     statistics::make_id,
     vless::{
         PACKET_ADDR_HOST, decode_packet_address, encode_ip, encode_packet_address, parse_uuid,
@@ -44,11 +45,25 @@ pub(crate) struct VlessOptions {
     alpn: Option<Vec<String>>,
     network: String,
     ws_opts: websocket::Options,
+    grpc_opts: GrpcOptions,
     encryption: String,
     udp: bool,
     packet_addr: bool,
     xudp: bool,
     packet_encoding: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct GrpcOptions {
+    grpc_service_name: String,
+    grpc_user_agent: String,
+}
+
+enum Transport {
+    Tcp,
+    WebSocket(websocket::Client),
+    Grpc { uri: Uri, user_agent: HeaderValue },
 }
 
 pub(crate) struct Vless {
@@ -60,11 +75,11 @@ pub(crate) struct Vless {
     pub xudp: bool,
     uuid: [u8; 16],
     tls: Option<tls::Client>,
-    websocket: Option<websocket::Client>,
+    transport: Transport,
 }
 
 pub(crate) struct VlessStream {
-    stream: Either<Stream, Box<websocket::Transport>>,
+    stream: Either<Stream, Either<Box<websocket::Transport>, Box<grpc::Stream>>>,
     response: [u8; 2],
     response_read: usize,
     response_left: usize,
@@ -93,25 +108,58 @@ impl Vless {
             };
             return Err(invalid(message));
         }
-        if matches!(options.network.as_str(), "grpc" | "h2" | "http" | "xhttp") {
+        if matches!(options.network.as_str(), "h2" | "http" | "xhttp") {
             return Err(invalid("VLESS transport is not yet supported"));
         }
         if !matches!(options.encryption.as_str(), "" | "none") {
             return Err(invalid("VLESS encryption is not yet supported"));
         }
-        let websocket = (options.network == "ws")
-            .then(|| websocket::Client::new(&options.server, options.tls, options.ws_opts))
-            .transpose()?;
-        let ws_alpn = ["http/1.1".to_owned()];
+        let transport = match options.network.as_str() {
+            "ws" => Transport::WebSocket(websocket::Client::new(
+                &options.server,
+                options.tls,
+                options.ws_opts,
+            )?),
+            "grpc" => {
+                let service = if options.grpc_opts.grpc_service_name.is_empty() {
+                    "GunService"
+                } else {
+                    &options.grpc_opts.grpc_service_name
+                };
+                let authority = if !options.servername.is_empty() {
+                    options.servername.clone()
+                } else if options.server.parse::<Ipv6Addr>().is_ok() {
+                    format!("[{}]:{}", options.server, options.port)
+                } else {
+                    format!("{}:{}", options.server, options.port)
+                };
+                let uri = Uri::builder()
+                    .scheme("https")
+                    .authority(authority)
+                    .path_and_query(grpc::service_path(service))
+                    .build()
+                    .map_err(io::Error::other)?;
+                let user_agent = if options.grpc_opts.grpc_user_agent.is_empty() {
+                    HeaderValue::from_static("grpc-go/1.36.0")
+                } else {
+                    HeaderValue::from_str(&options.grpc_opts.grpc_user_agent)
+                        .map_err(io::Error::other)?
+                };
+                Transport::Grpc { uri, user_agent }
+            }
+            _ => Transport::Tcp,
+        };
+        let (host_override, alpn) = match &transport {
+            Transport::WebSocket(client) => (client.host_override(), Some(["http/1.1".into()])),
+            Transport::Grpc { .. } => (None, Some(["h2".into()])),
+            Transport::Tcp => (None, None),
+        };
         let tls = options
             .tls
             .then(|| {
                 tls::Client::new(
                     if options.servername.is_empty() {
-                        websocket
-                            .as_ref()
-                            .and_then(websocket::Client::host_override)
-                            .unwrap_or(&options.server)
+                        host_override.unwrap_or(&options.server)
                     } else {
                         &options.servername
                     },
@@ -122,11 +170,10 @@ impl Vless {
                         fingerprint: &options.fingerprint,
                         certificate: &options.certificate,
                         private_key: &options.private_key,
-                        alpn: if websocket.is_some() {
-                            Some(&ws_alpn)
-                        } else {
-                            options.alpn.as_deref()
-                        },
+                        alpn: alpn
+                            .as_ref()
+                            .map(|values| values.as_slice())
+                            .or(options.alpn.as_deref()),
                     },
                 )
             })
@@ -147,7 +194,7 @@ impl Vless {
             xudp,
             uuid: parse_uuid(&options.uuid),
             tls,
-            websocket,
+            transport,
         })
     }
 
@@ -196,12 +243,26 @@ impl Vless {
             header.extend_from_slice(&target.port.to_be_bytes());
             encode_host(&target.host, &mut header)?;
         }
-        let stream = if let Some(websocket) = &self.websocket {
-            Either::Right(Box::new(websocket.connect(stream, &header).await?))
-        } else {
-            stream.write_all(&header).await?;
-            stream.flush().await?;
-            Either::Left(stream)
+        let stream = match &self.transport {
+            Transport::Tcp => {
+                stream.write_all(&header).await?;
+                stream.flush().await?;
+                Either::Left(stream)
+            }
+            Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
+                websocket.connect(stream, &header).await?,
+            ))),
+            Transport::Grpc { uri, user_agent } => {
+                if let Either::Right(tls) = &stream
+                    && tls.get_ref().1.alpn_protocol() != Some(b"h2")
+                {
+                    return Err(invalid("gRPC upstream did not negotiate HTTP/2"));
+                }
+                let mut grpc = grpc::connect(stream, uri.clone(), user_agent.clone()).await?;
+                grpc.write_all(&header).await?;
+                grpc.flush().await?;
+                Either::Right(Either::Right(Box::new(grpc)))
+            }
         };
         Ok(VlessStream {
             stream,

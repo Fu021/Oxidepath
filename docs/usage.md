@@ -105,6 +105,8 @@ rules:
 
 在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。
 
+设置 `grpc-service-name: GunService` 可监听 VLESS gRPC。服务名对应 `/GunService/Tun`，也可填写以 `/` 开头的完整路径。gRPC 和 WebSocket 可共用一个监听端口。监听器配置证书时，gRPC 通过 TLS 协商 HTTP/2。明文测试需设置 `allow-insecure: true`。
+
 VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux、Vision 和 Reality 入站仍待实现。
 
 ## 配置 Trojan 入站
@@ -230,7 +232,9 @@ rules:
 
 WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.headers` 中填写服务端要求的路径及请求头。WSS 使用 HTTP/1.1 升级，SNI 默认取 `ws-opts.headers.Host`，未设置该头时用 `server`。HTTP Upgrade 节点设置 `ws-opts.v2ray-http-upgrade: true`，并可通过 `ws-opts.v2ray-http-upgrade-fast-open: true` 提前发送 VLESS 请求头。
 
-Vision、Reality、WebSocket early data、gRPC、XHTTP 和其他传输方式仍待实现。
+gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。每条代理流目前使用独立的 HTTP/2 连接，连接池和保活参数仍待实现。
+
+Vision、Reality、WebSocket early data、原生 HTTP/2、XHTTP 和其他传输方式仍待实现。
 
 ## 选择出站代理
 

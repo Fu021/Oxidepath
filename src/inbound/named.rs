@@ -60,6 +60,7 @@ pub(crate) struct RawListener {
     client_auth_type: Option<String>,
     client_auth_cert: Option<String>,
     ws_path: Option<String>,
+    grpc_service_name: Option<String>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -146,6 +147,7 @@ impl NamedListener {
                 tls_options,
                 raw.allow_insecure.unwrap_or_default(),
                 raw.ws_path.unwrap_or_default(),
+                raw.grpc_service_name.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Vless(server)), None)
@@ -173,8 +175,13 @@ impl NamedListener {
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Trojan(server)), None)
         } else {
-            if raw.allow_insecure.is_some() || raw.ws_path.is_some() {
-                return Err("allow-insecure and ws-path require a VLESS listener".into());
+            if raw.allow_insecure.is_some()
+                || raw.ws_path.is_some()
+                || raw.grpc_service_name.is_some()
+            {
+                return Err(
+                    "allow-insecure, ws-path and grpc-service-name require a VLESS listener".into(),
+                );
             }
             let users = raw
                 .users

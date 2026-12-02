@@ -1,3 +1,4 @@
+pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;

@@ -3,6 +3,7 @@ from pathlib import Path
 import socket
 import ssl
 import tempfile
+import time
 import uuid
 
 from controller_cases import LOOPBACK, TIMEOUT
@@ -13,9 +14,9 @@ from vless_cases import UUID
 from vless_inbound_cases import request_header
 
 
-def tls_probe(port, context, header):
+def tls_probe(port, context, header, timeout=TIMEOUT):
     try:
-        with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
+        with socket.create_connection((LOOPBACK, port), timeout) as client:
             with context.wrap_socket(client, server_hostname="vless-mtls.test") as tls:
                 with tls.makefile("rb") as stream:
                     tls.sendall(header + b"echo")
@@ -54,6 +55,8 @@ def exercise_vless_mtls_inbound(binary, running_service):
         trust_path = "client-authority.pem"
         files = {trust_path: authority[0].read_text()}
         header = request_header(uuid.UUID(UUID), LOOPBACK, origin)
+        ready = ssl.create_default_context(cafile=authority[0])
+        ready.load_cert_chain(*clients["trusted"])
         for name, options in (
             ("disabled", {}),
             ("request", {"client-auth-type": "request"}),
@@ -68,6 +71,16 @@ def exercise_vless_mtls_inbound(binary, running_service):
         ):
             config = {"listeners": [listener | options], "rules": ["MATCH,DIRECT"]}
             with running_service(binary, json.dumps(config), port, files=files):
+                deadline = time.monotonic() + TIMEOUT
+                while time.monotonic() < deadline:
+                    try:
+                        if tls_probe(port, ready, header, timeout=0.2):
+                            break
+                    except TimeoutError:
+                        pass
+                    time.sleep(0.02)
+                else:
+                    raise TimeoutError(f"VLESS TLS listener did not finish starting ({name})")
                 for version, protocol in (
                     ("tls12", ssl.TLSVersion.TLSv1_2),
                     ("tls13", ssl.TLSVersion.TLSv1_3),

@@ -14,12 +14,12 @@
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
 | Trojan 入站 | TCP/TLS、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | WebSocket、gRPC、Reality、ECH、smux、Shadowsocks 扩展及更多重载边界 |
-| VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
+| VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC 连接生命周期和异常帧边界、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | 标准 TCP/TLS 传输、IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一 TLS 会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | WebSocket、gRPC、Reality、ECH、TLS 指纹、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和原生 UDP，IPv4/IPv6 和域名目标，内联订阅、`select` 组与控制器列表 | AEAD-2022、其他密码套件、插件和 UDP over TCP |
-| VLESS 出站 | TCP、WebSocket 和 HTTP Upgrade，UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Vision、Reality、WebSocket early data、HTTP、HTTP/2、gRPC、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
+| VLESS 出站 | TCP、WebSocket、HTTP Upgrade 和 gRPC，UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Vision、Reality、WebSocket early data、HTTP、原生 HTTP/2 传输、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
@@ -52,6 +52,8 @@ Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游�
 VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半关闭和 UDP 多目标转发，并在 TLS 上重复验证 XUDP 和 packetaddr。独立的 TLS 夹具记录 SNI、ALPN 和请求头，分段发送 VLESS 响应头及附加数据，验证客户端能完整收到应用载荷。
 
 VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。HTTP Upgrade Fast Open 用例进一步观察上游发送 `101` 前能否收到 VLESS 请求头。
+
+VLESS gRPC 用例分别验证 Oxidepath 出站和入站与固定版互通。明文 HTTP/2 和 TLS 均覆盖默认及自定义服务路径、错误服务名拒绝、共用监听端口的 WebSocket、跨多个 HTTP/2 帧的 TCP 载荷、IPv6，以及 XUDP 和 packetaddr 的多目标转发。
 
 VLESS 入站用例以固定版 mihomo 为客户端，分别连接固定版与 Oxidepath 的监听器。TCP/TLS 用例比较目标地址解析、用户和监听器名称、回包前缀与半关闭行为，并检查 TLS 监听器拒绝明文请求。WebSocket/WSS 用例覆盖路径匹配、查询参数、HTTP Upgrade、Fast Open，以及 VLESS 请求头分布在 early data 与后续 WebSocket 帧中的情况。
 

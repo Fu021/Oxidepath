@@ -19,7 +19,7 @@ use tokio_util::either::Either;
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target,
+        Target, grpc,
         statistics::Manager,
         vless::{PACKET_ADDR_HOST, parse_uuid, read_target},
     },
@@ -28,9 +28,10 @@ use crate::{
 use super::{HANDSHAKE_TIMEOUT, Peer, tls, vless_udp, websocket};
 
 pub(super) struct Server {
-    users: HashMap<[u8; 16], String>,
+    users: Arc<HashMap<[u8; 16], String>>,
     tls: Option<TlsAcceptor>,
     websocket_path: String,
+    grpc_path: Option<Arc<str>>,
 }
 
 impl Server {
@@ -40,15 +41,20 @@ impl Server {
         tls_options: tls::Options<'_>,
         allow_insecure: bool,
         websocket_path: String,
+        grpc_service: String,
     ) -> io::Result<Self> {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("VLESS ws-path must start with a slash"));
         }
-        let alpn = if websocket_path.is_empty() {
-            Vec::new()
-        } else {
-            vec![b"http/1.1".to_vec()]
-        };
+        let mut alpn = Vec::new();
+        if !websocket_path.is_empty() {
+            alpn.push(b"http/1.1".to_vec());
+        }
+        let grpc_path =
+            (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
+        if grpc_path.is_some() {
+            alpn.insert(0, b"h2".to_vec());
+        }
         let tls = tls_options.acceptor(directory, alpn)?;
         if tls.is_none() && !allow_insecure {
             return Err(invalid("VLESS listener requires TLS or allow-insecure"));
@@ -58,9 +64,10 @@ impl Server {
             .map(|(uuid, name)| (parse_uuid(&uuid), name))
             .collect();
         Ok(Self {
-            users,
+            users: Arc::new(users),
             tls,
             websocket_path,
+            grpc_path,
         })
     }
 
@@ -68,76 +75,201 @@ impl Server {
         &self,
         stream: TcpStream,
         peer: &Peer,
-        snapshot: &Snapshot,
+        snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (mut client, user, request) = timeout(HANDSHAKE_TIMEOUT, async {
-            let stream = if let Some(tls) = &self.tls {
-                Either::Right(Box::new(tls.accept(stream).await?))
-            } else {
-                Either::Left(stream)
-            };
-            let stream = BufReader::new(stream);
-            let (transport, early_data) = if self.websocket_path.is_empty() {
-                (Either::Left(stream), Bytes::new())
-            } else {
-                websocket::accept(stream, &self.websocket_path).await?
-            };
-            let mut stream = Response {
-                stream: transport,
-                early_data,
-                header_written: 0,
-            };
-            let mut header = [0; 19];
-            stream.read_exact(&mut header).await?;
-            if header[0] != 0 {
-                return Err(invalid("unsupported VLESS version"));
-            }
-            let uuid: [u8; 16] = header[1..17].try_into().unwrap();
-            let user = self.users.get(&uuid).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user")
-            })?;
-            let command = if header[17] == 0 {
-                header[18]
-            } else {
-                let mut buffer = [0; 255];
-                let addons = &mut buffer[..usize::from(header[17])];
-                addons[0] = header[18];
-                stream.read_exact(&mut addons[1..]).await?;
-                validate_addons(addons)?;
-                stream.read_u8().await?
-            };
-            let request = match command {
-                1 => Request::Tcp(read_target(&mut stream).await?),
-                2 => {
-                    let target = read_target(&mut stream).await?;
-                    Request::Udp(if target.host == PACKET_ADDR_HOST {
-                        vless_udp::Request::PacketAddr
-                    } else {
-                        vless_udp::Request::Fixed(target)
-                    })
-                }
-                3 => Request::Udp(vless_udp::Request::Xudp),
-                _ => return Err(invalid("unsupported VLESS command")),
-            };
-            Ok((stream, user, request))
-        })
-        .await??;
-        let target = match request {
-            Request::Tcp(target) => target,
-            Request::Udp(request) => {
-                return vless_udp::relay(client, request, peer, snapshot, manager, user).await;
-            }
+        let mut stream = match &self.tls {
+            Some(tls) => Either::Right(Box::new(
+                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
+            )),
+            None => Either::Left(stream),
         };
-        let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;
-        let mut cancelled = origin.guard.cancelled.clone();
-        tokio::select! {
-            result = copy_bidirectional(&mut client, &mut origin) => {
-                result?;
+        let mut prefix = Bytes::new();
+        if let Some(path) = &self.grpc_path {
+            if self.websocket_path.is_empty() {
+                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
             }
-            _ = cancelled.changed() => {}
+            let mut first = [0; 4];
+            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
+            prefix = Bytes::copy_from_slice(&first);
+            if &first == b"PRI " {
+                return self
+                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
+                    .await;
+            }
+        }
+        let stream = Replay { prefix, stream };
+        let (stream, early_data) = if self.websocket_path.is_empty() {
+            (Either::Left(stream), Bytes::new())
+        } else {
+            let (transport, early_data) = timeout(
+                HANDSHAKE_TIMEOUT,
+                websocket::accept(BufReader::new(stream), &self.websocket_path),
+            )
+            .await??;
+            (Either::Right(transport), early_data)
+        };
+        serve_request(stream, early_data, &self.users, peer, snapshot, manager).await
+    }
+
+    async fn serve_grpc(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        path: &Arc<str>,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let mut connection = timeout(HANDSHAKE_TIMEOUT, h2::server::handshake(stream))
+            .await?
+            .map_err(io::Error::other)?;
+        while let Some(accepted) = connection.accept().await {
+            let (request, response) = accepted.map_err(io::Error::other)?;
+            let path = Arc::clone(path);
+            let peer = peer.clone();
+            let manager = Arc::clone(manager);
+            let users = Arc::clone(&self.users);
+            let snapshot = Arc::clone(snapshot);
+            tokio::spawn(async move {
+                let result = async {
+                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                        return Ok(());
+                    };
+                    serve_request(stream, Bytes::new(), &users, &peer, &snapshot, &manager).await
+                }
+                .await;
+                if let Err(error) = result
+                    && snapshot.config.log_level() == crate::config::LogLevel::Debug
+                {
+                    eprintln!("oxidepath: VLESS gRPC stream {error}");
+                }
+            });
         }
         Ok(())
+    }
+}
+
+async fn serve_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    early_data: Bytes,
+    users: &HashMap<[u8; 16], String>,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+) -> io::Result<()> {
+    let stream = Response {
+        stream,
+        early_data,
+        header_written: 0,
+    };
+    let (client, user, request) = timeout(HANDSHAKE_TIMEOUT, read_request(stream, users)).await??;
+    relay_request(client, request, peer, snapshot, manager, user).await
+}
+
+async fn read_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    users: &HashMap<[u8; 16], String>,
+) -> io::Result<(
+    BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
+    &String,
+    Request,
+)> {
+    let mut stream = BufReader::new(stream);
+    let mut header = [0; 19];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 0 {
+        return Err(invalid("unsupported VLESS version"));
+    }
+    let uuid: [u8; 16] = header[1..17].try_into().unwrap();
+    let user = users
+        .get(&uuid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user"))?;
+    let command = if header[17] == 0 {
+        header[18]
+    } else {
+        let mut buffer = [0; 255];
+        let addons = &mut buffer[..usize::from(header[17])];
+        addons[0] = header[18];
+        stream.read_exact(&mut addons[1..]).await?;
+        validate_addons(addons)?;
+        stream.read_u8().await?
+    };
+    let request = match command {
+        1 => Request::Tcp(read_target(&mut stream).await?),
+        2 => {
+            let target = read_target(&mut stream).await?;
+            Request::Udp(if target.host == PACKET_ADDR_HOST {
+                vless_udp::Request::PacketAddr
+            } else {
+                vless_udp::Request::Fixed(target)
+            })
+        }
+        3 => Request::Udp(vless_udp::Request::Xudp),
+        _ => return Err(invalid("unsupported VLESS command")),
+    };
+    Ok((stream, user, request))
+}
+
+async fn relay_request(
+    mut client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
+    request: Request,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+    user: &str,
+) -> io::Result<()> {
+    let target = match request {
+        Request::Tcp(target) => target,
+        Request::Udp(request) => {
+            return vless_udp::relay(client, request, peer, snapshot, manager, user).await;
+        }
+    };
+    let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;
+    let mut cancelled = origin.guard.cancelled.clone();
+    tokio::select! {
+        result = copy_bidirectional(&mut client, &mut origin) => {
+            result?;
+        }
+        _ = cancelled.changed() => {}
+    }
+    Ok(())
+}
+
+struct Replay<Stream> {
+    prefix: Bytes,
+    stream: Stream,
+}
+
+impl<Stream: AsyncRead + Unpin> AsyncRead for Replay<Stream> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let count = output.remaining().min(self.prefix.len());
+            output.put_slice(&self.prefix.split_to(count));
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stream).poll_read(context, output)
+    }
+}
+
+impl<Stream: AsyncWrite + Unpin> AsyncWrite for Replay<Stream> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 

@@ -22,7 +22,7 @@ Oxidepath/
 │   │   ├── socks5_udp.rs        SOCKS5 UDP 封装与共享数据报会话中继
 │   │   ├── tls.rs               入站 TLS 和客户端证书验证
 │   │   ├── trojan.rs            Trojan 监听、密码校验和 UDP 分帧
-│   │   ├── vless.rs             VLESS TCP/TLS 监听、认证与首包响应
+│   │   ├── vless.rs             VLESS 监听、传输分流、认证与首包响应
 │   │   ├── vless_udp.rs         VLESS 固定目标 UDP、XUDP 和 packetaddr 入站分帧
 │   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
 │   ├── outbound/
@@ -40,6 +40,7 @@ Oxidepath/
 │   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
+│   │   ├── grpc.rs              入站与出站共享的 gRPC 分帧与 HTTP/2 流
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
@@ -85,6 +86,7 @@ Oxidepath/
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
+│   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
