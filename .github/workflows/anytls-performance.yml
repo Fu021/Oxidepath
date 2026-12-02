@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, vless-base]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -314,6 +314,15 @@ jobs:
             done
           done
           exit "$status"
+      - name: Diagnose VMess long stream EOF
+        if: env.PROFILE == 'vmess-diagnose'
+        run: |
+          python3 benchmarks/bench.py --suite classic --classic-profile vmess-aead --scenario classic-tcp \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going \
+            --tcp-streams 4 --seconds 3 --debug-client-logs \
+            > "$RUNNER_TEMP/anytls-results/vmess-aead-diagnose.json"
       - name: Measure DNS and rule-provider workloads
         if: env.PROFILE == 'dns-rules'
         run: |

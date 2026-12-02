@@ -874,7 +874,7 @@ def main():
                         help="inbound protocol for fixed-size TCP transfer workloads")
     parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
     parser.add_argument("--debug-anytls-logs", "--debug-client-logs", dest="debug_client_logs",
-                        action="store_true", help="record AnyTLS client and upstream logs for diagnosis")
+                        action="store_true", help="record AnyTLS or VMess client logs for diagnosis")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
@@ -894,8 +894,10 @@ def main():
     sizes = dict.fromkeys(args.anytls_relay_size or ())
     if args.suite != "anytls" and sizes:
         parser.error("--anytls-relay-size requires the AnyTLS suite")
-    if args.debug_client_logs and args.suite != "anytls":
-        parser.error("--debug-anytls-logs requires the AnyTLS suite")
+    if args.debug_client_logs and not (
+        args.suite == "anytls" or (args.suite == "classic" and args.classic_profile == "vmess-aead")
+    ):
+        parser.error("--debug-client-logs requires an AnyTLS or VMess AEAD workload")
     if args.anytls_echo_probe_delay_ms is not None and (
         args.anytls_echo_probe_delay_ms < 0 or args.suite != "anytls"
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
