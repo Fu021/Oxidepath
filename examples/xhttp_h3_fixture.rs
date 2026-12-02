@@ -55,6 +55,7 @@ async fn main() -> Result<(), Failure> {
     let endpoint = Endpoint::server(quic, bind.parse()?)?;
     println!("{}", endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {
+        eprintln!("xhttp-h3-accept");
         tokio::spawn(async move {
             if let Err(error) = receive(incoming, upstream, requests).await {
                 eprintln!("{error}");

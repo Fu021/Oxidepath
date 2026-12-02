@@ -112,9 +112,9 @@ pub(crate) async fn dial_policy(
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
             if let Entry::Vless(proxy) = proxy.as_ref()
-                && proxy.is_http3()
+                && proxy.uses_xhttp_endpoint()
             {
-                let (stream, remote) = proxy.connect_http3(target, config, resolver).await?;
+                let (stream, remote) = proxy.connect_xhttp(target, config, resolver).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
                         Box::new(stream),

@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import select
 import subprocess
 import tempfile
@@ -15,12 +16,12 @@ from vmess_cases import UUID
 
 
 @contextmanager
-def forwarder(binary, upstream, certificate, key, *options):
+def forwarder(binary, upstream, certificate, key, *options, capture=None):
     with (
         tempfile.TemporaryFile(mode="w+", encoding="utf-8") as logs,
         subprocess.Popen(
             [binary, f"{LOOPBACK}:0", f"{LOOPBACK}:{upstream}", certificate, key, *options],
-            stdout=subprocess.PIPE, stderr=logs, text=True,
+            stdout=subprocess.PIPE, stderr=capture or logs, text=True,
         ) as process,
     ):
         try:
@@ -31,8 +32,12 @@ def forwarder(binary, upstream, certificate, key, *options):
                 raise RuntimeError(f"XHTTP HTTP/3 fixture exited with {process.wait(timeout=TIMEOUT)}")
             yield int(address.rsplit(":", 1)[1])
         except Exception as error:
-            logs.seek(0)
-            error.add_note(f"XHTTP HTTP/3 fixture output:\n{logs.read()}")
+            if capture is None:
+                logs.seek(0)
+                output = logs.read()
+            else:
+                output = Path(capture.name).read_text(encoding="utf-8")
+            error.add_note(f"XHTTP HTTP/3 fixture output:\n{output}")
             raise
         finally:
             if process.poll() is None:

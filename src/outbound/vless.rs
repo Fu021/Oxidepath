@@ -234,20 +234,20 @@ impl Vless {
         self.open(socket, 1, Some(target), config, resolver).await
     }
 
-    pub fn is_http3(&self) -> bool {
-        matches!(&self.transport, Transport::Xhttp(client) if client.is_http3())
+    pub fn uses_xhttp_endpoint(&self) -> bool {
+        matches!(&self.transport, Transport::Xhttp(client) if client.is_http3() || client.is_pooled())
     }
 
-    pub async fn connect_http3(
+    pub async fn connect_xhttp(
         &self,
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<(VlessStream, std::net::IpAddr)> {
-        self.open_http3(1, Some(target), config, resolver).await
+        self.open_xhttp(1, Some(target), config, resolver).await
     }
 
-    pub async fn associate_http3(
+    pub async fn associate_xhttp(
         &self,
         destination: SocketAddr,
         config: &Config,
@@ -262,7 +262,7 @@ impl Vless {
         } else {
             (2, Some(&magic))
         };
-        let (stream, _) = self.open_http3(command, target, config, resolver).await?;
+        let (stream, _) = self.open_xhttp(command, target, config, resolver).await?;
         Ok(self.make_association(stream, destination))
     }
 
@@ -295,7 +295,7 @@ impl Vless {
         }
     }
 
-    async fn open_http3(
+    async fn open_xhttp(
         &self,
         command: u8,
         target: Option<&Target>,
@@ -308,7 +308,14 @@ impl Vless {
         let Transport::Xhttp(client) = &self.transport else {
             return Err(invalid("missing XHTTP client"));
         };
-        let (mut stream, remote) = client.connect_http3(config, resolver).await?;
+        let (mut stream, remote) = if client.is_pooled() {
+            let (stream, remote) = client
+                .connect_pooled(&self.server, self.tls.as_ref(), config, resolver)
+                .await?;
+            (Either::Right(stream), remote)
+        } else {
+            client.connect_http3(config, resolver).await?
+        };
         stream.write_all(&self.header(command, target)?).await?;
         Ok((
             Either::Left(UnpaddedStream {

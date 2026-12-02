@@ -1,5 +1,6 @@
 pub(super) mod h3;
 mod layout;
+mod reuse;
 
 use std::{
     collections::BTreeMap,
@@ -21,7 +22,7 @@ use hyper::{
     client::conn::{http1, http2},
     http::uri::Authority,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::Rng;
 use serde::Deserialize;
 use tokio::{
@@ -54,6 +55,7 @@ pub(super) struct Options {
     uplink_http_method: String,
     sc_max_each_post_bytes: RangeOption,
     sc_min_posts_interval_ms: RangeOption,
+    reuse_settings: Option<reuse::Options>,
     pub download_settings: Option<DownloadSettings>,
     #[serde(flatten)]
     layout: LayoutOptions,
@@ -78,6 +80,7 @@ pub(super) struct DownloadSettings {
     pub private_key: Option<String>,
     pub servername: Option<String>,
     pub client_fingerprint: Option<String>,
+    reuse_settings: Option<reuse::Options>,
 }
 
 pub(super) struct DownloadEndpoint {
@@ -93,7 +96,7 @@ pub(super) enum DownloadTransport {
     Quic(Box<H3Endpoint>),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum RangeOption {
     Text(String),
@@ -137,27 +140,68 @@ pub(super) struct Client {
     post_interval_ms: RangeInclusive<usize>,
     download: Option<Box<Download>>,
     h3: Option<Box<H3Endpoint>>,
+    pool: Option<Arc<reuse::Pool>>,
 }
 
 struct Download {
     endpoint: DownloadEndpoint,
     requests: Requests,
+    pool: Option<Arc<reuse::Pool>>,
 }
 
 impl Download {
-    async fn connect(&self, config: &Config, resolver: Option<&Resolver>) -> io::Result<h3::Link> {
+    async fn connect(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(h3::Link, Option<reuse::Lease>)> {
+        if let Some(pool) = &self.pool
+            && !self.requests.http1
+        {
+            let lease = pool
+                .acquire(|| self.pooled_connect(config, resolver))
+                .await?;
+            let (connection, _) = lease.connection()?;
+            return Ok((connection, Some(lease)));
+        }
+        Ok((self.connect_direct(config, resolver).await?.0, None))
+    }
+
+    async fn pooled_connect(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<reuse::Link> {
+        let (connection, remote) = self.connect_direct(config, resolver).await?;
+        match connection {
+            h3::Link::Tcp(connection) => reuse::Link::h2(connection, remote),
+            h3::Link::Quic(session) => Ok(reuse::Link::H3(session, remote)),
+        }
+    }
+
+    async fn connect_direct(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(h3::Link, std::net::IpAddr)> {
         match &self.endpoint.transport {
             DownloadTransport::Quic(endpoint) => {
-                let (session, _) = endpoint.connect(config, resolver).await?;
-                Ok(h3::Link::Quic(session))
+                let keep_alive = self.pool.as_ref().map_or(0, |pool| pool.keep_alive());
+                let (session, remote) = endpoint.connect(config, resolver, keep_alive).await?;
+                Ok((h3::Link::Quic(session), remote))
             }
             DownloadTransport::Tcp { target, tls } => {
                 let socket = dial_endpoint(target, config, resolver).await?;
+                let remote = socket.peer_addr()?.ip().to_canonical();
                 let socket = match tls {
                     Some(tls) => tls.connect(socket, config, resolver).await?,
                     None => tls::Stream::Left(socket),
                 };
-                Ok(h3::Link::Tcp(handshake(socket, self.requests.http1).await?))
+                let keep_alive = self.pool.as_ref().map_or(0, |pool| pool.keep_alive());
+                Ok((
+                    h3::Link::Tcp(handshake(socket, self.requests.http1, keep_alive).await?),
+                    remote,
+                ))
             }
         }
     }
@@ -224,6 +268,8 @@ impl Client {
             layout,
             http1,
         });
+        let download_reuse = options.reuse_settings.clone();
+        let pool = options.reuse_settings.map(reuse::Pool::new).transpose()?;
         let download = match (download, options.download_settings) {
             (Some(endpoint), Some(settings)) => {
                 let mut requests = (*requests).clone();
@@ -236,7 +282,20 @@ impl Client {
                     requests.headers = request_headers(headers)?;
                 }
                 requests.http1 = protocol(settings.alpn.as_deref().or(alpn)) == "http/1.1";
-                Some(Box::new(Download { endpoint, requests }))
+                let download_pool = if pool.is_some() {
+                    settings
+                        .reuse_settings
+                        .or(download_reuse)
+                        .map(reuse::Pool::new)
+                        .transpose()?
+                } else {
+                    None
+                };
+                Some(Box::new(Download {
+                    endpoint,
+                    requests,
+                    pool: download_pool,
+                }))
             }
             _ => None,
         };
@@ -257,6 +316,7 @@ impl Client {
             post_interval_ms,
             download,
             h3: h3.map(Box::new),
+            pool,
         })
     }
 
@@ -278,6 +338,51 @@ impl Client {
         self.h3.is_some()
     }
 
+    pub fn is_pooled(&self) -> bool {
+        self.pool.is_some() && !self.requests.http1
+    }
+
+    pub async fn connect_pooled(
+        &self,
+        target: &Target,
+        tls: Option<&tls::TransportClient>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(h3::Stream, std::net::IpAddr)> {
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| invalid("missing XHTTP connection pool"))?;
+        let lease = pool
+            .acquire(|| async {
+                if let Some(endpoint) = &self.h3 {
+                    let (session, remote) = endpoint
+                        .connect(config, resolver, pool.keep_alive())
+                        .await?;
+                    return Ok(reuse::Link::H3(session, remote));
+                }
+                let socket = dial_endpoint(target, config, resolver).await?;
+                let remote = socket.peer_addr()?.ip().to_canonical();
+                let socket = match tls {
+                    Some(tls) => tls.connect(socket, config, resolver).await?,
+                    None => tls::Stream::Left(socket),
+                };
+                reuse::Link::h2(handshake(socket, false, pool.keep_alive()).await?, remote)
+            })
+            .await?;
+        let (upload, remote) = lease.connection()?;
+        let (download, download_lease) = match &self.download {
+            Some(download) => {
+                let (connection, lease) = download.connect(config, resolver).await?;
+                (Some((connection, &download.requests)), lease)
+            }
+            None => (None, None),
+        };
+        let mut stream = h3::Stream::connect(upload, download, self).await?;
+        stream.set_leases([Some(lease), download_lease]);
+        Ok((stream, remote))
+    }
+
     pub async fn connect_http3(
         &self,
         config: &Config,
@@ -287,15 +392,16 @@ impl Client {
             .h3
             .as_ref()
             .ok_or_else(|| invalid("missing XHTTP HTTP/3 endpoint"))?;
-        let (upload, remote) = endpoint.connect(config, resolver).await?;
-        let download = match &self.download {
-            Some(download) => Some((
-                download.connect(config, resolver).await?,
-                &download.requests,
-            )),
-            None => None,
+        let (upload, remote) = endpoint.connect(config, resolver, 0).await?;
+        let (download, download_lease) = match &self.download {
+            Some(download) => {
+                let (connection, lease) = download.connect(config, resolver).await?;
+                (Some((connection, &download.requests)), lease)
+            }
+            None => (None, None),
         };
-        let stream = h3::Stream::connect(h3::Link::Quic(upload), download, self).await?;
+        let mut stream = h3::Stream::connect(h3::Link::Quic(upload), download, self).await?;
+        stream.set_leases([None, download_lease]);
         Ok((Either::Right(stream), remote))
     }
 
@@ -306,24 +412,31 @@ impl Client {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Either<Stream, h3::Stream>> {
-        let (requests, mut download, upload_socket) = match &self.download {
-            Some(download) => match download.connect(config, resolver).await? {
-                h3::Link::Tcp(connection) => (&download.requests, connection, Some(socket)),
-                connection @ h3::Link::Quic(_) => {
-                    let upload = handshake(socket, self.requests.http1).await?;
-                    let stream = h3::Stream::connect(
-                        h3::Link::Tcp(upload),
-                        Some((connection, &download.requests)),
-                        self,
-                    )
-                    .await?;
-                    return Ok(Either::Right(stream));
+        let (requests, mut download, upload_socket, download_lease) = match &self.download {
+            Some(download) => {
+                let (connection, lease) = download.connect(config, resolver).await?;
+                match connection {
+                    h3::Link::Tcp(connection) => {
+                        (&download.requests, connection, Some(socket), lease)
+                    }
+                    connection @ h3::Link::Quic(_) => {
+                        let upload = handshake(socket, self.requests.http1, 0).await?;
+                        let mut stream = h3::Stream::connect(
+                            h3::Link::Tcp(upload),
+                            Some((connection, &download.requests)),
+                            self,
+                        )
+                        .await?;
+                        stream.set_leases([None, lease]);
+                        return Ok(Either::Right(stream));
+                    }
                 }
-            },
+            }
             None => (
                 self.requests.as_ref(),
-                handshake(socket, self.requests.http1).await?,
+                handshake(socket, self.requests.http1, 0).await?,
                 upload_socket,
+                None,
             ),
         };
         let (writer, input) = duplex(BUFFER_SIZE);
@@ -336,7 +449,7 @@ impl Client {
             }
             mode => {
                 let mut upload = match upload_socket {
-                    Some(socket) => handshake(socket, self.requests.http1).await?,
+                    Some(socket) => handshake(socket, self.requests.http1, 0).await?,
                     None => match &download {
                         Either::Right(client) => Either::Right(client.clone()),
                         Either::Left(_) => unreachable!(),
@@ -374,6 +487,7 @@ impl Client {
             body: None,
             pending: Bytes::new(),
             upload,
+            _download_lease: download_lease,
         }))
     }
 }
@@ -467,16 +581,25 @@ impl Requests {
     }
 }
 
-async fn handshake(stream: tls::Stream, http1: bool) -> io::Result<Connection> {
+async fn handshake(stream: tls::Stream, http1: bool, keep_alive: i64) -> io::Result<Connection> {
     let stream = TokioIo::new(stream);
     if http1 {
         let (client, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
         tokio::spawn(driver);
         Ok(Either::Left(client))
     } else {
-        let (client, driver) = http2::handshake(TokioExecutor::new(), stream)
-            .await
-            .map_err(io::Error::other)?;
+        let mut builder = http2::Builder::new(TokioExecutor::new());
+        builder.timer(TokioTimer::new());
+        if keep_alive >= 0 {
+            let seconds = if keep_alive == 0 {
+                45
+            } else {
+                keep_alive as u64
+            };
+            builder.keep_alive_interval(Duration::from_secs(seconds));
+            builder.keep_alive_while_idle(true);
+        }
+        let (client, driver) = builder.handshake(stream).await.map_err(io::Error::other)?;
         tokio::spawn(driver);
         Ok(Either::Right(client))
     }
@@ -584,6 +707,7 @@ pub(super) struct Stream {
     body: Option<Incoming>,
     pending: Bytes,
     upload: Option<JoinHandle<io::Result<()>>>,
+    _download_lease: Option<reuse::Lease>,
 }
 
 impl Drop for Stream {

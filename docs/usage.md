@@ -388,7 +388,21 @@ XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host
 
 当上行和下行通过不同端点时，可在 `xhttp-opts.download-settings` 覆盖 `server`、`port`、`tls`、`alpn`、`servername`、`host`、`path`、`headers` 及证书和握手选项。缺省值继承上行配置。显式 `stream-one` 不能配置独立下载端点。节点在 Reality 下使用 `auto` 时，设置独立下载端点会选择 `stream-up`。
 
-设置 `alpn: [h3]` 和 `tls: true` 可使用 HTTP/3。上行和独立下载端点可以分别使用 HTTP/1.1、HTTP/2 或 HTTP/3。使用 HTTP/3 的一侧需启用 TLS，且不支持 Reality。HTTP/3 的 ECH 互通差分和跨会话 HTTP 连接复用仍待补齐。
+设置 `alpn: [h3]` 和 `tls: true` 可使用 HTTP/3。上行和独立下载端点可以分别使用 HTTP/1.1、HTTP/2 或 HTTP/3。HTTP/3 使用 TLS，可配置 ECH。
+
+在 `xhttp-opts.reuse-settings` 配置 HTTP/2 或 HTTP/3 的跨会话连接池（XMUX）。填写 `{}` 可启用默认复用。启用主池后，独立下载端点默认继承主池参数，也可通过 `download-settings.reuse-settings` 单独设置。
+
+```yaml
+xhttp-opts:
+  path: /tunnel
+  mode: stream-up
+  reuse-settings:
+    max-concurrency: 8
+    h-max-reusable-secs: "60-120"
+    h-keep-alive-period: 15
+```
+
+`max-concurrency` 限制每条池中连接同时承载的会话数，`max-connections` 用于控制连接池的大小。两者同时配置且现有连接均达到并发上限时，会新建连接。`c-max-reuse-times` 和 `h-max-request-times` 分别控制每条连接的复用和使用次数，`h-max-reusable-secs` 控制空闲连接的复用时限。这些字段接受整数或范围字符串。`h-keep-alive-period` 以秒计，`0` 使用协议默认间隔，负数关闭保活。
 
 ## 选择出站代理
 

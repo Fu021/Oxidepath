@@ -27,7 +27,7 @@ use crate::{
     tunnel::{Target, quic},
 };
 
-use super::{BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, invalid, tls};
+use super::{BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, invalid, reuse, tls};
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type Bidi = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -35,7 +35,7 @@ type Receive = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 enum Tls {
     Disabled,
-    Standard(quinn::ClientConfig),
+    Standard(Box<ClientConfig>),
     Ech(Box<tls::EchClient>),
 }
 
@@ -61,11 +61,7 @@ impl H3Endpoint {
                 servername, directory, options, source,
             )?))
         } else {
-            Tls::Standard(quic_config(tls::client_config(
-                directory,
-                options,
-                &[&TLS13],
-            )?)?)
+            Tls::Standard(Box::new(tls::client_config(directory, options, &[&TLS13])?))
         };
         Ok(Self {
             target,
@@ -78,11 +74,12 @@ impl H3Endpoint {
         &self,
         config: &Config,
         resolver: Option<&Resolver>,
+        keep_alive: i64,
     ) -> io::Result<(Arc<Session>, IpAddr)> {
         let tls = match &self.tls {
             Tls::Disabled => return Err(invalid("XHTTP HTTP/3 requires TLS without Reality")),
-            Tls::Standard(tls) => tls.clone(),
-            Tls::Ech(client) => quic_config(client.config(config, resolver).await?)?,
+            Tls::Standard(tls) => quic_config(tls.as_ref().clone(), keep_alive)?,
+            Tls::Ech(client) => quic_config(client.config(config, resolver).await?, keep_alive)?,
         };
         let addresses = config
             .lookup_proxy(&self.target.host, self.target.port, resolver)
@@ -127,6 +124,12 @@ impl Drop for Session {
     }
 }
 
+impl Session {
+    pub(super) fn is_open(&self) -> bool {
+        !self.driver.is_finished()
+    }
+}
+
 pub(super) enum Link {
     Tcp(super::Connection),
     Quic(Arc<Session>),
@@ -141,11 +144,17 @@ impl Link {
     }
 }
 
-fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
+fn quic_config(tls: ClientConfig, keep_alive: i64) -> io::Result<quinn::ClientConfig> {
     let tls = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut transport = quinn::TransportConfig::default();
     transport
-        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .keep_alive_interval((keep_alive >= 0).then(|| {
+            Duration::from_secs(if keep_alive == 0 {
+                10
+            } else {
+                keep_alive as u64
+            })
+        }))
         .max_idle_timeout(Some(
             Duration::from_secs(300)
                 .try_into()
@@ -160,6 +169,7 @@ pub(in crate::outbound) struct Stream {
     inner: DuplexStream,
     tasks: JoinSet<io::Result<()>>,
     _sessions: [Option<Arc<Session>>; 2],
+    _leases: [Option<reuse::Lease>; 2],
 }
 
 impl Stream {
@@ -177,27 +187,36 @@ impl Stream {
         let (input, output) = tokio::io::split(bridge);
         let requests = &client.requests;
         match client.mode {
-            Mode::StreamOne => {
-                let Link::Quic(upload) = upload else {
-                    return Err(invalid("missing XHTTP HTTP/3 stream-one endpoint"));
-                };
-                let request =
-                    requests.make("", RequestKind::Stream(super::full_body(Bytes::new())))?;
-                let stream = start(&mut upload.sender.clone(), request).await?;
-                let (send, receive) = stream.split();
-                tasks.spawn(send_stream(send, input));
-                tasks.spawn(receive_stream(receive, output, false));
-            }
+            Mode::StreamOne => match upload {
+                Link::Quic(upload) => {
+                    let request =
+                        requests.make("", RequestKind::Stream(super::full_body(Bytes::new())))?;
+                    let stream = start(&mut upload.sender.clone(), request).await?;
+                    let (send, receive) = stream.split();
+                    tasks.spawn(send_stream(send, input));
+                    tasks.spawn(receive_stream(receive, output, false));
+                }
+                Link::Tcp(mut upload) => {
+                    let request =
+                        requests.make("", RequestKind::Stream(super::stream_body(input)))?;
+                    let response = super::send(&mut upload, request, false).await?;
+                    tasks.spawn(receive_http(response, output));
+                }
+            },
             mode => {
                 let session = requests.layout.session_id()?;
                 let (download, download_requests) = match download {
                     Some(download) => download,
-                    None => {
-                        let Link::Quic(upload) = &upload else {
-                            return Err(invalid("missing XHTTP HTTP/3 download endpoint"));
-                        };
-                        (Link::Quic(Arc::clone(upload)), requests.as_ref())
-                    }
+                    None => match &upload {
+                        Link::Quic(upload) => (Link::Quic(Arc::clone(upload)), requests.as_ref()),
+                        Link::Tcp(super::Connection::Right(upload)) => (
+                            Link::Tcp(super::Connection::Right(upload.clone())),
+                            requests.as_ref(),
+                        ),
+                        Link::Tcp(super::Connection::Left(_)) => {
+                            return Err(invalid("XHTTP HTTP/1.1 cannot multiplex"));
+                        }
+                    },
                 };
                 let request = download_requests.make(&session, RequestKind::Download)?;
                 match download {
@@ -227,7 +246,12 @@ impl Stream {
             inner,
             tasks,
             _sessions: sessions,
+            _leases: [None, None],
         })
+    }
+
+    pub(super) fn set_leases(&mut self, leases: [Option<reuse::Lease>; 2]) {
+        self._leases = leases;
     }
 }
 
