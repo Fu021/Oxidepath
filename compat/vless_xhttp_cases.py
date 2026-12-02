@@ -254,13 +254,15 @@ def exercise_custom_layout(binary, reference, running_service, check_config, soc
                 for http in ("h2", "http/1.1"):
                     config = client | {"proxies": [node | {"alpn": [http], "xhttp-opts": options}]}
                     prefix = f"vless-xhttp-layout-{label}-{http}"
-                    with running_service(binary, json.dumps(config), proxy_port, environment={
-                        "SSL_CERT_FILE": str(authority),
-                    }):
+                    configuration = json.dumps(config)
+                    trust = {"SSL_CERT_FILE": str(authority)}
+                    with running_service(binary, configuration, proxy_port, environment=trust):
                         wait_for_stream(proxy_port, ready)
                         results[f"{prefix}-tcp"] = stream_probe(
                             proxy_port, TARGET, origin, b"xhttp custom layout" * 256,
                         )
+                    with running_service(binary, configuration, proxy_port, environment=trust):
+                        wait_for_stream(proxy_port, ready)
                         with udp_socket() as sender:
                             target = socks_address(*echo.getsockname())
                             try:

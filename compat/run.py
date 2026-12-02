@@ -84,6 +84,7 @@ from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
 from vless_xhttp_cases import exercise_vless_xhttp
+from vless_xhttp_h3_cases import exercise_vless_xhttp_h3
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 
@@ -483,7 +484,7 @@ def exercise_redir_host(binary):
     return results
 
 
-def exercise(binary, mrs, reference):
+def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -655,6 +656,9 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
     results.update(exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_vless_xhttp_h3(
+        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    ))
     for direction, client, server in (
         ("outbound", binary, reference),
         ("inbound", reference, binary),
@@ -706,13 +710,18 @@ def main():
     parser = argparse.ArgumentParser(description="Compare Oxidepath with a pinned mihomo release.")
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--xhttp-h3-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     args = parser.parse_args()
+    fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
+    if not fixture.is_file():
+        parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")
+    fixture = fixture.resolve()
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory))
         mrs = mrs_fixtures(reference, Path(directory))
-        observed = exercise(reference, mrs, reference)
-        compare(observed, exercise(reference, mrs, reference), "reference repeat")
+        observed = exercise(reference, mrs, reference, fixture)
+        compare(observed, exercise(reference, mrs, reference, fixture), "reference repeat")
         if args.observe:
             print(json.dumps(observed, ensure_ascii=False, indent=2))
         else:
@@ -720,7 +729,7 @@ def main():
             compare(golden, observed, "reference")
         if args.candidate:
             candidate = args.candidate.resolve()
-            compare(observed, exercise(candidate, mrs, reference), "candidate")
+            compare(observed, exercise(candidate, mrs, reference, fixture), "candidate")
             print(f"Candidate matches reference on {len(observed)} scenarios.")
             verify_http_interop(candidate, reference)
             verify_http_interop(reference, candidate)

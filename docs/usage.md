@@ -388,7 +388,7 @@ XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host
 
 当上行和下行通过不同端点时，可在 `xhttp-opts.download-settings` 覆盖 `server`、`port`、`tls`、`alpn`、`servername`、`host`、`path`、`headers` 及证书和握手选项。缺省值继承上行配置。显式 `stream-one` 不能配置独立下载端点。节点在 Reality 下使用 `auto` 时，设置独立下载端点会选择 `stream-up`。
 
-HTTP/3 和跨会话 HTTP 连接复用仍待实现。
+设置 `alpn: [h3]` 和 `tls: true` 可在同一端点上使用 HTTP/3。HTTP/3 会拒绝连接明文或 Reality 节点。HTTP/3 独立下载端点、ECH 差分和跨会话 HTTP 连接复用仍待补齐。
 
 ## 选择出站代理
 

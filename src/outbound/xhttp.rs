@@ -1,3 +1,4 @@
+pub(super) mod h3;
 mod layout;
 
 use std::{
@@ -37,6 +38,7 @@ use crate::{
 };
 
 use super::{reality, tls, v2ray_http::escape_path};
+use h3::H3Endpoint;
 use layout::{Fields, Layout, LayoutOptions};
 
 const BUFFER_SIZE: usize = 16 * 1024;
@@ -127,6 +129,7 @@ pub(super) struct Client {
     max_post_bytes: RangeInclusive<usize>,
     post_interval_ms: RangeInclusive<usize>,
     download: Option<Box<Download>>,
+    h3: Option<Box<H3Endpoint>>,
 }
 
 struct Download {
@@ -162,6 +165,7 @@ impl Client {
         alpn: Option<&[String]>,
         reality: bool,
         download: Option<DownloadEndpoint>,
+        h3: Option<H3Endpoint>,
     ) -> io::Result<Self> {
         let mode = match options.mode.as_str() {
             "" | "auto" if reality && download.is_some() => Mode::StreamUp,
@@ -176,7 +180,7 @@ impl Client {
                 "XHTTP stream-one cannot be used with download-settings",
             ));
         }
-        let http1 = protocol(alpn)? == "http/1.1";
+        let http1 = protocol(alpn) == "http/1.1";
         let host = authority(&options.host, default_host)?;
         let layout = Arc::new(Layout::new(options.layout)?);
         let path = normalize_path(options.path, &layout);
@@ -205,7 +209,7 @@ impl Client {
                 if let Some(headers) = settings.headers {
                     requests.headers = request_headers(headers)?;
                 }
-                requests.http1 = protocol(settings.alpn.as_deref().or(alpn))? == "http/1.1";
+                requests.http1 = protocol(settings.alpn.as_deref().or(alpn)) == "http/1.1";
                 Some(Box::new(Download { endpoint, requests }))
             }
             _ => None,
@@ -226,11 +230,14 @@ impl Client {
             max_post_bytes,
             post_interval_ms,
             download,
+            h3: h3.map(Box::new),
         })
     }
 
     pub fn alpn(&self) -> &'static str {
-        if self.requests.http1 {
+        if self.h3.is_some() {
+            "h3"
+        } else if self.requests.http1 {
             "http/1.1"
         } else {
             "h2"
@@ -239,6 +246,37 @@ impl Client {
 
     pub fn requires_upload_socket(&self) -> bool {
         self.download.is_none() && self.requests.http1 && !matches!(self.mode, Mode::StreamOne)
+    }
+
+    pub fn is_http3(&self) -> bool {
+        self.h3.is_some()
+    }
+
+    pub async fn connect_http3(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(Either<Stream, h3::Stream>, std::net::IpAddr)> {
+        if self.download.is_some() {
+            return Err(invalid(
+                "XHTTP HTTP/3 with separate download is not yet supported",
+            ));
+        }
+        let endpoint = self
+            .h3
+            .as_ref()
+            .ok_or_else(|| invalid("missing XHTTP HTTP/3 endpoint"))?;
+        let (stream, remote) = h3::Stream::connect(
+            endpoint,
+            self.mode,
+            Arc::clone(&self.requests),
+            self.max_post_bytes.clone(),
+            self.post_interval_ms.clone(),
+            config,
+            resolver,
+        )
+        .await?;
+        Ok((Either::Right(stream), remote))
     }
 
     pub async fn connect(
@@ -313,14 +351,11 @@ impl Client {
     }
 }
 
-pub(super) fn protocol(alpn: Option<&[String]>) -> io::Result<&'static str> {
+pub(super) fn protocol(alpn: Option<&[String]>) -> &'static str {
     match alpn {
-        Some([protocol]) if protocol == "http/1.1" => Ok("http/1.1"),
-        Some([protocol]) if protocol == "h3" => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "XHTTP over HTTP/3 is not supported",
-        )),
-        _ => Ok("h2"),
+        Some([protocol]) if protocol == "http/1.1" => "http/1.1",
+        Some([protocol]) if protocol == "h3" => "h3",
+        _ => "h2",
     }
 }
 

@@ -92,7 +92,7 @@ pub(crate) struct Vless {
 pub(crate) type VlessStream = Either<UnpaddedStream, Box<vision::Stream>>;
 
 pub(crate) struct UnpaddedStream {
-    stream: Either<V2rayTransport, Box<xhttp::Stream>>,
+    stream: Either<V2rayTransport, Box<Either<xhttp::Stream, xhttp::h3::Stream>>>,
     response: ResponseHeader,
 }
 
@@ -134,6 +134,11 @@ impl Vless {
         } else {
             None
         };
+        let h3 = if options.network == "xhttp" && xhttp::protocol(options.alpn.as_deref()) == "h3" {
+            Some(options.xhttp_http3(directory)?)
+        } else {
+            None
+        };
         let transport = match options.network.as_str() {
             "ws" => Transport::WebSocket(websocket::Client::new(
                 &options.server,
@@ -154,6 +159,7 @@ impl Vless {
                 options.alpn.as_deref(),
                 options.reality_opts.enabled(),
                 download,
+                h3,
             )?),
             _ => Transport::Tcp,
         };
@@ -228,6 +234,38 @@ impl Vless {
         self.open(socket, 1, Some(target), config, resolver).await
     }
 
+    pub fn is_http3(&self) -> bool {
+        matches!(&self.transport, Transport::Xhttp(client) if client.is_http3())
+    }
+
+    pub async fn connect_http3(
+        &self,
+        target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(VlessStream, std::net::IpAddr)> {
+        self.open_http3(1, Some(target), config, resolver).await
+    }
+
+    pub async fn associate_http3(
+        &self,
+        destination: SocketAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<VlessAssociation> {
+        let magic = Target {
+            host: PACKET_ADDR_HOST.into(),
+            port: 443,
+        };
+        let (command, target) = if self.xudp {
+            (3, None)
+        } else {
+            (2, Some(&magic))
+        };
+        let (stream, _) = self.open_http3(command, target, config, resolver).await?;
+        Ok(self.make_association(stream, destination))
+    }
+
     pub async fn associate(
         &self,
         socket: TcpStream,
@@ -244,23 +282,44 @@ impl Vless {
             };
             self.open(socket, 2, Some(&magic), config, resolver).await?
         };
-        Ok(VlessAssociation {
+        Ok(self.make_association(stream, destination))
+    }
+
+    fn make_association(&self, stream: VlessStream, destination: SocketAddr) -> VlessAssociation {
+        VlessAssociation {
             stream,
             xudp: self.xudp,
             first: true,
             destination,
             received: Vec::new(),
-        })
+        }
     }
 
-    async fn open(
+    async fn open_http3(
         &self,
-        socket: TcpStream,
         command: u8,
         target: Option<&Target>,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<VlessStream> {
+    ) -> io::Result<(VlessStream, std::net::IpAddr)> {
+        if self.vision {
+            return Err(invalid("VLESS Vision requires TLS over TCP"));
+        }
+        let Transport::Xhttp(client) = &self.transport else {
+            return Err(invalid("missing XHTTP client"));
+        };
+        let (mut stream, remote) = client.connect_http3(config, resolver).await?;
+        stream.write_all(&self.header(command, target)?).await?;
+        Ok((
+            Either::Left(UnpaddedStream {
+                stream: Either::Right(Box::new(stream)),
+                response: ResponseHeader::default(),
+            }),
+            remote,
+        ))
+    }
+
+    fn header(&self, command: u8, target: Option<&Target>) -> io::Result<Vec<u8>> {
         let mut header = Vec::with_capacity(64);
         header.push(0);
         header.extend_from_slice(&self.uuid);
@@ -275,6 +334,18 @@ impl Vless {
         if let Some(target) = target {
             encode_target(target, &mut header)?;
         }
+        Ok(header)
+    }
+
+    async fn open(
+        &self,
+        socket: TcpStream,
+        command: u8,
+        target: Option<&Target>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<VlessStream> {
+        let mut header = self.header(command, target)?;
         if self.vision {
             let tls = self
                 .tls
@@ -343,7 +414,7 @@ impl Vless {
                 let mut stream = client.connect(stream, upload, config, resolver).await?;
                 stream.write_all(&header).await?;
                 return Ok(Either::Left(UnpaddedStream {
-                    stream: Either::Right(Box::new(stream)),
+                    stream: Either::Right(Box::new(Either::Left(stream))),
                     response: ResponseHeader::default(),
                 }));
             }
@@ -356,6 +427,32 @@ impl Vless {
 }
 
 impl VlessOptions {
+    fn xhttp_http3(&self, directory: &Path) -> io::Result<xhttp::h3::H3Endpoint> {
+        let servername = if self.servername.is_empty() {
+            &self.server
+        } else {
+            &self.servername
+        };
+        xhttp::h3::H3Endpoint::new(
+            Target {
+                host: self.server.clone(),
+                port: self.port,
+            },
+            servername,
+            self.tls && !self.reality_opts.enabled(),
+            directory,
+            tls::Options {
+                skip_cert_verify: self.skip_cert_verify,
+                name_cert_verify: &self.name_cert_verify,
+                fingerprint: &self.fingerprint,
+                certificate: &self.certificate,
+                private_key: &self.private_key,
+                alpn: Some(&["h3".into()]),
+            },
+            self.ech_opts.parse(servername)?,
+        )
+    }
+
     fn xhttp_download(
         &self,
         settings: &xhttp::DownloadSettings,
@@ -388,7 +485,13 @@ impl VlessOptions {
                 use_tls,
                 "xhttp",
             )?;
-        let alpn = [xhttp::protocol(settings.alpn.as_deref().or(self.alpn.as_deref()))?.to_owned()];
+        let protocol = xhttp::protocol(settings.alpn.as_deref().or(self.alpn.as_deref()));
+        if protocol == "h3" && xhttp::protocol(self.alpn.as_deref()) != "h3" {
+            return Err(invalid(
+                "XHTTP HTTP/3 with separate download is not yet supported",
+            ));
+        }
+        let alpn = [protocol.to_owned()];
         let tls = use_tls
             .then(|| {
                 tls::TransportClient::new(

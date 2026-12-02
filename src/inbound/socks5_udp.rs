@@ -544,6 +544,11 @@ pub(super) async fn run_session(
                     && matches!(entry.as_ref(), Entry::Snell(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
+                        if let Entry::Vless(proxy) = entry.as_ref()
+                            && proxy.is_http3()
+                        {
+                            return proxy.associate_http3(address, config, resolver).await.map(FramedAssociation::Vless);
+                        }
                         let stream = dial_endpoint(entry.server(), config, resolver).await?;
                         match entry.as_ref() {
                             Entry::Snell(proxy) => Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell),

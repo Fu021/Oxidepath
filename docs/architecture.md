@@ -51,6 +51,7 @@ Oxidepath/
 │   │   ├── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
 │   │   ├── xhttp.rs             VLESS XHTTP 请求、流式上传及分包上传
 │   │   └── xhttp/
+│   │       ├── h3.rs            XHTTP 的 QUIC 连接及 HTTP/3 上传和下载
 │   │       └── layout.rs        XHTTP 会话、序号、数据及填充请求布局
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
@@ -152,9 +153,12 @@ Oxidepath/
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
 │   ├── vless_xhttp_cases.py     VLESS XHTTP 出站互通、配置和 HTTP/1.1 报文差分
+│   ├── vless_xhttp_h3_cases.py  VLESS XHTTP 的 HTTP/3 互通与拒绝差分
 │   ├── vmess_cases.py          VMess AEAD 出站认证、分帧、UDP 和传输差分
 │   ├── vmess_options_cases.py  VMess 老式认证、CFB、长度认证和传输选项差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
+├── examples/
+│   └── xhttp_h3_fixture.rs      HTTP/3 到 HTTP/1.1 的回环差分夹具
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
 │   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端

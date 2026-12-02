@@ -16,7 +16,7 @@
 cargo +1.89.0 fmt --all --check
 cargo +1.89.0 clippy --locked --all-targets -- -D warnings
 cargo +1.89.0 test --locked
-cargo +1.89.0 build --locked
+cargo +1.89.0 build --locked --bins --examples
 python3 compat/run.py --candidate target/debug/oxidepath
 python3 -m compat.rust_anything.check
 ```

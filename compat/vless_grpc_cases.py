@@ -36,7 +36,7 @@ def exercise_vless_grpc(client, server, running_service, socks_address):
             ("path", "/custom/tunnel", {"grpc-opts": {"grpc-service-name": "/custom/tunnel"}}),
         ):
             for secure in (False, True):
-                upstream, proxy = available_ports(2)
+                upstream, proxy = available_ports(2, udp=True)
                 security = (
                     {"certificate": certificate.read_text(), "private-key": key.read_text()}
                     if secure else {"allow-insecure": True}

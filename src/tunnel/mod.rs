@@ -111,6 +111,17 @@ pub(crate) async fn dial_policy(
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
+            if let Entry::Vless(proxy) = proxy.as_ref()
+                && proxy.is_http3()
+            {
+                let (stream, remote) = proxy.connect_http3(target, config, resolver).await?;
+                return Ok((
+                    Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
+                        Box::new(stream),
+                    ))))),
+                    remote,
+                ));
+            }
             if let Entry::Snell(proxy) = proxy.as_ref() {
                 let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
                 return Ok((
