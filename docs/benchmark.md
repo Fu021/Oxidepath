@@ -12,7 +12,7 @@
 
 **近期复测。** AnyTLS 64 流保留 **13/16** 个四方配对，ARM64 当前 CPU/GiB 为 **1.47 秒**，原版 **1.00**，meow-rs **1.78**。候选和 meow-rs 仍观测到预热提前 EOF。Trojan 与 SOCKS5 UDP 的两项候选收益未稳定复现，已撤回。直连 40k 只有 **4/16** 轮达到同实际发包率要求，后续加入 35k 档。[高并发](../benchmarks/results/actions-46917925851/) · [Trojan 与 Shadowsocks](../benchmarks/results/actions-46917924401/) · [直连](../benchmarks/results/actions-46920239468/)
 
-**DNS 与规则基线。** 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。20k 域名和 CIDR 的建连加回显均快于两项参考，峰值 RSS 也更低。[四机数据](../benchmarks/results/actions-46922728875/)
+**DNS 与规则基线。** 首轮热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**，复测保持同样的相对顺序。20k 域名和 CIDR 的建连加回显快于原版；x86-64 相对 meow-rs 的名次在两轮互换。[首轮](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/)
 
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
