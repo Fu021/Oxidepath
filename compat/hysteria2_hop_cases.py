@@ -17,11 +17,12 @@ from udp_cases import round_trip, udp_socket
 
 
 @contextmanager
-def port_relay(upstream):
+def port_relay(host):
     with ExitStack() as resources:
-        host = upstream[0]
         backend = resources.enter_context(udp_socket(host))
         aliases = [resources.enter_context(udp_socket(host)) for _ in range(20)]
+        upstream, ready, proxy = available_ports(3, udp=True, dualstack=host != LOOPBACK)
+        upstream_address = (host, upstream)
         selector = resources.enter_context(DefaultSelector())
         for endpoint in (backend, *aliases):
             selector.register(endpoint, EVENT_READ)
@@ -37,7 +38,7 @@ def port_relay(upstream):
                     endpoint = event.fileobj
                     payload, peer = endpoint.recvfrom(65536)
                     if endpoint is backend:
-                        if peer[:2] == upstream and route is not None:
+                        if peer[:2] == upstream_address and route is not None:
                             alias, client = route
                             alias.sendto(payload, client)
                         continue
@@ -46,12 +47,12 @@ def port_relay(upstream):
                     route = endpoint, peer
                     if route[0] is not first_peer[0] and route[1] == first_peer[1]:
                         changed.set()
-                    backend.sendto(payload, upstream)
+                    backend.sendto(payload, upstream_address)
 
         worker = Thread(target=forward, daemon=True)
         worker.start()
         try:
-            yield [alias.getsockname()[1] for alias in aliases], changed
+            yield upstream, ready, proxy, [alias.getsockname()[1] for alias in aliases], changed
         finally:
             stopped.set()
             worker.join()
@@ -88,18 +89,17 @@ def exercise_hysteria2_hop(binary, reference, running_service, check_config, soc
             "subjectAltName=DNS:hysteria2-hop.test\nextendedKeyUsage=serverAuth\n",
         )
         for mode, host in (("plain", LOOPBACK), ("salamander", LOOPBACK), ("gecko", "::1")):
-            upstream, ready, proxy = available_ports(3, udp=True, dualstack=host != LOOPBACK)
             obfs = {"obfs": mode, "obfs-password": OBFS_PASSWORD} if mode != "plain" else {}
-            server = {
-                "mixed-port": ready,
-                "listeners": [{
-                    "type": "hysteria2", "name": "Upstream", "listen": host,
-                    "port": upstream, "users": {"fixture": PASSWORD},
-                    "certificate": certificate.read_text(), "private-key": key.read_text(),
-                } | obfs],
-                "rules": ["MATCH,DIRECT"],
-            }
-            with port_relay((host, upstream)) as (ports, changed):
+            with port_relay(host) as (upstream, ready, proxy, ports, changed):
+                server = {
+                    "mixed-port": ready,
+                    "listeners": [{
+                        "type": "hysteria2", "name": "Upstream", "listen": host,
+                        "port": upstream, "users": {"fixture": PASSWORD},
+                        "certificate": certificate.read_text(), "private-key": key.read_text(),
+                    } | obfs],
+                    "rules": ["MATCH,DIRECT"],
+                }
                 node = base | {
                     "server": host, "sni": "hysteria2-hop.test",
                     "skip-cert-verify": True, "hop-interval": "1-2",
