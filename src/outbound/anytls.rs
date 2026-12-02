@@ -56,6 +56,7 @@ enum Transport {
     Tls(tls::Client),
     ShadowTlsV1(tls::Client),
     ShadowTlsV2(tls::Client, Box<hmac::Key>),
+    ShadowTlsV3(shadowtls::v3::Client),
 }
 
 pub(crate) struct AnyTls {
@@ -144,7 +145,7 @@ impl Transport {
         let shadow = &options.shadow_tls_opts;
         let version = match shadow.version {
             0 if !shadow.password.is_empty() => 2,
-            supported @ 0..=2 => supported,
+            supported @ 0..=3 => supported,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -158,6 +159,25 @@ impl Transport {
             &options.sni
         };
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+        if version == 3 {
+            return Ok(Self::ShadowTlsV3(shadowtls::v3::Client::new(
+                shadowtls::v3::Options {
+                    name: server,
+                    check: tls::CertificateCheck::new(
+                        options.skip_cert_verify,
+                        &options.name_cert_verify,
+                        &options.fingerprint,
+                    )?,
+                    credentials: tls::client_credentials(
+                        directory,
+                        &options.certificate,
+                        &options.private_key,
+                    )?,
+                    alpn: options.alpn.as_deref().unwrap_or(&default_alpn),
+                    password: &shadow.password,
+                },
+            )?));
+        }
         let tls_options = tls::Options {
             skip_cert_verify: options.skip_cert_verify,
             name_cert_verify: &options.name_cert_verify,
@@ -201,8 +221,13 @@ impl Transport {
             Self::ShadowTlsV2(client, key) => {
                 let handshake = shadowtls::V2Handshake::new(socket, key);
                 let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
-                Ok(Either::Right(Box::new(handshake.into_stream(tls)?)))
+                Ok(Either::Right(Either::Left(Box::new(
+                    handshake.into_stream(tls)?,
+                ))))
             }
+            Self::ShadowTlsV3(client) => Ok(Either::Right(Either::Right(Box::new(
+                client.connect(socket).await?,
+            )))),
         }
     }
 }

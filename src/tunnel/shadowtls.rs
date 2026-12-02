@@ -1,3 +1,5 @@
+pub(crate) mod v3;
+
 use std::{
     io::{self, Cursor},
     pin::Pin,
@@ -48,7 +50,7 @@ impl V2Handshake {
             .unwrap();
         let outer_tls =
             (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3)).then(|| Box::new(tls));
-        Ok(V2Stream {
+        Ok(RecordStream {
             framed: self.framed.map_codec(|_| Records {
                 proof: Some(proof),
                 outer_tls,
@@ -111,12 +113,20 @@ impl Decoder for HandshakeRecords {
     }
 }
 
-pub(crate) struct V2Stream {
-    framed: Framed<TcpStream, Records>,
+pub(crate) type V2Stream = RecordStream<Records>;
+
+pub(crate) struct RecordStream<Codec> {
+    framed: Framed<TcpStream, Codec>,
     received: Bytes,
 }
 
-impl AsyncRead for V2Stream {
+pub(crate) trait RecordCodec:
+    Decoder<Item = Bytes, Error = io::Error> + for<'a> Encoder<&'a [u8], Error = io::Error> + Unpin
+{
+    fn max_payload(&self) -> usize;
+}
+
+impl<Codec: RecordCodec> AsyncRead for RecordStream<Codec> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -137,7 +147,7 @@ impl AsyncRead for V2Stream {
     }
 }
 
-impl AsyncWrite for V2Stream {
+impl<Codec: RecordCodec> AsyncWrite for RecordStream<Codec> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -146,13 +156,7 @@ impl AsyncWrite for V2Stream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let overhead = self
-            .framed
-            .codec()
-            .proof
-            .as_ref()
-            .map_or(0, |proof| proof.len());
-        let length = input.len().min(MAX_PAYLOAD - overhead);
+        let length = input.len().min(self.framed.codec().max_payload());
         let mut framed = Pin::new(&mut self.framed);
         ready!(framed.as_mut().poll_ready(context))?;
         framed.start_send(&input[..length])?;
@@ -168,9 +172,15 @@ impl AsyncWrite for V2Stream {
     }
 }
 
-struct Records {
+pub(crate) struct Records {
     proof: Option<[u8; PROOF_LEN]>,
     outer_tls: Option<Box<ClientConnection>>,
+}
+
+impl RecordCodec for Records {
+    fn max_payload(&self) -> usize {
+        MAX_PAYLOAD - self.proof.as_ref().map_or(0, |proof| proof.len())
+    }
 }
 
 impl Decoder for Records {

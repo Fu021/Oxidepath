@@ -71,6 +71,36 @@ pub(super) struct Client {
     server_name: ServerName<'static>,
 }
 
+pub(crate) struct ClientCredentials {
+    pub certificates: Vec<CertificateDer<'static>>,
+    pub private_key: PrivateKeyDer<'static>,
+}
+
+pub(super) fn client_credentials(
+    directory: &Path,
+    certificate: &str,
+    private_key: &str,
+) -> io::Result<Option<ClientCredentials>> {
+    match (certificate, private_key) {
+        ("", "") => Ok(None),
+        ("", _) | (_, "") => Err(invalid(
+            "TLS client authentication requires certificate and private-key",
+        )),
+        (certificate, private_key) => {
+            let certificate = material(directory, certificate)?;
+            let certificates = CertificateDer::pem_slice_iter(&certificate)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)?;
+            let private_key = material(directory, private_key)?;
+            let private_key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
+            Ok(Some(ClientCredentials {
+                certificates,
+                private_key,
+            }))
+        }
+    }
+}
+
 impl Client {
     pub fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
         Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)
@@ -102,22 +132,13 @@ pub(super) fn client_config(
     options: Options<'_>,
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<ClientConfig> {
-    let name = if options.name_cert_verify.is_empty() {
-        None
-    } else {
-        Some(parse_name(options.name_cert_verify)?)
-    };
-    let check = if !options.fingerprint.is_empty() {
-        Check::Pinned(parse_fingerprint(options.fingerprint)?)
-    } else if options.skip_cert_verify && name.is_none() {
-        Check::Skip
-    } else {
-        Check::Trusted
-    };
     let provider = default_provider();
     let verifier = Verifier {
-        check,
-        name,
+        certificates: CertificateCheck::new(
+            options.skip_cert_verify,
+            options.name_cert_verify,
+            options.fingerprint,
+        )?,
         signatures: provider.signature_verification_algorithms,
     };
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
@@ -125,22 +146,12 @@ pub(super) fn client_config(
         .map_err(invalid)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier));
-    let mut config = match (options.certificate, options.private_key) {
-        ("", "") => builder.with_no_client_auth(),
-        ("", _) | (_, "") => {
-            return Err(invalid(
-                "TLS client authentication requires certificate and private-key",
-            ));
-        }
-        (certificate, private_key) => {
-            let certificate = material(directory, certificate)?;
-            let chain = CertificateDer::pem_slice_iter(&certificate)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(invalid)?;
-            let private_key = material(directory, private_key)?;
-            let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
-            builder.with_client_auth_cert(chain, key).map_err(invalid)?
-        }
+    let mut config = match client_credentials(directory, options.certificate, options.private_key)?
+    {
+        None => builder.with_no_client_auth(),
+        Some(credentials) => builder
+            .with_client_auth_cert(credentials.certificates, credentials.private_key)
+            .map_err(invalid)?,
     };
     if let Some(protocols) = options.alpn {
         config.alpn_protocols = protocols
@@ -159,23 +170,36 @@ enum Check {
 }
 
 #[derive(Debug)]
-struct Verifier {
+pub(crate) struct CertificateCheck {
     check: Check,
     name: Option<ServerName<'static>>,
-    signatures: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertVerifier for Verifier {
-    fn verify_server_cert(
+impl CertificateCheck {
+    pub fn new(skip_verify: bool, verify_name: &str, fingerprint: &str) -> io::Result<Self> {
+        let name = (!verify_name.is_empty())
+            .then(|| parse_name(verify_name))
+            .transpose()?;
+        let check = if !fingerprint.is_empty() {
+            Check::Pinned(parse_fingerprint(fingerprint)?)
+        } else if skip_verify && name.is_none() {
+            Check::Skip
+        } else {
+            Check::Trusted
+        };
+        Ok(Self { check, name })
+    }
+
+    pub fn verify(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         server_name: &ServerName<'_>,
-        _ocsp: &[u8],
         now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
+        signatures: WebPkiSupportedAlgorithms,
+    ) -> Result<(), Error> {
         let (roots, chain, name) = match self.check {
-            Check::Skip => return Ok(ServerCertVerified::assertion()),
+            Check::Skip => return Ok(()),
             Check::Trusted => (
                 Cow::Borrowed(&*NATIVE_ROOTS),
                 intermediates,
@@ -183,7 +207,7 @@ impl ServerCertVerifier for Verifier {
             ),
             Check::Pinned(expected) => {
                 if matches_fingerprint(end_entity, &expected) {
-                    return Ok(ServerCertVerified::assertion());
+                    return Ok(());
                 }
                 let index = intermediates
                     .iter()
@@ -198,10 +222,31 @@ impl ServerCertVerifier for Verifier {
             }
         };
         let leaf = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(&leaf, &roots, chain, now, self.signatures.all)?;
+        verify_server_cert_signed_by_trust_anchor(&leaf, &roots, chain, now, signatures.all)?;
         if let Some(name) = name {
             verify_server_name(&leaf, name)?;
         }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Verifier {
+    certificates: CertificateCheck,
+    signatures: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.certificates
+            .verify(end_entity, intermediates, server_name, now, self.signatures)?;
         Ok(ServerCertVerified::assertion())
     }
 

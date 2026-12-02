@@ -43,7 +43,8 @@ pub(crate) struct Client {
     metadata: String,
 }
 
-pub(crate) type Stream = Either<crate::outbound::Stream, Box<shadowtls::V2Stream>>;
+pub(crate) type Stream =
+    Either<crate::outbound::Stream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
 
 type Padding = Arc<RwLock<Arc<Scheme>>>;
 

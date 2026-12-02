@@ -37,14 +37,16 @@ def rejects(proxy, host, origin):
 
 
 @contextmanager
-def handshake_origin(certificate, key, version):
+def handshake_origin(certificate, key, version, *, retry=False):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
     context.minimum_version = version
     context.maximum_version = version
     context.set_alpn_protocols(["h2", "http/1.1"])
     if version == ssl.TLSVersion.TLSv1_3:
-        context.num_tickets = 0
+        context.num_tickets = 2 if retry else 0
+    if retry:
+        context.set_ecdh_curve("secp384r1")
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -77,6 +79,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
         ("default-v2", {"password": OUTER_PASSWORD}),
         ("version-1", {"version": 1}),
         ("version-2", {"version": 2}),
+        ("version-3", {"version": 3}),
         ("invalid-version", {"version": 4}),
     ):
         config = {"proxies": [base | {"shadow-tls-opts": options}]}
@@ -92,12 +95,15 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
             directory, authority, "anytls-shadowtls",
             f"subjectAltName=DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
         )
-        for label, version, tls_version in (
-            ("v1-tls12", 1, ssl.TLSVersion.TLSv1_2),
-            ("v2-tls12", 2, ssl.TLSVersion.TLSv1_2),
-            ("v2-tls13", 2, ssl.TLSVersion.TLSv1_3),
+        for label, version, tls_version, retry in (
+            ("v1-tls12", 1, ssl.TLSVersion.TLSv1_2, False),
+            ("v2-tls12", 2, ssl.TLSVersion.TLSv1_2, False),
+            ("v2-tls13", 2, ssl.TLSVersion.TLSv1_3, False),
+            ("v3-tls12", 3, ssl.TLSVersion.TLSv1_2, False),
+            ("v3-tls13", 3, ssl.TLSVersion.TLSv1_3, False),
+            ("v3-tls13-retry", 3, ssl.TLSVersion.TLSv1_3, True),
         ):
-            with handshake_origin(certificate, key, tls_version) as camouflage:
+            with handshake_origin(certificate, key, tls_version, retry=retry) as camouflage:
                 upstream, proxy = available_ports(2, udp=True)
                 shadow = {
                     "enable": True, "version": version,
@@ -105,6 +111,8 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                 }
                 if version == 2:
                     shadow["password"] = OUTER_PASSWORD
+                elif version == 3:
+                    shadow["users"] = [{"name": "fixture", "password": OUTER_PASSWORD}]
                 server = {
                     "listeners": [{
                         "name": "Upstream", "type": "anytls", "listen": LOOPBACK,
@@ -117,7 +125,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                     "port": upstream, "udp": True,
                     "shadow-tls-opts": {"version": version, "password": OUTER_PASSWORD},
                 }
-                if tls_version == ssl.TLSVersion.TLSv1_3:
+                if version == 2 and tls_version == ssl.TLSVersion.TLSv1_3:
                     node["shadow-tls-opts"].pop("version")
                 client = {
                     "mixed-port": proxy,

@@ -60,6 +60,8 @@ Oxidepath/
 │   │   │   └── obfs.rs          Salamander 编解码与 Gecko 分片重组
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
 │   │   ├── shadowtls.rs         ShadowTLS v2 握手认证与记录分帧
+│   │   ├── shadowtls/
+│   │   │   └── v3.rs           ShadowTLS v3 ClientHello 与记录认证
 │   │   ├── snell/
 │   │   │   ├── mod.rs           Snell 请求、连接复用与 UDP 封装
 │   │   │   ├── obfs.rs          HTTP 和 TLS simple-obfs
@@ -120,7 +122,7 @@ Oxidepath/
 │   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
-│   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1/v2 握手和转发差分
+│   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
