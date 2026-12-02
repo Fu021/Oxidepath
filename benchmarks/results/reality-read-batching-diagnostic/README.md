@@ -14,6 +14,6 @@
 | 上游平均读取，字节/次 ↑ | 32,335 | 7,347 | 14,800 | 32,654 |
 | 下游写调用/GiB ↓ | 67,112 | 68,008 | 67,040 | 65,776 |
 
-候选的上游读调用下降 54.8%，下游写调用变化约 1.9%。预读增加一次有界内存复制和每长流最多 32 KiB 缓冲。通过无追踪四机实验判断净收益。
+候选 `ce66516` 的上游读调用下降 54.8%，下游写调用变化约 1.9%。预读增加一次有界内存复制和每长流最多 32 KiB 缓冲。本机候选通过 39 项 Reality 和 20 项 Vision 专项差分，也通过无 Vision 的先下载 2 MiB 再上传 1 MiB 完整性检查。[简体图](socket-calls.png) · [独立四机跑分](https://github.com/Fu021/Oxidepath/actions/runs/46987577299) · [固定 main 对照](https://github.com/Fu021/Oxidepath/actions/runs/46987811259)
 
 在仓库根目录运行 `benchmarks/bench_reality_syscalls.py`，指定 `--candidate`、`--candidate-ref`、`--baseline`、`--baseline-ref`、`--meow` 和固定版 `--reference-archive`。脚本使用单流，记录每个读写尺寸的次数、`EAGAIN` 和二进制哈希。
