@@ -18,7 +18,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target,
+        Target, dial_endpoint,
         statistics::make_id,
         vision,
         vless::{
@@ -32,7 +32,7 @@ use crate::{
 use super::{
     V2rayTransport, grpc, reality,
     tls::{self, Stream},
-    v2ray_h2, v2ray_http, websocket,
+    v2ray_h2, v2ray_http, websocket, xhttp,
 };
 
 #[derive(Default, Deserialize)]
@@ -59,6 +59,7 @@ pub(crate) struct VlessOptions {
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
     h2_opts: v2ray_h2::Options,
+    xhttp_opts: xhttp::Options,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -72,6 +73,7 @@ enum Transport {
     Grpc(grpc::Client),
     Http(v2ray_http::Client),
     H2(v2ray_h2::Client),
+    Xhttp(xhttp::Client),
 }
 
 pub(crate) struct Vless {
@@ -90,7 +92,7 @@ pub(crate) struct Vless {
 pub(crate) type VlessStream = Either<UnpaddedStream, Box<vision::Stream>>;
 
 pub(crate) struct UnpaddedStream {
-    stream: V2rayTransport,
+    stream: Either<V2rayTransport, Box<xhttp::Stream>>,
     response: ResponseHeader,
 }
 
@@ -114,12 +116,14 @@ impl Vless {
             Some(_) => return Err(invalid("invalid VLESS flow")),
             None => false,
         };
-        if options.network == "xhttp" {
-            return Err(invalid("VLESS transport is not yet supported"));
-        }
         if !matches!(options.encryption.as_str(), "" | "none") {
             return Err(invalid("VLESS encryption is not yet supported"));
         }
+        let xhttp_host = if options.servername.is_empty() {
+            &options.server
+        } else {
+            &options.servername
+        };
         let transport = match options.network.as_str() {
             "ws" => Transport::WebSocket(websocket::Client::new(
                 &options.server,
@@ -134,11 +138,18 @@ impl Vless {
             )?),
             "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
             "h2" => Transport::H2(v2ray_h2::Client::new(options.h2_opts)?),
+            "xhttp" => Transport::Xhttp(xhttp::Client::new(
+                options.xhttp_opts,
+                xhttp_host,
+                options.alpn.as_deref(),
+                options.reality_opts.enabled(),
+            )?),
             _ => Transport::Tcp,
         };
         let (host_override, alpn) = match &transport {
             Transport::WebSocket(client) => (client.host_override(), Some(["http/1.1".into()])),
             Transport::Grpc(_) | Transport::H2(_) => (None, Some(["h2".into()])),
+            Transport::Xhttp(client) => (None, Some([client.alpn().into()])),
             Transport::Tcp | Transport::Http(_) => (None, None),
         };
         let server_name = if options.servername.is_empty() {
@@ -308,9 +319,26 @@ impl Vless {
                 h2.write_all(&header).await?;
                 Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
             }
+            Transport::Xhttp(client) => {
+                let upload = if client.requires_upload_socket() {
+                    let socket = dial_endpoint(&self.server, config, resolver).await?;
+                    Some(match &self.tls {
+                        Some(tls) => tls.connect(socket, config, resolver).await?,
+                        None => Stream::Left(socket),
+                    })
+                } else {
+                    None
+                };
+                let mut stream = client.connect(stream, upload).await?;
+                stream.write_all(&header).await?;
+                return Ok(Either::Left(UnpaddedStream {
+                    stream: Either::Right(Box::new(stream)),
+                    response: ResponseHeader::default(),
+                }));
+            }
         };
         Ok(Either::Left(UnpaddedStream {
-            stream,
+            stream: Either::Left(stream),
             response: ResponseHeader::default(),
         }))
     }

@@ -1,0 +1,189 @@
+import json
+import select
+import socket
+from socketserver import BaseRequestHandler
+from urllib.parse import parse_qs, urlsplit
+
+from controller_cases import LOOPBACK, TIMEOUT
+from http_inbound_cases import forward_relay
+from reality_cases import COVER_NAME, SHORT_ID, cover_site, keypair
+from reload_cases import available_ports
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from trojan_transport_cases import rejected
+from udp_cases import round_trip, udp_socket
+from vmess_cases import UUID
+
+
+TARGET = "xhttp-origin.invalid"
+PATH = "/compat/xhttp"
+PAYLOAD = b"xhttp interoperability" * 4096
+
+
+def exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    private, public = keypair()
+    with (
+        cover_site() as (cover, authority, certificate, key), stream_origin() as target,
+        stream_origin() as ready, udp_socket(timeout=TIMEOUT) as first,
+        udp_socket(timeout=TIMEOUT) as second,
+    ):
+        trust = {"SSL_CERT_FILE": str(authority)}
+        for security in ("plain", "tls", "reality"):
+            upstream, proxy = available_ports(2, udp=True)
+            listener = {
+                "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
+                "users": [{"uuid": UUID}],
+                "xhttp-config": {"mode": "auto", "path": PATH, "host": COVER_NAME},
+            }
+            node = {
+                "name": "Relay", "type": "vless", "server": LOOPBACK, "port": upstream,
+                "uuid": UUID, "network": "xhttp", "udp": True,
+                "tls": security != "plain", "servername": COVER_NAME,
+            }
+            if security == "reality":
+                listener["reality-config"] = {
+                    "dest": f"{LOOPBACK}:{cover.server_address[1]}", "private-key": private,
+                    "short-id": [SHORT_ID], "server-names": [COVER_NAME],
+                }
+                node |= {
+                    "client-fingerprint": "chrome",
+                    "reality-opts": {"public-key": public, "short-id": SHORT_ID},
+                }
+            elif security == "tls":
+                listener |= {"certificate": certificate.read_text(), "private-key": key.read_text()}
+            else:
+                listener["allow-insecure"] = True
+            server = {
+                "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+            }
+            client = {"mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
+            with running_service(reference, json.dumps(server), upstream):
+                for http in ("h2", "http/1.1"):
+                    for mode in ("auto", "stream-one", "stream-up", "packet-up"):
+                        options = {
+                            "mode": mode, "path": PATH, "host": COVER_NAME,
+                            "sc-max-each-post-bytes": 16384, "sc-min-posts-interval-ms": "1",
+                        }
+                        selected = node | {"alpn": [http], "xhttp-opts": options}
+                        config = client | {"proxies": [selected]}
+                        prefix = f"vless-xhttp-{security}-{http}-{mode}"
+                        with running_service(binary, json.dumps(config), proxy, environment=trust):
+                            wait_for_stream(proxy, ready)
+                            results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET, target, PAYLOAD)
+                            with udp_socket() as sender:
+                                for origin in (first, second):
+                                    address = socks_address(*origin.getsockname())
+                                    round_trip(sender, proxy, origin, address, address)
+                            results[f"{prefix}-udp"] = True
+                if security == "tls":
+                    for label, options in (
+                        ("wrong-path", {"path": "/other"}),
+                        ("wrong-host", {"host": "wrong.invalid"}),
+                    ):
+                        settings = {"mode": "stream-one", "path": PATH, "host": COVER_NAME} | options
+                        config = client | {"proxies": [node | {"alpn": ["h2"], "xhttp-opts": settings}]}
+                        with running_service(binary, json.dumps(config), proxy, environment=trust):
+                            wait_for_stream(proxy, ready)
+                            results[f"vless-xhttp-{label}-rejected"] = rejected(proxy, TARGET, target)
+    for name, options in (
+        ("unknown-mode", {"mode": "invalid"}),
+        ("invalid-padding-range", {"x-padding-bytes": "not-a-range"}),
+        ("invalid-uplink-data-placement", {"uplink-data-placement": "invalid"}),
+        ("invalid-session-length", {"session-length": "not-a-range"}),
+        ("invalid-post-bytes", {"sc-max-each-post-bytes": "not-a-range"}),
+        ("zero-post-interval", {"sc-min-posts-interval-ms": "0"}),
+        ("empty-options", {}),
+    ):
+        node = {
+            "name": "Relay", "type": "vless", "server": LOOPBACK, "port": 443,
+            "uuid": UUID, "network": "xhttp", "xhttp-opts": options,
+        }
+        results[f"vless-xhttp-config-{name}"] = check_config(binary, json.dumps({"proxies": [node]}))
+    results.update(exercise_http1_requests(binary, reference, running_service))
+    return results
+
+
+class HttpTap(BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(TIMEOUT)
+        try:
+            with socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT) as upstream:
+                data = bytearray()
+                while b"\r\n\r\n" not in data:
+                    more = self.request.recv(4096)
+                    if not more:
+                        return
+                    data.extend(more)
+                start, *rest = bytes(data).split(b"\r\n\r\n", 1)[0].decode("ascii").split("\r\n")
+                method, resource, version = start.split(" ")
+                headers = {key.lower(): value.strip() for key, value in (
+                    line.split(":", 1) for line in rest
+                )}
+                path = urlsplit(resource).path
+                suffix = path.removeprefix(PATH + "/")
+                fields = suffix.strip("/").split("/") if suffix else []
+                padding = parse_qs(urlsplit(headers.get("referer", "")).query).get("x_padding", [""])[0]
+                self.server.requests.put({
+                    "method": method, "version": version, "host": headers["host"],
+                    "path-template": ["session", *fields[1:]] if fields else [],
+                    "content-type": headers.get("content-type"),
+                    "framing": headers.get("transfer-encoding") or (
+                        "length" if "content-length" in headers else None
+                    ),
+                    "padding-length": len(padding),
+                })
+                upstream.sendall(data)
+                peers = {self.request: upstream, upstream: self.request}
+                while peers:
+                    readable, _, _ = select.select(peers, [], [], TIMEOUT)
+                    if not readable:
+                        return
+                    for source in readable:
+                        payload = source.recv(65536)
+                        if payload:
+                            peers[source].sendall(payload)
+                        else:
+                            peers.pop(source).shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+
+
+def exercise_http1_requests(binary, reference, running_service):
+    results = {}
+    with stream_origin() as origin, stream_origin() as ready:
+        host = "xhttp-wire.test"
+        upstream, proxy = available_ports(2, udp=True)
+        listener = {
+            "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
+            "users": [{"uuid": UUID}], "allow-insecure": True,
+            "xhttp-config": {"mode": "auto", "host": host, "path": PATH, "x-padding-bytes": "32"},
+        }
+        server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+        with running_service(reference, json.dumps(server), upstream):
+            for mode in ("stream-one", "stream-up", "packet-up"):
+                for no_grpc in (False, True):
+                    with forward_relay(HttpTap) as wire:
+                        wire.upstream = upstream
+                        node = {
+                            "name": "Relay", "type": "vless", "server": LOOPBACK,
+                            "port": wire.server_address[1], "uuid": UUID, "network": "xhttp",
+                            "alpn": ["http/1.1"],
+                            "xhttp-opts": {
+                                "mode": mode, "path": PATH, "host": host, "x-padding-bytes": "32",
+                                "no-grpc-header": no_grpc,
+                            },
+                        }
+                        config = {
+                            "mixed-port": proxy, "proxies": [node],
+                            "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                        }
+                        with running_service(binary, json.dumps(config), proxy):
+                            wait_for_stream(proxy, ready)
+                            assert stream_probe(proxy, TARGET, origin, b"xhttp request")
+                            requests = {}
+                            while len(requests) < (1 if mode == "stream-one" else 2):
+                                request = wire.requests.get(timeout=TIMEOUT)
+                                requests.setdefault(request["method"], request)
+                            label = f"{mode}-{'no-grpc' if no_grpc else 'default'}"
+                            results[f"vless-xhttp-wire-{label}"] = requests
+    return results

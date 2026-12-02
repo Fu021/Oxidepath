@@ -24,7 +24,7 @@
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | 普通 TLS 客户端指纹及其与 ECH 的组合、Reality 的更多指纹边界、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
-| VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP 和 gRPC，外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、TCP/Vision/gRPC 的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
+| VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP、gRPC、HTTP/1.1 和 HTTP/2 上的 XHTTP，外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、TCP/Vision/gRPC/XHTTP 的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP 的 HTTP/3、独立下载端点、跨会话连接池、自定义元数据和填充位置、ECH 差分、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
@@ -69,6 +69,8 @@ VMess 和 VLESS ECH 用例检查外层 ClientHello 的公开名称、加密扩�
 临时 ECH 终结中继的端到端观测中，VMess 的 HTTP 和原生 HTTP/2 以及 VLESS 的 HTTP 均通过 TCP 和 UDP 转发。VLESS 原生 HTTP/2 的 TCP 也通过。UDP 在单流 HTTP/2 夹具上仍有差异。明文复测时，固定版为同一次 UDP 请求打开流 1 和流 3，夹具超时。Oxidepath 使用流 1 完成回显。多流上游的行为仍待验证。
 
 VMess 和 Trojan Reality 用例在 TCP 和 gRPC 上比较跨帧 TCP 载荷与 UDP 回包，覆盖 Chrome、Firefox 和 gRPC 上的混合密钥交换配置，并核对缺少 `client-fingerprint`、错误 Short ID 及畸形公钥的处理。
+
+VLESS XHTTP 出站用例在 HTTP/1.1 和 HTTP/2 上分别验证明文、TLS、Reality 及 `auto`、`stream-one`、`stream-up`、`packet-up`。两种内核都连接固定版服务端，用超过单次 POST 大小的载荷验证 TCP，并在同一 UDP 关联中往返两个目标。HTTP/1.1 夹具比较 GET 与 POST 的路径、会话字段、内容类型、填充长度及分块或固定长度编码。用例也核对错误路径和 Host 的拒绝，以及模式、POST 限制与间隔的配置校验。
 
 Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
 

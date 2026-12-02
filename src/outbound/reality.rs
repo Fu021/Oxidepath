@@ -55,6 +55,10 @@ struct Config {
 }
 
 impl Options {
+    pub fn enabled(&self) -> bool {
+        !self.public_key.is_empty()
+    }
+
     pub fn client(
         &self,
         name: &str,
@@ -75,7 +79,7 @@ impl Options {
     }
 
     fn parse(&self) -> io::Result<Option<Config>> {
-        if self.public_key.is_empty() {
+        if !self.enabled() {
             return Ok(None);
         }
         let encoded = self.public_key.replace(['\r', '\n'], "");

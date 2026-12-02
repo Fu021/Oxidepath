@@ -48,7 +48,8 @@ Oxidepath/
 │   │   ├── v2ray_http.rs        VMess 和 VLESS 共用的 HTTP 出站传输
 │   │   ├── vless.rs             VLESS 请求、Vision 出站及 UDP 封装
 │   │   ├── vmess.rs             VMess 出站配置、传输选择和 UDP 会话
-│   │   └── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
+│   │   ├── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
+│   │   └── xhttp.rs             VLESS XHTTP 请求、流式上传及分包上传
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── anytls/
@@ -148,6 +149,7 @@ Oxidepath/
 │   ├── vless_vision_cases.py   VLESS Vision TCP、TLS 直通和 XUDP 差分
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分
 │   ├── vless_websocket_inbound_cases.py VLESS WebSocket 入站、升级与 early data 差分
+│   ├── vless_xhttp_cases.py     VLESS XHTTP 出站互通、配置和 HTTP/1.1 报文差分
 │   ├── vmess_cases.py          VMess AEAD 出站认证、分帧、UDP 和传输差分
 │   ├── vmess_options_cases.py  VMess 老式认证、CFB、长度认证和传输选项差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例

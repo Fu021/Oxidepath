@@ -1,0 +1,514 @@
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io,
+    net::Ipv6Addr,
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
+use futures_util::stream;
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    body::{Body, Buf, Bytes, Frame, Incoming},
+    client::conn::{http1, http2},
+    http::uri::Authority,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rand::Rng;
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout_at},
+};
+use tokio_util::either::Either;
+
+use super::{tls, v2ray_http::escape_path};
+
+const BUFFER_SIZE: usize = 16 * 1024;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(super) struct Options {
+    path: String,
+    host: String,
+    mode: String,
+    headers: BTreeMap<String, String>,
+    no_grpc_header: bool,
+    x_padding_bytes: RangeOption,
+    uplink_http_method: String,
+    sc_max_each_post_bytes: RangeOption,
+    sc_min_posts_interval_ms: RangeOption,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RangeOption {
+    Text(String),
+    Number(usize),
+}
+
+impl Default for RangeOption {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl RangeOption {
+    fn parse(self, fallback: RangeInclusive<usize>) -> Option<RangeInclusive<usize>> {
+        match self {
+            Self::Number(number) => Some(number..=number),
+            Self::Text(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Some(fallback);
+                }
+                let (min, max) = text.split_once('-').unwrap_or((text, text));
+                let (min, max) = (min.trim().parse().ok()?, max.trim().parse().ok()?);
+                (min <= max).then_some(min..=max)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    StreamOne,
+    StreamUp,
+    PacketUp,
+}
+
+pub(super) struct Client {
+    mode: Mode,
+    requests: Arc<Requests>,
+    max_post_bytes: RangeInclusive<usize>,
+    post_interval_ms: RangeInclusive<usize>,
+}
+
+struct Requests {
+    host: Authority,
+    path: String,
+    method: Method,
+    headers: HeaderMap,
+    no_grpc_header: bool,
+    padding: Option<RangeInclusive<usize>>,
+    http1: bool,
+}
+
+type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
+type Response = Pin<Box<dyn Future<Output = io::Result<Incoming>> + Send>>;
+type Connection = Either<http1::SendRequest<RequestBody>, http2::SendRequest<RequestBody>>;
+
+impl Client {
+    pub fn new(
+        options: Options,
+        default_host: &str,
+        alpn: Option<&[String]>,
+        reality: bool,
+    ) -> io::Result<Self> {
+        let mode = match options.mode.as_str() {
+            "" | "auto" if reality => Mode::StreamOne,
+            "" | "auto" | "packet-up" => Mode::PacketUp,
+            "stream-one" => Mode::StreamOne,
+            "stream-up" => Mode::StreamUp,
+            _ => return Err(invalid("invalid XHTTP mode")),
+        };
+        let http1 = matches!(alpn, Some([protocol]) if protocol == "http/1.1");
+        if matches!(alpn, Some([protocol]) if protocol == "h3") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "XHTTP over HTTP/3 is not supported",
+            ));
+        }
+        let host = if options.host.is_empty() {
+            if default_host.parse::<Ipv6Addr>().is_ok() {
+                format!("[{default_host}]")
+            } else {
+                default_host.to_owned()
+            }
+        } else {
+            options.host
+        };
+        let host = host.parse::<Authority>().map_err(io::Error::other)?;
+        let path = format!("/{}/", options.path.trim_matches('/'));
+        let path = escape_path(if path == "//" { "/" } else { &path });
+        let method = if options.uplink_http_method.is_empty() {
+            Method::POST
+        } else {
+            Method::from_bytes(options.uplink_http_method.as_bytes()).map_err(io::Error::other)?
+        };
+        let mut headers = HeaderMap::new();
+        for (name, value) in options.headers {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?,
+                HeaderValue::from_str(&value).map_err(io::Error::other)?,
+            );
+        }
+        for name in [
+            header::HOST,
+            header::CONTENT_LENGTH,
+            header::TRANSFER_ENCODING,
+        ] {
+            headers.remove(name);
+        }
+        let requests = Arc::new(Requests {
+            host,
+            path,
+            method,
+            headers,
+            no_grpc_header: options.no_grpc_header,
+            padding: options.x_padding_bytes.parse(100..=1000),
+            http1,
+        });
+        let max_post_bytes = positive_range(
+            options.sc_max_each_post_bytes,
+            1_000_000,
+            "sc-max-each-post-bytes",
+        )?;
+        let post_interval_ms = positive_range(
+            options.sc_min_posts_interval_ms,
+            30,
+            "sc-min-posts-interval-ms",
+        )?;
+        Ok(Self {
+            mode,
+            requests,
+            max_post_bytes,
+            post_interval_ms,
+        })
+    }
+
+    pub fn alpn(&self) -> &'static str {
+        if self.requests.http1 {
+            "http/1.1"
+        } else {
+            "h2"
+        }
+    }
+
+    pub fn requires_upload_socket(&self) -> bool {
+        self.requests.http1 && !matches!(self.mode, Mode::StreamOne)
+    }
+
+    pub async fn connect(
+        &self,
+        socket: tls::Stream,
+        upload_socket: Option<tls::Stream>,
+    ) -> io::Result<Stream> {
+        let mut download = handshake(socket, self.requests.http1).await?;
+        let (writer, input) = duplex(BUFFER_SIZE);
+        let (response, upload) = match self.mode {
+            Mode::StreamOne => {
+                let request = self.requests.make("", None, Some(stream_body(input)))?;
+                (send(&mut download, request, false).await?, None)
+            }
+            mode => {
+                let mut upload = match upload_socket {
+                    Some(socket) => handshake(socket, true).await?,
+                    None => match &download {
+                        Either::Right(client) => Either::Right(client.clone()),
+                        Either::Left(_) => unreachable!(),
+                    },
+                };
+                let session = format!("{:032x}", rand::random::<u128>());
+                let request = self.requests.make(&session, None, None)?;
+                let response = send(&mut download, request, true).await?;
+                let upload = match mode {
+                    Mode::StreamUp => {
+                        let request =
+                            self.requests
+                                .make(&session, None, Some(stream_body(input)))?;
+                        tokio::spawn(async move {
+                            let body = send(&mut upload, request, false).await?.await?;
+                            discard(body).await
+                        })
+                    }
+                    Mode::PacketUp => {
+                        let requests = Arc::clone(&self.requests);
+                        let limit = rand::rng().random_range(self.max_post_bytes.clone()).max(1);
+                        let interval = self.post_interval_ms.clone();
+                        tokio::spawn(async move {
+                            packet_upload(upload, requests, input, session, limit, interval).await
+                        })
+                    }
+                    Mode::StreamOne => unreachable!(),
+                };
+                (response, Some(upload))
+            }
+        };
+        Ok(Stream {
+            writer,
+            response: Some(response),
+            body: None,
+            pending: Bytes::new(),
+            upload,
+        })
+    }
+}
+
+impl Requests {
+    fn make(
+        &self,
+        session: &str,
+        sequence: Option<u64>,
+        body: Option<RequestBody>,
+    ) -> io::Result<Request<RequestBody>> {
+        let mut path = self.path.clone();
+        path.push_str(session);
+        if let Some(sequence) = sequence {
+            path.push('/');
+            path.push_str(&sequence.to_string());
+        }
+        let uri = if self.http1 {
+            path.parse::<Uri>().map_err(io::Error::other)?
+        } else {
+            Uri::builder()
+                .scheme("https")
+                .authority(self.host.clone())
+                .path_and_query(path)
+                .build()
+                .map_err(io::Error::other)?
+        };
+        let mut headers = self.headers.clone();
+        let padding = self
+            .padding
+            .clone()
+            .ok_or_else(|| invalid("invalid XHTTP padding"))?;
+        let length = rand::rng().random_range(padding);
+        if length > 64 * 1024 {
+            return Err(invalid("XHTTP padding is too large"));
+        }
+        let referer = format!(
+            "https://{}{}?x_padding={}",
+            self.host,
+            self.path,
+            "X".repeat(length)
+        );
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_str(&referer).map_err(io::Error::other)?,
+        );
+        if self.http1 {
+            headers.insert(
+                header::HOST,
+                HeaderValue::from_str(self.host.as_str()).map_err(io::Error::other)?,
+            );
+        }
+        let is_upload = body.is_some();
+        if is_upload && sequence.is_none() && !self.no_grpc_header {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/grpc"),
+            );
+        }
+        let mut request = Request::new(body.unwrap_or_else(|| full_body(Bytes::new())));
+        *request.method_mut() = if is_upload {
+            self.method.clone()
+        } else {
+            Method::GET
+        };
+        *request.uri_mut() = uri;
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+}
+
+async fn handshake(stream: tls::Stream, http1: bool) -> io::Result<Connection> {
+    let stream = TokioIo::new(stream);
+    if http1 {
+        let (client, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
+        tokio::spawn(driver);
+        Ok(Either::Left(client))
+    } else {
+        let (client, driver) = http2::handshake(TokioExecutor::new(), stream)
+            .await
+            .map_err(io::Error::other)?;
+        tokio::spawn(driver);
+        Ok(Either::Right(client))
+    }
+}
+
+async fn send(
+    client: &mut Connection,
+    request: Request<RequestBody>,
+    require_ok: bool,
+) -> io::Result<Response> {
+    let response = match client {
+        Either::Left(client) => {
+            client.ready().await.map_err(io::Error::other)?;
+            Either::Left(client.send_request(request))
+        }
+        Either::Right(client) => {
+            client.ready().await.map_err(io::Error::other)?;
+            Either::Right(client.send_request(request))
+        }
+    };
+    Ok(Box::pin(async move {
+        let response = match response {
+            Either::Left(response) => response.await,
+            Either::Right(response) => response.await,
+        }
+        .map_err(io::Error::other)?;
+        let status = response.status();
+        if if require_ok {
+            status != StatusCode::OK
+        } else {
+            !status.is_success()
+        } {
+            return Err(io::Error::other(format!("XHTTP status {status}")));
+        }
+        Ok(response.into_body())
+    }))
+}
+
+fn full_body(bytes: Bytes) -> RequestBody {
+    Full::new(bytes)
+        .map_err(|error| match error {})
+        .boxed_unsync()
+}
+
+fn stream_body(input: DuplexStream) -> RequestBody {
+    StreamBody::new(stream::try_unfold(input, |mut input| async move {
+        let mut buffer = Vec::with_capacity(BUFFER_SIZE);
+        if input.read_buf(&mut buffer).await? == 0 {
+            return Ok(None);
+        }
+        Ok(Some((Frame::data(Bytes::from(buffer)), input)))
+    }))
+    .boxed_unsync()
+}
+
+async fn packet_upload(
+    mut upload: Connection,
+    requests: Arc<Requests>,
+    mut input: DuplexStream,
+    session: String,
+    limit: usize,
+    interval: RangeInclusive<usize>,
+) -> io::Result<()> {
+    let mut sequence = 0;
+    let mut buffer = vec![0; limit.min(BUFFER_SIZE)];
+    loop {
+        let first = input.read(&mut buffer).await?;
+        if first == 0 {
+            return Ok(());
+        }
+        let mut payload = Vec::from(&buffer[..first]);
+        let delay = rand::rng().random_range(interval.clone()) as u64;
+        let deadline = Instant::now() + Duration::from_millis(delay);
+        while payload.len() < limit {
+            let available = (limit - payload.len()).min(buffer.len());
+            match timeout_at(deadline, input.read(&mut buffer[..available])).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(count)) => payload.extend_from_slice(&buffer[..count]),
+                Ok(Err(error)) => return Err(error),
+            }
+        }
+        sleep_until(deadline).await;
+        let body = full_body(Bytes::from(payload));
+        let request = requests.make(&session, Some(sequence), Some(body))?;
+        discard(send(&mut upload, request, true).await?.await?).await?;
+        sequence += 1;
+    }
+}
+
+async fn discard(mut body: Incoming) -> io::Result<()> {
+    while let Some(frame) = body.frame().await {
+        frame.map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Stream {
+    writer: DuplexStream,
+    response: Option<Response>,
+    body: Option<Incoming>,
+    pending: Bytes,
+    upload: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(upload) = &self.upload {
+            upload.abort();
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(upload) = &mut stream.upload
+            && let Poll::Ready(result) = Pin::new(upload).poll(context)
+        {
+            stream.upload = None;
+            result.map_err(io::Error::other)??;
+        }
+        if let Some(response) = &mut stream.response {
+            let result = ready!(response.as_mut().poll(context));
+            stream.response = None;
+            stream.body = Some(result?);
+        }
+        while stream.pending.is_empty() {
+            let Some(body) = &mut stream.body else {
+                return Poll::Ready(Ok(()));
+            };
+            let Some(frame) = ready!(Pin::new(body).poll_frame(context)) else {
+                stream.body = None;
+                return Poll::Ready(Ok(()));
+            };
+            if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
+                stream.pending = data;
+            }
+        }
+        let length = output.remaining().min(stream.pending.len());
+        output.put_slice(&stream.pending[..length]);
+        stream.pending.advance(length);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().writer).poll_write(context, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().writer).poll_shutdown(context)
+    }
+}
+
+fn positive_range(
+    option: RangeOption,
+    fallback: usize,
+    name: &str,
+) -> io::Result<RangeInclusive<usize>> {
+    option
+        .parse(fallback..=fallback)
+        .filter(|range| *range.end() != 0)
+        .ok_or_else(|| invalid(format!("invalid XHTTP {name}")))
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}

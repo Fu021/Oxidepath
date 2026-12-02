@@ -380,9 +380,11 @@ gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `Gun
 
 VMess 和 VLESS 使用 `tls: true` 时可设置 `ech-opts.enable: true`，适用于上述 TLS 传输及 VLESS Vision。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略该字段时，客户端查询 SNI 对应的 DNS HTTPS 记录，可用 `ech-opts.query-server-name` 指定查询名称。
 
-VLESS Reality 节点设置 `tls: true`、服务端要求的 `servername` 和 `client-fingerprint`，例如 `chrome` 或 `firefox`。在 `reality-opts.public-key` 填服务端公钥，在 `reality-opts.short-id` 填服务端分配的十六进制 Short ID。服务端支持混合密钥交换时，可设置 `reality-opts.support-x25519mlkem768: true`。已验证 `network: tcp`、TCP 上的 Vision 和 `network: grpc`。
+VLESS Reality 节点设置 `tls: true`、服务端要求的 `servername` 和 `client-fingerprint`，例如 `chrome` 或 `firefox`。在 `reality-opts.public-key` 填服务端公钥，在 `reality-opts.short-id` 填服务端分配的十六进制 Short ID。服务端支持混合密钥交换时，可设置 `reality-opts.support-x25519mlkem768: true`。已验证 `network: tcp`、TCP 上的 Vision、`network: grpc` 和 `network: xhttp`。
 
-XHTTP 和其他传输方式仍待实现。
+XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host` 中填写服务端要求的路径和 Host。默认使用 HTTP/2，设置 `alpn: [http/1.1]` 切换到 HTTP/1.1。可使用明文、TLS 或 Reality。`xhttp-opts.mode` 可选 `stream-one`、`stream-up`、`packet-up`。默认 `auto` 在 Reality 下选择 `stream-one`，其余情况选择 `packet-up`。
+
+`xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。HTTP/3、分离下载端点、跨会话 HTTP 连接复用及高级填充和元数据布局仍待实现。
 
 ## 选择出站代理
 

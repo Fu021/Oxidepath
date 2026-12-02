@@ -83,6 +83,7 @@ from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_i
 from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
+from vless_xhttp_cases import exercise_vless_xhttp
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 
@@ -652,6 +653,7 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
+    results.update(exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address))
     for direction, client, server in (
         ("outbound", binary, reference),
         ("inbound", reference, binary),

@@ -20,6 +20,7 @@ mod v2ray_http;
 mod vless;
 mod vmess;
 mod websocket;
+mod xhttp;
 
 use std::{
     collections::HashMap,
