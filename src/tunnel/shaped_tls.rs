@@ -79,6 +79,7 @@ pub(crate) struct Stream<Io = TcpStream> {
     socket: Io,
     tls: ClientConnection,
     shutdown: bool,
+    read_batch: Option<SocketReadBatch>,
 }
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
@@ -92,6 +93,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             socket,
             tls,
             shutdown: false,
+            read_batch: None,
         };
         poll_fn(|context| {
             while stream.tls.is_handshaking() {
@@ -118,10 +120,15 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         (&mut self.socket, &mut self.tls)
     }
 
+    pub(crate) fn batch_socket_reads(&mut self) {
+        self.read_batch = Some(SocketReadBatch::default());
+    }
+
     fn read_tls(&mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut socket = SocketIo {
             socket: &mut self.socket,
             context,
+            read_batch: self.read_batch.as_mut(),
         };
         match self.tls.read_tls(&mut socket) {
             Ok(length) => {
@@ -140,6 +147,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         let mut socket = SocketIo {
             socket: &mut self.socket,
             context,
+            read_batch: None,
         };
         while self.tls.wants_write() {
             match self.tls.write_tls(&mut socket) {
@@ -207,18 +215,60 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     }
 }
 
+#[derive(Default)]
+struct SocketReadBatch {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+    unbuffered: usize,
+}
+
 struct SocketIo<'socket, 'context, 'waker, Io> {
     socket: &'socket mut Io,
     context: &'context mut Context<'waker>,
+    read_batch: Option<&'socket mut SocketReadBatch>,
+}
+
+impl<Io: AsyncRead + Unpin> SocketIo<'_, '_, '_, Io> {
+    fn read_socket(
+        socket: &mut Io,
+        context: &mut Context<'_>,
+        bytes: &mut [u8],
+    ) -> io::Result<usize> {
+        let mut buffer = ReadBuf::new(bytes);
+        match Pin::new(socket).poll_read(context, &mut buffer) {
+            Poll::Ready(result) => result.map(|()| buffer.filled().len()),
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
 }
 
 impl<Io: AsyncRead + Unpin> Read for SocketIo<'_, '_, '_, Io> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let mut buffer = ReadBuf::new(bytes);
-        match Pin::new(&mut self.socket).poll_read(self.context, &mut buffer) {
-            Poll::Ready(result) => result.map(|()| buffer.filled().len()),
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        const BATCH_AFTER_BYTES: usize = 64 * 1024;
+        const BATCH_SIZE: usize = 32 * 1024;
+
+        if bytes.is_empty() {
+            return Ok(0);
         }
+        let Some(batch) = &mut self.read_batch else {
+            return Self::read_socket(self.socket, self.context, bytes);
+        };
+        if batch.bytes.is_empty() {
+            let count = Self::read_socket(self.socket, self.context, bytes)?;
+            batch.unbuffered += count;
+            if batch.unbuffered >= BATCH_AFTER_BYTES {
+                batch.bytes.resize(BATCH_SIZE, 0);
+            }
+            return Ok(count);
+        }
+        if batch.start == batch.end {
+            batch.end = Self::read_socket(self.socket, self.context, &mut batch.bytes)?;
+            batch.start = 0;
+        }
+        let count = (&batch.bytes[batch.start..batch.end]).read(bytes)?;
+        batch.start += count;
+        Ok(count)
     }
 }
 

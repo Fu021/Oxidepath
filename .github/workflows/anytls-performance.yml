@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -100,7 +100,7 @@ jobs:
             features=()
             default_baseline=c90526dba76113019e8c6778a467ba913eaf7c2b
           fi
-          if [[ "$PROFILE" == reality ]]; then
+          if [[ "$PROFILE" == reality || "$PROFILE" == reality-plain ]]; then
             default_baseline=b4cbf967dcfd1948d9b19977391ba9271b97055c
           fi
           if [[ "$BASELINE_KIND" == previous && -z "$BASELINE_REF" ]]; then
@@ -275,7 +275,7 @@ jobs:
           done
           exit "$status"
       - name: Interleave VLESS Reality workloads
-        if: env.PROFILE == 'reality'
+        if: env.PROFILE == 'reality' || env.PROFILE == 'reality-plain'
         run: |
           status=0
           shared=(
@@ -284,7 +284,11 @@ jobs:
             --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
             --tcp-streams 4 --connection-workers 4 --seconds 3
           )
-          for mode in plain vision; do
+          modes=(plain)
+          if [[ "$PROFILE" == reality ]]; then
+            modes+=(vision)
+          fi
+          for mode in "${modes[@]}"; do
             flow=()
             if [[ "$mode" == vision ]]; then
               flow+=(--reality-vision)
