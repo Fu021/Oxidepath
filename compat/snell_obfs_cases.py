@@ -4,8 +4,8 @@ import socket
 
 from controller_cases import LOOPBACK, TIMEOUT
 from reload_cases import available_ports
-from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
-from snell_cases import PSK, TARGET_NAME
+from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, wait_for_stream
+from snell_cases import PSK, TARGET_NAME, SnellOrigin, snell_probe
 from udp_cases import START_TIMEOUT, round_trip, udp_socket
 
 
@@ -50,7 +50,7 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
         results[f"snell-obfs-config-{label}"] = check_config(
             binary, json.dumps({"proxies": [base | options]}),
         )
-    with stream_origin() as origin, stream_origin() as ready:
+    with stream_origin(handler=SnellOrigin) as origin, stream_origin() as ready:
         for label, mode, host in (
             ("http-default-host", "http", None),
             ("http-custom-host", "http", "snell-http.test"),
@@ -89,7 +89,7 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
                 udp_socket(timeout=START_TIMEOUT) as destination,
             ):
                 wait_for_stream(proxy, ready)
-                results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET_NAME, origin, STREAM_PAYLOAD)
+                results[f"{prefix}-tcp"] = snell_probe(proxy, TARGET_NAME, origin, STREAM_PAYLOAD)
                 address = socks_address(*destination.getsockname())
                 peer = round_trip(sender, proxy, destination, address, address)
                 results[f"{prefix}-udp"] = round_trip(

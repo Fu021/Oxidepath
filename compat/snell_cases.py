@@ -5,7 +5,7 @@ import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
-from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
+from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, wait_for_stream
 from udp_cases import START_TIMEOUT, round_trip, udp_socket
 
 
@@ -13,19 +13,33 @@ PSK = "oxidepath-snell-fixture-key"
 TARGET_NAME = "snell-target.invalid"
 WRONG_KEY_TARGET = "snell-auth.invalid"
 REUSE_TARGETS = ("snell-first.invalid", "snell-second.invalid")
+GREETING = b"snell ready"
 
 
-def half_close_probe(proxy, host, port):
-    payload = b"snell half-close"
-    target = f"{host}:{port}"
-    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
+class SnellOrigin(StreamingOrigin):
+    def handle(self):
+        self.request.settimeout(TIMEOUT)
+        try:
+            self.request.sendall(GREETING)
+        except (ConnectionError, TimeoutError):
+            return
+        super().handle()
+
+
+def snell_probe(proxy, host, port, payload, *, timeout=TIMEOUT, half_close=False):
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    with socket.create_connection((LOOPBACK, proxy), timeout) as client, client.makefile("rb") as stream:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         status = stream.readline().split()[1:2]
         while stream.readline() not in (b"", b"\r\n"):
             pass
+        if status != [b"200"] or stream.read(len(GREETING)) != GREETING:
+            return False
         client.sendall(payload)
-        client.shutdown(socket.SHUT_WR)
-        return status == [b"200"] and stream.read() == payload
+        if half_close:
+            client.shutdown(socket.SHUT_WR)
+            return stream.read() == payload
+        return stream.read(len(payload)) == payload
 
 
 def exercise_snell(binary, reference, running_service, check_config, socks_address):
@@ -46,7 +60,11 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
             binary, json.dumps({"proxies": [base | options]}),
         )
 
-    with stream_origin() as origin, stream_origin() as ready, stream_origin("::1") as origin6:
+    with (
+        stream_origin(handler=SnellOrigin) as origin,
+        stream_origin("::1", handler=SnellOrigin) as origin6,
+        stream_origin() as ready,
+    ):
         for label, version, outbound_options, listener_options in (
             ("default", 1, {}, {}),
             ("v2", 2, {"version": 2}, {}),
@@ -102,17 +120,17 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
                     ("ipv6", "::1", origin6, b"snell ipv6"),
                     ("ipv4", LOOPBACK, origin, b"snell ipv4"),
                 ):
-                    results[f"{prefix}-tcp-{target}"] = stream_probe(proxy, host, port, payload)
+                    results[f"{prefix}-tcp-{target}"] = snell_probe(proxy, host, port, payload)
                 try:
                     timeout = TIMEOUT if label == "v6-unsafe-raw" else 1
-                    accepted = stream_probe(proxy, WRONG_KEY_TARGET, origin, b"bad key", timeout=timeout)
+                    accepted = snell_probe(proxy, WRONG_KEY_TARGET, origin, b"bad key", timeout=timeout)
                 except (ConnectionError, TimeoutError):
                     accepted = False
                 results[f"{prefix}-wrong-key"] = accepted
                 if label in ("v2", "v4-reuse"):
                     echoed = []
                     for host in REUSE_TARGETS:
-                        echoed.append(half_close_probe(proxy, host, origin))
+                        echoed.append(snell_probe(proxy, host, origin, b"snell half-close", half_close=True))
                         time.sleep(0.05)
                     log = (upstream_state / "proxy.log").read_text()
                     ports = re.findall(r"\[TCP\] 127\.0\.0\.1:(\d+) --> snell-(?:first|second)\.invalid:", log)
