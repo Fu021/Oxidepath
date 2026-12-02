@@ -169,11 +169,15 @@ pub(crate) async fn dial_policy(
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
                 proxy.connect(stream, target).await?,
             )))),
-            Entry::Vless(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Either::Left(Box::new(proxy.connect(stream, target).await?)),
-            )))),
+            Entry::Vless(proxy) => {
+                Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
+                    Box::new(proxy.connect(stream, target, config, resolver).await?),
+                )))))
+            }
             Entry::Vmess(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?))),
+                Either::Right(Either::Left(Box::new(
+                    proxy.connect(stream, target, config, resolver).await?,
+                ))),
             )))),
             Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Snell(_) | Entry::Tuic(_) => {
                 unreachable!()

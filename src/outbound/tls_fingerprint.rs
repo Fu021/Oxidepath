@@ -245,9 +245,9 @@ struct Definition {
 }
 
 #[derive(Debug)]
-struct ClientHello {
-    profile: Profile,
-    mode: Mode,
+pub(super) struct ClientHello {
+    pub profile: Profile,
+    pub mode: Mode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -256,6 +256,7 @@ pub(super) enum Mode {
     Ech,
     ShadowTlsV2,
     ShadowTlsV3,
+    Reality { hybrid: bool },
 }
 
 impl ClientHelloCustomizer for ClientHello {
@@ -267,8 +268,10 @@ impl ClientHelloCustomizer for ClientHello {
         let ech = self.mode == Mode::Ech;
         let shadow_v2 = self.mode == Mode::ShadowTlsV2;
         let shadow_v3 = self.mode == Mode::ShadowTlsV3;
+        let hybrid =
+            definition.hybrid_share && !shadow_v2 && self.mode != (Mode::Reality { hybrid: false });
         let mut shares = vec![NamedGroup::X25519];
-        if definition.hybrid_share && !shadow_v2 {
+        if hybrid {
             shares.insert(0, NamedGroup::X25519MLKEM768);
         }
         if definition.p256_share {
@@ -286,7 +289,7 @@ impl ClientHelloCustomizer for ClientHello {
         let groups = (definition.grease && !ech)
             .then_some(group_marker)
             .into_iter()
-            .chain((definition.hybrid_share && !shadow_v2).then_some(HYBRID))
+            .chain(hybrid.then_some(HYBRID))
             .chain(definition.groups.iter().copied())
             .map(NamedGroup::from)
             .collect::<Vec<_>>();
@@ -420,7 +423,12 @@ impl ClientHelloCustomizer for ClientHello {
             }
             plan = plan.with_grease(grease_plan);
         }
-        if definition.padding && matches!(self.mode, Mode::Tls | Mode::ShadowTlsV2) {
+        if definition.padding
+            && matches!(
+                self.mode,
+                Mode::Tls | Mode::ShadowTlsV2 | Mode::Reality { .. }
+            )
+        {
             order.push(21);
             plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
         }

@@ -7,12 +7,16 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{
-    Target,
-    statistics::make_id,
-    vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
-    vmess::{self, Cipher, Command},
-    xudp,
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{
+        Target,
+        statistics::make_id,
+        vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
+        vmess::{self, Cipher, Command},
+        xudp,
+    },
 };
 
 use super::{
@@ -40,6 +44,7 @@ pub(crate) struct VmessOptions {
     certificate: String,
     private_key: String,
     alpn: Option<Vec<String>>,
+    ech_opts: tls::EchOptions,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
@@ -74,7 +79,7 @@ pub(crate) struct Vmess {
     pub server: Target,
     pub udp: bool,
     client: vmess::Client,
-    tls: Option<tls::Client>,
+    tls: Option<tls::TransportClient>,
     transport: Transport,
     encoding: PacketEncoding,
 }
@@ -139,15 +144,17 @@ impl Vmess {
             Transport::Grpc(_) | Transport::H2(_) => (None, Some(["h2".into()])),
             Transport::Tcp | Transport::Http(_) => (None, None),
         };
+        let server_name = if options.servername.is_empty() {
+            host_override.unwrap_or(&options.server)
+        } else {
+            &options.servername
+        };
+        let ech = options.ech_opts.parse(server_name)?;
         let tls = options
             .tls
             .then(|| {
-                tls::Client::new(
-                    if options.servername.is_empty() {
-                        host_override.unwrap_or(&options.server)
-                    } else {
-                        &options.servername
-                    },
+                tls::TransportClient::new(
+                    server_name,
                     directory,
                     tls::Options {
                         skip_cert_verify: options.skip_cert_verify,
@@ -160,6 +167,7 @@ impl Vmess {
                             .map(|values| values.as_slice())
                             .or(options.alpn.as_deref()),
                     },
+                    ech,
                 )
             })
             .transpose()?;
@@ -198,14 +206,23 @@ impl Vmess {
         self.encoding == PacketEncoding::Xudp
     }
 
-    pub async fn connect(&self, socket: TcpStream, target: &Target) -> io::Result<VmessStream> {
-        self.open(socket, Command::Connect(target)).await
+    pub async fn connect(
+        &self,
+        socket: TcpStream,
+        target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<VmessStream> {
+        self.open(socket, Command::Connect(target), config, resolver)
+            .await
     }
 
     pub async fn associate(
         &self,
         socket: TcpStream,
         destination: SocketAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<VmessAssociation> {
         let target = match self.encoding {
             PacketEncoding::Fixed => Target {
@@ -217,12 +234,15 @@ impl Vmess {
                 port: 443,
             },
             PacketEncoding::Xudp => {
-                return Ok(
-                    self.association(self.open(socket, Command::Multiplex).await?, destination)
-                );
+                let stream = self
+                    .open(socket, Command::Multiplex, config, resolver)
+                    .await?;
+                return Ok(self.association(stream, destination));
             }
         };
-        let stream = self.open(socket, Command::Datagram(&target)).await?;
+        let stream = self
+            .open(socket, Command::Datagram(&target), config, resolver)
+            .await?;
         Ok(self.association(stream, destination))
     }
 
@@ -236,10 +256,16 @@ impl Vmess {
         }
     }
 
-    async fn open(&self, socket: TcpStream, command: Command<'_>) -> io::Result<VmessStream> {
+    async fn open(
+        &self,
+        socket: TcpStream,
+        command: Command<'_>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<VmessStream> {
         let handshake = self.client.handshake(command)?;
         let mut stream = match &self.tls {
-            Some(tls) => tls.connect(socket).await?,
+            Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
         let stream = match &self.transport {

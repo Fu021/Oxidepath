@@ -39,9 +39,13 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{Resolver, resolve_ech},
+    tunnel::shaped_tls,
 };
 
-pub(crate) type Stream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
+use super::reality;
+
+pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
+pub(crate) type Stream = Either<TcpStream, Box<SecuredStream<TcpStream>>>;
 
 static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
@@ -80,6 +84,58 @@ pub(super) struct Options<'a> {
 pub(super) struct Client {
     connector: TlsConnector,
     server_name: ServerName<'static>,
+}
+
+pub(super) enum TransportClient {
+    Standard(Client),
+    Ech(Box<EchClient>),
+    Reality(Box<reality::Client>),
+}
+
+impl TransportClient {
+    pub fn new(
+        server: &str,
+        directory: &Path,
+        options: Options<'_>,
+        ech: Option<EchSource>,
+    ) -> io::Result<Self> {
+        match ech {
+            Some(source) => Ok(Self::Ech(Box::new(EchClient::new(
+                server, directory, options, source,
+            )?))),
+            None => Ok(Self::Standard(Client::new(server, directory, options)?)),
+        }
+    }
+
+    pub async fn connect(
+        &self,
+        stream: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Stream> {
+        Ok(Either::Right(Box::new(
+            self.connect_stream(stream, config, resolver).await?,
+        )))
+    }
+
+    pub async fn connect_stream<Io>(
+        &self,
+        stream: Io,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<SecuredStream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
+        match self {
+            Self::Standard(client) => client.connect_stream(stream).await.map(Either::Left),
+            Self::Ech(client) => client
+                .connect_stream(stream, config, resolver)
+                .await
+                .map(Either::Left),
+            Self::Reality(client) => client.connect(stream).await.map(Either::Right),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -165,10 +221,23 @@ impl EchClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Stream> {
+        Ok(Either::Right(Box::new(Either::Left(
+            self.connect_stream(stream, config, resolver).await?,
+        ))))
+    }
+
+    async fn connect_stream<Io>(
+        &self,
+        stream: Io,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<TlsStream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
         let config = self.config(config, resolver).await?;
         let connector = TlsConnector::from(Arc::new(config));
-        let stream = connector.connect(self.server_name.clone(), stream).await?;
-        Ok(Either::Right(Box::new(stream)))
+        connector.connect(self.server_name.clone(), stream).await
     }
 
     pub(super) async fn config(
@@ -229,7 +298,9 @@ impl Client {
     }
 
     pub async fn connect(&self, stream: TcpStream) -> io::Result<Stream> {
-        Ok(Either::Right(Box::new(self.connect_stream(stream).await?)))
+        Ok(Either::Right(Box::new(Either::Left(
+            self.connect_stream(stream).await?,
+        ))))
     }
 
     pub async fn connect_stream<Io>(&self, stream: Io) -> io::Result<TlsStream<Io>>

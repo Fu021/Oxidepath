@@ -374,7 +374,11 @@ VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为
 
 gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。每条代理流目前使用独立的 HTTP/2 连接，连接池和保活参数仍待实现。
 
-Reality、XHTTP 和其他传输方式仍待实现。
+VMess 和 VLESS 使用 `tls: true` 时可设置 `ech-opts.enable: true`，适用于上述 TLS 传输及 VLESS Vision。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略该字段时，客户端查询 SNI 对应的 DNS HTTPS 记录，可用 `ech-opts.query-server-name` 指定查询名称。
+
+VLESS Reality 节点设置 `tls: true`、服务端要求的 `servername` 和 `client-fingerprint`，例如 `chrome` 或 `firefox`。在 `reality-opts.public-key` 填服务端公钥，在 `reality-opts.short-id` 填服务端分配的十六进制 Short ID。服务端支持混合密钥交换时，可设置 `reality-opts.support-x25519mlkem768: true`。已验证 `network: tcp`、TCP 上的 Vision 和 `network: grpc`。
+
+XHTTP 和其他传输方式仍待实现。
 
 ## 选择出站代理
 

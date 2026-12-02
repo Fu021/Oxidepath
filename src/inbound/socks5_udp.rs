@@ -547,8 +547,8 @@ pub(super) async fn run_session(
                         let stream = dial_endpoint(entry.server(), config, resolver).await?;
                         match entry.as_ref() {
                             Entry::Snell(proxy) => Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell),
-                            Entry::Vless(proxy) => proxy.associate(stream, address).await.map(FramedAssociation::Vless),
-                            Entry::Vmess(proxy) => proxy.associate(stream, address).await.map(Box::new).map(FramedAssociation::Vmess),
+                            Entry::Vless(proxy) => proxy.associate(stream, address, config, resolver).await.map(FramedAssociation::Vless),
+                            Entry::Vmess(proxy) => proxy.associate(stream, address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),
                             _ => unreachable!(),
                         }
                     };

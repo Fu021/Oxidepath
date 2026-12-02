@@ -107,7 +107,7 @@ def observe_hello(upstream, *, ordered=False, ech_id=None):
         "key-shares": shares,
         "versions": words(extensions[43][1:]),
         "signature-algorithms": words(extensions[13][2:]),
-        "alpn": extensions[16].hex(),
+        "alpn": extensions.get(16, b"").hex(),
         "alps": extensions.get(17613, extensions.get(17513, b"")).hex(),
         "cert-compression": words(extensions.get(27, b"")[1:]),
         "ech-grease": (

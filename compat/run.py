@@ -70,6 +70,7 @@ from snell_cases import exercise_snell
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
 from udp_cases import exercise_udp
+from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
 from vless_cases import exercise_vless
@@ -77,6 +78,7 @@ from vless_addons_inbound_cases import exercise_vless_addons_inbound
 from vless_grpc_cases import exercise_vless_grpc
 from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
+from vless_reality_cases import exercise_vless_reality
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
@@ -628,6 +630,9 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_v2ray_ech(
+        binary, reference, running_service, check_config, socks_address,
+    ))
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))
@@ -641,6 +646,9 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))
     results.update(exercise_vless_vision(
+        binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_vless_reality(
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))

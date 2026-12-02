@@ -8,7 +8,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
-use tokio_rustls::client::TlsStream;
+use tokio_util::either::Either;
+
+use crate::outbound::SecuredStream;
 
 use super::vless::ResponseHeader;
 
@@ -104,7 +106,7 @@ enum Mode {
 }
 
 pub(crate) struct Stream {
-    tls: TlsStream<RecordStream>,
+    tls: SecuredStream<RecordStream>,
     uuid: [u8; 16],
     filter: TlsFilter,
     response: ResponseHeader,
@@ -121,7 +123,7 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    pub fn new(tls: TlsStream<RecordStream>, uuid: [u8; 16]) -> Self {
+    pub fn new(tls: SecuredStream<RecordStream>, uuid: [u8; 16]) -> Self {
         Self {
             tls,
             uuid,
@@ -142,22 +144,23 @@ impl Stream {
 
     #[cfg(target_os = "linux")]
     pub(super) fn direct_socket(&self) -> Option<&TcpStream> {
-        let (record, tls) = self.tls.get_ref();
-        (self.read_mode == Mode::Direct
-            && self.write_mode == Mode::Direct
-            && self.content_read == self.content.len()
-            && !self.drain_tls
-            && self.outgoing.is_empty()
-            && !self.switch_after_flush
-            && record.header_read == 0
-            && record.remaining == 0
-            && !tls.wants_write())
-        .then_some(&record.socket)
+        if self.write_mode != Mode::Direct || !self.outgoing.is_empty() || self.switch_after_flush {
+            return None;
+        }
+        let socket = self.direct_read_socket()?;
+        let wants_write = match &self.tls {
+            Either::Left(tls) => tls.get_ref().1.wants_write(),
+            Either::Right(tls) => tls.get_ref().1.wants_write(),
+        };
+        (!wants_write).then_some(socket)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn direct_read_socket(&self) -> Option<&TcpStream> {
-        let (record, _) = self.tls.get_ref();
+        let record = match &self.tls {
+            Either::Left(tls) => tls.get_ref().0,
+            Either::Right(tls) => tls.get_ref().0,
+        };
         (self.read_mode == Mode::Direct
             && self.content_read == self.content.len()
             && !self.drain_tls
@@ -169,6 +172,17 @@ impl Stream {
     #[cfg(target_os = "linux")]
     pub(super) fn continues_tls(&self) -> bool {
         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
+    }
+
+    fn record_mut(&mut self) -> &mut RecordStream {
+        match &mut self.tls {
+            Either::Left(tls) => tls.get_mut().0,
+            Either::Right(tls) => tls.get_mut().0,
+        }
+    }
+
+    fn direct_socket_mut(&mut self) -> &mut TcpStream {
+        &mut self.record_mut().socket
     }
 
     fn read_frame(&mut self) -> io::Result<Option<usize>> {
@@ -202,7 +216,7 @@ impl Stream {
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
         if mode == Mode::Tls {
-            self.tls.get_mut().0.preserve_record_boundaries = false;
+            self.record_mut().preserve_record_boundaries = false;
         }
         Ok(None)
     }
@@ -252,9 +266,13 @@ impl AsyncRead for Stream {
             match stream.read_mode {
                 Mode::Tls => return Pin::new(&mut stream.tls).poll_read(context, output),
                 Mode::Direct => {
-                    let (record, tls) = stream.tls.get_mut();
                     if stream.drain_tls {
-                        match tls.reader().read(output.initialize_unfilled()) {
+                        let buffer = output.initialize_unfilled();
+                        let pending = match &mut stream.tls {
+                            Either::Left(tls) => tls.get_mut().1.reader().read(buffer),
+                            Either::Right(tls) => tls.get_mut().1.reader().read(buffer),
+                        };
+                        match pending {
                             Ok(count) if count > 0 => {
                                 output.advance(count);
                                 return Poll::Ready(Ok(()));
@@ -265,7 +283,7 @@ impl AsyncRead for Stream {
                         }
                         stream.drain_tls = false;
                     }
-                    return Pin::new(&mut record.socket).poll_read(context, output);
+                    return Pin::new(stream.direct_socket_mut()).poll_read(context, output);
                 }
                 Mode::Padded => {}
             }
@@ -298,7 +316,7 @@ impl AsyncWrite for Stream {
         ready!(stream.flush_pending(context))?;
         match stream.write_mode {
             Mode::Tls => Pin::new(&mut stream.tls).poll_write(context, input),
-            Mode::Direct => Pin::new(&mut stream.tls.get_mut().0.socket).poll_write(context, input),
+            Mode::Direct => Pin::new(stream.direct_socket_mut()).poll_write(context, input),
             Mode::Padded => {
                 if input.is_empty() {
                     return Poll::Ready(Ok(0));
@@ -335,7 +353,7 @@ impl AsyncWrite for Stream {
         let stream = self.get_mut();
         ready!(stream.flush_pending(context))?;
         if stream.write_mode == Mode::Direct {
-            Pin::new(&mut stream.tls.get_mut().0.socket).poll_flush(context)
+            Pin::new(stream.direct_socket_mut()).poll_flush(context)
         } else {
             Pin::new(&mut stream.tls).poll_flush(context)
         }
@@ -345,7 +363,7 @@ impl AsyncWrite for Stream {
         ready!(self.as_mut().poll_flush(context))?;
         let stream = self.get_mut();
         if stream.write_mode == Mode::Direct {
-            Pin::new(&mut stream.tls.get_mut().0.socket).poll_shutdown(context)
+            Pin::new(stream.direct_socket_mut()).poll_shutdown(context)
         } else {
             Pin::new(&mut stream.tls).poll_shutdown(context)
         }

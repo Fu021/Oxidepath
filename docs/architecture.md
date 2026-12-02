@@ -35,12 +35,13 @@ Oxidepath/
 │   │   ├── hysteria2.rs         Hysteria2 出站配置、TLS 和端点解析
 │   │   ├── load_balance.rs     轮询、一致性哈希和会话黏性
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
+│   │   ├── reality.rs           Reality 客户端密钥交换与服务端认证
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
 │   │   ├── shadowsocks2022.rs   Shadowsocks AEAD-2022 密钥、TCP 与 UDP 会话
 │   │   ├── snell.rs             Snell 出站选项与拨号
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
-│   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
-│   │   ├── tls_fingerprint.rs   AnyTLS 出站的浏览器 ClientHello 配置
+│   │   ├── tls.rs               上游 TLS、ECH、证书校验与客户端证书
+│   │   ├── tls_fingerprint.rs   AnyTLS 和 Reality 使用的浏览器 ClientHello 配置
 │   │   ├── trojan.rs            Trojan TLS、WebSocket、HTTP Upgrade、gRPC 和流式 UDP
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── v2ray_h2.rs          VMess 和 VLESS 共用的原生 HTTP/2 出站传输
@@ -134,6 +135,7 @@ Oxidepath/
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── tuic_uot_cases.py       TUIC v5 UDP over Stream v1/v2 差分
+│   ├── v2ray_ech_cases.py      VMess 与 VLESS 出站 ECH、传输和 Vision 差分
 │   ├── v2ray_h2_cases.py       VMess 和 VLESS 原生 HTTP/2 出站传输差分
 │   ├── v2ray_http_cases.py     VMess 和 VLESS HTTP 出站传输差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
@@ -141,6 +143,7 @@ Oxidepath/
 │   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
+│   ├── vless_reality_cases.py  VLESS Reality 的握手、TCP、Vision 和 gRPC 差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
 │   ├── vless_vision_cases.py   VLESS Vision TCP、TLS 直通和 XUDP 差分
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分

@@ -68,7 +68,7 @@ pub(crate) struct Trojan {
     pub server: Target,
     pub udp: bool,
     password: [u8; 56],
-    tls: TransportTls,
+    tls: tls::TransportClient,
     transport: Transport,
 }
 
@@ -76,11 +76,6 @@ enum Transport {
     Tcp,
     Websocket(Box<websocket::Client>),
     Grpc(Box<grpc::Client>),
-}
-
-enum TransportTls {
-    Standard(tls::Client),
-    Ech(Box<tls::EchClient>),
 }
 
 pub(crate) type TrojanTransport =
@@ -138,15 +133,12 @@ impl Trojan {
             private_key: &options.private_key,
             alpn: Some(alpn),
         };
-        let tls = match options.ech_opts.parse(server_name)? {
-            Some(source) => TransportTls::Ech(Box::new(tls::EchClient::new(
-                server_name,
-                directory,
-                tls_options,
-                source,
-            )?)),
-            None => TransportTls::Standard(tls::Client::new(server_name, directory, tls_options)?),
-        };
+        let tls = tls::TransportClient::new(
+            server_name,
+            directory,
+            tls_options,
+            options.ech_opts.parse(server_name)?,
+        )?;
         Ok(Self {
             id: make_id(),
             health: Default::default(),
@@ -200,10 +192,7 @@ impl Trojan {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<TrojanStream> {
-        let stream = match &self.tls {
-            TransportTls::Standard(client) => client.connect(stream).await?,
-            TransportTls::Ech(client) => client.connect(stream, config, resolver).await?,
-        };
+        let stream = self.tls.connect(stream, config, resolver).await?;
         let mut header = Vec::with_capacity(96);
         header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");
