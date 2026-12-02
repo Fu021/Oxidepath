@@ -164,6 +164,9 @@ def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", h
 
 
 def tcp_streams(proxy, target, seconds, streams, tls=None, upload=False):
+    def failure(count, error, deadline):
+        return count, error, round((time.monotonic() - deadline) * 1e3, 3)
+
     def transfer(deadline):
         count = 0
         try:
@@ -173,33 +176,37 @@ def tcp_streams(proxy, target, seconds, streams, tls=None, upload=False):
                     while time.monotonic() < deadline:
                         client.sendall(BLOCK)
                         if stream.read(1) != b"A":
-                            return count, "invalid or missing upload acknowledgment"
+                            return failure(count, "invalid or missing upload acknowledgment", deadline)
                         count += len(BLOCK)
-                    return count, None
+                    return count, None, None
                 client.sendall(b"D")
                 buffer = bytearray(len(BLOCK))
                 while time.monotonic() < deadline:
                     size = client.recv_into(buffer)
                     if not size:
-                        return count, "unexpected download EOF"
+                        return failure(count, "unexpected download EOF", deadline)
                     if buffer[0] != BLOCK[0] or buffer[size - 1] != BLOCK[0]:
-                        return count, "invalid download payload"
+                        return failure(count, "invalid download payload", deadline)
                     count += size
         except OSError as error:
-            return count, f"{type(error).__name__}: {error}"
-        return count, None
+            return failure(count, f"{type(error).__name__}: {error}", deadline)
+        return count, None, None
 
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=streams) as pool:
         workers = [pool.submit(transfer, start + seconds) for _ in range(streams)]
         results = [worker.result() for worker in workers]
     duration = time.monotonic() - start
-    received = sum(count for count, _ in results)
-    errors = Counter(error for _, error in results if error)
+    received = sum(count for count, _, _ in results)
+    errors = Counter(error for _, error, _ in results if error)
     return {
         "seconds": duration, "received_bytes": received,
         "goodput_mbps": received * 8 / duration / 1e6,
         "failed_streams": sum(errors.values()), "stream_errors": dict(errors),
+        "stream_failure_samples": [
+            {"received_bytes": count, "error": error, "ms_from_deadline": when}
+            for count, error, when in results if error
+        ],
         "streams": streams,
     }
 
