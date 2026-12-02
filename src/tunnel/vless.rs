@@ -1,12 +1,14 @@
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use aws_lc_rs::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::Target;
+
+pub(crate) const PACKET_ADDR_HOST: &str = "sp.packet-addr.v2fly.arpa";
 
 pub(crate) async fn read_target(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Target> {
     let port = stream.read_u16().await?;
@@ -73,4 +75,58 @@ pub(crate) fn parse_uuid(text: &str) -> [u8; 16] {
     uuid[6] = (uuid[6] & 0x0f) | 0x50;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
     uuid
+}
+
+pub(crate) fn encode_ip(address: IpAddr, output: &mut Vec<u8>) {
+    encode_address(address, 3, output);
+}
+
+pub(crate) fn encode_packet_address(address: SocketAddr, output: &mut Vec<u8>) {
+    encode_address(address.ip(), 2, output);
+    output.extend_from_slice(&address.port().to_be_bytes());
+}
+
+fn encode_address(address: IpAddr, ipv6_type: u8, output: &mut Vec<u8>) {
+    match address {
+        IpAddr::V4(address) => {
+            output.push(1);
+            output.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            output.push(ipv6_type);
+            output.extend_from_slice(&address.octets());
+        }
+    }
+}
+
+pub(crate) fn decode_packet_address(packet: &[u8]) -> io::Result<(SocketAddr, usize)> {
+    let (ip, offset) = match packet.first() {
+        Some(1) => (
+            IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(packet.get(1..5).ok_or(io::ErrorKind::UnexpectedEof)?).unwrap(),
+            )),
+            5,
+        ),
+        Some(2) => (
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(packet.get(1..17).ok_or(io::ErrorKind::UnexpectedEof)?)
+                    .unwrap(),
+            )),
+            17,
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UDP address",
+            ));
+        }
+    };
+    let port = u16::from_be_bytes(
+        packet
+            .get(offset..offset + 2)
+            .ok_or(io::ErrorKind::UnexpectedEof)?
+            .try_into()
+            .unwrap(),
+    );
+    Ok((SocketAddr::new(ip.to_canonical(), port), offset + 2))
 }

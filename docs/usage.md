@@ -101,7 +101,7 @@ rules:
 
 在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。
 
-UDP、Vision 和 Reality 入站仍待实现。
+VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux、Vision 和 Reality 入站仍待实现。
 
 ## 配置 SOCKS5 出站
 

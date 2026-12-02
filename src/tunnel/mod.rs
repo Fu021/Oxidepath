@@ -54,6 +54,7 @@ impl<'a> RouteSource<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub host: String,
     pub port: u16,

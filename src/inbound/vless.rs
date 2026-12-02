@@ -27,12 +27,13 @@ use crate::{
     outbound::tls_material,
     runtime::Snapshot,
     tunnel::{
+        Target,
         statistics::Manager,
-        vless::{parse_uuid, read_target},
+        vless::{PACKET_ADDR_HOST, parse_uuid, read_target},
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, websocket};
+use super::{HANDSHAKE_TIMEOUT, Peer, vless_udp, websocket};
 
 pub(super) struct Server {
     users: HashMap<[u8; 16], String>,
@@ -95,7 +96,7 @@ impl Server {
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (mut client, user, target) = timeout(HANDSHAKE_TIMEOUT, async {
+        let (mut client, user, request) = timeout(HANDSHAKE_TIMEOUT, async {
             let stream = if let Some(tls) = &self.tls {
                 Either::Right(Box::new(tls.accept(stream).await?))
             } else {
@@ -114,17 +115,35 @@ impl Server {
             };
             let mut header = [0; 19];
             stream.read_exact(&mut header).await?;
-            if header[0] != 0 || header[17] != 0 || header[18] != 1 {
-                return Err(invalid("unsupported VLESS version, add-ons or command"));
+            if header[0] != 0 || header[17] != 0 {
+                return Err(invalid("unsupported VLESS version or add-ons"));
             }
             let uuid: [u8; 16] = header[1..17].try_into().unwrap();
             let user = self.users.get(&uuid).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user")
             })?;
-            let target = read_target(&mut stream).await?;
-            Ok((stream, user, target))
+            let request = match header[18] {
+                1 => Request::Tcp(read_target(&mut stream).await?),
+                2 => {
+                    let target = read_target(&mut stream).await?;
+                    Request::Udp(if target.host == PACKET_ADDR_HOST {
+                        vless_udp::Request::PacketAddr
+                    } else {
+                        vless_udp::Request::Fixed(target)
+                    })
+                }
+                3 => Request::Udp(vless_udp::Request::Xudp),
+                _ => return Err(invalid("unsupported VLESS command")),
+            };
+            Ok((stream, user, request))
         })
         .await??;
+        let target = match request {
+            Request::Tcp(target) => target,
+            Request::Udp(request) => {
+                return vless_udp::relay(client, request, peer, snapshot, manager, user).await;
+            }
+        };
         let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;
         let mut cancelled = origin.guard.cancelled.clone();
         tokio::select! {
@@ -135,6 +154,11 @@ impl Server {
         }
         Ok(())
     }
+}
+
+enum Request {
+    Tcp(Target),
+    Udp(vless_udp::Request),
 }
 
 struct Response<Stream> {

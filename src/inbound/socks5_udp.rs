@@ -27,16 +27,37 @@ use crate::{
     },
 };
 
-use super::{Binding, Listener};
+use super::{Binding, Peer};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const QUEUE_SIZE: usize = 128;
 const MAX_CLIENTS: usize = 1024;
 
-struct Packet {
-    target: Target,
-    payload: Vec<u8>,
+pub(super) struct Packet {
+    pub target: Target,
+    pub payload: Vec<u8>,
+}
+
+pub(super) trait DatagramReply {
+    fn send(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        source: SocketAddr,
+        payload: &[u8],
+    ) -> impl Future<Output = ()> + Send;
+}
+
+struct SocksReply {
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+}
+
+impl DatagramReply for SocksReply {
+    async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+        encode(buffer, source, payload);
+        let _ = self.socket.send_to(buffer, self.peer).await;
+    }
 }
 
 fn parse(packet: &[u8]) -> Option<Packet> {
@@ -171,12 +192,30 @@ impl Relay {
         let _ = sender.try_send(packet);
         session_map.insert(peer, sender.clone());
         let sessions = Arc::clone(&self.sessions);
-        let listener = Arc::clone(&self.listener);
+        let reply = SocksReply {
+            socket: Arc::clone(&self.listener),
+            peer,
+        };
         let manager = Arc::clone(&self.manager);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _permit = permit;
-            run_session(peer, receiver, listener, snapshot, inbound, manager).await;
+            if let Ok(address) = reply.socket.local_addr() {
+                let inbound = Peer {
+                    source: peer,
+                    inbound: address,
+                    listener: inbound,
+                };
+                run_session(
+                    receiver,
+                    reply,
+                    &snapshot,
+                    &inbound,
+                    &manager,
+                    ("Socks5", ""),
+                )
+                .await;
+            }
             let mut sessions = sessions.lock().await;
             if sessions
                 .get(&peer)
@@ -250,8 +289,7 @@ async fn send_direct(
 }
 
 async fn send_reply(
-    listener: &UdpSocket,
-    peer: SocketAddr,
+    reply: &mut impl DatagramReply,
     source: SocketAddr,
     payload: &[u8],
     reverse: &HashMap<IpAddr, IpAddr>,
@@ -265,8 +303,7 @@ async fn send_reply(
         *reverse.get(&source.ip()).unwrap_or(&source.ip()),
         source.port(),
     );
-    encode(encoded, source, payload);
-    let _ = listener.send_to(encoded, peer).await;
+    reply.send(encoded, source, payload).await;
 }
 
 async fn cancelled(guard: &mut Option<Guard>) {
@@ -278,20 +315,20 @@ async fn cancelled(guard: &mut Option<Guard>) {
     }
 }
 
-async fn run_session(
-    peer: SocketAddr,
+pub(super) async fn run_session(
     mut receiver: mpsc::Receiver<Packet>,
-    listener: Arc<UdpSocket>,
-    snapshot: Arc<Snapshot>,
-    inbound: Listener,
-    manager: Arc<Manager>,
+    mut reply: impl DatagramReply,
+    snapshot: &Snapshot,
+    inbound: &Peer,
+    manager: &Arc<Manager>,
+    (inbound_type, user): (&'static str, &str),
 ) {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_deref();
-    let Ok(address_in) = listener.local_addr() else {
-        return;
-    };
-    let source = inbound.route_source(peer, address_in.port(), Network::Udp, "");
+    let source =
+        inbound
+            .listener
+            .route_source(inbound.source, inbound.inbound.port(), Network::Udp, user);
     let mut ipv4 = None;
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;
@@ -489,10 +526,10 @@ async fn run_session(
                         _ => String::new(),
                     };
                     guard = Some(manager.register(Metadata {
-                        source: peer, inbound: address_in, destination: Some(address.ip()), destination_port: address.port(), remote,
+                        source: inbound.source, inbound: inbound.inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
-                        network: "udp", inbound_type: "Socks5", inbound_name: inbound.metadata_name(Network::Udp),
-                        inbound_user: String::new(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
+                        network: "udp", inbound_type, inbound_name: inbound.listener.metadata_name(Network::Udp),
+                        inbound_user: user.to_owned(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
                         host, dns_mode, rule,
                     }));
                 }
@@ -516,12 +553,12 @@ async fn run_session(
             }
             result = receive(ipv4.as_ref(), &mut buffer4) => {
                 let Ok((size, source)) = result else { break };
-                send_reply(&listener, peer, source, &buffer4[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &buffer4[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive(ipv6.as_ref(), &mut buffer6) => {
                 let Ok((size, source)) = result else { break };
-                send_reply(&listener, peer, source, &buffer6[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &buffer6[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive(relay, &mut proxy_buffer) => {
@@ -529,22 +566,22 @@ async fn run_session(
                 let Some(packet) = parse(&proxy_buffer[..size]) else { break };
                 let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
                 let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
-                send_reply(&listener, peer, source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_trojan(trojan.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_shadowsocks(shadowsocks.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_vless(vless.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&listener, peer, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }

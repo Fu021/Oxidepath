@@ -8,7 +8,7 @@ Oxidepath 是一个实验性的 Rust 代理内核，以 mihomo `v1.19.34` 为固
 
 | 范围 | 开发版 `0.1.0-alpha.2` |
 | --- | --- |
-| 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT、SOCKS5 TCP/UDP，以及 VLESS 的 TCP、WebSocket 和 HTTP Upgrade 命名监听器，支持 TLS。HTTP 和 SOCKS 支持 TCP 用户认证、局域网监听和来源限制 |
+| 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT、SOCKS5 TCP/UDP，以及 VLESS 的 TCP、WebSocket 和 HTTP Upgrade 命名监听器，支持 TLS 和 XUDP/packetaddr。HTTP 和 SOCKS 支持 TCP 用户认证、局域网监听和来源限制 |
 | 出站 | SOCKS5 TCP/UDP、HTTP CONNECT、Trojan TCP/UDP、Shadowsocks AEAD TCP/UDP，以及 VLESS 的 TCP、WebSocket 和 HTTP Upgrade 传输与 XUDP/packetaddr 中继。SOCKS5、HTTP CONNECT、Trojan 和 VLESS 支持 TLS |
 | 路由 | 域名、CIDR、端口范围、TCP/UDP、入站名称和规则集匹配，支持逻辑条件、嵌套子规则、`DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、已配置的出站、`select`、`url-test`、`fallback`、`load-balance` 代理组和全局模式 |
 | DNS | UDP/TCP 监听、UDP/TCP/DoT/DoH 上游、按域名和规则集选择上游、域名和 CIDR 回退过滤、静态 hosts、TTL 缓存、内存 fake-IP 和 `redir-host` |

@@ -13,7 +13,13 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, statistics::make_id, vless::parse_uuid};
+use crate::tunnel::{
+    Target,
+    statistics::make_id,
+    vless::{
+        PACKET_ADDR_HOST, decode_packet_address, encode_ip, encode_packet_address, parse_uuid,
+    },
+};
 
 use super::{
     tls::{self, Stream},
@@ -158,7 +164,7 @@ impl Vless {
             self.open(socket, 3, None).await?
         } else {
             let magic = Target {
-                host: "sp.packet-addr.v2fly.arpa".into(),
+                host: PACKET_ADDR_HOST.into(),
                 port: 443,
             };
             self.open(socket, 2, Some(&magic)).await?
@@ -373,69 +379,6 @@ fn encode_host(host: &str, output: &mut Vec<u8>) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn encode_ip(address: IpAddr, output: &mut Vec<u8>) {
-    match address {
-        IpAddr::V4(address) => {
-            output.push(1);
-            output.extend_from_slice(&address.octets());
-        }
-        IpAddr::V6(address) => {
-            output.push(3);
-            output.extend_from_slice(&address.octets());
-        }
-    }
-}
-
-fn encode_packet_address(address: SocketAddr, output: &mut Vec<u8>) {
-    match address.ip() {
-        IpAddr::V4(address) => {
-            output.push(1);
-            output.extend_from_slice(&address.octets());
-        }
-        IpAddr::V6(address) => {
-            output.push(2);
-            output.extend_from_slice(&address.octets());
-        }
-    }
-    output.extend_from_slice(&address.port().to_be_bytes());
-}
-
-fn decode_packet_address(packet: &[u8]) -> io::Result<(SocketAddr, usize)> {
-    let (ip, offset) = match packet.first() {
-        Some(1) => (
-            IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(
-                    packet
-                        .get(1..5)
-                        .ok_or_else(|| invalid("short UDP address"))?,
-                )
-                .unwrap(),
-            )),
-            5,
-        ),
-        Some(2) => (
-            IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(
-                    packet
-                        .get(1..17)
-                        .ok_or_else(|| invalid("short UDP address"))?,
-                )
-                .unwrap(),
-            )),
-            17,
-        ),
-        _ => return Err(invalid("invalid UDP address")),
-    };
-    let port = u16::from_be_bytes(
-        packet
-            .get(offset..offset + 2)
-            .ok_or_else(|| invalid("short UDP port"))?
-            .try_into()
-            .unwrap(),
-    );
-    Ok((SocketAddr::new(ip.to_canonical(), port), offset + 2))
 }
 
 fn decode_xudp_address(packet: &[u8]) -> io::Result<SocketAddr> {
