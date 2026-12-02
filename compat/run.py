@@ -45,6 +45,7 @@ from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_ou
 from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
 from trojan_cases import exercise_trojan
+from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
 from tuic_cases import exercise_tuic
 from proxy_provider_cases import (
@@ -594,6 +595,7 @@ def exercise(binary, mrs, reference):
     results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
+    results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))

@@ -190,7 +190,9 @@ rules:
 
 Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验使用系统信任库。可配置 `name-cert-verify`、`fingerprint`、客户端证书和私钥，以及 `alpn`，默认提供 `h2` 和 `http/1.1`。`udp` 默认关闭，设置为 `true` 后每个 UDP 会话会在一个 TLS 连接内收发数据报。
 
-当前出站支持默认的 TCP 传输。WebSocket、gRPC、Reality 和其他传输扩展待实现。
+设置 `network: ws` 可使用 TLS WebSocket，`ws-opts.path` 和 `ws-opts.headers` 需与上游配置一致。路径可追加 `?ed=1024` 启用 WebSocket early data。`ws-opts.v2ray-http-upgrade: true` 切换到 HTTP Upgrade，可搭配 `ws-opts.v2ray-http-upgrade-fast-open: true`。
+
+设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。Reality、ECH 以及 gRPC 连接池和保活选项待实现。
 
 ## 配置 Shadowsocks 出站
 

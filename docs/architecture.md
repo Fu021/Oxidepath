@@ -28,7 +28,7 @@ Oxidepath/
 │   ├── outbound/
 │   │   ├── anytls.rs           AnyTLS 出站 TLS 配置、认证与 UoT v2
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
-│   │   ├── grpc.rs              VMess 和 VLESS 的 gRPC 出站参数与拨号
+│   │   ├── grpc.rs              Trojan、VMess 和 VLESS 的 gRPC 出站参数与拨号
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
@@ -39,7 +39,7 @@ Oxidepath/
 │   │   ├── shadowsocks2022.rs   Shadowsocks AEAD-2022 密钥、TCP 与 UDP 会话
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
-│   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
+│   │   ├── trojan.rs            Trojan TLS、WebSocket、HTTP Upgrade、gRPC 和流式 UDP
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── v2ray_h2.rs          VMess 和 VLESS 共用的原生 HTTP/2 出站传输
 │   │   ├── v2ray_http.rs        VMess 和 VLESS 共用的 HTTP 出站传输
@@ -105,6 +105,7 @@ Oxidepath/
 │   ├── shadowsocks2022_cases.py Shadowsocks AEAD-2022 密钥、TCP、UDP 和多用户差分
 │   ├── shadowsocks_uot_cases.py Shadowsocks UDP over TCP 版本及多目标差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
+│   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分

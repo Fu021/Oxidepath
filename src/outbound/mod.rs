@@ -51,7 +51,9 @@ pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{Stream, connect_origin};
 use trojan::{Trojan, TrojanOptions};
-pub(crate) use trojan::{TrojanAssociation, UDP_FRAME_LIMIT, password_key as trojan_password_key};
+pub(crate) use trojan::{
+    TrojanAssociation, TrojanTransport, UDP_FRAME_LIMIT, password_key as trojan_password_key,
+};
 use tuic::{Tuic, TuicOptions};
 use vless::{Vless, VlessOptions};
 pub(crate) use vless::{VlessAssociation, VlessStream};

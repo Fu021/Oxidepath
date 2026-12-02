@@ -10,12 +10,14 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
 };
+use tokio_util::either::Either;
 
 use crate::tunnel::{Target, statistics::make_id};
 
 use super::{
-    encode_socks_address,
+    encode_socks_address, grpc,
     tls::{self, Stream},
+    websocket,
 };
 
 pub(crate) const UDP_FRAME_LIMIT: usize = 8192;
@@ -49,6 +51,8 @@ pub(crate) struct TrojanOptions {
     private_key: String,
     alpn: Option<Vec<String>>,
     network: String,
+    ws_opts: websocket::Options,
+    grpc_opts: grpc::Options,
     udp: bool,
 }
 
@@ -60,11 +64,22 @@ pub(crate) struct Trojan {
     pub udp: bool,
     password: [u8; 56],
     tls: tls::Client,
+    transport: Transport,
 }
 
+enum Transport {
+    Tcp,
+    Websocket(Box<websocket::Client>),
+    Grpc(Box<grpc::Client>),
+}
+
+pub(crate) type TrojanTransport =
+    Either<Box<websocket::Transport>, Box<crate::tunnel::grpc::Stream>>;
+type TrojanStream = Either<Stream, TrojanTransport>;
+
 pub(crate) struct TrojanAssociation {
-    reader: ReadHalf<Stream>,
-    writer: WriteHalf<Stream>,
+    reader: ReadHalf<TrojanStream>,
+    writer: WriteHalf<TrojanStream>,
     received: Vec<u8>,
 }
 
@@ -76,18 +91,37 @@ impl Trojan {
                 "Trojan outbounds require a name, server and nonzero port",
             ));
         }
-        if matches!(options.network.as_str(), "ws" | "grpc") {
-            return Err(invalid(
-                "Trojan WebSocket and gRPC transports are not yet supported",
-            ));
-        }
-        let default_alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
+        let server_name = if options.sni.is_empty() {
+            &options.server
+        } else {
+            &options.sni
+        };
+        let transport = match options.network.as_str() {
+            "ws" => Transport::Websocket(Box::new(websocket::Client::new(
+                server_name,
+                true,
+                options.ws_opts,
+            )?)),
+            "grpc" => Transport::Grpc(Box::new(grpc::Client::new(
+                &options.server,
+                options.port,
+                &options.sni,
+                options.grpc_opts,
+            )?)),
+            _ => Transport::Tcp,
+        };
+        let default_alpn = match transport {
+            Transport::Tcp => vec!["h2".to_owned(), "http/1.1".to_owned()],
+            Transport::Websocket(_) => vec!["http/1.1".to_owned()],
+            Transport::Grpc(_) => vec!["h2".to_owned()],
+        };
+        let alpn = if matches!(transport, Transport::Grpc(_)) {
+            &default_alpn
+        } else {
+            options.alpn.as_ref().unwrap_or(&default_alpn)
+        };
         let tls = tls::Client::new(
-            if options.sni.is_empty() {
-                &options.server
-            } else {
-                &options.sni
-            },
+            server_name,
             directory,
             tls::Options {
                 skip_cert_verify: options.skip_cert_verify,
@@ -95,7 +129,7 @@ impl Trojan {
                 fingerprint: &options.fingerprint,
                 certificate: &options.certificate,
                 private_key: &options.private_key,
-                alpn: Some(options.alpn.as_deref().unwrap_or(&default_alpn)),
+                alpn: Some(alpn),
             },
         )?;
         Ok(Self {
@@ -109,10 +143,11 @@ impl Trojan {
             udp: options.udp,
             password: password_key(&options.password),
             tls,
+            transport,
         })
     }
 
-    pub async fn connect(&self, stream: TcpStream, target: &Target) -> io::Result<Stream> {
+    pub async fn connect(&self, stream: TcpStream, target: &Target) -> io::Result<TrojanStream> {
         self.open(stream, 1, target).await
     }
 
@@ -134,17 +169,36 @@ impl Trojan {
         })
     }
 
-    async fn open(&self, stream: TcpStream, command: u8, target: &Target) -> io::Result<Stream> {
-        let mut stream = self.tls.connect(stream).await?;
+    async fn open(
+        &self,
+        stream: TcpStream,
+        command: u8,
+        target: &Target,
+    ) -> io::Result<TrojanStream> {
+        let stream = self.tls.connect(stream).await?;
         let mut header = Vec::with_capacity(96);
         header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");
         header.push(command);
         encode_socks_address(target, &mut header)?;
         header.extend_from_slice(b"\r\n");
-        stream.write_all(&header).await?;
-        stream.flush().await?;
-        Ok(stream)
+        match &self.transport {
+            Transport::Tcp => {
+                let mut stream = stream;
+                stream.write_all(&header).await?;
+                stream.flush().await?;
+                Ok(Either::Left(stream))
+            }
+            Transport::Websocket(client) => Ok(Either::Right(Either::Left(Box::new(
+                client.connect(stream, &header).await?,
+            )))),
+            Transport::Grpc(client) => {
+                let mut stream = client.connect(stream).await?;
+                stream.write_all(&header).await?;
+                stream.flush().await?;
+                Ok(Either::Right(Either::Right(Box::new(stream))))
+            }
+        }
     }
 }
 
