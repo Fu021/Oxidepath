@@ -60,6 +60,7 @@ Oxidepath/
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
 │   │   ├── snell/
 │   │   │   ├── mod.rs           Snell 请求、连接复用与 UDP 封装
+│   │   │   ├── obfs.rs          HTTP 和 TLS simple-obfs
 │   │   │   ├── profile.rs       Snell v6 默认模式的整形参数与填充
 │   │   │   └── record.rs        Snell 记录分帧和加密
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
@@ -111,6 +112,8 @@ Oxidepath/
 │   ├── shadowsocks2022_cases.py Shadowsocks AEAD-2022 密钥、TCP、UDP 和多用户差分
 │   ├── shadowsocks_uot_cases.py Shadowsocks UDP over TCP 版本及多目标差分
 │   ├── snell_cases.py          Snell 版本、模式、TCP 复用和 UDP 差分
+│   ├── snell_obfs_cases.py      Snell simple-obfs 的握手与转发差分
+│   ├── snell_profile_cases.py   Snell v6 多组 PSK 的整形差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分

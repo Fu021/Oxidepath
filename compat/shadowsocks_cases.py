@@ -26,12 +26,12 @@ class StreamingOrigin(socketserver.BaseRequestHandler):
 
 
 @contextmanager
-def stream_origin(host=LOOPBACK):
+def stream_origin(host=LOOPBACK, *, handler=StreamingOrigin):
     class Server(socketserver.ThreadingTCPServer):
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         daemon_threads = True
 
-    with Server((host, 0), StreamingOrigin) as server:
+    with Server((host, 0), handler) as server:
         worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         try:

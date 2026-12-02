@@ -1,3 +1,4 @@
+pub(crate) mod obfs;
 mod profile;
 mod record;
 
@@ -43,7 +44,7 @@ pub(crate) struct Stream {
     flushed_end: bool,
 }
 
-type Transport = Box<Framed<TcpStream, Codec>>;
+type Transport = Box<Framed<obfs::Socket, Codec>>;
 
 #[derive(Default)]
 pub(crate) struct Pool(Mutex<Vec<(Instant, Transport)>>);
@@ -90,6 +91,7 @@ impl Stream {
         version: &Version,
         target: &Target,
         pool: Option<Arc<Pool>>,
+        obfs: &obfs::Mode,
     ) -> io::Result<(Self, IpAddr)> {
         let host = target.host.as_bytes();
         let length = u8::try_from(host.len())
@@ -102,7 +104,7 @@ impl Stream {
         header.extend_from_slice(&target.port.to_be_bytes());
         let transport = match pool.as_ref().and_then(|pool| pool.take()) {
             Some(transport) => transport,
-            None => Box::new(Framed::new(dial.await?, Codec::new(version.mode(), psk))),
+            None => Self::open_transport(dial.await?, psk, version, obfs),
         };
         let remote = transport.get_ref().peer_addr()?.ip().to_canonical();
         let mut stream = Self::new(transport, pool);
@@ -115,13 +117,26 @@ impl Stream {
         socket: TcpStream,
         psk: Bytes,
         version: &Version,
+        obfs: &obfs::Mode,
     ) -> io::Result<Association> {
-        let transport = Box::new(Framed::new(socket, Codec::new(version.mode(), psk)));
+        let transport = Self::open_transport(socket, psk, version, obfs);
         let mut stream = Self::new(transport, None);
         stream.write_all(&[1, 6, 0]).await?;
         stream.flush().await?;
         stream.read_reply().await?;
         Ok(Association { stream })
+    }
+
+    fn open_transport(
+        socket: TcpStream,
+        psk: Bytes,
+        version: &Version,
+        obfs: &obfs::Mode,
+    ) -> Transport {
+        Box::new(Framed::new(
+            obfs::Socket::new(socket, obfs.clone()),
+            Codec::new(version.mode(), psk),
+        ))
     }
 
     fn new(framed: Transport, pool: Option<Arc<Pool>>) -> Self {
@@ -136,7 +151,7 @@ impl Stream {
         }
     }
 
-    fn transport(&mut self) -> &mut Framed<TcpStream, Codec> {
+    fn transport(&mut self) -> &mut Framed<obfs::Socket, Codec> {
         self.framed.as_mut().unwrap()
     }
 

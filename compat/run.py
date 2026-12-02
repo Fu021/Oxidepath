@@ -60,6 +60,8 @@ from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
 from snell_cases import exercise_snell
+from snell_obfs_cases import exercise_snell_obfs
+from snell_profile_cases import exercise_snell_profiles
 from udp_cases import exercise_udp
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
@@ -602,6 +604,8 @@ def exercise(binary, mrs, reference):
     results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_snell_obfs(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_snell_profiles(binary, reference, running_service, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))

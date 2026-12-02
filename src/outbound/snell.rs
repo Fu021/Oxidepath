@@ -9,7 +9,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target, dial_endpoint,
-        snell::{self, Pool, Version},
+        snell::{self, Pool, Version, obfs},
         statistics::make_id,
     },
 };
@@ -27,6 +27,7 @@ pub(crate) struct SnellOptions {
     udp: bool,
     reuse: bool,
     mode: String,
+    obfs_opts: Option<obfs::Options>,
 }
 
 pub(crate) struct Snell {
@@ -38,6 +39,7 @@ pub(crate) struct Snell {
     psk: Bytes,
     version: Version,
     pool: Option<Arc<Pool>>,
+    obfs: obfs::Mode,
 }
 
 impl Snell {
@@ -66,6 +68,10 @@ impl Snell {
         if options.version != 6 && !options.mode.is_empty() {
             return Err(invalid("Snell mode requires version 6"));
         }
+        let obfs = options
+            .obfs_opts
+            .unwrap_or_default()
+            .mode(options.port, options.version)?;
         let reuse = matches!(version, Version::V2)
             || options.reuse
                 && matches!(
@@ -84,6 +90,7 @@ impl Snell {
             psk: Bytes::from(options.psk),
             version,
             pool: reuse.then(Arc::default),
+            obfs,
         })
     }
 
@@ -99,11 +106,12 @@ impl Snell {
             &self.version,
             target,
             self.pool.clone(),
+            &self.obfs,
         )
         .await
     }
 
     pub async fn associate(&self, socket: TcpStream) -> io::Result<snell::Association> {
-        snell::Stream::associate(socket, self.psk.clone(), &self.version).await
+        snell::Stream::associate(socket, self.psk.clone(), &self.version, &self.obfs).await
     }
 }

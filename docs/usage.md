@@ -231,7 +231,9 @@ rules:
   - MATCH,snell-relay
 ```
 
-`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。`obfs-opts` 插件待实现。
+`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。
+
+v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。
 
 ## 配置 AnyTLS 出站
 

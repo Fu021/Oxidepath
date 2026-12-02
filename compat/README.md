@@ -14,7 +14,7 @@
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、Salamander 与 Gecko、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 端口跳跃、`up`/`down`、QUIC 调优选项、ECH、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报及 `quic` 单向流、UDP 多目标与会话隔离、空载荷和大数据报、控制器列表 | TUIC v4、0-RTT、UDP over Stream、ECH、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | gRPC 连接复用、其他传输及 TLS 扩展 |
-| Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，控制器列表 | `obfs-opts` 插件、v6 `reuse` 与连接池异常和过期边界 |
+| Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，控制器列表 | ShadowTLS、Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
@@ -62,7 +62,7 @@ VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半�
 
 VLESS Vision 出站用例覆盖普通 TCP 目标、内层 TLS 1.2 与 1.3、`-udp443` 后缀和 XUDP 多目标转发。用例检查固定版服务端编解码日志，确认内层 TLS 1.3 的读写两侧均切换至直通，以及内层 TLS 1.2 继续经外层 TLS 转发。
 
-Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。
+Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返，TCP 在收到目标首包后发送大载荷，以同步固定版服务端的连接预读阶段。
 
 VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。early data 用例检查路径后缀、自定义头及 `ed` 查询参数。HTTP Upgrade Fast Open 用例观察上游发送 `101` 前能否收到 VLESS 请求头。
 
