@@ -1,4 +1,8 @@
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use aws_lc_rs::{
     agreement::{EphemeralPrivateKey, X25519},
@@ -9,18 +13,20 @@ use rustls_shaped::{
     CertificateCompressionAlgorithm, CipherSuite, ClientConfig, Error, NamedGroup, ProtocolVersion,
     SignatureScheme,
     client::{
-        ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedVersions,
-        ClientHelloCertificateCompressionAlgorithms, ClientHelloContext, ClientHelloCustomizer,
+        ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
+        ClientHelloAdvertisedSupportedVersions, ClientHelloContext, ClientHelloCustomizer,
         ClientHelloExactExtension, ClientHelloExactExtensions, ClientHelloExtensionOrder,
-        ClientHelloForcedExtensions, ClientHelloGreaseExtension, ClientHelloGreasePlan,
-        ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan, ClientHelloRawExtension,
-        ClientHelloRawExtensions, ClientHelloSignatureAlgorithms, ClientHelloSupportedGroups,
+        ClientHelloExtensionPlan, ClientHelloForcedExtensions, ClientHelloGreaseExtension,
+        ClientHelloGreasePlan, ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan,
+        ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloSignatureAlgorithms,
+        ClientHelloSupportedGroups,
     },
+    compress::{BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR},
     pki_types::ServerName,
 };
 use tokio::net::TcpStream;
 
-use crate::tunnel::shaped_tls;
+use crate::{config::Config, dns::Resolver, tunnel::shaped_tls};
 
 use super::tls;
 
@@ -31,12 +37,51 @@ const CHROME_CIPHERS: [u16; 15] = [
 const CHROME_SIGNATURES: [u16; 8] = [
     0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
 ];
+const FIREFOX_CIPHERS: &[u16] = &[
+    0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013,
+    0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+];
+const FIREFOX_SIGNATURES: &[u16] = &[
+    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+];
+const SAFARI_CIPHERS: &[u16] = &[
+    0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014,
+    0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+];
+const SAFARI16_CIPHERS: &[u16] = &[
+    0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014,
+    0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+];
+const IOS_CIPHERS: &[u16] = &[
+    0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024, 0xc023, 0xc00a,
+    0xc009, 0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f, 0xc008,
+    0xc012, 0x000a,
+];
+const SAFARI_SIGNATURES: &[u16] = &[
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+];
+const SAFARI16_SIGNATURES: &[u16] = &[
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+];
+const NIST_GROUPS: &[u16] = &[29, 23, 24];
+const APPLE_GROUPS: &[u16] = &[29, 23, 24, 25];
+const FIREFOX_GROUPS: &[u16] = &[29, 23, 24, 25, 256, 257];
+const HYBRID: u16 = 4588;
 const ECH: u16 = 0xfe0d;
+const TLS12_AND_13: &[u16] = &[0x0304, 0x0303];
+const LEGACY_VERSIONS: &[u16] = &[0x0304, 0x0303, 0x0302, 0x0301];
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Profile {
     Chrome,
     Chrome120,
+    Firefox,
+    Firefox120,
+    Safari,
+    Safari16,
+    Ios,
+    Edge,
+    Qq,
 }
 
 impl Profile {
@@ -44,16 +89,26 @@ impl Profile {
         match value {
             "chrome" => Ok(Some(Self::Chrome)),
             "chrome120" => Ok(Some(Self::Chrome120)),
-            "firefox"
-            | "firefox120"
-            | "safari"
-            | "safari16"
-            | "ios"
-            | "android"
-            | "edge"
+            "firefox" => Ok(Some(Self::Firefox)),
+            "firefox120" => Ok(Some(Self::Firefox120)),
+            "safari" => Ok(Some(Self::Safari)),
+            "safari16" => Ok(Some(Self::Safari16)),
+            "ios" => Ok(Some(Self::Ios)),
+            "edge" => Ok(Some(Self::Edge)),
+            "qq" => Ok(Some(Self::Qq)),
+            "random" => {
+                static PROFILE: OnceLock<Profile> = OnceLock::new();
+                Ok(Some(*PROFILE.get_or_init(|| {
+                    match rand::random_range(0..12) {
+                        0..=5 => Self::Chrome,
+                        6..=8 => Self::Safari,
+                        9..=10 => Self::Ios,
+                        _ => Self::Firefox,
+                    }
+                })))
+            }
+            "android"
             | "360"
-            | "qq"
-            | "random"
             | "randomized"
             | "chrome_psk"
             | "chrome_psk_shuffle"
@@ -66,106 +121,302 @@ impl Profile {
             _ => Ok(None),
         }
     }
+
+    fn definition(self) -> Definition {
+        match self {
+            Self::Chrome | Self::Chrome120 => Definition {
+                ciphers: &CHROME_CIPHERS,
+                signatures: &CHROME_SIGNATURES,
+                groups: NIST_GROUPS,
+                order: if matches!(self, Self::Chrome) {
+                    &[
+                        0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, ECH, 0xff01,
+                    ]
+                } else {
+                    &[
+                        0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17513, ECH, 0xff01,
+                    ]
+                },
+                decompressors: &[BROTLI_DECOMPRESSOR],
+                hybrid_share: matches!(self, Self::Chrome),
+                p256_share: false,
+                shuffle: true,
+                grease: true,
+                padding: matches!(self, Self::Chrome120),
+                versions: TLS12_AND_13,
+            },
+            Self::Firefox | Self::Firefox120 => Definition {
+                ciphers: FIREFOX_CIPHERS,
+                signatures: FIREFOX_SIGNATURES,
+                groups: FIREFOX_GROUPS,
+                order: if matches!(self, Self::Firefox) {
+                    &[
+                        0, 23, 0xff01, 10, 11, 16, 5, 34, 18, 51, 43, 13, 28, 27, ECH,
+                    ]
+                } else {
+                    &[
+                        0, 23, 0xff01, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28, ECH,
+                    ]
+                },
+                decompressors: if matches!(self, Self::Firefox) {
+                    &[ZLIB_DECOMPRESSOR, BROTLI_DECOMPRESSOR, &ZstdDecompressor]
+                } else {
+                    &[]
+                },
+                hybrid_share: matches!(self, Self::Firefox),
+                p256_share: true,
+                shuffle: false,
+                grease: false,
+                padding: false,
+                versions: TLS12_AND_13,
+            },
+            Self::Safari | Self::Safari16 | Self::Ios => Definition {
+                ciphers: match self {
+                    Self::Safari => SAFARI_CIPHERS,
+                    Self::Safari16 => SAFARI16_CIPHERS,
+                    _ => IOS_CIPHERS,
+                },
+                signatures: if matches!(self, Self::Safari) {
+                    SAFARI_SIGNATURES
+                } else {
+                    SAFARI16_SIGNATURES
+                },
+                groups: APPLE_GROUPS,
+                order: if matches!(self, Self::Ios) {
+                    &[0, 23, 0xff01, 10, 11, 16, 5, 13, 18, 51, 45, 43]
+                } else {
+                    &[0, 23, 0xff01, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27]
+                },
+                decompressors: if matches!(self, Self::Ios) {
+                    &[]
+                } else {
+                    &[ZLIB_DECOMPRESSOR]
+                },
+                hybrid_share: matches!(self, Self::Safari),
+                p256_share: false,
+                shuffle: false,
+                grease: true,
+                padding: !matches!(self, Self::Safari),
+                versions: if matches!(self, Self::Safari) {
+                    TLS12_AND_13
+                } else {
+                    LEGACY_VERSIONS
+                },
+            },
+            Self::Edge | Self::Qq => Definition {
+                ciphers: &CHROME_CIPHERS,
+                signatures: &CHROME_SIGNATURES,
+                groups: NIST_GROUPS,
+                order: if matches!(self, Self::Edge) {
+                    &[0, 23, 0xff01, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27]
+                } else {
+                    &[
+                        0, 23, 0xff01, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, 17513,
+                    ]
+                },
+                decompressors: &[BROTLI_DECOMPRESSOR],
+                hybrid_share: false,
+                p256_share: false,
+                shuffle: false,
+                grease: true,
+                padding: true,
+                versions: LEGACY_VERSIONS,
+            },
+        }
+    }
 }
 
-impl ClientHelloCustomizer for Profile {
+struct Definition {
+    ciphers: &'static [u16],
+    signatures: &'static [u16],
+    groups: &'static [u16],
+    order: &'static [u16],
+    decompressors: &'static [&'static dyn CertDecompressor],
+    hybrid_share: bool,
+    p256_share: bool,
+    shuffle: bool,
+    grease: bool,
+    padding: bool,
+    versions: &'static [u16],
+}
+
+#[derive(Debug)]
+struct ClientHello {
+    profile: Profile,
+    ech: bool,
+}
+
+impl ClientHelloCustomizer for ClientHello {
     fn build_client_hello_plan(
         &self,
-        _context: ClientHelloContext<'_>,
+        context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
-        let alps = match self {
-            Self::Chrome => 17613,
-            Self::Chrome120 => 17513,
-        };
+        let definition = self.profile.definition();
         let mut shares = vec![NamedGroup::X25519];
-        if matches!(self, Self::Chrome) {
+        if definition.hybrid_share {
             shares.insert(0, NamedGroup::X25519MLKEM768);
         }
-        let mut groups = shares.clone();
-        groups.extend([NamedGroup::secp256r1, NamedGroup::secp384r1]);
+        if definition.p256_share {
+            shares.push(NamedGroup::secp256r1);
+        }
 
         let mut rng = rand::rng();
-        let grease_group = grease(rng.random());
-        let first_extension = grease(rng.random());
-        let mut last_extension = grease(rng.random());
-        if last_extension == first_extension {
-            last_extension ^= 0x1010;
-        }
-        let mut order = [
-            0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, alps, ECH, 0xff01,
-        ];
-        order.shuffle(&mut rng);
-        let mut order = order.into_iter().chain([44]).collect::<Vec<_>>();
-        let grease_plan = ClientHelloGreasePlan::new(grease_group)?
-            .with_cipher_suite_position(0)
-            .with_supported_group_position(0)
-            .with_key_share_position(0)
-            .with_extension(ClientHelloGreaseExtension::new(first_extension, 0, vec![])?)?
-            .with_extension(ClientHelloGreaseExtension::new(
-                last_extension,
-                order.len(),
-                vec![0],
-            )?)?;
-        if matches!(self, Self::Chrome120) {
-            order.push(21);
-        }
-
-        let ciphers = CHROME_CIPHERS
-            .into_iter()
+        let ciphers = definition
+            .ciphers
+            .iter()
+            .copied()
             .map(CipherSuite::from)
             .collect::<Vec<_>>();
-        let versions = vec![
-            ProtocolVersion::from(grease(rng.random())),
-            ProtocolVersion::TLSv1_3,
-            ProtocolVersion::TLSv1_2,
-        ];
-        let signatures = CHROME_SIGNATURES
+        let group_marker = grease(rng.random());
+        let groups = (definition.grease && !self.ech)
+            .then_some(group_marker)
             .into_iter()
-            .map(SignatureScheme::from)
+            .chain(definition.hybrid_share.then_some(HYBRID))
+            .chain(definition.groups.iter().copied())
+            .map(NamedGroup::from)
             .collect::<Vec<_>>();
-        let mut ech = vec![0, 0, 1, 0, 1, rng.random(), 0, 32];
-        let payload_length = 144 + 32 * rng.random_range(0..4);
-        let encapsulated_key = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
-            .and_then(|key| key.compute_public_key())
-            .map_err(|_| Error::FailedToGetRandomBytes)?;
-        ech.extend_from_slice(encapsulated_key.as_ref());
-        ech.extend_from_slice(&u16::to_be_bytes(payload_length));
-        let payload_start = ech.len();
-        ech.resize(payload_start + usize::from(payload_length), 0);
-        rng.fill(&mut ech[payload_start..]);
-
-        let plan = ClientHelloPlan::new()
+        let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
+        if definition.order.contains(&35) {
+            forced = forced.with_session_ticket_request();
+        }
+        if definition.order.contains(&18) {
+            forced = forced.with_signed_certificate_timestamp_empty();
+        }
+        let raw = definition
+            .order
+            .iter()
+            .filter_map(|extension| {
+                let data: &[u8] = match extension {
+                    28 => b"\x40\x01",
+                    34 => b"\x00\x08\x04\x03\x05\x03\x06\x03\x02\x03",
+                    17513 | 17613 => b"\x00\x03\x02h2",
+                    _ => return None,
+                };
+                Some(ClientHelloRawExtension::new(*extension, data.to_vec()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut plan = ClientHelloPlan::new()
             .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(ciphers)?)
-            .with_advertised_supported_versions(ClientHelloAdvertisedSupportedVersions::try_from(
-                versions,
-            )?)
-            .with_supported_groups(ClientHelloSupportedGroups::try_from(groups)?)
             .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?)
-            .with_signature_algorithms(ClientHelloSignatureAlgorithms::try_from(signatures)?)
-            .with_certificate_compression_algorithms(
-                ClientHelloCertificateCompressionAlgorithms::try_from(vec![
-                    CertificateCompressionAlgorithm::Brotli,
-                ])?,
-            )
-            .with_forced_extensions(
-                ClientHelloForcedExtensions::new()
-                    .with_renegotiation_info_empty()
-                    .with_session_ticket_request()
-                    .with_signed_certificate_timestamp_empty(),
-            )
-            .with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                ClientHelloRawExtension::new(alps, b"\x00\x03\x02h2".to_vec())?,
-            ])?)
-            .with_exact_extensions(ClientHelloExactExtensions::try_from(vec![
-                ClientHelloExactExtension::new(ECH, ech)?,
-            ])?)
-            .with_grease(grease_plan)
-            .with_extension_order(ClientHelloExtensionOrder::try_from(order)?);
-        Ok(Some(match self {
-            Self::Chrome => plan,
-            Self::Chrome120 => plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?),
-        }))
+            .with_forced_extensions(forced);
+        if self.ech {
+            let selectable = &context.crypto_provider.kx_groups;
+            let groups = groups
+                .into_iter()
+                .filter(|group| {
+                    selectable
+                        .iter()
+                        .any(|candidate| candidate.name() == *group)
+                })
+                .collect::<Vec<_>>();
+            let verifiable = context
+                .crypto_provider
+                .signature_verification_algorithms
+                .supported_schemes();
+            let signatures = definition
+                .signatures
+                .iter()
+                .copied()
+                .map(SignatureScheme::from)
+                .filter(|scheme| verifiable.contains(scheme))
+                .collect::<Vec<_>>();
+            plan = plan
+                .with_supported_groups(ClientHelloSupportedGroups::try_from(groups)?)
+                .with_signature_algorithms(ClientHelloSignatureAlgorithms::try_from(signatures)?);
+        } else {
+            let versions = definition
+                .grease
+                .then(|| grease(rng.random()))
+                .into_iter()
+                .chain(definition.versions.iter().copied())
+                .map(ProtocolVersion::from)
+                .collect::<Vec<_>>();
+            let signature_length = (definition.signatures.len() * 2) as u16;
+            let signature_data = signature_length
+                .to_be_bytes()
+                .into_iter()
+                .chain(
+                    definition
+                        .signatures
+                        .iter()
+                        .flat_map(|code| code.to_be_bytes()),
+                )
+                .collect();
+            let mut exact = vec![ClientHelloExactExtension::new(13, signature_data)?];
+            if definition.order.contains(&ECH) {
+                let (aead, length) = if definition.shuffle {
+                    (1, 144 + 32 * rng.random_range(0..4))
+                } else {
+                    ([1, 3][rng.random_range(0..2)], 239)
+                };
+                exact.push(ClientHelloExactExtension::new(
+                    ECH,
+                    grease_ech(&mut rng, aead, length)?,
+                )?);
+            }
+            plan = plan
+                .with_advertised_supported_versions(
+                    ClientHelloAdvertisedSupportedVersions::try_from(versions)?,
+                )
+                .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
+                    groups,
+                )?)
+                .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?);
+        }
+        if !raw.is_empty() {
+            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(raw)?);
+        }
+        if !definition.order.contains(&45) {
+            plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![45])?);
+        }
+        let mut order = definition.order.to_vec();
+        if definition.shuffle {
+            order.shuffle(&mut rng);
+        }
+        order.push(44);
+        if definition.grease {
+            let first_extension = grease(rng.random());
+            let mut last_extension = grease(rng.random());
+            if last_extension == first_extension {
+                last_extension ^= 0x1010;
+            }
+            let mut grease_plan = ClientHelloGreasePlan::new(group_marker)?
+                .with_cipher_suite_position(0)
+                .with_key_share_position(0)
+                .with_extension(ClientHelloGreaseExtension::new(first_extension, 0, vec![])?)?
+                .with_extension(ClientHelloGreaseExtension::new(
+                    last_extension,
+                    order.len(),
+                    vec![0],
+                )?)?;
+            if self.ech {
+                grease_plan = grease_plan
+                    .with_supported_group_position(0)
+                    .with_supported_version_position(0);
+            }
+            plan = plan.with_grease(grease_plan);
+        }
+        if definition.padding && !self.ech {
+            order.push(21);
+            plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+        }
+        Ok(Some(plan.with_extension_order(
+            ClientHelloExtensionOrder::try_from(order)?,
+        )))
     }
+}
+
+fn grease_ech(rng: &mut impl Rng, aead: u8, payload_length: u16) -> Result<Vec<u8>, Error> {
+    let encapsulated_key = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
+        .and_then(|key| key.compute_public_key())
+        .map_err(|_| Error::FailedToGetRandomBytes)?;
+    let mut ech = vec![0, 0, 1, 0, aead, rng.random(), 0, 32];
+    ech.extend_from_slice(encapsulated_key.as_ref());
+    ech.extend_from_slice(&payload_length.to_be_bytes());
+    let payload_start = ech.len();
+    ech.resize(payload_start + usize::from(payload_length), 0);
+    rng.fill(&mut ech[payload_start..]);
+    Ok(ech)
 }
 
 fn grease(seed: u8) -> u16 {
@@ -173,9 +424,37 @@ fn grease(seed: u8) -> u16 {
     u16::from_be_bytes([byte; 2])
 }
 
+#[derive(Debug)]
+struct ZstdDecompressor;
+
+impl CertDecompressor for ZstdDecompressor {
+    fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
+        let length = zstd::bulk::decompress_to_buffer(input, &mut *output)
+            .map_err(|_| DecompressionFailed)?;
+        if length == output.len() {
+            Ok(())
+        } else {
+            Err(DecompressionFailed)
+        }
+    }
+
+    fn algorithm(&self) -> CertificateCompressionAlgorithm {
+        CertificateCompressionAlgorithm::Zstd
+    }
+}
+
 pub(super) struct Client {
-    config: Arc<ClientConfig>,
+    transport: Transport,
     name: ServerName<'static>,
+}
+
+enum Transport {
+    Tls(Arc<ClientConfig>),
+    Ech {
+        settings: shaped_tls::ClientSettings,
+        profile: Profile,
+        source: tls::EchSource,
+    },
 }
 
 impl Client {
@@ -184,6 +463,7 @@ impl Client {
         directory: &Path,
         options: tls::Options<'_>,
         profile: Profile,
+        ech: Option<tls::EchSource>,
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -194,16 +474,56 @@ impl Client {
         )?;
         let credentials =
             tls::client_credentials(directory, options.certificate, options.private_key)?;
-        let mut config = shaped_tls::client_config(check, credentials)?;
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        config.client_hello_customizer = Some(Arc::new(profile));
-        Ok(Self {
-            config: Arc::new(config),
-            name,
-        })
+        let settings = shaped_tls::ClientSettings::new(check, credentials);
+        let transport = match ech {
+            Some(source) => Transport::Ech {
+                settings,
+                profile,
+                source,
+            },
+            None => Transport::Tls(Self::config(&settings, profile, None)?),
+        };
+        Ok(Self { transport, name })
     }
 
-    pub(super) async fn connect(&self, socket: TcpStream) -> io::Result<shaped_tls::Stream> {
-        shaped_tls::Stream::connect(socket, Arc::clone(&self.config), self.name.clone()).await
+    fn config(
+        settings: &shaped_tls::ClientSettings,
+        profile: Profile,
+        ech: Option<&[u8]>,
+    ) -> io::Result<Arc<ClientConfig>> {
+        let mut config = settings.config(ech)?;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.cert_decompressors = profile.definition().decompressors.to_vec();
+        config.client_hello_customizer = Some(Arc::new(ClientHello {
+            profile,
+            ech: ech.is_some(),
+        }));
+        Ok(Arc::new(config))
+    }
+
+    pub(super) async fn connect(
+        &self,
+        socket: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<shaped_tls::Stream> {
+        let tls = match &self.transport {
+            Transport::Tls(config) => Arc::clone(config),
+            Transport::Ech {
+                settings,
+                profile,
+                source,
+            } => {
+                let bytes = source.config_bytes(config, resolver).await?;
+                if !profile.definition().order.contains(&ECH) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "TLS client fingerprint cannot negotiate ECH",
+                    ));
+                }
+                Self::config(settings, *profile, Some(&bytes))?
+            }
+        };
+        shaped_tls::Stream::connect(socket, tls, self.name.clone()).await
     }
 }

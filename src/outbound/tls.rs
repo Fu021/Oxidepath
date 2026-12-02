@@ -95,6 +95,26 @@ pub(super) enum EchSource {
     Dns(String),
 }
 
+impl EchSource {
+    pub(super) async fn config_bytes(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Cow<'_, [u8]>> {
+        let bytes = match self {
+            Self::Inline(bytes) => Cow::Borrowed(bytes.as_slice()),
+            Self::Dns(name) => Cow::Owned(resolve_ech(name, config, resolver).await?),
+        };
+        let length = bytes
+            .first_chunk::<2>()
+            .map(|prefix| usize::from(u16::from_be_bytes(*prefix)));
+        if length != Some(bytes.len().saturating_sub(2)) {
+            return Err(invalid("invalid ECH configuration list length"));
+        }
+        Ok(bytes)
+    }
+}
+
 impl EchOptions {
     pub fn parse(&self, name: &str) -> io::Result<Option<EchSource>> {
         if !self.enable {
@@ -156,25 +176,14 @@ impl EchClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<ClientConfig> {
-        let bytes = match &self.source {
-            EchSource::Inline(bytes) => Cow::Borrowed(bytes.as_slice()),
-            EchSource::Dns(name) => Cow::Owned(resolve_ech(name, config, resolver).await?),
-        };
-        let ech = valid_ech(&bytes)?;
+        let bytes = self.source.config_bytes(config, resolver).await?;
+        let ech = EchConfig::new(
+            EchConfigListBytes::from(bytes.as_ref()),
+            ALL_SUPPORTED_SUITES,
+        )
+        .map_err(invalid)?;
         self.settings.config(DEFAULT_VERSIONS, Some(ech))
     }
-}
-
-fn valid_ech(bytes: &[u8]) -> io::Result<EchConfig> {
-    let length = bytes
-        .get(..2)
-        .and_then(|prefix| <[u8; 2]>::try_from(prefix).ok())
-        .map(u16::from_be_bytes)
-        .map(usize::from);
-    if length != Some(bytes.len().saturating_sub(2)) {
-        return Err(invalid("invalid ECH configuration list length"));
-    }
-    EchConfig::new(EchConfigListBytes::from(bytes), ALL_SUPPORTED_SUITES).map_err(invalid)
 }
 
 pub(crate) struct ClientCredentials {

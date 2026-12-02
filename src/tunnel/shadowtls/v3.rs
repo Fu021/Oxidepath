@@ -60,7 +60,8 @@ pub(crate) struct Options<'a> {
 impl Client {
     pub fn new(options: Options<'_>) -> io::Result<Self> {
         let name = parse_name(options.name)?;
-        let mut config = shaped_tls::client_config(options.check, options.credentials)?;
+        let mut config =
+            shaped_tls::ClientSettings::new(options.check, options.credentials).config(None)?;
         config.alpn_protocols = options
             .alpn
             .iter()

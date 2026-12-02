@@ -9,14 +9,15 @@ use std::{
 use rustls_shaped::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
     client::{
-        Resumption,
+        EchConfig, Resumption,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
     crypto::{
-        WebPkiSupportedAlgorithms, aws_lc_rs::default_provider, verify_tls12_signature,
-        verify_tls13_signature,
+        CryptoProvider, WebPkiSupportedAlgorithms,
+        aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES},
+        verify_tls12_signature, verify_tls13_signature,
     },
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -25,30 +26,53 @@ use tokio::{
 
 use crate::outbound::{CertificateCheck, ClientCredentials};
 
-pub(crate) fn client_config(
-    check: CertificateCheck,
+pub(crate) struct ClientSettings {
+    provider: Arc<CryptoProvider>,
+    verifier: Arc<Verifier>,
     credentials: Option<ClientCredentials>,
-) -> io::Result<ClientConfig> {
-    let provider = default_provider();
-    let verifier = Verifier {
-        check,
-        certificate_algorithms: tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms,
-        signatures: provider.signature_verification_algorithms,
-    };
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
+}
+
+impl ClientSettings {
+    pub(crate) fn new(check: CertificateCheck, credentials: Option<ClientCredentials>) -> Self {
+        let provider = default_provider();
+        let verifier = Verifier {
+            check,
+            certificate_algorithms: tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+            signatures: provider.signature_verification_algorithms,
+        };
+        Self {
+            provider: Arc::new(provider),
+            verifier: Arc::new(verifier),
+            credentials,
+        }
+    }
+
+    pub(crate) fn config(&self, ech: Option<&[u8]>) -> io::Result<ClientConfig> {
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&self.provider));
+        let builder = match ech {
+            Some(bytes) => {
+                let config = EchConfig::new(EchConfigListBytes::from(bytes), ALL_SUPPORTED_SUITES)
+                    .map_err(invalid)?;
+                builder.with_ech(config.into())
+            }
+            None => builder.with_safe_default_protocol_versions(),
+        }
         .map_err(invalid)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier));
-    let mut config = match credentials {
-        Some(credentials) => builder
-            .with_client_auth_cert(credentials.certificates, credentials.private_key)
-            .map_err(invalid)?,
-        None => builder.with_no_client_auth(),
-    };
-    config.resumption = Resumption::disabled();
-    Ok(config)
+        .with_custom_certificate_verifier(self.verifier.clone());
+        let mut config = match &self.credentials {
+            Some(credentials) => builder
+                .with_client_auth_cert(
+                    credentials.certificates.clone(),
+                    credentials.private_key.clone_key(),
+                )
+                .map_err(invalid)?,
+            None => builder.with_no_client_auth(),
+        };
+        config.resumption = Resumption::disabled();
+        Ok(config)
+    }
 }
 
 pub(crate) struct Stream {
