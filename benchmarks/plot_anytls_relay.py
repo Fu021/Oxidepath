@@ -10,11 +10,12 @@ from bench import summarize
 from plot import ARCHITECTURES, CHINESE_FONT, DISPLAY_SERIES, Patch, chinese_font, plot_panel, plt
 
 
+CURRENT_LABEL, _ = DISPLAY_SERIES["oxidepath"]
 SERIES = {
     **{name: style for name, style in DISPLAY_SERIES.items() if name != "oxidepath"},
-    "relay-8": ("当前版本 8 KiB", "#649989"),
-    "relay-32": ("当前版本 32 KiB", "#018878"),
-    "relay-64": ("当前版本 64 KiB", "#135847"),
+    "relay-8": (f"{CURRENT_LABEL} 8 KiB", "#649989"),
+    "relay-32": (f"{CURRENT_LABEL} 32 KiB", "#018878"),
+    "relay-64": (f"{CURRENT_LABEL} 64 KiB", "#135847"),
 }
 STREAMS = (1, 4, 8, 64)
 PANELS = (

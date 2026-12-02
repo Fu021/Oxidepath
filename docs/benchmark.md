@@ -70,7 +70,9 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。VLESS Reality 等兼容路径就绪后分有无 Vision 两组测量。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-新图的图例和柱形统一按 **原版 mihomo → meow-rs → main 基线 → 当前版本** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
+新图的图例和柱形统一按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
+
+`anytls-tail` 测 64 流下载后的短回显。先测常规即时回显，再在 0 和 25 毫秒两档采集回显前后的上游 TCP 套接字，记录探针耗时、实际等待、保留连接数和新增端点数。快照能观察到新增连接，也可能漏掉两次采样之间消失的连接。
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 

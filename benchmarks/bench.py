@@ -620,9 +620,28 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 process, lambda: tcp_streams(proxy, target, seconds, args.tcp_streams, tls, upload, host=host),
                 upstream,
             )
+            probe_delay = args.anytls_echo_probe_delay_ms
+            if probe_delay is not None:
+                load_end = time.monotonic()
+                before, observed = upstream_sockets(upstream_port)
+                snapshot_end = time.monotonic()
+                remaining = load_end + probe_delay / 1000 - snapshot_end
+                if remaining > 0:
+                    time.sleep(remaining)
+                echo_start = time.monotonic()
             result["latency"] = tcp_latency(
                 proxy, target, TCP_LATENCY_REQUESTS, tls, host=host, record_samples=args.suite == "anytls",
             )
+            if probe_delay is not None:
+                after, current = upstream_sockets(upstream_port)
+                result["latency"]["upstream_probe"] = {
+                    "snapshot_ms": (snapshot_end - load_end) * 1000,
+                    "load_to_echo_ms": (echo_start - load_end) * 1000,
+                    "established_before": len(before),
+                    "established_after": len(after),
+                    "retained": len(before & after),
+                    "new_observed": len(current - observed),
+                }
             if args.debug_client_logs and result["load"]["failed_streams"]:
                 result["client_log"] = (service_directory / "proxy.log").read_text(errors="replace")
         elif scenario == "anytls-reuse":
@@ -865,6 +884,8 @@ def main():
     parser.add_argument("--udp-payload", type=int, default=1200,
                         help="application payload bytes per request, excluding SOCKS5 headers")
     parser.add_argument("--anytls-seconds", type=float, default=4)
+    parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
+                        help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
     parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
@@ -875,6 +896,11 @@ def main():
         parser.error("--anytls-relay-size requires the AnyTLS suite")
     if args.debug_client_logs and args.suite != "anytls":
         parser.error("--debug-anytls-logs requires the AnyTLS suite")
+    if args.anytls_echo_probe_delay_ms is not None and (
+        args.anytls_echo_probe_delay_ms < 0 or args.suite != "anytls"
+        or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
+    ):
+        parser.error("--anytls-echo-probe-delay-ms requires a nonnegative delay and an explicit AnyTLS TCP workload")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -947,6 +973,7 @@ def main():
                 "tcp_latency_requests": TCP_LATENCY_REQUESTS,
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
                 "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
+                "anytls_echo_probe_delay_ms": args.anytls_echo_probe_delay_ms,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
                 "proxy_run_orders": orders if relay_sizes or args.meow else None,

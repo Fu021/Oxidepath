@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, vless-base]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, vless-base]
         default: full
 
 permissions:
@@ -92,7 +92,7 @@ jobs:
           default_baseline=74b9571ee0d7302a6771b8dc574cd0511ed2c483
           if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
             features=()
-            default_baseline=a30b1402fc5458ba002315c92bbd4e7fb3780621
+            default_baseline=1f49a872c223fe45cdbb76cb2438582aef36c5d8
           fi
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF:-$default_baseline}^{commit}")
           mkdir -p "$RUNNER_TEMP/oxidepath-main" "$RUNNER_TEMP/anytls-results"
@@ -240,7 +240,7 @@ jobs:
             --tcp-streams 64 --anytls-seconds 1 --debug-anytls-logs \
             > "$RUNNER_TEMP/anytls-results/anytls-diagnose-64.json"
       - name: Compare AnyTLS receive buffer throughput and stress
-        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress'
+        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress' || env.PROFILE == 'anytls-tail'
         run: |
           status=0
           stream_counts=(64)
@@ -258,6 +258,13 @@ jobs:
               "${shared[@]}" --tcp-streams "$streams" \
               > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
           done
+          if [[ "$PROFILE" == anytls-tail ]]; then
+            for delay in 0 25; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+                "${shared[@]}" --tcp-streams 64 --anytls-echo-probe-delay-ms "$delay" \
+                > "$RUNNER_TEMP/anytls-results/anytls-tail-64-$delay-ms.json" || status=$?
+            done
+          fi
           exit "$status"
       - name: Interleave direct UDP and short TCP echo
         if: env.PROFILE == 'direct'

@@ -21,10 +21,10 @@ from bench import summarize
 
 BINARIES = ("mihomo", "baseline", "oxidepath")
 DISPLAY_SERIES = {
-    "mihomo": ("原版 mihomo", "#707887"),
+    "mihomo": ("mihomo", "#707887"),
     "meow": ("meow-rs", "#8157ae"),
     "baseline": ("main 基线", "#3876c3"),
-    "oxidepath": ("当前版本", "#00866a"),
+    "oxidepath": ("当前", "#00866a"),
 }
 LABELS, COLORS = zip(*(DISPLAY_SERIES[name] for name in BINARIES))
 ARCHITECTURES = {"x86_64": "x86-64", "aarch64": "ARM64"}
