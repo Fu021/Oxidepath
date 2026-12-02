@@ -46,27 +46,28 @@ def exercise_vmess_options(client, reference, running_service, check_config, soc
                 }),
             )),
         ):
-            upstream, ready = available_ports(2, udp=True)
-            listener = {
-                "name": "upstream", "type": "vmess", "listen": LOOPBACK, "port": upstream,
-                "users": [{"username": "fixture", "uuid": UUID, "alterId": 4}],
-            } | listener_options
-            server = {
-                "mixed-port": ready, "listeners": [listener],
-                "hosts": {domain: LOOPBACK}, "rules": ["MATCH,DIRECT"],
-            }
-            with running_service(reference, json.dumps(server), ready):
-                for name, options in cases:
-                    proxy, = available_ports(1, udp=True)
-                    config = {
-                        "mixed-port": proxy,
-                        "proxies": [node | {"port": upstream, "alterId": 0} | options],
-                        "rules": ["MATCH,Relay"],
-                    }
-                    with running_service(client, json.dumps(config), proxy):
-                        wait_for_stream(proxy, target)
-                        results[f"vmess-{name}-tcp"] = stream_probe(proxy, domain, target, payload)
-                        results[f"vmess-{name}-udp"] = bool(
-                            wait_for_udp(sender, proxy, udp_origin, address)
-                        )
+            for name, options in cases:
+                upstream, ready, proxy = available_ports(3, udp=True)
+                listener = {
+                    "name": "upstream", "type": "vmess", "listen": LOOPBACK, "port": upstream,
+                    "users": [{"username": "fixture", "uuid": UUID, "alterId": 4}],
+                } | listener_options
+                server = {
+                    "mixed-port": ready, "listeners": [listener],
+                    "hosts": {domain: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                }
+                config = {
+                    "mixed-port": proxy,
+                    "proxies": [node | {"port": upstream, "alterId": 0} | options],
+                    "rules": ["MATCH,Relay"],
+                }
+                with (
+                    running_service(reference, json.dumps(server), ready),
+                    running_service(client, json.dumps(config), proxy),
+                ):
+                    wait_for_stream(proxy, target)
+                    results[f"vmess-{name}-tcp"] = stream_probe(proxy, domain, target, payload)
+                    results[f"vmess-{name}-udp"] = bool(
+                        wait_for_udp(sender, proxy, udp_origin, address)
+                    )
     return results
