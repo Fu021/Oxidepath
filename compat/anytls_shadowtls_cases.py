@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import hmac
 import json
 from pathlib import Path
 import socket
@@ -8,12 +9,12 @@ import tempfile
 from threading import Thread
 
 from anytls_cases import PASSWORD
-from anytls_fingerprint_cases import request_hello
+from anytls_fingerprint_cases import read_hello_message, request_hello, start_hello
 from controller_cases import LOOPBACK, TIMEOUT
 from reload_cases import available_ports
 from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
-from udp_cases import START_TIMEOUT, round_trip, udp_socket
+from udp_cases import START_TIMEOUT, dropped, round_trip, udp_socket
 
 
 SERVER_NAME = "anytls-shadowtls.test"
@@ -21,6 +22,7 @@ OUTER_PASSWORD = "oxidepath-shadowtls-fixture"
 DESTINATION = "shadowtls-destination.invalid"
 WRONG_OUTER_PASSWORD = "shadowtls-wrong-outer-password.invalid"
 WRONG_OUTER_NAME = "shadowtls-wrong-name.invalid"
+HELLO_RETRY_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 
 
 class ShadowTlsOrigin(StreamingOrigin):
@@ -36,6 +38,33 @@ def rejects(proxy, host, origin):
         return not round_trip_stream(proxy, host, origin, b"rejected", timeout=1)
     except (ConnectionError, TimeoutError):
         return True
+
+
+def has_session_proof(hello):
+    expected = hmac.digest(OUTER_PASSWORD.encode(), hello[:67] + bytes(4) + hello[71:], "sha1")
+    return hmac.compare_digest(hello[67:71], expected[:4])
+
+
+def request_hello_retry(wire, proxy, socks_address):
+    with start_hello(proxy, socks_address):
+        connection, _ = wire.accept()
+        with connection, connection.makefile("rb") as stream:
+            connection.settimeout(TIMEOUT)
+            first = read_hello_message(stream)
+            if first[38] != 32:
+                raise ValueError("expected a ShadowTLS session ID")
+            cipher_and_extensions = bytes.fromhex("130100000c002b00020304003300020018")
+            body = b"\x03\x03" + HELLO_RETRY_RANDOM + first[38:71] + cipher_and_extensions
+            message = b"\x02" + len(body).to_bytes(3, "big") + body
+            connection.sendall(b"\x16\x03\x03" + len(message).to_bytes(2, "big") + message)
+            second = read_hello_message(stream, retry=True)
+            return {
+                "first-proof": has_session_proof(first),
+                "retry-proof": has_session_proof(second),
+                "random-preserved": second[6:38] == first[6:38],
+                "session-id-length": second[38],
+                "session-id-preserved": second[39:71] == first[39:71],
+            }
 
 
 @contextmanager
@@ -111,6 +140,8 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
             ("v3-fingerprint-firefox-tls12", 3, ssl.TLSVersion.TLSv1_2, False, "firefox"),
             ("v3-fingerprint-chrome120-tls13", 3, ssl.TLSVersion.TLSv1_3, False, "chrome120"),
             ("v3-fingerprint-firefox120-tls13", 3, ssl.TLSVersion.TLSv1_3, False, "firefox120"),
+            ("v3-fingerprint-chrome-tls13-retry", 3, ssl.TLSVersion.TLSv1_3, True, "chrome"),
+            ("v3-fingerprint-firefox-tls13-retry", 3, ssl.TLSVersion.TLSv1_3, True, "firefox"),
         ):
             with handshake_origin(certificate, key, tls_version, retry=retry) as camouflage:
                 upstream, proxy = available_ports(2, udp=True)
@@ -153,7 +184,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                     ],
                 }
                 prefix = f"anytls-shadowtls-{label}"
-                if version >= 2 and fingerprint is not None:
+                if retry or (version >= 2 and fingerprint is not None):
                     with socket.create_server((LOOPBACK, 0)) as wire:
                         wire.settimeout(TIMEOUT)
                         wire_client = client | {
@@ -165,28 +196,39 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                         ordered = version == 3 or fingerprint == "firefox"
                         with running_service(binary, json.dumps(wire_client), proxy):
                             wait_for_stream(proxy, ready)
-                            hello = request_hello(wire, proxy, socks_address, ordered=ordered)
-                        results[f"{prefix}-hello"] = {
-                            field: hello[field] for field in (
-                                "alpn", "cert-compression", "extension-order", "key-shares", "session-length",
-                            ) if field in hello
-                        }
-                        if version == 2:
-                            results[f"{prefix}-hello"]["groups"] = hello["groups"]
+                            if retry:
+                                results[f"{prefix}-hello"] = request_hello_retry(wire, proxy, socks_address)
+                            else:
+                                hello = request_hello(wire, proxy, socks_address, ordered=ordered)
+                                results[f"{prefix}-hello"] = {
+                                    field: hello[field] for field in (
+                                        "alpn", "cert-compression", "extension-order", "key-shares", "session-length",
+                                    ) if field in hello
+                                }
+                                if version == 2:
+                                    results[f"{prefix}-hello"]["groups"] = hello["groups"]
+                retry_with_profile = retry and fingerprint is not None
+                udp_timeout = 1 if retry_with_profile else START_TIMEOUT
                 with (
                     running_service(reference, json.dumps(server), upstream),
                     running_service(
                         binary, json.dumps(client), proxy, environment={"SSL_CERT_FILE": str(authority[0])},
                     ),
-                    udp_socket(timeout=START_TIMEOUT) as sender,
-                    udp_socket(timeout=START_TIMEOUT) as destination,
+                    udp_socket(timeout=udp_timeout) as sender,
+                    udp_socket(timeout=udp_timeout) as destination,
                 ):
                     wait_for_stream(proxy, ready)
+                    address = socks_address(*destination.getsockname())
+                    if retry_with_profile:
+                        results[f"{prefix}-tcp-rejected"] = rejects(proxy, DESTINATION, origin)
+                        results[f"{prefix}-udp-rejected"] = dropped(
+                            sender, proxy, destination, b"\x00\x00\x00" + address + b"shadowtls retry",
+                        )
+                        continue
                     try:
                         results[f"{prefix}-tcp"] = round_trip_stream(proxy, DESTINATION, origin, STREAM_PAYLOAD)
                     except TimeoutError as error:
                         raise RuntimeError(f"{prefix} TCP round trip timed out") from error
-                    address = socks_address(*destination.getsockname())
                     try:
                         peer = round_trip(sender, proxy, destination, address, address)
                         results[f"{prefix}-udp"] = round_trip(

@@ -259,6 +259,8 @@ AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server
 
 使用 ShadowTLS 服务端时，在出站节点设置 `shadow-tls-opts`。v1 使用 TLS 1.2 握手并忽略 `client-fingerprint`。v2 和 v3 支持 TLS 1.2 和 1.3，也可配合浏览器指纹使用。v2 的差分覆盖 `chrome` 和 `firefox`，其握手会省略 `X25519MLKEM768`。v3 的差分覆盖 `chrome`、`chrome120`、`firefox` 和 `firefox120`。v2 和 v3 的外层密码设置在 `shadow-tls-opts.password`，节点的 `password` 用于 AnyTLS 认证。填写外层密码并省略 `shadow-tls-opts.version` 时，默认使用 v2。`sni` 填握手源的证书名称。
 
+ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS 密钥交换，连接可能失败；这一行为与固定版一致。
+
 ```yaml
     shadow-tls-opts:
       version: 2
