@@ -111,37 +111,44 @@ mod linux {
         let mut upload = BufferedDirection::new(BUFFER_SIZE);
         let mut download_closed = false;
         poll_fn(|context| {
-            for _ in 0..16 {
-                let uploaded = upload.poll_step(
-                    context,
-                    client,
-                    origin,
-                    |_| {},
-                    |count| guard.uploaded(count),
-                )?;
-                let downloaded = if download_closed {
-                    Poll::Ready(false)
-                } else {
-                    poll_reality_download(
+            let mut transferred = 0;
+            let result = (|| {
+                for _ in 0..16 {
+                    let uploaded = upload.poll_step(
                         context,
                         client,
                         origin,
-                        response,
-                        guard,
-                        &mut download_closed,
-                    )?
-                };
-                if upload.closed && download_closed {
-                    return Poll::Ready(Ok(()));
+                        |_| {},
+                        |count| guard.uploaded(count),
+                    )?;
+                    let downloaded = if download_closed {
+                        Poll::Ready(false)
+                    } else {
+                        poll_reality_download(
+                            context,
+                            client,
+                            origin,
+                            response,
+                            &mut transferred,
+                            &mut download_closed,
+                        )?
+                    };
+                    if upload.closed && download_closed {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if !matches!(uploaded, Poll::Ready(true))
+                        && !matches!(downloaded, Poll::Ready(true))
+                    {
+                        return Poll::Pending;
+                    }
                 }
-                if !matches!(uploaded, Poll::Ready(true))
-                    && !matches!(downloaded, Poll::Ready(true))
-                {
-                    return Poll::Pending;
-                }
+                context.waker().wake_by_ref();
+                Poll::Pending
+            })();
+            if transferred != 0 {
+                guard.downloaded(transferred);
             }
-            context.waker().wake_by_ref();
-            Poll::Pending
+            result
         })
         .await
     }
@@ -151,7 +158,7 @@ mod linux {
         client: &mut BufReader<TcpStream>,
         origin: &mut shaped_tls::Stream,
         response: &mut ResponseHeader,
-        guard: &Guard,
+        transferred: &mut usize,
         closed: &mut bool,
     ) -> Poll<io::Result<bool>> {
         ready!(response.poll_read(origin, context))?;
@@ -165,7 +172,7 @@ mod linux {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
             origin.consume_plaintext(count);
-            guard.downloaded(count);
+            *transferred += count;
         }
         Poll::Ready(Ok(true))
     }
