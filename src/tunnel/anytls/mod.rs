@@ -5,6 +5,7 @@ use std::{
     future::{Future, pending},
     io,
     net::IpAddr,
+    ops::Range,
     sync::{
         Arc, Mutex, Once, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
@@ -12,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use axum::body::Bytes;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
     sync::{mpsc, oneshot},
@@ -36,6 +36,7 @@ const HEART_RESPONSE: u8 = 9;
 const SERVER_SETTINGS: u8 = 10;
 const HEADER_LEN: usize = 7;
 const BUFFER_LEN: usize = 16 * 1024;
+const STREAM_BUFFER_LEN: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Client {
@@ -106,7 +107,7 @@ impl Client {
         password: &[u8; 32],
         connect: impl Future<Output = io::Result<(Stream, IpAddr)>>,
     ) -> io::Result<(DuplexStream, IpAddr)> {
-        let (client, local) = duplex(BUFFER_LEN);
+        let (client, local) = duplex(STREAM_BUFFER_LEN);
         let (ready, opened) = oneshot::channel();
         let mut open = Open {
             destination,
@@ -311,7 +312,7 @@ struct Incoming {
 struct Frame {
     command: u8,
     id: u32,
-    data: Bytes,
+    payload: Range<usize>,
 }
 
 impl Incoming {
@@ -321,11 +322,12 @@ impl Incoming {
             if data.len() >= HEADER_LEN {
                 let length = usize::from(u16::from_be_bytes([data[5], data[6]]));
                 if data.len() >= HEADER_LEN + length {
+                    let start = self.offset + HEADER_LEN;
                     self.offset += HEADER_LEN + length;
                     return Ok(Frame {
                         command: data[0],
                         id: u32::from_be_bytes(data[1..5].try_into().unwrap()),
-                        data: Bytes::copy_from_slice(&data[HEADER_LEN..HEADER_LEN + length]),
+                        payload: start..self.offset,
                     });
                 }
             }
@@ -339,17 +341,18 @@ impl Incoming {
     }
 
     fn control(&mut self, frame: &Frame) -> io::Result<()> {
+        let data = &self.buffered[frame.payload.clone()];
         match frame.command {
-            ALERT if !frame.data.is_empty() => {
-                return Err(remote_error(&frame.data));
+            ALERT if !data.is_empty() => {
+                return Err(remote_error(data));
             }
             UPDATE_PADDING => {
-                if let Some(scheme) = Scheme::parse(&frame.data) {
+                if let Some(scheme) = Scheme::parse(data) {
                     *self.padding.write().unwrap() = Arc::new(scheme);
                 }
             }
             SERVER_SETTINGS => {
-                if let Ok(settings) = std::str::from_utf8(&frame.data)
+                if let Ok(settings) = std::str::from_utf8(data)
                     && let Some(version) = settings.lines().find_map(|line| line.strip_prefix("v="))
                     && let Ok(version) = version.parse()
                 {
@@ -381,7 +384,7 @@ impl Incoming {
                 PUSH if frame.id == id => {
                     tokio::select! {
                         _ = finished.cancelled() => return Ok(()),
-                        result = local.write_all(&frame.data) => {
+                        result = local.write_all(&self.buffered[frame.payload]) => {
                             if let Err(error) = result
                                 && error.kind() != io::ErrorKind::BrokenPipe
                             {
@@ -396,8 +399,8 @@ impl Incoming {
                 }
                 SYN_ACK if frame.id == id => {
                     deadline = None;
-                    if !frame.data.is_empty() {
-                        return Err(remote_error(&frame.data));
+                    if !frame.payload.is_empty() {
+                        return Err(remote_error(&self.buffered[frame.payload]));
                     }
                 }
                 HEART_REQUEST => {
