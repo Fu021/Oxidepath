@@ -33,7 +33,12 @@ const AUTH_LENGTH: usize = 4;
 const SERVER_RANDOM_START: usize = 11;
 const SERVER_RANDOM_END: usize = SERVER_RANDOM_START + 32;
 const TLS_HANDSHAKE: u8 = 22;
+const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
+const HELLO_RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 
 pub(crate) type Stream = RecordStream<Records>;
 
@@ -42,6 +47,7 @@ pub(crate) struct Client {
     name: ServerName<'static>,
     password: Vec<u8>,
     key: Arc<hmac::Key>,
+    fingerprinted: bool,
 }
 
 pub(crate) struct Options<'a> {
@@ -59,11 +65,9 @@ impl Client {
             options.password.as_bytes(),
         ));
         let customizer = config.client_hello_customizer.take();
+        let fingerprinted = customizer.is_some();
         config.client_hello_customizer = Some(Arc::new(ClientHelloAuth {
-            finalizer: Arc::new(SessionProof {
-                key: Arc::clone(&key),
-                regenerate_on_retry: customizer.is_some(),
-            }),
+            finalizer: Arc::new(SessionProof(Arc::clone(&key))),
             customizer,
         }));
         Ok(Self {
@@ -71,6 +75,7 @@ impl Client {
             name,
             password: options.password.as_bytes().to_vec(),
             key,
+            fingerprinted,
         })
     }
 
@@ -79,12 +84,16 @@ impl Client {
             ClientConnection::new(Arc::clone(&self.config), self.name.clone()).map_err(invalid)?;
         let mut handshake = None;
         let mut outgoing = Vec::new();
+        let mut fingerprint_retry = false;
         while tls.is_handshaking() || tls.wants_write() {
             while tls.wants_write() {
                 outgoing.clear();
                 tls.write_tls(&mut outgoing)?;
                 if outgoing.is_empty() {
                     return Err(io::ErrorKind::WriteZero.into());
+                }
+                if std::mem::take(&mut fingerprint_retry) {
+                    write_legacy_retry_session_id(&mut outgoing)?;
                 }
                 socket.write_all(&outgoing).await?;
             }
@@ -106,6 +115,7 @@ impl Client {
                     .get(SERVER_RANDOM_START..SERVER_RANDOM_END)
                     .ok_or_else(|| invalid("invalid ShadowTLS v3 ServerHello"))?;
                 let random: [u8; 32] = bytes.try_into().unwrap();
+                fingerprint_retry = self.fingerprinted && random == HELLO_RETRY_RANDOM;
                 let mut mask = Context::new(&SHA256);
                 mask.update(&self.password);
                 mask.update(&random);
@@ -145,6 +155,28 @@ impl Client {
             received: Bytes::new(),
         })
     }
+}
+
+fn write_legacy_retry_session_id(mut records: &mut [u8]) -> io::Result<()> {
+    while let Some(header) = records.first_chunk::<RECORD_HEADER>() {
+        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        let (record, remaining) = records
+            .split_at_mut_checked(RECORD_HEADER + length)
+            .ok_or_else(|| invalid("incomplete ShadowTLS v3 retry record"))?;
+        let handshake = record[0] == TLS_HANDSHAKE;
+        let payload = &mut record[RECORD_HEADER..];
+        if handshake && payload.first() == Some(&CLIENT_HELLO) {
+            if payload.get(SESSION_START - 1) != Some(&32) {
+                return Err(invalid("invalid ShadowTLS v3 retry session ID length"));
+            }
+            let session_id = payload
+                .get_mut(SESSION_START..SESSION_END)
+                .ok_or_else(|| invalid("incomplete ShadowTLS v3 retry session ID"))?;
+            return rand::fill(session_id).map_err(invalid);
+        }
+        records = remaining;
+    }
+    Err(invalid("missing ShadowTLS v3 retry ClientHello"))
 }
 
 struct Handshake {
@@ -204,10 +236,7 @@ impl ClientHelloCustomizer for ClientHelloAuth {
     }
 }
 
-struct SessionProof {
-    key: Arc<hmac::Key>,
-    regenerate_on_retry: bool,
-}
+struct SessionProof(Arc<hmac::Key>);
 
 impl std::fmt::Debug for SessionProof {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,16 +250,12 @@ impl FinalizesClientHello for SessionProof {
             return Err(Error::General("invalid ShadowTLS v3 ClientHello".into()));
         }
         if bytes[SESSION_START..SESSION_END] != [0; 32] {
-            if self.regenerate_on_retry {
-                rand::fill(&mut bytes[SESSION_START..SESSION_END])
-                    .map_err(|_| Error::General("ShadowTLS v3 randomness unavailable".into()))?;
-            }
             return Ok(());
         }
         rand::fill(&mut bytes[SESSION_START..AUTH_START])
             .map_err(|_| Error::General("ShadowTLS v3 randomness unavailable".into()))?;
         bytes[AUTH_START..SESSION_END].fill(0);
-        let proof = hmac::sign(&self.key, bytes);
+        let proof = hmac::sign(&self.0, bytes);
         bytes[AUTH_START..SESSION_END].copy_from_slice(&proof.as_ref()[..AUTH_LENGTH]);
         Ok(())
     }
