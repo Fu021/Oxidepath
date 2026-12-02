@@ -26,6 +26,9 @@ use tokio::{
 
 use crate::outbound::{CertificateCheck, ClientCredentials};
 
+#[cfg(target_os = "linux")]
+use std::io::BufRead;
+
 pub(crate) struct ClientSettings {
     provider: Arc<CryptoProvider>,
     verifier: Arc<Verifier>,
@@ -150,6 +153,22 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Stream {
+    pub(crate) fn poll_plaintext(&mut self, context: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        while self.tls.wants_read() {
+            if ready!(self.read_tls(context))? == 0 {
+                break;
+            }
+        }
+        Poll::Ready(self.tls.reader().into_first_chunk())
+    }
+
+    pub(crate) fn consume_plaintext(&mut self, length: usize) {
+        self.tls.reader().consume(length);
     }
 }
 

@@ -71,9 +71,9 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-新图的图例和柱形统一按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
+新图的图例从左到右、每组横条从上到下按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
 
-`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中第三组标为「优化前」。
+`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中基线标为「优化前」。
 
 `reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。`reality-plain` 只跑无 Vision 三个场景。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
 

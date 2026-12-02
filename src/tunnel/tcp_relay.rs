@@ -24,10 +24,15 @@ pub(crate) async fn relay(
         return linux::relay(&client, origin, guard).await;
     }
     #[cfg(target_os = "linux")]
-    if let Right(Right(Right(Left(Left(origin))))) = &mut origin
-        && let Right(vision) = origin.as_mut()
-    {
-        return linux::relay_vision(&mut client, vision, guard).await;
+    if let Right(Right(Right(Left(Left(origin))))) = &mut origin {
+        match origin.as_mut() {
+            Right(vision) => return linux::relay_vision(&mut client, vision, guard).await,
+            Left(origin) => {
+                if let Some((reality, response)) = origin.reality_tcp() {
+                    return linux::relay_reality(&mut client, reality, response, guard).await;
+                }
+            }
+        }
     }
 
     let download_buffer = match &origin {
@@ -90,12 +95,80 @@ mod linux {
     };
 
     use super::{Guard, Metered, VLESS_DOWNLOAD_BUFFER};
-    use crate::tunnel::vision;
+    use crate::tunnel::{shaped_tls, vision, vless::ResponseHeader};
 
     const BUFFER_SIZE: usize = 8 * 1024;
     const SPLICE_THRESHOLD: usize = 64 * 1024;
     const PIPE_SIZE: usize = 1024 * 1024;
     const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
+
+    pub(super) async fn relay_reality(
+        client: &mut BufReader<TcpStream>,
+        origin: &mut shaped_tls::Stream,
+        response: &mut ResponseHeader,
+        guard: &Guard,
+    ) -> io::Result<()> {
+        let mut upload = BufferedDirection::new(BUFFER_SIZE);
+        let mut download_closed = false;
+        poll_fn(|context| {
+            for _ in 0..16 {
+                let uploaded = upload.poll_step(
+                    context,
+                    client,
+                    origin,
+                    |_| {},
+                    |count| guard.uploaded(count),
+                )?;
+                let downloaded = if download_closed {
+                    Poll::Ready(false)
+                } else {
+                    poll_reality_download(
+                        context,
+                        client,
+                        origin,
+                        response,
+                        guard,
+                        &mut download_closed,
+                    )?
+                };
+                if upload.closed && download_closed {
+                    return Poll::Ready(Ok(()));
+                }
+                if !matches!(uploaded, Poll::Ready(true))
+                    && !matches!(downloaded, Poll::Ready(true))
+                {
+                    return Poll::Pending;
+                }
+            }
+            context.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn poll_reality_download(
+        context: &mut Context<'_>,
+        client: &mut BufReader<TcpStream>,
+        origin: &mut shaped_tls::Stream,
+        response: &mut ResponseHeader,
+        guard: &Guard,
+        closed: &mut bool,
+    ) -> Poll<io::Result<bool>> {
+        ready!(response.poll_read(origin, context))?;
+        let plaintext = ready!(origin.poll_plaintext(context))?;
+        if plaintext.is_empty() {
+            ready!(Pin::new(client.get_mut()).poll_shutdown(context))?;
+            *closed = true;
+        } else {
+            let count = ready!(Pin::new(client.get_mut()).poll_write(context, plaintext))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            origin.consume_plaintext(count);
+            guard.downloaded(count);
+        }
+        Poll::Ready(Ok(true))
+    }
 
     pub(super) async fn relay_vision(
         client: &mut BufReader<TcpStream>,
