@@ -15,11 +15,11 @@ on:
       baseline_ref:
         description: Git ref for the unchanged Oxidepath build
         required: true
-        default: 7940c0bd019db18505897d77660ea895d2dc3e47
+        default: b5767462000a67222c2feda739484cffcbc693a7
       compare_candidate:
         description: Also build this workflow's revision as a distinct candidate
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -35,8 +35,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         replica: [1, 2]
     env:
-      BASELINE_REF: ${{ inputs.baseline_ref || '7940c0bd019db18505897d77660ea895d2dc3e47' }}
-      COMPARE_CANDIDATE: ${{ inputs.compare_candidate && 'true' || 'false' }}
+      BASELINE_REF: ${{ inputs.baseline_ref || 'b5767462000a67222c2feda739484cffcbc693a7' }}
+      COMPARE_CANDIDATE: ${{ (github.event_name == 'push' || inputs.compare_candidate) && 'true' || 'false' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
