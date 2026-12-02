@@ -60,6 +60,7 @@ enum Transport {
     Ech(Box<tls::EchClient>),
     ShadowTlsV1(tls::Client),
     ShadowTlsV2(tls::Client, Box<hmac::Key>),
+    ShadowTlsV2Fingerprint(tls_fingerprint::ShadowV2Client, Box<hmac::Key>),
     ShadowTlsV3(shadowtls::v3::Client),
 }
 
@@ -171,12 +172,6 @@ impl Transport {
         } else {
             tls_fingerprint::Profile::parse(&options.client_fingerprint)?
         };
-        if profile.is_some() && version == 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "AnyTLS client fingerprints with ShadowTLS v2 are not supported",
-            ));
-        }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         if version == 3 {
             let mut config = shaped_tls::ClientSettings::new(
@@ -243,6 +238,15 @@ impl Transport {
                 None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
             };
         }
+        if let Some(profile) = profile {
+            let client =
+                tls_fingerprint::ShadowV2Client::new(server, directory, tls_options, profile)?;
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                shadow.password.as_bytes(),
+            );
+            return Ok(Self::ShadowTlsV2Fingerprint(client, Box::new(key)));
+        }
         let versions = if version == 1 {
             &[&TLS12]
         } else {
@@ -285,6 +289,12 @@ impl Transport {
                 let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
                 Ok(Either::Right(Either::Left(Box::new(
                     handshake.into_stream(tls)?,
+                ))))
+            }
+            Self::ShadowTlsV2Fingerprint(client, key) => {
+                let handshake = shadowtls::V2Handshake::new(socket, key);
+                Ok(Either::Right(Either::Left(Box::new(
+                    client.connect(handshake).await?,
                 ))))
             }
             Self::ShadowTlsV3(client) => Ok(Either::Right(Either::Right(Either::Left(Box::new(

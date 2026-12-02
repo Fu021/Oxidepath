@@ -75,15 +75,15 @@ impl ClientSettings {
     }
 }
 
-pub(crate) struct Stream {
-    socket: TcpStream,
+pub(crate) struct Stream<Io = TcpStream> {
+    socket: Io,
     tls: ClientConnection,
     shutdown: bool,
 }
 
-impl Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
     pub(crate) async fn connect(
-        socket: TcpStream,
+        socket: Io,
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
     ) -> io::Result<Self> {
@@ -104,6 +104,10 @@ impl Stream {
         })
         .await?;
         Ok(stream)
+    }
+
+    pub(crate) fn into_inner(self) -> (Io, ClientConnection) {
+        (self.socket, self.tls)
     }
 
     fn read_tls(&mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
@@ -141,7 +145,7 @@ impl Stream {
     }
 }
 
-impl AsyncRead for Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -164,7 +168,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -195,12 +199,12 @@ impl AsyncWrite for Stream {
     }
 }
 
-struct SocketIo<'socket, 'context, 'waker> {
-    socket: &'socket mut TcpStream,
+struct SocketIo<'socket, 'context, 'waker, Io> {
+    socket: &'socket mut Io,
     context: &'context mut Context<'waker>,
 }
 
-impl Read for SocketIo<'_, '_, '_> {
+impl<Io: AsyncRead + Unpin> Read for SocketIo<'_, '_, '_, Io> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let mut buffer = ReadBuf::new(bytes);
         match Pin::new(&mut self.socket).poll_read(self.context, &mut buffer) {
@@ -210,7 +214,7 @@ impl Read for SocketIo<'_, '_, '_> {
     }
 }
 
-impl Write for SocketIo<'_, '_, '_> {
+impl<Io: AsyncWrite + Unpin> Write for SocketIo<'_, '_, '_, Io> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match Pin::new(&mut self.socket).poll_write(self.context, bytes) {
             Poll::Ready(result) => result,

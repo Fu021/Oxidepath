@@ -105,6 +105,8 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
             ("v3-tls13", 3, ssl.TLSVersion.TLSv1_3, False, None),
             ("v3-tls13-retry", 3, ssl.TLSVersion.TLSv1_3, True, None),
             ("v1-fingerprint-chrome-tls12", 1, ssl.TLSVersion.TLSv1_2, False, "chrome"),
+            ("v2-fingerprint-chrome-tls13", 2, ssl.TLSVersion.TLSv1_3, False, "chrome"),
+            ("v2-fingerprint-firefox-tls12", 2, ssl.TLSVersion.TLSv1_2, False, "firefox"),
             ("v3-fingerprint-chrome-tls13", 3, ssl.TLSVersion.TLSv1_3, False, "chrome"),
             ("v3-fingerprint-firefox-tls12", 3, ssl.TLSVersion.TLSv1_2, False, "firefox"),
             ("v3-fingerprint-chrome120-tls13", 3, ssl.TLSVersion.TLSv1_3, False, "chrome120"),
@@ -151,7 +153,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                     ],
                 }
                 prefix = f"anytls-shadowtls-{label}"
-                if version == 3 and fingerprint is not None:
+                if version >= 2 and fingerprint is not None:
                     with socket.create_server((LOOPBACK, 0)) as wire:
                         wire.settimeout(TIMEOUT)
                         wire_client = client | {
@@ -160,14 +162,17 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                             }],
                             "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
                         }
+                        ordered = version == 3 or fingerprint == "firefox"
                         with running_service(binary, json.dumps(wire_client), proxy):
                             wait_for_stream(proxy, ready)
-                            hello = request_hello(wire, proxy, socks_address, ordered=True)
+                            hello = request_hello(wire, proxy, socks_address, ordered=ordered)
                         results[f"{prefix}-hello"] = {
                             field: hello[field] for field in (
                                 "alpn", "cert-compression", "extension-order", "key-shares", "session-length",
-                            )
+                            ) if field in hello
                         }
+                        if version == 2:
+                            results[f"{prefix}-hello"]["groups"] = hello["groups"]
                 with (
                     running_service(reference, json.dumps(server), upstream),
                     running_service(

@@ -26,7 +26,11 @@ use rustls_shaped::{
 };
 use tokio::net::TcpStream;
 
-use crate::{config::Config, dns::Resolver, tunnel::shaped_tls};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{shadowtls, shaped_tls},
+};
 
 use super::tls;
 
@@ -250,6 +254,7 @@ struct ClientHello {
 pub(super) enum Mode {
     Tls,
     Ech,
+    ShadowTlsV2,
     ShadowTlsV3,
 }
 
@@ -260,9 +265,10 @@ impl ClientHelloCustomizer for ClientHello {
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let definition = self.profile.definition();
         let ech = self.mode == Mode::Ech;
+        let shadow_v2 = self.mode == Mode::ShadowTlsV2;
         let shadow_v3 = self.mode == Mode::ShadowTlsV3;
         let mut shares = vec![NamedGroup::X25519];
-        if definition.hybrid_share {
+        if definition.hybrid_share && !shadow_v2 {
             shares.insert(0, NamedGroup::X25519MLKEM768);
         }
         if definition.p256_share {
@@ -280,7 +286,7 @@ impl ClientHelloCustomizer for ClientHello {
         let groups = (definition.grease && !ech)
             .then_some(group_marker)
             .into_iter()
-            .chain(definition.hybrid_share.then_some(HYBRID))
+            .chain((definition.hybrid_share && !shadow_v2).then_some(HYBRID))
             .chain(definition.groups.iter().copied())
             .map(NamedGroup::from)
             .collect::<Vec<_>>();
@@ -414,7 +420,7 @@ impl ClientHelloCustomizer for ClientHello {
             }
             plan = plan.with_grease(grease_plan);
         }
-        if definition.padding && self.mode == Mode::Tls {
+        if definition.padding && matches!(self.mode, Mode::Tls | Mode::ShadowTlsV2) {
             order.push(21);
             plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
         }
@@ -498,14 +504,7 @@ impl Client {
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let check = tls::CertificateCheck::new(
-            options.skip_cert_verify,
-            options.name_cert_verify,
-            options.fingerprint,
-        )?;
-        let credentials =
-            tls::client_credentials(directory, options.certificate, options.private_key)?;
-        let settings = shaped_tls::ClientSettings::new(check, credentials);
+        let settings = client_settings(directory, &options)?;
         let transport = match ech {
             Some(source) => Transport::Ech {
                 settings,
@@ -553,6 +552,58 @@ impl Client {
         };
         shaped_tls::Stream::connect(socket, tls, self.name.clone()).await
     }
+}
+
+pub(super) struct ShadowV2Client {
+    config: Arc<ClientConfig>,
+    name: ServerName<'static>,
+}
+
+impl ShadowV2Client {
+    pub(super) fn new(
+        name: &str,
+        directory: &Path,
+        options: tls::Options<'_>,
+        profile: Profile,
+    ) -> io::Result<Self> {
+        let name = ServerName::try_from(name.to_owned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut config = client_settings(directory, &options)?.config(None)?;
+        configure(&mut config, profile, Mode::ShadowTlsV2);
+        if let Some([protocol]) = options.alpn
+            && protocol == "http/1.1"
+        {
+            config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        }
+        Ok(Self {
+            config: Arc::new(config),
+            name,
+        })
+    }
+
+    pub(super) async fn connect(
+        &self,
+        stream: shadowtls::V2Handshake,
+    ) -> io::Result<shadowtls::V2Stream> {
+        let stream =
+            shaped_tls::Stream::connect(stream, Arc::clone(&self.config), self.name.clone())
+                .await?;
+        let (handshake, tls) = stream.into_inner();
+        handshake.into_shaped_stream(tls)
+    }
+}
+
+fn client_settings(
+    directory: &Path,
+    options: &tls::Options<'_>,
+) -> io::Result<shaped_tls::ClientSettings> {
+    let check = tls::CertificateCheck::new(
+        options.skip_cert_verify,
+        options.name_cert_verify,
+        options.fingerprint,
+    )?;
+    let credentials = tls::client_credentials(directory, options.certificate, options.private_key)?;
+    Ok(shaped_tls::ClientSettings::new(check, credentials))
 }
 
 pub(super) fn configure(config: &mut ClientConfig, profile: Profile, mode: Mode) {
