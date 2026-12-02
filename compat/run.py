@@ -70,6 +70,7 @@ from snell_cases import exercise_snell
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
 from udp_cases import exercise_udp
+from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
 from vless_cases import exercise_vless
@@ -625,6 +626,9 @@ def exercise(binary, mrs, reference):
     ))
     results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_v2ray_ech(
+        binary, reference, running_service, check_config, socks_address,
+    ))
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))

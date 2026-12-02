@@ -82,6 +82,53 @@ pub(super) struct Client {
     server_name: ServerName<'static>,
 }
 
+pub(super) enum TransportClient {
+    Standard(Client),
+    Ech(Box<EchClient>),
+}
+
+impl TransportClient {
+    pub fn new(
+        server: &str,
+        directory: &Path,
+        options: Options<'_>,
+        ech: Option<EchSource>,
+    ) -> io::Result<Self> {
+        match ech {
+            Some(source) => Ok(Self::Ech(Box::new(EchClient::new(
+                server, directory, options, source,
+            )?))),
+            None => Ok(Self::Standard(Client::new(server, directory, options)?)),
+        }
+    }
+
+    pub async fn connect(
+        &self,
+        stream: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Stream> {
+        Ok(Either::Right(Box::new(
+            self.connect_stream(stream, config, resolver).await?,
+        )))
+    }
+
+    pub async fn connect_stream<Io>(
+        &self,
+        stream: Io,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<TlsStream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
+        match self {
+            Self::Standard(client) => client.connect_stream(stream).await,
+            Self::Ech(client) => client.connect_stream(stream, config, resolver).await,
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(super) struct EchOptions {
@@ -165,10 +212,23 @@ impl EchClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Stream> {
+        Ok(Either::Right(Box::new(
+            self.connect_stream(stream, config, resolver).await?,
+        )))
+    }
+
+    async fn connect_stream<Io>(
+        &self,
+        stream: Io,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<TlsStream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
         let config = self.config(config, resolver).await?;
         let connector = TlsConnector::from(Arc::new(config));
-        let stream = connector.connect(self.server_name.clone(), stream).await?;
-        Ok(Either::Right(Box::new(stream)))
+        connector.connect(self.server_name.clone(), stream).await
     }
 
     pub(super) async fn config(

@@ -39,7 +39,7 @@ Oxidepath/
 │   │   ├── shadowsocks2022.rs   Shadowsocks AEAD-2022 密钥、TCP 与 UDP 会话
 │   │   ├── snell.rs             Snell 出站选项与拨号
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
-│   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
+│   │   ├── tls.rs               上游 TLS、ECH、证书校验与客户端证书
 │   │   ├── tls_fingerprint.rs   AnyTLS 出站的浏览器 ClientHello 配置
 │   │   ├── trojan.rs            Trojan TLS、WebSocket、HTTP Upgrade、gRPC 和流式 UDP
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
@@ -134,6 +134,7 @@ Oxidepath/
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── tuic_uot_cases.py       TUIC v5 UDP over Stream v1/v2 差分
+│   ├── v2ray_ech_cases.py      VMess 与 VLESS 出站 ECH、传输和 Vision 差分
 │   ├── v2ray_h2_cases.py       VMess 和 VLESS 原生 HTTP/2 出站传输差分
 │   ├── v2ray_http_cases.py     VMess 和 VLESS HTTP 出站传输差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分

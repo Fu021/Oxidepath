@@ -14,15 +14,19 @@ use tokio::{
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::either::Either;
 
-use crate::tunnel::{
-    Target,
-    statistics::make_id,
-    vision,
-    vless::{
-        PACKET_ADDR_HOST, ResponseHeader, decode_packet_address, encode_packet_address,
-        encode_target, parse_uuid,
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{
+        Target,
+        statistics::make_id,
+        vision,
+        vless::{
+            PACKET_ADDR_HOST, ResponseHeader, decode_packet_address, encode_packet_address,
+            encode_target, parse_uuid,
+        },
+        xudp,
     },
-    xudp,
 };
 
 use super::{
@@ -47,6 +51,7 @@ pub(crate) struct VlessOptions {
     certificate: String,
     private_key: String,
     alpn: Option<Vec<String>>,
+    ech_opts: tls::EchOptions,
     network: String,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
@@ -76,7 +81,7 @@ pub(crate) struct Vless {
     pub xudp: bool,
     uuid: [u8; 16],
     vision: bool,
-    tls: Option<tls::Client>,
+    tls: Option<tls::TransportClient>,
     transport: Transport,
 }
 
@@ -134,15 +139,17 @@ impl Vless {
             Transport::Grpc(_) | Transport::H2(_) => (None, Some(["h2".into()])),
             Transport::Tcp | Transport::Http(_) => (None, None),
         };
+        let server_name = if options.servername.is_empty() {
+            host_override.unwrap_or(&options.server)
+        } else {
+            &options.servername
+        };
+        let ech = options.ech_opts.parse(server_name)?;
         let tls = options
             .tls
             .then(|| {
-                tls::Client::new(
-                    if options.servername.is_empty() {
-                        host_override.unwrap_or(&options.server)
-                    } else {
-                        &options.servername
-                    },
+                tls::TransportClient::new(
+                    server_name,
                     directory,
                     tls::Options {
                         skip_cert_verify: options.skip_cert_verify,
@@ -155,6 +162,7 @@ impl Vless {
                             .map(|values| values.as_slice())
                             .or(options.alpn.as_deref()),
                     },
+                    ech,
                 )
             })
             .transpose()?;
@@ -179,23 +187,31 @@ impl Vless {
         })
     }
 
-    pub async fn connect(&self, socket: TcpStream, target: &Target) -> io::Result<VlessStream> {
-        self.open(socket, 1, Some(target)).await
+    pub async fn connect(
+        &self,
+        socket: TcpStream,
+        target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<VlessStream> {
+        self.open(socket, 1, Some(target), config, resolver).await
     }
 
     pub async fn associate(
         &self,
         socket: TcpStream,
         destination: SocketAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<VlessAssociation> {
         let stream = if self.xudp {
-            self.open(socket, 3, None).await?
+            self.open(socket, 3, None, config, resolver).await?
         } else {
             let magic = Target {
                 host: PACKET_ADDR_HOST.into(),
                 port: 443,
             };
-            self.open(socket, 2, Some(&magic)).await?
+            self.open(socket, 2, Some(&magic), config, resolver).await?
         };
         Ok(VlessAssociation {
             stream,
@@ -211,6 +227,8 @@ impl Vless {
         socket: TcpStream,
         command: u8,
         target: Option<&Target>,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<VlessStream> {
         let mut header = Vec::with_capacity(64);
         header.push(0);
@@ -233,7 +251,7 @@ impl Vless {
                 .filter(|_| matches!(self.transport, Transport::Tcp));
             let tls = tls.ok_or_else(|| invalid("VLESS Vision requires TLS over TCP"))?;
             let mut stream = tls
-                .connect_stream(vision::RecordStream::new(socket))
+                .connect_stream(vision::RecordStream::new(socket), config, resolver)
                 .await?;
             if stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
                 return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
@@ -246,7 +264,7 @@ impl Vless {
             ))));
         }
         let mut stream = match &self.tls {
-            Some(tls) => tls.connect(socket).await?,
+            Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
         let stream = match &self.transport {
