@@ -28,12 +28,22 @@ TITLES = {
     "classic-udp": "UDP 回显",
     "udp": "SOCKS5 直连 UDP 回显",
     "tcp-4k": "直连 4 KiB 顺序回显",
+    "rules-domain": "域名规则集匹配与回显",
+    "rules-cidr": "CIDR 规则集匹配与回显",
+    "dns": "DNS 混合查询",
+    "dns-cached": "DNS 缓存命中",
+    "dns-fake-ip": "DNS fake-IP 查询",
 }
 PROFILES = {
     "trojan": "Trojan TLS",
     "ss-aes-gcm": "Shadowsocks AES-128-GCM",
     "ss-chacha": "Shadowsocks ChaCha20-Poly1305",
     "ss-2022": "Shadowsocks AEAD-2022 AES-128-GCM",
+    "vmess-aead": "VMess AEAD AES-128-GCM",
+    "vless-tcp": "VLESS TCP",
+    "vless-tls": "VLESS TLS",
+    "snell-v3": "Snell v3",
+    "tuic-v5": "TUIC v5",
 }
 TCP = (
     ("下载吞吐", "goodput_mbps", "Gbit/s", 1e-3, True),
@@ -59,15 +69,20 @@ SHORT = (
     ("客户端峰值 RSS", "load_rss_peak_kib", "MiB", 1 / 1024, False),
     ("建连与回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
+DNS = (("有效查询", "queries_per_second", "次/秒", 1, True), *SHORT[1:])
 
 
 def valid(run):
     load = run["load"]
     latency = run.get("latency")
     return (
-        not any(load.get(key) for key in ("failed_streams", "failed_connections", "send_errors", "invalid_replies"))
+        not any(load.get(key) for key in (
+            "failed_streams", "failed_connections", "send_errors", "invalid_replies", "errors", "timeouts",
+        ))
         and (latency is None or latency["completed"] == latency["requested"])
         and (load.get("received_bytes", 1) > 0)
+        and load.get("completed", 1) > 0
+        and load.get("server_cpu_cores", 1) > 0
     )
 
 
@@ -92,6 +107,7 @@ def load_batch(directory, expected):
             lock = report["reference"]
             binaries = report["binaries"]
             hashes = {name: binary["sha256"] for name, binary in binaries.items()}
+            compared = BINARIES if report.get("classic", {}).get("profile") == "tuic-v5" else NAMES
             identity = {
                 "mihomo_lock_matches": (
                     lock["version"] == reference["version"] and lock["commit"] == reference["commit"]
@@ -99,10 +115,10 @@ def load_batch(directory, expected):
                 ),
                 "meow_lock_matches": (
                     build.get("meow") == meow
-                    and binaries.get("meow", {}).get("version", "").split()[-1:]
-                    == [meow["version"].removeprefix("v")]
+                    and ("meow" not in compared or binaries.get("meow", {}).get("version", "").split()[-1:]
+                         == [meow["version"].removeprefix("v")])
                 ),
-                "four_distinct_binaries": set(hashes) == set(NAMES) and len(set(hashes.values())) == len(NAMES),
+                "compared_distinct_binaries": set(hashes) == set(compared) and len(set(hashes.values())) == len(compared),
                 "build_hashes_match": build.get("sha256") == {
                     "baseline": hashes.get("baseline"), "candidate": hashes.get("oxidepath"),
                 },
@@ -147,6 +163,7 @@ def load_batch(directory, expected):
                 "invalid_measurements": issues, "failure": report.get("failure"),
                 "trial_failures": report.get("trial_failures", []),
                 "vision_direct_probe": probe,
+                "compared_binaries": compared,
                 "unmatched_offered_rate_pps": unmatched_rate,
                 "retried_warmups": [
                     {key: run[key] for key in ("round", "binary", "failed_warmup")}
@@ -180,6 +197,12 @@ def draw(directory, filename, batch, font):
     elif workload in {"vision-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"
+    elif workload in {"rules-domain", "rules-cidr"}:
+        panels = SHORT
+        title += f" · {first['parameters']['rule_count']:,} 条"
+    elif workload in {"dns", "dns-cached", "dns-fake-ip"}:
+        panels = DNS
+        title += f" · {first['parameters']['dns_workers']} 并发"
     elif workload == "tcp-4k":
         panels = ECHO
         inbound = "HTTP CONNECT" if first["parameters"]["tcp_inbound"] == "http-connect" else "SOCKS5"
@@ -197,7 +220,8 @@ def draw(directory, filename, batch, font):
         f"{LABELS[0]} {first['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
         f"{LABELS[2]} {build['candidate'][:7]}", f"meow-rs {build['meow']['version']}",
     )
-    figure.legend([Patch(color=palette[name]) for name in NAMES], legends, loc="upper left",
+    compared = NAMES if any(replica[3] == NAMES for replica in batch) else BINARIES
+    figure.legend([Patch(color=palette[name]) for name in compared], legends[:len(compared)], loc="upper left",
                   bbox_to_anchor=(0.055, 0.91 if len(panels) == 4 else 0.935),
                   ncol=4, prop=font, frameon=False)
 
@@ -221,7 +245,10 @@ def draw(directory, filename, batch, font):
                                     for field, stat in (("median", median), ("min", min), ("max", max))))
             groups.append((f"{architecture_label}\n{len(comparable)} 台", values, [palette[name] for name in names]))
         plot_panel(axis, label, unit, higher, groups, font)
-    figure.text(0.06, 0.018, "同机同轮配对。各架构取各机中位数的中位数，细线为配对样本范围。",
+    note = "同机同轮配对。各架构取各机中位数的中位数，细线为配对样本范围。"
+    if first.get("classic", {}).get("profile") == "tuic-v5":
+        note += " 锁定版 meow-rs 缺少 TUIC 客户端。"
+    figure.text(0.06, 0.018, note,
                 fontproperties=font, fontsize=9, color="#536175")
     figure.savefig(directory / f"{filename}.png", dpi=144)
     plt.close(figure)

@@ -60,8 +60,11 @@ TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, *TCP_UPLOADS)
 UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp", "classic-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
+    "dns-cached": "  enhanced-mode: normal\n",
     "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n",
 }
+RULE_WORKLOADS = {"rules-domain": "domain", "rules-cidr": "ipcidr"}
+RULE_TARGET = "benchmark-target.invalid"
 
 
 class TcpOrigin(socketserver.BaseRequestHandler):
@@ -137,7 +140,7 @@ def origin(server_type, handler, tls=None):
 
 
 @contextmanager
-def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5"):
+def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", host=LOOPBACK):
     with ExitStack() as stack:
         client = stack.enter_context(socket.create_connection(
             (LOOPBACK, proxy or target), timeout=TIMEOUT, source_address=source_address,
@@ -146,11 +149,11 @@ def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5"):
         stream = stack.enter_context(client.makefile("rb"))
         if proxy is not None:
             if inbound == "http-connect":
-                reply = http_connect(client, stream, LOOPBACK, target, "1.1", payload=b"")
+                reply = http_connect(client, stream, host, target, "1.1", payload=b"")
                 if not reply or reply[0].split()[1:2] != ["200"]:
                     raise OSError(f"HTTP CONNECT failed: {reply}")
             else:
-                reply = socks_request(client, stream, 1, LOOPBACK, target)
+                reply = socks_request(client, stream, 1, host, target)
                 if reply.get("header") != "05000001":
                     raise OSError(f"SOCKS5 CONNECT failed: {reply}")
         if tls:
@@ -268,13 +271,13 @@ def tcp_transfers(proxy, target, payload_size, requests, inbound="socks5"):
             "goodput_mbps": total * 8 / elapsed / 1e6, **timings}
 
 
-def tcp_connections(proxy, target, seconds, workers, tls=None):
+def tcp_connections(proxy, target, seconds, workers, tls=None, host=LOOPBACK):
     def connect(deadline):
         samples = []
         failures = 0
         while (started := time.monotonic()) < deadline:
             try:
-                with tcp_client(proxy, target, tls=tls) as (client, stream):
+                with tcp_client(proxy, target, tls=tls, host=host) as (client, stream):
                     client.sendall(b"E\x5a")
                     if stream.read(1) != b"\x5a":
                         raise OSError("invalid TCP connect+echo response")
@@ -515,6 +518,21 @@ def measure(process, work, upstream=None):
     }
 
 
+def rule_config(proxy, scenario, count):
+    if scenario == "rules-domain":
+        payload = [f"rule-{index}.invalid" for index in range(count - 1)] + [RULE_TARGET]
+    else:
+        payload = [f"10.{index // 256}.{index % 256}.1/32" for index in range(count - 1)] + [f"{LOOPBACK}/32"]
+    return json.dumps({
+        "mixed-port": proxy, "log-level": "silent", "allow-lan": False,
+        "hosts": {RULE_TARGET: LOOPBACK},
+        "rule-providers": {"bench": {
+            "type": "inline", "behavior": RULE_WORKLOADS[scenario], "payload": payload,
+        }},
+        "rules": ["RULE-SET,bench,DIRECT", "MATCH,REJECT"],
+    })
+
+
 def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False, tls=None):
     target = server.server_address[1]
     controller = None
@@ -544,6 +562,9 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
     elif scenario in DNS_SETTINGS:
         with dns_config(server, False, settings=DNS_SETTINGS[scenario]) as (config, proxy):
             service = running_process(binary, "log-level: silent\n" + config, proxy)
+    elif scenario in RULE_WORKLOADS:
+        proxy, = available_ports(1)
+        service = running_process(binary, rule_config(proxy, scenario, args.rule_count), proxy)
     else:
         ports = available_ports(2 if scenario == "tcp-active" else 1)
         proxy = ports[0]
@@ -599,13 +620,16 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         elif scenario in DNS_SETTINGS:
             port = proxy or target
             fake_ip = scenario == "dns-fake-ip"
-            warmup, _ = dns_load(port, args.warmup, args.dns_workers, "warmup", fake_ip)
+            cache_only = scenario == "dns-cached"
+            warmup, _ = dns_load(port, args.warmup, args.dns_workers, "warmup", fake_ip, cache_only=cache_only)
             if not warmup["completed"]:
                 raise RuntimeError(f"DNS warm-up received no valid replies: {warmup}")
 
             def dns_measurement():
                 before = server.queries
-                load, samples = dns_load(port, args.seconds, args.dns_workers, "sample", fake_ip)
+                load, samples = dns_load(
+                    port, args.seconds, args.dns_workers, "sample", fake_ip, cache_only=cache_only,
+                )
                 return load | {"rtt_ms": percentiles(samples), "upstream_queries": server.queries - before}
 
             result["load"] = measure(process, dns_measurement)
@@ -623,11 +647,12 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 ))
         else:
             workers = 1 if scenario == "tcp-connect" else args.connection_workers
-            warmup = tcp_connections(proxy, target, args.warmup, workers, tls)
+            host = RULE_TARGET if scenario == "rules-domain" else LOOPBACK
+            warmup = tcp_connections(proxy, target, args.warmup, workers, tls, host)
             if not warmup["completed"]:
                 raise RuntimeError(f"TCP connect warm-up received no valid replies: {warmup}")
             result["load"] = measure(
-                process, lambda: tcp_connections(proxy, target, seconds, workers, tls), upstream,
+                process, lambda: tcp_connections(proxy, target, seconds, workers, tls, host), upstream,
             )
         return result
 
@@ -789,7 +814,7 @@ def main():
     parser.add_argument("--scenario", action="append",
                         choices=(*TCP_STREAM_WORKLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
                                  "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse",
-                                 "vision-short", "classic-short"),
+                                 "vision-short", "classic-short", *RULE_WORKLOADS),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--tcp-inbound", choices=("socks5", "http-connect"), default="socks5",
@@ -798,6 +823,7 @@ def main():
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
+    parser.add_argument("--rule-count", type=int, default=10_000)
     parser.add_argument("--udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="target request rate (repeatable, default: 10000)")
     parser.add_argument("--udp-payload", type=int, default=1200,
@@ -836,6 +862,8 @@ def main():
               args.dns_workers, *args.udp_rate, *args.anytls_udp_rate)
     if min(counts) < 1 or not 8 <= args.udp_payload <= 65_497:
         parser.error("use positive counts and a UDP payload between 8 and 65497 bytes")
+    if not 1 <= args.rule_count <= 65_536:
+        parser.error("--rule-count must be between 1 and 65536")
     with tempfile.TemporaryDirectory(prefix="oxidepath-bench-") as temporary, ExitStack() as services:
         temporary = Path(temporary)
         candidate = args.candidate.resolve()
@@ -873,6 +901,7 @@ def main():
                 "tcp_streams": args.tcp_streams, "tcp_inbound": args.tcp_inbound,
                 "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
                 "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,
+                "rule_count": args.rule_count,
                 "active_connections": args.active_connections, "snapshot_interval_seconds": SNAPSHOT_INTERVAL,
                 "dns_timeout_seconds": QUERY_TIMEOUT, "dns_origin_ttl_seconds": CACHE_TTL,
                 "tcp_transfers": TCP_TRANSFERS,
@@ -897,7 +926,10 @@ def main():
         scenarios.extend((f"udp-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
-        scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
+        scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS
+                         if name != "dns-cached" or name in (args.scenario or ()))
+        scenarios.extend((name, name, None, TcpServer, TcpOrigin)
+                         for name in RULE_WORKLOADS if args.scenario and name in args.scenario)
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         fixture = None
         tls_contexts = None
@@ -942,7 +974,7 @@ def main():
                 ]
             elif args.suite == "classic":
                 report["classic"] = {"server": "mihomo", "profile": args.classic_profile}
-                if args.classic_profile == "trojan":
+                if args.classic_profile in bench_classic.TLS_PROFILES:
                     report["classic"]["tls_cert_verification"] = False
                 fixture = services.enter_context(bench_classic.classic_server(
                     reference, temporary, args.classic_profile,
@@ -959,7 +991,7 @@ def main():
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):
-                            if name == "direct" and scenario in {"dns-fake-ip", "tcp-active"}:
+                            if name == "direct" and scenario in {"dns-cached", "dns-fake-ip", "tcp-active", *RULE_WORKLOADS}:
                                 continue
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}

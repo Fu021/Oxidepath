@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules]
         default: full
 
 permissions:
@@ -230,6 +230,51 @@ jobs:
             python3 benchmarks/bench.py --suite direct --scenario tcp-4k "${shared[@]}" \
               --tcp-inbound "$inbound" \
               > "$RUNNER_TEMP/anytls-results/direct-tcp-4k-$inbound.json" || status=$?
+          done
+          exit "$status"
+      - name: Measure additional protocol baselines
+        if: env.PROFILE == 'additional'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --warmup 0.5 --keep-going --tcp-streams 4 --seconds 2
+          )
+          for profile in vmess-aead vless-tcp vless-tls snell-v3 tuic-v5; do
+            compare=(--meow "$RUNNER_TEMP/meow" --rounds 4)
+            if [[ "$profile" == tuic-v5 ]]; then
+              compare=(--rounds 6)
+            fi
+            python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+              "${shared[@]}" "${compare[@]}" --scenario classic-tcp \
+              > "$RUNNER_TEMP/anytls-results/$profile-classic-tcp.json" || status=$?
+            for rate in 1000 5000; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" "${compare[@]}" --scenario classic-udp --udp-rate "$rate" \
+                > "$RUNNER_TEMP/anytls-results/$profile-udp-$rate.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Measure DNS and rule-provider workloads
+        if: env.PROFILE == 'dns-rules'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going
+            --seconds 2 --connection-workers 4 --dns-workers 8
+          )
+          for scenario in dns-cached dns-fake-ip; do
+            python3 benchmarks/bench.py --suite direct "${shared[@]}" --scenario "$scenario" \
+              > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
+          done
+          for scenario in rules-domain rules-cidr; do
+            for rules in 1000 20000; do
+              python3 benchmarks/bench.py --suite direct "${shared[@]}" --scenario "$scenario" \
+                --rule-count "$rules" > "$RUNNER_TEMP/anytls-results/$scenario-$rules.json" || status=$?
+            done
           done
           exit "$status"
       - name: Save raw rounds and build revisions
