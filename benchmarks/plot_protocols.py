@@ -13,7 +13,7 @@ from plot import (
 )
 
 
-NAMES = (*BINARIES, "meow")
+NAMES = tuple(DISPLAY_SERIES)
 TITLES = {
     "hysteria2-tcp": "Hysteria2 持续下载",
     "hysteria2-udp": "Hysteria2 UDP 回显",
