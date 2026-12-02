@@ -63,9 +63,13 @@ class AnyTlsWire(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def wire_server(certificate, key):
+def wire_server(certificate, key, *, version=None, curve=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
+    if version is not None:
+        context.minimum_version = context.maximum_version = version
+    if curve is not None:
+        context.set_ecdh_curve(curve)
     with socketserver.ThreadingTCPServer((LOOPBACK, 0), AnyTlsWire) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
         server.daemon_threads = True

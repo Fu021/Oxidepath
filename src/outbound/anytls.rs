@@ -20,7 +20,7 @@ use crate::{
     tunnel::{Target, anytls, dial_endpoint, shadowtls, statistics::make_id, uot},
 };
 
-use super::{encode_socks_address, tls};
+use super::{encode_socks_address, tls, tls_fingerprint};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -34,6 +34,7 @@ pub(crate) struct AnyTlsOptions {
     skip_cert_verify: bool,
     name_cert_verify: String,
     fingerprint: String,
+    client_fingerprint: String,
     certificate: String,
     private_key: String,
     ech_opts: tls::EchOptions,
@@ -55,6 +56,7 @@ struct ShadowTlsOptions {
 
 enum Transport {
     Tls(tls::Client),
+    Fingerprint(tls_fingerprint::Client),
     Ech(Box<tls::EchClient>),
     ShadowTlsV1(tls::Client),
     ShadowTlsV2(tls::Client, Box<hmac::Key>),
@@ -164,6 +166,13 @@ impl Transport {
             &options.sni
         };
         let ech = options.ech_opts.parse(server)?;
+        let profile = tls_fingerprint::Profile::parse(&options.client_fingerprint)?;
+        if profile.is_some() && (version != 0 || ech.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "AnyTLS client fingerprints with ECH or ShadowTLS are not supported",
+            ));
+        }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         if version == 3 {
             return Ok(Self::ShadowTlsV3(shadowtls::v3::Client::new(
@@ -196,6 +205,14 @@ impl Transport {
                 .or_else(|| (version != 0).then_some(default_alpn.as_slice())),
         };
         if version == 0 {
+            if let Some(profile) = profile {
+                return Ok(Self::Fingerprint(tls_fingerprint::Client::new(
+                    server,
+                    directory,
+                    tls_options,
+                    profile,
+                )?));
+            }
             return match ech {
                 Some(source) => Ok(Self::Ech(Box::new(tls::EchClient::new(
                     server,
@@ -236,6 +253,9 @@ impl Transport {
             Self::Ech(client) => Ok(Either::Left(
                 client.connect(socket, config, resolver).await?,
             )),
+            Self::Fingerprint(client) => Ok(Either::Right(Either::Right(Either::Right(Box::new(
+                client.connect(socket).await?,
+            ))))),
             Self::ShadowTlsV1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();
                 Ok(Either::Left(Either::Left(socket)))
@@ -247,9 +267,9 @@ impl Transport {
                     handshake.into_stream(tls)?,
                 ))))
             }
-            Self::ShadowTlsV3(client) => Ok(Either::Right(Either::Right(Box::new(
+            Self::ShadowTlsV3(client) => Ok(Either::Right(Either::Right(Either::Left(Box::new(
                 client.connect(socket).await?,
-            )))),
+            ))))),
         }
     }
 }

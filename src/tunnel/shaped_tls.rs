@@ -1,0 +1,262 @@
+use std::{
+    future::poll_fn,
+    io::{self, Read, Write},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
+
+use rustls_shaped::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
+    client::{
+        Resumption,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{
+        WebPkiSupportedAlgorithms, aws_lc_rs::default_provider, verify_tls12_signature,
+        verify_tls13_signature,
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
+
+use crate::outbound::{CertificateCheck, ClientCredentials};
+
+pub(crate) fn client_config(
+    check: CertificateCheck,
+    credentials: Option<ClientCredentials>,
+) -> io::Result<ClientConfig> {
+    let provider = default_provider();
+    let verifier = Verifier {
+        check,
+        certificate_algorithms: tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms,
+        signatures: provider.signature_verification_algorithms,
+    };
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(invalid)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
+    let mut config = match credentials {
+        Some(credentials) => builder
+            .with_client_auth_cert(credentials.certificates, credentials.private_key)
+            .map_err(invalid)?,
+        None => builder.with_no_client_auth(),
+    };
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+pub(crate) struct Stream {
+    socket: TcpStream,
+    tls: ClientConnection,
+    shutdown: bool,
+}
+
+impl Stream {
+    pub(crate) async fn connect(
+        socket: TcpStream,
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    ) -> io::Result<Self> {
+        let tls = ClientConnection::new(config, name).map_err(invalid)?;
+        let mut stream = Self {
+            socket,
+            tls,
+            shutdown: false,
+        };
+        poll_fn(|context| {
+            while stream.tls.is_handshaking() {
+                ready!(stream.flush_tls(context))?;
+                if ready!(stream.read_tls(context))? == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+            }
+            stream.flush_tls(context)
+        })
+        .await?;
+        Ok(stream)
+    }
+
+    fn read_tls(&mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut socket = SocketIo {
+            socket: &mut self.socket,
+            context,
+        };
+        match self.tls.read_tls(&mut socket) {
+            Ok(length) => {
+                if let Err(error) = self.tls.process_new_packets() {
+                    let _ = self.flush_tls(context);
+                    return Poll::Ready(Err(invalid(error)));
+                }
+                Poll::Ready(Ok(length))
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn flush_tls(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut socket = SocketIo {
+            socket: &mut self.socket,
+            context,
+        };
+        while self.tls.wants_write() {
+            match self.tls.write_tls(&mut socket) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            match self.tls.reader().read(buffer.initialize_unfilled()) {
+                Ok(length) => {
+                    buffer.advance(length);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+            ready!(self.read_tls(context))?;
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(self.flush_tls(context))?;
+        let length = self.tls.writer().write(buffer)?;
+        match self.flush_tls(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(length)),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.flush_tls(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.shutdown {
+            self.tls.send_close_notify();
+            self.shutdown = true;
+        }
+        ready!(self.flush_tls(context))?;
+        Pin::new(&mut self.socket).poll_shutdown(context)
+    }
+}
+
+struct SocketIo<'socket, 'context, 'waker> {
+    socket: &'socket mut TcpStream,
+    context: &'context mut Context<'waker>,
+}
+
+impl Read for SocketIo<'_, '_, '_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut buffer = ReadBuf::new(bytes);
+        match Pin::new(&mut self.socket).poll_read(self.context, &mut buffer) {
+            Poll::Ready(result) => result.map(|()| buffer.filled().len()),
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl Write for SocketIo<'_, '_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match Pin::new(&mut self.socket).poll_write(self.context, bytes) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn write_vectored(&mut self, bytes: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match Pin::new(&mut self.socket).poll_write_vectored(self.context, bytes) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[derive(Debug)]
+struct Verifier {
+    check: CertificateCheck,
+    certificate_algorithms: tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms,
+    signatures: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.check
+            .verify(
+                end_entity,
+                intermediates,
+                name,
+                now,
+                self.certificate_algorithms,
+            )
+            .map_err(|error| Error::General(error.to_string()))?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, certificate, signature, &self.signatures)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, certificate, signature, &self.signatures)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_schemes()
+    }
+}
