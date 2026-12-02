@@ -59,7 +59,7 @@ pub(crate) struct VlessOptions {
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
     h2_opts: v2ray_h2::Options,
-    xhttp_opts: xhttp::Options,
+    xhttp_opts: Option<Box<xhttp::Options>>,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -139,7 +139,7 @@ impl Vless {
             "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
             "h2" => Transport::H2(v2ray_h2::Client::new(options.h2_opts)?),
             "xhttp" => Transport::Xhttp(xhttp::Client::new(
-                options.xhttp_opts,
+                *options.xhttp_opts.unwrap_or_default(),
                 xhttp_host,
                 options.alpn.as_deref(),
                 options.reality_opts.enabled(),

@@ -49,7 +49,9 @@ Oxidepath/
 │   │   ├── vless.rs             VLESS 请求、Vision 出站及 UDP 封装
 │   │   ├── vmess.rs             VMess 出站配置、传输选择和 UDP 会话
 │   │   ├── websocket.rs         WebSocket 与 HTTP Upgrade 出站传输
-│   │   └── xhttp.rs             VLESS XHTTP 请求、流式上传及分包上传
+│   │   ├── xhttp.rs             VLESS XHTTP 请求、流式上传及分包上传
+│   │   └── xhttp/
+│   │       └── layout.rs        XHTTP 会话、序号、数据及填充请求布局
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── anytls/

@@ -384,7 +384,9 @@ VLESS Reality 节点设置 `tls: true`、服务端要求的 `servername` 和 `cl
 
 XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host` 中填写服务端要求的路径和 Host。默认使用 HTTP/2，设置 `alpn: [http/1.1]` 切换到 HTTP/1.1。可使用明文、TLS 或 Reality。`xhttp-opts.mode` 可选 `stream-one`、`stream-up`、`packet-up`。默认 `auto` 在 Reality 下选择 `stream-one`，其余情况选择 `packet-up`。
 
-`xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。HTTP/3、分离下载端点、跨会话 HTTP 连接复用及高级填充和元数据布局仍待实现。
+`xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。可启用 `x-padding-obfs-mode`，用 `x-padding-placement` 将填充放在 `header`、`queryInHeader`、`query` 或 `cookie`，并设置对应的 `x-padding-key`、`x-padding-header` 和 `x-padding-method`。会话 ID 和上行序号可通过 `session-placement`、`seq-placement` 设置在路径、请求头、查询参数或 Cookie；分包上行数据可使用 `uplink-data-placement` 放在请求体、请求头或 Cookie。`session-table` 和 `session-length` 控制会话 ID 字符表和长度。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。
+
+HTTP/3、分离下载端点和跨会话 HTTP 连接复用仍待实现。
 
 ## 选择出站代理
 

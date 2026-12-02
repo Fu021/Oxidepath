@@ -1,3 +1,5 @@
+mod layout;
+
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -29,6 +31,7 @@ use tokio::{
 use tokio_util::either::Either;
 
 use super::{tls, v2ray_http::escape_path};
+use layout::{Fields, Layout, LayoutOptions};
 
 const BUFFER_SIZE: usize = 16 * 1024;
 
@@ -40,10 +43,11 @@ pub(super) struct Options {
     mode: String,
     headers: BTreeMap<String, String>,
     no_grpc_header: bool,
-    x_padding_bytes: RangeOption,
     uplink_http_method: String,
     sc_max_each_post_bytes: RangeOption,
     sc_min_posts_interval_ms: RangeOption,
+    #[serde(flatten)]
+    layout: LayoutOptions,
 }
 
 #[derive(Deserialize)]
@@ -96,13 +100,19 @@ struct Requests {
     method: Method,
     headers: HeaderMap,
     no_grpc_header: bool,
-    padding: Option<RangeInclusive<usize>>,
+    layout: Layout,
     http1: bool,
 }
 
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 type Response = Pin<Box<dyn Future<Output = io::Result<Incoming>> + Send>>;
 type Connection = Either<http1::SendRequest<RequestBody>, http2::SendRequest<RequestBody>>;
+
+enum RequestKind {
+    Download,
+    Stream(RequestBody),
+    Packet { sequence: u64, data: Bytes },
+}
 
 impl Client {
     pub fn new(
@@ -135,8 +145,14 @@ impl Client {
             options.host
         };
         let host = host.parse::<Authority>().map_err(io::Error::other)?;
-        let path = format!("/{}/", options.path.trim_matches('/'));
-        let path = escape_path(if path == "//" { "/" } else { &path });
+        let layout = Layout::new(options.layout)?;
+        let mut path = options.path;
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        if layout.uses_path() && !path.ends_with('/') {
+            path.push('/');
+        }
         let method = if options.uplink_http_method.is_empty() {
             Method::POST
         } else {
@@ -162,7 +178,7 @@ impl Client {
             method,
             headers,
             no_grpc_header: options.no_grpc_header,
-            padding: options.x_padding_bytes.parse(100..=1000),
+            layout,
             http1,
         });
         let max_post_bytes = positive_range(
@@ -204,7 +220,9 @@ impl Client {
         let (writer, input) = duplex(BUFFER_SIZE);
         let (response, upload) = match self.mode {
             Mode::StreamOne => {
-                let request = self.requests.make("", None, Some(stream_body(input)))?;
+                let request = self
+                    .requests
+                    .make("", RequestKind::Stream(stream_body(input)))?;
                 (send(&mut download, request, false).await?, None)
             }
             mode => {
@@ -215,14 +233,14 @@ impl Client {
                         Either::Left(_) => unreachable!(),
                     },
                 };
-                let session = format!("{:032x}", rand::random::<u128>());
-                let request = self.requests.make(&session, None, None)?;
+                let session = self.requests.layout.session_id()?;
+                let request = self.requests.make(&session, RequestKind::Download)?;
                 let response = send(&mut download, request, true).await?;
                 let upload = match mode {
                     Mode::StreamUp => {
-                        let request =
-                            self.requests
-                                .make(&session, None, Some(stream_body(input)))?;
+                        let request = self
+                            .requests
+                            .make(&session, RequestKind::Stream(stream_body(input)))?;
                         tokio::spawn(async move {
                             let body = send(&mut upload, request, false).await?.await?;
                             discard(body).await
@@ -252,18 +270,27 @@ impl Client {
 }
 
 impl Requests {
-    fn make(
-        &self,
-        session: &str,
-        sequence: Option<u64>,
-        body: Option<RequestBody>,
-    ) -> io::Result<Request<RequestBody>> {
-        let mut path = self.path.clone();
-        path.push_str(session);
-        if let Some(sequence) = sequence {
-            path.push('/');
-            path.push_str(&sequence.to_string());
-        }
+    fn make(&self, session: &str, kind: RequestKind) -> io::Result<Request<RequestBody>> {
+        let mut fields = Fields::new(self.path.clone(), self.headers.clone());
+        let (method, body, sequence) = match kind {
+            RequestKind::Download => (Method::GET, full_body(Bytes::new()), None),
+            RequestKind::Stream(body) => {
+                if !self.no_grpc_header {
+                    fields.headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/grpc"),
+                    );
+                }
+                (self.method.clone(), body, None)
+            }
+            RequestKind::Packet { sequence, data } => {
+                let data = self.layout.packet_body(data, &mut fields)?;
+                (self.method.clone(), full_body(data), Some(sequence))
+            }
+        };
+        let base = format!("https://{}{}", self.host, escape_path(&self.path));
+        self.layout.apply(&mut fields, &base, session, sequence)?;
+        let (path, mut headers) = fields.finish();
         let uri = if self.http1 {
             path.parse::<Uri>().map_err(io::Error::other)?
         } else {
@@ -274,44 +301,14 @@ impl Requests {
                 .build()
                 .map_err(io::Error::other)?
         };
-        let mut headers = self.headers.clone();
-        let padding = self
-            .padding
-            .clone()
-            .ok_or_else(|| invalid("invalid XHTTP padding"))?;
-        let length = rand::rng().random_range(padding);
-        if length > 64 * 1024 {
-            return Err(invalid("XHTTP padding is too large"));
-        }
-        let referer = format!(
-            "https://{}{}?x_padding={}",
-            self.host,
-            self.path,
-            "X".repeat(length)
-        );
-        headers.insert(
-            header::REFERER,
-            HeaderValue::from_str(&referer).map_err(io::Error::other)?,
-        );
         if self.http1 {
             headers.insert(
                 header::HOST,
                 HeaderValue::from_str(self.host.as_str()).map_err(io::Error::other)?,
             );
         }
-        let is_upload = body.is_some();
-        if is_upload && sequence.is_none() && !self.no_grpc_header {
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/grpc"),
-            );
-        }
-        let mut request = Request::new(body.unwrap_or_else(|| full_body(Bytes::new())));
-        *request.method_mut() = if is_upload {
-            self.method.clone()
-        } else {
-            Method::GET
-        };
+        let mut request = Request::new(body);
+        *request.method_mut() = method;
         *request.uri_mut() = uri;
         *request.headers_mut() = headers;
         Ok(request)
@@ -410,8 +407,13 @@ async fn packet_upload(
             }
         }
         sleep_until(deadline).await;
-        let body = full_body(Bytes::from(payload));
-        let request = requests.make(&session, Some(sequence), Some(body))?;
+        let request = requests.make(
+            &session,
+            RequestKind::Packet {
+                sequence,
+                data: Bytes::from(payload),
+            },
+        )?;
         discard(send(&mut upload, request, true).await?.await?).await?;
         sequence += 1;
     }

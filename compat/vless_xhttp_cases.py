@@ -100,6 +100,94 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
         }
         results[f"vless-xhttp-config-{name}"] = check_config(binary, json.dumps({"proxies": [node]}))
     results.update(exercise_http1_requests(binary, reference, running_service))
+    results.update(exercise_custom_layout(binary, reference, running_service, check_config, socks_address))
+    return results
+
+
+def exercise_custom_layout(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    layouts = (
+        ("headers", {
+            "session-placement": "header", "session-key": "X-Flow-ID",
+            "seq-placement": "header", "seq-key": "X-Order",
+            "uplink-data-placement": "header", "uplink-data-key": "X-Blob",
+            "uplink-chunk-size": "256", "x-padding-placement": "header",
+            "x-padding-header": "X-Pad", "x-padding-method": "repeat-x",
+            "session-table": "Base62", "session-length": "20",
+        }),
+        ("cookies", {
+            "session-placement": "cookie", "session-key": "flow_id",
+            "seq-placement": "cookie", "seq-key": "order",
+            "uplink-data-placement": "cookie", "uplink-data-key": "blob",
+            "uplink-chunk-size": "256", "x-padding-placement": "cookie",
+            "x-padding-key": "padding", "session-table": "uuid",
+        }),
+        ("query", {
+            "session-placement": "query", "session-key": "flow",
+            "seq-placement": "query", "seq-key": "order",
+            "x-padding-placement": "query", "x-padding-key": "padding",
+            "x-padding-method": "tokenish", "session-table": "hex",
+            "session-length": "20",
+        }),
+        ("query-in-header", {
+            "session-placement": "header", "seq-placement": "query",
+            "x-padding-placement": "queryInHeader", "x-padding-header": "X-Pad",
+            "x-padding-key": "padding",
+        }),
+    )
+    with (
+        cover_site() as (_, authority, certificate, key), stream_origin() as origin,
+        stream_origin() as ready, udp_socket(timeout=TIMEOUT) as echo,
+    ):
+        server_port, proxy_port = available_ports(2, udp=True)
+        node = {
+            "type": "vless", "server": LOOPBACK, "port": server_port, "uuid": UUID,
+            "network": "xhttp", "udp": True, "name": "Relay", "servername": COVER_NAME, "tls": True,
+        }
+        client = {"mixed-port": proxy_port, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
+        for label, layout in layouts:
+            options = {
+                "mode": "packet-up", "path": PATH, "host": COVER_NAME,
+                "x-padding-bytes": "64", "x-padding-obfs-mode": True,
+                "sc-max-each-post-bytes": "1024", "sc-min-posts-interval-ms": "1",
+                "uplink-http-method": "PUT",
+            } | layout
+            listener = {
+                "name": "Server", "type": "vless", "listen": LOOPBACK, "port": server_port,
+                "users": [{"uuid": UUID}], "certificate": certificate.read_text(),
+                "private-key": key.read_text(), "xhttp-config": options,
+            }
+            server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+            with running_service(reference, json.dumps(server), server_port):
+                for http in ("h2", "http/1.1"):
+                    config = client | {"proxies": [node | {"alpn": [http], "xhttp-opts": options}]}
+                    prefix = f"vless-xhttp-layout-{label}-{http}"
+                    with running_service(binary, json.dumps(config), proxy_port, environment={
+                        "SSL_CERT_FILE": str(authority),
+                    }):
+                        wait_for_stream(proxy_port, ready)
+                        results[f"{prefix}-tcp"] = stream_probe(
+                            proxy_port, TARGET, origin, b"xhttp custom layout" * 256,
+                        )
+                        with udp_socket() as sender:
+                            target = socks_address(*echo.getsockname())
+                            try:
+                                round_trip(sender, proxy_port, echo, target, target)
+                            except (AssertionError, OSError) as error:
+                                raise AssertionError(f"{prefix}-udp failed") from error
+                        results[f"{prefix}-udp"] = True
+    node = {"type": "vless", "name": "Relay", "server": LOOPBACK, "port": 443,
+            "uuid": UUID, "network": "xhttp"}
+    for label, options in (
+        ("small-table", {"session-table": "ab", "session-length": "5"}),
+        ("invalid-length", {"session-table": "hex", "session-length": "bad"}),
+        ("invalid-utf8-table", {"session-table": "中文", "session-length": "20"}),
+        ("valid-table", {"session-table": "hex", "session-length": "20"}),
+        ("ignored-length", {"session-table": "uuid", "session-length": "bad"}),
+    ):
+        results[f"vless-xhttp-layout-config-{label}"] = check_config(
+            binary, json.dumps({"proxies": [node | {"xhttp-opts": options}]}),
+        )
     return results
 
 
