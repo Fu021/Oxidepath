@@ -5,6 +5,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from socketserver import StreamRequestHandler
 
@@ -49,14 +50,9 @@ def keypair():
     return tuple(base64.urlsafe_b64encode(encoded[-32:]).rstrip(b"=").decode() for encoded in (private, public))
 
 
-def exercise_vless_reality(binary, reference, running_service, check_config, socks_address):
-    results = {}
-    private, public = keypair()
-    _, foreign = keypair()
-    with (
-        tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
-        stream_origin() as ready, udp_socket(timeout=TIMEOUT) as receiver, forward_relay(Cover) as cover,
-    ):
+@contextmanager
+def cover_site():
+    with tempfile.TemporaryDirectory() as temporary, forward_relay(Cover) as cover:
         directory = Path(temporary)
         authority = certificate_authority(directory)
         certificate, key = issue_certificate(
@@ -67,7 +63,18 @@ def exercise_vless_reality(binary, reference, running_service, check_config, soc
         cover.tls.minimum_version = ssl.TLSVersion.TLSv1_3
         cover.tls.load_cert_chain(certificate, key)
         cover.tls.set_alpn_protocols(["h2", "http/1.1"])
-        trust = {"SSL_CERT_FILE": str(authority[0])}
+        yield cover, authority[0], certificate, key
+
+
+def exercise_vless_reality(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    private, public = keypair()
+    _, foreign = keypair()
+    with (
+        cover_site() as (cover, authority, certificate, key), stream_origin() as origin,
+        stream_origin() as ready, udp_socket(timeout=TIMEOUT) as receiver,
+    ):
+        trust = {"SSL_CERT_FILE": str(authority)}
         address = socks_address(*receiver.getsockname())
         for name, network, flow in (
             ("tcp", "tcp", ""), ("vision", "tcp", FLOW), ("grpc", "grpc", ""),
@@ -125,7 +132,7 @@ def exercise_vless_reality(binary, reference, running_service, check_config, soc
                             with tls_origin(certificate, key) as inner:
                                 for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                                     results[f"{prefix}-inner-{version.name}"] = inner_tls_round_trip(
-                                        proxy, inner, authority[0], version,
+                                        proxy, inner, authority, version,
                                     )
             if name == "tcp":
                 for label, hybrid in (("standard", False), ("hybrid", True)):
@@ -165,4 +172,88 @@ def exercise_vless_reality(binary, reference, running_service, check_config, soc
                     results[f"vless-reality-config-{label}"] = check_config(
                         binary, json.dumps({"proxies": [node | options]}),
                     )
+    return results
+
+
+def exercise_vmess_trojan_reality(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    private, public = keypair()
+    reality = {"public-key": public, "short-id": SHORT_ID}
+    with (
+        cover_site() as (cover, authority, _, _), stream_origin() as target, stream_origin() as ready,
+        udp_socket(timeout=TIMEOUT) as receiver,
+    ):
+        trust = {"SSL_CERT_FILE": str(authority)}
+        address = socks_address(*receiver.getsockname())
+        server_reality = {
+            "dest": f"{LOOPBACK}:{cover.server_address[1]}", "private-key": private,
+            "short-id": [SHORT_ID], "server-names": [COVER_NAME],
+        }
+        password = "oxidepath-trojan-reality"
+        for protocol, credentials, settings in (
+            ("vmess", {"uuid": UUID}, {
+                "tls": True, "servername": COVER_NAME, "alterId": 0, "cipher": "aes-128-gcm",
+            }),
+            ("trojan", {"password": password}, {"sni": COVER_NAME}),
+        ):
+            upstream, proxy = available_ports(2, udp=True)
+            base = {
+                "name": "Relay", "type": protocol, "server": LOOPBACK, "port": upstream, "udp": True,
+                "client-fingerprint": "chrome", "reality-opts": reality,
+            } | credentials | settings
+            for label, variant in (
+                ("invalid-public-key", {"reality-opts": reality | {"public-key": "invalid!"}}),
+                ("invalid-short-id", {"reality-opts": reality | {"short-id": "gg"}}),
+                ("empty-short-id", {"reality-opts": reality | {"short-id": ""}}),
+            ):
+                results[f"{protocol}-reality-config-{label}"] = check_config(
+                    binary, json.dumps({"proxies": [base | variant]}),
+                )
+            if protocol == "vmess":
+                results["vmess-reality-config-without-tls"] = check_config(
+                    binary, json.dumps({"proxies": [base | {"tls": False}]}),
+                )
+            for network in ("tcp", "grpc"):
+                listener = {
+                    "name": "Server", "type": protocol, "listen": LOOPBACK, "port": upstream,
+                    "users": [{"username": "fixture"} | credentials], "reality-config": server_reality,
+                }
+                node = base | {"network": network}
+                if network == "grpc":
+                    listener["grpc-service-name"] = "Tunnel"
+                    node["grpc-opts"] = {"grpc-service-name": "Tunnel"}
+                server = {
+                    "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                }
+                client = {
+                    "mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
+                variants = [
+                    ("chrome", {}),
+                    ("wrong-short-id", {"reality-opts": reality | {"short-id": "bad0"}}),
+                ]
+                if network == "grpc":
+                    variants.append(("hybrid", {
+                        "reality-opts": reality | {"support-x25519mlkem768": True},
+                    }))
+                else:
+                    variants.extend([
+                        ("firefox", {"client-fingerprint": "firefox"}),
+                        ("missing-fingerprint", {"client-fingerprint": ""}),
+                    ])
+                with running_service(reference, json.dumps(server), upstream):
+                    for label, options in variants:
+                        prefix = f"{protocol}-reality-{network}-{label}"
+                        config = client | {"proxies": [node | options]}
+                        with running_service(binary, json.dumps(config), proxy, environment=trust):
+                            wait_for_stream(proxy, ready)
+                            if label in ("wrong-short-id", "missing-fingerprint"):
+                                results[f"{prefix}-rejected"] = rejected(proxy, TARGET, target)
+                                continue
+                            results[f"{prefix}-tcp"] = stream_probe(
+                                proxy, TARGET, target, b"reality-client" * 2048,
+                            )
+                            with udp_socket(timeout=TIMEOUT) as sender:
+                                round_trip(sender, proxy, receiver, address, address)
+                            results[f"{prefix}-udp"] = True
     return results

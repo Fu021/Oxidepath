@@ -58,6 +58,7 @@ from tuic_uot_cases import exercise_tuic_uot
 from proxy_provider_cases import (
     exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
 )
+from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from reload_cases import exercise_reload
 from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
@@ -78,7 +79,6 @@ from vless_addons_inbound_cases import exercise_vless_addons_inbound
 from vless_grpc_cases import exercise_vless_grpc
 from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
-from vless_reality_cases import exercise_vless_reality
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_vision_cases import exercise_vless_vision
 from vless_websocket_cases import exercise_vless_websocket
@@ -646,6 +646,9 @@ def exercise(binary, mrs, reference):
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_vless_reality(
+        binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_vmess_trojan_reality(
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))

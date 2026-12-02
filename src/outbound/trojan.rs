@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    encode_socks_address, grpc,
+    encode_socks_address, grpc, reality,
     tls::{self, Stream},
     websocket,
 };
@@ -51,6 +51,7 @@ pub(crate) struct TrojanOptions {
     skip_cert_verify: bool,
     name_cert_verify: String,
     fingerprint: String,
+    client_fingerprint: String,
     certificate: String,
     private_key: String,
     alpn: Option<Vec<String>>,
@@ -58,6 +59,7 @@ pub(crate) struct TrojanOptions {
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
     ech_opts: tls::EchOptions,
+    reality_opts: reality::Options,
     udp: bool,
 }
 
@@ -138,6 +140,12 @@ impl Trojan {
             directory,
             tls_options,
             options.ech_opts.parse(server_name)?,
+            options.reality_opts.client(
+                server_name,
+                &options.client_fingerprint,
+                true,
+                &options.network,
+            )?,
         )?;
         Ok(Self {
             id: make_id(),

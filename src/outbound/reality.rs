@@ -48,14 +48,33 @@ pub(super) struct Options {
     support_x25519mlkem768: bool,
 }
 
-pub(super) struct Config {
+struct Config {
     public_key: [u8; 32],
     short_id: [u8; 8],
     hybrid: bool,
 }
 
 impl Options {
-    pub fn parse(&self) -> io::Result<Option<Config>> {
+    pub fn client(
+        &self,
+        name: &str,
+        fingerprint: &str,
+        tls: bool,
+        network: &str,
+    ) -> io::Result<Option<Client>> {
+        let Some(config) = self.parse()? else {
+            return Ok(None);
+        };
+        if !tls {
+            return Err(invalid("REALITY requires TLS"));
+        }
+        if network == "ws" {
+            return Ok(None);
+        }
+        Client::new(name, config, fingerprint).map(Some)
+    }
+
+    fn parse(&self) -> io::Result<Option<Config>> {
         if self.public_key.is_empty() {
             return Ok(None);
         }
@@ -94,7 +113,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub fn new(name: &str, config: Config, fingerprint: &str) -> io::Result<Self> {
+    fn new(name: &str, config: Config, fingerprint: &str) -> io::Result<Self> {
         Ok(Self {
             config,
             name: ServerName::try_from(name.to_owned()).map_err(invalid)?,

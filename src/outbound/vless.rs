@@ -147,20 +147,15 @@ impl Vless {
             &options.servername
         };
         let ech = options.ech_opts.parse(server_name)?;
-        let reality = options.reality_opts.parse()?;
-        if reality.is_some() && !options.tls {
-            return Err(invalid("REALITY requires TLS"));
-        }
+        let reality = options.reality_opts.client(
+            server_name,
+            &options.client_fingerprint,
+            options.tls,
+            &options.network,
+        )?;
         let tls = options
             .tls
             .then(|| {
-                if let Some(config) = reality
-                    && !matches!(transport, Transport::WebSocket(_))
-                {
-                    return Ok(tls::TransportClient::Reality(Box::new(
-                        reality::Client::new(server_name, config, &options.client_fingerprint)?,
-                    )));
-                }
                 tls::TransportClient::new(
                     server_name,
                     directory,
@@ -176,6 +171,7 @@ impl Vless {
                             .or(options.alpn.as_deref()),
                     },
                     ech,
+                    reality,
                 )
             })
             .transpose()?;

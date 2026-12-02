@@ -192,9 +192,11 @@ Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验�
 
 设置 `network: ws` 可使用 TLS WebSocket，`ws-opts.path` 和 `ws-opts.headers` 需与上游配置一致。路径可追加 `?ed=1024` 启用 WebSocket early data。`ws-opts.v2ray-http-upgrade: true` 切换到 HTTP Upgrade，可搭配 `ws-opts.v2ray-http-upgrade-fast-open: true`。
 
-设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。Reality、TLS 客户端指纹以及 gRPC 连接池和保活选项待实现。
+设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。gRPC 连接池和保活选项仍待实现。
 
 上游支持 ECH 时可设置 `ech-opts.enable: true`，适用于 TCP/TLS、WebSocket 和 gRPC。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略时客户端查询 `sni` 对应的 DNS HTTPS 记录，也可通过 `ech-opts.query-server-name` 覆盖查询名。
+
+Trojan 的 TCP 和 gRPC 节点可使用 Reality。SNI 通过 `sni` 设置，其余 Reality 选项与下文 VLESS 出站相同。
 
 ## 配置 Shadowsocks 出站
 
@@ -341,6 +343,8 @@ rules:
 VMess 默认使用 TCP，也可通过 `network: ws` 或 `network: grpc` 指定传输。WebSocket 路径与请求头通过 `ws-opts` 设置，gRPC 服务名通过 `grpc-opts.grpc-service-name` 设置。`udp: true` 默认将一个会话绑定到首个目标。设置 `packet-encoding: xudp` 或 `packet-encoding: packetaddr` 可在同一会话内转发多个目标。
 
 VMess 和 VLESS 复用下节的 WebSocket early data、HTTP 和 HTTP Upgrade 设置。VMess 的 gRPC 可使用明文 HTTP/2，或通过 `tls: true` 启用 TLS。
+
+VMess 的 TCP 和 gRPC 节点可使用 Reality。使用下文 VLESS 出站的 `tls`、`servername`、`client-fingerprint` 和 `reality-opts` 设置。
 
 ## 配置 VLESS 出站
 

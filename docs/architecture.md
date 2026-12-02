@@ -133,6 +133,7 @@ Oxidepath/
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
+│   ├── reality_cases.py        Trojan、VMess 和 VLESS 的 Reality 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
 │   ├── tuic_uot_cases.py       TUIC v5 UDP over Stream v1/v2 差分
 │   ├── v2ray_ech_cases.py      VMess 与 VLESS 出站 ECH、传输和 Vision 差分
@@ -143,7 +144,6 @@ Oxidepath/
 │   ├── vless_grpc_cases.py     VLESS gRPC 入站与出站双向互通差分
 │   ├── vless_inbound_cases.py  VLESS TCP/TLS 入站与固定版客户端互通
 │   ├── vless_mtls_inbound_cases.py VLESS 客户端证书与 TLS 版本差分
-│   ├── vless_reality_cases.py  VLESS Reality 的握手、TCP、Vision 和 gRPC 差分
 │   ├── vless_udp_inbound_cases.py VLESS UDP 入站、多目标和 WSS 互通
 │   ├── vless_vision_cases.py   VLESS Vision TCP、TLS 直通和 XUDP 差分
 │   ├── vless_websocket_cases.py VLESS WebSocket、WSS 和 HTTP Upgrade 出站差分

@@ -13,7 +13,7 @@
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`、ECH 内联或 DNS HTTPS 记录、Chrome 和 Firefox 指纹与 ECH 的转发、ShadowTLS v1–v3 的 TCP 和 UDP 转发、ShadowTLS v2/v3 与 Chrome 和 Firefox 指纹组合、v3 的握手重试线缆和连接结果、控制器列表 | `android`、`360`、旧版 Chrome 变体、`randomized`、v3 握手重试的更多指纹和线缆细节、ECH 外层扩展排列和完整线缆差分、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | `up`/`down`、QUIC 调优选项、Realm 及更多重连和丢包边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
-| VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，ECH 内联配置和 DNS HTTPS 记录，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | gRPC 连接复用、其他传输及 TLS 扩展 |
+| VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，ECH 内联配置和 DNS HTTPS 记录，TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、gRPC 连接复用、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，控制器列表 | ShadowTLS、Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
@@ -22,7 +22,7 @@
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC 连接生命周期和异常帧边界、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
-| Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality、TLS 客户端指纹及其与 ECH 的组合、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
+| Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | 普通 TLS 客户端指纹及其与 ECH 的组合、Reality 的更多指纹边界、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
 | VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP 和 gRPC，外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、TCP/Vision/gRPC 的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
@@ -67,6 +67,8 @@ VLESS Reality 出站用例连接固定版服务端，覆盖 TCP、Vision 和 gRP
 VMess 和 VLESS ECH 用例检查外层 ClientHello 的公开名称、加密扩展及各传输的 ALPN。TCP、WebSocket、HTTP Upgrade（含 Fast Open）、gRPC 和 VLESS Vision 与固定版服务端比较 TCP、UDP 转发及错误密钥拒绝。HTTP 和原生 HTTP/2 的 ECH 用例比较握手报文。用例还覆盖默认和自定义 DNS HTTPS 查询名称、明文节点配置及 Vision 内层 TLS 1.2 和 1.3 的直通行为。
 
 临时 ECH 终结中继的端到端观测中，VMess 的 HTTP 和原生 HTTP/2 以及 VLESS 的 HTTP 均通过 TCP 和 UDP 转发。VLESS 原生 HTTP/2 的 TCP 也通过。UDP 在单流 HTTP/2 夹具上仍有差异。明文复测时，固定版为同一次 UDP 请求打开流 1 和流 3，夹具超时。Oxidepath 使用流 1 完成回显。多流上游的行为仍待验证。
+
+VMess 和 Trojan Reality 用例在 TCP 和 gRPC 上比较跨帧 TCP 载荷与 UDP 回包，覆盖 Chrome、Firefox 和 gRPC 上的混合密钥交换配置，并核对缺少 `client-fingerprint`、错误 Short ID 及畸形公钥的处理。
 
 Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
 

@@ -98,7 +98,11 @@ impl TransportClient {
         directory: &Path,
         options: Options<'_>,
         ech: Option<EchSource>,
+        reality: Option<reality::Client>,
     ) -> io::Result<Self> {
+        if let Some(client) = reality {
+            return Ok(Self::Reality(Box::new(client)));
+        }
         match ech {
             Some(source) => Ok(Self::Ech(Box::new(EchClient::new(
                 server, directory, options, source,
