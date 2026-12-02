@@ -156,17 +156,22 @@ def exercise_anytls_fingerprints(binary, reference, running_service, check_confi
                     with socket.create_server((LOOPBACK, 0)) as wire:
                         wire.settimeout(TIMEOUT)
                         wire_node = node | {"port": wire.getsockname()[1], "alpn": ["custom-alpn"]}
-                        wire_config = configuration | {"proxies": [wire_node], "rules": ["MATCH,Relay"]}
-                        with (
-                            running_service(binary, json.dumps(wire_config), proxy),
-                            socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client,
-                            client.makefile("rb") as stream,
-                        ):
-                            client.sendall(b"\x05\x01\x00")
-                            if stream.read(2) != b"\x05\x00":
-                                raise ValueError("SOCKS5 did not accept no authentication")
-                            client.sendall(b"\x05\x01\x00" + socks_address(LOOPBACK, 443))
-                            results[f"{prefix}-hello"] = observe_hello(wire)
+                        wire_config = configuration | {
+                            "proxies": [wire_node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                        }
+                        with running_service(binary, json.dumps(wire_config), proxy):
+                            wait_for_stream(proxy, ready)
+                            with (
+                                socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client,
+                                client.makefile("rb") as stream,
+                            ):
+                                client.sendall(b"\x05\x01\x00")
+                                if stream.read(2) != b"\x05\x00":
+                                    raise ValueError("SOCKS5 did not accept no authentication")
+                                client.sendall(
+                                    b"\x05\x01\x00" + socks_address(LOOPBACK, 443) + b"fingerprint",
+                                )
+                                results[f"{prefix}-hello"] = observe_hello(wire)
                 with running_service(binary, json.dumps(configuration), proxy, environment=environment):
                     wait_for_stream(proxy, ready)
                     results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET_NAME, origin, b"fingerprint")
