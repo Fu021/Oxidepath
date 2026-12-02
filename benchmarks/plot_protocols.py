@@ -56,7 +56,7 @@ TCP = (
 UPLOAD = (("上传吞吐", *TCP[0][1:]), *TCP[1:])
 ANYTLS_ECHO = (
     ("下载后短流建连", "echo_connect_ms", "毫秒", 1, False),
-    ("建连至第三次回显", "echo_third_reply_ms", "毫秒", 1, False),
+    ("建连加前三次回显", "echo_third_reply_ms", "毫秒", 1, False),
 )
 ECHO = (("回显吞吐", "goodput_mbps", "Mbit/s", 1, True), TCP[2], TCP[4], TCP[5])
 UDP = (

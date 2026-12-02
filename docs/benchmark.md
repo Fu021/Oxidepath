@@ -8,7 +8,7 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。64 流 ARM64 吞吐比原版低约 **17%**，CPU/GiB 高约 **43%**。收尾候选在四台把下载后建连至第三次回显缩短 **31%–49%**，P99 仍高；慢样本集中在前 12 次回显。[上传](../benchmarks/results/actions-46915763807/) · [回环诊断](../benchmarks/results/actions-46932641541/) · [64 流收尾试验](../benchmarks/results/actions-46934238893/) |
+| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。64 流收尾改动在两批将下载后的建连加前三次回显耗时缩短 **31%–53%**。短回显 P99 仍高，首批 32 轮中有 30 轮的 P99 样本位于前 12 次回显。ARM64 64 流吞吐比原版低约 **17%**，CPU/GiB 高约 **45%**。[上传](../benchmarks/results/actions-46915763807/) · [回环诊断](../benchmarks/results/actions-46932641541/) · [64 流收尾试验](../benchmarks/results/actions-46934238893/) · [多流复测](../benchmarks/results/actions-46934240497/) |
 | VLESS Vision | 32 KiB 下载缓冲让普通 TCP 目标吞吐比 main 快 **19.6% / 29.3%**。ARM64 仍比原版慢约 **8.4%**，内层 TLS 1.3 CPU/GiB 仍高于原版。[缓冲试验](../benchmarks/results/actions-46919354625/) · [直通补测](../benchmarks/results/actions-46914457719/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
 | Hysteria2 | 32 KiB 下载缓冲让四流比原版快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。CPU/GiB 比两者都低。UDP 头缓存未取得稳定收益。[基准](../benchmarks/results/actions-46913035979/) · [UDP 试验](../benchmarks/results/actions-46919354625/) · [首次中断](../benchmarks/results/actions-46911649989/) |
