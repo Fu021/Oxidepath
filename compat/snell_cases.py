@@ -5,7 +5,7 @@ import time
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
-from udp_cases import START_TIMEOUT, round_trip, udp_socket
+from udp_cases import START_TIMEOUT, round_trip, udp_socket, wait_for_udp
 
 
 PSK = "oxidepath-snell-fixture-key"
@@ -87,8 +87,8 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
             with (
                 running_service(reference, json.dumps(server), upstream) as upstream_state,
                 running_service(binary, encoded, proxy),
-                udp_socket(timeout=START_TIMEOUT) as sender,
-                udp_socket(timeout=START_TIMEOUT) as first,
+                udp_socket() as sender,
+                udp_socket() as first,
                 udp_socket("::1", timeout=START_TIMEOUT) as second,
             ):
                 wait_for_stream(proxy, ready)
@@ -119,7 +119,9 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
                     results[f"{prefix}-reuse"] = all(echoed) and len(ports) == 2 and ports[0] == ports[1]
                 if udp:
                     address = socks_address(*first.getsockname())
-                    round_trip(sender, proxy, first, address, address)
+                    wait_for_udp(sender, proxy, first, address)
+                    sender.settimeout(START_TIMEOUT)
+                    first.settimeout(START_TIMEOUT)
                     second_address = socks_address(*second.getsockname()[:2])
                     peer = round_trip(sender, proxy, second, second_address, second_address, b"u" * 4096)
                     results[f"{prefix}-udp-ipv6"] = peer[0] == "::1"
