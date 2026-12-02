@@ -200,8 +200,8 @@ impl Transport {
             }
             Self::ShadowTlsV2(client, key) => {
                 let handshake = shadowtls::V2Handshake::new(socket, key);
-                let (handshake, _) = client.connect_stream(handshake).await?.into_inner();
-                Ok(Either::Right(Box::new(handshake.into_stream())))
+                let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
+                Ok(Either::Right(Box::new(handshake.into_stream(tls)?)))
             }
         }
     }

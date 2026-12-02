@@ -43,6 +43,8 @@ def handshake_origin(certificate, key, version):
     context.minimum_version = version
     context.maximum_version = version
     context.set_alpn_protocols(["h2", "http/1.1"])
+    if version == ssl.TLSVersion.TLSv1_3:
+        context.num_tickets = 0
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):

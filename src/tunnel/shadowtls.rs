@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Cursor},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -10,6 +10,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
+use tokio_rustls::rustls::{ClientConnection, ProtocolVersion};
 use tokio_util::{
     bytes::{Buf, BufMut, Bytes, BytesMut},
     codec::{Decoder, Encoder, Framed},
@@ -21,26 +22,39 @@ const MAX_PAYLOAD: usize = 16_384;
 const PROOF_LEN: usize = 8;
 
 pub(crate) struct V2Handshake {
-    socket: TcpStream,
+    framed: Framed<TcpStream, HandshakeRecords>,
+    received: Bytes,
     transcript: hmac::Context,
 }
 
 impl V2Handshake {
     pub fn new(socket: TcpStream, key: &hmac::Key) -> Self {
         Self {
-            socket,
+            framed: Framed::new(socket, HandshakeRecords),
+            received: Bytes::new(),
             transcript: hmac::Context::with_key(key),
         }
     }
 
-    pub fn into_stream(self) -> V2Stream {
+    pub fn into_stream(self, tls: ClientConnection) -> io::Result<V2Stream> {
+        if !self.received.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ShadowTLS v2 handshake ended within a TLS record",
+            ));
+        }
         let proof = self.transcript.sign().as_ref()[..PROOF_LEN]
             .try_into()
             .unwrap();
-        V2Stream {
-            framed: Framed::new(self.socket, Records { proof: Some(proof) }),
+        let outer_tls =
+            (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3)).then(|| Box::new(tls));
+        Ok(V2Stream {
+            framed: self.framed.map_codec(|_| Records {
+                proof: Some(proof),
+                outer_tls,
+            }),
             received: Bytes::new(),
-        }
+        })
     }
 }
 
@@ -51,9 +65,19 @@ impl AsyncRead for V2Handshake {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let handshake = self.get_mut();
-        let start = output.filled().len();
-        ready!(Pin::new(&mut handshake.socket).poll_read(context, output))?;
-        handshake.transcript.update(&output.filled()[start..]);
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if handshake.received.is_empty() {
+            let Some(record) = ready!(Pin::new(&mut handshake.framed).poll_next(context)) else {
+                return Poll::Ready(Ok(()));
+            };
+            handshake.received = record?;
+        }
+        let length = output.remaining().min(handshake.received.len());
+        let data = handshake.received.split_to(length);
+        handshake.transcript.update(&data);
+        output.put_slice(&data);
         Poll::Ready(Ok(()))
     }
 }
@@ -64,15 +88,26 @@ impl AsyncWrite for V2Handshake {
         context: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write(context, input)
+        Pin::new(self.get_mut().framed.get_mut()).poll_write(context, input)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_flush(context)
+        Pin::new(self.get_mut().framed.get_mut()).poll_flush(context)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_shutdown(context)
+        Pin::new(self.get_mut().framed.get_mut()).poll_shutdown(context)
+    }
+}
+
+struct HandshakeRecords;
+
+impl Decoder for HandshakeRecords {
+    type Item = Bytes;
+    type Error = io::Error;
+
+    fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<Bytes>> {
+        Ok(take_record(buffer))
     }
 }
 
@@ -135,6 +170,7 @@ impl AsyncWrite for V2Stream {
 
 struct Records {
     proof: Option<[u8; PROOF_LEN]>,
+    outer_tls: Option<Box<ClientConnection>>,
 }
 
 impl Decoder for Records {
@@ -142,22 +178,45 @@ impl Decoder for Records {
     type Error = io::Error;
 
     fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<Bytes>> {
-        if buffer.len() < RECORD_HEADER {
-            return Ok(None);
+        while let Some(mut record) = take_record(buffer) {
+            if record[0] != APPLICATION_DATA {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected ShadowTLS v2 record type",
+                ));
+            }
+            if let Some(tls) = self.outer_tls.as_mut()
+                && consume_outer_record(tls, &record)
+            {
+                continue;
+            }
+            self.outer_tls = None;
+            record.advance(RECORD_HEADER);
+            return Ok(Some(record));
         }
-        if buffer[0] != APPLICATION_DATA {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected ShadowTLS v2 record type",
-            ));
-        }
-        let length = usize::from(u16::from_be_bytes([buffer[3], buffer[4]]));
-        if buffer.len() < RECORD_HEADER + length {
-            return Ok(None);
-        }
-        buffer.advance(RECORD_HEADER);
-        Ok(Some(buffer.split_to(length).freeze()))
+        Ok(None)
     }
+}
+
+fn consume_outer_record(tls: &mut ClientConnection, record: &[u8]) -> bool {
+    let mut input = Cursor::new(record);
+    while input.position() < record.len() as u64 {
+        if !matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
+            || !tls
+                .process_new_packets()
+                .is_ok_and(|state| state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn take_record(buffer: &mut BytesMut) -> Option<Bytes> {
+    let header = buffer.get(..RECORD_HEADER)?;
+    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    (buffer.len() >= RECORD_HEADER + length)
+        .then(|| buffer.split_to(RECORD_HEADER + length).freeze())
 }
 
 impl Encoder<&[u8]> for Records {
