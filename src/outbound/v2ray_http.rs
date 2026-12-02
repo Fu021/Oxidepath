@@ -111,7 +111,7 @@ impl Client {
     }
 }
 
-fn escape_path(path: &str) -> String {
+pub(super) fn escape_path(path: &str) -> String {
     if path.is_empty() {
         return "/".into();
     }

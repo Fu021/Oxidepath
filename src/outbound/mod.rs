@@ -11,6 +11,7 @@ mod socks5;
 mod tls;
 mod trojan;
 mod tuic;
+mod v2ray_h2;
 mod v2ray_http;
 mod vless;
 mod vmess;
@@ -30,11 +31,9 @@ use tokio_util::either::Either;
 
 type V2rayTransport = Either<
     tls::Stream,
-    Either<
-        Box<websocket::Transport>,
-        Either<Box<crate::tunnel::grpc::Stream>, Box<v2ray_http::Stream>>,
-    >,
+    Either<Box<websocket::Transport>, Either<Box<crate::tunnel::grpc::Stream>, V2rayHttpTransport>>,
 >;
+type V2rayHttpTransport = Either<Box<v2ray_http::Stream>, Box<v2ray_h2::Stream>>;
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};

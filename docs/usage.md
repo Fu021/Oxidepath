@@ -323,9 +323,11 @@ WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.header
 
 HTTP 节点使用 `network: http`。`http-opts.method` 默认是 `GET`，`http-opts.path` 默认是 `/`。可提供路径列表，并在 `http-opts.headers` 中为每个请求头提供值列表。每次连接从各列表中随机选一项。
 
+VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为候选主机名列表，默认使用 `www.example.com`，`h2-opts.path` 默认是 `/`。启用 TLS 时，客户端使用 `h2` ALPN。
+
 gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。每条代理流目前使用独立的 HTTP/2 连接，连接池和保活参数仍待实现。
 
-Vision、Reality、原生 HTTP/2、XHTTP 和其他传输方式仍待实现。
+Vision、Reality、XHTTP 和其他传输方式仍待实现。
 
 ## 选择出站代理
 

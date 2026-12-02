@@ -25,7 +25,7 @@ use crate::tunnel::{
 use super::{
     V2rayTransport, grpc,
     tls::{self, Stream},
-    v2ray_http, websocket,
+    v2ray_h2, v2ray_http, websocket,
 };
 
 #[derive(Default, Deserialize)]
@@ -48,6 +48,7 @@ pub(crate) struct VlessOptions {
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
+    h2_opts: v2ray_h2::Options,
     encryption: String,
     udp: bool,
     packet_addr: bool,
@@ -60,6 +61,7 @@ enum Transport {
     WebSocket(websocket::Client),
     Grpc(grpc::Client),
     Http(v2ray_http::Client),
+    H2(v2ray_h2::Client),
 }
 
 pub(crate) struct Vless {
@@ -104,7 +106,7 @@ impl Vless {
             };
             return Err(invalid(message));
         }
-        if matches!(options.network.as_str(), "h2" | "xhttp") {
+        if options.network == "xhttp" {
             return Err(invalid("VLESS transport is not yet supported"));
         }
         if !matches!(options.encryption.as_str(), "" | "none") {
@@ -123,11 +125,12 @@ impl Vless {
                 options.grpc_opts,
             )?),
             "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
+            "h2" => Transport::H2(v2ray_h2::Client::new(options.h2_opts)?),
             _ => Transport::Tcp,
         };
         let (host_override, alpn) = match &transport {
             Transport::WebSocket(client) => (client.host_override(), Some(["http/1.1".into()])),
-            Transport::Grpc(_) => (None, Some(["h2".into()])),
+            Transport::Grpc(_) | Transport::H2(_) => (None, Some(["h2".into()])),
             Transport::Tcp | Transport::Http(_) => (None, None),
         };
         let tls = options
@@ -233,9 +236,14 @@ impl Vless {
                 grpc.flush().await?;
                 Either::Right(Either::Right(Either::Left(Box::new(grpc))))
             }
-            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Box::new(
-                client.connect(stream, &header).await?,
+            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
+                Box::new(client.connect(stream, &header).await?),
             )))),
+            Transport::H2(client) => {
+                let mut h2 = client.connect(stream).await?;
+                h2.write_all(&header).await?;
+                Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
+            }
         };
         Ok(VlessStream {
             stream,

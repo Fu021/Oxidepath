@@ -40,6 +40,7 @@ Oxidepath/
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
 │   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
+│   │   ├── v2ray_h2.rs          VMess 和 VLESS 共用的原生 HTTP/2 出站传输
 │   │   ├── v2ray_http.rs        VMess 和 VLESS 共用的 HTTP 出站传输
 │   │   ├── vless.rs             VLESS 请求与响应、XUDP 和 packetaddr 封装
 │   │   ├── vmess.rs             VMess 出站配置、传输选择和 UDP 会话
@@ -105,6 +106,7 @@ Oxidepath/
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
+│   ├── v2ray_h2_cases.py       VMess 和 VLESS 原生 HTTP/2 出站传输差分
 │   ├── v2ray_http_cases.py     VMess 和 VLESS HTTP 出站传输差分
 │   ├── vless_cases.py          VLESS 认证、TCP、UDP 和 TLS 差分
 │   ├── vless_addons_inbound_cases.py VLESS 入站附加字段和编码边界差分
