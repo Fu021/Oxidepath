@@ -253,6 +253,8 @@ rules:
 
 AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server`。可指定 `alpn`、`name-cert-verify`、证书 `fingerprint` 及客户端 `certificate` 和 `private-key`。`udp: true` 启用 UoT v2。
 
+普通 TLS 连接支持 `client-fingerprint: chrome` 和 `client-fingerprint: chrome120`。两种指纹均发送自带的 `h2` 和 `http/1.1` ALPN。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。其他已知指纹及 Chrome 指纹与 `ech-opts` 或 `shadow-tls-opts` 的组合仍待支持。
+
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3。
 
 使用 ShadowTLS 服务端时，在出站节点设置 `shadow-tls-opts`。v1 使用 TLS 1.2 握手，v2 和 v3 支持 TLS 1.2 和 1.3。v2 和 v3 的外层密码设置在 `shadow-tls-opts.password`，节点的 `password` 用于 AnyTLS 认证。填写外层密码并省略 `shadow-tls-opts.version` 时，默认使用 v2。`sni` 填握手源的证书名称。
@@ -263,7 +265,7 @@ AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server
       password: your-shadowtls-password
 ```
 
-客户端默认复用空闲会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。`client-fingerprint` 仍待支持。
+客户端默认复用空闲会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。
 
 ## 配置 Hysteria2 出站
 

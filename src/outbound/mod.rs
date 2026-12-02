@@ -11,6 +11,7 @@ mod shadowsocks2022;
 mod snell;
 mod socks5;
 mod tls;
+mod tls_fingerprint;
 mod trojan;
 mod tuic;
 mod v2ray_h2;

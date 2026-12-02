@@ -21,7 +21,7 @@ use tokio::{
 use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
-use super::shadowtls;
+use super::{shadowtls, shaped_tls};
 
 const WASTE: u8 = 0;
 const SYN: u8 = 1;
@@ -44,8 +44,10 @@ pub(crate) struct Client {
     metadata: String,
 }
 
-pub(crate) type Stream =
-    Either<crate::outbound::Stream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
+pub(crate) type Stream = Either<
+    crate::outbound::Stream,
+    Either<Box<shadowtls::V2Stream>, Either<Box<shadowtls::v3::Stream>, Box<shaped_tls::Stream>>>,
+>;
 
 type Padding = Arc<RwLock<Arc<Scheme>>>;
 

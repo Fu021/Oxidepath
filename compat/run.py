@@ -16,6 +16,7 @@ import time
 
 from anytls_cases import exercise_anytls
 from anytls_ech_cases import exercise_anytls_ech
+from anytls_fingerprint_cases import exercise_anytls_fingerprints
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from assets import cached_archive, verify_archive
 from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
@@ -599,6 +600,9 @@ def exercise(binary, mrs, reference):
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_anytls_ech(
+        binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_anytls_fingerprints(
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_anytls_shadowtls(
