@@ -505,7 +505,7 @@ impl StreamWriter {
 
     fn poll_drain(
         &mut self,
-        socket: &mut TcpStream,
+        socket: &mut BufReader<TcpStream>,
         context: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         while self.offset < self.frame.len() {
