@@ -25,6 +25,16 @@ python3 -m compat.rust_anything.check
 
 性能对比使用优化构建、同一主机和相同负载。运行 `python3 benchmarks/bench.py`，参数、指标定义和历次结果见[性能基准](docs/benchmark.md)。
 
+### 服务器上的重型 Rust 任务
+
+在高性能服务器（包括当前服务器）运行重型 Rust 构建或测试时，保留项目原有参数和 Cargo 并发设置，并在 systemd 用户 scope `heavy-build.scope` 内执行。
+
+启动前用 `systemctl --user show heavy-build.scope` 检查状态。已有同名任务时，等它结束再启动。若无法创建 scope，或任务触及资源限额，停止并报告，由用户决定是否调整限额或换机器。
+
+```sh
+systemd-run --user --scope --unit=heavy-build.scope -- cargo +1.89.0 test --locked
+```
+
 ## 目录和文档
 
 - `src/` 存放 Rust 内核。新协议、规则和运行时改动按[架构与目录](docs/architecture.md)中的职责归入对应模块。`compat/` 存放差分用例、固定版本和预期结果。`.github/workflows/compat.yml` 负责两种 Linux 架构的 CI。
