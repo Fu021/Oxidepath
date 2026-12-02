@@ -369,11 +369,12 @@ impl Incoming {
     async fn relay(
         &mut self,
         id: u32,
-        mut local: WriteHalf<DuplexStream>,
+        local: WriteHalf<DuplexStream>,
         finished: &CancellationToken,
         heartbeat: mpsc::Sender<u32>,
         mut deadline: Option<Instant>,
     ) -> io::Result<()> {
+        let mut local = Some(local);
         loop {
             let frame = tokio::select! {
                 biased;
@@ -384,13 +385,19 @@ impl Incoming {
             self.control(&frame)?;
             match frame.command {
                 PUSH if frame.id == id => {
+                    let Some(writer) = &mut local else {
+                        continue;
+                    };
                     tokio::select! {
                         _ = finished.cancelled() => return Ok(()),
-                        result = local.write_all(&self.buffered[frame.payload]) => {
-                            if let Err(error) = result
-                                && error.kind() != io::ErrorKind::BrokenPipe
-                            {
-                                return Err(error);
+                        result = writer.write_all(&self.buffered[frame.payload]) => {
+                            match result {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                                    local = None;
+                                    tokio::task::yield_now().await;
+                                }
+                                Err(error) => return Err(error),
                             }
                         }
                     }

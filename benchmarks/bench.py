@@ -226,10 +226,13 @@ def percentiles(samples):
     }
 
 
-def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK):
+def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK, record_samples=False):
     samples = []
+    connect_ms = None
+    connect_start = time.monotonic()
     try:
         with tcp_client(proxy, target, tls=tls, host=host) as (client, stream):
+            connect_ms = (time.monotonic() - connect_start) * 1e3
             client.sendall(b"E")
             for _ in range(requests):
                 start = time.monotonic()
@@ -239,7 +242,11 @@ def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK):
                 samples.append((time.monotonic() - start) * 1e3)
     except OSError:
         pass
-    return {"completed": len(samples), "requested": requests, "rtt_ms": percentiles(samples)}
+    result = {"completed": len(samples), "requested": requests}
+    if record_samples:
+        result.update(connect_ms=connect_ms, samples_ms=samples.copy())
+    result["rtt_ms"] = percentiles(samples)
+    return result
 
 
 def tcp_transfers(proxy, target, payload_size, requests, inbound="socks5"):
@@ -613,7 +620,9 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 process, lambda: tcp_streams(proxy, target, seconds, args.tcp_streams, tls, upload, host=host),
                 upstream,
             )
-            result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS, tls, host=host)
+            result["latency"] = tcp_latency(
+                proxy, target, TCP_LATENCY_REQUESTS, tls, host=host, record_samples=args.suite == "anytls",
+            )
             if args.debug_client_logs and result["load"]["failed_streams"]:
                 result["client_log"] = (service_directory / "proxy.log").read_text(errors="replace")
         elif scenario == "anytls-reuse":
