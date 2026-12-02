@@ -7,3 +7,5 @@
 本地 probe 日志在客户端读取结束后立即截取，服务端日志采集也存在时序限制；例如前一批未切换的轮次只看到服务端写方向直通。补丁仅供复现诊断，不参与性能对比。
 
 [首批原始结果](first.json) · [第二批原始结果](second.json) · [方向状态原始结果](third.json) · [首批探针补丁](first-instrumentation.patch) · [方向状态探针补丁](frame-instrumentation.patch)
+
+候选 `973159e` 在下载方向直通后即可使用 `splice`，上行继续由 Vision 处理。原型三轮均完成 64 MiB 校验并使用 `splice`，包括一轮服务端在采集时仍只观测到写方向直通。20 项本机专项差分与固定版一致，包含普通 Vision 和 `-udp443` 两项先下载 2 MiB 再上传 1 MiB 的联通验证。[原型追踪](prototype-trace.json) · [固定版观测](asymmetric-reference.json) · [候选观测](asymmetric-candidate.json) · [四机独立对照](../actions-46973128103/)
