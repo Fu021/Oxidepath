@@ -1,14 +1,17 @@
 use std::io;
 
 use tokio::{
-    io::{BufReader, copy_bidirectional},
+    io::{BufReader, copy_bidirectional, copy_bidirectional_with_sizes},
     net::TcpStream,
 };
+use tokio_util::either::Either::{Left, Right};
 
 use super::{
     TcpTunnel,
     statistics::{Guard, Metered},
 };
+
+const ANYTLS_DOWNLOAD_BUFFER: usize = 32 * 1024;
 
 pub(crate) async fn relay(
     mut client: BufReader<TcpStream>,
@@ -16,47 +19,41 @@ pub(crate) async fn relay(
     guard: &Guard,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if let tokio_util::either::Either::Left(tokio_util::either::Either::Left(origin)) = &origin {
+    if let Left(Left(origin)) = &origin {
         return linux::relay(&client, origin, guard).await;
     }
 
-    #[cfg(feature = "bench-anytls-relay")]
-    let download_buffer = anytls_download_buffer(&origin);
+    let anytls = matches!(&origin, Right(Right(Right(Right(Left(_))))));
     let mut origin = Metered {
         stream: &mut origin,
         guard,
     };
-    #[cfg(feature = "bench-anytls-relay")]
-    if let Some(download_buffer) = download_buffer {
-        tokio::io::copy_bidirectional_with_sizes(
-            &mut client,
-            &mut origin,
-            8 * 1024,
-            download_buffer,
-        )
-        .await?;
-        return Ok(());
+    if anytls {
+        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, anytls_download_buffer())
+            .await?;
+    } else {
+        copy_bidirectional(&mut client, &mut origin).await?;
     }
-    copy_bidirectional(&mut client, &mut origin).await?;
     Ok(())
 }
 
+#[cfg(not(feature = "bench-anytls-relay"))]
+const fn anytls_download_buffer() -> usize {
+    ANYTLS_DOWNLOAD_BUFFER
+}
+
 #[cfg(feature = "bench-anytls-relay")]
-fn anytls_download_buffer(origin: &TcpTunnel) -> Option<usize> {
+fn anytls_download_buffer() -> usize {
     use std::sync::OnceLock;
-    use tokio_util::either::Either::{Left, Right};
 
     static DOWNLOAD_BUFFER: OnceLock<usize> = OnceLock::new();
-    if let Right(Right(Right(Right(Left(_))))) = origin {
-        return Some(*DOWNLOAD_BUFFER.get_or_init(|| {
-            match std::env::var("OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB").as_deref() {
-                Ok("32") => 32 * 1024,
-                Ok("64") => 64 * 1024,
-                _ => 8 * 1024,
-            }
-        }));
-    }
-    None
+    *DOWNLOAD_BUFFER.get_or_init(|| {
+        match std::env::var("OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB").as_deref() {
+            Ok("8") => 8 * 1024,
+            Ok("64") => 64 * 1024,
+            _ => ANYTLS_DOWNLOAD_BUFFER,
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
@@ -129,12 +130,14 @@ def tcp_download(proxy, target, seconds, streams):
                 buffer = bytearray(len(BLOCK))
                 while time.monotonic() < deadline:
                     size = client.recv_into(buffer)
-                    if not size or buffer[0] != BLOCK[0] or buffer[size - 1] != BLOCK[0]:
-                        return count, True
+                    if not size:
+                        return count, "unexpected download EOF"
+                    if buffer[0] != BLOCK[0] or buffer[size - 1] != BLOCK[0]:
+                        return count, "invalid download payload"
                     count += size
-        except OSError:
-            return count, True
-        return count, False
+        except OSError as error:
+            return count, f"{type(error).__name__}: {error}"
+        return count, None
 
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=streams) as pool:
@@ -142,10 +145,11 @@ def tcp_download(proxy, target, seconds, streams):
         results = [worker.result() for worker in workers]
     duration = time.monotonic() - start
     received = sum(count for count, _ in results)
+    errors = Counter(error for _, error in results if error)
     return {
         "seconds": duration, "received_bytes": received,
         "goodput_mbps": received * 8 / duration / 1e6,
-        "failed_streams": sum(failed for _, failed in results),
+        "failed_streams": sum(errors.values()), "stream_errors": dict(errors),
         "streams": streams,
     }
 
@@ -462,7 +466,7 @@ def trial(binary, server, args, scenario, udp_rate, anytls, *, relay_size=None, 
     seconds = args.seconds
     if anytls:
         upstream_port, authority, upstream, fingerprint = anytls
-        proxy, = available_ports(1)
+        proxy, = available_ports(1, udp=True)
         seconds = args.anytls_seconds
         environment = {"SSL_CERT_FILE": str(authority)}
         if relay_size is not None:
@@ -497,8 +501,11 @@ def trial(binary, server, args, scenario, udp_rate, anytls, *, relay_size=None, 
 
         if scenario in ("tcp", "anytls-tcp"):
             warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
+            if anytls and args.anytls_relay_size and (not warmup["received_bytes"] or warmup["failed_streams"]):
+                result["failed_warmup"] = warmup
+                warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
-                raise RuntimeError(f"TCP warm-up failed: {warmup}")
+                raise RuntimeError(f"TCP warm-up failed: {warmup}; first attempt: {result.get('failed_warmup')}")
             result["load"] = measure(process, lambda: tcp_download(proxy, target, seconds, args.tcp_streams), upstream)
             result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS)
         elif scenario == "anytls-reuse":

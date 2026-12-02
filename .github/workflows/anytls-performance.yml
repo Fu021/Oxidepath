@@ -17,6 +17,11 @@ on:
         description: Git ref for the unmodified main build
         required: true
         default: 74b9571ee0d7302a6771b8dc574cd0511ed2c483
+      profile:
+        description: Run all four hosts or repeat the x86-64 stress workloads
+        type: choice
+        options: [full, x86-stress]
+        default: full
 
 permissions:
   contents: read
@@ -29,10 +34,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: ${{ fromJSON((github.event_name == 'push' || inputs.profile == 'x86-stress') && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         replica: [1, 2]
     env:
       BASELINE_REF: ${{ inputs.baseline_ref || '74b9571ee0d7302a6771b8dc574cd0511ed2c483' }}
+      STREAMS: ${{ (github.event_name == 'push' || inputs.profile == 'x86-stress') && '8 64' || '4 1 8 64' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -40,7 +46,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: meow-cache
         with:
           path: ${{ runner.temp }}/meow-cache
           key: meow-${{ runner.arch }}-${{ hashFiles('benchmarks/meow-lock.json') }}
@@ -60,6 +67,12 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 "$name/meow"
           "$RUNNER_TEMP/meow" -v
+      - name: Save verified meow-rs release cache
+        if: matrix.replica == 1 && steps.meow-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/meow-cache
+          key: ${{ steps.meow-cache.outputs.cache-primary-key }}
       - name: Restore Cargo cache
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -101,7 +114,8 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Interleave relay sizes and release binaries
         run: |
-          for streams in 4 1 8 64; do
+          status=0
+          for streams in $STREAMS; do
             scenarios=(--scenario anytls-tcp)
             if [[ "$streams" == 4 ]]; then
               scenarios+=(--scenario anytls-reuse)
@@ -112,8 +126,9 @@ jobs:
               --meow "$RUNNER_TEMP/meow" --tcp-streams "$streams" \
               --anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64 \
               --rounds 6 --warmup 0.5 --anytls-seconds 3 \
-              > "$RUNNER_TEMP/anytls-results/streams-$streams.json"
+              > "$RUNNER_TEMP/anytls-results/streams-$streams.json" || status=$?
           done
+          exit "$status"
       - name: Save raw rounds and build revisions
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

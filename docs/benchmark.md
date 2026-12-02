@@ -4,6 +4,10 @@
 
 ## 当前重点
 
+**AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
+
+四机六轮中有 17/24 个复用轮次的六组全部通过同机复用检查；复用图只使用这些配对轮次。两台 x86 的高并发负载分别在 8 流和 64 流预热中断，完整低并发结果和中断数据均保留，正在独立补测；ARM64 一台的 64 流 main 出现 7 个连接失败，该台完整 64 流对比从图中剔除。本机独立 `strace` 三轮中，32 KiB 每 GiB 的客户端写调用中位数约 3.30 万次，8 KiB 为 13.14 万次；追踪存在扰动，性能结论取未追踪 runner。64 KiB 专项兼容性首跑遇一次 ShadowTLS UDP 超时，8 KiB 对照及 64 KiB 重跑各通过 41 项 AnyTLS 专项差分；默认构建两架构各通过 1,461 项全量差分。
+
 以原版 mihomo `v1.19.34` 和固定的 main `b576746` 为同机对照。[本轮候选](../benchmarks/results/actions-46887864169/) `004a35a` 直接从接收缓冲区转发 AnyTLS 载荷，并把会话内双工缓冲上限从 16 KiB 提到 64 KiB。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。以下按 x86-64、ARM64 顺序列出各架构两台机器中位数的中位数。
 
 1. **AnyTLS 四流下载**达到 10.27 / 10.82 Gbit/s，比 main 快 1.9% / 6.7%，每 GiB 的客户端 CPU 开销低 6.6% / 10.4%。相对原版，吞吐仍低约 10% / 19%，单位 CPU 开销高约 22% / 46%。下载峰值 RSS 相对 main 为 +1.2% / −0.4%，高并发下的内存上限待测。
@@ -37,6 +41,12 @@ done
 - **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
 - **尾延迟**。P95/P99 分别表示 95%/99% 的已完成请求能在该时间内收到响应。UDP 以有效回包的往返时间计算，结合实际发流、丢包率和漏发判读。
 - **资源**。代理 CPU 取进程用户态与内核态时间，报告平均占用核心数和单位工作量开销。内存报告代理进程 RSS/PSS 的采样中位数和峰值。体积记录原始文件、剥离后二进制及其 gzip 大小。
+
+### AnyTLS 下载转发实验
+
+[独立工作流](../.github/workflows/anytls-performance.yml) 在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
+
+本地复跑用 `build-queue` 构建 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计写调用大小和次数，也记录上游读粒度。追踪会扰动负载，吞吐和 CPU 使用未追踪的报告。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计。
 
 ## 实验记录
 

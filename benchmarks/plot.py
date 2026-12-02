@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from statistics import median
@@ -23,6 +24,7 @@ LABELS = ("原版 mihomo", "main 基线", "当前版本")
 COLORS = ("#707887", "#3876c3", "#00866a")
 ARCHITECTURES = {"x86_64": "x86-64", "aarch64": "ARM64"}
 MEOW_COLOR = "#8157ae"
+CHINESE_FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 GBIT = 1e-3
 MIB = 1 / 1024
 FILE_MIB = 1 / 2**20
@@ -239,11 +241,12 @@ def plot_panel(axis, title, unit, higher, groups, font, reference=None):
     direction = "越高越好 ↑" if higher else "越低越好 ↓"
     axis.set_title(f"{title} · {direction}", loc="left", fontproperties=font, fontsize=12)
     axis.set_xlabel(unit, fontproperties=font, fontsize=9, color="#536175")
+    stride = max(4, max(len(colors) for _, _, colors in groups) + 1)
     axis.set_yticks(
-        [index * 4 + (len(colors) - 1) / 2 for index, (_, _, colors) in enumerate(groups)],
+        [index * stride + (len(colors) - 1) / 2 for index, (_, _, colors) in enumerate(groups)],
         labels=[label for label, _, _ in groups], fontproperties=font, fontsize=9,
     )
-    axis.set_ylim((len(groups) - 1) * 4 + len(groups[-1][2]) - 0.3, -0.8)
+    axis.set_ylim((len(groups) - 1) * stride + len(groups[-1][2]) - 0.3, -0.8)
     upper = max((high for _, values, _ in groups for _, _, high in values), default=1)
     axis.set_xlim(0, upper * 1.30 or 1)
     axis.grid(axis="x", color="#e5ebf2", linewidth=0.6)
@@ -254,7 +257,7 @@ def plot_panel(axis, title, unit, higher, groups, font, reference=None):
     for spine in axis.spines.values():
         spine.set_visible(False)
     for group_index, (_, values, colors) in enumerate(groups):
-        first = group_index * 4
+        first = group_index * stride
         if not values:
             axis.text(0.04, first + 1, "无完整同机数据", transform=axis.get_yaxis_transform(),
                       fontproperties=font, color="#536175", va="center")
@@ -417,33 +420,39 @@ def plot_meow(directory, batch, source, font):
     plt.close(figure)
 
 
+@contextmanager
+def chinese_font(path):
+    if not path.is_file():
+        raise ValueError("请用 --font 指定支持简体中文的字体文件")
+    if path.suffix.lower() != ".ttc":
+        yield FontProperties(fname=path)
+        return
+    with TemporaryDirectory(prefix="oxidepath-plot-font-") as temporary:
+        collection = TTCollection(path, lazy=True)
+        try:
+            simplified = next(
+                (font for font in collection.fonts
+                 if "Noto Sans CJK SC" in (font["name"].getDebugName(1) or "")),
+                None,
+            )
+            if simplified is None:
+                raise ValueError("字体集合中未找到 Noto Sans CJK SC，请用 --font 指定简体中文字体文件")
+            extracted = Path(temporary) / "NotoSansCJKSC-Regular.otf"
+            simplified.save(extracted)
+        finally:
+            collection.close()
+        yield FontProperties(fname=extracted)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="包含 performance-*/benchmark.json 的批次目录")
-    parser.add_argument("--font", type=Path, default=Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+    parser.add_argument("--font", type=Path, default=CHINESE_FONT)
     parser.add_argument("--meow-reference", type=Path, help="加绘与 meow-rs README 公开数据的归一化对照")
     args = parser.parse_args()
-    if not args.font.is_file():
-        parser.error("请用 --font 指定支持简体中文的字体文件")
     batch = load_batch(args.directory)
     checks = audit(batch)
-    with TemporaryDirectory(prefix="oxidepath-plot-font-") as temporary:
-        font_path = args.font
-        if font_path.suffix.lower() == ".ttc":
-            collection = TTCollection(font_path, lazy=True)
-            try:
-                simplified = next(
-                    (font for font in collection.fonts
-                     if "Noto Sans CJK SC" in (font["name"].getDebugName(1) or "")),
-                    None,
-                )
-                if simplified is None:
-                    parser.error("字体集合中未找到 Noto Sans CJK SC；请用 --font 指定简体中文字体文件")
-                font_path = Path(temporary) / "NotoSansCJKSC-Regular.otf"
-                simplified.save(font_path)
-            finally:
-                collection.close()
-        font = FontProperties(fname=font_path)
+    with chinese_font(args.font) as font:
         plot_batch(args.directory, batch, checks, font)
         if args.meow_reference:
             plot_meow(args.directory, batch, json.loads(args.meow_reference.read_text()), font)
