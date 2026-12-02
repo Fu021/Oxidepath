@@ -60,7 +60,7 @@ Shadowsocks UDP over TCP 用例关闭上游的原生 UDP 监听，以传统 AEAD
 
 VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半关闭和 UDP 多目标转发，并在 TLS 上重复验证 XUDP 和 packetaddr。独立的 TLS 夹具记录 SNI、ALPN 和请求头，分段发送 VLESS 响应头及附加数据，验证客户端能完整收到应用载荷。
 
-VLESS Vision 出站用例覆盖普通 TCP 目标、内层 TLS 1.2 与 1.3、`-udp443` 后缀和 XUDP 多目标转发。用例检查固定版服务端编解码日志，确认内层 TLS 1.3 的读写两侧均切换至直通，以及内层 TLS 1.2 继续经外层 TLS 转发。
+VLESS Vision 出站用例覆盖普通 TCP 目标、内层 TLS 1.2 与 1.3、`-udp443` 后缀和 XUDP 多目标转发。内层 TLS 1.3 还验证先下载 2 MiB、再上传 1 MiB 并核对摘要，覆盖非对称流量切换。用例检查固定版服务端编解码日志，确认内层 TLS 1.3 的读写两侧均切换至直通，以及内层 TLS 1.2 继续经外层 TLS 转发。
 
 Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
 

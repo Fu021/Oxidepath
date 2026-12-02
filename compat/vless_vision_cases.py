@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from hashlib import shake_256
+from hashlib import sha256, shake_256
 import json
 from pathlib import Path
 import socket
@@ -23,7 +23,7 @@ SERVER_NAME = "vless-vision.test"
 
 
 @contextmanager
-def tls_origin(certificate, key):
+def tls_origin(certificate, key, handler=StreamingOrigin):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
 
@@ -39,7 +39,7 @@ def tls_origin(certificate, key):
                 client.close()
                 raise
 
-    with Origin((LOOPBACK, 0), StreamingOrigin) as server:
+    with Origin((LOOPBACK, 0), handler) as server:
         worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         try:
@@ -47,6 +47,41 @@ def tls_origin(certificate, key):
         finally:
             server.shutdown()
             worker.join()
+
+
+class AsymmetricOrigin(socketserver.BaseRequestHandler):
+    def handle(self):
+        download = shake_256(b"vision-asymmetric-download").digest(2 * 1024 * 1024)
+        upload_size = 1024 * 1024
+        with self.request.makefile("rb") as stream:
+            if stream.read(1) != b"D":
+                return
+            self.request.sendall(download)
+            upload = stream.read(upload_size)
+            if len(upload) == upload_size:
+                self.request.sendall(sha256(upload).digest() + b"done")
+
+
+def asymmetric_round_trip(proxy, origin, ca):
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    download = shake_256(b"vision-asymmetric-download").digest(2 * 1024 * 1024)
+    upload = shake_256(b"vision-asymmetric-upload").digest(1024 * 1024)
+    target = f"{LOOPBACK}:{origin}"
+    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client:
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        with client.makefile("rb") as stream:
+            if stream.readline().split()[1:2] != [b"200"]:
+                return False
+            while stream.readline() not in (b"", b"\r\n"):
+                pass
+        with context.wrap_socket(client, server_hostname=SERVER_NAME) as connection:
+            with connection.makefile("rb") as stream:
+                connection.sendall(b"D")
+                if stream.read(len(download)) != download:
+                    return False
+                connection.sendall(upload)
+                return stream.read(36) == sha256(upload).digest() + b"done"
 
 
 def inner_tls_round_trip(proxy, origin, ca, version):
@@ -93,7 +128,10 @@ def exercise_vless_vision(client, reference, running_service, check_config, sock
             f"subjectAltName=DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
         )
         trusted = {"SSL_CERT_FILE": str(authority[0])}
-        with tls_origin(certificate, key) as inner:
+        with (
+            tls_origin(certificate, key) as inner,
+            tls_origin(certificate, key, AsymmetricOrigin) as asymmetric,
+        ):
             for name, flow, tls in (
                 ("tls", FLOW, True),
                 ("suffix", f"{FLOW}-udp443", True),
@@ -151,6 +189,9 @@ def exercise_vless_vision(client, reference, running_service, check_config, sock
                             direction: f"XTLS Vision direct {direction} start".encode() in trace
                             for direction in ("read", "write")
                         }
+                    results[f"{prefix}-inner-asymmetric"] = asymmetric_round_trip(
+                        proxy, asymmetric, authority[0],
+                    )
                     address = socks_address(*target.getsockname())
                     peer = round_trip(sender, proxy, target, address, address)
                     results[f"{prefix}-udp"] = round_trip(

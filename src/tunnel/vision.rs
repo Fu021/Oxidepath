@@ -156,6 +156,17 @@ impl Stream {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn direct_read_socket(&self) -> Option<&TcpStream> {
+        let (record, _) = self.tls.get_ref();
+        (self.read_mode == Mode::Direct
+            && self.content_read == self.content.len()
+            && !self.drain_tls
+            && record.header_read == 0
+            && record.remaining == 0)
+            .then_some(&record.socket)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn continues_tls(&self) -> bool {
         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
     }

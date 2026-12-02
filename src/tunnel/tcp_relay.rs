@@ -77,12 +77,15 @@ mod linux {
     };
 
     use rustix::{
-        io::{Errno, read},
+        io::{Errno, fcntl_dupfd_cloexec, read},
         net::{RecvFlags, SendFlags, Shutdown, recv, send, shutdown},
         pipe::{PipeFlags, SpliceFlags, fcntl_setpipe_size, pipe_with, splice},
     };
     use tokio::{
-        io::{AsyncRead, AsyncWrite, BufReader, Interest, ReadBuf, copy_bidirectional_with_sizes},
+        io::{
+            AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf, copy,
+            copy_bidirectional_with_sizes,
+        },
         net::TcpStream,
     };
 
@@ -108,7 +111,7 @@ mod linux {
                                   origin: &vision::Stream| {
                     upload.can_switch()
                         && download.can_switch()
-                        && (origin.direct_socket().is_some() || origin.continues_tls())
+                        && (origin.direct_read_socket().is_some() || origin.continues_tls())
                 };
                 for _ in 0..16 {
                     if upload.closed && download.closed {
@@ -149,6 +152,28 @@ mod linux {
             if let Some(socket) = origin.direct_socket() {
                 return relay(client, socket, guard).await;
             }
+            if let Some(socket) = origin.direct_read_socket()
+                && let (Ok(source), Ok(destination)) =
+                    (duplicate(socket), duplicate(client.get_ref()))
+            {
+                let upload = async {
+                    let mut metered = Metered {
+                        stream: origin,
+                        guard,
+                    };
+                    copy(client, &mut metered).await?;
+                    metered.shutdown().await
+                };
+                let download = transfer(
+                    &source,
+                    &destination,
+                    &[],
+                    |count| guard.downloaded(count),
+                    |_| {},
+                );
+                tokio::try_join!(upload, download)?;
+                return Ok(());
+            }
             copy_bidirectional_with_sizes(
                 client,
                 &mut Metered {
@@ -161,6 +186,11 @@ mod linux {
             .await?;
         }
         Ok(())
+    }
+
+    fn duplicate(socket: &TcpStream) -> io::Result<TcpStream> {
+        let socket = std::net::TcpStream::from(fcntl_dupfd_cloexec(socket, 0)?);
+        TcpStream::from_std(socket)
     }
 
     struct BufferedDirection {
