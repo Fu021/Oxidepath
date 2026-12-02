@@ -12,7 +12,7 @@ use super::{
 };
 
 const ANYTLS_DOWNLOAD_BUFFER: usize = 32 * 1024;
-const VISION_DOWNLOAD_BUFFER: usize = 32 * 1024;
+const VLESS_DOWNLOAD_BUFFER: usize = 32 * 1024;
 
 pub(crate) async fn relay(
     mut client: BufReader<TcpStream>,
@@ -27,9 +27,7 @@ pub(crate) async fn relay(
     let download_buffer = match &origin {
         Right(Right(Right(Right(Left(_))))) => Some(anytls_download_buffer()),
         Right(Right(Right(Right(Right(stream))))) => Some(stream.download_buffer),
-        Right(Right(Right(Left(Left(stream))))) if matches!(stream.as_ref(), Right(_)) => {
-            Some(VISION_DOWNLOAD_BUFFER)
-        }
+        Right(Right(Right(Left(Left(_))))) => Some(VLESS_DOWNLOAD_BUFFER),
         _ => None,
     };
     let mut origin = Metered {

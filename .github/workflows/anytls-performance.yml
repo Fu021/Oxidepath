@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive, vless-base]
         default: full
 
 permissions:
@@ -211,6 +211,24 @@ jobs:
                 > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
             done
           fi
+          exit "$status"
+      - name: Compare VLESS basic download buffer
+        if: env.PROFILE == 'vless-base'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.5 --keep-going
+            --tcp-streams 4 --connection-workers 4 --seconds 3
+          )
+          for profile in vless-tcp vless-tls; do
+            for scenario in classic-tcp classic-upload classic-short; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" --scenario "$scenario" \
+                > "$RUNNER_TEMP/anytls-results/$profile-$scenario.json" || status=$?
+            done
+          done
           exit "$status"
       - name: Compare AnyTLS receive buffer throughput and stress
         if: env.PROFILE == 'anytls-receive'
