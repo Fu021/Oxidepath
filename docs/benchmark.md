@@ -4,7 +4,7 @@
 
 ## 当前重点
 
-**加密协议四机对照。** Hysteria2 下载缓冲从 8 KiB 提到 32 KiB，四流比 main 快 **8.1% / 6.6%**，比原版 mihomo 快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。客户端每 GiB CPU 比原版低 **48.3% / 45.2%**，比 meow-rs 低 **17.2% / 11.7%**。以上按 x86-64、ARM64 排列。Vision 减少填充帧复制的收益未稳定出现，内层 TLS 1.3 下载 CPU 仍高于原版。AnyTLS 64 流共完成 11/16 个四方有效配对，ARM64 吞吐仍低于原版。[方案、数据与简体图](../benchmarks/results/actions-46913035979/) · [首次中断](../benchmarks/results/actions-46911649989/)
+**加密协议四机对照。** Hysteria2 下载缓冲从 8 KiB 提到 32 KiB，四流比 main 快 **8.1% / 6.6%**，比原版 mihomo 快 **33.6% / 31.3%**，比 meow-rs 慢 **4.6% / 11.4%**。客户端每 GiB CPU 比原版低 **48.3% / 45.2%**，比 meow-rs 低 **17.2% / 11.7%**。以上按 x86-64、ARM64 排列。Vision 减少填充帧复制的收益未稳定出现，补测确认双向直通后撤回该方案。AnyTLS 64 流两批分别完成 11/16 和 15/16 个四方有效配对，ARM64 吞吐仍低于原版。[首轮数据与简体图](../benchmarks/results/actions-46913035979/) · [Vision 直通补测](../benchmarks/results/actions-46914457719/) · [首次中断](../benchmarks/results/actions-46911649989/)
 
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
@@ -55,6 +55,10 @@ done
 [独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
 
 本地复跑先执行 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计套接字读写调用的大小和次数。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计，x86 补测目录加 `--streams 8 64`。
+
+### 加密协议对照
+
+在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。VLESS Reality 等兼容路径就绪后分有无 Vision 两组测量。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
 ## 实验记录
 
