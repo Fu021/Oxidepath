@@ -578,7 +578,7 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     };
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await else {
                         break;
                     };
                     quic = Some(opened);
