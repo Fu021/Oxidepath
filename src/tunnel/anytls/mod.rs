@@ -37,6 +37,7 @@ const HEART_RESPONSE: u8 = 9;
 const SERVER_SETTINGS: u8 = 10;
 const HEADER_LEN: usize = 7;
 const BUFFER_LEN: usize = 16 * 1024;
+const STREAM_BUFFER_LEN: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Client {
@@ -104,7 +105,7 @@ impl Client {
         password: &[u8; 32],
         connect: impl Future<Output = io::Result<(Stream, IpAddr)>>,
     ) -> io::Result<(DuplexStream, IpAddr)> {
-        let (client, local) = duplex(BUFFER_LEN);
+        let (client, local) = duplex(STREAM_BUFFER_LEN);
         let (ready, opened) = oneshot::channel();
         let mut open = Open {
             destination,
