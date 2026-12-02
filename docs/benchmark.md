@@ -72,6 +72,8 @@ done
 
 新图的图例和柱形统一按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
 
+`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中第三组标为「优化前」。
+
 `anytls-tail` 测 64 流下载后的短回显。先测常规即时回显，再在 0 和 25 毫秒两档采集回显前后的上游 TCP 套接字，记录探针耗时、实际等待、保留连接数和新增端点数。快照能观察到新增连接，也可能漏掉两次采样之间消失的连接。`python3 benchmarks/analyze_anytls_tail.py benchmarks/results/actions-<运行号>` 汇总有效同轮的建连、第一条回显、P99、去掉前 12 条回显的 P99 和套接字观察。
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。

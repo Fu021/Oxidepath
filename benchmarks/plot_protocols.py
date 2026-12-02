@@ -247,10 +247,10 @@ def draw(directory, filename, batch, font):
     }
     compared = [name for name in DISPLAY_SERIES if name in batch[0][3]]
     colors = [DISPLAY_SERIES[name][1] for name in compared]
-    labels = [
-        f"{'优化前' if name == 'baseline' and build.get('baseline_kind') == 'previous' else DISPLAY_SERIES[name][0]} {versions[name]}"
-        for name in compared
-    ]
+    labels_by_name = {name: label for name, (label, _) in DISPLAY_SERIES.items()}
+    if build.get("baseline_kind") == "previous":
+        labels_by_name["baseline"] = "优化前"
+    labels = [f"{labels_by_name[name]} {versions[name]}" for name in compared]
     figure.legend([Patch(color=color) for color in colors], labels,
                   loc="upper left",
                   bbox_to_anchor=(0.055, 0.91 if len(panels) == 4 else 0.935),
