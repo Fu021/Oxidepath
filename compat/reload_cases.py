@@ -13,17 +13,22 @@ def update(port, **kwargs):
     return request(port, "/configs", "PUT", value=kwargs)
 
 
-def available_ports(count, *, udp=False):
+def available_ports(count, *, udp=False, dualstack=False):
+    family, host = (socket.AF_INET6, "::") if dualstack else (socket.AF_INET, LOOPBACK)
     with ExitStack() as stack:
         ports = []
         while len(ports) < count:
-            reservation = stack.enter_context(socket.socket())
-            reservation.bind((LOOPBACK, 0))
+            reservation = stack.enter_context(socket.socket(family))
+            if dualstack:
+                reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            reservation.bind((host, 0))
             port = reservation.getsockname()[1]
             if udp:
-                datagram = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+                datagram = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                if dualstack:
+                    datagram.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 try:
-                    datagram.bind((LOOPBACK, port))
+                    datagram.bind((host, port))
                 except OSError as error:
                     if error.errno != errno.EADDRINUSE:
                         raise

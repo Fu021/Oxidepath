@@ -157,7 +157,7 @@ def exercise_inbound(binary, running_service, socks_address):
         target = origin.getsockname()[1]
         address = socks_address(LOOPBACK, target)
         udp_address = socks_address(*udp_origin.getsockname())
-        mixed, http, socks, controller = available_ports(4)
+        mixed, http, socks, controller = available_ports(4, udp=True)
         common = (
             f"mixed-port: {mixed}\nport: {http}\nsocks-port: {socks}\n"
             f"external-controller: '{LOOPBACK}:{controller}'\nsecret: '{SECRET}'\n"
@@ -228,6 +228,7 @@ def exercise_inbound(binary, running_service, socks_address):
                 with socket.create_connection((LOOPBACK, socks), TIMEOUT) as client, client.makefile("rb") as stream:
                     results[f"inbound-auth-reload-{name}"] = socks_auth(client, stream, offered)
 
+        mixed, controller = available_ports(2, udp=True, dualstack=True)
         allowed = (
             f"mixed-port: {mixed}\nallow-lan: true\nbind-address: '*'\n"
             "lan-allowed-ips: [127.0.0.1/32, 127.0.0.2/32, 127.0.0.3/32, '::1/128']\n"
