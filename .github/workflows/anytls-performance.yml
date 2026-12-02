@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, direct, additional, dns-rules, anytls-receive]
         default: full
 
 permissions:
@@ -211,6 +211,22 @@ jobs:
                 > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
             done
           fi
+          exit "$status"
+      - name: Compare AnyTLS receive buffer throughput and stress
+        if: env.PROFILE == 'anytls-receive'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --anytls-seconds 3
+          )
+          for streams in 1 4 8 64; do
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+              "${shared[@]}" --tcp-streams "$streams" \
+              > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
+          done
           exit "$status"
       - name: Interleave direct UDP and short TCP echo
         if: env.PROFILE == 'direct'

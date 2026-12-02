@@ -613,7 +613,11 @@ impl Resolver {
 
         let effective = rewritten.as_ref().unwrap_or(request);
         let effective_question = &effective.queries[0];
-        let effective_name = effective_question.name.to_ascii();
+        let effective_name = if rewritten.is_some() {
+            effective_question.name.to_ascii()
+        } else {
+            name
+        };
         let host = effective_name.trim_end_matches('.');
         let fake = config.fake_ip.as_ref().filter(|fake| {
             let matched = fake.filter.contains(host);
