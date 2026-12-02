@@ -77,6 +77,8 @@ done
 
 `reality-diagnose` 为无 Vision 的内层 TLS 下载启用客户端和固定服务端调试日志。每台交错 16 轮，保留失败流、预热重试和日志偏移；用 `python3 benchmarks/plot_reality_diagnose.py benchmarks/results/actions-<运行号>` 审计并绘制断流数。调试日志会影响测量，该结果不用于比较性能。
 
+上一批出现一次内层 TLS 提前 EOF，[四机日志复测](../benchmarks/results/actions-46996378941/)的 1,024 条测量流均未复现，根因仍未确认。[ARM64 单流系统调用诊断](../benchmarks/results/reality-plaintext-syscall-diagnostic/)显示当前下游写调用数与 mihomo 和 meow-rs 接近。
+
 `reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。`reality-plain` 只跑无 Vision 三个场景。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
 
 `hysteria2-payload` 对照单片 256 字节和分片 4,096 字节的 UDP 回包，每档分别发送 1,000 和 5,000 包/秒，使用独立回显进程。配对使用下文直连 UDP 的实际发包率门槛。
