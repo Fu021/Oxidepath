@@ -54,6 +54,10 @@ TCP = (
     ("短回显 P99", "rtt_p99_ms", "毫秒", 1, False),
 )
 UPLOAD = (("上传吞吐", *TCP[0][1:]), *TCP[1:])
+ANYTLS_ECHO = (
+    ("下载后短流建连", "echo_connect_ms", "毫秒", 1, False),
+    ("建连至第三次回显", "echo_third_reply_ms", "毫秒", 1, False),
+)
 ECHO = (("回显吞吐", "goodput_mbps", "Mbit/s", 1, True), TCP[2], TCP[4], TCP[5])
 UDP = (
     ("实际发包率", "offered_mbps", "包/秒", None, True),
@@ -226,6 +230,8 @@ def draw(directory, filename, batch, font):
         title += f" · {stream_count} 流"
         if workload in {"anytls-upload", "classic-upload"}:
             panels = UPLOAD
+        if workload in {"anytls-tcp", "anytls-upload"} and "connect_ms" in first["runs"][0]["latency"]:
+            panels = (*panels, *ANYTLS_ECHO)
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)

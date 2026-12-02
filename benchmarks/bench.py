@@ -742,8 +742,13 @@ def summarize(runs):
                 metrics[name] = load[name]
         elif run["workload"] in TCP_STREAM_WORKLOADS:
             metrics["failed_streams"] = load["failed_streams"]
-            metrics["incomplete_latency_requests"] = run["latency"]["requested"] - run["latency"]["completed"]
-            latency = run["latency"]["rtt_ms"]
+            echo = run["latency"]
+            metrics["incomplete_latency_requests"] = echo["requested"] - echo["completed"]
+            latency = echo["rtt_ms"]
+            if echo.get("connect_ms") is not None:
+                metrics["echo_connect_ms"] = echo["connect_ms"]
+                if len(echo["samples_ms"]) >= 3:
+                    metrics["echo_third_reply_ms"] = echo["connect_ms"] + sum(echo["samples_ms"][:3])
         elif run["workload"] in DNS_SETTINGS:
             metrics |= {name: load[name] for name in ("errors", "timeouts", "upstream_queries")}
         elif "failed_connections" in load:
