@@ -29,6 +29,7 @@ from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
 from run import LOOPBACK, TIMEOUT, install_reference, running_process, socks_address, socks_request
+from bench_anytls import NAME, PADDING, REUSE_RATE, SESSION_OPTIONS, anytls_server, client_config, upstream_sockets
 
 
 CONFIG = """\
@@ -238,6 +239,40 @@ def tcp_connections(proxy, target, seconds, workers):
             "connections_per_second": len(samples) / duration, "rtt_ms": percentiles(samples)}
 
 
+def tcp_reuse(proxy, target, seconds):
+    scheduled = round(seconds * REUSE_RATE)
+    start = time.monotonic()
+    samples = []
+    attempts = failures = 0
+    for index in range(scheduled):
+        due = start + index / REUSE_RATE
+        time.sleep(max(0, due - time.monotonic()))
+        if time.monotonic() >= due + 1 / REUSE_RATE:
+            continue
+        attempts += 1
+        try:
+            started = time.monotonic()
+            with tcp_client(proxy, target, ("127.0.0.2", 0)) as (client, stream):
+                client.sendall(b"E\x5a")
+                if stream.read(1) != b"\x5a":
+                    raise OSError("invalid AnyTLS TCP echo")
+                elapsed = time.monotonic() - started
+                client.shutdown(socket.SHUT_WR)
+                if stream.read(1):
+                    raise OSError("extra data after AnyTLS TCP echo")
+        except OSError:
+            failures += 1
+        else:
+            samples.append(elapsed * 1e3)
+    time.sleep(max(0, start + seconds - time.monotonic()))
+    duration = time.monotonic() - start
+    return {
+        "seconds": duration, "completed": len(samples), "scheduled": scheduled,
+        "failed_connections": failures, "missed_schedule": scheduled - attempts,
+        "connections_per_second": len(samples) / duration, "rtt_ms": percentiles(samples),
+    }
+
+
 @contextmanager
 def held_connections(proxy, target, count):
     with ExitStack() as clients:
@@ -372,7 +407,7 @@ def memory_kib(pid):
     return values
 
 
-def measure(process, work):
+def measure(process, work, upstream=None):
     if process is None:
         return work()
 
@@ -385,12 +420,15 @@ def measure(process, work):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         sampler = pool.submit(sample)
+        upstream_before = sum(cpu_seconds(upstream.pid)) if upstream else None
         user_before, system_before = cpu_seconds(process.pid)
         start = time.monotonic()
         try:
             result = work()
             elapsed = time.monotonic() - start
             user_after, system_after = cpu_seconds(process.pid)
+            if upstream:
+                result["server_cpu_cores"] = (sum(cpu_seconds(upstream.pid)) - upstream_before) / elapsed
         finally:
             stop.set()
         sampler.result()
@@ -417,10 +455,20 @@ def measure(process, work):
     }
 
 
-def trial(binary, server, args, scenario, udp_rate):
+def trial(binary, server, args, scenario, udp_rate, anytls):
     target = server.server_address[1]
     controller = None
-    if not binary:
+    upstream = None
+    seconds = args.seconds
+    if anytls:
+        upstream_port, authority, upstream = anytls
+        proxy, = available_ports(1)
+        seconds = args.anytls_seconds
+        service = running_process(
+            binary, client_config(proxy, upstream_port), proxy,
+            environment={"SSL_CERT_FILE": str(authority)},
+        )
+    elif not binary:
         proxy = None
         service = nullcontext((None, None))
     elif scenario in DNS_SETTINGS:
@@ -444,20 +492,33 @@ def trial(binary, server, args, scenario, udp_rate):
 
             result["idle"] = measure(process, idle)
 
-        if scenario == "tcp":
+        if scenario in ("tcp", "anytls-tcp"):
             warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
                 raise RuntimeError(f"TCP warm-up failed: {warmup}")
-            result["load"] = measure(process, lambda: tcp_download(proxy, target, args.seconds, args.tcp_streams))
+            result["load"] = measure(process, lambda: tcp_download(proxy, target, seconds, args.tcp_streams), upstream)
             result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS)
+        elif scenario == "anytls-reuse":
+            warmup = tcp_reuse(proxy, target, args.warmup)
+            if not warmup["completed"] or warmup["failed_connections"]:
+                raise RuntimeError(f"AnyTLS short-stream warm-up failed: {warmup}")
+            before, observed = upstream_sockets(upstream_port)
+            result["load"] = measure(process, lambda: tcp_reuse(proxy, target, seconds), upstream)
+            after, current = upstream_sockets(upstream_port)
+            new = current - observed
+            result["load"]["reuse"] = {
+                "established_before": len(before), "established_after": len(after),
+                "retained": len(before & after), "new_observed": len(new),
+                "verified": len(before) == 1 and before == after and not new and result["load"]["completed"] > 1,
+            }
         elif udp_rate is not None:
             with udp_client(proxy, target) as (client, header):
                 warmup = udp_echo(client, header, args.warmup, udp_rate, args.udp_payload)
                 if not warmup["received_bytes"]:
                     raise RuntimeError(f"UDP warm-up received no payload: {warmup}")
                 result["load"] = measure(process, lambda: udp_echo(
-                    client, header, args.seconds, udp_rate, args.udp_payload,
-                ))
+                    client, header, seconds, udp_rate, args.udp_payload,
+                ), upstream)
         elif scenario in DNS_SETTINGS:
             port = proxy or target
             fake_ip = scenario == "dns-fake-ip"
@@ -541,10 +602,10 @@ def summarize(runs):
             if name in load
         }
         latency = load.get("rtt_ms", {})
-        if run["workload"] == "udp":
+        if run["workload"] in ("udp", "anytls-udp"):
             for name in ("offered_mbps", "loss_pct", "missed_schedule", "send_errors", "invalid_replies", "late"):
                 metrics[name] = load[name]
-        elif run["workload"] == "tcp":
+        elif run["workload"] in ("tcp", "anytls-tcp"):
             metrics["failed_streams"] = load["failed_streams"]
             metrics["incomplete_latency_requests"] = run["latency"]["requested"] - run["latency"]["completed"]
             latency = run["latency"]["rtt_ms"]
@@ -552,6 +613,11 @@ def summarize(runs):
             metrics |= {name: load[name] for name in ("errors", "timeouts", "upstream_queries")}
         elif "failed_connections" in load:
             metrics["failed_connections"] = load["failed_connections"]
+        if "reuse" in load:
+            metrics["reuse_verified"] = int(load["reuse"]["verified"])
+            metrics["missed_schedule"] = load["missed_schedule"]
+        if "server_cpu_cores" in load:
+            metrics["server_cpu_cores"] = load["server_cpu_cores"]
         metrics.update({f"rtt_{name}_ms": value for name, value in latency.items()})
         if run["binary"] != "direct":
             metrics |= {
@@ -582,13 +648,14 @@ def main():
     parser.add_argument("--candidate", type=Path, default=Path("target/release/oxidepath"))
     parser.add_argument("--baseline", type=Path, help="optional unchanged Oxidepath release for interleaved comparison")
     parser.add_argument("--reference-archive", type=Path)
+    parser.add_argument("--suite", choices=("direct", "anytls"), default="direct")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
                         choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate",
-                                 "tcp-active", *DNS_SETTINGS),
-                        help="workload to run (repeatable, default: all)")
+                                 "tcp-active", *DNS_SETTINGS, "anytls-tcp", "anytls-reuse", "anytls-udp"),
+                        help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
@@ -597,21 +664,27 @@ def main():
                         help="target request rate (repeatable, default: 10000)")
     parser.add_argument("--udp-payload", type=int, default=1200,
                         help="application payload bytes per request, excluding SOCKS5 headers")
+    parser.add_argument("--anytls-seconds", type=float, default=4)
+    parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
+                        help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
     args.udp_rate = list(dict.fromkeys(args.udp_rate or [10_000]))
+    args.anytls_udp_rate = list(dict.fromkeys(args.anytls_udp_rate or [1_000, 5_000, 10_000]))
+    if any(name.startswith("anytls-") != (args.suite == "anytls") for name in args.scenario or []):
+        parser.error("each --scenario must belong to the chosen --suite")
     if platform.system() != "Linux":
         parser.error("process measurements require Linux /proc")
     for path in (args.candidate, args.baseline):
         if path is not None and not path.is_file():
             parser.error(f"missing release binary: {path}")
-    for name in ("seconds", "warmup"):
+    for name in ("seconds", "warmup", "anytls_seconds"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name} must be finite and positive")
     counts = (args.rounds, args.tcp_streams, args.connection_workers, args.active_connections,
-              args.dns_workers, *args.udp_rate)
+              args.dns_workers, *args.udp_rate, *args.anytls_udp_rate)
     if min(counts) < 1 or not 8 <= args.udp_payload <= 65_497:
         parser.error("use positive counts and a UDP payload between 8 and 65497 bytes")
-    with tempfile.TemporaryDirectory(prefix="oxidepath-bench-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="oxidepath-bench-") as temporary, ExitStack() as services:
         temporary = Path(temporary)
         candidate = args.candidate.resolve()
         reference = install_reference(args.reference_archive, temporary)
@@ -624,7 +697,8 @@ def main():
         cpu_info = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0].splitlines()
         cpu_fields = (line.partition(":")[::2] for line in cpu_info)
         report = {
-            "schema_version": 2,
+            "schema_version": 3,
+            "suite": args.suite,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "environment": {
                 "architecture": platform.machine(), "kernel": platform.release(),
@@ -643,6 +717,8 @@ def main():
                 "tcp_transfers": TCP_TRANSFERS,
                 "tcp_latency_requests": TCP_LATENCY_REQUESTS,
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
+                "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
+                "anytls_reuse_connections_per_second": REUSE_RATE,
             },
             "proxy_config": CONFIG,
             "dns_config": {"ipv6": False, "use-system-hosts": False, "settings": DNS_SETTINGS,
@@ -660,20 +736,34 @@ def main():
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
+        anytls = None
         trial_info = {}
         try:
+            if args.suite == "anytls":
+                report["anytls"] = {
+                    "server": "mihomo", "sni": NAME, "session": SESSION_OPTIONS,
+                    "server_padding": PADDING.decode(),
+                }
+                anytls = services.enter_context(anytls_server(reference, temporary))
+                scenarios = [
+                    ("anytls-tcp", "anytls-tcp", None, TcpServer, TcpOrigin),
+                    ("anytls-reuse", "anytls-reuse", None, TcpServer, TcpOrigin),
+                    *((f"anytls-udp-{rate}", "anytls-udp", rate, UdpEchoServer, UdpOrigin)
+                      for rate in args.anytls_udp_rate),
+                ]
             for scenario, workload, udp_rate, server_type, handler in scenarios:
                 if args.scenario and workload not in args.scenario:
                     continue
                 with origin(server_type, handler) as server:
                     for index in range(args.rounds):
-                        for name in ("direct", *orders[index % len(orders)]):
+                        order = orders[index % len(orders)]
+                        for name in order if anytls else ("direct", *order):
                             if name == "direct" and scenario in {"dns-fake-ip", "tcp-active"}:
                                 continue
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}
                             before = cpu_affinity_load()
-                            result = trial(binaries[name], server, args, scenario, udp_rate)
+                            result = trial(binaries[name], server, args, scenario, udp_rate, anytls)
                             result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
                             report["runs"].append(trial_info | result)
                             load = result["load"]

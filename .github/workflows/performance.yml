@@ -2,10 +2,10 @@ name: Performance comparison
 
 on:
   push:
-    branches: [perf/tcp-udp]
+    branches: [perf/anytls-baseline]
     paths:
       - .github/workflows/performance.yml
-      - benchmarks/*.py
+      - benchmarks/bench*.py
       - compat/**
       - src/**
       - Cargo.toml
@@ -15,7 +15,11 @@ on:
       baseline_ref:
         description: Git ref for the unchanged Oxidepath build
         required: true
-        default: 89e952dfb1a5d50db60916204da89e509fbf7802
+        default: 7940c0bd019db18505897d77660ea895d2dc3e47
+      compare_candidate:
+        description: Also build this workflow's revision as a distinct candidate
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,14 +28,15 @@ jobs:
   compare:
     name: ${{ matrix.os }} replica ${{ matrix.replica }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         replica: [1, 2]
     env:
-      BASELINE_REF: ${{ inputs.baseline_ref || '89e952dfb1a5d50db60916204da89e509fbf7802' }}
+      BASELINE_REF: ${{ inputs.baseline_ref || '7940c0bd019db18505897d77660ea895d2dc3e47' }}
+      COMPARE_CANDIDATE: ${{ inputs.compare_candidate && 'true' || 'false' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -53,6 +58,7 @@ jobs:
           restore-keys: |
             perf-v2-${{ matrix.os }}-rust1.89.0-
       - name: Build baseline and candidate
+        id: build
         run: |
           rustup toolchain install 1.89.0 --profile minimal
           mkdir -p "$RUNNER_TEMP/oxidepath-baseline"
@@ -62,18 +68,26 @@ jobs:
           candidate_target="$RUNNER_TEMP/oxidepath-candidate-target"
           CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
-          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked
           baseline_binary="$baseline_target/release/oxidepath"
-          candidate_binary="$candidate_target/release/oxidepath"
-          if cmp -s "$baseline_binary" "$candidate_binary"; then
-            echo "::error::Baseline and candidate produced identical binaries"
-            exit 1
+          candidate_binary="$baseline_binary"
+          candidate_commit="$baseline_commit"
+          if [[ "$COMPARE_CANDIDATE" == true ]]; then
+            CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked
+            candidate_binary="$candidate_target/release/oxidepath"
+            candidate_commit="$GITHUB_SHA"
+            if cmp -s "$baseline_binary" "$candidate_binary"; then
+              echo "::error::Baseline and candidate produced identical binaries"
+              exit 1
+            fi
           fi
+          echo "candidate_binary=$candidate_binary" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/benchmark-results"
-          jq -n --arg baseline "$baseline_commit" --arg candidate "$GITHUB_SHA" \
+          jq -n --arg baseline "$baseline_commit" --arg candidate "$candidate_commit" \
+            --arg harness "$GITHUB_SHA" --argjson compare_candidate "$COMPARE_CANDIDATE" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg replica "${{ matrix.replica }}" \
-            '{baseline: $baseline, candidate: $candidate, run: $run, attempt: $attempt, replica: $replica}' \
+            '{baseline: $baseline, candidate: $candidate, harness: $harness,
+              compare_candidate: $compare_candidate, run: $run, attempt: $attempt, replica: $replica}' \
             > "$RUNNER_TEMP/benchmark-results/build.json"
       - name: Save Cargo cache
         if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -86,14 +100,33 @@ jobs:
             ${{ runner.temp }}/oxidepath-baseline-target/release
             ${{ runner.temp }}/oxidepath-candidate-target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-      - name: Measure network and resource use
+      - name: Measure direct network and resource use
+        env:
+          CANDIDATE_BINARY: ${{ steps.build.outputs.candidate_binary }}
         run: |
+          baseline=()
+          if [[ "$COMPARE_CANDIDATE" == true ]]; then
+            baseline=(--baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath")
+          fi
           python3 benchmarks/bench.py \
-            --candidate "$RUNNER_TEMP/oxidepath-candidate-target/release/oxidepath" \
-            --baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath" \
+            --candidate "$CANDIDATE_BINARY" "${baseline[@]}" \
             --rounds 6 --seconds 2 --warmup 0.5 \
             --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
             > "$RUNNER_TEMP/benchmark-results/benchmark.json"
+      - name: Measure AnyTLS network and resource use
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CANDIDATE_BINARY: ${{ steps.build.outputs.candidate_binary }}
+        run: |
+          baseline=()
+          if [[ "$COMPARE_CANDIDATE" == true ]]; then
+            baseline=(--baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath")
+          fi
+          python3 benchmarks/bench.py --suite anytls \
+            --candidate "$CANDIDATE_BINARY" "${baseline[@]}" \
+            --rounds 6 --seconds 2 --warmup 0.5 \
+            --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
+            > "$RUNNER_TEMP/benchmark-results/anytls.json"
       - name: Save raw rounds and build revisions
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
