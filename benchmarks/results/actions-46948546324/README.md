@@ -15,6 +15,8 @@
 
 候选的 ARM64 64 流下载吞吐较 mihomo 低约 **15%**，CPU/GiB 高约 **39%**。meow-rs 的 64 流后建连加前三次回显约为 1.03 / 1.71 毫秒，候选为 31.26 / 34.95 毫秒。保留实验数据，撤回游标改动，继续拆分建连、首包与后续回显。
 
+候选的 64 流 P99 落在前 12 次回显中的样本为 **14/16 / 16/16**。去掉这 12 次后，候选 P99 为 **0.154 / 0.228 毫秒**，mihomo 为 **0.142 / 0.278 毫秒**。整体尾延迟差距主要集中在短流开始阶段。
+
 候选运行时代码已在两架构各通过 1,675 项固定版差分和 229 项 Rust Anything 行为检查。[兼容 CI](https://github.com/Fu021/Oxidepath/actions/runs/46947381211)
 
 复跑使用指向 `3ff22bb` 的分支或标签，选择 `anytls-buffer`、`baseline_kind=previous`、`baseline_ref=87cfc00`。[性能工作流](https://github.com/Fu021/Oxidepath/actions/runs/46948546324) · [四流下载](anytls-tcp-4.png) · [64 流下载](anytls-tcp-64.png) · [四流上传](anytls-upload-4.png) · [审计](audit.json) · [回显分段数据](echo-analysis.json)

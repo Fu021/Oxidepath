@@ -339,7 +339,7 @@ impl Association {
         Ok(())
     }
 
-    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Bytes)> {
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         while let Some(frame) = self.receiver.recv().await {
             let Some(fragment) = parse_datagram(frame) else {
                 continue;

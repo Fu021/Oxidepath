@@ -255,7 +255,7 @@ impl Association {
         Ok(())
     }
 
-    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Bytes)> {
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         while let Some(fragment) = self.receiver.recv().await {
             if let Some(packet) = self.fragments.receive(fragment) {
                 return Ok(packet);
