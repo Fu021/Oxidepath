@@ -6,6 +6,7 @@ mod http;
 mod hysteria2;
 mod load_balance;
 mod provider;
+mod reality;
 mod shadowsocks;
 mod shadowsocks2022;
 mod snell;
@@ -52,7 +53,7 @@ use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::material as tls_material;
-pub(crate) use tls::{CertificateCheck, ClientCredentials, Stream, connect_origin};
+pub(crate) use tls::{CertificateCheck, ClientCredentials, SecuredStream, Stream, connect_origin};
 use trojan::{Trojan, TrojanOptions};
 pub(crate) use trojan::{
     TrojanAssociation, TrojanTransport, UDP_FRAME_LIMIT, password_key as trojan_password_key,

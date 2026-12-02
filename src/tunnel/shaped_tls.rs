@@ -110,6 +110,14 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         (self.socket, self.tls)
     }
 
+    pub(crate) fn get_ref(&self) -> (&Io, &ClientConnection) {
+        (&self.socket, &self.tls)
+    }
+
+    pub(crate) fn get_mut(&mut self) -> (&mut Io, &mut ClientConnection) {
+        (&mut self.socket, &mut self.tls)
+    }
+
     fn read_tls(&mut self, context: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut socket = SocketIo {
             socket: &mut self.socket,

@@ -50,6 +50,7 @@ impl Client {
 
     pub async fn connect(&self, stream: Stream) -> io::Result<grpc::Stream> {
         if let Either::Right(tls) = &stream
+            && let Either::Left(tls) = tls.as_ref()
             && tls.get_ref().1.alpn_protocol() != Some(b"h2")
         {
             return Err(io::Error::new(

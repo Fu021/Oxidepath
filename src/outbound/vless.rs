@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    V2rayTransport, grpc,
+    V2rayTransport, grpc, reality,
     tls::{self, Stream},
     v2ray_h2, v2ray_http, websocket,
 };
@@ -48,10 +48,12 @@ pub(crate) struct VlessOptions {
     skip_cert_verify: bool,
     name_cert_verify: String,
     fingerprint: String,
+    client_fingerprint: String,
     certificate: String,
     private_key: String,
     alpn: Option<Vec<String>>,
     ech_opts: tls::EchOptions,
+    reality_opts: reality::Options,
     network: String,
     ws_opts: websocket::Options,
     grpc_opts: grpc::Options,
@@ -145,9 +147,20 @@ impl Vless {
             &options.servername
         };
         let ech = options.ech_opts.parse(server_name)?;
+        let reality = options.reality_opts.parse()?;
+        if reality.is_some() && !options.tls {
+            return Err(invalid("REALITY requires TLS"));
+        }
         let tls = options
             .tls
             .then(|| {
+                if let Some(config) = reality
+                    && !matches!(transport, Transport::WebSocket(_))
+                {
+                    return Ok(tls::TransportClient::Reality(Box::new(
+                        reality::Client::new(server_name, config, &options.client_fingerprint)?,
+                    )));
+                }
                 tls::TransportClient::new(
                     server_name,
                     directory,
@@ -253,7 +266,16 @@ impl Vless {
             let mut stream = tls
                 .connect_stream(vision::RecordStream::new(socket), config, resolver)
                 .await?;
-            if stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+            let version = match &stream {
+                Either::Left(tls) => {
+                    tls.get_ref().1.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+                }
+                Either::Right(tls) => {
+                    tls.get_ref().1.protocol_version()
+                        == Some(rustls_shaped::ProtocolVersion::TLSv1_3)
+                }
+            };
+            if !version {
                 return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
             }
             vision::append_initial(&mut header, &self.uuid);

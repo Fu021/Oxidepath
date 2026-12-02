@@ -39,9 +39,13 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{Resolver, resolve_ech},
+    tunnel::shaped_tls,
 };
 
-pub(crate) type Stream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
+use super::reality;
+
+pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
+pub(crate) type Stream = Either<TcpStream, Box<SecuredStream<TcpStream>>>;
 
 static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
@@ -85,6 +89,7 @@ pub(super) struct Client {
 pub(super) enum TransportClient {
     Standard(Client),
     Ech(Box<EchClient>),
+    Reality(Box<reality::Client>),
 }
 
 impl TransportClient {
@@ -118,13 +123,17 @@ impl TransportClient {
         stream: Io,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<TlsStream<Io>>
+    ) -> io::Result<SecuredStream<Io>>
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
         match self {
-            Self::Standard(client) => client.connect_stream(stream).await,
-            Self::Ech(client) => client.connect_stream(stream, config, resolver).await,
+            Self::Standard(client) => client.connect_stream(stream).await.map(Either::Left),
+            Self::Ech(client) => client
+                .connect_stream(stream, config, resolver)
+                .await
+                .map(Either::Left),
+            Self::Reality(client) => client.connect(stream).await.map(Either::Right),
         }
     }
 }
@@ -212,9 +221,9 @@ impl EchClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Stream> {
-        Ok(Either::Right(Box::new(
+        Ok(Either::Right(Box::new(Either::Left(
             self.connect_stream(stream, config, resolver).await?,
-        )))
+        ))))
     }
 
     async fn connect_stream<Io>(
@@ -289,7 +298,9 @@ impl Client {
     }
 
     pub async fn connect(&self, stream: TcpStream) -> io::Result<Stream> {
-        Ok(Either::Right(Box::new(self.connect_stream(stream).await?)))
+        Ok(Either::Right(Box::new(Either::Left(
+            self.connect_stream(stream).await?,
+        ))))
     }
 
     pub async fn connect_stream<Io>(&self, stream: Io) -> io::Result<TlsStream<Io>>
