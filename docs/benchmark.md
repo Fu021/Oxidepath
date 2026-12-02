@@ -8,8 +8,8 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 上传帧复用使四流 CPU/GiB 比 main 低 **12.6% / 6.9%**。64 流收尾改动在多批缩短下载后的短流建连与回显，但 P99 仍高。新一轮套接字快照均保有上游连接且未观察到新端点，尚不能证明具体复用关系。ARM64 64 流吞吐比原版低约 **16%**，CPU/GiB 高约 **42%**。[上传](../benchmarks/results/actions-46915763807/) · [收尾试验](../benchmarks/results/actions-46934238893/) · [多流复测](../benchmarks/results/actions-46934240497/) · [会话快照](../benchmarks/results/actions-46936373573/) |
-| VLESS Vision | 32 KiB 下载缓冲与结束填充后放宽 TLS 记录边界的合并候选，普通 TCP 吞吐比 mihomo 快 **14.3% / 4.3%**，比 meow-rs 慢 **1.0% / 3.8%**。内层 TLS 1.3 CPU/GiB 仍约为 mihomo 的 **2.9 / 2.5 倍**。[四机复测](../benchmarks/results/actions-46937300029/) · [缓冲试验](../benchmarks/results/actions-46919354625/) |
+| AnyTLS | 接收缓冲游标在独立对照中使 64 流后短回显 P99 降低 **35% / 43%**，但 ARM64 四流后的建连加前三次回显增加 **1.57 毫秒**。64 流 CPU/GiB 持平，ARM64 仍比 mihomo 高约 **42%–48%**。[独立对照](../benchmarks/results/actions-46944561758/) · [main 对照](../benchmarks/results/actions-46944284838/) · [会话快照](../benchmarks/results/actions-46936373573/) |
+| VLESS Vision | 放宽 TLS 记录边界在独立对照中使普通 TCP 吞吐提高 **9.8% / 14.0%**，CPU/GiB 低 **23.6% / 24.1%**。相对 mihomo 普通 TCP 已领先，内层 TLS 1.3 CPU/GiB 仍高。[独立对照](../benchmarks/results/actions-46944743821/) · [main 对照](../benchmarks/results/actions-46937300029/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
 | Hysteria2 | 32 KiB 下载缓冲四流复测比 mihomo 快 **34.6% / 33.8%**，比 meow-rs 慢 **3.6% / 9.2%**，CPU/GiB 比两者低。10k UDP 客户端用 **0.66 / 0.80 核**，mihomo 为 **1.14 / 1.20 核**，ARM64 仍有少量丢包。[四机复测](../benchmarks/results/actions-46937300029/) · [UDP 头缓存试验](../benchmarks/results/actions-46919354625/) |
 | 直连 | 独立回显进程补齐 ARM64 35k、40k 各 **8/8** 个等发包率配对。40k 四方丢包中位数均为 0%，当前 CPU 比 mihomo 低 **37% / 24%**；ARM64 SOCKS5 / HTTP CONNECT 4 KiB 吞吐仍约低 **9%**。[四机复测](../benchmarks/results/actions-46941742760/) · [旧负载阶梯](../benchmarks/results/actions-46925241917/) |
