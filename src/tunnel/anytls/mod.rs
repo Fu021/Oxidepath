@@ -18,11 +18,10 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_util::sync::CancellationToken;
-
-use crate::outbound::Stream;
+use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
+use super::shadowtls;
 
 const WASTE: u8 = 0;
 const SYN: u8 = 1;
@@ -43,6 +42,8 @@ pub(crate) struct Client {
     pool: Arc<Pool>,
     metadata: String,
 }
+
+pub(crate) type Stream = Either<crate::outbound::Stream, Box<shadowtls::V2Stream>>;
 
 type Padding = Arc<RwLock<Arc<Scheme>>>;
 

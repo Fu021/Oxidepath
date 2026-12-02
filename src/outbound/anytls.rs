@@ -5,14 +5,19 @@ use std::{
     time::Duration,
 };
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::{
+    digest::{SHA256, digest},
+    hmac,
+};
 use serde::Deserialize;
-use tokio::io::DuplexStream;
+use tokio::{io::DuplexStream, net::TcpStream};
+use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
+use tokio_util::either::Either;
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, anytls, dial_endpoint, statistics::make_id, uot},
+    tunnel::{Target, anytls, dial_endpoint, shadowtls, statistics::make_id, uot},
 };
 
 use super::{encode_socks_address, tls};
@@ -31,12 +36,26 @@ pub(crate) struct AnyTlsOptions {
     fingerprint: String,
     certificate: String,
     private_key: String,
+    shadow_tls_opts: ShadowTlsOptions,
     udp: bool,
     client_metadata: String,
     idle_session_check_interval: i64,
     idle_session_timeout: i64,
     min_idle_session: i64,
     disable_reuse: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ShadowTlsOptions {
+    version: i32,
+    password: String,
+}
+
+enum Transport {
+    Tls(tls::Client),
+    ShadowTlsV1(tls::Client),
+    ShadowTlsV2(tls::Client, Box<hmac::Key>),
 }
 
 pub(crate) struct AnyTls {
@@ -46,7 +65,7 @@ pub(crate) struct AnyTls {
     pub server: Target,
     pub udp: bool,
     password: [u8; 32],
-    tls: tls::Client,
+    transport: Transport,
     session: anytls::Client,
 }
 
@@ -60,22 +79,7 @@ impl AnyTls {
                 "AnyTLS outbounds require a name, server and nonzero port",
             ));
         }
-        let tls = tls::Client::new(
-            if options.sni.is_empty() {
-                &options.server
-            } else {
-                &options.sni
-            },
-            directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: options.alpn.as_deref(),
-            },
-        )?;
+        let transport = Transport::new(&options, directory)?;
         let interval = |seconds: i64| {
             let seconds = u32::try_from(seconds).unwrap_or_default();
             Duration::from_secs(u64::from(if seconds > 5 { seconds } else { 30 }))
@@ -100,7 +104,7 @@ impl AnyTls {
                 .as_ref()
                 .try_into()
                 .unwrap(),
-            tls,
+            transport,
             session,
         })
     }
@@ -116,7 +120,7 @@ impl AnyTls {
         let connect = async {
             let socket = dial_endpoint(&self.server, config, resolver).await?;
             let peer = socket.peer_addr()?.ip().to_canonical();
-            Ok((self.tls.connect(socket).await?, peer))
+            Ok((self.transport.connect(socket).await?, peer))
         };
         self.session
             .open(destination, &self.password, connect)
@@ -132,5 +136,73 @@ impl AnyTls {
         let version = uot::Version::V2;
         let (stream, _) = self.connect(&version.target(), config, resolver).await?;
         Ok(uot::Association::new(stream, version, address))
+    }
+}
+
+impl Transport {
+    fn new(options: &AnyTlsOptions, directory: &Path) -> io::Result<Self> {
+        let shadow = &options.shadow_tls_opts;
+        let version = match shadow.version {
+            0 if !shadow.password.is_empty() => 2,
+            supported @ 0..=2 => supported,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported AnyTLS ShadowTLS version",
+                ));
+            }
+        };
+        let server = if options.sni.is_empty() {
+            &options.server
+        } else {
+            &options.sni
+        };
+        let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: options
+                .alpn
+                .as_deref()
+                .or_else(|| (version != 0).then_some(default_alpn.as_slice())),
+        };
+        if version == 0 {
+            return Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?));
+        }
+        let versions = if version == 1 {
+            &[&TLS12]
+        } else {
+            DEFAULT_VERSIONS
+        };
+        let mut config = tls::client_config(directory, tls_options, versions)?;
+        config.resumption = Resumption::disabled();
+        let client = tls::Client::with_config(server, config)?;
+        if version == 1 {
+            Ok(Self::ShadowTlsV1(client))
+        } else {
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                shadow.password.as_bytes(),
+            );
+            Ok(Self::ShadowTlsV2(client, Box::new(key)))
+        }
+    }
+
+    async fn connect(&self, socket: TcpStream) -> io::Result<anytls::Stream> {
+        match self {
+            Self::Tls(client) => Ok(Either::Left(client.connect(socket).await?)),
+            Self::ShadowTlsV1(client) => {
+                let (socket, _) = client.connect_stream(socket).await?.into_inner();
+                Ok(Either::Left(Either::Left(socket)))
+            }
+            Self::ShadowTlsV2(client, key) => {
+                let handshake = shadowtls::V2Handshake::new(socket, key);
+                let (handshake, _) = client.connect_stream(handshake).await?.into_inner();
+                Ok(Either::Right(Box::new(handshake.into_stream())))
+            }
+        }
     }
 }

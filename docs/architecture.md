@@ -26,7 +26,7 @@ Oxidepath/
 │   │   ├── vless_udp.rs         VLESS 固定目标 UDP、XUDP 和 packetaddr 入站分帧
 │   │   └── websocket.rs         服务端 WebSocket、HTTP Upgrade 和 early data
 │   ├── outbound/
-│   │   ├── anytls.rs           AnyTLS 出站 TLS 配置、认证与 UoT v2
+│   │   ├── anytls.rs           AnyTLS 出站认证、TLS 与 ShadowTLS 配置、UoT v2
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
 │   │   ├── grpc.rs              Trojan、VMess 和 VLESS 的 gRPC 出站参数与拨号
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
@@ -59,6 +59,7 @@ Oxidepath/
 │   │   │   ├── hop.rs           QUIC 会话内的 UDP 目标端口跳跃
 │   │   │   └── obfs.rs          Salamander 编解码与 Gecko 分片重组
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
+│   │   ├── shadowtls.rs         ShadowTLS v2 握手认证与记录分帧
 │   │   ├── snell/
 │   │   │   ├── mod.rs           Snell 请求、连接复用与 UDP 封装
 │   │   │   ├── obfs.rs          HTTP 和 TLS simple-obfs
@@ -119,6 +120,7 @@ Oxidepath/
 │   ├── trojan_transport_cases.py Trojan WebSocket、HTTP Upgrade 和 gRPC 出站差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
+│   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1/v2 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分

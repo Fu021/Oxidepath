@@ -73,13 +73,13 @@ pub(super) struct Client {
 
 impl Client {
     pub fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
+        Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)
+    }
+
+    pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {
         Ok(Self {
             server_name: parse_name(server)?,
-            connector: TlsConnector::from(Arc::new(client_config(
-                directory,
-                options,
-                DEFAULT_VERSIONS,
-            )?)),
+            connector: TlsConnector::from(Arc::new(config)),
         })
     }
 

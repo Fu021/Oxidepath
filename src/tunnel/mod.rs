@@ -3,6 +3,7 @@ pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
 pub(crate) mod quic;
+pub(crate) mod shadowtls;
 pub(crate) mod snell;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;

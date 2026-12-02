@@ -1,11 +1,10 @@
 import json
 import re
-import socket
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
-from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, wait_for_stream
+from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
 from udp_cases import START_TIMEOUT, round_trip, udp_socket
 
 
@@ -13,33 +12,16 @@ PSK = "oxidepath-snell-fixture-key"
 TARGET_NAME = "snell-target.invalid"
 WRONG_KEY_TARGET = "snell-auth.invalid"
 REUSE_TARGETS = ("snell-first.invalid", "snell-second.invalid")
-GREETING = b"snell ready"
 
 
 class SnellOrigin(StreamingOrigin):
-    def handle(self):
-        self.request.settimeout(TIMEOUT)
-        try:
-            self.request.sendall(GREETING)
-        except (ConnectionError, TimeoutError):
-            return
-        super().handle()
+    greeting = b"snell ready"
 
 
 def snell_probe(proxy, host, port, payload, *, timeout=TIMEOUT, half_close=False):
-    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    with socket.create_connection((LOOPBACK, proxy), timeout) as client, client.makefile("rb") as stream:
-        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
-        status = stream.readline().split()[1:2]
-        while stream.readline() not in (b"", b"\r\n"):
-            pass
-        if status != [b"200"] or stream.read(len(GREETING)) != GREETING:
-            return False
-        client.sendall(payload)
-        if half_close:
-            client.shutdown(socket.SHUT_WR)
-            return stream.read() == payload
-        return stream.read(len(payload)) == payload
+    return stream_probe(
+        proxy, host, port, payload, timeout, greeting=SnellOrigin.greeting, half_close=half_close,
+    )
 
 
 def exercise_snell(binary, reference, running_service, check_config, socks_address):

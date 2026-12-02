@@ -253,7 +253,15 @@ rules:
 
 AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server`。可指定 `alpn`、`name-cert-verify`、证书 `fingerprint` 及客户端 `certificate` 和 `private-key`。`udp: true` 启用 UoT v2。
 
-客户端默认复用空闲 TLS 会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。现有实现使用 Rustls，`client-fingerprint` 和 ECH 等 TLS 扩展仍待支持。
+使用 ShadowTLS 服务端时，在出站节点设置 `shadow-tls-opts`。v1 使用 TLS 1.2 握手，v2 支持 TLS 1.2 和 1.3。v2 的外层密码设置在 `shadow-tls-opts.password`，节点的 `password` 用于 AnyTLS 认证。填写外层密码并省略 `shadow-tls-opts.version` 时，默认使用 v2。`sni` 填握手源的证书名称。
+
+```yaml
+    shadow-tls-opts:
+      version: 2
+      password: your-shadowtls-password
+```
+
+客户端默认复用空闲会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。`client-fingerprint`、ECH 和 ShadowTLS v3 仍待支持。
 
 ## 配置 Hysteria2 出站
 

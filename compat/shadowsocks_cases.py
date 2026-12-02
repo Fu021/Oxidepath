@@ -16,9 +16,13 @@ STREAM_PAYLOAD = bytes(range(256)) * 193
 
 
 class StreamingOrigin(socketserver.BaseRequestHandler):
+    greeting = b""
+
     def handle(self):
         self.request.settimeout(TIMEOUT)
         try:
+            if self.greeting:
+                self.request.sendall(self.greeting)
             while payload := self.request.recv(65536):
                 self.request.sendall(payload)
         except (ConnectionError, TimeoutError):
@@ -41,16 +45,22 @@ def stream_origin(host=LOOPBACK, *, handler=StreamingOrigin):
             worker.join()
 
 
-def stream_probe(proxy, host, port, payload, timeout=TIMEOUT):
+def stream_probe(proxy, host, port, payload, timeout=TIMEOUT, *, greeting=b"", half_close=False):
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     with socket.create_connection((LOOPBACK, proxy), timeout) as client, client.makefile("rb") as stream:
-        client.sendall(
-            f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode() + payload
-        )
+        request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode()
+        client.sendall(request if greeting else request + payload)
         status = stream.readline().split()[1:2]
         while stream.readline() not in (b"", b"\r\n"):
             pass
-        return status == [b"200"] and stream.read(len(payload)) == payload
+        if status != [b"200"] or (greeting and stream.read(len(greeting)) != greeting):
+            return False
+        if greeting:
+            client.sendall(payload)
+        if half_close:
+            client.shutdown(socket.SHUT_WR)
+            return stream.read() == payload
+        return stream.read(len(payload)) == payload
 
 
 def wait_for_stream(proxy, origin):
