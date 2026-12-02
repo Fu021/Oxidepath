@@ -40,7 +40,7 @@ Oxidepath/
 │   │   ├── snell.rs             Snell 出站选项与拨号
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
-│   │   ├── tls_fingerprint.rs   AnyTLS 出站的 Chrome ClientHello 配置
+│   │   ├── tls_fingerprint.rs   AnyTLS 出站的浏览器 ClientHello 配置
 │   │   ├── trojan.rs            Trojan TLS、WebSocket、HTTP Upgrade、gRPC 和流式 UDP
 │   │   ├── tuic.rs              TUIC v5 出站配置与 TLS 参数
 │   │   ├── v2ray_h2.rs          VMess 和 VLESS 共用的原生 HTTP/2 出站传输
@@ -125,7 +125,7 @@ Oxidepath/
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分
 │   ├── anytls_ech_cases.py     AnyTLS ECH 与代理服务器 DNS 差分
-│   ├── anytls_fingerprint_cases.py AnyTLS Chrome 握手和转发差分
+│   ├── anytls_fingerprint_cases.py AnyTLS 浏览器握手和转发差分
 │   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分

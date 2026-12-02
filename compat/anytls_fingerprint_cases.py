@@ -15,7 +15,9 @@ from udp_cases import udp_socket, wait_for_udp
 
 SERVER_NAME = "anytls-fingerprint.test"
 TARGET_NAME = "anytls-target.invalid"
-FINGERPRINTS = ("chrome", "chrome120")
+CHROME = ("chrome", "chrome120")
+FINGERPRINTS = (*CHROME, "firefox", "firefox120", "safari", "safari16", "ios", "edge", "qq")
+RANDOM_PROFILES = ("chrome", "firefox", "safari", "ios")
 
 
 def grease(value):
@@ -45,7 +47,7 @@ def read_hello(upstream):
     return data
 
 
-def observe_hello(upstream):
+def observe_hello(upstream, *, ordered=False):
     hello = read_hello(upstream)
     session_length = hello[38]
     offset = 39 + session_length
@@ -63,7 +65,7 @@ def observe_hello(upstream):
         payload = hello[offset + 4:offset + 4 + length]
         if extension == 21:
             if any(payload) or offset + 4 + length != end or not 512 <= len(hello) <= 516:
-                raise ValueError("unexpected Chrome ClientHello padding")
+                raise ValueError("unexpected ClientHello padding")
         elif grease(extension):
             extension_order.append("grease")
             grease_extensions.append(length)
@@ -78,11 +80,11 @@ def observe_hello(upstream):
         group, length = struct.unpack_from("!HH", share_data, offset)
         shares.append([normalize(group), length])
         offset += 4 + length
-    ech = extensions[65037]
+    ech = extensions.get(65037, b"")
     enc_length = int.from_bytes(ech[6:8], "big")
     encrypted_length_offset = 8 + enc_length
     encrypted_length = int.from_bytes(ech[encrypted_length_offset:encrypted_length_offset + 2], "big")
-    return {
+    result = {
         "session-length": session_length,
         "cipher-suites": ciphers,
         "extensions": sorted(extensions),
@@ -96,15 +98,30 @@ def observe_hello(upstream):
         "versions": words(extensions[43][1:]),
         "signature-algorithms": words(extensions[13][2:]),
         "alpn": extensions[16].hex(),
-        "alps": extensions.get(17613, extensions.get(17513)).hex(),
-        "cert-compression": words(extensions[27][1:]),
+        "alps": extensions.get(17613, extensions.get(17513, b"")).hex(),
+        "cert-compression": words(extensions.get(27, b"")[1:]),
         "ech-grease": (
-            ech[:5] == b"\x00\x00\x01\x00\x01"
+            ech[:5] in (b"\x00\x00\x01\x00\x01", b"\x00\x00\x01\x00\x03")
             and enc_length == 32
-            and encrypted_length in (144, 176, 208, 240)
+            and encrypted_length in (144, 176, 208, 239, 240)
             and len(ech) == encrypted_length_offset + 2 + encrypted_length
         ),
     }
+    if ordered:
+        result["extension-order"] = extension_order
+    for code, name in ((28, "record-size-limit"), (34, "delegated-credentials")):
+        if code in extensions:
+            result[name] = extensions[code].hex()
+    return result
+
+
+def request_hello(wire, proxy, socks_address, *, ordered):
+    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
+        client.sendall(b"\x05\x01\x00")
+        if stream.read(2) != b"\x05\x00":
+            raise ValueError("SOCKS5 did not accept no authentication")
+        client.sendall(b"\x05\x01\x00" + socks_address(LOOPBACK, 443) + b"fingerprint")
+        return observe_hello(wire, ordered=ordered)
 
 
 def exercise_anytls_fingerprints(binary, reference, running_service, check_config, socks_address):
@@ -136,7 +153,7 @@ def exercise_anytls_fingerprints(binary, reference, running_service, check_confi
         }
         environment = {"SSL_CERT_FILE": str(authority[0])}
         with running_service(reference, json.dumps(server_config), upstream):
-            for name in (*FINGERPRINTS, "none", "unrecognized"):
+            for name in (*FINGERPRINTS, "random", "none", "unrecognized"):
                 prefix = f"anytls-fingerprint-{name}"
                 node = outbound | {"client-fingerprint": name}
                 results[f"{prefix}-config"] = check_config(
@@ -152,7 +169,7 @@ def exercise_anytls_fingerprints(binary, reference, running_service, check_confi
                         "MATCH,Relay",
                     ],
                 }
-                if name in FINGERPRINTS:
+                if name in (*FINGERPRINTS, "random"):
                     with socket.create_server((LOOPBACK, 0)) as wire:
                         wire.settimeout(TIMEOUT)
                         wire_node = node | {"port": wire.getsockname()[1], "alpn": ["custom-alpn"]}
@@ -161,17 +178,19 @@ def exercise_anytls_fingerprints(binary, reference, running_service, check_confi
                         }
                         with running_service(binary, json.dumps(wire_config), proxy):
                             wait_for_stream(proxy, ready)
-                            with (
-                                socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client,
-                                client.makefile("rb") as stream,
-                            ):
-                                client.sendall(b"\x05\x01\x00")
-                                if stream.read(2) != b"\x05\x00":
-                                    raise ValueError("SOCKS5 did not accept no authentication")
-                                client.sendall(
-                                    b"\x05\x01\x00" + socks_address(LOOPBACK, 443) + b"fingerprint",
-                                )
-                                results[f"{prefix}-hello"] = observe_hello(wire)
+                            hello = request_hello(
+                                wire, proxy, socks_address, ordered=name not in (*CHROME, "random"),
+                            )
+                            if name == "random":
+                                second = request_hello(wire, proxy, socks_address, ordered=False)
+                                profiles = [{
+                                    key: value for key, value in
+                                    results[f"anytls-fingerprint-{profile}-hello"].items()
+                                    if key != "extension-order"
+                                } for profile in RANDOM_PROFILES]
+                                results[f"{prefix}-stable-profile"] = hello == second and hello in profiles
+                            else:
+                                results[f"{prefix}-hello"] = hello
                 with running_service(binary, json.dumps(configuration), proxy, environment=environment):
                     wait_for_stream(proxy, ready)
                     results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET_NAME, origin, b"fingerprint")
