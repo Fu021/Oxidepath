@@ -26,8 +26,9 @@ import time
 COMPAT_DIR = Path(__file__).resolve().parents[1] / "compat"
 sys.path.insert(0, str(COMPAT_DIR))
 
-from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
 import bench_hysteria2
+import bench_vless
+from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
 from run import LOOPBACK, TIMEOUT, install_reference, running_process, socks_address, socks_request
@@ -52,7 +53,7 @@ TCP_TRANSFERS = {
     "tcp-1m": (1024 * 1024, 10),
     "tcp-4k": (4096, 10_000),
 }
-TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp")
+TCP_DOWNLOADS = ("tcp", "anytls-tcp", "hysteria2-tcp", "vision-tcp", "vision-tls13")
 UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
@@ -82,6 +83,17 @@ class TcpServer(socketserver.ThreadingTCPServer):
     request_queue_size = 128
 
 
+class TlsTcpOrigin(TcpOrigin):
+    def handle(self):
+        try:
+            self.request.settimeout(self.timeout)
+            with self.server.tls.wrap_socket(self.request, server_side=True) as connection:
+                self.request = connection
+                super().handle()
+        except OSError:
+            pass
+
+
 class HeldTcpOrigin(TcpOrigin):
     timeout = None
 
@@ -97,8 +109,9 @@ class UdpEchoServer(socketserver.UDPServer):
 
 
 @contextmanager
-def origin(server_type, handler):
+def origin(server_type, handler, tls=None):
     with server_type((LOOPBACK, 0), handler) as server:
+        server.tls = tls
         if isinstance(server, socketserver.ThreadingTCPServer):
             server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -111,24 +124,27 @@ def origin(server_type, handler):
 
 
 @contextmanager
-def tcp_client(proxy, target, source_address=None):
-    with socket.create_connection(
-        (LOOPBACK, proxy or target), timeout=TIMEOUT, source_address=source_address,
-    ) as client:
+def tcp_client(proxy, target, source_address=None, tls=None):
+    with ExitStack() as stack:
+        client = stack.enter_context(socket.create_connection(
+            (LOOPBACK, proxy or target), timeout=TIMEOUT, source_address=source_address,
+        ))
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        with client.makefile("rb") as stream:
-            if proxy is not None:
+        if proxy is not None:
+            with client.makefile("rb") as stream:
                 reply = socks_request(client, stream, 1, LOOPBACK, target)
                 if reply.get("header") != "05000001":
                     raise OSError(f"SOCKS5 CONNECT failed: {reply}")
-            yield client, stream
+        if tls:
+            client = stack.enter_context(tls.wrap_socket(client, server_hostname=bench_vless.SERVER_NAME))
+        yield client, stack.enter_context(client.makefile("rb"))
 
 
-def tcp_download(proxy, target, seconds, streams):
+def tcp_download(proxy, target, seconds, streams, tls=None):
     def download(deadline):
         count = 0
         try:
-            with tcp_client(proxy, target) as (client, _):
+            with tcp_client(proxy, target, tls=tls) as (client, _):
                 client.sendall(b"D")
                 buffer = bytearray(len(BLOCK))
                 while time.monotonic() < deadline:
@@ -166,10 +182,10 @@ def percentiles(samples):
     }
 
 
-def tcp_latency(proxy, target, requests):
+def tcp_latency(proxy, target, requests, tls=None):
     samples = []
     try:
-        with tcp_client(proxy, target) as (client, stream):
+        with tcp_client(proxy, target, tls=tls) as (client, stream):
             client.sendall(b"E")
             for _ in range(requests):
                 start = time.monotonic()
@@ -219,13 +235,13 @@ def tcp_transfers(proxy, target, payload_size, requests):
             "goodput_mbps": total * 8 / elapsed / 1e6}
 
 
-def tcp_connections(proxy, target, seconds, workers):
+def tcp_connections(proxy, target, seconds, workers, tls=None):
     def connect(deadline):
         samples = []
         failures = 0
         while (started := time.monotonic()) < deadline:
             try:
-                with tcp_client(proxy, target) as (client, stream):
+                with tcp_client(proxy, target, tls=tls) as (client, stream):
                     client.sendall(b"E\x5a")
                     if stream.read(1) != b"\x5a":
                         raise OSError("invalid TCP connect+echo response")
@@ -317,21 +333,23 @@ def tcp_snapshots(controller, seconds, count):
 @contextmanager
 def udp_client(proxy, target):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-        client.connect((LOOPBACK, target if proxy is None else proxy))
         client.setblocking(False)
         if proxy is None:
+            client.connect((LOOPBACK, target))
             yield client, b""
             return
 
+        client.bind((LOOPBACK, 0))
         with socket.create_connection((LOOPBACK, proxy), timeout=TIMEOUT) as control:
             with control.makefile("rb") as stream:
-                reply = socks_request(control, stream, 3, *client.getsockname())
+                reply = socks_request(control, stream, 3, *client.getsockname(), include_bound_port=True)
             if (
                 reply.get("header") != "05000001"
                 or reply.get("bound-ip") not in {"00000000", "7f000001"}
-                or not reply["bound-port-matches-listener"]
+                or not reply.get("bound-port")
             ):
                 raise OSError(f"SOCKS5 UDP ASSOCIATE failed: {reply}")
+            client.connect((LOOPBACK, reply["bound-port"]))
             yield client, UDP_HEADER + socks_address(LOOPBACK, target)
 
 
@@ -462,7 +480,7 @@ def measure(process, work, upstream=None):
     }
 
 
-def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False):
+def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False, tls=None):
     target = server.server_address[1]
     controller = None
     upstream = None
@@ -472,7 +490,10 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         proxy, = available_ports(1, udp=True)
         if args.suite == "anytls":
             seconds = args.anytls_seconds
-        make_config = bench_hysteria2.client_config if args.suite == "hysteria2" else client_config
+        make_config = {
+            "hysteria2": bench_hysteria2.client_config,
+            "vision": bench_vless.client_config,
+        }.get(args.suite, client_config)
         environment = {"SSL_CERT_FILE": str(authority)}
         if relay_size is not None:
             environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
@@ -505,15 +526,17 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             result["idle"] = measure(process, idle)
 
         if scenario in TCP_DOWNLOADS:
-            warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
-            retry_warmup = args.suite == "hysteria2" or args.anytls_relay_size
+            warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams, tls)
+            retry_warmup = args.suite in {"hysteria2", "vision"} or args.anytls_relay_size
             if retry_warmup and (not warmup["received_bytes"] or warmup["failed_streams"]):
                 result["failed_warmup"] = warmup
-                warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams)
+                warmup = tcp_download(proxy, target, args.warmup, args.tcp_streams, tls)
             if not warmup["received_bytes"] or warmup["failed_streams"]:
                 raise RuntimeError(f"TCP warm-up failed: {warmup}; first attempt: {result.get('failed_warmup')}")
-            result["load"] = measure(process, lambda: tcp_download(proxy, target, seconds, args.tcp_streams), upstream)
-            result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS)
+            result["load"] = measure(
+                process, lambda: tcp_download(proxy, target, seconds, args.tcp_streams, tls), upstream,
+            )
+            result["latency"] = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS, tls)
         elif scenario == "anytls-reuse":
             warmup = tcp_reuse(proxy, target, args.warmup)
             if not warmup["completed"] or warmup["failed_connections"]:
@@ -560,10 +583,12 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 ))
         else:
             workers = 1 if scenario == "tcp-connect" else args.connection_workers
-            warmup = tcp_connections(proxy, target, args.warmup, workers)
+            warmup = tcp_connections(proxy, target, args.warmup, workers, tls)
             if not warmup["completed"]:
                 raise RuntimeError(f"TCP connect warm-up received no valid replies: {warmup}")
-            result["load"] = measure(process, lambda: tcp_connections(proxy, target, args.seconds, workers))
+            result["load"] = measure(
+                process, lambda: tcp_connections(proxy, target, seconds, workers, tls), upstream,
+            )
         return result
 
 
@@ -682,16 +707,16 @@ def main():
     parser.add_argument("--anytls-relay-size", type=int, choices=(8, 32, 64), action="append",
                         help="candidate download buffer in KiB, requires the bench-anytls-relay feature")
     parser.add_argument("--reference-archive", type=Path)
-    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2"), default="direct")
+    parser.add_argument("--suite", choices=("direct", "anytls", "hysteria2", "vision"), default="direct")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--scenario", action="append",
-                        choices=("tcp", "udp", *TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate",
-                                 "tcp-active", *DNS_SETTINGS, "anytls-tcp", "anytls-reuse", "anytls-udp",
-                                 "hysteria2-tcp", "hysteria2-udp"),
+                        choices=(*TCP_DOWNLOADS, *UDP_WORKLOADS, *TCP_TRANSFERS, "tcp-connect",
+                                 "tcp-connection-rate", "tcp-active", *DNS_SETTINGS, "anytls-reuse", "vision-short"),
                         help="workload to run (repeatable, default: all in the chosen suite)")
     parser.add_argument("--tcp-streams", type=int, default=4)
+    parser.add_argument("--keep-going", action="store_true", help="archive failed trials and complete the remaining rounds")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
     parser.add_argument("--dns-workers", type=int, default=8)
@@ -708,7 +733,7 @@ def main():
     sizes = dict.fromkeys(args.anytls_relay_size or ())
     if (args.suite == "direct" and args.meow) or (args.suite != "anytls" and sizes):
         parser.error("--meow requires an encrypted suite and --anytls-relay-size requires AnyTLS")
-    suite_prefixes = ("anytls-", "hysteria2-")
+    suite_prefixes = ("anytls-", "hysteria2-", "vision-")
     if args.suite == "direct":
         invalid_scenario = any(name.startswith(suite_prefixes) for name in args.scenario or [])
     else:
@@ -790,6 +815,7 @@ def main():
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS)
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))
         fixture = None
+        tls_contexts = None
         trial_info = {}
         try:
             if args.suite == "anytls":
@@ -810,10 +836,25 @@ def main():
                 scenarios = [("hysteria2-tcp", "hysteria2-tcp", None, TcpServer, TcpOrigin)]
                 scenarios.extend((f"hysteria2-udp-{rate}", "hysteria2-udp", rate, UdpEchoServer, UdpOrigin)
                                  for rate in args.udp_rate)
+            elif args.suite == "vision":
+                report["vision"] = {
+                    "server": "mihomo", "outer_tls": True, "outer_tls_cert_verification": False,
+                    "flow": bench_vless.FLOW,
+                }
+                fixture = services.enter_context(bench_vless.vision_server(reference, temporary))
+                inner = temporary / "vision-target-ca"
+                inner.mkdir()
+                tls_contexts = bench_vless.target_tls(inner)
+                scenarios = [
+                    ("vision-tcp", "vision-tcp", None, TcpServer, TcpOrigin),
+                    ("vision-tls13", "vision-tls13", None, TcpServer, TlsTcpOrigin),
+                    ("vision-short", "vision-short", None, TcpServer, TlsTcpOrigin),
+                ]
             for scenario, workload, udp_rate, server_type, handler in scenarios:
                 if args.scenario and workload not in args.scenario:
                     continue
-                with origin(server_type, handler) as server:
+                client_tls, server_tls = tls_contexts if handler is TlsTcpOrigin else (None, None)
+                with origin(server_type, handler, server_tls) as server:
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):
@@ -822,10 +863,20 @@ def main():
                             trial_info = {"round": index + 1, "scenario": scenario,
                                           "workload": workload, "binary": name}
                             before = cpu_affinity_load()
-                            result = trial(
-                                binaries[name], server, args, scenario, udp_rate, fixture,
-                                relay_size=relay_sizes.get(name), meow=name == "meow",
-                            )
+                            try:
+                                result = trial(
+                                    binaries[name], server, args, scenario, udp_rate, fixture,
+                                    relay_size=relay_sizes.get(name), meow=name == "meow", tls=client_tls,
+                                )
+                            except (OSError, RuntimeError) as error:
+                                if not args.keep_going:
+                                    raise
+                                report.setdefault("trial_failures", []).append(trial_info | {
+                                    "type": type(error).__name__, "message": str(error),
+                                    "notes": getattr(error, "__notes__", []),
+                                })
+                                print(f"{trial_info}: {error}", file=sys.stderr, flush=True)
+                                continue
                             result["host_cpu_busy_fraction"] = cpu_busy_fraction(before, cpu_affinity_load())
                             report["runs"].append(trial_info | result)
                             load = result["load"]
@@ -838,6 +889,8 @@ def main():
                             else:
                                 speed = f'{load["connections_per_second"]:.1f} completed connections/s'
                             print(f"{scenario} {index + 1}/{args.rounds} {name}: {speed}", file=sys.stderr, flush=True)
+            if report.get("trial_failures"):
+                raise SystemExit(1)
         except (Exception, KeyboardInterrupt) as error:
             report["failure"] = trial_info | {"type": type(error).__name__, "message": str(error)}
             raise

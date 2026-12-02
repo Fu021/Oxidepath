@@ -80,10 +80,11 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-baseline-target/release
             ${{ runner.temp }}/oxidepath-relay-target/release
-          key: anytls-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: encrypted-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            anytls-relay-${{ matrix.os }}-rust1.89.0-
+            encrypted-relay-${{ matrix.os }}-rust1.89.0-
       - name: Build main and relay experiment
         run: |
           rustup toolchain install 1.89.0 --profile minimal
@@ -96,21 +97,26 @@ jobs:
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF:-$default_baseline}^{commit}")
           mkdir -p "$RUNNER_TEMP/oxidepath-main" "$RUNNER_TEMP/anytls-results"
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/oxidepath-main"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/oxidepath-relay-target"
-          cargo +1.89.0 build --release --locked \
+          baseline_target="$RUNNER_TEMP/oxidepath-relay-baseline-target"
+          candidate_target="$RUNNER_TEMP/oxidepath-relay-target"
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-main/Cargo.toml"
-          cp "$CARGO_TARGET_DIR/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
-          cargo +1.89.0 build --release --locked "${features[@]}"
-          if cmp -s "$RUNNER_TEMP/oxidepath-main-bin" "$CARGO_TARGET_DIR/release/oxidepath"; then
-            echo "::error::Baseline and candidate produced identical binaries"
-            exit 1
-          fi
+          cp "$baseline_target/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
+          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked "${features[@]}"
+          baseline_hash=$(sha256sum "$RUNNER_TEMP/oxidepath-main-bin" | cut -d ' ' -f1)
+          candidate_hash=$(sha256sum "$candidate_target/release/oxidepath" | cut -d ' ' -f1)
           jq --arg baseline "$baseline" --arg candidate "$GITHUB_SHA" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg replica "${{ matrix.replica }}" --arg profile "$PROFILE" \
+            --arg baseline_hash "$baseline_hash" --arg candidate_hash "$candidate_hash" \
             '{baseline: $baseline, candidate: $candidate, meow: .,
+              sha256: {baseline: $baseline_hash, candidate: $candidate_hash},
               run: $run, attempt: $attempt, replica: $replica, profile: $profile}' \
             benchmarks/meow-lock.json > "$RUNNER_TEMP/anytls-results/build.json"
+          if [[ "$baseline_hash" == "$candidate_hash" ]]; then
+            echo "::error::Baseline and candidate produced identical binaries"
+            exit 1
+          fi
       - name: Cache Cargo build
         if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -119,6 +125,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-baseline-target/release
             ${{ runner.temp }}/oxidepath-relay-target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Interleave relay sizes and release binaries
@@ -150,7 +157,7 @@ jobs:
           shared=(
             --baseline "$RUNNER_TEMP/oxidepath-main-bin"
             --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
-            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going
           )
           for streams in 4 1 8; do
             python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-tcp \
@@ -161,6 +168,11 @@ jobs:
             python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-udp \
               "${shared[@]}" --udp-rate "$rate" --seconds 4 \
               > "$RUNNER_TEMP/anytls-results/hysteria2-udp-$rate.json" || status=$?
+          done
+          for scenario in vision-tcp vision-tls13 vision-short; do
+            python3 benchmarks/bench.py --suite vision --scenario "$scenario" \
+              "${shared[@]}" --tcp-streams 4 --connection-workers 4 --seconds 3 \
+              > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
           done
           for streams in 8 64; do
             python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \

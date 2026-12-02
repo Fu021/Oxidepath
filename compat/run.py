@@ -265,7 +265,7 @@ def socks_connect(client, stream, host, target):
     return socks_request(client, stream, 1, host, target, PAYLOAD)
 
 
-def socks_request(client, stream, command, host, target, payload=b""):
+def socks_request(client, stream, command, host, target, payload=b"", *, include_bound_port=False):
     client.sendall(b"\x05\x01\x00")
     method = stream.read(2)
     if method != b"\x05\x00":
@@ -275,12 +275,15 @@ def socks_request(client, stream, command, host, target, payload=b""):
     address_sizes = {1: 4, 4: 16}
     size = address_sizes.get(header[3], 0) if len(header) == 4 else 0
     bound_address = stream.read(size + 2) if size else b""
-    return {
+    reply = {
         "method": method.hex(),
         "header": header.hex(),
         "bound-ip": bound_address[:-2].hex(),
         "bound-port-matches-listener": bound_address[-2:] == struct.pack("!H", client.getpeername()[1]),
     }
+    if include_bound_port and len(bound_address) == size + 2:
+        reply["bound-port"] = int.from_bytes(bound_address[-2:], "big")
+    return reply
 
 
 def socks_address(host, port):
