@@ -7,6 +7,7 @@ mod hysteria2;
 mod load_balance;
 mod provider;
 mod shadowsocks;
+mod shadowsocks2022;
 mod socks5;
 mod tls;
 mod trojan;

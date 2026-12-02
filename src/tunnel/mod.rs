@@ -7,6 +7,7 @@ pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod tuic;
 mod udp_fragments;
+pub(crate) mod uot;
 pub(crate) mod vless;
 pub(crate) mod vmess;
 pub(crate) mod websocket;

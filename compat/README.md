@@ -22,7 +22,7 @@
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | 标准 TCP/TLS 传输、IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，`udp: true` 时同一 TLS 会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | WebSocket、gRPC、Reality、ECH、TLS 指纹、复用扩展和更多证书校验用例 |
-| Shadowsocks 出站 | `type: ss`，支持 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和原生 UDP，IPv4/IPv6 和域名目标，内联订阅、`select` 组与控制器列表 | AEAD-2022、其他密码套件、插件和 UDP over TCP |
+| Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
 | VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP 和 gRPC，UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Vision、Reality、原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
@@ -52,6 +52,10 @@ SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验
 HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证和请求头，并验证响应头后紧随的数据完整到达客户端。传入 `--candidate` 时，也会让 Oxidepath 与固定版 mihomo 互相作为 CONNECT 上游。规则模式遇到 HTTP 出站时继续匹配 UDP 规则。全局模式选中 HTTP 出站时，会丢弃新到的 IPv4 和 IPv6 UDP 会话。Oxidepath 将上游响应头限制在 64 KiB 和 128 个字段。
 
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
+
+Shadowsocks AEAD-2022 差分覆盖四种密码套件的 Base64 密钥校验、跨多个加密块的 TCP 转发、分段到达的 TCP 响应头、IPv6、错误密钥、同一会话内的 UDP 多目标与空数据报，以及 AES-GCM 多用户认证。
+
+Shadowsocks UDP over TCP 用例关闭上游的原生 UDP 监听，以传统 AEAD 和 AEAD-2022 分别验证默认版本、显式 v1/v2、控制器 `uot` 标记、IPv6 目标、8 KiB 与空数据报以及客户端会话隔离。
 
 VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半关闭和 UDP 多目标转发，并在 TLS 上重复验证 XUDP 和 packetaddr。独立的 TLS 夹具记录 SNI、ALPN 和请求头，分段发送 VLESS 响应头及附加数据，验证客户端能完整收到应用载荷。
 

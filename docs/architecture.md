@@ -36,6 +36,7 @@ Oxidepath/
 │   │   ├── load_balance.rs     轮询、一致性哈希和会话黏性
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
+│   │   ├── shadowsocks2022.rs   Shadowsocks AEAD-2022 密钥、TCP 与 UDP 会话
 │   │   ├── socks5.rs            SOCKS5 上游认证、TCP 拨号握手与 UDP 关联
 │   │   ├── tls.rs               上游 TLS、证书校验与客户端证书
 │   │   ├── trojan.rs            Trojan TLS 握手与流式 UDP 数据报
@@ -59,6 +60,7 @@ Oxidepath/
 │   │   ├── statistics.rs        连接跟踪、计量及关闭
 │   │   ├── tcp_relay.rs         双向 TCP 转发与 Linux 明文套接字数据搬运
 │   │   ├── tuic.rs              TUIC v5 认证、TCP 流和两种 UDP 中继
+│   │   ├── uot.rs               Shadowsocks 和 AnyTLS 共用的 UDP over TCP 分帧
 │   │   ├── udp_fragments.rs     QUIC 代理的 UDP 分片重组
 │   │   ├── vless.rs             VLESS 和 VMess 共用的 UUID 映射、目标地址和 packetaddr
 │   │   ├── vmess.rs             VMess AEAD 与老式认证、密钥派生和数据帧
@@ -100,6 +102,8 @@ Oxidepath/
 │   ├── port_rule_cases.py       端口范围、TCP/UDP 类型和规则集组合差分
 │   ├── proxy_provider_cases.py  代理订阅和动态组成员差分
 │   ├── shadowsocks_cases.py    Shadowsocks AEAD TCP、UDP 和订阅节点差分
+│   ├── shadowsocks2022_cases.py Shadowsocks AEAD-2022 密钥、TCP、UDP 和多用户差分
+│   ├── shadowsocks_uot_cases.py Shadowsocks UDP over TCP 版本及多目标差分
 │   ├── trojan_cases.py         Trojan TCP、UDP 和 TLS 差分
 │   ├── trojan_inbound_cases.py Trojan 入站认证、TLS 和分块数据报差分
 │   ├── anytls_cases.py         AnyTLS 转发、流复用与填充差分

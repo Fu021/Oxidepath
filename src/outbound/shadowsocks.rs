@@ -16,14 +16,16 @@ use aws_lc_rs::{
     rand,
 };
 use serde::Deserialize;
+use shadowsocks::crypto::CipherKind;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
 };
+use tokio_util::either::Either;
 
-use crate::tunnel::{Target, statistics::make_id};
+use crate::tunnel::{Target, statistics::make_id, uot};
 
-use super::{encode_socks_address, group::invalid};
+use super::{encode_socks_address, group::invalid, shadowsocks2022};
 
 const MAX_KEY: usize = 32;
 const MAX_CHUNK: usize = 0x3fff;
@@ -42,6 +44,8 @@ pub(crate) struct ShadowsocksOptions {
     udp: bool,
     #[serde(default)]
     udp_over_tcp: bool,
+    #[serde(default)]
+    udp_over_tcp_version: i64,
 }
 
 pub(crate) struct Shadowsocks {
@@ -50,8 +54,16 @@ pub(crate) struct Shadowsocks {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
-    credentials: Credentials,
+    pub uot: Option<uot::Version>,
+    credentials: CipherCredentials,
 }
+
+enum CipherCredentials {
+    Legacy(Credentials),
+    Aead2022(Box<shadowsocks2022::Credentials>),
+}
+
+pub(crate) type ShadowsocksStream = Either<LegacyStream, Box<shadowsocks2022::Stream>>;
 
 #[derive(Clone)]
 struct Credentials {
@@ -121,18 +133,6 @@ impl Credentials {
 
 impl Shadowsocks {
     pub fn new(options: ShadowsocksOptions) -> io::Result<Self> {
-        let algorithm = match options.cipher.as_str() {
-            "aes-128-gcm" => &AES_128_GCM,
-            "aes-192-gcm" => &AES_192_GCM,
-            "aes-256-gcm" => &AES_256_GCM,
-            "chacha20-ietf-poly1305" => &CHACHA20_POLY1305,
-            _ => {
-                return Err(invalid(format!(
-                    "unsupported Shadowsocks cipher {:?}",
-                    options.cipher
-                )));
-            }
-        };
         if options.name.is_empty()
             || options.server.is_empty()
             || options.port == 0
@@ -142,19 +142,57 @@ impl Shadowsocks {
                 "Shadowsocks outbounds require a name, server, nonzero port and password",
             ));
         }
-        if options.udp_over_tcp {
-            return Err(invalid("Shadowsocks UDP over TCP is not yet supported"));
-        }
+        let uot_version = match options.udp_over_tcp_version {
+            0 | 1 => uot::Version::V1,
+            2 => uot::Version::V2,
+            version => {
+                return Err(invalid(format!(
+                    "unsupported UDP over TCP version {version}"
+                )));
+            }
+        };
+        let server = Target {
+            host: options.server,
+            port: options.port,
+        };
+        let algorithm = match options.cipher.as_str() {
+            "aes-128-gcm" => Some(&AES_128_GCM),
+            "aes-192-gcm" => Some(&AES_192_GCM),
+            "aes-256-gcm" => Some(&AES_256_GCM),
+            "chacha20-ietf-poly1305" => Some(&CHACHA20_POLY1305),
+            _ => None,
+        };
+        let credentials = match algorithm {
+            Some(algorithm) => {
+                CipherCredentials::Legacy(Credentials::new(algorithm, &options.password))
+            }
+            None => {
+                let method = options
+                    .cipher
+                    .parse::<CipherKind>()
+                    .ok()
+                    .filter(CipherKind::is_aead_2022)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "unsupported Shadowsocks cipher {:?}",
+                            options.cipher
+                        ))
+                    })?;
+                CipherCredentials::Aead2022(Box::new(shadowsocks2022::Credentials::new(
+                    &server,
+                    method,
+                    &options.password,
+                )?))
+            }
+        };
         Ok(Self {
             name: options.name,
             id: make_id(),
             health: Default::default(),
-            server: Target {
-                host: options.server,
-                port: options.port,
-            },
+            server,
             udp: options.udp,
-            credentials: Credentials::new(algorithm, &options.password),
+            uot: options.udp_over_tcp.then_some(uot_version),
+            credentials,
         })
     }
 
@@ -163,22 +201,32 @@ impl Shadowsocks {
         socket: TcpStream,
         target: &Target,
     ) -> io::Result<ShadowsocksStream> {
+        let credentials = match &self.credentials {
+            CipherCredentials::Legacy(credentials) => credentials,
+            CipherCredentials::Aead2022(credentials) => {
+                return credentials
+                    .connect(socket, target)
+                    .await
+                    .map(Box::new)
+                    .map(Either::Right);
+            }
+        };
         let mut address = Vec::new();
         encode_socks_address(target, &mut address)?;
-        let mut stream = ShadowsocksStream {
+        let mut stream = LegacyStream {
             socket,
-            credentials: self.credentials.clone(),
+            credentials: credentials.clone(),
             reader: StreamReader {
                 key: None,
                 phase: Phase::Salt,
-                frame: vec![0; self.credentials.key_len()],
+                frame: vec![0; credentials.key_len()],
                 offset: 0,
             },
-            writer: StreamWriter::new(&self.credentials)?,
+            writer: StreamWriter::new(credentials)?,
         };
         stream.writer.queue(&address)?;
         stream.flush().await?;
-        Ok(stream)
+        Ok(Either::Left(stream))
     }
 
     pub async fn associate(&self, address: SocketAddr) -> io::Result<ShadowsocksAssociation> {
@@ -189,24 +237,67 @@ impl Shadowsocks {
         };
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(address).await?;
-        Ok(ShadowsocksAssociation {
-            socket,
-            credentials: self.credentials.clone(),
-            received: vec![0; u16::MAX as usize],
-            outgoing: Vec::new(),
+        Ok(match &self.credentials {
+            CipherCredentials::Legacy(credentials) => {
+                ShadowsocksAssociation::Legacy(LegacyAssociation {
+                    socket,
+                    credentials: credentials.clone(),
+                    received: vec![0; u16::MAX as usize],
+                    outgoing: Vec::new(),
+                })
+            }
+            CipherCredentials::Aead2022(credentials) => {
+                ShadowsocksAssociation::Aead2022(Box::new(credentials.associate(socket)))
+            }
         })
+    }
+
+    pub async fn associate_uot(
+        &self,
+        socket: TcpStream,
+        version: uot::Version,
+        address: SocketAddr,
+    ) -> io::Result<ShadowsocksAssociation> {
+        let stream = self.connect(socket, &version.target()).await?;
+        Ok(ShadowsocksAssociation::Uot(Box::new(
+            uot::Association::new(stream, version, address),
+        )))
     }
 }
 
-pub(crate) struct ShadowsocksAssociation {
+pub(crate) enum ShadowsocksAssociation {
+    Legacy(LegacyAssociation),
+    Aead2022(Box<shadowsocks2022::Association>),
+    Uot(Box<uot::Association<ShadowsocksStream>>),
+}
+
+impl ShadowsocksAssociation {
+    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Legacy(association) => association.send(address, payload).await,
+            Self::Aead2022(association) => association.send(address, payload).await,
+            Self::Uot(association) => association.send(address, payload).await,
+        }
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        match self {
+            Self::Legacy(association) => association.receive().await,
+            Self::Aead2022(association) => association.receive().await,
+            Self::Uot(association) => association.receive().await,
+        }
+    }
+}
+
+pub(crate) struct LegacyAssociation {
     socket: UdpSocket,
     credentials: Credentials,
     received: Vec<u8>,
     outgoing: Vec<u8>,
 }
 
-impl ShadowsocksAssociation {
-    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+impl LegacyAssociation {
+    async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         let salt_len = self.credentials.key_len();
         let address_len = if address.is_ipv4() { 7 } else { 19 };
         if salt_len + address_len + payload.len() + MAX_TAG_LEN > MAX_DATAGRAM {
@@ -234,7 +325,7 @@ impl ShadowsocksAssociation {
         Ok(())
     }
 
-    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+    async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
             let count = self.socket.recv(&mut self.received).await?;
             let salt_len = self.credentials.key_len();
@@ -256,7 +347,7 @@ impl ShadowsocksAssociation {
     }
 }
 
-fn decode_datagram(packet: &[u8]) -> Option<(SocketAddr, &[u8])> {
+pub(super) fn decode_datagram(packet: &[u8]) -> Option<(SocketAddr, &[u8])> {
     let (ip, offset) = match packet.first()? {
         1 => {
             let octets: [u8; 4] = packet.get(1..5)?.try_into().ok()?;
@@ -283,7 +374,7 @@ fn crypto_error() -> io::Error {
     )
 }
 
-pub(crate) struct ShadowsocksStream {
+pub(crate) struct LegacyStream {
     socket: TcpStream,
     credentials: Credentials,
     reader: StreamReader,
@@ -430,7 +521,7 @@ impl StreamWriter {
     }
 }
 
-impl AsyncRead for ShadowsocksStream {
+impl AsyncRead for LegacyStream {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -443,7 +534,7 @@ impl AsyncRead for ShadowsocksStream {
     }
 }
 
-impl AsyncWrite for ShadowsocksStream {
+impl AsyncWrite for LegacyStream {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,

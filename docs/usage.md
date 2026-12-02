@@ -208,7 +208,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-`cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。`udp: true` 启用原生 UDP。AEAD-2022、插件和 UDP over TCP 仍待实现。
+传统 AEAD 的 `cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。AEAD-2022 支持 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` 和 `2022-blake3-chacha8-poly1305`。
+
+AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密钥为 16 字节，其余三种为 32 字节。连接启用了多用户身份头的 AES-GCM 上游时，按 `身份密钥:用户密钥` 填写，两段分别编码。
+
+`udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。AEAD-2022 的 AES-CCM 和插件待实现。
 
 ## 配置 AnyTLS 出站
 

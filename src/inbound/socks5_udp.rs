@@ -521,6 +521,10 @@ pub(super) async fn run_session(
                     && let Entry::Shadowsocks(proxy) = entry.as_ref()
                 {
                     let open = async {
+                        if let Some(version) = proxy.uot {
+                            let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                            return proxy.associate_uot(stream, version, address).await;
+                        }
                         let address = config.lookup(&proxy.server.host, proxy.server.port, resolver).await?
                             .into_iter()
                             .find(|address| !config.listens_on(*address, true))
@@ -631,15 +635,20 @@ pub(super) async fn run_session(
                         _ => break,
                     }
                 } else if let Some(association) = &mut shadowsocks {
-                    match association.send(address, &packet.payload).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    let sent = timeout_at(expires, association.send(address, &packet.payload));
+                    let result = tokio::select! {
+                        _ = cancelled(&mut guard) => break,
+                        result = sent => result,
+                    };
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
                             if first {
                                 shadowsocks = None;
                             }
                             continue;
                         }
-                        Err(_) => break,
+                        _ => break,
                     }
                 } else {
                     let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };

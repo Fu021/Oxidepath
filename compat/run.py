@@ -55,6 +55,8 @@ from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
 )
 from rule_provider_cases import exercise_rule_providers
+from shadowsocks2022_cases import exercise_shadowsocks2022
+from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
 from udp_cases import exercise_udp
 from v2ray_h2_cases import exercise_v2ray_h2
@@ -593,6 +595,8 @@ def exercise(binary, mrs, reference):
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless(
         binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))
