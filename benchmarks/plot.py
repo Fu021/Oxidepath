@@ -77,6 +77,8 @@ ANYTLS_TCP = ("AnyTLS TCP 与会话复用", (
     ("下载客户端 CPU 开销", "anytls-tcp", "cpu_seconds_per_gib", "CPU 秒/GiB", 1, False),
     ("下载客户端 CPU", "anytls-tcp", "cpu_cores", "核心", 1, False),
     ("下载固定服务端 CPU", "anytls-tcp", "server_cpu_cores", "核心", 1, False),
+    ("下载客户端峰值 RSS", "anytls-tcp", "load_rss_peak_kib", "MiB", MIB, False),
+    ("下载后短回显 P99", "anytls-tcp", "rtt_p99_ms", "毫秒", 1, False),
     ("复用短流成功速率", "anytls-reuse", "connections_per_second", "次/秒", 1, True),
     ("复用短流客户端 CPU", "anytls-reuse", "cpu_cores", "核心", 1, False),
     ("复用短流客户端峰值 RSS", "anytls-reuse", "load_rss_peak_kib", "MiB", MIB, False),
@@ -294,17 +296,20 @@ def plot_batch(directory, batch, checks, font):
         figures["anytls-tcp"] = ANYTLS_TCP
         figures["anytls-udp"] = ("AnyTLS UDP 负载阶梯", tuple(
             (f"{rate:,} 包档{metric}", f"anytls-udp-{rate}", key, unit, 1, higher)
-            for rate in report["parameters"]["anytls_udp_rates"]
             for metric, key, unit, higher in (
                 ("实际发流", "offered_mbps", "Mbit/s", True),
                 ("丢包率", "loss_pct", "%", False),
+                ("客户端 CPU", "cpu_cores", "核心", False),
                 ("回显 P95", "rtt_p95_ms", "毫秒", False),
                 ("回显 P99", "rtt_p99_ms", "毫秒", False),
             )
+            for rate in report["parameters"]["anytls_udp_rates"]
         ))
     for filename, (title, metrics) in figures.items():
-        rows = (len(metrics) + 1) // 2
-        figure, axes = plt.subplots(rows, 2, figsize=(12, 3.25 * rows), facecolor="#ffffff")
+        columns = len(report["parameters"]["anytls_udp_rates"]) if filename == "anytls-udp" else 2
+        rows = (len(metrics) + columns - 1) // columns
+        figure, axes = plt.subplots(rows, columns, figsize=(6 * columns, 3.25 * rows),
+                                    facecolor="#ffffff", squeeze=False)
         figure.subplots_adjust(left=0.11, right=0.97, top=0.865, bottom=0.11, wspace=0.32, hspace=0.65)
         figure.text(0.11, 0.967, title, fontproperties=font, fontsize=24, color="#14243a")
         figure.text(

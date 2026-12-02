@@ -4,34 +4,34 @@
 
 ## 当前重点
 
-以原版 mihomo `v1.19.34` 为同机对照。[三方复测](../benchmarks/results/actions-46881856361/)中，main 基线为 `7940c0b`，当前版本为已合入 Snell 的 `b576746`，实际构建提交 `e2e930b` 只额外修改基准脚本及工作流。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。以下按 x86-64、ARM64 顺序列出各架构两台机器中位数的中位数。
+以原版 mihomo `v1.19.34` 和固定的 main `b576746` 为同机对照。[本轮候选](../benchmarks/results/actions-46887864169/) `004a35a` 直接从接收缓冲区转发 AnyTLS 载荷，并把会话内双工缓冲上限从 16 KiB 提到 64 KiB。x86-64 和 ARM64 各两台 runner，每台交错跑 6 轮。以下按 x86-64、ARM64 顺序列出各架构两台机器中位数的中位数。
 
-1. **AnyTLS 下载是首要优化候选**。当前四流下载为 7.44 / 10.33 Gbit/s，原版为 9.13 / 13.41 Gbit/s，低 19% / 23%；客户端每 GiB 耗费 2.42 / 1.72 CPU 秒，原版为 1.42 / 1.06，高 71% / 62%。需要剖析帧解析、数据复制和流转发，尚未确认瓶颈。
-2. **AnyTLS 短流和 UDP**。在验证会话复用的 20/24 个同机轮中，三方均达到每秒 250 个短流；当前客户端 CPU 为 0.079 / 0.100 核，原版为 0.171 / 0.196 核，峰值 RSS 为 15.4 / 13.0 MiB，原版为 46.1 / 44.6 MiB。1 万包/秒 UDP 档实际发流均为 96 Mbit/s，丢包率中位数均为 0%，当前 P99 为 0.67 / 0.88 毫秒，原版为 1.56 / 1.60 毫秒。单个短流负载不是容量上限测试。
-3. **直连瓶颈待复核**。4 KiB 顺序回显当前为 443 / 443 Mbit/s，原版为 411 / 491 Mbit/s；ARM64 慢约 10%。UDP 4 万包档当前丢包率 14.16% / 2.37%，原版 10.65% / 0.15%，但实际发流分别为 343 / 347 和 317 / 323 Mbit/s，且发生器有漏发；应在相同实际包速率下复测，不能直接归因代理。64 并发建连当前比原版快约 13% / 16%，单位 CPU 开销低约 46% / 43%。
+1. **AnyTLS 四流下载**达到 10.27 / 10.82 Gbit/s，比 main 快 1.9% / 6.7%，每 GiB 的客户端 CPU 开销低 6.6% / 10.4%。相对原版，吞吐仍低约 10% / 19%，单位 CPU 开销高约 22% / 46%。下载峰值 RSS 相对 main 为 +1.2% / −0.4%，高并发下的内存上限待测。
+2. **AnyTLS 复用和 UDP**。18/24 个同机轮通过复用检查，三方短流成功速率的中位数均为 250 次/秒。当前短流客户端 CPU 比原版低约 55% / 50%，峰值 RSS 为 15.5 / 12.9 MiB，原版为 46.2 / 44.9 MiB。UDP 1 万包档实际发流均约 96 Mbit/s，丢包率中位数均为 0%，当前 P99 为 0.38 / 0.96 毫秒，原版为 0.89 / 1.70 毫秒。
+3. **直连**。64 并发建连比原版快 13% / 14%，单位 CPU 开销低 49% / 42%。4 KiB 顺序回显在 ARM64 上仍慢约 8%，x86-64 的相对名次随批次变化。UDP 3 万包档丢包率中位数均为 0%，4 万包档当前为 23.17% / 3.04%，原版为 9.25% / 0.11%。该档实际发流相差约 7%，发生器也有漏发，仍需在相同实际发包速率下复测。
 
-[AnyTLS TCP 与复用](../benchmarks/results/actions-46881856361/anytls-tcp.png) · [AnyTLS UDP](../benchmarks/results/actions-46881856361/anytls-udp.png) · [直连 TCP](../benchmarks/results/actions-46881856361/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46881856361/dns-udp.png) · [CPU](../benchmarks/results/actions-46881856361/cpu.png) · [内存与体积](../benchmarks/results/actions-46881856361/memory-size.png)
+[AnyTLS TCP 与复用](../benchmarks/results/actions-46887864169/anytls-tcp.png) · [AnyTLS UDP](../benchmarks/results/actions-46887864169/anytls-udp.png) · [直连 TCP](../benchmarks/results/actions-46887864169/tcp.png) · [DNS 与 UDP](../benchmarks/results/actions-46887864169/dns-udp.png) · [CPU](../benchmarks/results/actions-46887864169/cpu.png) · [内存与体积](../benchmarks/results/actions-46887864169/memory-size.png)
 
 ## 复跑
 
 在 Linux x86-64 或 ARM64 上从仓库根目录运行，需要 Python 3.11 以上、GNU `strip` 和 OpenSSL。固定版参考归档由脚本按 [版本锁定文件](../compat/reference.json) 下载并校验 SHA-256，也可传入 `--reference-archive /path/to/archive.gz`。服务器本地构建按开发约定使用 `build-queue`。
 
 ```sh
-mkdir -p .cache/benchmark-7940c0b
-git archive 7940c0b | tar -x -C .cache/benchmark-7940c0b
+mkdir -p .cache/benchmark-b576746
+git archive b576746 | tar -x -C .cache/benchmark-b576746
 "$HOME/.local/bin/build-queue" cargo +1.89.0 build --release --locked \
-  --manifest-path .cache/benchmark-7940c0b/Cargo.toml \
-  --target-dir .cache/benchmark-7940c0b/target
+  --manifest-path .cache/benchmark-b576746/Cargo.toml \
+  --target-dir .cache/benchmark-b576746/target
 for suite in direct anytls; do
   GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 python3 benchmarks/bench.py \
-    --candidate .cache/benchmark-7940c0b/target/release/oxidepath \
+    --candidate .cache/benchmark-b576746/target/release/oxidepath \
     --suite "$suite" --rounds 6 --seconds 2 --warmup 0.5 \
     --udp-rate 10000 --udp-rate 20000 --udp-rate 30000 --udp-rate 40000 \
     > ".cache/benchmark-$suite.json"
 done
 ```
 
-加 `--scenario tcp-4k`、`--scenario anytls-reuse` 等可单独复测对应场景。常规基准为原版和 main 两组，六轮各有三次先跑机会。需要测试不同二进制时，可为 [工作流](../.github/workflows/performance.yml) 开启 `compare_candidate`，或传 `--baseline` 指定单独构建的 main。此时六轮覆盖三组的全部运行顺序。
+加 `--scenario tcp-4k`、`--scenario anytls-reuse` 等可单独复测对应场景。以上命令运行原版和 main 两组，六轮各有三次先跑机会。优化分支的[工作流](../.github/workflows/performance.yml)默认开启 `compare_candidate`，本地可传 `--baseline` 指定单独构建的 main。三方对照的六轮覆盖全部运行顺序。
 
 - **直连**。通过回环 SOCKS5 和 `MATCH,DIRECT` 转发，4 KiB 场景在单连接内顺序回显 10,000 次。活跃连接快照每 100 毫秒查询一次 `/connections`。
 - **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
@@ -52,7 +52,11 @@ done
 | [UDP 缓存与阶梯](../benchmarks/results/actions-46705212500/) | `59ac892` 在 TCP 试验之上复用 UDP 回包缓冲、缓存目的地址，并增加 2 万和 3 万包负载档。四台各完成 300 项，1 台原版并发建连失败 16 次。3 万包档候选的 CPU 比 main 低约 6% / 8%，比原版低约 48% / 32%。4 万包档 ARM64 实际发流在 335–354 Mbit/s。 |
 | [仅 UDP 优化](../benchmarks/results/actions-46708356104/) | `bbadba3` 撤回 TCP 试验后复测，四台各完成 300 项。原版在两台共发生 131 次并发建连失败。[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46708356057) 的 ARM64 首跑遇到回环控制端口占用，重跑通过。 |
 | [AnyTLS 首轮](../benchmarks/results/actions-46880684377/) | `7940c0b` 对比固定版 mihomo。四台各完成 222 项直连、60 项 AnyTLS。22/24 个同机轮通过复用检查，两次异常各观测到一个新连接。原版在一台 x86-64 的并发建连出现 30 次失败。 |
-| [AnyTLS 三方复测](../benchmarks/results/actions-46881856361/) | `e2e930b`（运行时代码等同 `b576746`）对比 `7940c0b` 和原版。四台各完成 300 项直连、90 项 AnyTLS；20/24 个同机轮通过复用检查。原版在两台 ARM64 并发建连合计失败 111 次；复用场景有漏发，详见审计。基准分支[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46880684333) 首次因固定版 Snell UDP 超时失败，重跑两架构通过。 |
+| [AnyTLS 三方复测](../benchmarks/results/actions-46881856361/) | `e2e930b`（运行时代码等同 `b576746`）对比 `7940c0b` 和原版。四台各完成 300 项直连、90 项 AnyTLS，20/24 个同机轮通过复用检查。原版在两台 ARM64 并发建连合计失败 111 次，复用场景的漏发见审计。基准分支[兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46880684333) 首次因固定版 Snell UDP 超时失败，重跑两架构通过。 |
+| [AnyTLS 接收缓冲](../benchmarks/results/actions-46887263240/) | `3e59f98` 用缓冲区内的范围引用代替逐帧分配和复制。四台各完成 300 项直连、90 项 AnyTLS，19/24 个同机轮通过复用检查。下载比同机 main 快 1.2%–3.9%，每 GiB 客户端 CPU 低 1.7%–8.1%。[兼容性](https://github.com/Fu021/Oxidepath/actions/runs/46887262918) 首跑固定版 Snell 差分波动，重跑通过两架构。 |
+| [AnyTLS 扩大缓冲](../benchmarks/results/actions-46887864169/) | `004a35a` 在上一方案上将双工缓冲上限提至 64 KiB。四台各完成 300 项直连、90 项 AnyTLS，18/24 个同机轮通过复用检查。每台下载更快且单位 CPU 更低。两轮 x86-64 宿主不同，增大缓冲的独立收益尚未在同机验证。[兼容性](https://github.com/Fu021/Oxidepath/actions/runs/46887864215) 首跑 ARM64 回环端口占用，重跑两架构各通过 1,368 项差分。 |
+
+仅归档基准的 `03a3f9f` 在 ARM64 遇到固定版 Snell TCP 差分波动。两轮优化均通过重跑。[兼容性日志](https://github.com/Fu021/Oxidepath/actions/runs/46886809293)
 
 早期本机试验的参数和逐轮数据也可直接查看。
 
@@ -65,13 +69,13 @@ done
 
 ## meow-rs 公开实测
 
-定长回显、建连和 DNS 参考 meow-rs 的负载设计。其 README 在 Apple M4 Pro、macOS 27.0.1 上测量 meow-rs `v0.21.2` 和 mihomo `v1.19.31`，12 项发布值取三轮中位数。后续在 Apple M4 上使用修正后的压测端复测，4 KiB 顺序回显比该环境的原版 mihomo 快 16.4%。[上游 README](https://github.com/meow-rs/meow-rs#benchmarks) · [上游复测](https://github.com/meow-rs/meow-rs/blob/main/docs/benchmarks/tcp-throughput-746.md)
+定长回显、建连和 DNS 参考 meow-rs 的负载设计。其 README 在 Apple M4 Pro、macOS 27.0.1 上测量 meow-rs `v0.21.2` 和 mihomo `v1.19.31`，12 项发布值取三轮中位数。后续在 Apple M4 上使用修正后的压测端复测，4 KiB 顺序回显比该环境的原版 mihomo 快 16.4%。[上游 README](https://github.com/meow-rs/meow-rs/blob/46f1887e954173d86ed26abef7b8e9013a3fa31d/README.md#benchmarks) · [上游复测](https://github.com/meow-rs/meow-rs/blob/46f1887e954173d86ed26abef7b8e9013a3fa31d/docs/benchmarks/tcp-throughput-746.md)
 
-归一化图按平台分组，每组以自己的原版 mihomo 为 100。两边的宿主、原版版本、建连计时和 DNS 负载均有差异；meow-rs 未提供同口径 AnyTLS 数据。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46881856361/meow-reference.png)
+归一化图按平台分组，每组以自己的原版 mihomo 为 100。ARM64 上 Oxidepath 的 4 KiB 回显为 92，meow-rs README 为 99；64 并发建连分别为 114 和 123。两边的宿主、原版版本、建连计时和 DNS 负载均有差异。meow-rs 的公开表覆盖直连及 DNS，AnyTLS 基准比较固定版 mihomo 与两个 Oxidepath 构建。[发布值 JSON](../benchmarks/results/meow-rs-readme.json) · [归一化对照图](../benchmarks/results/actions-46887864169/meow-reference.png)
 
-使用 Matplotlib、fontTools 和简体中文字体复绘当前批次的图表及 meow-rs 对照。默认从 Noto Sans CJK 字体集合中提取简体中文字形；也可用 `--font` 指定独立的简体中文字体文件。
+使用 Matplotlib、fontTools 和简体中文字体复绘当前批次的图表及 meow-rs 对照。默认从 Noto Sans CJK 字体集合中提取简体中文字形，也可用 `--font` 指定独立的简体中文字体文件。
 
 ```sh
-python3 benchmarks/plot.py benchmarks/results/actions-46881856361 \
+python3 benchmarks/plot.py benchmarks/results/actions-46887864169 \
   --meow-reference benchmarks/results/meow-rs-readme.json
 ```
