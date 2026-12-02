@@ -60,7 +60,10 @@ impl Client {
         ));
         let customizer = config.client_hello_customizer.take();
         config.client_hello_customizer = Some(Arc::new(ClientHelloAuth {
-            finalizer: Arc::new(SessionProof(Arc::clone(&key))),
+            finalizer: Arc::new(SessionProof {
+                key: Arc::clone(&key),
+                regenerate_on_retry: customizer.is_some(),
+            }),
             customizer,
         }));
         Ok(Self {
@@ -201,7 +204,10 @@ impl ClientHelloCustomizer for ClientHelloAuth {
     }
 }
 
-struct SessionProof(Arc<hmac::Key>);
+struct SessionProof {
+    key: Arc<hmac::Key>,
+    regenerate_on_retry: bool,
+}
 
 impl std::fmt::Debug for SessionProof {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -215,12 +221,16 @@ impl FinalizesClientHello for SessionProof {
             return Err(Error::General("invalid ShadowTLS v3 ClientHello".into()));
         }
         if bytes[SESSION_START..SESSION_END] != [0; 32] {
+            if self.regenerate_on_retry {
+                rand::fill(&mut bytes[SESSION_START..SESSION_END])
+                    .map_err(|_| Error::General("ShadowTLS v3 randomness unavailable".into()))?;
+            }
             return Ok(());
         }
         rand::fill(&mut bytes[SESSION_START..AUTH_START])
             .map_err(|_| Error::General("ShadowTLS v3 randomness unavailable".into()))?;
         bytes[AUTH_START..SESSION_END].fill(0);
-        let proof = hmac::sign(&self.0, bytes);
+        let proof = hmac::sign(&self.key, bytes);
         bytes[AUTH_START..SESSION_END].copy_from_slice(&proof.as_ref()[..AUTH_LENGTH]);
         Ok(())
     }

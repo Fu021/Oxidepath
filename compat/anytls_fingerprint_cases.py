@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import socket
@@ -36,12 +37,21 @@ def read_hello(upstream):
     connection, _ = upstream.accept()
     with connection, connection.makefile("rb") as stream:
         connection.settimeout(TIMEOUT)
-        data = bytearray()
-        while len(data) < 4 or len(data) < 4 + int.from_bytes(data[1:4], "big"):
-            header = stream.read(5)
-            if len(header) != 5 or header[0] != 22:
-                raise ValueError("expected a TLS handshake record")
-            data.extend(stream.read(int.from_bytes(header[3:5], "big")))
+        return read_hello_message(stream)
+
+
+def read_hello_message(stream, *, retry=False):
+    data = bytearray()
+    while len(data) < 4 or len(data) < 4 + int.from_bytes(data[1:4], "big"):
+        header = stream.read(5)
+        if len(header) != 5:
+            raise ValueError("expected a TLS record header")
+        payload = stream.read(int.from_bytes(header[3:5], "big"))
+        if retry and header[0] == 20 and payload == b"\x01":
+            continue
+        if header[0] != 22 or len(payload) != int.from_bytes(header[3:5], "big"):
+            raise ValueError("expected a complete TLS handshake record")
+        data.extend(payload)
     if data[0] != 1:
         raise ValueError("expected a TLS ClientHello")
     return data
@@ -124,12 +134,18 @@ def observe_hello(upstream, *, ordered=False, ech_id=None):
     return result
 
 
-def request_hello(wire, proxy, socks_address, *, ordered, ech_id=None):
+@contextmanager
+def start_hello(proxy, socks_address):
     with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
         client.sendall(b"\x05\x01\x00")
         if stream.read(2) != b"\x05\x00":
             raise ValueError("SOCKS5 did not accept no authentication")
         client.sendall(b"\x05\x01\x00" + socks_address(LOOPBACK, 443) + b"fingerprint")
+        yield
+
+
+def request_hello(wire, proxy, socks_address, *, ordered, ech_id=None):
+    with start_hello(proxy, socks_address):
         return observe_hello(wire, ordered=ordered, ech_id=ech_id)
 
 
