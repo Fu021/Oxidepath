@@ -67,6 +67,8 @@ pub(crate) struct Association {
     session: Arc<Session>,
     id: u32,
     next_packet: u16,
+    destination: Option<SocketAddr>,
+    send_header: Vec<u8>,
     receiver: mpsc::Receiver<Bytes>,
     fragments: Reassembly,
 }
@@ -263,6 +265,8 @@ impl Session {
             session: Arc::clone(self),
             id,
             next_packet: 0,
+            destination: None,
+            send_header: Vec::new(),
             receiver,
             fragments: Reassembly::new(MAX_DATAGRAM),
         })
@@ -307,12 +311,16 @@ impl Association {
         if payload.len() > MAX_DATAGRAM {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut header = Vec::with_capacity(64);
-        header.extend_from_slice(&self.id.to_be_bytes());
+        let header = &mut self.send_header;
+        if self.destination != Some(address) {
+            header.clear();
+            header.extend_from_slice(&self.id.to_be_bytes());
+            header.extend_from_slice(&[0; 4]);
+            write_string(header, address.to_string().as_bytes());
+            self.destination = Some(address);
+        }
         self.next_packet = self.next_packet.wrapping_add(1);
-        header.extend_from_slice(&self.next_packet.to_be_bytes());
-        header.extend_from_slice(&[0, 1]);
-        write_string(&mut header, address.to_string().as_bytes());
+        header[4..6].copy_from_slice(&self.next_packet.to_be_bytes());
         let connection = &self.session.connection;
         let maximum = connection
             .max_datagram_size()
@@ -329,7 +337,7 @@ impl Association {
             let start = index * capacity;
             let part = &payload[start..(start + capacity).min(payload.len())];
             let mut packet = Vec::with_capacity(header.len() + part.len());
-            packet.extend_from_slice(&header);
+            packet.extend_from_slice(header);
             packet.extend_from_slice(part);
             connection
                 .send_datagram_wait(packet.into())

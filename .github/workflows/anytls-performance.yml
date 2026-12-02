@@ -2,7 +2,7 @@ name: Encrypted relay performance
 
 on:
   push:
-    branches: [perf/anytls-relay, perf/modern-protocols]
+    branches: [perf/anytls-relay]
     paths:
       - .github/workflows/anytls-performance.yml
       - benchmarks/bench*.py
@@ -19,7 +19,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp]
         default: full
 
 permissions:
@@ -90,7 +90,7 @@ jobs:
           rustup toolchain install 1.89.0 --profile minimal
           features=(--features bench-anytls-relay)
           default_baseline=74b9571ee0d7302a6771b8dc574cd0511ed2c483
-          if [[ "$PROFILE" == protocols || "$PROFILE" == classic ]]; then
+          if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
             features=()
             default_baseline=abe9dcf5b5eb2d81aba9ed63406c59a752d55804
           fi
@@ -174,7 +174,7 @@ jobs:
           done
           exit "$status"
       - name: Interleave encrypted relay workloads
-        if: env.PROFILE == 'protocols'
+        if: env.PROFILE == 'protocols' || env.PROFILE == 'vision-hy2-udp'
         run: |
           status=0
           shared=(
@@ -182,11 +182,13 @@ jobs:
             --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
             --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going
           )
-          for streams in 4 1 8; do
-            python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-tcp \
-              "${shared[@]}" --tcp-streams "$streams" --seconds 3 \
-              > "$RUNNER_TEMP/anytls-results/hysteria2-tcp-$streams.json" || status=$?
-          done
+          if [[ "$PROFILE" == protocols ]]; then
+            for streams in 4 1 8; do
+              python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-tcp \
+                "${shared[@]}" --tcp-streams "$streams" --seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/hysteria2-tcp-$streams.json" || status=$?
+            done
+          fi
           for rate in 1000 5000 10000; do
             python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-udp \
               "${shared[@]}" --udp-rate "$rate" --seconds 4 \
@@ -197,16 +199,18 @@ jobs:
               "${shared[@]}" --tcp-streams 4 --connection-workers 4 --seconds 3 \
               > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
           done
-          for streams in 8 64; do
-            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
-              "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
-              > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
-          done
-          for streams in 1 4 8; do
-            python3 benchmarks/bench.py --suite anytls --scenario anytls-upload \
-              "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
-              > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
-          done
+          if [[ "$PROFILE" == protocols ]]; then
+            for streams in 8 64; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+                "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
+            done
+            for streams in 1 4 8; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-upload \
+                "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
+            done
+          fi
           exit "$status"
       - name: Save raw rounds and build revisions
         if: always()

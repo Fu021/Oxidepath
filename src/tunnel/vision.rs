@@ -1,6 +1,5 @@
 use std::{
     io::{self, Read},
-    ops::Range,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -109,7 +108,8 @@ pub(crate) struct Stream {
     read_mode: Mode,
     write_mode: Mode,
     received: Vec<u8>,
-    content: Range<usize>,
+    content: Vec<u8>,
+    content_read: usize,
     outgoing: Vec<u8>,
     written: usize,
     switch_after_flush: bool,
@@ -127,7 +127,8 @@ impl Stream {
             read_mode: Mode::Padded,
             write_mode: Mode::Padded,
             received: Vec::new(),
-            content: 0..0,
+            content: Vec::new(),
+            content_read: 0,
             outgoing: Vec::new(),
             written: 0,
             switch_after_flush: false,
@@ -155,11 +156,12 @@ impl Stream {
         if self.received.len() < end {
             return Ok(Some(end - self.received.len()));
         }
-        self.content = start..start + content;
-        self.filter.received(&self.received[self.content.clone()]);
-        if self.content.is_empty() {
-            self.received.clear();
-        }
+        self.content.clear();
+        self.content
+            .extend_from_slice(&self.received[start..start + content]);
+        self.content_read = 0;
+        self.filter.received(&self.content);
+        self.received.clear();
         self.first_frame = false;
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
@@ -199,16 +201,13 @@ impl AsyncRead for Stream {
         }
         ready!(stream.response.poll_read(&mut stream.tls, context))?;
         loop {
-            if !stream.content.is_empty() {
+            if stream.content_read < stream.content.len() {
                 let end = stream
                     .content
-                    .end
-                    .min(stream.content.start + output.remaining());
-                output.put_slice(&stream.received[stream.content.start..end]);
-                stream.content.start = end;
-                if stream.content.is_empty() {
-                    stream.received.clear();
-                }
+                    .len()
+                    .min(stream.content_read + output.remaining());
+                output.put_slice(&stream.content[stream.content_read..end]);
+                stream.content_read = end;
                 return Poll::Ready(Ok(()));
             }
             match stream.read_mode {
