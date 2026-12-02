@@ -25,14 +25,14 @@ python3 -m compat.rust_anything.check
 
 性能对比使用优化构建、同一主机和相同负载。运行 `python3 benchmarks/bench.py`，参数、指标定义和历次结果见[性能基准](docs/benchmark.md)。
 
-### 服务器上的重型 Rust 任务
+### 服务器重型构建队列
 
-在高性能服务器（包括当前服务器）运行重型 Rust 构建或测试时，保留项目原有参数和 Cargo 并发设置，并在 systemd 用户 scope `heavy-build.scope` 内执行。
+在本机执行重型构建、Rust 编译或会触发大量编译的测试时，用 `"$HOME/.local/bin/build-queue"` 包装原命令和参数，保留项目原有并发设置。队列按登记顺序让队首使用 `heavy-build.scope`，整个 scope 共用 14 GiB 内存硬上限和 4 GiB Swap 上限。
 
-启动前用 `systemctl --user show heavy-build.scope` 检查状态。已有同名任务时，等它结束再启动。若无法创建 scope，或任务触及资源限额，停止并报告，由用户决定是否调整限额或换机器。
+每个 Agent 一次提交一个步骤。构建与测试分别登记，当前步骤结束后再将下一步加入队尾。沙箱限制访问队列目录或用户 systemd 时，按当前权限流程申请执行。队列启动失败或构建触及内存上限时，停止该构建并汇报退出状态，由管理员决定是否调整限额或换机器。
 
 ```sh
-systemd-run --user --scope --unit=heavy-build.scope -- cargo +1.89.0 test --locked
+"$HOME/.local/bin/build-queue" cargo +1.89.0 test --locked
 ```
 
 ## 目录和文档

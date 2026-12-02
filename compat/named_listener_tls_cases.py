@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import ssl
 import tempfile
+import time
 
 from controller_cases import LOOPBACK, TIMEOUT
 from http_inbound_cases import forward_origin
@@ -16,8 +17,8 @@ from udp_cases import udp_socket, wait_for_udp
 
 
 @contextmanager
-def tls_client(port, context):
-    with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
+def tls_client(port, context, timeout=TIMEOUT):
+    with socket.create_connection((LOOPBACK, port), timeout) as client:
         with context.wrap_socket(client, server_hostname="listener-tls.test") as secured:
             yield secured
 
@@ -25,6 +26,20 @@ def tls_client(port, context):
 def echo(client, stream):
     client.sendall(STREAM_PAYLOAD)
     return stream.read(len(STREAM_PAYLOAD)) == STREAM_PAYLOAD
+
+
+def wait_for_tls_proxy(port, context, origin):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            with tls_client(port, context, timeout=0.2) as client, client.makefile("rb") as stream:
+                reply, _ = http_handshake(client, stream, origin, basic("local"))
+                if " 200 " in reply and echo(client, stream):
+                    return
+        except (ConnectionError, TimeoutError, ssl.SSLError):
+            pass
+        time.sleep(0.02)
+    raise TimeoutError(f"TLS proxy on port {port} did not finish starting")
 
 
 def exercise_named_listener_tls(binary, running_service, socks_address):
@@ -45,7 +60,7 @@ def exercise_named_listener_tls(binary, running_service, socks_address):
         trusted = ssl.create_default_context(cafile=authority[0])
         authenticated = ssl.create_default_context(cafile=authority[0])
         authenticated.load_cert_chain(*client_chain)
-        http, socks, mixed = available_ports(3)
+        http, socks, mixed = available_ports(3, udp=True)
         common = {
             "listen": LOOPBACK, "users": [{"username": "operator", "password": "local"}],
             "certificate": "server.pem", "private-key": "server-key.pem",
@@ -66,6 +81,7 @@ def exercise_named_listener_tls(binary, running_service, socks_address):
         forward_target = f"{LOOPBACK}:{forward.server_port}"
         with running_service(binary, json.dumps(config), mixed, files=files):
             for name, port, context in (("http", http, trusted), ("mixed", mixed, authenticated)):
+                wait_for_tls_proxy(port, context, origin)
                 with tls_client(port, context) as client, client.makefile("rb") as stream:
                     results[f"named-listener-tls-{name}-connect"] = [
                         http_handshake(client, stream, origin, basic("local")),
