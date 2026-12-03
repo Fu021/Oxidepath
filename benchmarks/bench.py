@@ -610,10 +610,15 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         else:
             make_config = bench_hysteria2.client_config if args.suite == "hysteria2" else client_config
             config = make_config(proxy, upstream_port, pin)
-        if args.debug_client_logs:
-            diagnostic_config = json.loads(config)
-            diagnostic_config["log-level"] = "debug"
-            config = json.dumps(diagnostic_config)
+        if args.debug_client_logs or args.anytls_echo_origin_process:
+            settings = json.loads(config)
+            if args.debug_client_logs:
+                settings["log-level"] = "debug"
+            if args.anytls_echo_origin_process:
+                settings["ipv6"] = True
+            if args.anytls_post_load_direct:
+                settings["rules"].insert(0, f"DST-PORT,{echo_target},DIRECT")
+            config = json.dumps(settings)
         environment = {"SSL_CERT_FILE": str(authority)} if authority else {}
         if relay_size is not None:
             environment["OXIDEPATH_BENCH_ANYTLS_DOWNLOAD_KIB"] = str(relay_size)
@@ -954,6 +959,8 @@ def main():
                         help="measure fresh and reused AnyTLS short echoes on an isolated idle proxy")
     parser.add_argument("--anytls-echo-origin-process", action="store_true",
                         help="run the AnyTLS short echo origin separately from the download origin")
+    parser.add_argument("--anytls-post-load-direct", action="store_true",
+                        help="use the existing client process but route the post-load short echo directly")
     parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
@@ -977,6 +984,8 @@ def main():
         args.suite != "anytls" or args.scenario != ["anytls-tcp"]
     ):
         parser.error("AnyTLS echo controls and separate origin require --suite anytls --scenario anytls-tcp")
+    if args.anytls_post_load_direct and (not args.anytls_echo_origin_process or args.anytls_tail_controls):
+        parser.error("--anytls-post-load-direct requires a separate echo origin and only measures the post-load echo")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -1054,6 +1063,7 @@ def main():
                 "anytls_echo_probe_delay_ms": args.anytls_echo_probe_delay_ms,
                 "anytls_tail_controls": args.anytls_tail_controls,
                 "anytls_echo_origin_process": args.anytls_echo_origin_process,
+                "anytls_post_load_direct": args.anytls_post_load_direct,
                 "udp_origin_process": args.udp_origin_process,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
