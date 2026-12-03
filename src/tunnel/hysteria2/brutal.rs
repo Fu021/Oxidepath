@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
@@ -25,26 +25,47 @@ const MIN_SAMPLES: u64 = 50;
 const MIN_ACK_RATIO: f64 = 0.8;
 const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
 const INITIAL_WINDOW: u64 = 10240;
+const DEFAULT_BBR_WINDOW_PACKETS: i64 = 32;
+const MIN_BBR_WINDOW_PACKETS: i64 = 4;
+const INITIAL_PACKET_SIZE: u64 = 1280;
+const MAX_BBR_WINDOW: u64 = u64::MAX / 1_000_000_000;
 
 #[derive(Debug)]
 pub(super) struct Bandwidth {
+    bbr: Arc<BbrConfig>,
+    bbr_window: u64,
+    authenticated: AtomicBool,
     target: AtomicU64,
     rate: AtomicU64,
     mtu: AtomicU16,
 }
 
 impl Bandwidth {
-    pub fn new() -> Self {
+    pub fn new(packets: i64) -> Self {
+        let packets = if packets == 0 {
+            DEFAULT_BBR_WINDOW_PACKETS
+        } else {
+            packets.max(MIN_BBR_WINDOW_PACKETS)
+        };
+        let bbr_window = (packets as u64)
+            .saturating_mul(INITIAL_PACKET_SIZE)
+            .min(MAX_BBR_WINDOW);
+        let mut bbr = BbrConfig::default();
+        bbr.initial_window(bbr_window);
         Self {
+            bbr: Arc::new(bbr),
+            bbr_window,
+            authenticated: AtomicBool::new(false),
             target: AtomicU64::new(0),
             rate: AtomicU64::new(0),
             mtu: AtomicU16::new(1252),
         }
     }
 
-    pub fn enable(&self, rate: u64) {
+    pub fn finish_authentication(&self, rate: u64) {
         self.rate.store(rate, Ordering::Relaxed);
         self.target.store(rate, Ordering::Release);
+        self.authenticated.store(true, Ordering::Release);
     }
 
     fn target(&self) -> u64 {
@@ -61,6 +82,7 @@ impl ControllerFactory for Bandwidth {
         self.mtu.store(mtu, Ordering::Relaxed);
         Box::new(Brutal {
             bbr: Arc::new(BbrConfig::default()).build(now, mtu),
+            authenticated: false,
             bandwidth: self,
             epoch: now,
             rtt: Duration::ZERO,
@@ -80,6 +102,7 @@ struct Sample {
 
 struct Brutal {
     bbr: Box<dyn Controller>,
+    authenticated: bool,
     bandwidth: Arc<Bandwidth>,
     epoch: Instant,
     rtt: Duration,
@@ -89,6 +112,22 @@ struct Brutal {
 }
 
 impl Brutal {
+    fn bbr(&mut self, now: Instant) -> &mut dyn Controller {
+        if !self.authenticated && self.bandwidth.authenticated.load(Ordering::Acquire) {
+            self.bbr = self.bandwidth.bbr.clone().build(now, self.mtu as u16);
+            self.authenticated = true;
+        }
+        self.bbr.as_mut()
+    }
+
+    fn bbr_window(&self, window: impl FnOnce(&dyn Controller) -> u64) -> u64 {
+        if !self.authenticated && self.bandwidth.authenticated.load(Ordering::Acquire) {
+            self.bandwidth.bbr_window
+        } else {
+            window(self.bbr.as_ref())
+        }
+    }
+
     fn sample(&mut self, now: Instant, acknowledged: u64, lost: u64) {
         let second = now.saturating_duration_since(self.epoch).as_secs();
         let slot = &mut self.samples[(second % SAMPLE_SECONDS as u64) as usize];
@@ -122,7 +161,7 @@ impl Brutal {
 impl Controller for Brutal {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet: u64) {
         if self.bandwidth.target() == 0 {
-            self.bbr.on_sent(now, bytes, last_packet);
+            self.bbr(now).on_sent(now, bytes, last_packet);
         }
     }
 
@@ -136,7 +175,7 @@ impl Controller for Brutal {
     ) {
         self.rtt = rtt.get();
         if self.bandwidth.target() == 0 {
-            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+            self.bbr(now).on_ack(now, sent, bytes, app_limited, rtt);
         } else {
             self.pending_acks += 1;
         }
@@ -150,7 +189,7 @@ impl Controller for Brutal {
         last_acked: Option<u64>,
     ) {
         if self.bandwidth.target() == 0 {
-            self.bbr
+            self.bbr(now)
                 .on_end_acks(now, in_flight, app_limited, last_acked);
         } else if self.pending_acks != 0 {
             let acknowledged = std::mem::take(&mut self.pending_acks);
@@ -166,7 +205,7 @@ impl Controller for Brutal {
         lost_bytes: u64,
     ) {
         if self.bandwidth.target() == 0 {
-            self.bbr
+            self.bbr(now)
                 .on_congestion_event(now, sent, persistent, lost_bytes);
         } else if lost_bytes != 0 {
             self.sample(now, 0, lost_bytes.div_ceil(self.mtu));
@@ -183,7 +222,7 @@ impl Controller for Brutal {
 
     fn window(&self) -> u64 {
         if self.bandwidth.target() == 0 {
-            return self.bbr.window();
+            return self.bbr_window(|bbr| bbr.window());
         }
         if self.rtt.is_zero() {
             return INITIAL_WINDOW;
@@ -194,7 +233,7 @@ impl Controller for Brutal {
 
     fn initial_window(&self) -> u64 {
         if self.bandwidth.target() == 0 {
-            self.bbr.initial_window()
+            self.bbr_window(|bbr| bbr.initial_window())
         } else {
             INITIAL_WINDOW
         }
@@ -203,6 +242,7 @@ impl Controller for Brutal {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             bbr: self.bbr.clone_box(),
+            authenticated: self.authenticated,
             bandwidth: Arc::clone(&self.bandwidth),
             epoch: self.epoch,
             rtt: self.rtt,

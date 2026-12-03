@@ -67,7 +67,7 @@ Oxidepath/
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
 │   │   ├── hysteria2/
-│   │   │   ├── brutal.rs        Hysteria2 上行拥塞窗口、丢包估算与 QUIC 发包节奏
+│   │   │   ├── brutal.rs        Hysteria2 BBR 初始窗口、上行限速与丢包估算
 │   │   │   ├── hop.rs           QUIC 会话内的 UDP 目标端口跳跃
 │   │   │   └── obfs.rs          Salamander 编解码与 Gecko 分片重组
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
@@ -141,6 +141,7 @@ Oxidepath/
 │   ├── anytls_fingerprint_cases.py AnyTLS 浏览器握手和转发差分
 │   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
+│   ├── hysteria2_congestion_cases.py Hysteria2 初始拥塞窗口和转发差分
 │   ├── hysteria2_handshake_cases.py Hysteria2 握手期限和接收带宽协商差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分

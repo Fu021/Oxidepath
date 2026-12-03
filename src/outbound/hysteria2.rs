@@ -51,6 +51,8 @@ pub(crate) struct Hysteria2Options {
     up: u64,
     #[serde(deserialize_with = "bandwidth")]
     down: u64,
+    #[serde(deserialize_with = "congestion_window")]
+    cwnd: i64,
     #[serde(deserialize_with = "receive_window")]
     initial_stream_receive_window: u64,
     #[serde(deserialize_with = "receive_window")]
@@ -153,6 +155,7 @@ impl Hysteria2 {
                     obfuscation,
                     options.up,
                     options.down,
+                    options.cwnd,
                     ReceiveWindows::new(
                         options.initial_stream_receive_window,
                         options.initial_connection_receive_window,
@@ -304,6 +307,15 @@ fn receive_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, In
         Some(value) => value
             .unsigned()
             .ok_or_else(|| Input::Error::custom("invalid Hysteria2 receive window")),
+        None => Ok(0),
+    }
+}
+
+fn congestion_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<i64, Input::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| Input::Error::custom("invalid Hysteria2 congestion window")),
         None => Ok(0),
     }
 }

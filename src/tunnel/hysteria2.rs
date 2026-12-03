@@ -19,7 +19,7 @@ use std::{
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
-    TransportConfig, VarInt, congestion::BbrConfig,
+    TransportConfig, VarInt,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -83,6 +83,7 @@ pub(crate) struct Dialer {
     obfuscation: Option<Obfuscation>,
     upload: u64,
     download: u64,
+    congestion_window: i64,
     windows: ReceiveWindows,
 }
 
@@ -246,6 +247,7 @@ impl Dialer {
         obfuscation: Option<Obfuscation>,
         upload: u64,
         download: u64,
+        congestion_window: i64,
         windows: ReceiveWindows,
     ) -> Self {
         Self {
@@ -257,6 +259,7 @@ impl Dialer {
             obfuscation,
             upload,
             download,
+            congestion_window,
             windows,
         }
     }
@@ -289,20 +292,17 @@ impl Dialer {
         password: &HeaderValue,
         hopping: Option<PortHopping>,
     ) -> io::Result<Session> {
-        let bandwidth = (self.upload != 0).then(|| Arc::new(brutal::Bandwidth::new()));
+        let bandwidth = Arc::new(brutal::Bandwidth::new(self.congestion_window));
         let mut config = config.clone();
         let mut transport = TransportConfig::default();
         transport
             .stream_receive_window(self.windows.stream)
             .receive_window(self.windows.connection)
-            .keep_alive_interval(Some(Duration::from_secs(10)));
-        if let Some(bandwidth) = &bandwidth {
-            transport.congestion_controller_factory(bandwidth.clone());
-        } else {
-            transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
-        }
+            .keep_alive_interval(Some(Duration::from_secs(10)))
+            .congestion_controller_factory(bandwidth.clone());
         config.transport_config(Arc::new(transport));
-        let (endpoint, hopping_socket) = self.endpoint(address, hopping, bandwidth.clone())?;
+        let pacing = (self.upload != 0).then(|| Arc::clone(&bandwidth));
+        let (endpoint, hopping_socket) = self.endpoint(address, hopping, pacing)?;
         let (endpoint, connection) =
             quic::connect_endpoint(endpoint, &config, address, server_name).await?;
         let hop_loop = async move {
@@ -352,11 +352,7 @@ impl Dialer {
             result = authorize => result?,
             error = driver.wait_idle() => return Err(io::Error::other(error)),
         };
-        if let Some(bandwidth) = bandwidth
-            && upload != 0
-        {
-            bandwidth.enable(upload);
-        }
+        bandwidth.finish_authentication(upload);
         let receivers = Arc::<Receivers>::default();
         let driver = {
             let connection = connection.clone();
