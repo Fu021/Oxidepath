@@ -298,7 +298,7 @@ rules:
 
 `cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。`bbr-profile` 仍待支持。
 
-`initial-stream-receive-window` 和 `initial-connection-receive-window` 以字节设置 QUIC 的初始接收窗口，默认分别为 8 MiB 和 20 MiB。当前窗口不会像固定版一样自动增长，最大窗口选项尚不支持。
+`initial-stream-receive-window` 和 `initial-connection-receive-window` 以字节设置 QUIC 在握手中通告的初始流接收窗口和连接接收窗口。`max-stream-receive-window` 和 `max-connection-receive-window` 设置相应的自动增长上限。四项均可省略或设为零，以使用流窗口 8 MiB、连接窗口 20 MiB 的默认值。客户端按读取速度和 RTT 调整窗口。增长上限低于初始值时，相应窗口保持初始大小。
 
 上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 

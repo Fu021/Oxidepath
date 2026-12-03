@@ -90,10 +90,12 @@ pub(crate) struct Dialer {
 pub(crate) struct ReceiveWindows {
     stream: VarInt,
     connection: VarInt,
+    max_stream: VarInt,
+    max_connection: VarInt,
 }
 
 impl ReceiveWindows {
-    pub fn new(stream: u64, connection: u64) -> Self {
+    pub fn new(stream: u64, connection: u64, max_stream: u64, max_connection: u64) -> Self {
         fn window(value: u64, default: u32) -> VarInt {
             if value == 0 {
                 default.into()
@@ -105,6 +107,8 @@ impl ReceiveWindows {
         Self {
             stream: window(stream, DEFAULT_STREAM_RECEIVE_WINDOW),
             connection: window(connection, DEFAULT_CONNECTION_RECEIVE_WINDOW),
+            max_stream: window(max_stream, DEFAULT_STREAM_RECEIVE_WINDOW),
+            max_connection: window(max_connection, DEFAULT_CONNECTION_RECEIVE_WINDOW),
         }
     }
 }
@@ -298,6 +302,11 @@ impl Dialer {
         transport
             .stream_receive_window(self.windows.stream)
             .receive_window(self.windows.connection)
+            .receive_window_limits(
+                self.windows.max_stream,
+                self.windows.max_connection,
+                std::time::Instant::now,
+            )
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .congestion_controller_factory(bandwidth.clone());
         config.transport_config(Arc::new(transport));

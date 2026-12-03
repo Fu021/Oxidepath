@@ -56,7 +56,11 @@ pub(crate) struct Hysteria2Options {
     #[serde(deserialize_with = "receive_window")]
     initial_stream_receive_window: u64,
     #[serde(deserialize_with = "receive_window")]
+    max_stream_receive_window: u64,
+    #[serde(deserialize_with = "receive_window")]
     initial_connection_receive_window: u64,
+    #[serde(deserialize_with = "receive_window")]
+    max_connection_receive_window: u64,
     #[serde(rename = "udp")]
     _udp: bool,
     obfs: String,
@@ -159,6 +163,8 @@ impl Hysteria2 {
                     ReceiveWindows::new(
                         options.initial_stream_receive_window,
                         options.initial_connection_receive_window,
+                        options.max_stream_receive_window,
+                        options.max_connection_receive_window,
                     ),
                 ),
                 tls,

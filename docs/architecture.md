@@ -146,7 +146,7 @@ Oxidepath/
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── hysteria2_upload_cases.py Hysteria2 上行限速、自动模式和 UDP 差分
-│   ├── hysteria2_window_cases.py Hysteria2 初始窗口握手通告和转发差分
+│   ├── hysteria2_window_cases.py Hysteria2 接收窗口握手通告、自动增长和转发差分
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── reality_cases.py        Trojan、VMess 和 VLESS 的 Reality 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
@@ -173,6 +173,7 @@ Oxidepath/
 ├── examples/
 │   ├── xhttp_h3_fixture.rs      HTTP/3 到 HTTP/1.1 的回环差分夹具
 │   └── xhttp_h3_fixture/        QUIC 握手参数观测
+├── vendor/quinn-proto/          固定版 Quinn 协议库和接收窗口自动增长补丁
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
 │   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端
@@ -199,3 +200,9 @@ Oxidepath/
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | 出站协议、代理组和代理订阅 | `outbound/`、`outbound/group.rs`、`outbound/provider.rs` |
 
 进站流量经 `inbound/` 解码后，交给 `tunnel/` 处理目标和策略。隧道访问 `rules/` 执行匹配，按需调用 `dns/` 做解析。控制器通过 `runtime.rs` 读取当前快照或应用重载。规则集的文件 I/O、网络获取和格式解码由 `rules/provider/` 管理。
+
+## QUIC 接收窗口
+
+Hysteria2 通过 `TransportConfig::receive_window_limits` 启用自动增长。QUIC 协议层根据已消费字节与平滑 RTT 调整流和连接窗口，流增长时也会抬高连接窗口的目标下限。TUIC 和 XHTTP 沿用 Quinn 的默认窗口逻辑。
+
+`vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
