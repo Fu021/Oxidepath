@@ -109,6 +109,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
+        .event_interval(7)
         .enable_all()
         .build()?
         .block_on(runtime::run(config, directory, path))?;
