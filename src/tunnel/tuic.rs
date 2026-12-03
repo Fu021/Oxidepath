@@ -179,6 +179,7 @@ impl Session {
             send,
             receive,
             Arc::clone(self) as Arc<dyn Send + Sync>,
+            8 * 1024,
         ))
     }
 

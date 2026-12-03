@@ -54,7 +54,7 @@ def dns_exchange(client, name, identifier, fake_ip):
         raise ValueError("unexpected DNS answer")
 
 
-def dns_load(port, seconds, workers, phase, fake_ip):
+def dns_load(port, seconds, workers, phase, fake_ip, *, cache_only=False):
     def query(worker, deadline):
         samples = []
         attempted = errors = timeouts = 0
@@ -62,7 +62,7 @@ def dns_load(port, seconds, workers, phase, fake_ip):
             client.settimeout(QUERY_TIMEOUT)
             client.connect((LOOPBACK, port))
             while (started := time.monotonic()) < deadline:
-                name = HOT_NAME if attempted % 2 == 0 else f"{phase}-{worker}-{attempted}.benchmark.test."
+                name = HOT_NAME if cache_only or attempted % 2 == 0 else f"{phase}-{worker}-{attempted}.benchmark.test."
                 try:
                     dns_exchange(client, name, attempted & 0xFFFF, fake_ip)
                 except TimeoutError:

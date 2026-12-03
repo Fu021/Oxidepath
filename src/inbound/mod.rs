@@ -229,7 +229,7 @@ trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send + Sized + 'static {
 impl RelayStream for TcpStream {
     async fn transfer(client: BufReader<Self>, origin: Metered<TcpTunnel>) -> io::Result<()> {
         let Metered { stream, guard } = origin;
-        tcp_relay::relay(client, stream, &guard).await
+        tcp_relay::relay(client, stream, guard).await
     }
 }
 

@@ -537,6 +537,21 @@ impl AsyncRead for UnpaddedStream {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl UnpaddedStream {
+    pub(crate) fn reality_tcp(
+        &mut self,
+    ) -> Option<(&mut crate::tunnel::shaped_tls::Stream, &mut ResponseHeader)> {
+        let Either::Left(Either::Left(Stream::Right(secured))) = &mut self.stream else {
+            return None;
+        };
+        let Either::Right(reality) = secured.as_mut() else {
+            return None;
+        };
+        Some((reality, &mut self.response))
+    }
+}
+
 impl AsyncWrite for UnpaddedStream {
     fn poll_write(
         self: Pin<&mut Self>,

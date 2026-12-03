@@ -6,22 +6,28 @@ use std::{
     io,
     net::IpAddr,
     ops::Range,
+    pin::Pin,
     sync::{
         Arc, Mutex, Once, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadBuf,
+        ReadHalf, WriteHalf, copy_bidirectional_with_sizes, duplex, split,
+    },
+    net::TcpStream,
     sync::{mpsc, oneshot},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
-use super::{shadowtls, shaped_tls};
+use super::{shadowtls, shaped_tls, statistics::Guard};
 
 const WASTE: u8 = 0;
 const SYN: u8 = 1;
@@ -49,6 +55,96 @@ pub(crate) type Stream = Either<
     Either<Box<shadowtls::V2Stream>, Either<Box<shadowtls::v3::Stream>, Box<shaped_tls::Stream>>>,
 >;
 
+pub(crate) struct ClientStream {
+    pipe: DuplexStream,
+    direct: Option<oneshot::Sender<Direct>>,
+}
+
+impl ClientStream {
+    pub(crate) async fn relay_tcp(
+        mut self,
+        mut client: BufReader<TcpStream>,
+        guard: Guard,
+        download_buffer: usize,
+    ) -> io::Result<()> {
+        if let Some(direct) = self.direct.take() {
+            let (complete, done) = oneshot::channel();
+            if direct
+                .send(Direct {
+                    client,
+                    guard,
+                    complete,
+                })
+                .is_err()
+            {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            return done.await.unwrap_or(Ok(()));
+        }
+        let mut origin = super::statistics::Metered {
+            stream: self,
+            guard,
+        };
+        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, download_buffer).await?;
+        Ok(())
+    }
+
+    fn pipe(&mut self) -> Pin<&mut DuplexStream> {
+        self.direct.take();
+        Pin::new(&mut self.pipe)
+    }
+
+    pub(crate) fn into_pipe(self) -> DuplexStream {
+        self.pipe
+    }
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.pipe().poll_read(context, output)
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.pipe().poll_write(context, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pipe().poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pipe().poll_shutdown(context)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.pipe().poll_write_vectored(context, input)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.pipe.is_write_vectored()
+    }
+}
+
+struct Direct {
+    client: BufReader<TcpStream>,
+    guard: Guard,
+    complete: oneshot::Sender<io::Result<()>>,
+}
+
 type Padding = Arc<RwLock<Arc<Scheme>>>;
 
 struct Pool {
@@ -72,6 +168,7 @@ struct Open {
     destination: Vec<u8>,
     local: DuplexStream,
     ready: oneshot::Sender<io::Result<()>>,
+    direct: Option<oneshot::Receiver<Direct>>,
 }
 
 impl Client {
@@ -108,13 +205,22 @@ impl Client {
         destination: Vec<u8>,
         password: &[u8; 32],
         connect: impl Future<Output = io::Result<(Stream, IpAddr)>>,
-    ) -> io::Result<(DuplexStream, IpAddr)> {
-        let (client, local) = duplex(STREAM_BUFFER_LEN);
+        direct_tcp: bool,
+    ) -> io::Result<(ClientStream, IpAddr)> {
+        let (pipe, local) = duplex(STREAM_BUFFER_LEN);
         let (ready, opened) = oneshot::channel();
+        let (direct, attach) = if direct_tcp && !cfg!(feature = "bench-anytls-relay") {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let client = ClientStream { pipe, direct };
         let mut open = Open {
             destination,
             local,
             ready,
+            direct: attach,
         };
         loop {
             let idle = self.pool.idle.lock().unwrap().pop_last();
@@ -166,9 +272,9 @@ impl Client {
 }
 
 async fn wait_open(
-    client: DuplexStream,
+    client: ClientStream,
     opened: oneshot::Receiver<io::Result<()>>,
-) -> io::Result<DuplexStream> {
+) -> io::Result<ClientStream> {
     opened.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
     Ok(client)
 }
@@ -232,21 +338,36 @@ impl Session {
                 .then(|| Instant::now() + Duration::from_secs(3));
             append_frame(&mut packet, SYN, id, &[]);
             append_frame(&mut packet, PUSH, id, &open.destination);
-            let result = self.outgoing.control(packet).await;
+            let result = self.outgoing.control(&mut packet).await;
             let written = result.is_ok();
             if open.ready.send(result).is_err() || !written {
                 return;
             }
-            let finished = CancellationToken::new();
-            let (read, write) = split(open.local);
-            let (heartbeat, responses) = mpsc::channel(4);
-            if tokio::try_join!(
-                self.incoming
-                    .relay(id, write, &finished, heartbeat, deadline),
-                self.outgoing.relay(id, read, &finished, responses)
-            )
-            .is_err()
-            {
+            let direct = match open.direct {
+                Some(endpoint) => endpoint.await.ok(),
+                None => None,
+            };
+            let reusable = match direct {
+                Some(Direct {
+                    client,
+                    guard,
+                    mut complete,
+                }) => {
+                    drop(open.local);
+                    let mut cancelled = guard.cancelled.clone();
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return,
+                        _ = complete.closed() => return,
+                        result = self.relay(id, client, deadline, Some(&guard)) => result,
+                    };
+                    let reusable = result.is_ok();
+                    let _ = complete.send(result);
+                    reusable
+                }
+                None => self.relay(id, open.local, deadline, None).await.is_ok(),
+            };
+            if !reusable {
                 return;
             }
             match self.wait_idle().await {
@@ -257,8 +378,26 @@ impl Session {
                 return;
             };
             id = next_id;
-            packet = Vec::new();
+            packet.clear();
         }
+    }
+
+    async fn relay(
+        &mut self,
+        id: u32,
+        local: impl AsyncRead + AsyncWrite + Unpin,
+        deadline: Option<Instant>,
+        guard: Option<&Guard>,
+    ) -> io::Result<()> {
+        let finished = CancellationToken::new();
+        let (read, write) = split(local);
+        let (heartbeat, responses) = mpsc::channel(4);
+        tokio::try_join!(
+            self.incoming
+                .relay(id, write, &finished, heartbeat, deadline, guard),
+            self.outgoing.relay(id, read, &finished, responses, guard)
+        )?;
+        Ok(())
     }
 
     async fn wait_idle(&mut self) -> io::Result<Option<Open>> {
@@ -369,11 +508,13 @@ impl Incoming {
     async fn relay(
         &mut self,
         id: u32,
-        mut local: WriteHalf<DuplexStream>,
+        local: impl AsyncWrite + Unpin,
         finished: &CancellationToken,
         heartbeat: mpsc::Sender<u32>,
         mut deadline: Option<Instant>,
+        guard: Option<&Guard>,
     ) -> io::Result<()> {
+        let mut local = Some(local);
         loop {
             let frame = tokio::select! {
                 biased;
@@ -384,13 +525,34 @@ impl Incoming {
             self.control(&frame)?;
             match frame.command {
                 PUSH if frame.id == id => {
+                    let Some(writer) = &mut local else {
+                        continue;
+                    };
+                    let mut payload = &self.buffered[frame.payload];
                     tokio::select! {
                         _ = finished.cancelled() => return Ok(()),
-                        result = local.write_all(&self.buffered[frame.payload]) => {
-                            if let Err(error) = result
-                                && error.kind() != io::ErrorKind::BrokenPipe
-                            {
-                                return Err(error);
+                        result = async {
+                            if let Some(guard) = guard {
+                                while !payload.is_empty() {
+                                    let count = writer.write(payload).await?;
+                                    if count == 0 {
+                                        return Err(io::ErrorKind::WriteZero.into());
+                                    }
+                                    guard.downloaded(count);
+                                    payload = &payload[count..];
+                                }
+                                Ok(())
+                            } else {
+                                writer.write_all(payload).await
+                            }
+                        } => {
+                            match result {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                                    local = None;
+                                    tokio::task::yield_now().await;
+                                }
+                                Err(error) => return Err(error),
                             }
                         }
                     }
@@ -427,31 +589,37 @@ impl Outgoing {
     async fn relay(
         &mut self,
         id: u32,
-        mut local: ReadHalf<DuplexStream>,
+        local: impl AsyncRead + Unpin,
         finished: &CancellationToken,
         mut heartbeats: mpsc::Receiver<u32>,
+        guard: Option<&Guard>,
     ) -> io::Result<()> {
-        let mut data = vec![0; BUFFER_LEN];
+        let mut packet = Vec::with_capacity(HEADER_LEN + BUFFER_LEN);
+        let mut local = local.take(BUFFER_LEN as u64);
         loop {
+            packet.resize(HEADER_LEN, 0);
+            local.set_limit(BUFFER_LEN as u64);
             tokio::select! {
                 biased;
                 _ = finished.cancelled() => return Ok(()),
                 Some(heartbeat) = heartbeats.recv() => {
                     self.send_control(HEART_RESPONSE, heartbeat).await?;
                 }
-                read = local.read(&mut data) => {
+                read = local.read_buf(&mut packet) => {
                     let count = read?;
                     if count == 0 {
                         self.send_control(FIN, id).await?;
                         finished.cancel();
                         return Ok(());
                     }
-                    let mut packet = Vec::with_capacity(HEADER_LEN + count);
-                    append_frame(&mut packet, PUSH, id, &data[..count]);
+                    if let Some(guard) = guard {
+                        guard.uploaded(count);
+                    }
+                    packet[..HEADER_LEN].copy_from_slice(&frame_header(PUSH, id, count));
                     tokio::select! {
                         biased;
                         _ = finished.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
-                        result = self.write(packet) => result?,
+                        result = self.write(&mut packet) => result?,
                     }
                 }
             }
@@ -461,14 +629,14 @@ impl Outgoing {
     async fn send_control(&mut self, command: u8, id: u32) -> io::Result<()> {
         let mut packet = Vec::with_capacity(HEADER_LEN);
         append_frame(&mut packet, command, id, &[]);
-        self.control(packet).await
+        self.control(&mut packet).await
     }
 
-    async fn control(&mut self, packet: Vec<u8>) -> io::Result<()> {
+    async fn control(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
         timeout(CONTROL_TIMEOUT, self.write(packet)).await?
     }
 
-    async fn write(&mut self, packet: Vec<u8>) -> io::Result<()> {
+    async fn write(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
         self.packet = self.packet.saturating_add(1);
         let scheme = self.padding.read().unwrap().clone();
         scheme.write(&mut self.writer, self.packet, packet).await
@@ -483,10 +651,15 @@ async fn wait_deadline(deadline: Option<Instant>) {
 }
 
 fn append_frame(output: &mut Vec<u8>, command: u8, id: u32, data: &[u8]) {
-    output.push(command);
-    output.extend_from_slice(&id.to_be_bytes());
-    output.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    output.extend_from_slice(&frame_header(command, id, data.len()));
     output.extend_from_slice(data);
+}
+
+fn frame_header(command: u8, id: u32, length: usize) -> [u8; HEADER_LEN] {
+    let mut header = [command; HEADER_LEN];
+    header[1..5].copy_from_slice(&id.to_be_bytes());
+    header[5..].copy_from_slice(&(length as u16).to_be_bytes());
+    header
 }
 
 fn remote_error(data: &[u8]) -> io::Error {

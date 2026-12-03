@@ -262,14 +262,14 @@ def running_proxy(binary, rules, listener, extra="", *, port=None):
         yield port
 
 
-def http_connect(client, stream, host, target, http_version):
+def http_connect(client, stream, host, target, http_version, *, payload=PAYLOAD):
     address = f"[{host}]" if ":" in host else host
     authority = f"{address}:{target}"
     request = (
         f"CONNECT {authority} HTTP/{http_version}\r\nHost: {authority}\r\n\r\n"
         .encode("ascii")
     )
-    client.sendall(request + PAYLOAD)
+    client.sendall(request + payload)
     headers = []
     while (line := stream.readline()) not in (b"", b"\r\n"):
         headers.append(line.decode("ascii").rstrip("\r\n"))
@@ -280,9 +280,15 @@ def socks_connect(client, stream, host, target):
     return socks_request(client, stream, 1, host, target, PAYLOAD)
 
 
-def socks_request(client, stream, command, host, target, payload=b""):
+def socks_request(client, stream, command, host, target, payload=b"", *,
+                  include_bound_port=False, connect_timing=None):
+    if connect_timing is not None:
+        greeting_start = time.monotonic()
     client.sendall(b"\x05\x01\x00")
     method = stream.read(2)
+    if connect_timing is not None:
+        method_ready = time.monotonic()
+        connect_timing["socks_method_ms"] = (method_ready - greeting_start) * 1e3
     if method != b"\x05\x00":
         return {"method": method.hex()}
     client.sendall(bytes([5, command, 0]) + socks_address(host, target) + payload)
@@ -290,12 +296,17 @@ def socks_request(client, stream, command, host, target, payload=b""):
     address_sizes = {1: 4, 4: 16}
     size = address_sizes.get(header[3], 0) if len(header) == 4 else 0
     bound_address = stream.read(size + 2) if size else b""
-    return {
+    if connect_timing is not None:
+        connect_timing["socks_request_ms"] = (time.monotonic() - method_ready) * 1e3
+    reply = {
         "method": method.hex(),
         "header": header.hex(),
         "bound-ip": bound_address[:-2].hex(),
         "bound-port-matches-listener": bound_address[-2:] == struct.pack("!H", client.getpeername()[1]),
     }
+    if include_bound_port and len(bound_address) == size + 2:
+        reply["bound-port"] = int.from_bytes(bound_address[-2:], "big")
+    return reply
 
 
 def socks_address(host, port):

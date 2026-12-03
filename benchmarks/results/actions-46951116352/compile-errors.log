@@ -1,0 +1,24 @@
+Running as unit: heavy-build.scope; invocation ID: a06df9604dfe47dc8fcb3e34ab8ae7e9
+    Checking oxidepath v0.1.0-alpha.2 (/home/coder/.paseo/worktrees/2p5yukbs/icky-armadillo)
+error[E0308]: mismatched types
+   --> src/inbound/socks5_udp.rs:162:40
+    |
+162 |             Self::Tuic(association) => association.receive().await,
+    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<(SocketAddr, Bytes), Error>`, found `Result<(SocketAddr, Vec<u8>), Error>`
+    |
+    = note: expected enum `std::result::Result<(std::net::SocketAddr, axum::body::Bytes), _>`
+               found enum `std::result::Result<(std::net::SocketAddr, std::vec::Vec<u8>), _>`
+
+error[E0308]: mismatched types
+   --> src/outbound/tuic.rs:222:42
+    |
+222 |             Self::Native(association) => association.receive().await,
+    |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<(SocketAddr, Vec<u8>), Error>`, found `Result<(SocketAddr, Bytes), Error>`
+    |
+    = note: expected enum `std::result::Result<(std::net::SocketAddr, std::vec::Vec<u8>), _>`
+               found enum `std::result::Result<(std::net::SocketAddr, axum::body::Bytes), _>`
+
+For more information about this error, try `rustc --explain E0308`.
+error: could not compile `oxidepath` (bin "oxidepath") due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `oxidepath` (bin "oxidepath" test) due to 2 previous errors

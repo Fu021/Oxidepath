@@ -4,6 +4,19 @@
 
 ## 当前重点
 
+双架构数值依次为 x86-64、ARM64。优先观察吞吐、单位流量 CPU、RSS 和尾延迟，包体积只记录。
+
+| 场景 | 已验证的结果与剩余差距 |
+| --- | --- |
+| AnyTLS | 会话直接转发让 64 流吞吐比固定 main 高 **8.7% / 17.7%**，客户端 CPU/GiB 低 **17.2% / 22.3%**。相对 mihomo，x86-64 吞吐高 **9.0%**、CPU/GiB 低 **13.7%**，ARM64 吞吐低 **3.4%**、CPU/GiB 高 **13.5%**。64 流后两架构短回显 P99 仍高于 mihomo 和 meow-rs。提前发送混合密钥份额让握手重试从 **48/48** 降至 **0/48**。[四方对照](../benchmarks/results/actions-47030584361/) · [独立对照](../benchmarks/results/actions-47030580796/) · [握手对照](../benchmarks/results/actions-47009698448/) |
+| VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
+| VLESS Reality | 无 Vision 的普通 TCP 明文直转已保留。独立对照吞吐提高 **2.9% / 3.0%**，客户端 CPU/GiB 下降 **6.8% / 4.4%**。固定 main 对照比 mihomo 快 **2.4% / 0.8%**，比 meow-rs 慢 **18.1% / 9.3%**。带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**。[固定 main 对照](../benchmarks/results/actions-46992277698/) · [独立对照](../benchmarks/results/actions-46992275177/) · [Vision 基线](../benchmarks/results/actions-46979326422/) · [已撤回的 32 KiB 预读](../benchmarks/results/actions-46987577299/) |
+| 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
+| Hysteria2 | 32 KiB 下载缓冲四流复测比 mihomo 快 **34.6% / 33.8%**，比 meow-rs 慢 **3.6% / 9.2%**，CPU/GiB 比两者低。UDP 发送侧共享分片缓冲未降低 4,096 字节 5k 档 CPU，ARM64 两台 P99 均升高，已撤回。该档 ARM64 丢包仍高于 mihomo。[四流下载](../benchmarks/results/actions-46937300029/) · [发送侧试验](../benchmarks/results/actions-47001991410/) · [接收侧试验](../benchmarks/results/actions-46952445890/) |
+| 直连 | 独立回显进程补齐 ARM64 35k、40k 各 **8/8** 个等发包率配对。40k 四方丢包中位数均为 0%，当前 CPU 比 mihomo 低 **37% / 24%**；ARM64 SOCKS5 / HTTP CONNECT 4 KiB 吞吐仍约低 **9%**。[四机复测](../benchmarks/results/actions-46941742760/) · [旧负载阶梯](../benchmarks/results/actions-46925241917/) |
+| DNS 与规则 | 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。域名转换复用无稳定收益。[基准](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/) · [名称复用](../benchmarks/results/actions-46925241774/) |
+| 其他协议 | TUIC v5 四流比原版快 **25% / 29%**，CPU/GiB 低约 **43% / 40%**。VMess 0.5 秒窗口 **16/16** 组有效，ARM64 吞吐仍比原版慢 **12.5%**；长流在 AEAD 帧 nonce 耗尽时主动断开，不能简单回绕。传统 Shadowsocks 读缓冲未取得稳定跨架构收益，已撤回。[补充基线](../benchmarks/results/actions-46922727129/) · [VMess 短窗口](../benchmarks/results/actions-46926590127/) · [长流诊断](../benchmarks/results/actions-46938180634/) · [Shadowsocks 与 Trojan](../benchmarks/results/actions-46925879847/) |
+
 **AnyTLS 下载转发新实验。** [四机数据和简体图](../benchmarks/results/actions-46897397181/)比较了固定 main `74b9571`、原版 mihomo `v1.19.34`、meow-rs `v0.30.0` 和三个仅改变 AnyTLS 下载缓冲的同二进制档位。四流下，32 KiB 相对 8 KiB 在四台 runner 分别快 **13.3%、24.8%、17.8%、17.2%**，每 GiB 客户端 CPU 分别低 **21.5%、41.4%、16.5%、18.3%**。相对原版，x86-64 分别快 2.7%、7.4%，ARM64 分别慢 3.0%、4.8%。64 KiB 的收益与 32 KiB 接近，高并发 RSS 更高，因此选择 **32 KiB**。该优化只作用于 AnyTLS 常规 TCP 入站，其他协议留待兼容工作完成后研究。四机对比见[四流下载](../benchmarks/results/actions-46897397181/relay-4-streams.png)和[复用短流](../benchmarks/results/actions-46897397181/relay-reuse.png)。
 
 首轮有 17/24 个同机轮次的六组都通过复用检查，复用图只使用这些配对轮次。两台 x86 的高并发负载分别在 8 流和 64 流预热中断。ARM64 一台的 64 流 main 出现 7 个连接失败，该台完整 64 流对比从图中剔除。本机独立 `strace` 三轮中，32 KiB 每 GiB 的客户端写调用中位数约 3.30 万次，8 KiB 为 13.14 万次。性能结论使用未追踪的 runner。64 KiB 专项兼容性首跑遇一次 ShadowTLS UDP 超时，8 KiB 对照及 64 KiB 重跑各通过 41 项 AnyTLS 专项差分。
@@ -44,7 +57,7 @@ done
 加 `--scenario tcp-4k`、`--scenario anytls-reuse` 等可单独复测对应场景。以上命令运行原版和 main 两组，六轮各有三次先跑机会。优化分支的[工作流](../.github/workflows/performance.yml)默认开启 `compare_candidate`，本地可传 `--baseline` 指定单独构建的 main。三方对照的六轮覆盖全部运行顺序。
 
 - **直连**。通过回环 SOCKS5 和 `MATCH,DIRECT` 转发，4 KiB 场景在单连接内顺序回显 10,000 次。活跃连接快照每 100 毫秒查询一次 `/connections`。
-- **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
+- **AnyTLS**。各客户端连接同一固定版 mihomo AnyTLS 回环服务端，验证临时 CA 与 SNI。TCP 流量目标绑定 `::1`，IPv4 代理链路保持独立。负载包括四流下载、每秒 250 个串行短流的复用、每秒 1 千 / 5 千 / 1 万个 1,200 字节 UDP 数据报。每档测 4 秒。复用在窗口前后检查服务端套接字，要求保有同一条已建立连接且未观测到新连接。图表按同机同轮配对，任一客户端未通过复用检查就剔除该组，原始报告和审计保留这些样本。服务端 CPU 随实际吞吐变化，下载效率按客户端每 GiB 的 CPU 时间比较。
 - **尾延迟**。P95/P99 分别表示 95%/99% 的已完成请求能在该时间内收到响应。UDP 以有效回包的往返时间计算，结合实际发流、丢包率和漏发判读。
 - **资源**。代理 CPU 取进程用户态与内核态时间，报告平均占用核心数和单位工作量开销。内存报告代理进程 RSS/PSS 的采样中位数和峰值。体积记录原始文件、剥离后二进制及其 gzip 大小。
 
@@ -53,6 +66,60 @@ done
 [独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
 
 本地复跑先执行 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计套接字读写调用的大小和次数。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计，x86 补测目录加 `--streams 8 64`。
+
+### 加密协议对照
+
+在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
+
+新图的图例从左到右、每组横条从上到下按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。单项优化的独立对照在第三位标「优化前」。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
+
+`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交。
+
+`anytls-syscalls` 用 `strace` 对照四流和 64 流下载的上游 TLS 套接字读取、下游 SOCKS5 套接字写入，分别记录每 GiB 调用数、实际传输大小和 `EAGAIN` 次数。用 `python3 benchmarks/plot_anytls_syscalls.py benchmarks/results/actions-<运行号>` 生成图表和配对审计。跟踪会改变调用时序，吞吐和 CPU 比较仍使用未跟踪的 `anytls-buffer` 或 `anytls-stress`。
+
+`anytls-session` 测复用短流及每秒 1 千、1 万个 1,200 字节 UDP 数据报。短流仅比较四方均通过套接字复用检查的轮次。UDP 使用独立回显进程与实际发包率门槛。直写试验让普通 TCP 入站把客户端套接字交给 AnyTLS 会话，用 `anytls-buffer`、`anytls-stress` 和 `anytls-syscalls` 分别核对独立性能、固定 main 和套接字调用密度。
+
+AnyTLS 按不完整帧预留接收缓冲的试验已撤回。独立对照有 **96/96 个四方配对**，64 流吞吐低 **0.7% / 1.0%**，CPU/GiB 高 **0.6% / 0.9%**，x86-64 负载后建连至第三次回显慢 **28.6%**。[独立对照](../benchmarks/results/actions-47013235258/) · [固定 main 对照](../benchmarks/results/actions-47013238935/)
+
+`reality-diagnose` 为无 Vision 的内层 TLS 下载启用客户端和固定服务端调试日志。每台交错 16 轮，保留失败流、预热重试和日志偏移；用 `python3 benchmarks/plot_reality_diagnose.py benchmarks/results/actions-<运行号>` 审计并绘制断流数。调试日志会影响测量，该结果不用于比较性能。
+
+上一批出现一次内层 TLS 提前 EOF，[四机日志复测](../benchmarks/results/actions-46996378941/)的 1,024 条测量流均未复现，根因仍未确认。[ARM64 单流系统调用诊断](../benchmarks/results/reality-plaintext-syscall-diagnostic/)显示当前下游写调用数与 mihomo 和 meow-rs 接近。
+
+`reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。`reality-plain` 只跑无 Vision 三个场景。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
+
+**下载计数合并试验已撤回。** `630207e` 每次轮询只更新一次 Reality 下载计数。相对优化前 `f353905`，普通 TCP 吞吐变化 **−0.7% / +2.2%**，客户端 CPU/GiB 变化 **+0.4% / −4.2%**。两台 ARM64 的 CPU/GiB 分别变化 **+0.6% / −9.0%**，内层 TLS 吞吐变化均小于 0.1%。固定 main 对照包含已保留的明文直转。两批各有 32 轮普通 TCP 和 32 轮内层 TLS 完整配对，短连接按失败剔除后分别保留 28 和 27 轮。候选双架构各通过 1,810 项差分和 Rust Anything 229/229。[独立对照](../benchmarks/results/actions-46998199953/) · [固定 main 对照](../benchmarks/results/actions-46998198217/) · [计数校验](../benchmarks/results/reality-traffic-accounting-smoke/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46998138921)
+
+`hysteria2-payload` 对照单片 256 字节和分片 4,096 字节的 UDP 回包，每档分别发送 1,000 和 5,000 包/秒，使用独立回显进程。配对使用下文直连 UDP 的实际发包率门槛。
+
+`anytls-tail` 测 64 流下载后的即时回显，并在 0、25 和 100 毫秒三档采集回显前后的上游 TCP 套接字。0 毫秒档包含快照耗时。记录实际等待、保留连接和新增端点，快照可能漏掉两次采样之间消失的连接。即时回显同轮另启动独立代理，先验证新建一条会话，再验证空闲 50 毫秒后复用这一会话，两次都完成全部回显才进入空闲会话对照图。`python3 benchmarks/analyze_anytls_tail.py benchmarks/results/actions-<运行号>` 汇总建连、第一条回显、建连至第三条和第十二条回显、P99 与套接字观察。
+
+SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同阶段等待上游连接，跨实现比较使用建连连同首次及随后回显的总耗时。
+
+`anytls-echo-route` 测 64 流 AnyTLS 下载后的三条回显路径。前两档经过同一 SOCKS5 入站，下游分别走 AnyTLS 与 DIRECT。第三档由基准程序直接连接同一个独立回显进程。记录本机 TCP 建连及 SOCKS5 协商、应答两段耗时。四机复测中，候选走 DIRECT 时 TCP 建连需 **0.206 / 0.375 ms**，SOCKS5 协商与应答需 **11.52 / 23.79 ms**；基准程序直连至第三次回显需 **1.85 / 1.96 ms**。[三档分段对照](../benchmarks/results/actions-47016316864/) · [此前两档对照](../benchmarks/results/actions-47014351025/)
+
+新的分段计时分别记录 SOCKS5 方法协商和 CONNECT 请求应答。四机复测中，候选走 DIRECT 时方法协商耗时 **6.98 / 11.41 ms**，CONNECT 请求应答耗时 **4.61 / 4.68 ms**。方法协商完成之前尚未发出 CONNECT 请求，下一步重点查入站任务调度。[四机对照](../benchmarks/results/actions-47021276818/) · [本机冒烟](../benchmarks/results/socks5-phase-smoke/)
+
+AnyTLS 下游关闭后逐帧让出调度的试验已撤回。独立路由对照的 64 流后建连至第三次回显缩短 **21.6% / 25.4%**。另一批 64 流独立对照中，ARM64 同一指标变慢 **10.3%**，回显 P99 升高 **50.2%**。[独立路由对照](../benchmarks/results/actions-47017859968/) · [独立上传与下载](../benchmarks/results/actions-47017863731/) · [固定 main 对照](../benchmarks/results/actions-47017867412/)
+
+Tokio I/O 事件轮询间隔从 61 调为 7 的试验已撤回。四机单项对照中，64 流后 AnyTLS 回显 P99 下降 **66.0% / 48.8%**，建连至第三次回显增加 **3.8% / 32.9%**。独立长流批次的 64 流下载吞吐下降 **1.7% / 2.0%**，Hysteria2 四流回显 P99 升高 **40.7% / 8.9%**。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。[独立回显](../benchmarks/results/actions-47022872835/) · [独立长流](../benchmarks/results/actions-47022876953/) · [固定 main 对照](../benchmarks/results/actions-47022885463/) · [热门协议对照](../benchmarks/results/actions-47022881179/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47022875411)
+
+恢复默认调度后，64 流 AnyTLS 上游 TLS 读取次数比 mihomo 高 **80% / 73%**，下游 SOCKS5 写入次数接近。TCP 层密文预读两档均已撤回。16 KiB 在 64 流使 CPU/GiB 高 **3.0% / 4.0%**；64 KiB 使上游读取次数下降 **73.4% / 76.7%**，但 64 流吞吐下降 **5.1% / 5.9%**，峰值 RSS 增加 **8.6% / 8.9%**。[套接字诊断](../benchmarks/results/actions-47025565080/) · [16 KiB 独立对照](../benchmarks/results/actions-47026637007/) · [64 KiB 独立对照](../benchmarks/results/actions-47027463580/) · [64 KiB 固定 main 对照](../benchmarks/results/actions-47027470796/)
+
+直接转发让普通 TCP 入站把客户端套接字交给 AnyTLS 会话，避免帧载荷通过双工管道往返。独立对照中 64 流吞吐提高 **5.0% / 14.7%**，CPU/GiB 低 **12.3% / 20.2%**，峰值 RSS 低 **24.1% / 24.3%**。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。[独立对照](../benchmarks/results/actions-47030580796/) · [调用诊断](../benchmarks/results/actions-47030590735/) · [复用与 UDP](../benchmarks/results/actions-47030587521/) · [首包、流量计量与取消](../benchmarks/results/anytls-direct-relay-smoke/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47030583143)
+
+复测各有 **16/16** 个等发包率 UDP 四方配对，两档丢包率中位数均为 0%。x86-64 10k 档 P99 在一台持平、一台升高，ARM64 两台均升高。两架构该档 P99 和 CPU 仍低于 mihomo。候选短流复用 **15/16** 轮通过检查，全部短流完成。[四机复测](../benchmarks/results/actions-47031952727/)
+
+**单缓冲写入试验。** `d43bb40` 用普通写入发送连续的 TCP 下载帧。64 流吞吐比 `f4913e3` 高 **1.4% / 1.7%**，系统态 CPU/GiB 低 **2.1% / 3.9%**。负载后建连至第三次回显在 x86-64 缩短 **62.2%**，ARM64 汇总增加 **71.0%**，且两台回显 P99 变化方向不同。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。暂停时该候选保留在性能分支，是否采用取决于独立的 64 流尾延迟复测。[独立对照](../benchmarks/results/actions-47033598475/) · [固定 main 对照](../benchmarks/results/actions-47033597229/) · [调用诊断](../benchmarks/results/actions-47033596326/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47033562977)
+
+**暂停记录（2026-12-03）。** 64 流独立复测的四台 runner 均在构建阶段取消，未产出测量。复跑使用与 `d43bb40` 相同的运行时代码，选 `anytls-stress`，设置 `baseline_ref=f4913e3`、`baseline_kind=previous`。既有四方对照固定在 `a53a645`，后续 Hysteria2 对照需要把远端 main 新增的 QUIC 接收窗口工作纳入候选和基线。[取消的复测](https://github.com/Fu021/Oxidepath/actions/runs/47035261866)
+
+`anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
+
+`anytls-first-echo` 跟踪同一进程连续三次新建会话，首次写入前的等待集中在第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于抖动熵初始化和采种。同步预热让空闲新建至第三次回显缩短约 **89% / 88%**，同时监听就绪延后 **23.31 / 32.06 ms**，64 流后即时回显在四台均变慢，已撤回。保留混合密钥份额，双架构各通过 1,810 项固定版差分和 Rust Anything 229/229。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [预热跟踪](../benchmarks/results/actions-47010270875/) · [监听时间](../benchmarks/results/actions-47011010925/) · [混合密钥兼容性](https://github.com/Fu021/Oxidepath/actions/runs/47008364823)
+
+`direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
+
+`additional` 测 VMess AEAD、VLESS TCP/TLS、Snell v3 和 TUIC v5 的四流下载及 UDP 回显。锁定版 meow-rs 缺少 TUIC 客户端，TUIC 使用其余三方。`dns-rules` 分开测 DNS 热缓存、fake-IP，以及 1,000 / 20,000 条域名或 CIDR 的现有规则集匹配路径。规则基准计入真实 SOCKS5 建连和短回显，名单用不合并的 CIDR 项。
 
 ## 实验记录
 

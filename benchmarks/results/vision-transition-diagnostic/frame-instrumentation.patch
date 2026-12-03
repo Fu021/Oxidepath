@@ -1,0 +1,143 @@
+diff --git a/benchmarks/results/vision-splice-64m-trace/probe.py b/benchmarks/results/vision-splice-64m-trace/probe.py
+index 78aca2a..28d3057 100644
+--- a/benchmarks/results/vision-splice-64m-trace/probe.py
++++ b/benchmarks/results/vision-splice-64m-trace/probe.py
+@@ -94,7 +94,7 @@ def trace_download(binary, upstream, server_port, tls, root):
+         received = 0
+         config = json.loads(client_config(proxy_port, upstream, None))
+         config["log-level"] = "debug"
+-        with running_process(wrapper, json.dumps(config), proxy_port):
++        with running_process(wrapper, json.dumps(config), proxy_port) as (client_directory, _):
+             sleep(0.2)
+             start = monotonic()
+             with tcp_client(proxy_port, server_port, tls=tls) as (client, _):
+@@ -102,11 +102,17 @@ def trace_download(binary, upstream, server_port, tls, root):
+                 while payload := client.recv(len(BLOCK)):
+                     received += len(payload)
+                     digest.update(payload)
++            relay_events = [
++                line.removeprefix("vision_relay ")
++                for line in (client_directory / "proxy.log").read_text().splitlines()
++                if line.startswith("vision_relay ")
++            ]
+         assert received == BLOCKS * len(BLOCK)
+         assert digest.digest() == expected.digest()
+         elapsed = monotonic() - start
+         return {
+             "verified_bytes": received, "trace_seconds": elapsed,
++            "local_relay_events": relay_events,
+             **summarize(directory, proxy_port, upstream),
+         }
+ 
+diff --git a/src/tunnel/tcp_relay.rs b/src/tunnel/tcp_relay.rs
+index 3fbda93..38291e8 100644
+--- a/src/tunnel/tcp_relay.rs
++++ b/src/tunnel/tcp_relay.rs
+@@ -147,8 +147,10 @@ mod linux {
+         };
+         if switched {
+             if let Some(socket) = origin.direct_socket() {
++                eprintln!("vision_relay raw_socket");
+                 return relay(client, socket, guard).await;
+             }
++            origin.trace_relay_mode("tls_fallback");
+             copy_bidirectional_with_sizes(
+                 client,
+                 &mut Metered {
+@@ -159,6 +161,8 @@ mod linux {
+                 VLESS_DOWNLOAD_BUFFER,
+             )
+             .await?;
++        } else {
++            origin.trace_relay_mode("finished_buffered");
+         }
+         Ok(())
+     }
+@@ -272,6 +276,7 @@ mod linux {
+     ) -> io::Result<()> {
+         write(destination, buffered, &on_write).await?;
+         let mut consecutive = 0;
++        let mut transferred = 0;
+         let mut splice_available = true;
+         let mut buffer = Box::new([0; BUFFER_SIZE]);
+         loop {
+@@ -285,6 +290,7 @@ mod linux {
+             if count == 0 {
+                 break;
+             }
++            transferred += count;
+             on_read(count);
+             write(destination, &buffer[..count], &on_write).await?;
+             if splice_available {
+@@ -303,6 +309,7 @@ mod linux {
+                 }
+             }
+         }
++        eprintln!("vision_relay raw_bytes {transferred}");
+         retry(|| shutdown(destination, Shutdown::Write))
+     }
+ 
+@@ -334,8 +341,10 @@ mod linux {
+         on_write: &impl Fn(usize),
+     ) -> io::Result<bool> {
+         let Ok((reader, writer)) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC) else {
++            eprintln!("vision_relay pipe_open_failed");
+             return Ok(false);
+         };
++        eprintln!("vision_relay pipe_open");
+         let capacity = fcntl_setpipe_size(&writer, PIPE_SIZE).unwrap_or(PIPE_SIZE);
+         loop {
+             let mut pending = match source
+diff --git a/src/tunnel/vision.rs b/src/tunnel/vision.rs
+index 18bd90f..6ac1878 100644
+--- a/src/tunnel/vision.rs
++++ b/src/tunnel/vision.rs
+@@ -96,7 +96,7 @@ impl AsyncWrite for RecordStream {
+     }
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Mode {
+     Padded,
+     Tls,
+@@ -160,6 +160,23 @@ impl Stream {
+         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub(super) fn trace_relay_mode(&self, event: &str) {
++        let (record, tls) = self.tls.get_ref();
++        eprintln!(
++            "vision_relay {event} {:?} {:?} content={} drain_tls={} outgoing={} flush={} header={} remaining={} tls_write={}",
++            self.read_mode,
++            self.write_mode,
++            self.content.len() - self.content_read,
++            self.drain_tls,
++            self.outgoing.len(),
++            self.switch_after_flush,
++            record.header_read,
++            record.remaining,
++            tls.wants_write(),
++        );
++    }
++
+     fn read_frame(&mut self) -> io::Result<Option<usize>> {
+         let prefix = if self.first_frame { self.uuid.len() } else { 0 };
+         let start = prefix + FRAME_HEADER;
+@@ -193,6 +210,7 @@ impl Stream {
+         if mode == Mode::Tls {
+             self.tls.get_mut().0.preserve_record_boundaries = false;
+         }
++        self.trace_relay_mode("read_frame");
+         Ok(None)
+     }
+ 
+@@ -212,6 +230,7 @@ impl Stream {
+             ready!(Pin::new(&mut self.tls).poll_flush(context))?;
+             self.switch_after_flush = false;
+             self.write_mode = Mode::Direct;
++            self.trace_relay_mode("write_direct");
+         }
+         Poll::Ready(Ok(()))
+     }

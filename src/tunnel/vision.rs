@@ -26,6 +26,7 @@ const DIRECT: u8 = 2;
 
 pub(crate) struct RecordStream {
     socket: TcpStream,
+    preserve_record_boundaries: bool,
     header: [u8; TLS_HEADER],
     header_read: usize,
     remaining: usize,
@@ -35,6 +36,7 @@ impl RecordStream {
     pub fn new(socket: TcpStream) -> Self {
         Self {
             socket,
+            preserve_record_boundaries: true,
             header: [0; TLS_HEADER],
             header_read: 0,
             remaining: 0,
@@ -49,6 +51,9 @@ impl AsyncRead for RecordStream {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        if !stream.preserve_record_boundaries {
+            return Pin::new(&mut stream.socket).poll_read(context, output);
+        }
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -137,12 +142,47 @@ impl Stream {
         }
     }
 
-    fn direct_socket_mut(&mut self) -> &mut TcpStream {
-        let record = match &mut self.tls {
+    #[cfg(target_os = "linux")]
+    pub(super) fn direct_socket(&self) -> Option<&TcpStream> {
+        if self.write_mode != Mode::Direct || !self.outgoing.is_empty() || self.switch_after_flush {
+            return None;
+        }
+        let socket = self.direct_read_socket()?;
+        let wants_write = match &self.tls {
+            Either::Left(tls) => tls.get_ref().1.wants_write(),
+            Either::Right(tls) => tls.get_ref().1.wants_write(),
+        };
+        (!wants_write).then_some(socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn direct_read_socket(&self) -> Option<&TcpStream> {
+        let record = match &self.tls {
+            Either::Left(tls) => tls.get_ref().0,
+            Either::Right(tls) => tls.get_ref().0,
+        };
+        (self.read_mode == Mode::Direct
+            && self.content_read == self.content.len()
+            && !self.drain_tls
+            && record.header_read == 0
+            && record.remaining == 0)
+            .then_some(&record.socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn continues_tls(&self) -> bool {
+        self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
+    }
+
+    fn record_mut(&mut self) -> &mut RecordStream {
+        match &mut self.tls {
             Either::Left(tls) => tls.get_mut().0,
             Either::Right(tls) => tls.get_mut().0,
-        };
-        &mut record.socket
+        }
+    }
+
+    fn direct_socket_mut(&mut self) -> &mut TcpStream {
+        &mut self.record_mut().socket
     }
 
     fn read_frame(&mut self) -> io::Result<Option<usize>> {
@@ -175,6 +215,9 @@ impl Stream {
         self.first_frame = false;
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
+        if mode == Mode::Tls {
+            self.record_mut().preserve_record_boundaries = false;
+        }
         Ok(None)
     }
 

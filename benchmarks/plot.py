@@ -20,10 +20,13 @@ from bench import summarize
 
 
 BINARIES = ("mihomo", "baseline", "oxidepath")
-LABELS = ("原版 mihomo", "main 基线", "当前版本")
-COLORS = ("#707887", "#3876c3", "#00866a")
+DISPLAY_SERIES = {
+    "mihomo": ("mihomo", "#707887"),
+    "meow": ("meow-rs", "#8157ae"),
+    "baseline": ("main 基线", "#3876c3"),
+    "oxidepath": ("当前", "#00866a"),
+}
 ARCHITECTURES = {"x86_64": "x86-64", "aarch64": "ARM64"}
-MEOW_COLOR = "#8157ae"
 CHINESE_FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 GBIT = 1e-3
 MIB = 1 / 1024
@@ -151,11 +154,13 @@ def load_batch(directory):
     if not batch:
         raise ValueError(f"{directory}: no runner reports")
     for name, build, report in batch:
-        for key in ("baseline", "candidate", "run", "attempt", "harness", "compare_candidate"):
+        for key in ("baseline", "candidate", "run", "attempt", "harness", "compare_candidate", "baseline_kind"):
             if build.get(key) != batch[0][1].get(key):
                 raise ValueError(f"{name}: mixed {key}")
         if report["parameters"] != batch[0][2]["parameters"]:
             raise ValueError(f"{name}: mixed benchmark parameters")
+        if report["binaries"].keys() != batch[0][2]["binaries"].keys():
+            raise ValueError(f"{name}: mixed benchmark binaries")
     return batch
 
 
@@ -197,16 +202,24 @@ def audit(batch):
 
 
 def series(build, report):
-    if not build.get("compare_candidate", True):
-        return (
-            ("mihomo", "oxidepath"), (COLORS[0], COLORS[1]),
-            (f"{LABELS[0]} {report['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}"),
-        )
-    return (
-        BINARIES, COLORS,
-        (f"{LABELS[0]} {report['reference']['version']}", f"{LABELS[1]} {build['baseline'][:7]}",
-         f"{LABELS[2]} {build['candidate'][:7]}"),
-    )
+    compare_candidate = build.get("compare_candidate", True)
+    versions = {
+        "mihomo": report["reference"]["version"],
+        "baseline": build["baseline"][:7],
+    }
+    if "meow" in report["binaries"]:
+        versions["meow"] = report["binaries"]["meow"]["version"].split()[-1]
+    if compare_candidate:
+        versions["oxidepath"] = build["candidate"][:7]
+
+    names = tuple(name for name in DISPLAY_SERIES if name in versions)
+    binaries = tuple("oxidepath" if name == "baseline" and not compare_candidate else name
+                     for name in names)
+    colors = tuple(DISPLAY_SERIES[name][1] for name in names)
+    labels = {name: DISPLAY_SERIES[name][0] for name in names}
+    if build.get("baseline_kind") == "previous":
+        labels["baseline"] = "优化前"
+    return binaries, colors, tuple(f"{labels[name]} {versions[name]}" for name in names)
 
 
 def collect(batch, scenario, key, scale):
@@ -371,8 +384,21 @@ def plot_batch(directory, batch, checks, font):
 
 
 def plot_meow(directory, batch, source, font):
-    reference_version = batch[0][2]["reference"]["version"]
-    _, colors, labels = series(batch[0][1], batch[0][2])
+    _, build, report = batch[0]
+    reference_version = report["reference"]["version"]
+    binaries, colors, labels = series(build, report)
+    legend = dict(zip(binaries, zip(labels, colors)))
+    if not build.get("compare_candidate", True):
+        legend["baseline"] = legend.pop("oxidepath")
+    meow_label, meow_color = DISPLAY_SERIES["meow"]
+    if "meow" in legend:
+        legend["meow"] = (meow_label, meow_color)
+        linux_meow_version = report["binaries"]["meow"]["version"].split()[-1]
+        meow_versions = f"meow-rs · Linux {linux_meow_version} · macOS {source['meow_version']}\n"
+    else:
+        legend["meow"] = (f"{meow_label} README {source['meow_version']}", meow_color)
+        meow_versions = ""
+    entries = [legend[name] for name in DISPLAY_SERIES if name in legend]
     figure, axes = plt.subplots(4, 2, figsize=(12, 14), facecolor="#ffffff")
     figure.subplots_adjust(left=0.14, right=0.97, top=0.865, bottom=0.09, wspace=0.37, hspace=0.55)
     figure.text(0.14, 0.966, "Oxidepath 与 meow-rs 公开基准", fontproperties=font, fontsize=23, color="#14243a")
@@ -382,9 +408,8 @@ def plot_meow(directory, batch, source, font):
         fontproperties=font, fontsize=10, color="#536175",
     )
     figure.legend(
-        [Patch(facecolor=color) for color in (*colors, MEOW_COLOR)],
-        (*labels, f"meow-rs README {source['meow_version']}"),
-        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(labels) + 1, frameon=False,
+        [Patch(facecolor=color) for _, color in entries], [label for label, _ in entries],
+        loc="upper left", bbox_to_anchor=(0.13, 0.921), ncol=len(entries), frameon=False,
         prop=FontProperties(fname=font.get_file(), size=10),
     )
     metrics = {(metric[1], metric[2]): metric for _, panels in FIGURES.values() for metric in panels}
@@ -400,13 +425,13 @@ def plot_meow(directory, batch, source, font):
         external = source["metrics"][source_key]
         meow = 100 * external["meow"] / external["mihomo"]
         groups.append(("macOS M4 Pro\nREADME", [(100, 100, 100), (meow, meow, meow)],
-                       (COLORS[0], MEOW_COLOR)))
+                       (colors[0], meow_color)))
         plot_panel(axis, title, "本组原版 mihomo = 100", higher, groups, font, reference=100)
     notes = axes.flat[-1]
     notes.axis("off")
     notes.text(
         0, 0.97,
-        "读图方式\n"
+        f"读图方式\n{meow_versions}"
         "每组用同一环境的原版 mihomo 设为 100。\n"
         "Linux 每台跑 6 轮，按架构汇总中位数。\n"
         f"macOS 数值取 README 的 {source['rounds']} 轮中位数。\n\n"

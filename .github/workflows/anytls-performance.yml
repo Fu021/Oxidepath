@@ -1,4 +1,4 @@
-name: AnyTLS relay performance
+name: Encrypted relay performance
 
 on:
   push:
@@ -14,13 +14,17 @@ on:
   workflow_dispatch:
     inputs:
       baseline_ref:
-        description: Git ref for the unmodified main build
-        required: true
-        default: 74b9571ee0d7302a6771b8dc574cd0511ed2c483
-      profile:
-        description: Run all four hosts or repeat the x86-64 stress workloads
+        description: Git ref for the main or previous-candidate build
+        required: false
+      baseline_kind:
+        description: Identify the baseline as main or a previous candidate
         type: choice
-        options: [full, x86-stress]
+        options: [main, previous]
+        default: main
+      profile:
+        description: Select the relay experiment and runner matrix
+        type: choice
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-echo-route, anytls-first-echo, anytls-startup, anytls-buffer, anytls-syscalls, anytls-session, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -34,11 +38,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'push' || inputs.profile == 'x86-stress') && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        os: ${{ fromJSON((github.ref_name == 'perf/anytls-relay' && github.event_name == 'push' || inputs.profile == 'x86-stress') && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         replica: [1, 2]
     env:
-      BASELINE_REF: ${{ inputs.baseline_ref || '74b9571ee0d7302a6771b8dc574cd0511ed2c483' }}
-      STREAMS: ${{ (github.event_name == 'push' || inputs.profile == 'x86-stress') && '8 64' || '4 1 8 64' }}
+      PROFILE: ${{ inputs.profile || (github.ref_name == 'perf/modern-protocols' && 'protocols' || 'x86-stress') }}
+      BASELINE_REF: ${{ inputs.baseline_ref }}
+      BASELINE_KIND: ${{ inputs.baseline_kind || 'main' }}
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -81,27 +86,50 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-baseline-target/release
             ${{ runner.temp }}/oxidepath-relay-target/release
-          key: anytls-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: encrypted-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            anytls-relay-${{ matrix.os }}-rust1.89.0-
+            encrypted-relay-${{ matrix.os }}-rust1.89.0-
       - name: Build main and relay experiment
         run: |
           rustup toolchain install 1.89.0 --profile minimal
-          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          features=(--features bench-anytls-relay)
+          default_baseline=74b9571ee0d7302a6771b8dc574cd0511ed2c483
+          if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
+            features=()
+            default_baseline=c90526dba76113019e8c6778a467ba913eaf7c2b
+          fi
+          if [[ "$PROFILE" == reality || "$PROFILE" == reality-plain || "$PROFILE" == reality-diagnose ]]; then
+            default_baseline=b4cbf967dcfd1948d9b19977391ba9271b97055c
+          fi
+          if [[ "$BASELINE_KIND" == previous && -z "$BASELINE_REF" ]]; then
+            echo "::error::A previous candidate requires an explicit baseline_ref"
+            exit 1
+          fi
+          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF:-$default_baseline}^{commit}")
           mkdir -p "$RUNNER_TEMP/oxidepath-main" "$RUNNER_TEMP/anytls-results"
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/oxidepath-main"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/oxidepath-relay-target"
-          cargo +1.89.0 build --release --locked \
+          baseline_target="$RUNNER_TEMP/oxidepath-relay-baseline-target"
+          candidate_target="$RUNNER_TEMP/oxidepath-relay-target"
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-main/Cargo.toml"
-          cp "$CARGO_TARGET_DIR/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
-          cargo +1.89.0 build --release --locked --features bench-anytls-relay
+          cp "$baseline_target/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
+          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked "${features[@]}"
+          baseline_hash=$(sha256sum "$RUNNER_TEMP/oxidepath-main-bin" | cut -d ' ' -f1)
+          candidate_hash=$(sha256sum "$candidate_target/release/oxidepath" | cut -d ' ' -f1)
           jq --arg baseline "$baseline" --arg candidate "$GITHUB_SHA" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg replica "${{ matrix.replica }}" \
+            --arg replica "${{ matrix.replica }}" --arg profile "$PROFILE" --arg baseline_kind "$BASELINE_KIND" \
+            --arg baseline_hash "$baseline_hash" --arg candidate_hash "$candidate_hash" \
             '{baseline: $baseline, candidate: $candidate, meow: .,
-              run: $run, attempt: $attempt, replica: $replica}' \
+              sha256: {baseline: $baseline_hash, candidate: $candidate_hash},
+              run: $run, attempt: $attempt, replica: $replica, profile: $profile, baseline_kind: $baseline_kind}' \
             benchmarks/meow-lock.json > "$RUNNER_TEMP/anytls-results/build.json"
+          if [[ "$baseline_hash" == "$candidate_hash" ]]; then
+            echo "::error::Baseline and candidate produced identical binaries"
+            exit 1
+          fi
       - name: Cache Cargo build
         if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -110,12 +138,18 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ${{ runner.temp }}/oxidepath-relay-baseline-target/release
             ${{ runner.temp }}/oxidepath-relay-target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Interleave relay sizes and release binaries
+        if: env.PROFILE == 'full' || env.PROFILE == 'x86-stress'
         run: |
+          streams_to_run="4 1 8 64"
+          if [[ "$PROFILE" == x86-stress ]]; then
+            streams_to_run="8 64"
+          fi
           status=0
-          for streams in $STREAMS; do
+          for streams in $streams_to_run; do
             scenarios=(--scenario anytls-tcp)
             if [[ "$streams" == 4 ]]; then
               scenarios+=(--scenario anytls-reuse)
@@ -127,6 +161,373 @@ jobs:
               --anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64 \
               --rounds 6 --warmup 0.5 --anytls-seconds 3 \
               > "$RUNNER_TEMP/anytls-results/streams-$streams.json" || status=$?
+          done
+          exit "$status"
+      - name: Interleave Trojan and Shadowsocks workloads
+        if: env.PROFILE == 'classic'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going
+            --tcp-streams 4 --connection-workers 4 --seconds 2
+          )
+          for profile in trojan ss-aes-gcm ss-chacha ss-2022; do
+            for scenario in classic-tcp classic-upload classic-short; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" --scenario "$scenario" \
+                > "$RUNNER_TEMP/anytls-results/$profile-$scenario.json" || status=$?
+            done
+            for rate in 1000 10000; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" --scenario classic-udp --udp-rate "$rate" \
+                > "$RUNNER_TEMP/anytls-results/$profile-udp-$rate.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Interleave encrypted relay workloads
+        if: env.PROFILE == 'protocols' || env.PROFILE == 'vision-hy2-udp'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going
+          )
+          if [[ "$PROFILE" == protocols ]]; then
+            for streams in 4 1 8; do
+              python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-tcp \
+                "${shared[@]}" --tcp-streams "$streams" --seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/hysteria2-tcp-$streams.json" || status=$?
+            done
+          fi
+          for rate in 1000 5000 10000; do
+            python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-udp \
+              "${shared[@]}" --udp-rate "$rate" --seconds 4 \
+              > "$RUNNER_TEMP/anytls-results/hysteria2-udp-$rate.json" || status=$?
+          done
+          for scenario in vision-tcp vision-tls13 vision-short; do
+            python3 benchmarks/bench.py --suite vision --scenario "$scenario" \
+              "${shared[@]}" --tcp-streams 4 --connection-workers 4 --seconds 3 \
+              > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
+          done
+          if [[ "$PROFILE" == protocols ]]; then
+            for streams in 8 64; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+                "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
+            done
+            for streams in 1 4 8; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-upload \
+                "${shared[@]}" --tcp-streams "$streams" --anytls-seconds 3 \
+                > "$RUNNER_TEMP/anytls-results/anytls-upload-$streams.json" || status=$?
+            done
+          fi
+          exit "$status"
+      - name: Compare Hysteria2 UDP datagram sizes
+        if: env.PROFILE == 'hysteria2-payload'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --seconds 4 --udp-origin-process
+          )
+          for payload in 256 4096; do
+            for rate in 1000 5000; do
+              python3 benchmarks/bench.py --suite hysteria2 --scenario hysteria2-udp \
+                "${shared[@]}" --udp-payload "$payload" --udp-rate "$rate" \
+                > "$RUNNER_TEMP/anytls-results/hysteria2-udp-$payload-bytes-$rate.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Compare VLESS basic download buffer
+        if: env.PROFILE == 'vless-base'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.5 --keep-going
+            --tcp-streams 4 --connection-workers 4 --seconds 3
+          )
+          for profile in vless-tcp vless-tls; do
+            for scenario in classic-tcp classic-upload classic-short; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" --scenario "$scenario" \
+                > "$RUNNER_TEMP/anytls-results/$profile-$scenario.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Compare Vision candidate in isolation
+        if: env.PROFILE == 'vision-isolate'
+        run: |
+          status=0
+          for scenario in vision-tcp vision-tls13 vision-short; do
+            python3 benchmarks/bench.py --suite vision --scenario "$scenario" \
+              --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+              --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+              --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going \
+              --tcp-streams 4 --connection-workers 4 --seconds 3 \
+              > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
+          done
+          exit "$status"
+      - name: Interleave VLESS Reality workloads
+        if: env.PROFILE == 'reality' || env.PROFILE == 'reality-plain'
+        run: |
+          status=0
+          shared=(
+            --suite reality --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --tcp-streams 4 --connection-workers 4 --seconds 3
+          )
+          modes=(plain)
+          if [[ "$PROFILE" == reality ]]; then
+            modes+=(vision)
+          fi
+          for mode in "${modes[@]}"; do
+            flow=()
+            if [[ "$mode" == vision ]]; then
+              flow+=(--reality-vision)
+            fi
+            for workload in tcp tls13 short; do
+              python3 benchmarks/bench.py "${shared[@]}" "${flow[@]}" --scenario "reality-$workload" \
+                > "$RUNNER_TEMP/anytls-results/reality-$mode-$workload.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Diagnose Reality TLS download failures
+        if: env.PROFILE == 'reality-diagnose'
+        run: |
+          python3 benchmarks/bench.py --suite reality --scenario reality-tls13 \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --meow "$RUNNER_TEMP/meow" --rounds 16 --warmup 0.75 --keep-going \
+            --tcp-streams 4 --seconds 3 --debug-client-logs \
+            > "$RUNNER_TEMP/anytls-results/reality-plain-tls13-diagnose.json"
+      - name: Diagnose AnyTLS high-concurrency EOF
+        if: env.PROFILE == 'anytls-diagnose'
+        run: |
+          python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going \
+            --tcp-streams 64 --anytls-seconds 1 --debug-anytls-logs \
+            > "$RUNNER_TEMP/anytls-results/anytls-diagnose-64.json"
+      - name: Compare AnyTLS receive buffer throughput and stress
+        if: env.PROFILE == 'anytls-receive' || env.PROFILE == 'anytls-stress' || env.PROFILE == 'anytls-tail' || env.PROFILE == 'anytls-buffer'
+        run: |
+          status=0
+          stream_counts=(64)
+          if [[ "$PROFILE" == anytls-receive ]]; then
+            stream_counts=(1 4 8 64)
+          fi
+          if [[ "$PROFILE" == anytls-buffer ]]; then
+            stream_counts=(4 64)
+          fi
+          controls=()
+          if [[ "$PROFILE" == anytls-tail ]]; then
+            controls=(--anytls-tail-controls)
+          fi
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going
+            --anytls-seconds 3
+          )
+          for streams in "${stream_counts[@]}"; do
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+              "${shared[@]}" "${controls[@]}" --tcp-streams "$streams" \
+              > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
+          done
+          if [[ "$PROFILE" == anytls-tail ]]; then
+            for delay in 0 25 100; do
+              python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+                "${shared[@]}" --tcp-streams 64 --anytls-echo-probe-delay-ms "$delay" \
+                > "$RUNNER_TEMP/anytls-results/anytls-tail-64-$delay-ms.json" || status=$?
+            done
+          fi
+          if [[ "$PROFILE" == anytls-buffer ]]; then
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-upload \
+              "${shared[@]}" --tcp-streams 4 \
+              > "$RUNNER_TEMP/anytls-results/anytls-upload-4.json" || status=$?
+          fi
+          exit "$status"
+      - name: Compare AnyTLS session reuse and UDP
+        if: env.PROFILE == 'anytls-session'
+        run: |
+          status=0
+          shared=(
+            --suite anytls --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going
+            --anytls-seconds 4
+          )
+          python3 benchmarks/bench.py "${shared[@]}" --scenario anytls-reuse \
+            > "$RUNNER_TEMP/anytls-results/anytls-reuse.json" || status=$?
+          for rate in 1000 10000; do
+            python3 benchmarks/bench.py "${shared[@]}" --scenario anytls-udp \
+              --anytls-udp-rate "$rate" --udp-origin-process \
+              > "$RUNNER_TEMP/anytls-results/anytls-udp-$rate.json" || status=$?
+          done
+          exit "$status"
+      - name: Isolate the AnyTLS short echo origin
+        if: env.PROFILE == 'anytls-tail-origin'
+        env:
+          REPLICA: ${{ matrix.replica }}
+        run: |
+          status=0
+          modes=(shared separate)
+          if [[ "$REPLICA" == 2 ]]; then
+            modes=(separate shared)
+          fi
+          for mode in "${modes[@]}"; do
+            flags=()
+            if [[ "$mode" == separate ]]; then
+              flags=(--anytls-echo-origin-process)
+            fi
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+              --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+              --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+              --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going \
+              --tcp-streams 64 --anytls-seconds 3 "${flags[@]}" \
+              > "$RUNNER_TEMP/anytls-results/anytls-tcp-64-echo-$mode.json" || status=$?
+          done
+          exit "$status"
+      - name: Trace the first AnyTLS echo
+        if: env.PROFILE == 'anytls-first-echo'
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          python3 benchmarks/bench_anytls_first_echo.py \
+            "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
+            --sessions 3 \
+            > "$RUNNER_TEMP/anytls-results/anytls-first-echo.json"
+      - name: Trace AnyTLS download socket calls
+        if: env.PROFILE == 'anytls-syscalls'
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          python3 benchmarks/bench_anytls_syscalls.py \
+            "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
+            --streams 4 64 --rounds 4 --seconds 2 \
+            > "$RUNNER_TEMP/anytls-results/anytls-syscalls.json"
+      - name: Compare three echo paths after AnyTLS downloads
+        if: env.PROFILE == 'anytls-echo-route'
+        env:
+          REPLICA: ${{ matrix.replica }}
+        run: |
+          status=0
+          routes=(relay direct native)
+          if [[ "$REPLICA" == 2 ]]; then
+            routes=(native direct relay)
+          fi
+          for route in "${routes[@]}"; do
+            flags=()
+            case "$route" in
+              direct) flags+=(--anytls-post-load-direct) ;;
+              native) flags+=(--anytls-post-load-native) ;;
+            esac
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+              --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+              --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+              --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.75 --keep-going \
+              --tcp-streams 64 --anytls-seconds 3 --anytls-echo-origin-process "${flags[@]}" \
+              > "$RUNNER_TEMP/anytls-results/anytls-tcp-64-echo-$route.json" || status=$?
+          done
+          exit "$status"
+      - name: Compare AnyTLS process startup
+        if: env.PROFILE == 'anytls-startup'
+        run: |
+          python3 benchmarks/bench_anytls_startup.py \
+            "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
+            > "$RUNNER_TEMP/anytls-results/anytls-startup.json"
+      - name: Interleave direct UDP and short TCP echo
+        if: env.PROFILE == 'direct'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going
+          )
+          for rate in 30000 35000 40000; do
+            python3 benchmarks/bench.py --suite direct --scenario udp "${shared[@]}" \
+              --udp-rate "$rate" --seconds 4 --udp-origin-process \
+              > "$RUNNER_TEMP/anytls-results/direct-udp-$rate.json" || status=$?
+          done
+          for inbound in socks5 http-connect; do
+            python3 benchmarks/bench.py --suite direct --scenario tcp-4k "${shared[@]}" \
+              --tcp-inbound "$inbound" \
+              > "$RUNNER_TEMP/anytls-results/direct-tcp-4k-$inbound.json" || status=$?
+          done
+          exit "$status"
+      - name: Measure additional protocol baselines
+        if: env.PROFILE == 'additional'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --warmup 0.5 --keep-going --tcp-streams 4 --seconds 2
+          )
+          for profile in vmess-aead vless-tcp vless-tls snell-v3 tuic-v5; do
+            compare=(--meow "$RUNNER_TEMP/meow" --rounds 4)
+            if [[ "$profile" == tuic-v5 ]]; then
+              compare=(--rounds 6)
+            fi
+            duration=2
+            if [[ "$profile" == vmess-aead ]]; then
+              duration=0.5
+            fi
+            python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+              "${shared[@]}" "${compare[@]}" --scenario classic-tcp --seconds "$duration" \
+              > "$RUNNER_TEMP/anytls-results/$profile-classic-tcp.json" || status=$?
+            for rate in 1000 5000; do
+              python3 benchmarks/bench.py --suite classic --classic-profile "$profile" \
+                "${shared[@]}" "${compare[@]}" --scenario classic-udp --udp-rate "$rate" \
+                > "$RUNNER_TEMP/anytls-results/$profile-udp-$rate.json" || status=$?
+            done
+          done
+          exit "$status"
+      - name: Diagnose VMess long stream EOF
+        if: env.PROFILE == 'vmess-diagnose'
+        run: |
+          python3 benchmarks/bench.py --suite classic --classic-profile vmess-aead --scenario classic-tcp \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going \
+            --tcp-streams 4 --seconds 3 --debug-client-logs \
+            > "$RUNNER_TEMP/anytls-results/vmess-aead-diagnose.json"
+      - name: Measure DNS and rule-provider workloads
+        if: env.PROFILE == 'dns-rules'
+        run: |
+          status=0
+          shared=(
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin"
+            --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
+            --meow "$RUNNER_TEMP/meow" --rounds 4 --warmup 0.5 --keep-going
+            --seconds 2 --connection-workers 4 --dns-workers 8
+          )
+          for scenario in dns-cached dns-fake-ip; do
+            python3 benchmarks/bench.py --suite direct "${shared[@]}" --scenario "$scenario" \
+              > "$RUNNER_TEMP/anytls-results/$scenario.json" || status=$?
+          done
+          for scenario in rules-domain rules-cidr; do
+            for rules in 1000 20000; do
+              python3 benchmarks/bench.py --suite direct "${shared[@]}" --scenario "$scenario" \
+                --rule-count "$rules" > "$RUNNER_TEMP/anytls-results/$scenario-$rules.json" || status=$?
+            done
           done
           exit "$status"
       - name: Save raw rounds and build revisions

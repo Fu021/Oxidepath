@@ -53,17 +53,20 @@ def keypair():
 @contextmanager
 def cover_site():
     with tempfile.TemporaryDirectory() as temporary, forward_relay(Cover) as cover:
-        directory = Path(temporary)
-        authority = certificate_authority(directory)
-        certificate, key = issue_certificate(
-            directory, authority, "reality-cover",
-            f"subjectAltName=DNS:{COVER_NAME},DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
-        )
-        cover.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cover.tls.minimum_version = ssl.TLSVersion.TLSv1_3
-        cover.tls.load_cert_chain(certificate, key)
-        cover.tls.set_alpn_protocols(["h2", "http/1.1"])
-        yield cover, authority[0], certificate, key
+        yield cover, *configure_cover(cover, Path(temporary))
+
+
+def configure_cover(cover, directory):
+    authority = certificate_authority(directory)
+    certificate, key = issue_certificate(
+        directory, authority, "reality-cover",
+        f"subjectAltName=DNS:{COVER_NAME},DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n",
+    )
+    cover.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cover.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+    cover.tls.load_cert_chain(certificate, key)
+    cover.tls.set_alpn_protocols(["h2", "http/1.1"])
+    return authority[0], certificate, key
 
 
 def exercise_vless_reality(binary, reference, running_service, check_config, socks_address):

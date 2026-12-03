@@ -23,7 +23,7 @@ SESSION_OPTIONS = {
 
 
 @contextmanager
-def anytls_server(reference, directory):
+def anytls_server(reference, directory, *, log_directory=None):
     authority = certificate_authority(directory)
     certificate, key = issue_certificate(
         directory, authority, "anytls-server",
@@ -31,7 +31,7 @@ def anytls_server(reference, directory):
     )
     upstream, = available_ports(1)
     config = {
-        "log-level": "silent",
+        "log-level": "debug" if log_directory else "silent",
         "listeners": [{
             "name": "benchmark", "type": "anytls", "listen": LOOPBACK, "port": upstream,
             "users": {"test": PASSWORD}, "certificate": certificate.read_text(),
@@ -39,7 +39,9 @@ def anytls_server(reference, directory):
         }],
         "rules": ["IN-NAME,benchmark,DIRECT", "MATCH,REJECT"],
     }
-    with running_process(reference, json.dumps(config), upstream) as (_, process):
+    if log_directory:
+        log_directory.mkdir()
+    with running_process(reference, json.dumps(config), upstream, directory=log_directory) as (_, process):
         leaf = ssl.PEM_cert_to_DER_cert(certificate.read_text())
         yield upstream, authority[0], process, hashlib.sha256(leaf).hexdigest()
 

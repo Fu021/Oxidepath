@@ -1,0 +1,2009 @@
+{
+  "schema_version": 3,
+  "suite": "hysteria2",
+  "started_at": "2026-12-02T15:57:29.671707+00:00",
+  "environment": {
+    "architecture": "x86_64",
+    "kernel": "7.0.0-1020-azure",
+    "cpu_affinity": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "python": "3.12.3",
+    "cpu": {
+      "model name": "AMD EPYC 7763 64-Core Processor"
+    },
+    "initial_load_average": [
+      2.8623046875,
+      2.583984375,
+      1.41552734375
+    ],
+    "runtime_workers": {
+      "GOMAXPROCS": "4",
+      "TOKIO_WORKER_THREADS": "4"
+    }
+  },
+  "parameters": {
+    "rounds": 4,
+    "seconds": 4.0,
+    "warmup": 0.75,
+    "tcp_streams": 4,
+    "udp_rates": [
+      10000
+    ],
+    "udp_payload": 1200,
+    "connection_workers": 64,
+    "dns_workers": 8,
+    "active_connections": 256,
+    "snapshot_interval_seconds": 0.1,
+    "dns_timeout_seconds": 0.5,
+    "dns_origin_ttl_seconds": 300,
+    "tcp_transfers": {
+      "tcp-64m": [
+        67108864,
+        1
+      ],
+      "tcp-1m": [
+        1048576,
+        10
+      ],
+      "tcp-4k": [
+        4096,
+        10000
+      ]
+    },
+    "tcp_latency_requests": 200,
+    "memory_sample_seconds": 0.1,
+    "udp_drain_seconds": 0.25,
+    "anytls_seconds": 4,
+    "anytls_udp_rates": [
+      1000,
+      5000,
+      10000
+    ],
+    "anytls_reuse_connections_per_second": 250,
+    "anytls_relay_download_kib": {},
+    "proxy_run_orders": [
+      [
+        "mihomo",
+        "oxidepath",
+        "meow",
+        "baseline"
+      ],
+      [
+        "oxidepath",
+        "baseline",
+        "mihomo",
+        "meow"
+      ],
+      [
+        "baseline",
+        "meow",
+        "oxidepath",
+        "mihomo"
+      ],
+      [
+        "meow",
+        "mihomo",
+        "baseline",
+        "oxidepath"
+      ]
+    ]
+  },
+  "proxy_config": "mixed-port: {port}\nallow-lan: false\nlog-level: silent\nmode: rule\nrules: ['MATCH,DIRECT']\n",
+  "dns_config": {
+    "ipv6": false,
+    "use-system-hosts": false,
+    "settings": {
+      "dns": "  enhanced-mode: normal\n",
+      "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n"
+    },
+    "listen": "127.0.0.1:<dns-port>",
+    "nameserver": "udp://127.0.0.1:<origin-port>"
+  },
+  "reference": {
+    "version": "v1.19.34",
+    "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+    "archive": {
+      "name": "mihomo-linux-amd64-v1-v1.19.34.gz",
+      "sha256": "0c07340a01408d033dda4088ea2a4c1e4d82aeed7b2f84f7c046e93b6ff3290c"
+    }
+  },
+  "binaries": {
+    "mihomo": {
+      "version": "Mihomo Meta v1.19.34 linux amd64 with go1.26.11 Wed Nov 11 06:48:46 UTC 2026\nUse tags: with_gvisor",
+      "sha256": "e1140de751b2848973350edcf0ba32d37a1a8ea5833019d8eb6af67151ed4f7a",
+      "artifact_bytes": 61948030,
+      "stripped_bytes": 61948496,
+      "stripped_gzip_bytes": 22561548
+    },
+    "oxidepath": {
+      "version": "oxidepath 0.1.0-alpha.2",
+      "sha256": "ffe35bd464917d33e5b730faabf633cd00d6f64037391570f10935481e667787",
+      "artifact_bytes": 23086880,
+      "stripped_bytes": 23086880,
+      "stripped_gzip_bytes": 9004456
+    },
+    "baseline": {
+      "version": "oxidepath 0.1.0-alpha.2",
+      "sha256": "96e33f1e378ba035d37264c8372cef95b359ecc4616972130bd6dec2265e866a",
+      "artifact_bytes": 23086880,
+      "stripped_bytes": 23086880,
+      "stripped_gzip_bytes": 9001041
+    },
+    "meow": {
+      "version": "Meow Meta 0.30.0",
+      "sha256": "8766167bb5dc0e92b7b450d6e2e70233cd8730ed73557110846c29320344e323",
+      "artifact_bytes": 19235672,
+      "stripped_bytes": 19235656,
+      "stripped_gzip_bytes": 8305381
+    }
+  },
+  "runs": [
+    {
+      "round": 1,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500823320000336,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 41640,
+            "peak": 41640
+          },
+          "pss_kib": {
+            "median": 25568,
+            "peak": 25568
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47876400,
+        "offered_mbps": 95.784,
+        "goodput_mbps": 95.7528,
+        "scheduled": 40000,
+        "missed_schedule": 90,
+        "sent": 39910,
+        "timely": 39897,
+        "late": 13,
+        "lost": 0,
+        "loss_pct": 0.0,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 1.340903000027538,
+          "p95": 3.5669839999172837,
+          "p99": 5.3000259999862465
+        },
+        "server_cpu_cores": 1.2337662195287133,
+        "cpu_seconds": 5.75,
+        "process_sample_seconds": 4.2552632069999845,
+        "cpu_cores": 1.3512677642457338,
+        "cpu_user_seconds": 3.12,
+        "cpu_system_seconds": 2.6300000000000003,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 128.95738794061376,
+        "cpu_us_per_operation": null,
+        "memory_samples": 43,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 59696,
+            "peak": 65700
+          },
+          "pss_kib": {
+            "median": 42260,
+            "peak": 48264
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.698494623655914
+    },
+    {
+      "round": 1,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500991189999695,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12760,
+            "peak": 12760
+          },
+          "pss_kib": {
+            "median": 10561,
+            "peak": 10561
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47768400,
+        "offered_mbps": 95.5608,
+        "goodput_mbps": 95.5368,
+        "scheduled": 40000,
+        "missed_schedule": 183,
+        "sent": 39817,
+        "timely": 39807,
+        "late": 8,
+        "lost": 2,
+        "loss_pct": 0.00502298013411357,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9175830000458518,
+          "p95": 2.5671419999753198,
+          "p99": 5.225665000011759
+        },
+        "server_cpu_cores": 1.3535426850065069,
+        "cpu_seconds": 3.63,
+        "process_sample_seconds": 4.25549933800005,
+        "cpu_cores": 0.8530138796134757,
+        "cpu_user_seconds": 1.59,
+        "cpu_system_seconds": 2.04,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 81.59542335770091,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 17528.0,
+            "peak": 17536
+          },
+          "pss_kib": {
+            "median": 15329.0,
+            "peak": 15337
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6952920662598082
+    },
+    {
+      "round": 1,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500723539999399,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 17000,
+            "peak": 17000
+          },
+          "pss_kib": {
+            "median": 14617,
+            "peak": 14617
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47860800,
+        "offered_mbps": 95.736,
+        "goodput_mbps": 95.7216,
+        "scheduled": 40000,
+        "missed_schedule": 110,
+        "sent": 39890,
+        "timely": 39884,
+        "late": 6,
+        "lost": 0,
+        "loss_pct": 0.0,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9252399999013505,
+          "p95": 2.0117660000096294,
+          "p99": 5.5937549999498515
+        },
+        "server_cpu_cores": 1.3699449206900707,
+        "cpu_seconds": 4.0,
+        "process_sample_seconds": 4.2556455459999825,
+        "cpu_cores": 0.9399279044185737,
+        "cpu_user_seconds": 1.76,
+        "cpu_system_seconds": 2.2399999999999998,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 89.73872764349949,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 19858.0,
+            "peak": 19912
+          },
+          "pss_kib": {
+            "median": 17475.0,
+            "peak": 17529
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6509392747924858
+    },
+    {
+      "round": 1,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501005970000278,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13988,
+            "peak": 13988
+          },
+          "pss_kib": {
+            "median": 11797,
+            "peak": 11797
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47749200,
+        "offered_mbps": 95.5896,
+        "goodput_mbps": 95.4984,
+        "scheduled": 40000,
+        "missed_schedule": 171,
+        "sent": 39829,
+        "timely": 39791,
+        "late": 11,
+        "lost": 27,
+        "loss_pct": 0.06778980140098922,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.8818750000045839,
+          "p95": 2.00673500000903,
+          "p99": 5.715539999982866
+        },
+        "server_cpu_cores": 1.381717007713706,
+        "cpu_seconds": 3.6799999999999997,
+        "process_sample_seconds": 4.255574743000011,
+        "cpu_cores": 0.8647480592493944,
+        "cpu_user_seconds": 1.65,
+        "cpu_system_seconds": 2.03,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.75258878305814,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 18652.0,
+            "peak": 18684
+          },
+          "pss_kib": {
+            "median": 16460.0,
+            "peak": 16492
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.638353765323993
+    },
+    {
+      "round": 2,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501037709999991,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12968,
+            "peak": 12968
+          },
+          "pss_kib": {
+            "median": 10739,
+            "peak": 10739
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47732400,
+        "offered_mbps": 95.4984,
+        "goodput_mbps": 95.4648,
+        "scheduled": 40000,
+        "missed_schedule": 209,
+        "sent": 39791,
+        "timely": 39777,
+        "late": 5,
+        "lost": 9,
+        "loss_pct": 0.022618179990450103,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.8932829999821479,
+          "p95": 1.934903000005761,
+          "p99": 6.14705700002105
+        },
+        "server_cpu_cores": 1.3863791747743248,
+        "cpu_seconds": 3.66,
+        "process_sample_seconds": 4.255690006999998,
+        "cpu_cores": 0.8600250474023781,
+        "cpu_user_seconds": 1.64,
+        "cpu_system_seconds": 2.02,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.33181394273073,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 18504.0,
+            "peak": 18504
+          },
+          "pss_kib": {
+            "median": 16275.0,
+            "peak": 16275
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6328502415458938
+    },
+    {
+      "round": 2,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501079600000367,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 14032,
+            "peak": 14032
+          },
+          "pss_kib": {
+            "median": 11832,
+            "peak": 11832
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47754000,
+        "offered_mbps": 95.5656,
+        "goodput_mbps": 95.508,
+        "scheduled": 40000,
+        "missed_schedule": 181,
+        "sent": 39819,
+        "timely": 39795,
+        "late": 8,
+        "lost": 16,
+        "loss_pct": 0.0401818227479344,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9039990000019316,
+          "p95": 2.224662999992688,
+          "p99": 7.586916000036581
+        },
+        "server_cpu_cores": 1.3911557511403876,
+        "cpu_seconds": 3.6799999999999997,
+        "process_sample_seconds": 4.2554544989999386,
+        "cpu_cores": 0.8647724939521326,
+        "cpu_user_seconds": 1.66,
+        "cpu_system_seconds": 2.02,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.74427089500355,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 18304.0,
+            "peak": 18304
+          },
+          "pss_kib": {
+            "median": 16104.0,
+            "peak": 16104
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6401039411000433
+    },
+    {
+      "round": 2,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501014130000385,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 41648,
+            "peak": 41648
+          },
+          "pss_kib": {
+            "median": 25330,
+            "peak": 25330
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47436000,
+        "offered_mbps": 95.016,
+        "goodput_mbps": 94.872,
+        "scheduled": 40000,
+        "missed_schedule": 410,
+        "sent": 39590,
+        "timely": 39530,
+        "late": 19,
+        "lost": 41,
+        "loss_pct": 0.10356150543066431,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 1.4245909999317519,
+          "p95": 6.069996999940486,
+          "p99": 11.251024999978654
+        },
+        "server_cpu_cores": 1.2595857347255075,
+        "cpu_seconds": 5.6,
+        "process_sample_seconds": 4.2553673419999996,
+        "cpu_cores": 1.3159850959818735,
+        "cpu_user_seconds": 3.0300000000000002,
+        "cpu_system_seconds": 2.57,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 126.75930125642971,
+        "cpu_us_per_operation": null,
+        "memory_samples": 43,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 60344,
+            "peak": 66956
+          },
+          "pss_kib": {
+            "median": 42746,
+            "peak": 49326
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.701992369648156
+    },
+    {
+      "round": 2,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500954539999611,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 16312,
+            "peak": 16312
+          },
+          "pss_kib": {
+            "median": 14008,
+            "peak": 14008
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47662800,
+        "offered_mbps": 95.5608,
+        "goodput_mbps": 95.3256,
+        "scheduled": 40000,
+        "missed_schedule": 183,
+        "sent": 39817,
+        "timely": 39719,
+        "late": 89,
+        "lost": 9,
+        "loss_pct": 0.02260341060351106,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9496930000523207,
+          "p95": 2.3529499999312975,
+          "p99": 8.945359999984248
+        },
+        "server_cpu_cores": 1.3981772404153756,
+        "cpu_seconds": 3.96,
+        "process_sample_seconds": 4.255540590999999,
+        "cpu_cores": 0.9305515751335952,
+        "cpu_user_seconds": 1.7799999999999998,
+        "cpu_system_seconds": 2.18,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 89.21040356504443,
+        "cpu_us_per_operation": null,
+        "memory_samples": 43,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 19460,
+            "peak": 19480
+          },
+          "pss_kib": {
+            "median": 17156,
+            "peak": 17176
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6518324607329843
+    },
+    {
+      "round": 3,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501027260000228,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13924,
+            "peak": 13924
+          },
+          "pss_kib": {
+            "median": 11783,
+            "peak": 11783
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47605200,
+        "offered_mbps": 95.3688,
+        "goodput_mbps": 95.2104,
+        "scheduled": 40000,
+        "missed_schedule": 263,
+        "sent": 39737,
+        "timely": 39671,
+        "late": 7,
+        "lost": 59,
+        "loss_pct": 0.14847623122027329,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.891618000082417,
+          "p95": 3.099366000014925,
+          "p99": 9.121262000007846
+        },
+        "server_cpu_cores": 1.4028669238480977,
+        "cpu_seconds": 3.67,
+        "process_sample_seconds": 4.255571143999987,
+        "cpu_cores": 0.8623989297357665,
+        "cpu_user_seconds": 1.63,
+        "cpu_system_seconds": 2.04,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.77735403023199,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 18536.0,
+            "peak": 18536
+          },
+          "pss_kib": {
+            "median": 16395.0,
+            "peak": 16395
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6374397194213064
+    },
+    {
+      "round": 3,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500942469999927,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 16336,
+            "peak": 16336
+          },
+          "pss_kib": {
+            "median": 14032,
+            "peak": 14032
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47634000,
+        "offered_mbps": 95.364,
+        "goodput_mbps": 95.268,
+        "scheduled": 40000,
+        "missed_schedule": 265,
+        "sent": 39735,
+        "timely": 39695,
+        "late": 13,
+        "lost": 27,
+        "loss_pct": 0.06795016987542468,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.949184999967656,
+          "p95": 2.4528679999775704,
+          "p99": 12.511787999983426
+        },
+        "server_cpu_cores": 1.3934146681396231,
+        "cpu_seconds": 3.92,
+        "process_sample_seconds": 4.255732436000017,
+        "cpu_cores": 0.9211105394784703,
+        "cpu_user_seconds": 1.7499999999999998,
+        "cpu_system_seconds": 2.17,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 88.36268106982408,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 19732.0,
+            "peak": 19764
+          },
+          "pss_kib": {
+            "median": 17428.0,
+            "peak": 17460
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6480593109463585
+    },
+    {
+      "round": 3,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501051169999755,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12876,
+            "peak": 12876
+          },
+          "pss_kib": {
+            "median": 10684,
+            "peak": 10684
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47751600,
+        "offered_mbps": 95.5392,
+        "goodput_mbps": 95.5032,
+        "scheduled": 40000,
+        "missed_schedule": 192,
+        "sent": 39808,
+        "timely": 39793,
+        "late": 7,
+        "lost": 8,
+        "loss_pct": 0.02009646302250804,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9051099999624057,
+          "p95": 3.0402170000343176,
+          "p99": 8.964600000012979
+        },
+        "server_cpu_cores": 1.4122681672508823,
+        "cpu_seconds": 3.6399999999999997,
+        "process_sample_seconds": 4.255565719999936,
+        "cpu_cores": 0.8553504374031978,
+        "cpu_user_seconds": 1.64,
+        "cpu_system_seconds": 2.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 81.8489901775019,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 17748.0,
+            "peak": 17768
+          },
+          "pss_kib": {
+            "median": 15556.0,
+            "peak": 15576
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6379234491860977
+    },
+    {
+      "round": 3,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.01,
+        "process_sample_seconds": 0.7501068620000524,
+        "cpu_cores": 0.013331433835089088,
+        "cpu_user_seconds": 0.01,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 41852,
+            "peak": 41852
+          },
+          "pss_kib": {
+            "median": 25408,
+            "peak": 25408
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47463600,
+        "offered_mbps": 94.9752,
+        "goodput_mbps": 94.9272,
+        "scheduled": 40000,
+        "missed_schedule": 427,
+        "sent": 39573,
+        "timely": 39553,
+        "late": 20,
+        "lost": 0,
+        "loss_pct": 0.0,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 1.4080579999244947,
+          "p95": 4.906116000029215,
+          "p99": 9.632278000026417
+        },
+        "server_cpu_cores": 1.2757852261941565,
+        "cpu_seconds": 5.61,
+        "process_sample_seconds": 4.2562022890000435,
+        "cpu_cores": 1.318076449161917,
+        "cpu_user_seconds": 3.0700000000000003,
+        "cpu_system_seconds": 2.54,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 126.91181521502794,
+        "cpu_us_per_operation": null,
+        "memory_samples": 43,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 61448,
+            "peak": 64560
+          },
+          "pss_kib": {
+            "median": 43884,
+            "peak": 46964
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.7029787234042553
+    },
+    {
+      "round": 4,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "meow",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.750104814999986,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 16604,
+            "peak": 16604
+          },
+          "pss_kib": {
+            "median": 14296,
+            "peak": 14296
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47727600,
+        "offered_mbps": 95.484,
+        "goodput_mbps": 95.4552,
+        "scheduled": 40000,
+        "missed_schedule": 215,
+        "sent": 39785,
+        "timely": 39773,
+        "late": 6,
+        "lost": 6,
+        "loss_pct": 0.015081060701269322,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.9357700000691693,
+          "p95": 3.2383960000288425,
+          "p99": 9.825685999999223
+        },
+        "server_cpu_cores": 1.40759944994367,
+        "cpu_seconds": 3.9199999999999995,
+        "process_sample_seconds": 4.255471967000062,
+        "cpu_cores": 0.9211669188279116,
+        "cpu_user_seconds": 1.7599999999999998,
+        "cpu_system_seconds": 2.1599999999999997,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 88.18939041728474,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 19440.0,
+            "peak": 19468
+          },
+          "pss_kib": {
+            "median": 17132.0,
+            "peak": 17160
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6576576576576577
+    },
+    {
+      "round": 4,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "mihomo",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501034530000652,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 41092,
+            "peak": 41092
+          },
+          "pss_kib": {
+            "median": 24936,
+            "peak": 24936
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47390400,
+        "offered_mbps": 94.9944,
+        "goodput_mbps": 94.7808,
+        "scheduled": 40000,
+        "missed_schedule": 419,
+        "sent": 39581,
+        "timely": 39492,
+        "late": 20,
+        "lost": 69,
+        "loss_pct": 0.1743260655364948,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 1.4063700000406243,
+          "p95": 7.219764999945255,
+          "p99": 15.035371999942981
+        },
+        "server_cpu_cores": 1.2830816398715879,
+        "cpu_seconds": 5.61,
+        "process_sample_seconds": 4.255380039999977,
+        "cpu_cores": 1.3183311354724572,
+        "cpu_user_seconds": 2.91,
+        "cpu_system_seconds": 2.7,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 127.10784531550695,
+        "cpu_us_per_operation": null,
+        "memory_samples": 43,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 59992,
+            "peak": 67124
+          },
+          "pss_kib": {
+            "median": 42428,
+            "peak": 49528
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.7031650983746792
+    },
+    {
+      "round": 4,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "baseline",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7500991120000435,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 13724,
+            "peak": 13724
+          },
+          "pss_kib": {
+            "median": 11611,
+            "peak": 11611
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47649600,
+        "offered_mbps": 95.3664,
+        "goodput_mbps": 95.2992,
+        "scheduled": 40000,
+        "missed_schedule": 264,
+        "sent": 39736,
+        "timely": 39708,
+        "late": 26,
+        "lost": 2,
+        "loss_pct": 0.005033219247030401,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.8890670000027967,
+          "p95": 2.673447999995915,
+          "p99": 6.628636999948867
+        },
+        "server_cpu_cores": 1.4310514820798788,
+        "cpu_seconds": 3.6599999999999997,
+        "process_sample_seconds": 4.255612098000029,
+        "cpu_cores": 0.8600407921859364,
+        "cpu_user_seconds": 1.69,
+        "cpu_system_seconds": 1.9699999999999998,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.47488070917699,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 18168.0,
+            "peak": 18188
+          },
+          "pss_kib": {
+            "median": 16055.0,
+            "peak": 16075
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.649546827794562
+    },
+    {
+      "round": 4,
+      "scenario": "hysteria2-udp-10000",
+      "workload": "hysteria2-udp",
+      "binary": "oxidepath",
+      "idle": {
+        "cpu_seconds": 0.0,
+        "process_sample_seconds": 0.7501058249999915,
+        "cpu_cores": 0.0,
+        "cpu_user_seconds": 0.0,
+        "cpu_system_seconds": 0.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": null,
+        "cpu_us_per_operation": null,
+        "memory_samples": 9,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 12512,
+            "peak": 12512
+          },
+          "pss_kib": {
+            "median": 10327,
+            "peak": 10327
+          }
+        }
+      },
+      "load": {
+        "seconds": 4.0,
+        "received_bytes": 47626800,
+        "offered_mbps": 95.3568,
+        "goodput_mbps": 95.2536,
+        "scheduled": 40000,
+        "missed_schedule": 268,
+        "sent": 39732,
+        "timely": 39689,
+        "late": 24,
+        "lost": 19,
+        "loss_pct": 0.04782039665760596,
+        "send_errors": 0,
+        "invalid_replies": 0,
+        "rtt_ms": {
+          "p50": 0.8978869999509698,
+          "p95": 4.415887000050134,
+          "p99": 9.781348000046819
+        },
+        "server_cpu_cores": 1.4428543298585483,
+        "cpu_seconds": 3.6399999999999997,
+        "process_sample_seconds": 4.255453840999962,
+        "cpu_cores": 0.8553729251930174,
+        "cpu_user_seconds": 1.64,
+        "cpu_system_seconds": 2.0,
+        "cpu_counter_resolution_seconds": 0.01,
+        "cpu_quantized": false,
+        "cpu_seconds_per_gib": 82.06346509444262,
+        "cpu_us_per_operation": null,
+        "memory_samples": 44,
+        "memory_kib": {
+          "rss_kib": {
+            "median": 17520.0,
+            "peak": 17528
+          },
+          "pss_kib": {
+            "median": 15335.0,
+            "peak": 15343
+          }
+        }
+      },
+      "host_cpu_busy_fraction": 0.6470333477695972
+    }
+  ],
+  "hysteria2": {
+    "server": "mihomo",
+    "sni": "hysteria2.test"
+  },
+  "finished_at": "2026-12-02T15:59:06.623183+00:00",
+  "summary": {
+    "hysteria2-udp-10000/mihomo": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.7024855465262057,
+        "min": 0.698494623655914,
+        "max": 0.7031650983746792,
+        "iqr": 0.0019073839967658213
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 94.89959999999999,
+        "min": 94.7808,
+        "max": 95.7528,
+        "iqr": 0.2844000000000051
+      },
+      "offered_mbps": {
+        "n": 4,
+        "median": 95.0052,
+        "min": 94.9752,
+        "max": 95.784,
+        "iqr": 0.2184000000000026
+      },
+      "loss_pct": {
+        "n": 4,
+        "median": 0.051780752715332154,
+        "min": 0.0,
+        "max": 0.1743260655364948,
+        "iqr": 0.12125264545712192
+      },
+      "missed_schedule": {
+        "n": 4,
+        "median": 414.5,
+        "min": 90,
+        "max": 427,
+        "iqr": 91.0
+      },
+      "send_errors": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "invalid_replies": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "late": {
+        "n": 4,
+        "median": 19.5,
+        "min": 13,
+        "max": 20,
+        "iqr": 2.5
+      },
+      "server_cpu_cores": {
+        "n": 4,
+        "median": 1.267685480459832,
+        "min": 1.2337662195287133,
+        "max": 1.2830816398715879,
+        "iqr": 0.024478473687205238
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 1.4072139999825595,
+        "min": 1.340903000027538,
+        "max": 1.4245909999317519,
+        "iqr": 0.022187999888956256
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 5.48805649998485,
+        "min": 3.5669839999172837,
+        "max": 7.219764999945255,
+        "iqr": 1.786105999940446
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 10.441651500002536,
+        "min": 5.3000259999862465,
+        "max": 15.035371999942981,
+        "iqr": 3.647896749953361
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 1.318203792317187,
+        "min": 1.3159850959818735,
+        "max": 1.3512677642457338,
+        "iqr": 0.009011681798870352
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 3.0500000000000003,
+        "min": 2.91,
+        "max": 3.12,
+        "iqr": 0.08250000000000046
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 2.6,
+        "min": 2.54,
+        "max": 2.7,
+        "iqr": 0.08499999999999996
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 127.00983026526745,
+        "min": 126.75930125642971,
+        "max": 128.95738794061376,
+        "iqr": 0.6965442464052671
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.013331433835089088,
+        "iqr": 0.003332858458772272
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 69.01834348300117,
+        "min": 65.93294650055708,
+        "max": 69.97340006516781,
+        "iqr": 1.6588742923556907
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 58.57872645817157,
+        "min": 57.4609644645581,
+        "max": 61.17489881494987,
+        "iqr": 1.5363757135095
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 41644.0,
+        "min": 41092,
+        "max": 41852,
+        "iqr": 196.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 60168.0,
+        "min": 59696,
+        "max": 61448,
+        "iqr": 702.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 66328.0,
+        "min": 64560,
+        "max": 67124,
+        "iqr": 1583.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 25369.0,
+        "min": 24936,
+        "max": 25568,
+        "iqr": 216.5
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 42587.0,
+        "min": 42260,
+        "max": 43884,
+        "iqr": 644.5
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 48795.0,
+        "min": 46964,
+        "max": 49528,
+        "iqr": 1437.5
+      }
+    },
+    "hysteria2-udp-10000/oxidepath": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.6424783984778475,
+        "min": 0.6328502415458938,
+        "max": 0.6952920662598082,
+        "iqr": 0.022442880116103292
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 95.48400000000001,
+        "min": 95.2536,
+        "max": 95.5368,
+        "iqr": 0.09960000000000946
+      },
+      "offered_mbps": {
+        "n": 4,
+        "median": 95.5188,
+        "min": 95.3568,
+        "max": 95.5608,
+        "iqr": 0.08159999999999457
+      },
+      "loss_pct": {
+        "n": 4,
+        "median": 0.021357321506479073,
+        "min": 0.00502298013411357,
+        "max": 0.04782039665760596,
+        "iqr": 0.012590641856829645
+      },
+      "missed_schedule": {
+        "n": 4,
+        "median": 200.5,
+        "min": 183,
+        "max": 268,
+        "iqr": 34.0
+      },
+      "send_errors": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "invalid_replies": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "late": {
+        "n": 4,
+        "median": 7.5,
+        "min": 5,
+        "max": 24,
+        "iqr": 5.5
+      },
+      "server_cpu_cores": {
+        "n": 4,
+        "median": 1.3993236710126036,
+        "min": 1.3535426850065069,
+        "max": 1.4428543298585483,
+        "iqr": 0.04174465557042839
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.9014984999566877,
+        "min": 0.8932829999821479,
+        "max": 0.9175830000458518,
+        "iqr": 0.011492250024502937
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 2.8036795000048187,
+        "min": 1.934903000005761,
+        "max": 4.415887000050134,
+        "iqr": 0.9750522500553416
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 7.5558285000170144,
+        "min": 5.225665000011759,
+        "max": 9.781348000046819,
+        "iqr": 3.2520780000027116
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.8553616812981076,
+        "min": 0.8530138796134757,
+        "max": 0.8600250474023781,
+        "iqr": 0.001769657789590262
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 1.64,
+        "min": 1.59,
+        "max": 1.64,
+        "iqr": 0.012499999999999956
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 2.01,
+        "min": 2.0,
+        "max": 2.04,
+        "iqr": 0.025000000000000355
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 81.95622763597225,
+        "min": 81.59542335770091,
+        "max": 82.33181394273073,
+        "iqr": 0.3449538339629896
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 36.884434304403214,
+        "min": 35.7401441153566,
+        "max": 36.973649108485134,
+        "iqr": 0.3195013761356691
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 45.264889436191325,
+        "min": 44.971972625001044,
+        "max": 45.85527924234431,
+        "iqr": 0.48343682968656765
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 12818.0,
+        "min": 12512,
+        "max": 12968,
+        "iqr": 201.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 17638.0,
+        "min": 17520.0,
+        "max": 18504.0,
+        "iqr": 411.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 17652.0,
+        "min": 17528,
+        "max": 18504,
+        "iqr": 418.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 10622.5,
+        "min": 10327,
+        "max": 10739,
+        "iqr": 195.25
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 15445.5,
+        "min": 15329.0,
+        "max": 16275.0,
+        "iqr": 402.25
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 15459.5,
+        "min": 15337,
+        "max": 16275,
+        "iqr": 409.25
+      }
+    },
+    "hysteria2-udp-10000/meow": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.6513858677627351,
+        "min": 0.6480593109463585,
+        "max": 0.6576576576576577,
+        "iqr": 0.003069476133198634
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 95.3904,
+        "min": 95.268,
+        "max": 95.7216,
+        "iqr": 0.21060000000002788
+      },
+      "offered_mbps": {
+        "n": 4,
+        "median": 95.5224,
+        "min": 95.364,
+        "max": 95.736,
+        "iqr": 0.15059999999999718
+      },
+      "loss_pct": {
+        "n": 4,
+        "median": 0.018842235652390193,
+        "min": 0.0,
+        "max": 0.06795016987542468,
+        "iqr": 0.022629304895537477
+      },
+      "missed_schedule": {
+        "n": 4,
+        "median": 199.0,
+        "min": 110,
+        "max": 265,
+        "iqr": 62.75
+      },
+      "send_errors": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "invalid_replies": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "late": {
+        "n": 4,
+        "median": 9.5,
+        "min": 6,
+        "max": 89,
+        "iqr": 26.0
+      },
+      "server_cpu_cores": {
+        "n": 4,
+        "median": 1.3957959542774994,
+        "min": 1.3699449206900707,
+        "max": 1.40759944994367,
+        "iqr": 0.012985561520214572
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.9424775000184127,
+        "min": 0.9252399999013505,
+        "max": 0.9496930000523207,
+        "iqr": 0.01617449996160758
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 2.402908999954434,
+        "min": 2.0117660000096294,
+        "max": 3.2383960000288425,
+        "iqr": 0.381596000039508
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 9.385522999991736,
+        "min": 5.5937549999498515,
+        "max": 12.511787999983426,
+        "iqr": 2.3897527500196247
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.9258592469807534,
+        "min": 0.9211105394784703,
+        "max": 0.9399279044185737,
+        "iqr": 0.011742833464288505
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 1.7599999999999998,
+        "min": 1.7499999999999998,
+        "max": 1.7799999999999998,
+        "iqr": 0.007500000000000284
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 2.175,
+        "min": 2.1599999999999997,
+        "max": 2.2399999999999998,
+        "iqr": 0.027500000000000302
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 88.78654231743425,
+        "min": 88.18939041728474,
+        "max": 89.73872764349949,
+        "iqr": 1.0231261779689476
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 39.540138338511355,
+        "min": 39.44762547760003,
+        "max": 40.09962584489371,
+        "iqr": 0.24564735488079492
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 49.012916656187386,
+        "min": 48.594153903401796,
+        "max": 50.2536874803597,
+        "iqr": 0.5616749901844855
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 16470.0,
+        "min": 16312,
+        "max": 17000,
+        "iqr": 373.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 19596.0,
+        "min": 19440.0,
+        "max": 19858.0,
+        "iqr": 308.5
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 19622.0,
+        "min": 19468,
+        "max": 19912,
+        "iqr": 324.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 14164.0,
+        "min": 14008,
+        "max": 14617,
+        "iqr": 350.25
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 17292.0,
+        "min": 17132.0,
+        "max": 17475.0,
+        "iqr": 289.75
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 17318.0,
+        "min": 17160,
+        "max": 17529,
+        "iqr": 305.25
+      }
+    },
+    "hysteria2-udp-10000/baseline": {
+      "host_cpu_busy_fraction": {
+        "n": 4,
+        "median": 0.6392288532120182,
+        "min": 0.6374397194213064,
+        "max": 0.649546827794562,
+        "iqr": 0.004339408925351673
+      },
+      "goodput_mbps": {
+        "n": 4,
+        "median": 95.3988,
+        "min": 95.2104,
+        "max": 95.508,
+        "iqr": 0.2237999999999971
+      },
+      "offered_mbps": {
+        "n": 4,
+        "median": 95.46719999999999,
+        "min": 95.3664,
+        "max": 95.5896,
+        "iqr": 0.20340000000000202
+      },
+      "loss_pct": {
+        "n": 4,
+        "median": 0.05398581207446181,
+        "min": 0.005033219247030401,
+        "max": 0.14847623122027329,
+        "iqr": 0.05656673698310185
+      },
+      "missed_schedule": {
+        "n": 4,
+        "median": 222.0,
+        "min": 171,
+        "max": 264,
+        "iqr": 84.75
+      },
+      "send_errors": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "invalid_replies": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "late": {
+        "n": 4,
+        "median": 9.5,
+        "min": 7,
+        "max": 26,
+        "iqr": 7.0
+      },
+      "server_cpu_cores": {
+        "n": 4,
+        "median": 1.3970113374942428,
+        "min": 1.381717007713706,
+        "max": 1.4310514820798788,
+        "iqr": 0.021116998122325814
+      },
+      "rtt_p50_ms": {
+        "n": 4,
+        "median": 0.8903425000426068,
+        "min": 0.8818750000045839,
+        "max": 0.9039990000019316,
+        "iqr": 0.007444250059052138
+      },
+      "rtt_p95_ms": {
+        "n": 4,
+        "median": 2.4490554999943015,
+        "min": 2.00673500000903,
+        "max": 3.099366000014925,
+        "iqr": 0.6097465000038937
+      },
+      "rtt_p99_ms": {
+        "n": 4,
+        "median": 7.107776499992724,
+        "min": 5.715539999982866,
+        "max": 9.121262000007846,
+        "iqr": 1.5701397500720304
+      },
+      "cpu_cores": {
+        "n": 4,
+        "median": 0.8635734944925804,
+        "min": 0.8600407921859364,
+        "max": 0.8647724939521326,
+        "iqr": 0.0029447725767699495
+      },
+      "cpu_user_seconds": {
+        "n": 4,
+        "median": 1.6549999999999998,
+        "min": 1.63,
+        "max": 1.69,
+        "iqr": 0.022500000000000187
+      },
+      "cpu_system_seconds": {
+        "n": 4,
+        "median": 2.025,
+        "min": 1.9699999999999998,
+        "max": 2.04,
+        "iqr": 0.024999999999999467
+      },
+      "cpu_seconds_per_gib": {
+        "n": 4,
+        "median": 82.74842983903085,
+        "min": 82.47488070917699,
+        "max": 82.77735403023199,
+        "iqr": 0.08185674630469464
+      },
+      "cpu_quantized": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0,
+        "max": 0,
+        "iqr": 0.0
+      },
+      "idle_cpu_cores": {
+        "n": 4,
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "iqr": 0.0
+      },
+      "cpu_user_seconds_per_gib": {
+        "n": 4,
+        "median": 37.21430179045541,
+        "min": 36.764873860838726,
+        "max": 38.08266349686041,
+        "iqr": 0.4952867147785085
+      },
+      "cpu_system_seconds_per_gib": {
+        "n": 4,
+        "median": 45.53412804857544,
+        "min": 44.392217212316574,
+        "max": 46.012480169393264,
+        "iqr": 0.5771434610831889
+      },
+      "idle_rss_kib": {
+        "n": 4,
+        "median": 13956.0,
+        "min": 13724,
+        "max": 14032,
+        "iqr": 125.0
+      },
+      "load_rss_kib": {
+        "n": 4,
+        "median": 18420.0,
+        "min": 18168.0,
+        "max": 18652.0,
+        "iqr": 295.0
+      },
+      "load_rss_peak_kib": {
+        "n": 4,
+        "median": 18420.0,
+        "min": 18188,
+        "max": 18684,
+        "iqr": 298.0
+      },
+      "idle_pss_kib": {
+        "n": 4,
+        "median": 11790.0,
+        "min": 11611,
+        "max": 11832,
+        "iqr": 65.75
+      },
+      "load_pss_kib": {
+        "n": 4,
+        "median": 16249.5,
+        "min": 16055.0,
+        "max": 16460.0,
+        "iqr": 319.5
+      },
+      "load_pss_peak_kib": {
+        "n": 4,
+        "median": 16249.5,
+        "min": 16075,
+        "max": 16492,
+        "iqr": 322.5
+      }
+    }
+  }
+}
