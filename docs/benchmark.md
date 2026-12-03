@@ -101,7 +101,7 @@ AnyTLS 下游关闭后逐帧让出调度的试验已撤回。独立路由对照�
 
 Tokio I/O 事件轮询间隔从 61 调为 7 的试验已撤回。四机单项对照中，64 流后 AnyTLS 回显 P99 下降 **66.0% / 48.8%**，建连至第三次回显增加 **3.8% / 32.9%**。独立长流批次的 64 流下载吞吐下降 **1.7% / 2.0%**，Hysteria2 四流回显 P99 升高 **40.7% / 8.9%**。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。[独立回显](../benchmarks/results/actions-47022872835/) · [独立长流](../benchmarks/results/actions-47022876953/) · [固定 main 对照](../benchmarks/results/actions-47022885463/) · [热门协议对照](../benchmarks/results/actions-47022881179/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47022875411)
 
-恢复默认调度后，64 流 AnyTLS 上游 TLS 读取次数比 mihomo 高 **80% / 73%**，下游 SOCKS5 写入次数接近。已单独测试普通 AnyTLS TCP 层预读密文。[套接字诊断](../benchmarks/results/actions-47025565080/)
+恢复默认调度后，64 流 AnyTLS 上游 TLS 读取次数比 mihomo 高 **80% / 73%**，下游 SOCKS5 写入次数接近。TCP 层密文预读两档均已撤回。16 KiB 在 64 流使 CPU/GiB 高 **3.0% / 4.0%**；64 KiB 使上游读取次数下降 **73.4% / 76.7%**，但 64 流吞吐下降 **5.1% / 5.9%**，峰值 RSS 增加 **8.6% / 8.9%**。[套接字诊断](../benchmarks/results/actions-47025565080/) · [16 KiB 独立对照](../benchmarks/results/actions-47026637007/) · [64 KiB 独立对照](../benchmarks/results/actions-47027463580/) · [64 KiB 固定 main 对照](../benchmarks/results/actions-47027470796/)
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 

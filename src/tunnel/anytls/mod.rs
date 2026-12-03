@@ -14,14 +14,10 @@ use std::{
 };
 
 use tokio::{
-    io::{
-        AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, duplex, split,
-    },
-    net::TcpStream,
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
     sync::{mpsc, oneshot},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_rustls::client::TlsStream;
 use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
@@ -49,7 +45,7 @@ pub(crate) struct Client {
 }
 
 pub(crate) type Stream = Either<
-    Either<Box<TlsStream<BufReader<TcpStream>>>, crate::outbound::Stream>,
+    crate::outbound::Stream,
     Either<Box<shadowtls::V2Stream>, Either<Box<shadowtls::v3::Stream>, Box<shaped_tls::Stream>>>,
 >;
 
