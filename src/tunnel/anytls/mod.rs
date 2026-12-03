@@ -534,11 +534,12 @@ impl Incoming {
                         result = async {
                             if let Some(guard) = guard {
                                 while !payload.is_empty() {
-                                    let count = writer.write_buf(&mut payload).await?;
+                                    let count = writer.write(payload).await?;
                                     if count == 0 {
                                         return Err(io::ErrorKind::WriteZero.into());
                                     }
                                     guard.downloaded(count);
+                                    payload = &payload[count..];
                                 }
                                 Ok(())
                             } else {
