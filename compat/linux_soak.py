@@ -77,7 +77,7 @@ def main():
             sample(label)
 
     with tempfile.TemporaryDirectory(prefix="oxidepath-linux-soak-") as directory:
-        reference = install_reference(args.reference_archive, Path(directory))
+        reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         observed = exercise_linux_daily(
             binary, reference, monitored_service, socks_address, socks_request,
             restarts=args.restarts, on_forwarding=hold,

@@ -105,7 +105,7 @@ REPLY = b"origin\x00" + PAYLOAD
 CONFIG = "allow-lan: false\nmode: rule\nlog-level: debug\n"
 
 
-def install_reference(archive, directory):
+def install_reference(archive, directory, *, loopback_fixture=False):
     lock = json.loads((ROOT / "reference.json").read_text(encoding="utf-8"))
     machine = f"{platform.system().lower()}-{platform.machine().lower()}"
     asset = lock["assets"].get(machine)
@@ -127,7 +127,15 @@ def install_reference(archive, directory):
     version = subprocess.check_output([reference, "-v"], text=True, timeout=TIMEOUT)
     if version.split()[:3] != ["Mihomo", "Meta", lock["version"]]:
         raise ValueError(f"Unexpected reference version: {version}")
-    return reference
+    if not loopback_fixture:
+        return reference
+    launcher = directory / "mihomo-loopback"
+    launcher.write_text(
+        '#!/bin/sh\nexport DISABLE_LOOPBACK_DETECTOR=true\nexec "${0%/*}/mihomo" "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+    return launcher
 
 
 def binary_env(directory):
@@ -757,7 +765,7 @@ def main():
         parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")
     fixture = fixture.resolve()
     with tempfile.TemporaryDirectory() as directory:
-        reference = install_reference(args.reference_archive, Path(directory))
+        reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         mrs = mrs_fixtures(reference, Path(directory))
         observed = exercise(reference, mrs, reference, fixture)
         compare(observed, exercise(reference, mrs, reference, fixture), "reference repeat")
