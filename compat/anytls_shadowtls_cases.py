@@ -154,6 +154,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                 elif version == 3:
                     shadow["users"] = [{"name": "fixture", "password": OUTER_PASSWORD}]
                 server = {
+                    "log-level": "debug",
                     "listeners": [{
                         "name": "Upstream", "type": "anytls", "listen": LOOPBACK,
                         "port": upstream, "users": {"fixture": PASSWORD}, "shadow-tls": shadow,
@@ -171,8 +172,10 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                     node["shadow-tls-opts"].pop("version")
                 client = {
                     "mixed-port": proxy,
+                    "log-level": "debug",
                     "proxies": [
                         node,
+                        node | {"name": "RelayUDP"},
                         node | {"name": "WrongName", "sni": "wrong.invalid"},
                         node | {"name": "WrongPassword", "shadow-tls-opts": {"version": version, "password": "wrong"}},
                     ],
@@ -180,6 +183,7 @@ def exercise_anytls_shadowtls(binary, reference, running_service, check_config, 
                         f"DST-PORT,{ready},DIRECT",
                         f"DOMAIN,{WRONG_OUTER_NAME},WrongName",
                         f"DOMAIN,{WRONG_OUTER_PASSWORD},WrongPassword",
+                        "NETWORK,UDP,RelayUDP",
                         "MATCH,Relay",
                     ],
                 }
