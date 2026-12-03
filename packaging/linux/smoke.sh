@@ -65,10 +65,9 @@ printf 'oxidepath package smoke\n' > "$test_root/origin/probe"
 python3 -m http.server "$origin_port" --bind 127.0.0.1 --directory "$test_root/origin" \
     > "$test_root/origin.log" 2>&1 &
 origin_pid=$!
-"$binary" > "$test_root/oxidepath.log" 2>&1 &
-proxy_pid=$!
 
-python3 - "$origin_port" "$proxy_port" <<'PY'
+wait_for_listener() {
+    python3 - "$@" <<'PY'
 import socket
 import sys
 import time
@@ -85,18 +84,54 @@ for argument in sys.argv[1:]:
                 raise
             time.sleep(0.02)
 PY
+}
 
-for mode in http-connect http-forward socks5h; do
-    scheme=http
-    options=()
-    case "$mode" in
-        http-connect) options+=(--proxytunnel) ;;
-        socks5h) scheme=socks5h ;;
-    esac
-    curl --disable --fail --silent --show-error --noproxy '' --max-time 5 \
-        --proxy "$scheme://127.0.0.1:$proxy_port" \
-        "${options[@]}" "http://127.0.0.1:$origin_port/probe" > "$test_root/response"
-    cmp -- "$test_root/origin/probe" "$test_root/response"
-    printf '%s forwarded the expected response\n' "$mode"
+start_proxy() {
+    "$binary" >> "$test_root/oxidepath.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_listener "$proxy_port"
+}
+
+verify_forwarding() {
+    local mode scheme
+    local -a options
+    for mode in http-connect http-forward socks5h; do
+        scheme=http
+        options=()
+        case "$mode" in
+            http-connect) options+=(--proxytunnel) ;;
+            socks5h) scheme=socks5h ;;
+        esac
+        curl --disable --fail --silent --show-error --noproxy '' --max-time 5 \
+            --proxy "$scheme://127.0.0.1:$proxy_port" \
+            "${options[@]}" "http://127.0.0.1:$origin_port/probe" > "$test_root/response"
+        cmp -- "$test_root/origin/probe" "$test_root/response"
+        printf '%s forwarded the expected response\n' "$mode"
+    done
+    kill -0 "$proxy_pid"
+}
+
+wait_for_listener "$origin_port"
+start_proxy
+verify_forwarding
+
+kill -TERM "$proxy_pid"
+for (( attempt=0; attempt<50; attempt++ )); do
+    if ! kill -0 "$proxy_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
 done
-kill -0 "$proxy_pid"
+if kill -0 "$proxy_pid" 2>/dev/null; then
+    echo "Oxidepath did not exit within five seconds of SIGTERM" >&2
+    kill -KILL "$proxy_pid"
+    exit 1
+fi
+status=0
+wait "$proxy_pid" 2>/dev/null || status=$?
+proxy_pid=
+test "$status" -eq 0 || test "$status" -eq 143
+echo "Oxidepath exited after SIGTERM, restarting on the same port"
+
+start_proxy
+verify_forwarding

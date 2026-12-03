@@ -45,6 +45,7 @@ from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
 from inbound_cases import exercise_inbound, exercise_socks4
+from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
@@ -623,6 +624,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     ))
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
+    results.update(exercise_linux_daily(binary, reference, running_service, socks_address, socks_request))
     results.update(exercise_anytls_ech(
         binary, reference, running_service, check_config, socks_address,
     ))

@@ -1,6 +1,6 @@
 # Linux 预览包
 
-选择与 `uname -m` 一致的预览包。`x86_64` 对应 Intel 和 AMD 64 位，`aarch64` 对应 ARM64。包在 Ubuntu 22.04 构建和验证。
+选择与 `uname -m` 一致的预览包。`x86_64` 对应 Intel 和 AMD 64 位，`aarch64` 对应 ARM64。构建流程在干净的 Ubuntu 22.04 容器中用普通用户测试安装和转发，并在发送 `SIGTERM` 后使用同一端口重新启动，复测 HTTP 正向代理、CONNECT 和 SOCKS5。
 
 在下载目录校验并解压。以下命令以 x86-64 为例，将文件名替换为实际下载的名称。
 
