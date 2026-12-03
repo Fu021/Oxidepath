@@ -17,6 +17,9 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
+#[path = "xhttp_h3_fixture/transport_parameters.rs"]
+mod transport_parameters;
+
 type Failure = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Http3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -33,16 +36,9 @@ async fn main() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [bind, upstream, certificate, key, rest @ ..] = args.as_slice() else {
         return Err(
-            "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download]".into(),
+            "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download|transport-parameters]".into(),
         );
     };
-    let requests = match rest {
-        [] => Requests::Any,
-        [role] if role == "upload" => Requests::Upload,
-        [role] if role == "download" => Requests::Download,
-        _ => return Err("invalid XHTTP HTTP/3 fixture role".into()),
-    };
-    let upstream: SocketAddr = upstream.parse()?;
     let certificates =
         CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key)?;
@@ -52,6 +48,16 @@ async fn main() -> Result<(), Failure> {
         .with_single_cert(certificates, key)?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    let requests = match rest {
+        [] => Requests::Any,
+        [role] if role == "upload" => Requests::Upload,
+        [role] if role == "download" => Requests::Download,
+        [role] if role == "transport-parameters" => {
+            return transport_parameters::observe(bind.parse()?, quic);
+        }
+        _ => return Err("invalid XHTTP HTTP/3 fixture role".into()),
+    };
+    let upstream: SocketAddr = upstream.parse()?;
     let endpoint = Endpoint::server(quic, bind.parse()?)?;
     println!("{}", endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {

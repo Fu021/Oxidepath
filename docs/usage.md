@@ -296,6 +296,8 @@ rules:
 
 `handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接。省略或小于等于零时沿用调用方的期限。`up` 和 `down` 设置发送和接收带宽，例如 `up: "20 Mbps"` 和 `down: "50 Mbps"`，纯整数按 Mbps 解释。认证时客户端向服务端发送 `down`。客户端在 `up` 为正且上游允许固定带宽时，按本地 `up` 和服务端公布的非零接收上限中较小者发送。上游要求 `auto` 或 `up` 为零时使用 BBR。Realm 仍待支持。
 
+`initial-stream-receive-window` 和 `initial-connection-receive-window` 以字节设置 QUIC 的初始接收窗口，默认分别为 8 MiB 和 20 MiB。当前窗口不会像固定版一样自动增长，最大窗口选项尚不支持。
+
 上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 
 ## 配置 TUIC v5 出站

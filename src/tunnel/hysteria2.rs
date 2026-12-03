@@ -19,7 +19,7 @@ use std::{
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
-    TransportConfig, congestion::BbrConfig,
+    TransportConfig, VarInt, congestion::BbrConfig,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -42,6 +42,8 @@ const MAX_PADDING: usize = 4096;
 const MAX_DATAGRAM: usize = 4096;
 const DEFAULT_UDP_MTU: usize = 1197;
 const RECEIVE_QUEUE: usize = 64;
+const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const DEFAULT_CONNECTION_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
 
 type Receivers = Mutex<HashMap<u32, mpsc::Sender<Bytes>>>;
 
@@ -81,6 +83,29 @@ pub(crate) struct Dialer {
     obfuscation: Option<Obfuscation>,
     upload: u64,
     download: u64,
+    windows: ReceiveWindows,
+}
+
+pub(crate) struct ReceiveWindows {
+    stream: VarInt,
+    connection: VarInt,
+}
+
+impl ReceiveWindows {
+    pub fn new(stream: u64, connection: u64) -> Self {
+        fn window(value: u64, default: u32) -> VarInt {
+            if value == 0 {
+                default.into()
+            } else {
+                VarInt::from_u64(value).unwrap_or(VarInt::MAX)
+            }
+        }
+
+        Self {
+            stream: window(stream, DEFAULT_STREAM_RECEIVE_WINDOW),
+            connection: window(connection, DEFAULT_CONNECTION_RECEIVE_WINDOW),
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -221,6 +246,7 @@ impl Dialer {
         obfuscation: Option<Obfuscation>,
         upload: u64,
         download: u64,
+        windows: ReceiveWindows,
     ) -> Self {
         Self {
             udp_mtu: if udp_mtu == 0 {
@@ -231,6 +257,7 @@ impl Dialer {
             obfuscation,
             upload,
             download,
+            windows,
         }
     }
 
@@ -266,8 +293,8 @@ impl Dialer {
         let mut config = config.clone();
         let mut transport = TransportConfig::default();
         transport
-            .stream_receive_window((8 * 1024 * 1024u32).into())
-            .receive_window((20 * 1024 * 1024u32).into())
+            .stream_receive_window(self.windows.stream)
+            .receive_window(self.windows.connection)
             .keep_alive_interval(Some(Duration::from_secs(10)));
         if let Some(bandwidth) = &bandwidth {
             transport.congestion_controller_factory(bandwidth.clone());

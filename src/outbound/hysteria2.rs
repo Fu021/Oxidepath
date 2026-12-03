@@ -17,7 +17,9 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria2::{Association, Client, Dialer, Obfuscation, PortHopping, Session},
+        hysteria2::{
+            Association, Client, Dialer, Obfuscation, PortHopping, ReceiveWindows, Session,
+        },
         quic,
         statistics::make_id,
     },
@@ -49,6 +51,10 @@ pub(crate) struct Hysteria2Options {
     up: u64,
     #[serde(deserialize_with = "bandwidth")]
     down: u64,
+    #[serde(deserialize_with = "receive_window")]
+    initial_stream_receive_window: u64,
+    #[serde(deserialize_with = "receive_window")]
+    initial_connection_receive_window: u64,
     #[serde(rename = "udp")]
     _udp: bool,
     obfs: String,
@@ -142,7 +148,16 @@ impl Hysteria2 {
                 },
                 password,
                 server_name,
-                dialer: Dialer::new(options.udp_mtu, obfuscation, options.up, options.down),
+                dialer: Dialer::new(
+                    options.udp_mtu,
+                    obfuscation,
+                    options.up,
+                    options.down,
+                    ReceiveWindows::new(
+                        options.initial_stream_receive_window,
+                        options.initial_connection_receive_window,
+                    ),
+                ),
                 tls,
                 hopping,
             }),
@@ -282,6 +297,15 @@ fn handshake_timeout<'de, Input: Deserializer<'de>>(
         .ok()
         .filter(|&nanos| nanos != 0)
         .map(Duration::from_nanos))
+}
+
+fn receive_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        Some(value) => value
+            .unsigned()
+            .ok_or_else(|| Input::Error::custom("invalid Hysteria2 receive window")),
+        None => Ok(0),
+    }
 }
 
 fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {

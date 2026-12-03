@@ -145,6 +145,7 @@ Oxidepath/
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── hysteria2_upload_cases.py Hysteria2 上行限速、自动模式和 UDP 差分
+│   ├── hysteria2_window_cases.py Hysteria2 初始窗口握手通告和转发差分
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── reality_cases.py        Trojan、VMess 和 VLESS 的 Reality 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
@@ -169,7 +170,8 @@ Oxidepath/
 │   ├── vmess_options_cases.py  VMess 老式认证、CFB、长度认证和传输选项差分
 │   └── rust_anything/           固定版 Go 源码与生产 Rust 组件的回放入口和用例
 ├── examples/
-│   └── xhttp_h3_fixture.rs      HTTP/3 到 HTTP/1.1 的回环差分夹具
+│   ├── xhttp_h3_fixture.rs      HTTP/3 到 HTTP/1.1 的回环差分夹具
+│   └── xhttp_h3_fixture/        QUIC 握手参数观测
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
 │   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端

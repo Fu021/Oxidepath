@@ -11,7 +11,7 @@
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`、ECH 内联或 DNS HTTPS 记录、Chrome 和 Firefox 指纹与 ECH 的转发、ShadowTLS v1–v3 的 TCP 和 UDP 转发、ShadowTLS v2/v3 与 Chrome 和 Firefox 指纹组合、v3 的握手重试线缆和连接结果、控制器列表 | `android`、`360`、旧版 Chrome 变体、`randomized`、v3 握手重试的更多指纹和线缆细节、ECH 外层扩展排列和完整线缆差分、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
-| Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | QUIC 调优选项、Realm、上行拥塞控制在丢包时的逐包差分及更多重连边界 |
+| Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、流和连接的初始接收窗口、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 接收窗口自动增长和上限、`cwnd`、BBR profile、Realm、上行拥塞控制在丢包时的逐包差分及更多重连边界 |
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，ECH 内联配置和 DNS HTTPS 记录，TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，控制器列表 | ShadowTLS、Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
@@ -124,6 +124,8 @@ ShadowTLS v3 握手重试用例检查首次会话 ID 的认证、重试后随机
 Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、上游目标拒绝、TCP 并发流以及 UDP 会话隔离。用例将客户端 `udp-mtu` 设为 600 字节并双向传输约 3 KB 的数据报，以触发分片和重组。Salamander 和 Gecko 用例另外检查配置校验、TCP、分片 UDP 与错误混淆密码。
 
 Hysteria2 握手用例丢弃首条 QUIC 连接，验证 TCP 和 UDP 等待同一握手并在超时后重试。控制器测速提前超时后，后续连接仍可使用正在进行的握手。HTTP/3 夹具延迟认证响应，验证认证也受握手期限约束，并观测 `down` 的速率单位转换及认证请求头。
+
+Hysteria2 初始窗口用例通过独立 QUIC 夹具读取握手中的连接与流接收窗口，比较默认、空值、单独设置、整数文本、浮点转换及 QUIC 可变整数上限，并以小窗口传输 192 KiB。当前接收窗口保持固定，固定版会按 RTT 和读取速率自动增长窗口，最大窗口配置及其增长行为仍待实现。
 
 Hysteria2 上行用例以固定版为上游，用 192 KiB 的 TCP 回显验证客户端限速、服务端限速、服务端要求 `auto`、省略 `up` 和 `down` 为零时的实际转发节奏。分片 UDP 用例在同一已启用限速的连接上验证数据报转发。Oxidepath 用 Quinn 的丢失字节数和当前 MTU 估算丢包数，丢包补偿及 QUIC 控制包的发送节奏仍需逐包差分。
 
