@@ -10,7 +10,10 @@ use aws_lc_rs::{
     hmac,
 };
 use serde::Deserialize;
-use tokio::{io::DuplexStream, net::TcpStream};
+use tokio::{
+    io::{BufReader, DuplexStream},
+    net::TcpStream,
+};
 use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
 use tokio_util::either::Either;
 
@@ -21,6 +24,8 @@ use crate::{
 };
 
 use super::{encode_socks_address, tls, tls_fingerprint};
+
+const TLS_CIPHERTEXT_BUFFER_LEN: usize = 16 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -277,16 +282,20 @@ impl Transport {
         resolver: Option<&Resolver>,
     ) -> io::Result<anytls::Stream> {
         match self {
-            Self::Tls(client) => Ok(Either::Left(client.connect(socket).await?)),
-            Self::Ech(client) => Ok(Either::Left(
+            Self::Tls(client) => {
+                let socket = BufReader::with_capacity(TLS_CIPHERTEXT_BUFFER_LEN, socket);
+                let stream = client.connect_stream(socket).await?;
+                Ok(Either::Left(Either::Left(Box::new(stream))))
+            }
+            Self::Ech(client) => Ok(Either::Left(Either::Right(
                 client.connect(socket, config, resolver).await?,
-            )),
+            ))),
             Self::Fingerprint(client) => Ok(Either::Right(Either::Right(Either::Right(Box::new(
                 client.connect(socket, config, resolver).await?,
             ))))),
             Self::ShadowTlsV1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();
-                Ok(Either::Left(Either::Left(socket)))
+                Ok(Either::Left(Either::Right(Either::Left(socket))))
             }
             Self::ShadowTlsV2(client, key) => {
                 let handshake = shadowtls::V2Handshake::new(socket, key);
