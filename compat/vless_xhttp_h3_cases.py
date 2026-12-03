@@ -11,7 +11,7 @@ from reload_cases import available_ports
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from trojan_transport_cases import rejected
 from udp_cases import round_trip, udp_socket
-from vless_xhttp_cases import PATH, PAYLOAD, TARGET
+from vless_xhttp_cases import PATH, PAYLOAD, SERVER_ENV, TARGET
 from vmess_cases import UUID
 
 
@@ -60,7 +60,7 @@ def exercise_vless_xhttp_h3(binary, reference, fixture, running_service, check_c
             "xhttp-config": {"mode": "auto", "path": PATH, "host": COVER_NAME},
         }
         server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
-        with running_service(reference, json.dumps(server), upstream), forwarder(
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV), forwarder(
             fixture, upstream, certificate, key,
         ) as quic_port:
             proxy, = available_ports(1, udp=True)
@@ -119,7 +119,7 @@ def exercise_xhttp_h3_download(binary, reference, fixture, running_service, chec
         }
         server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
         with (
-            running_service(reference, json.dumps(server), upstream),
+            running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV),
             forwarder(fixture, upstream, certificate, key, "upload") as upload_port,
             forwarder(fixture, upstream, certificate, key, "download") as download_port,
         ):

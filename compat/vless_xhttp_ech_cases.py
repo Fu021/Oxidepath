@@ -9,7 +9,7 @@ from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from trojan_transport_cases import rejected
 from udp_cases import round_trip, udp_socket
-from vless_xhttp_cases import PATH, PAYLOAD, TARGET
+from vless_xhttp_cases import PATH, PAYLOAD, SERVER_ENV, TARGET
 from vmess_cases import UUID
 
 
@@ -82,9 +82,9 @@ def exercise_xhttp_ech(binary, reference, running_service, socks_address):
         trust = {"SSL_CERT_FILE": str(authority[0])}
         udp_target = socks_address(*datagram.getsockname())
         with running_service(
-            reference, json.dumps(server), plain, environment={"DISABLE_LOOPBACK_DETECTOR": "true"},
+            reference, json.dumps(server), plain, environment=SERVER_ENV,
         ), running_service(
-            reference, json.dumps(h3), control,
+            reference, json.dumps(h3), control, environment=SERVER_ENV,
         ):
             for protocol, port in (("http/1.1", secure), ("h2", secure), ("h3", quic), ("h3-download", plain)):
                 for label, ech in (("inline", inline), ("dns", dns_option), ("wrong-key", wrong_key)):

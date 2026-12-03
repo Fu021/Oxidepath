@@ -13,7 +13,7 @@ from http_inbound_cases import forward_relay, relay
 from reality_cases import COVER_NAME, cover_site
 from reload_cases import available_ports
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
-from vless_xhttp_cases import PATH, TARGET
+from vless_xhttp_cases import PATH, SERVER_ENV, TARGET
 from vless_xhttp_h3_cases import forwarder
 from vmess_cases import UUID
 
@@ -70,7 +70,7 @@ def exercise_xhttp_h1_reuse(binary, reference, running_service):
             ("tls", {}, False, 0, "packet-up", True, False),
             ("split-h2", {}, True, 0, "packet-up", False, True),
         )
-        with running_service(reference, json.dumps(server), plain):
+        with running_service(reference, json.dumps(server), plain, environment=SERVER_ENV):
             for label, reuse, overlap, delay, mode, tls, split in variants:
                 with forward_relay(ConnectionTap) as tap, ExitStack() as flows:
                     tap.upstream = secure if tls else plain
@@ -126,7 +126,7 @@ def exercise_xhttp_reuse(binary, reference, fixture, running_service, check_conf
             ("idle-past-expiry", {"h-max-reusable-secs": "1"}, False, 1.2, 2),
             ("idle-control", {}, False, 1.2, 2),
         )
-        with running_service(reference, json.dumps(server), upstream):
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
             for label, reuse, overlap, delay, size in variants:
                 with forward_relay(ConnectionTap) as tap:
                     tap.upstream = upstream
@@ -176,7 +176,7 @@ def exercise_xhttp_reuse(binary, reference, fixture, running_service, check_conf
             "users": [{"uuid": UUID}], "allow-insecure": True, "xhttp-config": {"path": PATH},
         }
         server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
-        with running_service(reference, json.dumps(server), upstream), forwarder(
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV), forwarder(
             fixture, upstream, certificate, key, capture=logs,
         ) as quic:
             proxy, = available_ports(1, udp=True)

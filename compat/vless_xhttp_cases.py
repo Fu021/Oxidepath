@@ -19,6 +19,7 @@ from vmess_cases import UUID
 TARGET = "xhttp-origin.invalid"
 PATH = "/compat/xhttp"
 PAYLOAD = b"xhttp interoperability" * 4096
+SERVER_ENV = {"DISABLE_LOOPBACK_DETECTOR": "true"}
 
 
 def exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address):
@@ -60,7 +61,7 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
             }
             client = {"mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
             with running_service(
-                reference, json.dumps(server), upstream, environment={"DISABLE_LOOPBACK_DETECTOR": "true"},
+                reference, json.dumps(server), upstream, environment=SERVER_ENV,
             ):
                 for http in ("h2", "http/1.1"):
                     for mode in ("auto", "stream-one", "stream-up", "packet-up"):
@@ -143,7 +144,7 @@ def exercise_download_settings(binary, reference, running_service, check_config,
             },
         }
         trust = {"SSL_CERT_FILE": str(authority)}
-        with running_service(reference, json.dumps(server), upstream):
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
             for mode in ("auto", "stream-up", "packet-up"):
                 config = client | {"proxies": [node | {"xhttp-opts": options | {"mode": mode}}]}
                 prefix = f"vless-xhttp-download-{mode}"
@@ -252,7 +253,7 @@ def exercise_custom_layout(binary, reference, running_service, check_config, soc
                 "private-key": key.read_text(), "xhttp-config": options,
             }
             server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
-            with running_service(reference, json.dumps(server), server_port):
+            with running_service(reference, json.dumps(server), server_port, environment=SERVER_ENV):
                 for http in ("h2", "http/1.1"):
                     config = client | {"proxies": [node | {"alpn": [http], "xhttp-opts": options}]}
                     prefix = f"vless-xhttp-layout-{label}-{http}"
@@ -351,7 +352,7 @@ def exercise_http1_requests(binary, reference, running_service):
             "xhttp-config": {"mode": "auto", "host": host, "path": PATH, "x-padding-bytes": "32"},
         }
         server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
-        with running_service(reference, json.dumps(server), upstream):
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
             for mode in ("stream-one", "stream-up", "packet-up"):
                 for no_grpc in (False, True):
                     with forward_relay(HttpTap) as wire:

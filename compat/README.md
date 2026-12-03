@@ -74,7 +74,7 @@ VMess 和 VLESS ECH 用例检查外层 ClientHello 的公开名称、加密扩�
 
 VMess 和 Trojan Reality 用例在 TCP 和 gRPC 上比较跨帧 TCP 载荷与 UDP 回包，覆盖 Chrome、Firefox 和 gRPC 上的混合密钥交换配置，并核对缺少 `client-fingerprint`、错误 Short ID 及畸形公钥的处理。
 
-VLESS XHTTP 出站用例在 HTTP/1.1 和 HTTP/2 上分别验证明文、TLS、Reality 及 `auto`、`stream-one`、`stream-up`、`packet-up`。两种内核都连接固定版服务端，用超过单次 POST 大小的载荷验证 TCP，并在同一 UDP 关联中往返两个目标。HTTP/1.1 夹具比较 GET 与 POST 的路径、会话字段、内容类型、填充长度及分块或固定长度编码。自定义布局用例以不同请求头、Cookie 和查询参数承载会话、序号、上行载荷和填充，验证 `repeat-x`、`tokenish` 填充及自定义会话字符表。用例也核对错误路径和 Host 的拒绝，以及模式、会话字符表、POST 限制与间隔的配置校验。
+VLESS XHTTP 出站用例在 HTTP/1.1 和 HTTP/2 上分别验证明文、TLS、Reality 及 `auto`、`stream-one`、`stream-up`、`packet-up`。两种内核都连接固定版服务端，用超过单次 POST 大小的载荷验证 TCP，并在同一 UDP 关联中往返两个目标。夹具只在固定版服务端进程中关闭回环检测，避免服务端将本机回显目标误判为代理环路。HTTP/1.1 夹具比较 GET 与 POST 的路径、会话字段、内容类型、填充长度及分块或固定长度编码。自定义布局用例以不同请求头、Cookie 和查询参数承载会话、序号、上行载荷和填充，验证 `repeat-x`、`tokenish` 填充及自定义会话字符表。用例也核对错误路径和 Host 的拒绝，以及模式、会话字符表、POST 限制与间隔的配置校验。
 
 HTTP/3 用例通过 QUIC 回环夹具将请求转给固定版 XHTTP 服务端，比较四种模式的跨分包 TCP 载荷、同一关联内的 UDP 多目标，以及明文、Reality、错误证书名称和不受信任证书的配置及连接结果。独立下载用例在 `stream-up` 和 `packet-up` 下验证双端 HTTP/3，以及上下行分别选用 HTTP/3 和 HTTP/1.1 或 HTTP/2 的组合。上下行夹具各自只接收对应的请求，并验证下载端点禁用 TLS 或证书名称错误时连接失败。
 
