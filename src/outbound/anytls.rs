@@ -25,7 +25,7 @@ use crate::{
 
 use super::{encode_socks_address, tls, tls_fingerprint};
 
-const TLS_CIPHERTEXT_BUFFER_LEN: usize = 16 * 1024;
+const TLS_CIPHERTEXT_BUFFER_LEN: usize = 64 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
