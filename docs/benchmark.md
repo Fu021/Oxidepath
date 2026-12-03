@@ -12,7 +12,7 @@
 | VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
 | VLESS Reality | 无 Vision 的普通 TCP 明文直转已保留。独立对照吞吐提高 **2.9% / 3.0%**，客户端 CPU/GiB 下降 **6.8% / 4.4%**。固定 main 对照比 mihomo 快 **2.4% / 0.8%**，比 meow-rs 慢 **18.1% / 9.3%**。带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**。[固定 main 对照](../benchmarks/results/actions-46992277698/) · [独立对照](../benchmarks/results/actions-46992275177/) · [Vision 基线](../benchmarks/results/actions-46979326422/) · [已撤回的 32 KiB 预读](../benchmarks/results/actions-46987577299/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
-| Hysteria2 | 32 KiB 下载缓冲四流复测比 mihomo 快 **34.6% / 33.8%**，比 meow-rs 慢 **3.6% / 9.2%**，CPU/GiB 比两者低。UDP 单片回包缓冲复用未降低 CPU，4,096 字节 5k 档 P99 升 **8% / 15%**，已撤回。保留新包长基准。[四流下载](../benchmarks/results/actions-46937300029/) · [UDP 包长对照](../benchmarks/results/actions-46952445890/) |
+| Hysteria2 | 32 KiB 下载缓冲四流复测比 mihomo 快 **34.6% / 33.8%**，比 meow-rs 慢 **3.6% / 9.2%**，CPU/GiB 比两者低。UDP 发送侧共享分片缓冲未降低 4,096 字节 5k 档 CPU，ARM64 两台 P99 均升高，已撤回。该档 ARM64 丢包仍高于 mihomo。[四流下载](../benchmarks/results/actions-46937300029/) · [发送侧试验](../benchmarks/results/actions-47001991410/) · [接收侧试验](../benchmarks/results/actions-46952445890/) |
 | 直连 | 独立回显进程补齐 ARM64 35k、40k 各 **8/8** 个等发包率配对。40k 四方丢包中位数均为 0%，当前 CPU 比 mihomo 低 **37% / 24%**；ARM64 SOCKS5 / HTTP CONNECT 4 KiB 吞吐仍约低 **9%**。[四机复测](../benchmarks/results/actions-46941742760/) · [旧负载阶梯](../benchmarks/results/actions-46925241917/) |
 | DNS 与规则 | 热缓存 DNS 比原版快 **24% / 35%**，比 meow-rs 慢 **4% / 9%**。域名转换复用无稳定收益。[基准](../benchmarks/results/actions-46922728875/) · [复测](../benchmarks/results/actions-46923472864/) · [名称复用](../benchmarks/results/actions-46925241774/) |
 | 其他协议 | TUIC v5 四流比原版快 **25% / 29%**，CPU/GiB 低约 **43% / 40%**。VMess 0.5 秒窗口 **16/16** 组有效，ARM64 吞吐仍比原版慢 **12.5%**；长流在 AEAD 帧 nonce 耗尽时主动断开，不能简单回绕。传统 Shadowsocks 读缓冲未取得稳定跨架构收益，已撤回。[补充基线](../benchmarks/results/actions-46922727129/) · [VMess 短窗口](../benchmarks/results/actions-46926590127/) · [长流诊断](../benchmarks/results/actions-46938180634/) · [Shadowsocks 与 Trojan](../benchmarks/results/actions-46925879847/) |
@@ -90,6 +90,8 @@ done
 SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同阶段等待上游连接，跨实现比较使用建连连同首次及随后回显的总耗时。
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
+
+`anytls-first-echo` 用 `strace` 记录新建会话前后的套接字及 CA 文件调用，缩小首次回显的等待范围。跟踪会影响计时，该档用于诊断。
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 

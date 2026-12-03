@@ -324,20 +324,15 @@ impl Association {
             .ok_or(io::ErrorKind::InvalidInput)?;
         let count = payload.len().div_ceil(capacity).max(1);
         header[7] = u8::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut frames = Vec::with_capacity(payload.len() + count * header.len());
         for index in 0..count {
             header[6] = index as u8;
             let start = index * capacity;
             let part = &payload[start..(start + capacity).min(payload.len())];
-            frames.extend_from_slice(&header);
-            frames.extend_from_slice(part);
-        }
-        let mut frames = Bytes::from(frames);
-        let frame_size = header.len() + capacity;
-        while !frames.is_empty() {
-            let packet = frames.split_to(frame_size.min(frames.len()));
+            let mut packet = Vec::with_capacity(header.len() + part.len());
+            packet.extend_from_slice(&header);
+            packet.extend_from_slice(part);
             connection
-                .send_datagram_wait(packet)
+                .send_datagram_wait(packet.into())
                 .await
                 .map_err(io::Error::other)?;
         }

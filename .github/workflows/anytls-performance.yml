@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-first-echo, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -379,6 +379,17 @@ jobs:
               > "$RUNNER_TEMP/anytls-results/anytls-tcp-64-echo-$mode.json" || status=$?
           done
           exit "$status"
+      - name: Trace the first AnyTLS echo
+        if: env.PROFILE == 'anytls-first-echo'
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          python3 benchmarks/bench_anytls_first_echo.py \
+            "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
+            > "$RUNNER_TEMP/anytls-results/anytls-first-echo.json"
       - name: Interleave direct UDP and short TCP echo
         if: env.PROFILE == 'direct'
         run: |
