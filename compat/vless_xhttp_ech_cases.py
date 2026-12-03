@@ -81,7 +81,9 @@ def exercise_xhttp_ech(binary, reference, running_service, socks_address):
         }
         trust = {"SSL_CERT_FILE": str(authority[0])}
         udp_target = socks_address(*datagram.getsockname())
-        with running_service(reference, json.dumps(server), plain), running_service(
+        with running_service(
+            reference, json.dumps(server), plain, environment={"DISABLE_LOOPBACK_DETECTOR": "true"},
+        ), running_service(
             reference, json.dumps(h3), control,
         ):
             for protocol, port in (("http/1.1", secure), ("h2", secure), ("h3", quic), ("h3-download", plain)):
@@ -103,8 +105,11 @@ def exercise_xhttp_ech(binary, reference, running_service, socks_address):
                             results[f"{prefix}-rejected"] = rejected(proxy, TARGET, origin)
                             continue
                         results[f"{prefix}-tcp"] = stream_probe(proxy, TARGET, origin, PAYLOAD)
-                        with udp_socket() as sender:
-                            round_trip(sender, proxy, datagram, udp_target, udp_target)
+                        with udp_socket(timeout=TIMEOUT) as sender:
+                            try:
+                                round_trip(sender, proxy, datagram, udp_target, udp_target)
+                            except TimeoutError as error:
+                                raise RuntimeError(f"{prefix} UDP round trip timed out") from error
                         results[f"{prefix}-udp"] = True
                     if label == "dns":
                         results[f"{prefix}-query"] = dns.queries[query] > previous
