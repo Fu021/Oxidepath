@@ -59,7 +59,9 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
                 "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
             }
             client = {"mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
-            with running_service(reference, json.dumps(server), upstream):
+            with running_service(
+                reference, json.dumps(server), upstream, environment={"DISABLE_LOOPBACK_DETECTOR": "true"},
+            ):
                 for http in ("h2", "http/1.1"):
                     for mode in ("auto", "stream-one", "stream-up", "packet-up"):
                         options = {
