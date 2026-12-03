@@ -198,11 +198,15 @@ impl Proxies {
                     .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
             },
         );
-        json!({
+        let mut view = json!({
             "name": provider.name, "type": "Proxy", "vehicleType": provider.kind(),
             "proxies": proxies, "testUrl": provider.test_url(),
             "expectedStatus": provider.expected_status(), "updatedAt": updated,
-        })
+        });
+        if let Some(info) = provider.subscription_info() {
+            view["subscriptionInfo"] = json!(info);
+        }
+        view
     }
     fn provider<'a>(
         &self,

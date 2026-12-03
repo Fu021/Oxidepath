@@ -472,6 +472,8 @@ rules:
 
 订阅按原名筛选和去重，再覆写字段、顺序应用改名规则，最后加前后缀。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`，以及 Hysteria2 的 `up` 和 `down`。`override-expr` 和拨号选项覆写仍待支持。
 
+HTTP(S) 订阅可通过 `Subscription-Userinfo` 响应头上报流量和到期时间。控制器在 `GET /providers/proxies` 和 `GET /providers/proxies/{name}` 的 `subscriptionInfo` 中显示 `Upload`、`Download`、`Total` 和 `Expire`。用量按订阅名称保存，离线重启时可随已缓存的节点恢复。
+
 订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
 
 ```yaml

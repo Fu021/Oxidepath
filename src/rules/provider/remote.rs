@@ -57,7 +57,11 @@ impl RemoteProvider {
         })
     }
 
-    pub async fn download(&self, etag: Option<HeaderValue>) -> io::Result<Download> {
+    pub async fn download(
+        &self,
+        etag: Option<HeaderValue>,
+        observe_headers: impl AsyncFnOnce(&HeaderMap),
+    ) -> io::Result<Download> {
         static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
         let client = CLIENT
             .get_or_init(|| {
@@ -76,6 +80,7 @@ impl RemoteProvider {
             request = request.header(IF_NONE_MATCH, etag);
         }
         let mut response = request.send().await.map_err(request_error)?;
+        observe_headers(response.headers()).await;
         if response.status() == StatusCode::NOT_MODIFIED && conditional {
             return Ok(Download::NotModified);
         }

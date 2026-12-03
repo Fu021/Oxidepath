@@ -237,6 +237,75 @@ def exercise_proxy_provider_bandwidth(binary, fixture, running_service, check_co
             }
 
 
+def exercise_proxy_provider_subscription_info(binary, running_service):
+    prefix = "proxy-provider-subscription-info"
+    path = "/providers/proxies/Remote"
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, rule_origin() as remote:
+        directory = Path(temporary)
+        proxy, controller = available_ports(2)
+        node = proxy_definition("Relay", remote, type="http")
+        body = proxy_file(node)
+        provider = {
+            "type": "http", "url": f"http://{LOOPBACK}:{remote.server_address[1]}/nodes",
+            "path": "nodes.yaml", "proxy": "DIRECT",
+        }
+        contents = json.dumps({
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
+            "secret": SECRET, "etag-support": True,
+            "proxy-providers": {
+                "Remote": provider,
+                "Inline": {"type": "inline", "payload": [node]},
+            },
+            "proxy-groups": [selector("Choice", [], use=["Remote"])],
+        })
+
+        def respond(payload, etag=None, status=200, *, info=None):
+            headers = {"Subscription-Userinfo": info} if info is not None else {}
+            set_response(remote, "/nodes", payload, etag, status, headers=headers)
+
+        def inspect():
+            return request(controller, path)["body"].get("subscriptionInfo")
+
+        respond(body, '"one"', info="UPLOAD = 7; Download=2.25e3; total=bad; Total=4000; expire=-3")
+        with running_service(binary, contents, proxy, directory=directory):
+            wait_for_controller(controller)
+            wait_for_members(controller, "Choice", ["Relay"])
+            results[f"{prefix}-initial"] = inspect()
+            providers = request(controller, "/providers/proxies")["body"]["providers"]
+            results[f"{prefix}-list"] = providers["Remote"].get("subscriptionInfo")
+            results[f"{prefix}-inline-absent"] = "subscriptionInfo" not in providers["Inline"]
+            for label, payload, etag, status, info in (
+                ("not-modified", body, '"one"', 200, "upload=12"),
+                ("http-error", "", None, 503, "upload=24;download=-99"),
+                ("absent-header", "", None, 503, None),
+                ("empty-header", "", None, 503, ""),
+                ("unknown-field", "", None, 503, "unknown=9"),
+                ("invalid-contents", "proxies: nope\n", '"two"', 200, "upload=48;total=99"),
+            ):
+                respond(payload, etag, status, info=info)
+                updated = request(controller, path, "PUT")
+                results[f"{prefix}-{label}"] = [updated["status"], inspect()]
+            results[f"{prefix}-cache"] = (directory / "nodes.yaml").read_text() == body
+            results[f"{prefix}-not-modified-request"] = requests_for(remote, "/nodes")[1][1]
+            results[f"{prefix}-retained-node"] = wait_for_members(controller, "Choice", ["Relay"])
+
+        request_count = len(requests_for(remote, "/nodes"))
+        respond("", status=503)
+        with running_service(binary, contents, proxy, directory=directory):
+            wait_for_controller(controller)
+            wait_for_members(controller, "Choice", ["Relay"])
+            results[f"{prefix}-restart"] = inspect()
+            results[f"{prefix}-restart-offline"] = len(requests_for(remote, "/nodes")) == request_count
+        (directory / "nodes.yaml").unlink()
+        respond(body)
+        with running_service(binary, contents, proxy, directory=directory):
+            wait_for_controller(controller)
+            wait_for_members(controller, "Choice", ["Relay"])
+            results[f"{prefix}-restart-refetch"] = inspect()
+    return results
+
+
 def exercise_proxy_providers(
     binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request, check_config,
 ):

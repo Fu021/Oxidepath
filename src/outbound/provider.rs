@@ -8,7 +8,7 @@ use std::{
 
 use fancy_regex::Regex;
 use reqwest::header::HeaderValue;
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Map, Value};
 use tokio::{
     fs,
@@ -294,6 +294,44 @@ enum Source {
     },
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct SubscriptionInfo {
+    upload: i64,
+    download: i64,
+    total: i64,
+    expire: i64,
+}
+
+impl SubscriptionInfo {
+    fn parse(value: &HeaderValue) -> Option<Self> {
+        if value.is_empty() {
+            return None;
+        }
+        let value = String::from_utf8_lossy(value.as_bytes())
+            .to_ascii_lowercase()
+            .replace(' ', "");
+        let mut info = Self::default();
+        for (name, value) in value.split(';').filter_map(|field| field.split_once('=')) {
+            let destination = match name {
+                "upload" => &mut info.upload,
+                "download" => &mut info.download,
+                "total" => &mut info.total,
+                "expire" => &mut info.expire,
+                _ => continue,
+            };
+            if let Ok(value) = value.parse::<i64>() {
+                *destination = value;
+            } else if let Ok(value) = value.parse::<f64>()
+                && value.is_finite()
+            {
+                *destination = value as i64;
+            }
+        }
+        Some(info)
+    }
+}
+
 struct State {
     entries: Vec<Arc<Entry>>,
     generation: u64,
@@ -301,6 +339,7 @@ struct State {
     observed: Option<FileVersion>,
     etag: Option<HeaderValue>,
     hash: Option<[u8; 32]>,
+    subscription_info: Option<SubscriptionInfo>,
 }
 
 pub(crate) struct ProxyProvider {
@@ -311,6 +350,7 @@ pub(crate) struct ProxyProvider {
     health_schedule: CheckSchedule,
     last_check: Mutex<Option<(u64, Instant)>>,
     source: Source,
+    subscription_cache: Option<Store>,
     directory: PathBuf,
     filters: Filters,
     overrides: Overrides,
@@ -374,6 +414,13 @@ impl ProxyProvider {
             })),
             _ => Duration::ZERO,
         };
+        let subscription_cache = if matches!(source, Source::Inline) {
+            None
+        } else {
+            let path = PathBuf::from("oxidepath-subscriptions")
+                .join(format!("{:x}.json", md5::compute(name.as_bytes())));
+            Some(Store::for_proxies(directory, &path)?)
+        };
         Ok(Self {
             name,
             health_check: raw.health_check,
@@ -382,6 +429,7 @@ impl ProxyProvider {
             health_schedule: CheckSchedule::default(),
             last_check: Mutex::default(),
             source,
+            subscription_cache,
             directory: directory.to_owned(),
             filters,
             overrides,
@@ -392,6 +440,7 @@ impl ProxyProvider {
                 observed: None,
                 etag: None,
                 hash: None,
+                subscription_info: None,
             }),
             refresh: Mutex::new(()),
         })
@@ -575,6 +624,10 @@ impl ProxyProvider {
         self.state.read().unwrap().updated_at
     }
 
+    pub fn subscription_info(&self) -> Option<SubscriptionInfo> {
+        self.state.read().unwrap().subscription_info
+    }
+
     pub async fn initialize(&self) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         let store = match &self.source {
@@ -588,17 +641,25 @@ impl ProxyProvider {
             Ok((version, contents, entries)) => {
                 let modified = version.modified;
                 self.apply(entries, modified, Some(version), None, &contents);
-                Ok(())
             }
             Err(error) => {
                 if let Source::Http { cache, remote, .. } = &self.source {
-                    return self.fetch(cache, remote).await;
+                    self.fetch(cache, remote).await?;
+                } else {
+                    let version = store.version().await.ok();
+                    self.state.write().unwrap().observed = version;
+                    return Err(error);
                 }
-                let version = store.version().await.ok();
-                self.state.write().unwrap().observed = version;
-                Err(error)
             }
         }
+        if self.subscription_info().is_none()
+            && let Some(cache) = &self.subscription_cache
+            && let Ok((_, data)) = cache.read_bytes().await
+            && let Ok(info) = serde_json::from_slice(&data)
+        {
+            self.state.write().unwrap().subscription_info = Some(info);
+        }
+        Ok(())
     }
 
     pub async fn refresh(&self) -> io::Result<()> {
@@ -626,7 +687,22 @@ impl ProxyProvider {
         if etag.is_some() && !fs::try_exists(&cache.path).await? {
             etag = None;
         }
-        let (contents, etag) = match remote.download(etag).await? {
+        let downloaded = remote
+            .download(etag, async |headers| {
+                if let Some(info) = headers
+                    .get("subscription-userinfo")
+                    .and_then(SubscriptionInfo::parse)
+                {
+                    self.state.write().unwrap().subscription_info = Some(info);
+                    if let Some(cache) = &self.subscription_cache
+                        && let Ok(bytes) = serde_json::to_vec(&info)
+                    {
+                        let _ = cache.write(&bytes).await;
+                    }
+                }
+            })
+            .await?;
+        let (contents, etag) = match downloaded {
             Download::NotModified => {
                 cache.touch().await?;
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());

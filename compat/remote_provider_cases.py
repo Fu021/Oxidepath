@@ -28,7 +28,7 @@ class RulesHandler(BaseHTTPRequestHandler):
                 self.path, self.headers.get_all("X-Rule-Fixture"),
                 self.headers.get("If-None-Match"),
             ))
-            status, body, etag = self.server.responses.get(self.path, (404, "", None))
+            status, body, etag, headers = self.server.responses.get(self.path, (404, "", None, {}))
         if gate:
             gate[0].set()
             gate[1].wait(timeout=TIMEOUT)
@@ -43,6 +43,8 @@ class RulesHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
         if etag:
             self.send_header("ETag", etag)
+        for name, value in headers.items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -69,9 +71,9 @@ def rule_origin(tls_context=None):
             worker.join()
 
 
-def set_response(server, path, body, etag=None, status=200):
+def set_response(server, path, body, etag=None, status=200, *, headers=None):
     with server.lock:
-        server.responses[path] = status, body, etag
+        server.responses[path] = status, body, etag, dict(headers or {})
 
 
 def requests_for(server, path):

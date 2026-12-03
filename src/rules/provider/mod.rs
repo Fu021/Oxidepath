@@ -414,7 +414,7 @@ impl RuleProvider {
         if etag.is_some() && !fs::try_exists(&cache.path).await? {
             etag = None;
         }
-        let (contents, etag) = match remote.download(etag).await? {
+        let (contents, etag) = match remote.download(etag, async |_| {}).await? {
             Download::Changed { contents, etag } => (contents, etag),
             Download::NotModified => {
                 cache.touch().await?;
