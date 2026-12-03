@@ -16,7 +16,7 @@ use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
     rustls::{
-        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error,
+        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error, NamedGroup,
         RootCertStore, SignatureScheme, SupportedProtocolVersion,
         client::{
             EchConfig,
@@ -288,6 +288,18 @@ pub(super) fn client_credentials(
 impl Client {
     pub fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
         Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)
+    }
+
+    pub(super) fn new_with_hybrid_share(
+        server: &str,
+        directory: &Path,
+        options: Options<'_>,
+    ) -> io::Result<Self> {
+        let mut settings = ClientSettings::new(directory, options)?;
+        Arc::make_mut(&mut settings.provider)
+            .kx_groups
+            .sort_by_key(|group| group.name() != NamedGroup::X25519MLKEM768);
+        Self::with_config(server, settings.config(DEFAULT_VERSIONS, None)?)
     }
 
     pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {

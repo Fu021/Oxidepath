@@ -235,7 +235,11 @@ impl Transport {
                     tls_options,
                     source,
                 )?))),
-                None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
+                None => Ok(Self::Tls(tls::Client::new_with_hybrid_share(
+                    server,
+                    directory,
+                    tls_options,
+                )?)),
             };
         }
         if let Some(profile) = profile {
