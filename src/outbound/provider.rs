@@ -8,7 +8,8 @@ use std::{
 
 use fancy_regex::Regex;
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
+use serde_json::{Map, Value};
 use tokio::{
     fs,
     sync::{Mutex, RwLock as AsyncRwLock},
@@ -25,6 +26,7 @@ use super::{
     Entry, ExpectedStatus, Member, Probe, RawOutbound,
     group::{GroupOptions, invalid},
     health::{CheckSchedule, check_timeout},
+    scalar::Scalar,
 };
 
 #[derive(Deserialize)]
@@ -50,6 +52,111 @@ struct ExtraCheck {
     url: String,
     expected: ExpectedStatus,
     filters: Vec<Filters>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+struct Overrides {
+    udp: Option<OverrideFlag>,
+    udp_over_tcp: Option<OverrideFlag>,
+    skip_cert_verify: Option<OverrideFlag>,
+    #[serde(deserialize_with = "override_text")]
+    name_cert_verify: Option<String>,
+    #[serde(deserialize_with = "override_text")]
+    up: Option<String>,
+    #[serde(deserialize_with = "override_text")]
+    down: Option<String>,
+    #[serde(deserialize_with = "override_text")]
+    additional_prefix: Option<String>,
+    #[serde(deserialize_with = "override_text")]
+    additional_suffix: Option<String>,
+    proxy_name: Option<Vec<NameOverride>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum OverrideFlag {
+    Bool(bool),
+    Integer(i64),
+    Unsigned(u64),
+}
+
+impl OverrideFlag {
+    fn value(self) -> Value {
+        Value::Bool(match self {
+            Self::Bool(value) => value,
+            Self::Integer(value) => value != 0,
+            Self::Unsigned(value) => value != 0,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameOverride {
+    #[serde(deserialize_with = "override_pattern")]
+    pattern: Regex,
+    #[serde(default, deserialize_with = "override_text")]
+    target: Option<String>,
+}
+
+fn override_pattern<'de, Input: Deserializer<'de>>(input: Input) -> Result<Regex, Input::Error> {
+    Regex::new(&String::deserialize(input)?).map_err(Input::Error::custom)
+}
+
+fn override_text<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<Option<String>, Input::Error> {
+    Option::<Scalar>::deserialize(input)?
+        .map(Scalar::text)
+        .transpose()
+        .map_err(Input::Error::custom)
+}
+
+impl Overrides {
+    fn apply(&self, node: &mut Map<String, Value>, name: &str, kind: &str) -> io::Result<()> {
+        if let Some(flag) = self.udp
+            && kind != "http"
+        {
+            node.insert("udp".into(), flag.value());
+        }
+        if let Some(flag) = self.udp_over_tcp
+            && kind == "ss"
+        {
+            node.insert("udp-over-tcp".into(), flag.value());
+        }
+        if !matches!(kind, "ss" | "snell") {
+            if let Some(flag) = self.skip_cert_verify {
+                node.insert("skip-cert-verify".into(), flag.value());
+            }
+            if let Some(name) = &self.name_cert_verify {
+                node.insert("name-cert-verify".into(), name.clone().into());
+            }
+        }
+        if kind == "hysteria2" {
+            for (key, rate) in [("up", &self.up), ("down", &self.down)] {
+                if let Some(rate) = rate {
+                    node.insert(key.into(), rate.clone().into());
+                }
+            }
+        }
+        let rules = self.proxy_name.as_deref().unwrap_or_default();
+        let prefix = self.additional_prefix.as_deref().unwrap_or_default();
+        let suffix = self.additional_suffix.as_deref().unwrap_or_default();
+        if rules.is_empty() && prefix.is_empty() && suffix.is_empty() {
+            return Ok(());
+        }
+        let mut name = name.to_owned();
+        for rule in rules {
+            name = rule
+                .pattern
+                .try_replacen(&name, 0, rule.target.as_deref().unwrap_or_default())
+                .map_err(invalid)?
+                .into_owned();
+        }
+        node.insert("name".into(), format!("{prefix}{name}{suffix}").into());
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +186,8 @@ pub(crate) struct RawProvider {
     exclude_type: String,
     #[serde(default)]
     health_check: HealthCheck,
+    #[serde(rename = "override")]
+    overrides: Option<Overrides>,
 }
 
 #[derive(Default)]
@@ -204,6 +313,7 @@ pub(crate) struct ProxyProvider {
     source: Source,
     directory: PathBuf,
     filters: Filters,
+    overrides: Overrides,
     state: RwLock<State>,
     refresh: Mutex<()>,
 }
@@ -219,10 +329,11 @@ impl ProxyProvider {
             return Err(invalid("invalid proxy provider name"));
         }
         let filters = Filters::new(&raw.filter, &raw.exclude_filter, &raw.exclude_type)?;
+        let overrides = raw.overrides.unwrap_or_default();
         let entries = if raw.payload.is_empty() {
             Vec::new()
         } else {
-            Self::parse_values(&raw.payload, directory, &filters)?
+            Self::parse_values(&raw.payload, directory, &filters, &overrides)?
         };
         let (source, updated_at) = match raw.vehicle {
             Vehicle::Inline => {
@@ -273,6 +384,7 @@ impl ProxyProvider {
             source,
             directory: directory.to_owned(),
             filters,
+            overrides,
             state: RwLock::new(State {
                 entries,
                 generation: 0,
@@ -289,20 +401,27 @@ impl ProxyProvider {
         values: &[serde_json::Value],
         directory: &Path,
         filters: &Filters,
+        overrides: &Overrides,
     ) -> io::Result<Vec<Arc<Entry>>> {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for value in filters.order(values) {
-            let Some(name) = value.get("name").and_then(serde_json::Value::as_str) else {
+            let Some(node) = value.as_object() else {
                 continue;
             };
-            let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) else {
+            let Some(name) = node.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(kind) = node.get("type").and_then(Value::as_str) else {
                 continue;
             };
             if !filters.allowed(name, kind) || !seen.insert(name.to_owned()) {
                 continue;
             }
-            let raw = serde_json::from_value::<RawOutbound>(value.clone()).map_err(invalid)?;
+            let mut node = node.clone();
+            overrides.apply(&mut node, name, kind)?;
+            let raw =
+                serde_json::from_value::<RawOutbound>(Value::Object(node)).map_err(invalid)?;
             entries.push(Arc::new(Entry::parse(raw, directory)?));
         }
         if entries.is_empty() {
@@ -318,7 +437,12 @@ impl ProxyProvider {
         }
         let contents = str::from_utf8(contents).map_err(invalid)?;
         let file: ProxyFile = serde_saphyr::from_str(contents).map_err(invalid)?;
-        Self::parse_values(&file.proxies, &self.directory, &self.filters)
+        Self::parse_values(
+            &file.proxies,
+            &self.directory,
+            &self.filters,
+            &self.overrides,
+        )
     }
 
     pub fn entries(&self) -> Vec<Arc<Entry>> {

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import ssl
 import tempfile
+from threading import Event
 import time
 from urllib.parse import quote
 
@@ -9,10 +10,13 @@ from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from group_cases import group_view, select, selector
 from http_outbound_cases import PREFACE, http_upstream
+from hysteria2_handshake_cases import BASE, SNI, auth_capture, next_auth, start_connect
 from outbound_cases import socks_upstream
 from reload_cases import available_ports, wait_for_controller
 from remote_provider_cases import requests_for, rule_origin, set_response
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
+from vless_xhttp_h3_cases import forwarder
 
 
 PAYLOAD = b"oxidepath\x00\xff\r\n"
@@ -47,6 +51,190 @@ def wait_for_members(controller, group, members):
             return observed["now"]
         time.sleep(0.03)
     raise AssertionError(f"Group {group!r} did not converge: {observed}")
+
+
+def exercise_proxy_provider_overrides(binary, running_service, check_config):
+    results = {}
+    with socks_upstream() as upstream, rule_origin() as remote:
+        proxy, controller = available_ports(2, udp=True)
+        settings = {
+            "udp": True,
+            "additional-prefix": "[Test] ",
+            "additional-suffix": " TCP",
+            "proxy-name": [
+                {"pattern": r"^east-(\d+)$", "target": "region-${1}"},
+                {"pattern": r"^region-(\d+)$", "target": "Region $1"},
+            ],
+        }
+        filtered = {
+            "override": settings,
+            "filter": "^east",
+            "exclude-filter": "^east-98$",
+            "exclude-type": "http",
+        }
+        url = f"http://{LOOPBACK}:{remote.server_address[1]}"
+        east = proxy_definition("east-01", upstream, udp=False)
+        inline = filtered | {
+            "type": "inline", "payload": [
+                east, proxy_definition("west-01", upstream), east,
+                proxy_definition("east-98", upstream),
+                proxy_definition("east-99", upstream, type="http"),
+            ],
+        }
+        file = filtered | {"type": "file", "path": "override.yaml"}
+        web = filtered | {
+            "type": "http", "url": f"{url}/overrides", "path": "downloaded.yaml", "proxy": "DIRECT",
+        }
+        offline = filtered | {
+            "type": "http", "url": f"{url}/absent", "path": "absent.yaml", "proxy": "DIRECT",
+            "payload": [proxy_definition("east-04", upstream)],
+        }
+        flags = {
+            "type": "inline",
+            "payload": [proxy_definition(
+                "Shadowsocks", upstream, type="ss", cipher="aes-128-gcm",
+                password="test", udp=True, **{"udp-over-tcp": False},
+            )],
+            "override": {"udp": 0, "udp-over-tcp": 1},
+        }
+        for label, override in (
+            ("null", None),
+            ("bad-pattern", {"proxy-name": [{"pattern": "("}]}),
+            ("invalid-flag", {"udp": "true"}),
+            ("invalid-prefix", {"additional-prefix": True}),
+        ):
+            contents = {"proxy-providers": {"Inline": inline | {"override": override}}}
+            results[f"proxy-provider-override-config-{label}"] = check_config(
+                binary, json.dumps(contents),
+            )
+        set_response(remote, "/overrides", proxy_file(proxy_definition("east-03", upstream)), '"one"')
+        set_response(remote, "/absent", "", status=503)
+        contents = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
+            "secret": SECRET, "etag-support": True,
+            "proxy-providers": {"Inline": inline, "File": file, "Web": web, "Offline": offline, "Flags": flags},
+            "proxy-groups": [selector("Choice", [], use=["Inline", "File", "Web", "Offline"])],
+            "rules": ["MATCH,Choice"],
+        }
+        files = {"override.yaml": proxy_file(proxy_definition("east-02", upstream))}
+
+        def inventory(name):
+            response = request(controller, f"/providers/proxies/{name}")
+            assert response["status"] == 200, response
+            return [
+                [node["name"], node["udp"], node["uot"]]
+                for node in response["body"]["proxies"]
+            ]
+
+        with running_service(binary, json.dumps(contents), proxy, files=files) as directory:
+            wait_for_controller(controller)
+            initial = [f"[Test] Region 0{index} TCP" for index in range(1, 5)]
+            results["proxy-provider-override-selection"] = wait_for_members(controller, "Choice", initial)
+            for name in contents["proxy-providers"]:
+                results[f"proxy-provider-override-view-{name}"] = inventory(name)
+            updated = proxy_file(proxy_definition("east-05", upstream))
+            (directory / "override.yaml").write_text(updated)
+            set_response(remote, "/overrides", proxy_file(proxy_definition("east-06", upstream)), '"two"')
+            results["proxy-provider-override-http-refresh"] = request(
+                controller, "/providers/proxies/Web", "PUT",
+            )["status"]
+            expected = [initial[0], "[Test] Region 05 TCP", "[Test] Region 06 TCP", initial[3]]
+            wait_for_members(controller, "Choice", expected)
+            results["proxy-provider-override-refreshed"] = group_view(controller, "Choice")["all"]
+            results["proxy-provider-override-file-unmodified"] = (
+                (directory / "override.yaml").read_text() == updated
+            )
+            results["proxy-provider-override-http-cache-original"] = (
+                (directory / "downloaded.yaml").read_text() == proxy_file(proxy_definition("east-06", upstream))
+            )
+    return results
+
+
+def exercise_proxy_provider_outbound_tls(binary, running_service):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, stream_origin() as ready:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "provider-relay.test",
+            "subjectAltName=DNS:provider-relay.test\nextendedKeyUsage=serverAuth\n",
+        )
+
+        attempted = Event()
+
+        def record_sni(connection, name, _):
+            connection.observed_server_name = name
+            attempted.set()
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        context.set_servername_callback(record_sni)
+        environment = {"SSL_CERT_FILE": str(authority[0])}
+        with http_upstream(tls_context=context) as upstream:
+            for label, node_options, overrides in (
+                ("wrong-name", {}, {}),
+                ("skip", {}, {"skip-cert-verify": True}),
+                ("name", {"name-cert-verify": "wrong.test"}, {"name-cert-verify": "provider-relay.test"}),
+                ("require-verification", {"skip-cert-verify": True}, {"skip-cert-verify": False}),
+            ):
+                proxy, controller = available_ports(2)
+                node = proxy_definition("TLS Node", upstream, type="http", tls=True, sni="provider-sni.test")
+                contents = {
+                    "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
+                    "secret": SECRET,
+                    "proxy-providers": {
+                        "TLS": {"type": "inline", "payload": [node | node_options], "override": overrides},
+                    },
+                    "proxy-groups": [selector("Choice", [], use=["TLS"])],
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Choice"],
+                }
+                attempted.clear()
+                with running_service(binary, json.dumps(contents), proxy, environment=environment):
+                    wait_for_controller(controller)
+                    wait_for_members(controller, "Choice", ["TLS Node"])
+                    wait_for_stream(proxy, ready)
+                    try:
+                        relayed = stream_probe(
+                            proxy, "provider-target.test", 10045, PAYLOAD, greeting=PREFACE,
+                        )
+                    except ConnectionError:
+                        relayed = False
+                observed = None if upstream.requests.empty() else upstream.requests.get_nowait()
+                results[f"proxy-provider-override-tls-{label}"] = {
+                    "attempted": attempted.is_set(), "relayed": relayed,
+                    "request": [observed["target"], observed["sni"]] if observed else None,
+                }
+    return results
+
+
+def exercise_proxy_provider_bandwidth(binary, fixture, running_service, check_config):
+    with tempfile.TemporaryDirectory() as temporary, auth_capture() as capture, stream_origin() as ready:
+        directory = Path(temporary)
+        certificate, key = issue_certificate(
+            directory, certificate_authority(directory), "provider-bandwidth",
+            f"subjectAltName=DNS:{SNI}\nextendedKeyUsage=serverAuth\n",
+        )
+        with forwarder(fixture, capture.server_address[1], certificate, key) as upstream:
+            proxy, = available_ports(1, udp=True)
+            node = BASE | {"port": upstream, "password": "provider", "up": [1], "down": 5}
+            provider = {"type": "inline", "payload": [node]}
+            contents = {
+                "mixed-port": proxy, "proxy-providers": {"Nodes": provider},
+                "proxy-groups": [selector("Choice", [], use=["Nodes"])],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Choice"],
+            }
+            invalid = check_config(binary, json.dumps(contents))
+            provider["override"] = {"up": 20, "down": "12 Mbps"}
+            valid = check_config(binary, json.dumps(contents))
+            with running_service(binary, json.dumps(contents), proxy):
+                wait_for_stream(proxy, ready)
+                with start_connect(proxy, "provider-target.invalid:443"):
+                    path, rate, _ = next_auth(capture, "provider")
+            return {
+                "proxy-provider-override-bandwidth-invalid-node": invalid,
+                "proxy-provider-override-bandwidth-config": valid,
+                "proxy-provider-override-bandwidth-auth": [path, rate],
+            }
 
 
 def exercise_proxy_providers(

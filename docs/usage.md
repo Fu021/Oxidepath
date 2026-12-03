@@ -459,6 +459,19 @@ rules:
 
 订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 
+在订阅中添加 `override` 可批量改名和覆写节点选项。下面的配置可以加在 `nodes` 下。
+
+```yaml
+    override:
+      udp: true
+      additional-prefix: '[订阅] '
+      proxy-name:
+        - pattern: '^east-(\d+)$'
+          target: '东区 ${1}'
+```
+
+订阅按原名筛选和去重，再覆写字段、顺序应用改名规则，最后加前后缀。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`，以及 Hysteria2 的 `up` 和 `down`。`override-expr` 和拨号选项覆写仍待支持。
+
 订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
 
 ```yaml

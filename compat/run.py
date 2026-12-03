@@ -62,7 +62,8 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from tuic_cases import exercise_tuic
 from tuic_uot_cases import exercise_tuic_uot
 from proxy_provider_cases import (
-    exercise_proxy_provider_cache, exercise_proxy_provider_https, exercise_proxy_providers,
+    exercise_proxy_provider_bandwidth, exercise_proxy_provider_cache, exercise_proxy_provider_https,
+    exercise_proxy_provider_outbound_tls, exercise_proxy_provider_overrides, exercise_proxy_providers,
 )
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from reload_cases import exercise_reload
@@ -728,6 +729,11 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     ))
     results.update(exercise_proxy_provider_https(
         binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
+    results.update(exercise_proxy_provider_overrides(binary, running_service, check_config))
+    results.update(exercise_proxy_provider_outbound_tls(binary, running_service))
+    results.update(exercise_proxy_provider_bandwidth(
+        binary, xhttp_h3_fixture, running_service, check_config,
     ))
     return results
 
