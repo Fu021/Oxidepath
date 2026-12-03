@@ -270,9 +270,15 @@ def socks_connect(client, stream, host, target):
     return socks_request(client, stream, 1, host, target, PAYLOAD)
 
 
-def socks_request(client, stream, command, host, target, payload=b"", *, include_bound_port=False):
+def socks_request(client, stream, command, host, target, payload=b"", *,
+                  include_bound_port=False, connect_timing=None):
+    if connect_timing is not None:
+        greeting_start = time.monotonic()
     client.sendall(b"\x05\x01\x00")
     method = stream.read(2)
+    if connect_timing is not None:
+        method_ready = time.monotonic()
+        connect_timing["socks_method_ms"] = (method_ready - greeting_start) * 1e3
     if method != b"\x05\x00":
         return {"method": method.hex()}
     client.sendall(bytes([5, command, 0]) + socks_address(host, target) + payload)
@@ -280,6 +286,8 @@ def socks_request(client, stream, command, host, target, payload=b"", *, include
     address_sizes = {1: 4, 4: 16}
     size = address_sizes.get(header[3], 0) if len(header) == 4 else 0
     bound_address = stream.read(size + 2) if size else b""
+    if connect_timing is not None:
+        connect_timing["socks_request_ms"] = (time.monotonic() - method_ready) * 1e3
     reply = {
         "method": method.hex(),
         "header": header.hex(),

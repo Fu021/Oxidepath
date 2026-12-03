@@ -65,6 +65,10 @@ ANYTLS_CONNECT = (
     ("下载后本机 TCP 建连", "echo_tcp_connect_ms", "毫秒", 1, False),
     ("下载后 SOCKS5 协商与应答", "echo_proxy_setup_ms", "毫秒", 1, False),
 )
+ANYTLS_SOCKS5 = (
+    ("SOCKS5 方法协商", "echo_socks_method_ms", "毫秒", 1, False),
+    ("SOCKS5 CONNECT 请求与应答", "echo_socks_request_ms", "毫秒", 1, False),
+)
 ANYTLS_CONTROLS = (
     ("新建会话档 SOCKS5 建连", "echo_cold_connect_ms", "毫秒", 1, False),
     ("复用会话档 SOCKS5 建连", "echo_reuse_connect_ms", "毫秒", 1, False),
@@ -281,6 +285,8 @@ def draw(directory, filename, batch, font):
             panels = (*panels, *ANYTLS_ECHO)
             if "proxy_setup_ms" in first["runs"][0]["latency"]:
                 panels = (*panels, *ANYTLS_CONNECT)
+            if "socks_method_ms" in first["runs"][0]["latency"]:
+                panels = (*panels, *ANYTLS_SOCKS5)
     probe_delay = first["parameters"].get("anytls_echo_probe_delay_ms")
     if probe_delay is not None:
         title += f" · 套接字探针 {probe_delay} 毫秒档"

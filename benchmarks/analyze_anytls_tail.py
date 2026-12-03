@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from statistics import median
 
-from bench import percentiles
+from bench import ECHO_CONNECT_PHASES, percentiles
 from plot import ARCHITECTURES, DISPLAY_SERIES
 from plot_protocols import load_batch
 
@@ -49,7 +49,7 @@ def analyze(directory):
                     "echo_p99_ms": lambda echo: echo["rtt_ms"]["p99"],
                     "echo_after_first_12_p99_ms": lambda echo: percentiles(echo["samples_ms"][12:])["p99"],
                 }
-                for phase in ("tcp_connect_ms", "proxy_setup_ms"):
+                for phase in ECHO_CONNECT_PHASES:
                     if all(phase in echo for _, echo in observations):
                         metrics[phase] = lambda echo, phase=phase: echo[phase]
                 if all("upstream_probe" in echo for _, echo in observations):

@@ -49,6 +49,7 @@ BLOCK = b"\x5a" * (256 * 1024)
 UDP_HEADER = b"\0\0\0"
 SAMPLE_INTERVAL = 0.1
 UDP_DRAIN_SECONDS = 0.25
+ECHO_CONNECT_PHASES = ("tcp_connect_ms", "proxy_setup_ms", "socks_method_ms", "socks_request_ms")
 TCP_LATENCY_REQUESTS = 200
 SNAPSHOT_INTERVAL = 0.1
 TCP_TRANSFERS = {
@@ -178,7 +179,7 @@ def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", h
                 if not reply or reply[0].split()[1:2] != ["200"]:
                     raise OSError(f"HTTP CONNECT failed: {reply}")
             else:
-                reply = socks_request(client, stream, 1, host, target)
+                reply = socks_request(client, stream, 1, host, target, connect_timing=connect_timing)
                 if reply.get("header") != "05000001":
                     raise OSError(f"SOCKS5 CONNECT failed: {reply}")
             if connect_timing is not None:
@@ -831,7 +832,7 @@ def summarize(runs):
             latency = echo["rtt_ms"]
             if echo.get("connect_ms") is not None:
                 metrics["echo_connect_ms"] = echo["connect_ms"]
-                for phase in ("tcp_connect_ms", "proxy_setup_ms"):
+                for phase in ECHO_CONNECT_PHASES:
                     if phase in echo:
                         metrics[f"echo_{phase}"] = echo[phase]
                 if len(echo["samples_ms"]) >= 3:

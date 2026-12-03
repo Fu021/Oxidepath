@@ -93,6 +93,8 @@ SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同�
 
 `anytls-echo-route` 测 64 流 AnyTLS 下载后的三条回显路径。前两档经过同一 SOCKS5 入站，下游分别走 AnyTLS 与 DIRECT。第三档由基准程序直接连接同一个独立回显进程。记录本机 TCP 建连及 SOCKS5 协商、应答两段耗时。四机复测中，候选走 DIRECT 时 TCP 建连需 **0.206 / 0.375 ms**，SOCKS5 协商与应答需 **11.52 / 23.79 ms**；基准程序直连至第三次回显需 **1.85 / 1.96 ms**。[三档分段对照](../benchmarks/results/actions-47016316864/) · [此前两档对照](../benchmarks/results/actions-47014351025/)
 
+新的分段计时还分别记录 SOCKS5 方法协商和 CONNECT 请求应答。[本机冒烟](../benchmarks/results/socks5-phase-smoke/)
+
 AnyTLS 下游关闭后逐帧让出调度的试验已撤回。独立路由对照的 64 流后建连至第三次回显缩短 **21.6% / 25.4%**。另一批 64 流独立对照中，ARM64 同一指标变慢 **10.3%**，回显 P99 升高 **50.2%**。[独立路由对照](../benchmarks/results/actions-47017859968/) · [独立上传与下载](../benchmarks/results/actions-47017863731/) · [固定 main 对照](../benchmarks/results/actions-47017867412/)
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
