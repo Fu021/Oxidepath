@@ -20,6 +20,8 @@ Hysteria2 supports BBR profiles and configurable initial sizes and growth limits
 
 ## Install
 
+See the [usage guide](docs/usage.md#安装) for Linux x86-64 and ARM64 preview packages.
+
 The published `0.1.0-alpha.1` preview provides loopback HTTP CONNECT, SOCKS5 TCP and basic routing.
 
 ```sh

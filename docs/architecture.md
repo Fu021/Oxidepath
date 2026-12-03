@@ -178,8 +178,9 @@ Oxidepath/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
 │   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端
 │   └── results/                 性能基准原始报告
+├── packaging/linux/             Linux 预览包、示例配置和安装验证
 ├── docs/                        文档导航、使用指南、架构和性能基准
-└── .github/workflows/           Linux 双架构 CI
+└── .github/workflows/           Linux 双架构兼容性 CI 和预览包构建
 ```
 
 ## 与 mihomo 的对应关系

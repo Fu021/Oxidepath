@@ -1,0 +1,51 @@
+name: Linux Packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Build release binary
+        run: cargo +1.89.0 build --locked --release --bin oxidepath
+      - name: Package binary and checksum
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          bash packaging/linux/package.sh target/release/oxidepath "$RUNNER_TEMP/oxidepath-packages"
+      - name: Verify the package in a clean runtime
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP/oxidepath-packages,target=/packages,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/packaging/linux/smoke.sh,target=/smoke.sh,readonly" \
+            ubuntu:22.04 bash -eu -c '
+              apt-get -qq update
+              apt-get -qq install -y --no-install-recommends curl python3
+              runuser -u nobody -- bash /smoke.sh /packages/*.tar.gz
+            '
+      - name: Upload verified package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: oxidepath-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/oxidepath-packages/
+          if-no-files-found: error
+          retention-days: 30

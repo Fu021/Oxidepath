@@ -4,6 +4,8 @@
 
 ## 安装
 
+Linux x86-64 和 ARM64 的预览包可从 GitHub Actions 的 `Linux Packages` 成功运行中下载。选择与 `uname -m` 一致的产物，下载后按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
+
 使用 Rust 1.89 或更高版本，从本仓库安装开发版。
 
 ```sh

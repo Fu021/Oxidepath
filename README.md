@@ -20,6 +20,8 @@ Hysteria2 支持配置 BBR 档位、QUIC 流和连接接收窗口的初始值及
 
 ## 安装
 
+[使用指南](docs/usage.md#安装)提供 Linux x86-64 和 ARM64 预览包的下载和安装方法。
+
 crates.io 上的 `0.1.0-alpha.1` 预览版支持本机 HTTP CONNECT、SOCKS5 TCP 和基础路由。
 
 ```sh
