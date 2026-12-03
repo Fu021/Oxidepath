@@ -159,12 +159,17 @@ def origin(server_type, handler, tls=None, *, separate_process=False):
 
 
 @contextmanager
-def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", host=LOOPBACK):
+def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", host=LOOPBACK, *, connect_timing=None):
     with ExitStack() as stack:
+        if connect_timing is not None:
+            socket_start = time.monotonic()
         client = stack.enter_context(socket.create_connection(
             (LOOPBACK, proxy) if proxy is not None else (host, target),
             timeout=TIMEOUT, source_address=source_address,
         ))
+        if connect_timing is not None:
+            socket_ready = time.monotonic()
+            connect_timing["tcp_connect_ms"] = (socket_ready - socket_start) * 1e3
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         stream = stack.enter_context(client.makefile("rb"))
         if proxy is not None:
@@ -176,6 +181,8 @@ def tcp_client(proxy, target, source_address=None, tls=None, inbound="socks5", h
                 reply = socks_request(client, stream, 1, host, target)
                 if reply.get("header") != "05000001":
                     raise OSError(f"SOCKS5 CONNECT failed: {reply}")
+            if connect_timing is not None:
+                connect_timing["proxy_setup_ms"] = (time.monotonic() - socket_ready) * 1e3
         if tls:
             stream.close()
             client = stack.enter_context(tls.wrap_socket(client, server_hostname=bench_vless.SERVER_NAME))
@@ -243,9 +250,10 @@ def percentiles(samples):
 def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK, record_samples=False):
     samples = []
     connect_ms = None
+    connect_timing = {} if record_samples else None
     connect_start = time.monotonic()
     try:
-        with tcp_client(proxy, target, tls=tls, host=host) as (client, stream):
+        with tcp_client(proxy, target, tls=tls, host=host, connect_timing=connect_timing) as (client, stream):
             connect_ms = (time.monotonic() - connect_start) * 1e3
             client.sendall(b"E")
             for _ in range(requests):
@@ -259,6 +267,7 @@ def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK, record_samp
     result = {"completed": len(samples), "requested": requests}
     if record_samples:
         result.update(connect_ms=connect_ms, samples_ms=samples.copy())
+        result.update(connect_timing)
     result["rtt_ms"] = percentiles(samples)
     return result
 
@@ -677,7 +686,8 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                     time.sleep(remaining)
                 echo_start = time.monotonic()
             result["latency"] = tcp_latency(
-                proxy, echo_target or target, TCP_LATENCY_REQUESTS, tls,
+                None if args.anytls_post_load_native else proxy,
+                echo_target or target, TCP_LATENCY_REQUESTS, tls,
                 host=host, record_samples=args.suite == "anytls",
             )
             if probe_delay is not None:
@@ -821,6 +831,9 @@ def summarize(runs):
             latency = echo["rtt_ms"]
             if echo.get("connect_ms") is not None:
                 metrics["echo_connect_ms"] = echo["connect_ms"]
+                for phase in ("tcp_connect_ms", "proxy_setup_ms"):
+                    if phase in echo:
+                        metrics[f"echo_{phase}"] = echo[phase]
                 if len(echo["samples_ms"]) >= 3:
                     metrics["echo_third_reply_ms"] = echo["connect_ms"] + sum(echo["samples_ms"][:3])
                 if len(echo["samples_ms"]) > 12:
@@ -959,8 +972,11 @@ def main():
                         help="measure fresh and reused AnyTLS short echoes on an isolated idle proxy")
     parser.add_argument("--anytls-echo-origin-process", action="store_true",
                         help="run the AnyTLS short echo origin separately from the download origin")
-    parser.add_argument("--anytls-post-load-direct", action="store_true",
-                        help="use the existing client process but route the post-load short echo directly")
+    echo_route = parser.add_mutually_exclusive_group()
+    echo_route.add_argument("--anytls-post-load-direct", action="store_true",
+                            help="use the existing client process but route the post-load short echo directly")
+    echo_route.add_argument("--anytls-post-load-native", action="store_true",
+                            help="connect the benchmark directly to the post-load short echo origin")
     parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
@@ -984,8 +1000,10 @@ def main():
         args.suite != "anytls" or args.scenario != ["anytls-tcp"]
     ):
         parser.error("AnyTLS echo controls and separate origin require --suite anytls --scenario anytls-tcp")
-    if args.anytls_post_load_direct and (not args.anytls_echo_origin_process or args.anytls_tail_controls):
-        parser.error("--anytls-post-load-direct requires a separate echo origin and only measures the post-load echo")
+    if (args.anytls_post_load_direct or args.anytls_post_load_native) and (
+        not args.anytls_echo_origin_process or args.anytls_tail_controls
+    ):
+        parser.error("Post-load echo routing requires a separate origin and excludes idle session controls")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -1064,6 +1082,7 @@ def main():
                 "anytls_tail_controls": args.anytls_tail_controls,
                 "anytls_echo_origin_process": args.anytls_echo_origin_process,
                 "anytls_post_load_direct": args.anytls_post_load_direct,
+                "anytls_post_load_native": args.anytls_post_load_native,
                 "udp_origin_process": args.udp_origin_process,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,

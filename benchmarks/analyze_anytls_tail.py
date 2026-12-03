@@ -49,6 +49,9 @@ def analyze(directory):
                     "echo_p99_ms": lambda echo: echo["rtt_ms"]["p99"],
                     "echo_after_first_12_p99_ms": lambda echo: percentiles(echo["samples_ms"][12:])["p99"],
                 }
+                for phase in ("tcp_connect_ms", "proxy_setup_ms"):
+                    if all(phase in echo for _, echo in observations):
+                        metrics[phase] = lambda echo, phase=phase: echo[phase]
                 if all("upstream_probe" in echo for _, echo in observations):
                     metrics |= {
                         "probe_snapshot_ms": lambda echo: echo["upstream_probe"]["snapshot_ms"],

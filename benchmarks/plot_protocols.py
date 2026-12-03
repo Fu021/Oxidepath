@@ -61,6 +61,10 @@ ANYTLS_ECHO = (
     ("下载后短流建连", "echo_connect_ms", "毫秒", 1, False),
     ("建连加前三次回显", "echo_third_reply_ms", "毫秒", 1, False),
 )
+ANYTLS_CONNECT = (
+    ("下载后本机 TCP 建连", "echo_tcp_connect_ms", "毫秒", 1, False),
+    ("下载后 SOCKS5 应答", "echo_proxy_setup_ms", "毫秒", 1, False),
+)
 ANYTLS_CONTROLS = (
     ("新建会话档 SOCKS5 建连", "echo_cold_connect_ms", "毫秒", 1, False),
     ("复用会话档 SOCKS5 建连", "echo_reuse_connect_ms", "毫秒", 1, False),
@@ -275,6 +279,8 @@ def draw(directory, filename, batch, font):
             panels = UPLOAD
         if workload in {"anytls-tcp", "anytls-upload"} and "connect_ms" in first["runs"][0]["latency"]:
             panels = (*panels, *ANYTLS_ECHO)
+            if "proxy_setup_ms" in first["runs"][0]["latency"]:
+                panels = (*panels, *ANYTLS_CONNECT)
     probe_delay = first["parameters"].get("anytls_echo_probe_delay_ms")
     if probe_delay is not None:
         title += f" · 套接字探针 {probe_delay} 毫秒档"
@@ -285,6 +291,8 @@ def draw(directory, filename, batch, font):
         title += " · 独立回显进程"
     if first["parameters"].get("anytls_post_load_direct"):
         title += " · 回显直连"
+    if first["parameters"].get("anytls_post_load_native"):
+        title += " · 基准程序直连回显"
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)

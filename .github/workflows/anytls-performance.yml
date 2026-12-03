@@ -391,21 +391,22 @@ jobs:
             --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
             --sessions 3 \
             > "$RUNNER_TEMP/anytls-results/anytls-first-echo.json"
-      - name: Compare direct and relayed echoes after AnyTLS downloads
+      - name: Compare three echo paths after AnyTLS downloads
         if: env.PROFILE == 'anytls-echo-route'
         env:
           REPLICA: ${{ matrix.replica }}
         run: |
           status=0
-          routes=(relay direct)
+          routes=(relay direct native)
           if [[ "$REPLICA" == 2 ]]; then
-            routes=(direct relay)
+            routes=(native direct relay)
           fi
           for route in "${routes[@]}"; do
             flags=()
-            if [[ "$route" == direct ]]; then
-              flags+=(--anytls-post-load-direct)
-            fi
+            case "$route" in
+              direct) flags+=(--anytls-post-load-direct) ;;
+              native) flags+=(--anytls-post-load-native) ;;
+            esac
             python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
               --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
               --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
