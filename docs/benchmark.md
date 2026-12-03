@@ -91,7 +91,7 @@ SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同�
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
-`anytls-first-echo` 用 `strace` 跟踪同一进程连续三次新建会话。当前从上游 TCP connect 到首次 TLS 写入的耗时，第一次为 **38.68 / 37.17 ms**，随后降至 **8.47 / 4.01 ms**，接近 mihomo。当前与 main 各 48/48 条连接收到 `HelloRetryRequest`，该次往返发生在首次写入后。[三会话对照](../benchmarks/results/actions-47007261579/) · [单会话跟踪](../benchmarks/results/actions-47005041599/)
+`anytls-first-echo` 用 `strace` 跟踪同一进程连续三次新建会话。首次写入前的等待主要出现在进程第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于初始化抖动熵收集器和提取种子。普通 AnyTLS 提前发送混合密钥份额后，固定版服务端的握手重试从 **48/48** 降至 **0/48**。独立 64 流对照中，吞吐、CPU/GiB 和 RSS 的架构汇总变化均在 1% 内，短回显 P99 的方向因架构而异。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [握手独立对照](../benchmarks/results/actions-47008436847/) · [64 流独立对照](../benchmarks/results/actions-47008441331/)
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 
