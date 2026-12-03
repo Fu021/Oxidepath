@@ -1,3 +1,4 @@
+mod brutal;
 mod hop;
 mod obfs;
 
@@ -18,6 +19,7 @@ use std::{
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
+    TransportConfig, congestion::BbrConfig,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -77,6 +79,7 @@ impl std::error::Error for HandshakeTimeout {}
 pub(crate) struct Dialer {
     udp_mtu: usize,
     obfuscation: Option<Obfuscation>,
+    upload: u64,
     download: u64,
 }
 
@@ -213,7 +216,12 @@ where
 }
 
 impl Dialer {
-    pub fn new(udp_mtu: usize, obfuscation: Option<Obfuscation>, download: u64) -> Self {
+    pub fn new(
+        udp_mtu: usize,
+        obfuscation: Option<Obfuscation>,
+        upload: u64,
+        download: u64,
+    ) -> Self {
         Self {
             udp_mtu: if udp_mtu == 0 {
                 DEFAULT_UDP_MTU
@@ -221,6 +229,7 @@ impl Dialer {
                 udp_mtu
             },
             obfuscation,
+            upload,
             download,
         }
     }
@@ -253,9 +262,22 @@ impl Dialer {
         password: &HeaderValue,
         hopping: Option<PortHopping>,
     ) -> io::Result<Session> {
-        let (endpoint, hopping_socket) = self.endpoint(address, hopping)?;
+        let bandwidth = (self.upload != 0).then(|| Arc::new(brutal::Bandwidth::new()));
+        let mut config = config.clone();
+        let mut transport = TransportConfig::default();
+        transport
+            .stream_receive_window((8 * 1024 * 1024u32).into())
+            .receive_window((20 * 1024 * 1024u32).into())
+            .keep_alive_interval(Some(Duration::from_secs(10)));
+        if let Some(bandwidth) = &bandwidth {
+            transport.congestion_controller_factory(bandwidth.clone());
+        } else {
+            transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+        }
+        config.transport_config(Arc::new(transport));
+        let (endpoint, hopping_socket) = self.endpoint(address, hopping, bandwidth.clone())?;
         let (endpoint, connection) =
-            quic::connect_endpoint(endpoint, config, address, server_name).await?;
+            quic::connect_endpoint(endpoint, &config, address, server_name).await?;
         let hop_loop = async move {
             match hopping_socket {
                 Some(socket) => socket.hop().await,
@@ -288,17 +310,26 @@ impl Dialer {
                     ),
                 ));
             }
-            Ok(response.headers().get("hysteria-udp").is_some_and(|value| {
+            let udp = response.headers().get("hysteria-udp").is_some_and(|value| {
                 matches!(
                     value.as_bytes(),
                     b"true" | b"True" | b"TRUE" | b"t" | b"T" | b"1"
                 )
-            }))
+            });
+            Ok((
+                udp,
+                negotiated_upload(self.upload, response.headers().get("hysteria-cc-rx")),
+            ))
         };
-        let udp = tokio::select! {
+        let (udp, upload) = tokio::select! {
             result = authorize => result?,
             error = driver.wait_idle() => return Err(io::Error::other(error)),
         };
+        if let Some(bandwidth) = bandwidth
+            && upload != 0
+        {
+            bandwidth.enable(upload);
+        }
         let receivers = Arc::<Receivers>::default();
         let driver = {
             let connection = connection.clone();
@@ -330,8 +361,9 @@ impl Dialer {
         &self,
         address: SocketAddr,
         hopping: Option<PortHopping>,
+        bandwidth: Option<Arc<brutal::Bandwidth>>,
     ) -> io::Result<(Endpoint, Option<Arc<hop::Socket>>)> {
-        if hopping.is_none() && self.obfuscation.is_none() {
+        if hopping.is_none() && self.obfuscation.is_none() && bandwidth.is_none() {
             return Ok((Endpoint::client(quic::bind_address(address))?, None));
         }
         let socket = UdpSocket::bind(quic::bind_address(address))?;
@@ -346,10 +378,30 @@ impl Dialer {
         if let Some(obfuscation) = &self.obfuscation {
             socket = obfuscation.wrap(socket, address);
         }
+        if let Some(bandwidth) = bandwidth {
+            socket = brutal::Socket::wrap(socket, bandwidth);
+        }
         let endpoint =
             Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)?;
         Ok((endpoint, hopping))
     }
+}
+
+fn negotiated_upload(upload: u64, receiver: Option<&HeaderValue>) -> u64 {
+    if receiver.is_some_and(|value| value.as_bytes() == b"auto") {
+        return 0;
+    }
+    let limit = receiver
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            if value.bytes().all(|byte| byte.is_ascii_digit()) && !value.is_empty() {
+                Some(value.parse::<u64>().unwrap_or(u64::MAX))
+            } else {
+                None
+            }
+        })
+        .filter(|&limit| limit != 0);
+    limit.map_or(upload, |limit| limit.min(upload))
 }
 
 impl Session {

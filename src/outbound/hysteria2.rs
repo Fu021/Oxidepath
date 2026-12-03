@@ -7,7 +7,7 @@ use std::{
 };
 
 use hyper::header::HeaderValue;
-use quinn::{TransportConfig, crypto::rustls::QuicClientConfig};
+use quinn::crypto::rustls::QuicClientConfig;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
@@ -46,6 +46,8 @@ pub(crate) struct Hysteria2Options {
     #[serde(deserialize_with = "handshake_timeout")]
     handshake_timeout: Option<Duration>,
     #[serde(deserialize_with = "bandwidth")]
+    up: u64,
+    #[serde(deserialize_with = "bandwidth")]
     down: u64,
     #[serde(rename = "udp")]
     _udp: bool,
@@ -74,10 +76,7 @@ struct Upstream {
 
 enum Tls {
     Standard(quinn::ClientConfig),
-    Ech {
-        client: Box<tls::EchClient>,
-        transport: Arc<TransportConfig>,
-    },
+    Ech(Box<tls::EchClient>),
 }
 
 impl Hysteria2 {
@@ -119,27 +118,18 @@ impl Hysteria2 {
                 &options.alpn
             }),
         };
-        let mut transport = TransportConfig::default();
-        transport
-            .stream_receive_window((8 * 1024 * 1024u32).into())
-            .receive_window((20 * 1024 * 1024u32).into())
-            .keep_alive_interval(Some(Duration::from_secs(10)))
-            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        let transport = Arc::new(transport);
         let tls = match options.ech_opts.parse(&server_name)? {
-            Some(source) => Tls::Ech {
-                client: Box::new(tls::EchClient::new(
-                    &server_name,
-                    directory,
-                    tls_options,
-                    source,
-                )?),
-                transport,
-            },
-            None => Tls::Standard(quic_config(
-                tls::client_config(directory, tls_options, &[&TLS13])?,
-                transport,
-            )?),
+            Some(source) => Tls::Ech(Box::new(tls::EchClient::new(
+                &server_name,
+                directory,
+                tls_options,
+                source,
+            )?)),
+            None => Tls::Standard(quic_config(tls::client_config(
+                directory,
+                tls_options,
+                &[&TLS13],
+            )?)?),
         };
         Ok(Self {
             name: options.name,
@@ -152,7 +142,7 @@ impl Hysteria2 {
                 },
                 password,
                 server_name,
-                dialer: Dialer::new(options.udp_mtu, obfuscation, options.down),
+                dialer: Dialer::new(options.udp_mtu, obfuscation, options.up, options.down),
                 tls,
                 hopping,
             }),
@@ -251,22 +241,14 @@ impl Tls {
     ) -> io::Result<quinn::ClientConfig> {
         match self {
             Self::Standard(config) => Ok(config.clone()),
-            Self::Ech { client, transport } => quic_config(
-                client.config(config, resolver).await?,
-                Arc::clone(transport),
-            ),
+            Self::Ech(client) => quic_config(client.config(config, resolver).await?),
         }
     }
 }
 
-fn quic_config(
-    tls: ClientConfig,
-    transport: Arc<TransportConfig>,
-) -> io::Result<quinn::ClientConfig> {
+fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
     let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
-    let mut config = quinn::ClientConfig::new(Arc::new(tls));
-    config.transport_config(transport);
-    Ok(config)
+    Ok(quinn::ClientConfig::new(Arc::new(tls)))
 }
 
 fn range_argument<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {

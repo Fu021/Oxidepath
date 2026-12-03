@@ -41,6 +41,7 @@ from hysteria2_cases import exercise_hysteria2
 from hysteria2_handshake_cases import exercise_hysteria2_handshake
 from hysteria2_hop_cases import exercise_hysteria2_hop
 from hysteria2_obfs_cases import exercise_hysteria2_obfs
+from hysteria2_upload_cases import exercise_hysteria2_upload
 from inbound_cases import exercise_inbound, exercise_socks4
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
@@ -621,6 +622,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_handshake(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_hysteria2_upload(
+        binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_hysteria2_obfs(
         binary, reference, running_service, socks_address, check_config,
