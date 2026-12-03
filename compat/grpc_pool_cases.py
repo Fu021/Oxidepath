@@ -23,12 +23,16 @@ from vless_cases import UUID
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 SNI = "grpc-pool.test"
 GOAWAY_PING = b"goaway!!"
+TAP_SOURCE = ("127.0.0.2", 0)
+CLIENT_SOURCE = ("127.0.0.3", 0)
 
 
 class Http2Tap(BaseRequestHandler):
     def handle(self):
         try:
-            with socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT) as upstream:
+            with socket.create_connection(
+                (LOOPBACK, self.server.upstream), TIMEOUT, source_address=TAP_SOURCE,
+            ) as upstream:
                 self.server.requests.put(self.request)
                 if self.server.fail_first and self.server.requests.qsize() == 1:
                     return
@@ -91,7 +95,10 @@ class Http2Tap(BaseRequestHandler):
 @contextmanager
 def flow(proxy, origin):
     target = f"{LOOPBACK}:{origin}"
-    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as response:
+    with (
+        socket.create_connection((LOOPBACK, proxy), TIMEOUT, source_address=CLIENT_SOURCE) as client,
+        client.makefile("rb") as response,
+    ):
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\ncheck".encode())
         assert response.readline().split()[1:2] == [b"200"]
         while response.readline() not in (b"\r\n", b""):
@@ -226,8 +233,12 @@ def exercise_grpc_pool(binary, reference, running_service, socks_address):
                         ExitStack() as flows,
                     ):
                         counts = []
-                        for _ in range(6):
-                            flows.enter_context(flow(proxy, origin))
+                        for index in range(6):
+                            try:
+                                flows.enter_context(flow(proxy, origin))
+                            except (AssertionError, OSError) as error:
+                                error.add_note(f"gRPC {label} {option}, stream {index + 1}")
+                                raise
                             counts.append(tap.requests.qsize())
                         results[f"grpc-pool-{label}-{option}"] = counts
                         if option == "default":
