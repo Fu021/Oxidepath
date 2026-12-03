@@ -15,7 +15,7 @@ def analyze(directory):
     workloads, audit = load_batch(directory, ())
     result = {}
     for filename, replicas in sorted(workloads.items()):
-        if not filename.startswith(("anytls-tcp-", "anytls-tail-")):
+        if not filename.startswith(("anytls-tcp-", "anytls-tail-")) or filename.endswith("-controls"):
             continue
         groups = defaultdict(lambda: defaultdict(list))
         for runner, report, _, compared, _, _ in replicas:
@@ -40,6 +40,8 @@ def analyze(directory):
                 metrics = {
                     "connect_ms": lambda echo: echo["connect_ms"],
                     "first_echo_ms": lambda echo: echo["samples_ms"][0],
+                    "through_third_echo_ms": lambda echo: echo["connect_ms"] + sum(echo["samples_ms"][:3]),
+                    "through_twelfth_echo_ms": lambda echo: echo["connect_ms"] + sum(echo["samples_ms"][:12]),
                     "echo_p99_ms": lambda echo: echo["rtt_ms"]["p99"],
                     "echo_after_first_12_p99_ms": lambda echo: percentiles(echo["samples_ms"][12:])["p99"],
                 }

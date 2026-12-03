@@ -328,6 +328,10 @@ jobs:
           if [[ "$PROFILE" == anytls-buffer ]]; then
             stream_counts=(4 64)
           fi
+          controls=()
+          if [[ "$PROFILE" == anytls-tail ]]; then
+            controls=(--anytls-tail-controls)
+          fi
           shared=(
             --baseline "$RUNNER_TEMP/oxidepath-main-bin"
             --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath"
@@ -336,11 +340,11 @@ jobs:
           )
           for streams in "${stream_counts[@]}"; do
             python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
-              "${shared[@]}" --tcp-streams "$streams" \
+              "${shared[@]}" "${controls[@]}" --tcp-streams "$streams" \
               > "$RUNNER_TEMP/anytls-results/anytls-tcp-$streams.json" || status=$?
           done
           if [[ "$PROFILE" == anytls-tail ]]; then
-            for delay in 0 25; do
+            for delay in 0 25 100; do
               python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
                 "${shared[@]}" --tcp-streams 64 --anytls-echo-probe-delay-ms "$delay" \
                 > "$RUNNER_TEMP/anytls-results/anytls-tail-64-$delay-ms.json" || status=$?

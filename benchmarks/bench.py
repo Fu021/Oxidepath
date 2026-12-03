@@ -263,6 +263,29 @@ def tcp_latency(proxy, target, requests, tls=None, *, host=LOOPBACK, record_samp
     return result
 
 
+def anytls_tail_controls(proxy, target, host, upstream_port):
+    controls = {}
+    before, observed = upstream_sockets(upstream_port)
+    for phase in ("cold", "reuse"):
+        echo = tcp_latency(proxy, target, TCP_LATENCY_REQUESTS, host=host, record_samples=True)
+        after, current = upstream_sockets(upstream_port)
+        new = current - observed
+        if phase == "cold":
+            verified = not before and len(new) == 1 and after == new
+            cold_session = after
+        else:
+            verified = len(before) == 1 and cold_session == before == after and not new
+        controls[phase] = echo | {
+            "established_before": len(before), "established_after": len(after),
+            "retained": len(before & after), "new_observed": len(new),
+            "verified": verified and echo["completed"] == echo["requested"],
+        }
+        if phase == "cold":
+            time.sleep(0.05)
+            before, observed = upstream_sockets(upstream_port)
+    return controls
+
+
 def tcp_transfers(proxy, target, payload_size, requests, inbound="socks5"):
     chunk = BLOCK[:min(payload_size, len(BLOCK))]
     received = bytearray(len(chunk))
@@ -720,7 +743,14 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             result["load"] = measure(
                 process, lambda: tcp_connections(proxy, target, seconds, workers, tls, host), upstream,
             )
-        return result
+    if args.anytls_tail_controls:
+        try:
+            with running_process(binary, config, proxy, environment=environment):
+                time.sleep(args.warmup)
+                result["echo_controls"] = anytls_tail_controls(proxy, target, host, upstream_port)
+        except (OSError, RuntimeError) as error:
+            result["echo_control_error"] = str(error)
+    return result
 
 
 def binary_info(path, temporary):
@@ -786,6 +816,13 @@ def summarize(runs):
                 metrics["echo_connect_ms"] = echo["connect_ms"]
                 if len(echo["samples_ms"]) >= 3:
                     metrics["echo_third_reply_ms"] = echo["connect_ms"] + sum(echo["samples_ms"][:3])
+                if len(echo["samples_ms"]) > 12:
+                    metrics["echo_twelfth_reply_ms"] = echo["connect_ms"] + sum(echo["samples_ms"][:12])
+                    metrics["echo_after_first_12_p99_ms"] = percentiles(echo["samples_ms"][12:])["p99"]
+            for phase, control in run.get("echo_controls", {}).items():
+                if control["verified"]:
+                    metrics[f"echo_{phase}_connect_ms"] = control["connect_ms"]
+                    metrics[f"echo_{phase}_third_reply_ms"] = control["connect_ms"] + sum(control["samples_ms"][:3])
         elif run["workload"] in DNS_SETTINGS:
             metrics |= {name: load[name] for name in ("errors", "timeouts", "upstream_queries")}
         elif "failed_connections" in load:
@@ -911,6 +948,8 @@ def main():
     parser.add_argument("--anytls-seconds", type=float, default=4)
     parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
+    parser.add_argument("--anytls-tail-controls", action="store_true",
+                        help="measure fresh and reused AnyTLS short echoes on an isolated idle proxy")
     parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
@@ -930,6 +969,8 @@ def main():
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
     ):
         parser.error("--anytls-echo-probe-delay-ms requires a nonnegative delay and an explicit AnyTLS TCP workload")
+    if args.anytls_tail_controls and (args.suite != "anytls" or args.scenario != ["anytls-tcp"]):
+        parser.error("--anytls-tail-controls requires --suite anytls --scenario anytls-tcp")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -1005,6 +1046,7 @@ def main():
                 "memory_sample_seconds": SAMPLE_INTERVAL, "udp_drain_seconds": UDP_DRAIN_SECONDS,
                 "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
                 "anytls_echo_probe_delay_ms": args.anytls_echo_probe_delay_ms,
+                "anytls_tail_controls": args.anytls_tail_controls,
                 "udp_origin_process": args.udp_origin_process,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,

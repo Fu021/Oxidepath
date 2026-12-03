@@ -61,6 +61,14 @@ ANYTLS_ECHO = (
     ("下载后短流建连", "echo_connect_ms", "毫秒", 1, False),
     ("建连加前三次回显", "echo_third_reply_ms", "毫秒", 1, False),
 )
+ANYTLS_CONTROLS = (
+    ("空闲时新建会话与建连", "echo_cold_connect_ms", "毫秒", 1, False),
+    ("空闲时复用会话与建连", "echo_reuse_connect_ms", "毫秒", 1, False),
+    ("新建会话至第三次回显", "echo_cold_third_reply_ms", "毫秒", 1, False),
+    ("复用会话至第三次回显", "echo_reuse_third_reply_ms", "毫秒", 1, False),
+    ("负载后建连至第十二次回显", "echo_twelfth_reply_ms", "毫秒", 1, False),
+    ("负载后去掉前十二次的回显 P99", "echo_after_first_12_p99_ms", "毫秒", 1, False),
+)
 ECHO = (("回显吞吐", "goodput_mbps", "Mbit/s", 1, True), TCP[2], TCP[4], TCP[5])
 UDP = (
     ("实际发包率", "offered_mbps", "包/秒", None, True),
@@ -201,11 +209,31 @@ def load_batch(directory, expected):
                     for run in report["runs"] if "failed_warmup" in run
                 ], **identity,
             }
+            control_rounds = []
+            if report["parameters"].get("anytls_tail_controls"):
+                unverified = []
+                for run in report["runs"]:
+                    controls = run.get("echo_controls", {})
+                    if not all(controls.get(phase, {}).get("verified") for phase in ("cold", "reuse")):
+                        unverified.append({
+                            "round": run["round"], "binary": run["binary"],
+                            "error": run.get("echo_control_error"), "controls": controls,
+                        })
+                bad_rounds = {issue["round"] for issue in unverified}
+                control_rounds = [number for number in paired if number not in bad_rounds]
+                checks[filename]["echo_control_rounds"] = control_rounds
+                checks[filename]["unverified_echo_controls"] = unverified
             if not all(identity.values()) or not paired:
                 continue
             paired_summary = summarize(cells[number][name] for number in paired for name in compared)
             checks[filename]["paired_summary"] = paired_summary
             workloads[filename].append((runner.name, report, paired_summary, compared, len(paired), build))
+            if control_rounds:
+                summary = summarize(cells[number][name] for number in control_rounds for name in compared)
+                checks[filename]["echo_control_summary"] = summary
+                workloads[f"{filename}-controls"].append(
+                    (runner.name, report, summary, compared, len(control_rounds), build)
+                )
     if not audit:
         raise ValueError(f"{directory}: no runner results")
     return workloads, audit
@@ -250,6 +278,9 @@ def draw(directory, filename, batch, font):
     probe_delay = first["parameters"].get("anytls_echo_probe_delay_ms")
     if probe_delay is not None:
         title += f" · 套接字探针 {probe_delay} 毫秒档"
+    if filename.endswith("-controls"):
+        title = f"AnyTLS 短回显 · {stream_count} 流后的尾延迟与空闲会话对照"
+        panels = ANYTLS_CONTROLS
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)
@@ -295,6 +326,8 @@ def draw(directory, filename, batch, font):
         note += " 锁定版 meow-rs 缺少 TUIC 客户端。"
     if probe_delay is not None:
         note += " 回显前采样套接字，实际等待见原始数据。"
+    if filename.endswith("-controls"):
+        note += " 空闲会话使用独立代理。"
     figure.text(0.06, 0.018, note,
                 fontproperties=font, fontsize=9, color="#536175")
     figure.savefig(directory / f"{filename}.png", dpi=144)
