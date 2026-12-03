@@ -67,24 +67,22 @@ def exercise_v2ray_ech(binary, reference, running_service, check_config, socks_a
             if protocol == "vless":
                 transports += (("vision", "tcp", {}, {"flow": FLOW}),)
             for name, network, server_options, client_options in transports:
-                upstream, proxy = available_ports(2, udp=True)
                 prefix = f"{protocol}-ech-{name}"
                 node = {
-                    "name": "Relay", "type": protocol, "server": LOOPBACK, "port": upstream,
+                    "name": "Relay", "type": protocol, "server": LOOPBACK,
                     "uuid": UUID, "network": network, "tls": True, "servername": PRIVATE_NAME,
                     "udp": True, "ech-opts": inline,
                 } | extras | client_options
-                client = {
-                    "mixed-port": proxy, "proxies": [node],
-                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
-                }
+                rules = [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]
                 with socket.create_server((LOOPBACK, 0)) as wire:
                     wire.settimeout(TIMEOUT)
+                    wire_proxy, = available_ports(1, udp=True)
                     wire_node = node | {"port": wire.getsockname()[1]}
-                    with running_service(binary, json.dumps(client | {"proxies": [wire_node]}), proxy):
-                        wait_for_stream(proxy, ready)
+                    wire_client = {"mixed-port": wire_proxy, "proxies": [wire_node], "rules": rules}
+                    with running_service(binary, json.dumps(wire_client), wire_proxy):
+                        wait_for_stream(wire_proxy, ready)
                         hello = request_hello(
-                            wire, proxy, socks_address, ordered=False, ech_id=config_id,
+                            wire, wire_proxy, socks_address, ordered=False, ech_id=config_id,
                         )
                         results[f"{prefix}-outer"] = {
                             "cover-sni": hello["sni"] == COVER_NAME,
@@ -92,6 +90,9 @@ def exercise_v2ray_ech(binary, reference, running_service, check_config, socks_a
                         }
                 if network in ("http", "h2"):
                     continue
+                upstream, proxy = available_ports(2, udp=True)
+                node["port"] = upstream
+                client = {"mixed-port": proxy, "proxies": [node], "rules": rules}
                 user = {"username": "fixture", "uuid": UUID}
                 if name == "vision":
                     user["flow"] = FLOW
