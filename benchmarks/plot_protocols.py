@@ -62,8 +62,8 @@ ANYTLS_ECHO = (
     ("建连加前三次回显", "echo_third_reply_ms", "毫秒", 1, False),
 )
 ANYTLS_CONTROLS = (
-    ("空闲时新建会话与建连", "echo_cold_connect_ms", "毫秒", 1, False),
-    ("空闲时复用会话与建连", "echo_reuse_connect_ms", "毫秒", 1, False),
+    ("新建会话档 SOCKS5 建连", "echo_cold_connect_ms", "毫秒", 1, False),
+    ("复用会话档 SOCKS5 建连", "echo_reuse_connect_ms", "毫秒", 1, False),
     ("新建会话至第三次回显", "echo_cold_third_reply_ms", "毫秒", 1, False),
     ("复用会话至第三次回显", "echo_reuse_third_reply_ms", "毫秒", 1, False),
     ("负载后建连至第十二次回显", "echo_twelfth_reply_ms", "毫秒", 1, False),

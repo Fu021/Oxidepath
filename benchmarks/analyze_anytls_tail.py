@@ -18,13 +18,17 @@ def analyze(directory):
         if not filename.startswith(("anytls-tcp-", "anytls-tail-")) or filename.endswith("-controls"):
             continue
         groups = defaultdict(lambda: defaultdict(list))
+        controls = defaultdict(lambda: defaultdict(list))
         for runner, report, _, compared, _, _ in replicas:
-            paired = set(audit[runner]["workloads"][filename]["paired_rounds"])
+            checks = audit[runner]["workloads"][filename]
+            paired = set(checks["paired_rounds"])
+            control_rounds = set(checks.get("echo_control_rounds", ()))
+            architecture = report["environment"]["architecture"]
             for run in report["runs"]:
                 if run["round"] in paired and run["binary"] in compared:
-                    groups[report["environment"]["architecture"]][run["binary"]].append(
-                        (runner, run["latency"])
-                    )
+                    groups[architecture][run["binary"]].append((runner, run["latency"]))
+                    if run["round"] in control_rounds:
+                        controls[architecture, run["binary"]][runner].append(run["echo_controls"])
         result[filename] = {}
         for architecture in ARCHITECTURES:
             if architecture not in groups:
@@ -70,6 +74,20 @@ def analyze(directory):
                         "no_retained_or_new_endpoint_observed"
                         for _, echo in observations
                     ))
+                idle = controls.get((architecture, binary))
+                if idle:
+                    summary["idle_controls"] = {
+                        phase: {
+                            name: median(median(extract(sample[phase]) for sample in samples)
+                                         for samples in idle.values())
+                            for name, extract in metrics.items() if name in {
+                                "connect_ms", "first_echo_ms", "through_third_echo_ms", "through_twelfth_echo_ms",
+                            }
+                        }
+                        for phase in ("cold", "reuse")
+                    }
+                    summary["idle_control_samples"] = sum(map(len, idle.values()))
+                    summary["idle_control_runners"] = len(idle)
                 result[filename][architecture][binary] = summary
     return result
 
