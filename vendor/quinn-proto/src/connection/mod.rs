@@ -616,7 +616,8 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
+                    let window = self.path.congestion.window();
+                    if self.path.in_flight.bytes + bytes_to_send >= window {
                         space_idx += 1;
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -626,14 +627,21 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let mtu = self.path.current_mtu();
+                    let delay = match self.path.congestion.pacing_rate() {
+                        Some(rate) => self
+                            .path
+                            .pacing
+                            .delay_at_rate(bytes_to_send, mtu, rate, now),
+                        None => self.path.pacing.delay(
+                            self.path.rtt.get(),
+                            bytes_to_send,
+                            mtu,
+                            window,
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = delay {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -696,6 +704,9 @@ impl Connection {
                         // Clip the unused capacity out of the buffer so future packets don't
                         // overrun
                         buf_capacity = buf.len();
+                        if segment_size < MIN_PACKET_SPACE + tag_len {
+                            break;
+                        }
 
                         // Check whether the data we planned to send will fit in the reduced segment
                         // size. If not, bail out and leave it for the next GSO batch so we don't

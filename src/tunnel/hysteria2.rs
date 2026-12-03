@@ -19,7 +19,7 @@ use std::{
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
-    TransportConfig, VarInt,
+    TransportConfig, VarInt, congestion::BbrProfile,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -84,6 +84,7 @@ pub(crate) struct Dialer {
     upload: u64,
     download: u64,
     congestion_window: i64,
+    bbr_profile: BbrProfile,
     windows: ReceiveWindows,
 }
 
@@ -252,6 +253,7 @@ impl Dialer {
         upload: u64,
         download: u64,
         congestion_window: i64,
+        bbr_profile: BbrProfile,
         windows: ReceiveWindows,
     ) -> Self {
         Self {
@@ -264,6 +266,7 @@ impl Dialer {
             upload,
             download,
             congestion_window,
+            bbr_profile,
             windows,
         }
     }
@@ -296,7 +299,10 @@ impl Dialer {
         password: &HeaderValue,
         hopping: Option<PortHopping>,
     ) -> io::Result<Session> {
-        let bandwidth = Arc::new(brutal::Bandwidth::new(self.congestion_window));
+        let bandwidth = Arc::new(brutal::Bandwidth::new(
+            self.congestion_window,
+            self.bbr_profile,
+        ));
         let mut config = config.clone();
         let mut transport = TransportConfig::default();
         transport

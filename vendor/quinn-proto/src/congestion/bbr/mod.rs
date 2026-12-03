@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::fmt::Debug;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rand::{RngExt, SeedableRng};
@@ -33,11 +34,9 @@ pub struct Bbr {
     recovery_state: RecoveryState,
     recovery_window: u64,
     is_at_full_bandwidth: bool,
+    tuning: BbrTuning,
     pacing_gain: f32,
-    high_gain: f32,
-    drain_gain: f32,
     cwnd_gain: f32,
-    high_cwnd_gain: f32,
     last_cycle_start: Option<Instant>,
     current_cycle_offset: u8,
     init_cwnd: u64,
@@ -64,6 +63,9 @@ impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
+        let tuning = config
+            .profile
+            .map_or_else(BbrTuning::default, BbrProfile::tuning);
         Self {
             config,
             current_mtu: current_mtu as u64,
@@ -74,11 +76,9 @@ impl Bbr {
             recovery_state: RecoveryState::NotInRecovery,
             recovery_window: 0,
             is_at_full_bandwidth: false,
-            pacing_gain: K_DEFAULT_HIGH_GAIN,
-            high_gain: K_DEFAULT_HIGH_GAIN,
-            drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
-            cwnd_gain: K_DEFAULT_HIGH_GAIN,
-            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
+            tuning,
+            pacing_gain: tuning.startup_gain,
+            cwnd_gain: tuning.startup_cwnd_gain,
             last_cycle_start: None,
             current_cycle_offset: 0,
             init_cwnd: initial_window,
@@ -104,13 +104,13 @@ impl Bbr {
 
     fn enter_startup_mode(&mut self) {
         self.mode = Mode::Startup;
-        self.pacing_gain = self.high_gain;
-        self.cwnd_gain = self.high_cwnd_gain;
+        self.pacing_gain = self.tuning.startup_gain;
+        self.cwnd_gain = self.tuning.startup_cwnd_gain;
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
         self.mode = Mode::ProbeBw;
-        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
+        self.cwnd_gain = self.tuning.probe_cwnd_gain;
         self.last_cycle_start = Some(now);
         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
         // excluded because in that case increased gain and decreased gain would not
@@ -188,7 +188,7 @@ impl Bbr {
             self.last_cycle_start = Some(now);
             // Stay in low gain mode until the target BDP is hit.  Low gain mode
             // will be exited immediately when the target BDP is achieved.
-            if DRAIN_TO_TARGET
+            if self.tuning.drain_to_target
                 && self.pacing_gain < 1.0
                 && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
                 && in_flight > self.get_target_cwnd(1.0)
@@ -202,8 +202,8 @@ impl Bbr {
     fn maybe_exit_startup_or_drain(&mut self, now: Instant, in_flight: u64) {
         if self.mode == Mode::Startup && self.is_at_full_bandwidth {
             self.mode = Mode::Drain;
-            self.pacing_gain = self.drain_gain;
-            self.cwnd_gain = self.high_cwnd_gain;
+            self.pacing_gain = 1.0 / self.tuning.startup_gain;
+            self.cwnd_gain = self.tuning.startup_cwnd_gain;
         }
         if self.mode == Mode::Drain && in_flight <= self.get_target_cwnd(1.0) {
             self.enter_probe_bandwidth_mode(now);
@@ -314,7 +314,7 @@ impl Bbr {
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
             target_window += self.ack_aggregation.max_ack_height.get();
-        } else {
+        } else if self.tuning.startup_ack_aggregation {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
             target_window += excess_acked;
@@ -324,10 +324,17 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
-            // If the connection is not yet out of startup phase, do not decrease
-            // the window.
-            self.cwnd += bytes_acked;
+        } else {
+            let below_target = if self.config.profile.is_some() {
+                self.cwnd < target_window
+            } else {
+                self.cwnd_gain < target_window as f32
+            };
+            if below_target || self.acked_bytes < self.init_cwnd {
+                // If the connection is not yet out of startup phase, do not decrease
+                // the window.
+                self.cwnd += bytes_acked;
+            }
         }
 
         // Enforce the limits on the congestion window.
@@ -383,7 +390,7 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
+        if self.round_wo_bw_gain >= self.tuning.startup_rounds
             || (self.recovery_state.in_recovery())
         {
             self.is_at_full_bandwidth = true;
@@ -408,7 +415,14 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        let configured = self.config.profile.is_some();
+        if configured {
+            self.probe_rtt_last_started_at.get_or_insert(now);
+        }
+        if (configured && self.min_rtt.is_zero())
+            || self.is_min_rtt_expired(now, app_limited)
+            || self.min_rtt > rtt.min()
+        {
             self.min_rtt = rtt.min();
         }
     }
@@ -499,6 +513,11 @@ impl Controller for Bbr {
         }
     }
 
+    fn pacing_rate(&self) -> Option<NonZeroU64> {
+        self.config.profile?;
+        NonZeroU64::new(self.pacing_rate).map(|rate| rate.max(K_MIN_PACING_RATE))
+    }
+
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(self.clone())
     }
@@ -516,6 +535,7 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    profile: Option<BbrProfile>,
 }
 
 impl BbrConfig {
@@ -526,12 +546,85 @@ impl BbrConfig {
         self.initial_window = value;
         self
     }
+
+    /// Select sender tuning and enable pacing from the BBR bandwidth estimate.
+    pub fn profile(&mut self, profile: BbrProfile) -> &mut Self {
+        self.profile = Some(profile);
+        self
+    }
 }
 
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            profile: None,
+        }
+    }
+}
+
+/// Startup and probing settings for a configured BBR sender.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum BbrProfile {
+    /// Standard startup and probing.
+    #[default]
+    Standard,
+    /// Lower gains with an earlier transition out of startup.
+    Conservative,
+    /// Higher gains with a longer startup.
+    Aggressive,
+}
+
+impl BbrProfile {
+    fn tuning(self) -> BbrTuning {
+        match self {
+            Self::Standard => BbrTuning {
+                startup_gain: K_DEFAULT_HIGH_GAIN,
+                startup_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
+                probe_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
+                startup_rounds: 3,
+                drain_to_target: false,
+                startup_ack_aggregation: false,
+            },
+            Self::Conservative => BbrTuning {
+                startup_gain: 2.25,
+                startup_cwnd_gain: 1.75,
+                probe_cwnd_gain: 1.75,
+                startup_rounds: 2,
+                drain_to_target: true,
+                startup_ack_aggregation: false,
+            },
+            Self::Aggressive => BbrTuning {
+                startup_gain: 3.0,
+                startup_cwnd_gain: 2.25,
+                probe_cwnd_gain: 2.5,
+                startup_rounds: 4,
+                drain_to_target: false,
+                startup_ack_aggregation: true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BbrTuning {
+    startup_gain: f32,
+    startup_cwnd_gain: f32,
+    probe_cwnd_gain: f32,
+    startup_rounds: u64,
+    drain_to_target: bool,
+    startup_ack_aggregation: bool,
+}
+
+impl Default for BbrTuning {
+    fn default() -> Self {
+        Self {
+            startup_gain: K_DEFAULT_HIGH_GAIN,
+            startup_cwnd_gain: K_DEFAULT_HIGH_GAIN,
+            probe_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
+            startup_rounds: 3,
+            drain_to_target: true,
+            startup_ack_aggregation: true,
         }
     }
 }
@@ -642,10 +735,9 @@ const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
-const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
+const K_MIN_PACING_RATE: NonZeroU64 = NonZeroU64::new(64 * 1024).unwrap();
 
 // Do not allow initial congestion window to be greater than 200 packets.
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
-const DRAIN_TO_TARGET: bool = true;

@@ -3,13 +3,14 @@
 use crate::Instant;
 use crate::connection::RttEstimator;
 use std::any::Any;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig};
+pub use bbr::{Bbr, BbrConfig, BbrProfile};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
@@ -64,6 +65,11 @@ pub trait Controller: Send + Sync {
 
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
+
+    /// Optional sender pacing rate in bytes per second.
+    fn pacing_rate(&self) -> Option<NonZeroU64> {
+        None
+    }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {

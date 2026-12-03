@@ -7,7 +7,7 @@ use std::{
 };
 
 use hyper::header::HeaderValue;
-use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{congestion::BbrProfile, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
@@ -53,6 +53,8 @@ pub(crate) struct Hysteria2Options {
     down: u64,
     #[serde(deserialize_with = "congestion_window")]
     cwnd: i64,
+    #[serde(deserialize_with = "bbr_profile")]
+    bbr_profile: BbrProfile,
     #[serde(deserialize_with = "receive_window")]
     initial_stream_receive_window: u64,
     #[serde(deserialize_with = "receive_window")]
@@ -160,6 +162,7 @@ impl Hysteria2 {
                     options.up,
                     options.down,
                     options.cwnd,
+                    options.bbr_profile,
                     ReceiveWindows::new(
                         options.initial_stream_receive_window,
                         options.initial_connection_receive_window,
@@ -324,6 +327,14 @@ fn congestion_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<i64,
             .ok_or_else(|| Input::Error::custom("invalid Hysteria2 congestion window")),
         None => Ok(0),
     }
+}
+
+fn bbr_profile<'de, Input: Deserializer<'de>>(input: Input) -> Result<BbrProfile, Input::Error> {
+    Ok(match Option::<Scalar>::deserialize(input)? {
+        Some(Scalar::Text(value)) if value == "conservative" => BbrProfile::Conservative,
+        Some(Scalar::Text(value)) if value == "aggressive" => BbrProfile::Aggressive,
+        _ => BbrProfile::Standard,
+    })
 }
 
 fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {

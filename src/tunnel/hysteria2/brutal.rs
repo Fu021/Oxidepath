@@ -3,6 +3,7 @@ use std::{
     future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
+    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -14,7 +15,7 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, UdpPoller,
-    congestion::{BbrConfig, Controller, ControllerFactory},
+    congestion::{BbrConfig, BbrProfile, Controller, ControllerFactory},
     udp::{RecvMeta, Transmit},
 };
 use quinn_proto::RttEstimator;
@@ -41,7 +42,7 @@ pub(super) struct Bandwidth {
 }
 
 impl Bandwidth {
-    pub fn new(packets: i64) -> Self {
+    pub fn new(packets: i64, profile: BbrProfile) -> Self {
         let packets = if packets == 0 {
             DEFAULT_BBR_WINDOW_PACKETS
         } else {
@@ -51,7 +52,7 @@ impl Bandwidth {
             .saturating_mul(INITIAL_PACKET_SIZE)
             .min(MAX_BBR_WINDOW);
         let mut bbr = BbrConfig::default();
-        bbr.initial_window(bbr_window);
+        bbr.initial_window(bbr_window).profile(profile);
         Self {
             bbr: Arc::new(bbr),
             bbr_window,
@@ -236,6 +237,14 @@ impl Controller for Brutal {
             self.bbr_window(|bbr| bbr.initial_window())
         } else {
             INITIAL_WINDOW
+        }
+    }
+
+    fn pacing_rate(&self) -> Option<NonZeroU64> {
+        if self.authenticated && self.bandwidth.target() == 0 {
+            self.bbr.pacing_rate()
+        } else {
+            None
         }
     }
 

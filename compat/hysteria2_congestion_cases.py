@@ -81,6 +81,15 @@ def exercise_hysteria2_congestion(binary, reference, running_service, check_conf
         results[f"hysteria2-cwnd-config-{label}"] = check_config(
             binary, json.dumps({"proxies": [BASE | {"port": 443, "cwnd": value}]}),
         )
+    for label, value in (
+        ("null", None), ("standard", "standard"), ("conservative", "conservative"),
+        ("aggressive", "aggressive"), ("unknown", "unknown"), ("integer", 1),
+        ("float", 1.5), ("invalid-bool", True), ("invalid-list", ["standard"]),
+        ("invalid-map", {"name": "standard"}),
+    ):
+        results[f"hysteria2-bbr-profile-config-{label}"] = check_config(
+            binary, json.dumps({"proxies": [BASE | {"port": 443, "bbr-profile": value}]}),
+        )
 
     with tempfile.TemporaryDirectory() as temporary, stream_origin() as ready, stream_origin() as origin:
         directory = Path(temporary)
@@ -105,6 +114,10 @@ def exercise_hysteria2_congestion(binary, reference, running_service, check_conf
                 ("small", {"cwnd": 4}, 2_000, 20_000),
                 ("hex", {"cwnd": "0x20"}, 28_000, 64_000),
                 ("auto-large", {"cwnd": 64.75, "up": "1 Mbps"}, 66_000, 115_000),
+                ("profile-standard", {"bbr-profile": "standard"}, 28_000, 64_000),
+                ("profile-conservative", {"bbr-profile": "conservative"}, 28_000, 64_000),
+                ("profile-aggressive", {"bbr-profile": "aggressive"}, 28_000, 64_000),
+                ("profile-unknown", {"bbr-profile": " AGGRESSIVE "}, 28_000, 64_000),
             ):
                 with congestion_relay(upstream) as (port, hold, sizes):
                     proxy, = available_ports(1, udp=True)

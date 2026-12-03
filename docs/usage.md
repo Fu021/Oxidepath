@@ -296,7 +296,9 @@ rules:
 
 `handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接。省略或小于等于零时沿用调用方的期限。`up` 和 `down` 设置发送和接收带宽，例如 `up: "20 Mbps"` 和 `down: "50 Mbps"`，纯整数按 Mbps 解释。认证时客户端向服务端发送 `down`。客户端在 `up` 为正且上游允许固定带宽时，按本地 `up` 和服务端公布的非零接收上限中较小者发送。上游要求 `auto` 或 `up` 为零时使用 BBR。Realm 仍待支持。
 
-`cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。`bbr-profile` 仍待支持。
+`cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。
+
+`bbr-profile` 可选 `standard`、`conservative` 或 `aggressive`。省略、留空或传入未知值时使用 `standard`。BBR 模式下，档位调整启动和带宽探测的参数，包括发送节奏、窗口增益及启动阶段退出条件。Quinn 的带宽采样和丢包恢复与 mihomo 使用的实现存在差异，逐包行为仍待验证。
 
 `initial-stream-receive-window` 和 `initial-connection-receive-window` 以字节设置 QUIC 在握手中通告的初始流接收窗口和连接接收窗口。`max-stream-receive-window` 和 `max-connection-receive-window` 设置相应的自动增长上限。四项均可省略或设为零，以使用流窗口 8 MiB、连接窗口 20 MiB 的默认值。客户端按读取速度和 RTT 调整窗口。增长上限低于初始值时，相应窗口保持初始大小。
 

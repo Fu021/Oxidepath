@@ -16,7 +16,7 @@ Oxidepath is an experimental Rust proxy core targeting behavioral compatibility 
 | Proxy providers | Inline, local file and HTTP(S) YAML nodes, with proxy groups, name filters, caching, refresh and basic health checks |
 | Controller | Loopback REST/WebSocket, proxy group switching and selection persistence, delay tests, rule and connection statistics, rule toggles and config reload |
 
-Hysteria2 supports configurable initial sizes and growth limits for QUIC stream and connection receive windows. Other inbound and outbound proxy protocols, other subscription formats, TUN, transparent proxying, DoQ and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for verified cases.
+Hysteria2 supports BBR profiles and configurable initial sizes and growth limits for QUIC stream and connection receive windows. Other inbound and outbound proxy protocols, other subscription formats, TUN, transparent proxying, DoQ and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for verified cases.
 
 ## Install
 

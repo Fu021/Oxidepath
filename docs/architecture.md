@@ -67,7 +67,7 @@ Oxidepath/
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
 │   │   ├── hysteria2/
-│   │   │   ├── brutal.rs        Hysteria2 BBR 初始窗口、上行限速与丢包估算
+│   │   │   ├── brutal.rs        Hysteria2 BBR 档位、初始窗口、上行限速与丢包估算
 │   │   │   ├── hop.rs           QUIC 会话内的 UDP 目标端口跳跃
 │   │   │   └── obfs.rs          Salamander 编解码与 Gecko 分片重组
 │   │   ├── quic.rs              QUIC 拨号与 TCP 流适配
@@ -141,12 +141,12 @@ Oxidepath/
 │   ├── anytls_fingerprint_cases.py AnyTLS 浏览器握手和转发差分
 │   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
-│   ├── hysteria2_congestion_cases.py Hysteria2 初始拥塞窗口和转发差分
+│   ├── hysteria2_congestion_cases.py Hysteria2 BBR 配置、初始拥塞窗口和转发差分
 │   ├── hysteria2_handshake_cases.py Hysteria2 握手期限和接收带宽协商差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── hysteria2_upload_cases.py Hysteria2 上行限速、自动模式和 UDP 差分
-│   ├── hysteria2_window_cases.py Hysteria2 接收窗口握手通告、自动增长和转发差分
+│   ├── hysteria2_window_cases.py Hysteria2 接收窗口、自动增长及并发丢包差分
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分
 │   ├── reality_cases.py        Trojan、VMess 和 VLESS 的 Reality 差分
 │   ├── tuic_cases.py           TUIC v5 TCP 与两种 UDP 中继模式差分
@@ -173,7 +173,7 @@ Oxidepath/
 ├── examples/
 │   ├── xhttp_h3_fixture.rs      HTTP/3 到 HTTP/1.1 的回环差分夹具
 │   └── xhttp_h3_fixture/        QUIC 握手参数观测
-├── vendor/quinn-proto/          固定版 Quinn 协议库和接收窗口自动增长补丁
+├── vendor/quinn-proto/          固定版 Quinn 协议库与接收窗口、BBR 档位补丁
 ├── benchmarks/
 │   ├── bench.py                 同机 TCP、UDP、DNS 和资源占用对比
 │   ├── bench_dns.py             性能基准的回环 DNS 上游和查询客户端

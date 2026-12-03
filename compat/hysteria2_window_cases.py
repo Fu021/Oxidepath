@@ -1,11 +1,12 @@
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
 from select import select
 import tempfile
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 import time
 
 from controller_cases import LOOPBACK, TIMEOUT
@@ -97,6 +98,9 @@ def exercise_hysteria2_windows(binary, reference, fixture, running_service, chec
             results.update(exercise_window_growth(
                 binary, reference, running_service, server, upstream, server_ready, ready, download,
             ))
+            results["hysteria2-window-multistream-loss"] = exercise_window_loss(
+                binary, reference, running_service, server, upstream, server_ready, ready, download,
+            )
     return results
 
 
@@ -143,8 +147,40 @@ def exercise_window_growth(binary, reference, running_service, server, upstream,
     return results
 
 
+def exercise_window_loss(binary, reference, running_service, server, upstream, server_ready, ready, origin):
+    drop_packet = Event()
+    with (
+        running_service(reference, json.dumps(server), server_ready),
+        delayed_download(upstream, drop_packet=drop_packet) as relay,
+    ):
+        proxy, = available_ports(1, udp=True)
+        node = BASE | {
+            "port": relay, STREAM: 4096, CONNECTION: 6144,
+            MAX_STREAM: 12288, MAX_CONNECTION: 24576,
+        }
+        config = client_config(proxy, [node], ready)
+        with running_service(binary, json.dumps(config), proxy):
+            wait_for_stream(proxy, ready)
+            drop_packet.set()
+            started = Barrier(2)
+
+            def download():
+                with start_connect(proxy, f"{LOOPBACK}:{origin}") as client, client.makefile("rb") as response:
+                    status = response.readline().split()[1:2]
+                    while response.readline() not in (b"", b"\r\n"):
+                        pass
+                    started.wait(timeout=TIMEOUT)
+                    return status == [b"200"] and response.read(len(PAYLOAD) + 5) == PAYLOAD + b"probe"
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first = workers.submit(download)
+                second = workers.submit(download)
+                forwarded = [first.result(), second.result()]
+    return {"dropped-packet": not drop_packet.is_set(), "forwarded": forwarded}
+
+
 @contextmanager
-def delayed_download(upstream):
+def delayed_download(upstream, *, drop_packet=None):
     with udp_socket() as incoming, udp_socket() as outgoing:
         stopped = Event()
 
@@ -164,6 +200,9 @@ def delayed_download(upstream):
                         peer = sender
                         outgoing.sendto(packet, (LOOPBACK, upstream))
                     elif peer is not None:
+                        if drop_packet is not None and drop_packet.is_set() and len(packet) >= 1000:
+                            drop_packet.clear()
+                            continue
                         pending.append((time.monotonic() + RELAY_DELAY, packet, peer))
 
         worker = Thread(target=forward, daemon=True)

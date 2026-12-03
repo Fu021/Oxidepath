@@ -1,5 +1,7 @@
 //! Pacing of packet transmissions.
 
+use std::num::NonZeroU64;
+
 use crate::{Duration, Instant};
 
 use tracing::warn;
@@ -15,6 +17,7 @@ use tracing::warn;
 pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
+    last_rate: Option<NonZeroU64>,
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
@@ -27,6 +30,7 @@ impl Pacer {
         Self {
             capacity,
             last_window: window,
+            last_rate: None,
             last_mtu: mtu,
             tokens: capacity,
             prev: now,
@@ -58,7 +62,7 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        if window != self.last_window || mtu != self.last_mtu {
+        if self.last_rate.take().is_some() || window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
             // Clamp the tokens
@@ -110,6 +114,41 @@ impl Pacer {
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
+    }
+
+    pub(super) fn delay_at_rate(
+        &mut self,
+        bytes_to_send: u64,
+        mtu: u16,
+        rate: NonZeroU64,
+        now: Instant,
+    ) -> Option<Instant> {
+        let bytes_per_second = rate.get() as f64;
+        if self.last_rate != Some(rate) || mtu != self.last_mtu {
+            self.capacity = (bytes_per_second * 0.002) as u64;
+            self.capacity = self.capacity.clamp(
+                MIN_BURST_SIZE * u64::from(mtu),
+                MAX_BURST_SIZE * u64::from(mtu),
+            );
+            self.tokens = self.tokens.min(self.capacity);
+            self.last_rate = Some(rate);
+            self.last_mtu = mtu;
+        }
+        if self.tokens >= bytes_to_send {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.prev);
+        self.tokens = self
+            .tokens
+            .saturating_add((elapsed.as_secs_f64() * bytes_per_second) as u64)
+            .min(self.capacity);
+        self.prev = now;
+        if self.tokens >= bytes_to_send {
+            return None;
+        }
+        let missing = bytes_to_send.max(self.capacity) - self.tokens;
+        let wait = Duration::from_secs_f64(missing as f64 / bytes_per_second);
+        Some(now + wait.max(Duration::from_nanos(1)))
     }
 }
 
