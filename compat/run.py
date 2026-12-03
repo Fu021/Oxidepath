@@ -659,7 +659,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results.update(exercise_hysteria2_hop(
         binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_tuic(binary, reference, running_service, socks_address))
+    results.update(exercise_tuic(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tuic_uot(
         binary, reference, running_service, check_config, socks_address,
     ))

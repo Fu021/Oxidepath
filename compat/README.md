@@ -138,7 +138,7 @@ Hysteria2 端口跳跃用例验证 `ports` 列表和区间、`hop-interval` 配�
 
 QUIC ECH 用例使用固定版 Hysteria2 和 TUIC 服务端。Hysteria2 在内联配置和 DNS HTTPS 记录下验证 TCP 转发，在内联模式下验证 UDP，并检查错误密钥和畸形列表被拒绝。固定版 TUIC 解析 `ech-opts`，握手仍使用普通 TLS。差分覆盖该行为及非法 Base64 的配置拒绝。
 
-TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`native` 将出站分片载荷限制为 600 字节，`quic` 使用单向流传送完整数据报，两种模式均往返传输约 3 KB 的载荷。
+TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`native` 将出站分片载荷限制为 600 字节，`quic` 使用单向流传送完整数据报，两种模式均往返传输约 3 KB 的载荷。固定版会忽略节点中的 `udp` 字段。差分测试验证布尔或字符串值可加载，并验证 `udp: false` 时两种模式仍能转发 UDP。
 
 TUIC UDP over Stream 用例使用固定版服务端验证默认版本及显式 v1/v2、IPv6、空载荷、8 KiB 数据报、多个目标和客户端隔离，并比较版本配置及控制器标记。
 

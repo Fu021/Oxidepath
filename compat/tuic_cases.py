@@ -21,7 +21,7 @@ def rejects(proxy, host, port):
         return True
 
 
-def exercise_tuic(client, reference, running_service, socks_address):
+def exercise_tuic(client, reference, running_service, check_config, socks_address):
     results = {}
     with (
         tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
@@ -49,9 +49,13 @@ def exercise_tuic(client, reference, running_service, socks_address):
             "name": "Relay", "type": "tuic", "server": "tuic.test", "ip": LOOPBACK,
             "port": upstream, "uuid": UUID, "password": PASSWORD,
         }
+        for name, value in (("true", True), ("false", False), ("text", "false")):
+            results[f"tuic-v5-udp-option-{name}"] = check_config(
+                client, json.dumps({"proxies": [node | {"udp": value}]}),
+            )
         with running_service(reference, json.dumps(server_config), ready):
             for mode in ("native", "quic"):
-                relay = node | {"udp-relay-mode": mode, "max-udp-relay-packet-size": 600}
+                relay = node | {"udp": False, "udp-relay-mode": mode, "max-udp-relay-packet-size": 600}
                 config = {
                     "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
                     "secret": SECRET,

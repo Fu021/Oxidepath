@@ -7,7 +7,7 @@ use std::{
 };
 
 use quinn::{TransportConfig, congestion, crypto::rustls::QuicClientConfig};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
 use super::{HealthHistory, group::invalid, tls};
@@ -41,6 +41,8 @@ pub(crate) struct TuicOptions {
     fingerprint: String,
     certificate: String,
     private_key: String,
+    #[serde(rename = "udp")]
+    _udp: Option<IgnoredAny>,
     udp_relay_mode: String,
     max_udp_relay_packet_size: usize,
     congestion_controller: String,
