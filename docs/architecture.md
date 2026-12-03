@@ -119,6 +119,9 @@ Oxidepath/
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分
 │   ├── http_outbound_cases.py   HTTP CONNECT 出站和 TLS 差分
 │   ├── inbound_cases.py         入站认证、局域网绑定和热重载差分
+│   ├── linux_daily_cases.py     AnyTLS 节点重启、订阅刷新和 DNS 热重载差分
+│   ├── linux_live.py            Linux 安装包的实际节点探测
+│   ├── linux_soak.py            Linux 回环长测、恢复及资源采样
 │   ├── load_balance_cases.py    轮询、域名与用户绑定、故障恢复差分
 │   ├── logical_rule_cases.py    逻辑规则、嵌套子表和控制器差分
 │   ├── named_listener_cases.py  命名监听器、出站选择和热重载差分

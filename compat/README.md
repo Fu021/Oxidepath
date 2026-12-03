@@ -150,6 +150,22 @@ VMess 和 VLESS 的 HTTP 传输用例检查默认请求、自定义方法与请�
 
 原生 HTTP/2 用例使用回环中继验证明文和 TLS 的 TCP 转发，以及 VMess 的 UDP 转发。固定版 VLESS 在该中继上进行 UDP 转发时会在同一连接上分别建立两条流，完整 UDP 回程仍待单独差分。
 
+## Linux 日用验证
+
+用 `compat/linux_live.py` 在 Linux x86-64 或 ARM64 上验证已安装的内核与实际节点。需要 Python 3.11 和 curl。脚本使用临时配置和独立回环端口，只允许探测经指定节点转发。现有实例可继续运行。
+
+在仓库之外准备权限为 `0600` 的 JSON 文件，内容为配置中 `proxies` 下的单个节点对象，例如包含 `type`、`server`、`port`、`password`、`sni` 和 `udp` 的 AnyTLS 节点。用自己可访问的 HTTP、HTTPS 和 UDP DNS 端点替换以下示例地址。
+
+```sh
+python3 compat/linux_live.py --candidate "$HOME/.local/bin/oxidepath" \
+  --node-file "$HOME/.config/oxidepath/live-node.json" \
+  --https-url https://health.example/probe --http-url http://health.example/probe \
+  --dns-server 192.0.2.53 --dns-name probe.example \
+  --rounds 13 --interval 300
+```
+
+每轮通过 HTTP CONNECT 和 SOCKS5 TCP 各请求一次 HTTPS。提供 `--http-url` 时检查 HTTP 正向代理，提供 `--dns-server` 时核对 SOCKS5 UDP 中的 DNS 回包和 A 记录。自建 CA 可用 `--ca-file` 指定。JSONL 报告包含各路径的耗时、进程资源、架构和失败数，可直接分享。任一探测失败时，脚本跑完剩余轮次并以非零状态退出。回环恢复、订阅刷新和 DNS 热重载由固定版长测覆盖。
+
 ## Rust Anything 组件回放
 
 在仓库根目录运行以下命令。需要 Linux x86-64 或 AArch64、Python 3.11 以上、C 编译器，以及带 `rustfmt` 和 `clippy` 的 Rust `1.89.0` 工具链。

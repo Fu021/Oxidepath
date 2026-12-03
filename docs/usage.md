@@ -275,6 +275,8 @@ ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS
 
 客户端默认复用空闲会话。`idle-session-check-interval` 和 `idle-session-timeout` 以秒为单位，省略或小于等于 5 时均取 30 秒。`min-idle-session` 设置清理时保留的最少空闲会话数，`disable-reuse: true` 为每条代理流建立新会话。
 
+验证实际节点时，可用[独立节点探测](../compat/README.md#linux-日用验证)检查 HTTP、SOCKS5 和 UDP。
+
 ## 配置 Hysteria2 出站
 
 ```yaml

@@ -156,6 +156,12 @@ def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *
                     if time.monotonic() >= deadline:
                         raise
             time.sleep(0.02)
+
+    return decode_dns_reply(response, name, kind, identifier, edns=edns)
+
+
+def decode_dns_reply(response, name, kind, identifier, *, edns=False):
+    qtype = RECORD_TYPES[kind]
     reply_id, flags, question_count, answer_count, authority_count, additional_count = (
         struct.unpack_from("!6H", response)
     )
