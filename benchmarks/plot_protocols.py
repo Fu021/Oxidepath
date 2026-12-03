@@ -63,7 +63,7 @@ ANYTLS_ECHO = (
 )
 ANYTLS_CONNECT = (
     ("下载后本机 TCP 建连", "echo_tcp_connect_ms", "毫秒", 1, False),
-    ("下载后 SOCKS5 应答", "echo_proxy_setup_ms", "毫秒", 1, False),
+    ("下载后 SOCKS5 协商与应答", "echo_proxy_setup_ms", "毫秒", 1, False),
 )
 ANYTLS_CONTROLS = (
     ("新建会话档 SOCKS5 建连", "echo_cold_connect_ms", "毫秒", 1, False),
