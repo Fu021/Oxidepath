@@ -93,6 +93,8 @@ SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同�
 
 `anytls-echo-route` 测 64 流 AnyTLS 下载后的三条回显路径。前两档经过同一 SOCKS5 入站，下游分别走 AnyTLS 与 DIRECT。第三档由基准程序直接连接同一个独立回显进程。记录本机 TCP 建连及 SOCKS5 协商、应答两段耗时。四机复测中，候选走 DIRECT 时 TCP 建连需 **0.206 / 0.375 ms**，SOCKS5 协商与应答需 **11.52 / 23.79 ms**；基准程序直连至第三次回显需 **1.85 / 1.96 ms**。[三档分段对照](../benchmarks/results/actions-47016316864/) · [此前两档对照](../benchmarks/results/actions-47014351025/)
 
+AnyTLS 下游关闭后逐帧让出调度的试验已撤回。独立路由对照的 64 流后建连至第三次回显缩短 **21.6% / 25.4%**。另一批 64 流独立对照中，ARM64 同一指标变慢 **10.3%**，回显 P99 升高 **50.2%**。[独立路由对照](../benchmarks/results/actions-47017859968/) · [独立上传与下载](../benchmarks/results/actions-47017863731/) · [固定 main 对照](../benchmarks/results/actions-47017867412/)
+
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
 `anytls-first-echo` 跟踪同一进程连续三次新建会话，首次写入前的等待集中在第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于抖动熵初始化和采种。同步预热让空闲新建至第三次回显缩短约 **89% / 88%**，同时监听就绪延后 **23.31 / 32.06 ms**，64 流后即时回显在四台均变慢，已撤回。保留混合密钥份额，双架构各通过 1,810 项固定版差分和 Rust Anything 229/229。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [预热跟踪](../benchmarks/results/actions-47010270875/) · [监听时间](../benchmarks/results/actions-47011010925/) · [混合密钥兼容性](https://github.com/Fu021/Oxidepath/actions/runs/47008364823)
