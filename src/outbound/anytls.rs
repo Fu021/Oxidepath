@@ -120,7 +120,8 @@ impl AnyTls {
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<(DuplexStream, IpAddr)> {
+        direct_tcp: bool,
+    ) -> io::Result<(anytls::ClientStream, IpAddr)> {
         let mut destination = Vec::with_capacity(32);
         encode_socks_address(target, &mut destination)?;
         let connect = async {
@@ -132,7 +133,7 @@ impl AnyTls {
             ))
         };
         self.session
-            .open(destination, &self.password, connect)
+            .open(destination, &self.password, connect, direct_tcp)
             .await
     }
 
@@ -143,8 +144,10 @@ impl AnyTls {
         resolver: Option<&Resolver>,
     ) -> io::Result<AnyTlsAssociation> {
         let version = uot::Version::V2;
-        let (stream, _) = self.connect(&version.target(), config, resolver).await?;
-        Ok(uot::Association::new(stream, version, address))
+        let (stream, _) = self
+            .connect(&version.target(), config, resolver, false)
+            .await?;
+        Ok(uot::Association::new(stream.into_pipe(), version, address))
     }
 }
 

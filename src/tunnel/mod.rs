@@ -83,7 +83,7 @@ pub(crate) struct Route {
     pub dns_mode: &'static str,
 }
 
-type MultiplexedStream = Either<Box<tokio::io::DuplexStream>, Box<quic::Stream>>;
+type MultiplexedStream = Either<Box<anytls::ClientStream>, Box<quic::Stream>>;
 type FramedStream =
     Either<Box<VlessStream>, Either<Box<VmessStream>, Either<TrojanTransport, Box<snell::Stream>>>>;
 
@@ -122,7 +122,7 @@ pub(crate) async fn dial_policy(
             }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    let (stream, remote) = proxy.connect(target, config, resolver, true).await?;
                     Some((Either::Left(Box::new(stream)), remote))
                 }
                 Entry::Hysteria2(proxy) => {

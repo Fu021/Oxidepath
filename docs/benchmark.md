@@ -77,6 +77,8 @@ done
 
 `anytls-syscalls` 用 `strace` 对照四流和 64 流下载的上游 TLS 套接字读取、下游 SOCKS5 套接字写入，分别记录每 GiB 调用数、实际传输大小和 `EAGAIN` 次数。用 `python3 benchmarks/plot_anytls_syscalls.py benchmarks/results/actions-<运行号>` 生成图表和配对审计。跟踪会改变调用时序，吞吐和 CPU 比较仍使用未跟踪的 `anytls-buffer` 或 `anytls-stress`。
 
+`anytls-session` 测复用短流及每秒 1 千、1 万个 1,200 字节 UDP 数据报。短流仅比较四方均通过套接字复用检查的轮次。UDP 使用独立回显进程与实际发包率门槛。直写试验让普通 TCP 入站把客户端套接字交给 AnyTLS 会话，用 `anytls-buffer`、`anytls-stress` 和 `anytls-syscalls` 分别核对独立性能、固定 main 和套接字调用密度。
+
 AnyTLS 按不完整帧预留接收缓冲的试验已撤回。独立对照有 **96/96 个四方配对**，64 流吞吐低 **0.7% / 1.0%**，CPU/GiB 高 **0.6% / 0.9%**，x86-64 负载后建连至第三次回显慢 **28.6%**。[独立对照](../benchmarks/results/actions-47013235258/) · [固定 main 对照](../benchmarks/results/actions-47013238935/)
 
 `reality-diagnose` 为无 Vision 的内层 TLS 下载启用客户端和固定服务端调试日志。每台交错 16 轮，保留失败流、预热重试和日志偏移；用 `python3 benchmarks/plot_reality_diagnose.py benchmarks/results/actions-<运行号>` 审计并绘制断流数。调试日志会影响测量，该结果不用于比较性能。

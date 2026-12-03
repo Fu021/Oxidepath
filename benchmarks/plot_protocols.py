@@ -25,6 +25,8 @@ TITLES = {
     "reality-short": "内层 TLS 1.3 短连接",
     "anytls-tcp": "AnyTLS 持续下载",
     "anytls-upload": "AnyTLS 持续上传",
+    "anytls-reuse": "AnyTLS 复用短流",
+    "anytls-udp": "AnyTLS UDP 回显",
     "classic-tcp": "持续下载",
     "classic-upload": "持续上传",
     "classic-short": "短连接",
@@ -110,6 +112,7 @@ def valid(run):
         and (load.get("received_bytes", 1) > 0)
         and load.get("completed", 1) > 0
         and load.get("server_cpu_cores", 1) > 0
+        and load.get("reuse", {}).get("verified", True)
     )
 
 
@@ -176,11 +179,12 @@ def load_batch(directory, expected):
             core = [number for number, cell in sorted(cells.items()) if set(BINARIES) <= cell.keys()]
             full = [number for number in core if "meow" in cells[number]]
             unmatched_rate = {}
-            if filename.startswith("direct-udp-") or (
+            if filename.startswith(("direct-udp-", "anytls-udp-")) or (
                 build.get("profile") == "hysteria2-payload" and filename.startswith("hysteria2-udp-")
             ):
                 target_rate = int(filename.rsplit("-", 1)[1])
-                seconds = report["parameters"]["seconds"]
+                duration = "anytls_seconds" if filename.startswith("anytls-udp-") else "seconds"
+                seconds = report["parameters"][duration]
                 for number in full:
                     rates = {name: cells[number][name]["load"]["sent"] / seconds for name in NAMES}
                     if min(rates.values()) < 0.95 * target_rate or max(rates.values()) - min(rates.values()) > 0.02 * target_rate:
@@ -259,11 +263,13 @@ def draw(directory, filename, batch, font):
         flow = "Vision" if first["reality"]["flow"] else "无 Vision"
         title = f"VLESS Reality · {flow} · {title}"
     panels = TCP
-    if workload in {"udp", "hysteria2-udp", "classic-udp"}:
+    if workload in {"udp", "hysteria2-udp", "classic-udp", "anytls-udp"}:
         panels = UDP
         title += f" · {scenario.rsplit('-', 1)[1]} 包/秒档"
         if workload == "hysteria2-udp":
             title += f" · {first['parameters']['udp_payload']:,} 字节"
+    elif workload == "anytls-reuse":
+        panels = SHORT
     elif workload in {"vision-short", "reality-short", "classic-short"}:
         panels = SHORT
         title += f" · {first['parameters']['connection_workers']} 并发"

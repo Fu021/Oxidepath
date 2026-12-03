@@ -17,33 +17,37 @@ const VLESS_DOWNLOAD_BUFFER: usize = 32 * 1024;
 pub(crate) async fn relay(
     mut client: BufReader<TcpStream>,
     mut origin: TcpTunnel,
-    guard: &Guard,
+    guard: Guard,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Left(Left(origin)) = &origin {
-        return linux::relay(&client, origin, guard).await;
+        return linux::relay(&client, origin, &guard).await;
     }
     #[cfg(target_os = "linux")]
     if let Right(Right(Right(Left(Left(origin))))) = &mut origin {
         match origin.as_mut() {
-            Right(vision) => return linux::relay_vision(&mut client, vision, guard).await,
+            Right(vision) => return linux::relay_vision(&mut client, vision, &guard).await,
             Left(origin) => {
                 if let Some((reality, response)) = origin.reality_tcp() {
-                    return linux::relay_reality(&mut client, reality, response, guard).await;
+                    return linux::relay_reality(&mut client, reality, response, &guard).await;
                 }
             }
         }
     }
 
+    if let Right(Right(Right(Right(Left(origin))))) = origin {
+        return origin
+            .relay_tcp(client, guard, anytls_download_buffer())
+            .await;
+    }
     let download_buffer = match &origin {
-        Right(Right(Right(Right(Left(_))))) => Some(anytls_download_buffer()),
         Right(Right(Right(Right(Right(stream))))) => Some(stream.download_buffer),
         Right(Right(Right(Left(Left(_))))) => Some(VLESS_DOWNLOAD_BUFFER),
         _ => None,
     };
     let mut origin = Metered {
         stream: &mut origin,
-        guard,
+        guard: &guard,
     };
     if let Some(download_buffer) = download_buffer {
         copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, download_buffer).await?;
