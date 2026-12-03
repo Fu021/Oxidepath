@@ -109,6 +109,8 @@ Tokio I/O 事件轮询间隔从 61 调为 7 的试验已撤回。四机单项对
 
 复测各有 **16/16** 个等发包率 UDP 四方配对，两档丢包率中位数均为 0%。x86-64 10k 档 P99 在一台持平、一台升高，ARM64 两台均升高。两架构该档 P99 和 CPU 仍低于 mihomo。候选短流复用 **15/16** 轮通过检查，全部短流完成。[四机复测](../benchmarks/results/actions-47031952727/)
 
+**单缓冲写入试验。** `d43bb40` 用普通写入发送连续的 TCP 下载帧。64 流吞吐比 `f4913e3` 高 **1.4% / 1.7%**，系统态 CPU/GiB 低 **2.1% / 3.9%**。负载后建连至第三次回显在 x86-64 缩短 **62.2%**，ARM64 汇总增加 **71.0%**，且两台回显 P99 变化方向不同。另测 64 流核实尾延迟。[独立对照](../benchmarks/results/actions-47033598475/) · [固定 main 对照](../benchmarks/results/actions-47033597229/) · [调用诊断](../benchmarks/results/actions-47033596326/)
+
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
 `anytls-first-echo` 跟踪同一进程连续三次新建会话，首次写入前的等待集中在第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于抖动熵初始化和采种。同步预热让空闲新建至第三次回显缩短约 **89% / 88%**，同时监听就绪延后 **23.31 / 32.06 ms**，64 流后即时回显在四台均变慢，已撤回。保留混合密钥份额，双架构各通过 1,810 项固定版差分和 Rust Anything 229/229。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [预热跟踪](../benchmarks/results/actions-47010270875/) · [监听时间](../benchmarks/results/actions-47011010925/) · [混合密钥兼容性](https://github.com/Fu021/Oxidepath/actions/runs/47008364823)
