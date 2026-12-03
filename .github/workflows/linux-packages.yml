@@ -2,6 +2,15 @@ name: Linux Packages
 
 on:
   workflow_dispatch:
+    inputs:
+      soak-minutes:
+        description: Minutes of AnyTLS recovery and resource testing per architecture
+        type: choice
+        options:
+          - '0'
+          - '15'
+          - '60'
+        default: '0'
 
 permissions:
   contents: read
@@ -48,4 +57,34 @@ jobs:
           name: oxidepath-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/oxidepath-packages/
           if-no-files-found: error
+          retention-days: 30
+      - name: Run AnyTLS recovery and resource checks
+        if: inputs.soak-minutes != '0'
+        env:
+          SOAK_MINUTES: ${{ inputs.soak-minutes }}
+        run: |
+          set -o pipefail
+          docker run --rm \
+            -e SOAK_MINUTES \
+            --mount "type=bind,source=$RUNNER_TEMP/oxidepath-packages,target=/packages,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/compat,target=/compat,readonly" \
+            ubuntu:24.04 bash -eu -c '
+              apt-get -qq update >&2
+              apt-get -qq install -y --no-install-recommends ca-certificates openssl python3 >&2
+              runuser -u nobody -- bash -eu -s << "SOAK"
+          work=$(mktemp -d)
+          cp -R /compat "$work/compat"
+          mkdir "$work/package"
+          tar -xzf /packages/*.tar.gz -C "$work/package" --strip-components=1
+          python3 -B "$work/compat/linux_soak.py" --candidate "$work/package/oxidepath" \
+            --hold-seconds "$((SOAK_MINUTES * 5))"
+          SOAK
+            ' | tee "$RUNNER_TEMP/linux-soak.jsonl"
+      - name: Upload resource samples
+        if: always() && inputs.soak-minutes != '0'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: oxidepath-linux-soak-${{ matrix.arch }}
+          path: ${{ runner.temp }}/linux-soak.jsonl
+          if-no-files-found: ignore
           retention-days: 30

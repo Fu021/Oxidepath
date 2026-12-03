@@ -77,6 +77,7 @@ def subscription_node(port, name):
 
 def exercise_linux_daily(
     binary, reference, running_service, socks_address, socks_request, *, restarts=RESTARTS,
+    on_forwarding=None,
 ):
     with (
         tempfile.TemporaryDirectory() as temporary,
@@ -115,11 +116,19 @@ def exercise_linux_daily(
                 },
             })
 
-        def forwarded(stage):
-            wait_for_forwarding(proxy, origin.server_port, socks_request, stage)
+        def verify_forwarding(stage, *, wait=False):
+            if wait:
+                wait_for_forwarding(proxy, origin.server_port, socks_request, stage)
+            else:
+                assert http_probe(proxy, origin.server_port, "forward", socks_request), stage
             for mode in ("connect", "socks"):
                 assert http_probe(proxy, origin.server_port, mode, socks_request), (stage, mode)
             round_trip(udp_client, proxy, udp_origin, address, address, payload=stage.encode())
+
+        def forwarded(stage):
+            verify_forwarding(stage, wait=True)
+            if on_forwarding is not None:
+                on_forwarding(stage, verify_forwarding)
 
         def unavailable(mode):
             try:
