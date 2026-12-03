@@ -1,6 +1,6 @@
 import json
 
-from controller_cases import LOOPBACK, SECRET, request
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks2022_cases import password
 from shadowsocks_cases import PASSWORD, stream_origin, wait_for_stream
@@ -44,8 +44,8 @@ def exercise_shadowsocks_uot(client, reference, running_service, check_config, s
                 with (
                     running_service(reference, json.dumps(server), upstream),
                     running_service(client, json.dumps(config), proxy),
-                    udp_socket() as sender, udp_socket() as alternate,
-                    udp_socket() as origin, udp_socket("::1") as origin6,
+                    udp_socket(timeout=TIMEOUT) as sender, udp_socket(timeout=TIMEOUT) as alternate,
+                    udp_socket(timeout=TIMEOUT) as origin, udp_socket("::1", timeout=TIMEOUT) as origin6,
                 ):
                     wait_for_stream(proxy, tcp_target)
                     wait_for_controller(controller)
@@ -66,7 +66,11 @@ def exercise_shadowsocks_uot(client, reference, running_service, check_config, s
                     results[f"{prefix}-udp-ipv6"] = round_trip(
                         sender, proxy, origin6, address6, address6,
                     )[0] == "::1"
-                    results[f"{prefix}-udp-isolation"] = round_trip(
-                        alternate, proxy, origin, address, address,
-                    ) != peer
+                    try:
+                        results[f"{prefix}-udp-isolation"] = round_trip(
+                            alternate, proxy, origin, address, address,
+                        ) != peer
+                    except (AssertionError, OSError) as error:
+                        error.add_note(f"{prefix}: second client UDP round trip")
+                        raise
     return results
