@@ -1,0 +1,100 @@
+name: Linux Live
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Published Oxidepath release tag
+        required: true
+        default: v0.1.0-alpha.2
+      upstream:
+        description: Loopback AnyTLS fixture or authorized remote node
+        type: choice
+        options:
+          - fixture
+          - node
+        default: fixture
+      duration:
+        description: Three rounds or about one hour per architecture
+        type: choice
+        options:
+          - short
+          - one-hour
+        default: short
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.ref == 'refs/heads/main'
+    name: ${{ matrix.arch }} / ${{ inputs.upstream }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download and verify the published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          [[ "$RELEASE_TAG" =~ ^v[[:alnum:].+-]+$ ]]
+          archive="oxidepath-${RELEASE_TAG#v}-linux-$ARCH.tar.gz"
+          mkdir "$RUNNER_TEMP/oxidepath-live"
+          cd "$RUNNER_TEMP/oxidepath-live"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern "$archive.sha256"
+          sha256sum --strict --check "$archive.sha256"
+          tar -xzf "$archive" --strip-components=1
+          ./oxidepath --version
+          cat REVISION
+      - name: Run release probes
+        env:
+          UPSTREAM: ${{ inputs.upstream }}
+          DURATION: ${{ inputs.duration }}
+          LIVE_NODE_BASE64: ${{ inputs.upstream == 'node' && secrets.LINUX_TRIAL_NODE || '' }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/oxidepath-live"
+          if [[ "$UPSTREAM" == node ]]; then
+            if [[ -z "$LIVE_NODE_BASE64" ]]; then
+              printf '%s\n' 'The LINUX_TRIAL_NODE secret is required for remote verification.' >&2
+              exit 1
+            fi
+            node_file=$(mktemp)
+            trap 'rm -f -- "$node_file"' EXIT
+            printf '%s' "$LIVE_NODE_BASE64" | base64 --decode > "$node_file"
+            source_args=(--node-file "$node_file")
+          else
+            source_args=(--fixture)
+          fi
+          unset LIVE_NODE_BASE64
+          cadence=(--rounds 3 --interval 3)
+          if [[ "$DURATION" == one-hour ]]; then
+            cadence=(--rounds 13 --interval 300)
+          fi
+          python3 -B compat/linux_live.py --candidate "$bundle/oxidepath" \
+            "${source_args[@]}" "${cadence[@]}" \
+            --https-url https://example.com/ --http-url http://example.com/ \
+            --dns-server 1.1.1.1 | tee "$bundle/live.jsonl"
+      - name: Upload probe report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: linux-${{ inputs.upstream }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/oxidepath-live/live.jsonl
+          if-no-files-found: ignore
+          retention-days: 30

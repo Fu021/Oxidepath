@@ -1,6 +1,7 @@
 """Probe an installed Linux client through one explicitly configured upstream."""
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 from pathlib import Path
@@ -11,13 +12,16 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
 from dns_cases import decode_dns_reply, wire_name
+from linux_daily_cases import PASSWORD, upstream_config
 from linux_soak import positive_integer, resources
 from reload_cases import available_ports
-from run import LOOPBACK, running_process, socks_address, socks_request
+from run import LOOPBACK, install_reference, running_process, running_service, socks_address, socks_request
+from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import udp_socket
 
 
@@ -103,9 +107,10 @@ def emit(record):
     print(json.dumps(record), flush=True)
 
 
-def exercise(args, curl, node):
+def exercise(args, curl, node, *, upstream_ca=None):
     proxy = available_ports(1, udp=args.dns_server is not None)[0]
-    environment = {"SSL_CERT_FILE": str(args.ca_file)} if args.ca_file else None
+    authority = upstream_ca or args.ca_file
+    environment = {"SSL_CERT_FILE": str(authority)} if authority else None
     probes = [
         ("http-connect", args.https_url),
         ("socks5-tcp", args.https_url),
@@ -146,10 +151,31 @@ def exercise(args, curl, node):
     return int(failed > 0)
 
 
+@contextmanager
+def fixture_node():
+    with tempfile.TemporaryDirectory(prefix="oxidepath-live-fixture-") as temporary:
+        directory = Path(temporary)
+        reference = install_reference(None, directory)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "anytls-live",
+            "subjectAltName=DNS:anytls.test\nextendedKeyUsage=serverAuth\n",
+        )
+        port = available_ports(1)[0]
+        config = upstream_config(port, certificate.read_text(), key.read_text())
+        with running_service(reference, config, port):
+            yield {
+                "type": "anytls", "server": LOOPBACK, "port": port, "password": PASSWORD,
+                "sni": "anytls.test", "udp": True,
+            }, authority[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, required=True)
-    parser.add_argument("--node-file", type=Path, required=True, help="JSON object for one proxy")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--node-file", type=Path, help="JSON object for one proxy")
+    source.add_argument("--fixture", action="store_true", help="start the locked reference on loopback")
     parser.add_argument("--https-url", required=True, type=lambda value: probe_url(value, "https"))
     parser.add_argument("--http-url", type=lambda value: probe_url(value, "http"))
     parser.add_argument("--dns-server", type=ipaddress.ip_address)
@@ -171,18 +197,22 @@ def main():
             raise ValueError
     except ValueError:
         parser.error("--dns-name must be a DNS name")
-    try:
-        node = json.loads(args.node_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        parser.error("--node-file must be a readable JSON file")
-    if not isinstance(node, dict) or not all(field in node for field in ("type", "server", "port")):
-        parser.error("--node-file must contain one proxy object with type, server, and port")
+    if args.node_file is not None:
+        try:
+            node = json.loads(args.node_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            parser.error("--node-file must be a readable JSON file")
+        if not isinstance(node, dict) or not all(field in node for field in ("type", "server", "port")):
+            parser.error("--node-file must contain one proxy object with type, server, and port")
     try:
         args.candidate = args.candidate.resolve(strict=True)
         if args.ca_file is not None:
             args.ca_file = args.ca_file.resolve(strict=True)
-        return exercise(args, curl, node)
-    except (OSError, RuntimeError, TimeoutError):
+        if args.node_file is not None:
+            return exercise(args, curl, node)
+        with fixture_node() as (node, upstream_ca):
+            return exercise(args, curl, node, upstream_ca=upstream_ca)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         emit({"error": "could not start or sample the client"})
         return 1
 

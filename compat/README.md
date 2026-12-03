@@ -166,6 +166,8 @@ python3 compat/linux_live.py --candidate "$HOME/.local/bin/oxidepath" \
 
 每轮通过 HTTP CONNECT 和 SOCKS5 TCP 各请求一次 HTTPS。提供 `--http-url` 时检查 HTTP 正向代理，提供 `--dns-server` 时核对 SOCKS5 UDP 中的 DNS 回包和 A 记录。自建 CA 可用 `--ca-file` 指定。JSONL 报告包含各路径的耗时、进程资源、架构和失败数，可直接分享。任一探测失败时，脚本跑完剩余轮次并以非零状态退出。回环恢复、订阅刷新和 DNS 热重载由固定版长测覆盖。
 
+在 `main` 手动运行 GitHub Actions 的 `Linux Live` 工作流，可在两种架构上下载指定 Release、校验 SHA-256 并探测公网 HTTP、HTTPS 和 DNS。选择 `fixture` 时，两台 runner 各自在回环启动固定版 AnyTLS。选择 `node` 时，把已授权节点配置经 `base64 -w0` 编码后存入仓库的 Actions Secret `LINUX_TRIAL_NODE`，两台 runner 都从公网连接该节点。`short` 运行三轮，`one-hour` 约运行一小时。每种架构的报告可从运行页下载。
+
 ## Rust Anything 组件回放
 
 在仓库根目录运行以下命令。需要 Linux x86-64 或 AArch64、Python 3.11 以上、C 编译器，以及带 `rustfmt` 和 `clippy` 的 Rust `1.89.0` 工具链。
