@@ -8,7 +8,7 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 普通 TLS 提前发送混合密钥份额，固定版服务端握手重试从 **48/48** 降至 **0/48**。64 流 ARM64 吞吐比 mihomo 低约 **18%**，CPU/GiB 高约 **48%**，下载后的前几次回显仍偏慢。同步预热已撤回。[握手四方对照](../benchmarks/results/actions-47009698448/) · [64 流四方对照](../benchmarks/results/actions-47009702273/) · [预热试验](../benchmarks/results/actions-47010275380/) |
+| AnyTLS | 普通 TLS 提前发送混合密钥份额，固定版服务端握手重试从 **48/48** 降至 **0/48**。64 流 ARM64 吞吐比 mihomo 低约 **18%**，CPU/GiB 高约 **48%**。下载后改走 DIRECT 回显仍有尾延迟。同步预热和按帧预留缓冲均已撤回。[握手四方对照](../benchmarks/results/actions-47009698448/) · [64 流四方对照](../benchmarks/results/actions-47009702273/) · [回显路由](../benchmarks/results/actions-47014351025/) |
 | VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
 | VLESS Reality | 无 Vision 的普通 TCP 明文直转已保留。独立对照吞吐提高 **2.9% / 3.0%**，客户端 CPU/GiB 下降 **6.8% / 4.4%**。固定 main 对照比 mihomo 快 **2.4% / 0.8%**，比 meow-rs 慢 **18.1% / 9.3%**。带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**。[固定 main 对照](../benchmarks/results/actions-46992277698/) · [独立对照](../benchmarks/results/actions-46992275177/) · [Vision 基线](../benchmarks/results/actions-46979326422/) · [已撤回的 32 KiB 预读](../benchmarks/results/actions-46987577299/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
@@ -90,6 +90,8 @@ AnyTLS 按不完整帧预留接收缓冲的试验已撤回。独立对照有 **9
 `anytls-tail` 测 64 流下载后的即时回显，并在 0、25 和 100 毫秒三档采集回显前后的上游 TCP 套接字。0 毫秒档包含快照耗时。记录实际等待、保留连接和新增端点，快照可能漏掉两次采样之间消失的连接。即时回显同轮另启动独立代理，先验证新建一条会话，再验证空闲 50 毫秒后复用这一会话，两次都完成全部回显才进入空闲会话对照图。`python3 benchmarks/analyze_anytls_tail.py benchmarks/results/actions-<运行号>` 汇总建连、第一条回显、建连至第三条和第十二条回显、P99 与套接字观察。
 
 SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同阶段等待上游连接，跨实现比较使用建连连同首次及随后回显的总耗时。
+
+`anytls-echo-route` 将 64 流 AnyTLS 下载后的回显分别走 AnyTLS 和 DIRECT。两档用相同的 SOCKS5 入站及独立回显进程。四台均完成配对。候选走 DIRECT 时，建连至第三次回显仍需 **49.43 / 32.38 ms**，去掉前 12 次后的 P99 为 **0.115 / 0.164 ms**。[路由对照、审计和图表](../benchmarks/results/actions-47014351025/)
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
