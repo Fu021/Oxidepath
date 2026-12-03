@@ -71,15 +71,17 @@ done
 
 在同一[工作流](../.github/workflows/anytls-performance.yml)手动选择 `protocols` 跑 Hysteria2、Vision 和 AnyTLS，`vision-hy2-udp` 跑 Vision 与 Hysteria2 UDP 专项，`classic` 跑 Trojan TLS 与三组 Shadowsocks。`baseline_ref` 固定 main 提交，原版 mihomo 作为所有客户端共用的回环协议服务端。上传每 256 KiB 由负载对端确认一次。Vision 用独立日志探针检查双向直通。逐轮报告中的 UDP 实际发流、误差和异常先核对，再用 `python3 benchmarks/plot_protocols.py benchmarks/results/actions-<运行号>` 生成配对审计和简体图。
 
-新图的图例从左到右、每组横条从上到下按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
+新图的图例从左到右、每组横条从上到下按 **mihomo → meow-rs → main 基线 → 当前** 排列。缺少某组实测数据时，其余组保持相对顺序。单项优化的独立对照在第三位标「优化前」。`anytls-diagnose` 保留 64 流的双端调试日志，`anytls-stress` 关闭调试日志测 64 流性能。
 
-`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交，图中基线标为「优化前」。
+`anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交。
 
 `reality-diagnose` 为无 Vision 的内层 TLS 下载启用客户端和固定服务端调试日志。每台交错 16 轮，保留失败流、预热重试和日志偏移；用 `python3 benchmarks/plot_reality_diagnose.py benchmarks/results/actions-<运行号>` 审计并绘制断流数。调试日志会影响测量，该结果不用于比较性能。
 
 上一批出现一次内层 TLS 提前 EOF，[四机日志复测](../benchmarks/results/actions-46996378941/)的 1,024 条测量流均未复现，根因仍未确认。[ARM64 单流系统调用诊断](../benchmarks/results/reality-plaintext-syscall-diagnostic/)显示当前下游写调用数与 mihomo 和 meow-rs 接近。
 
 `reality` 使用固定 mihomo Reality 服务端，分别测无 Vision 和带 Vision 的普通 TCP、内层 TLS 1.3 四流下载与四并发短连接。`reality-plain` 只跑无 Vision 三个场景。每台同机轮转八轮，默认 main 基线为 `b4cbf96`。带 Vision 的内层 TLS 结果需通过单独的双向直通日志探针。
+
+**下载计数合并试验已撤回。** `630207e` 每次轮询只更新一次 Reality 下载计数。相对优化前 `f353905`，普通 TCP 吞吐变化 **−0.7% / +2.2%**，客户端 CPU/GiB 变化 **+0.4% / −4.2%**。两台 ARM64 的 CPU/GiB 分别变化 **+0.6% / −9.0%**，内层 TLS 吞吐变化均小于 0.1%。固定 main 对照包含已保留的明文直转。两批各有 32 轮普通 TCP 和 32 轮内层 TLS 完整配对，短连接按失败剔除后分别保留 28 和 27 轮。候选双架构各通过 1,810 项差分和 Rust Anything 229/229。[独立对照](../benchmarks/results/actions-46998199953/) · [固定 main 对照](../benchmarks/results/actions-46998198217/) · [计数校验](../benchmarks/results/reality-traffic-accounting-smoke/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/46998138921)
 
 `hysteria2-payload` 对照单片 256 字节和分片 4,096 字节的 UDP 回包，每档分别发送 1,000 和 5,000 包/秒，使用独立回显进程。配对使用下文直连 UDP 的实际发包率门槛。
 
