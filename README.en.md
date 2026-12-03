@@ -6,7 +6,7 @@ Oxidepath is an experimental Rust proxy core targeting behavioral compatibility 
 
 ## Current support
 
-| Area | Development version `0.1.0-alpha.2` |
+| Area | Preview version `0.1.0-alpha.2` |
 | --- | --- |
 | Inbounds | HTTP forwarding and CONNECT, SOCKS4/4a CONNECT, SOCKS5 TCP/UDP, Trojan TCP/UDP, and VLESS over TCP, WebSocket, HTTP Upgrade, and gRPC with XUDP/packetaddr support. Named HTTP, SOCKS, mixed, Trojan, and VLESS listeners support mutual TLS. HTTP and SOCKS support TCP user authentication, LAN binding, and TCP source filtering |
 | Outbounds | SOCKS5 TCP/UDP, HTTP CONNECT, Shadowsocks AEAD and AEAD-2022 TCP/UDP with UDP over TCP, AnyTLS TCP/UDP with session reuse, browser fingerprints, ECH, and ShadowTLS v1–v3, Hysteria2 TCP/UDP over QUIC with Salamander, Gecko, port hopping, and ECH, and TUIC v5 TCP/UDP. Snell supports TCP in v1–v6, UDP in v3–v6, and HTTP and TLS simple-obfs in v1–v5. Trojan supports TCP/UDP, WebSocket, HTTP Upgrade, gRPC, and ECH. VMess and VLESS support TCP, WebSocket early data, HTTP, HTTP Upgrade, HTTP/2, gRPC, XUDP/packetaddr, and ECH. SOCKS5, HTTP CONNECT, Trojan, VMess, and VLESS support TLS. Trojan, VMess, and VLESS support Reality over TCP and gRPC. VLESS also supports Vision and XHTTP over HTTP/1.1, HTTP/2, and HTTP/3, with ECH, separate download endpoints, and connection reuse for HTTP/1.1 packet uploads and over HTTP/2 and HTTP/3. Vision and XHTTP over HTTP/1.1 and HTTP/2 can use Reality |
@@ -20,7 +20,7 @@ Hysteria2 supports BBR profiles and configurable initial sizes and growth limits
 
 ## Install
 
-See the [usage guide](docs/usage.md#安装) for Linux x86-64 and ARM64 preview packages.
+Linux x86-64 and ARM64 preview packages and SHA-256 checksums are available from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2). See the [usage guide](docs/usage.md#安装) for installation.
 
 The published `0.1.0-alpha.1` preview provides loopback HTTP CONNECT, SOCKS5 TCP and basic routing.
 
