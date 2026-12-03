@@ -330,7 +330,7 @@ async fn http_head(snapshot: &Snapshot, member: &Member<'_>, url: &str) -> io::R
         &policy,
         &target,
         &snapshot.config,
-        snapshot.resolver.as_deref(),
+        snapshot.resolver.as_ref(),
     )
     .await?;
     let stream = if tls {

@@ -98,7 +98,7 @@ pub(crate) enum Entry {
     AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
-    Hysteria2(Hysteria2),
+    Hysteria2(Box<Hysteria2>),
     Trojan(Trojan),
     Tuic(Tuic),
     Shadowsocks(Shadowsocks),
@@ -202,7 +202,9 @@ impl Entry {
             RawOutbound::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
             RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
-            RawOutbound::Hysteria2(options) => Self::Hysteria2(Hysteria2::new(options, directory)?),
+            RawOutbound::Hysteria2(options) => {
+                Self::Hysteria2(Box::new(Hysteria2::new(options, directory)?))
+            }
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawOutbound::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
             RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),

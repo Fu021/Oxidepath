@@ -191,7 +191,11 @@ impl Peer {
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
         let destination_port = route.target.port;
-        let (stream, remote) = timeout(DIAL_TIMEOUT, dial(&route, config, resolver)).await??;
+        let (stream, remote) = timeout(
+            DIAL_TIMEOUT,
+            dial(&route, config, snapshot.resolver.as_ref()),
+        )
+        .await??;
         let guard = manager.register(Metadata {
             source: self.source,
             inbound: self.inbound,

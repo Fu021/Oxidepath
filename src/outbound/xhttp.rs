@@ -1,4 +1,5 @@
 pub(super) mod h3;
+mod http1_upload;
 mod layout;
 mod reuse;
 
@@ -176,6 +177,7 @@ impl Download {
         match connection {
             h3::Link::Tcp(connection) => reuse::Link::h2(connection, remote),
             h3::Link::Quic(session) => Ok(reuse::Link::H3(session, remote)),
+            h3::Link::Http1Upload(_) => unreachable!(),
         }
     }
 
@@ -339,15 +341,15 @@ impl Client {
     }
 
     pub fn is_pooled(&self) -> bool {
-        self.pool.is_some() && !self.requests.http1
+        self.pool.is_some() && (!self.requests.http1 || matches!(self.mode, Mode::PacketUp))
     }
 
     pub async fn connect_pooled(
         &self,
         target: &Target,
-        tls: Option<&tls::TransportClient>,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        tls: Option<&Arc<tls::TransportClient>>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(h3::Stream, std::net::IpAddr)> {
         let pool = self
             .pool
@@ -355,12 +357,16 @@ impl Client {
             .ok_or_else(|| invalid("missing XHTTP connection pool"))?;
         let lease = pool
             .acquire(|| async {
+                if self.requests.http1 {
+                    return Ok(reuse::Link::H1(Arc::new(http1_upload::Pool::default())));
+                }
                 if let Some(endpoint) = &self.h3 {
                     let (session, remote) = endpoint
-                        .connect(config, resolver, pool.keep_alive())
+                        .connect(config, resolver.map(Arc::as_ref), pool.keep_alive())
                         .await?;
                     return Ok(reuse::Link::H3(session, remote));
                 }
+                let resolver = resolver.map(Arc::as_ref);
                 let socket = dial_endpoint(target, config, resolver).await?;
                 let remote = socket.peer_addr()?.ip().to_canonical();
                 let socket = match tls {
@@ -370,11 +376,36 @@ impl Client {
                 reuse::Link::h2(handshake(socket, false, pool.keep_alive()).await?, remote)
             })
             .await?;
-        let (upload, remote) = lease.connection()?;
+        let (upload, remote) = if self.requests.http1 {
+            let (upload, remote) = http1_upload::Upload::connect(
+                lease.http1()?,
+                target.clone(),
+                tls.cloned(),
+                Arc::clone(config),
+                resolver.cloned(),
+            )
+            .await?;
+            (h3::Link::Http1Upload(Box::new(upload)), remote)
+        } else {
+            lease.connection()?
+        };
+        let resolver = resolver.map(Arc::as_ref);
         let (download, download_lease) = match &self.download {
             Some(download) => {
                 let (connection, lease) = download.connect(config, resolver).await?;
                 (Some((connection, &download.requests)), lease)
+            }
+            None if self.requests.http1 => {
+                let socket = dial_endpoint(target, config, resolver).await?;
+                let socket = match tls {
+                    Some(tls) => tls.connect(socket, config, resolver).await?,
+                    None => tls::Stream::Left(socket),
+                };
+                let connection = handshake(socket, true, 0).await?;
+                (
+                    Some((h3::Link::Tcp(connection), self.requests.as_ref())),
+                    None,
+                )
             }
             None => (None, None),
         };
@@ -430,6 +461,7 @@ impl Client {
                         stream.set_leases([None, lease]);
                         return Ok(Either::Right(stream));
                     }
+                    h3::Link::Http1Upload(_) => unreachable!(),
                 }
             }
             None => (
@@ -473,7 +505,15 @@ impl Client {
                         let limit = rand::rng().random_range(self.max_post_bytes.clone()).max(1);
                         let interval = self.post_interval_ms.clone();
                         tokio::spawn(async move {
-                            packet_upload(upload, requests, input, session, limit, interval).await
+                            packet_upload(
+                                PacketUpload::Connection(upload),
+                                requests,
+                                input,
+                                session,
+                                limit,
+                                interval,
+                            )
+                            .await
                         })
                     }
                     Mode::StreamOne => unreachable!(),
@@ -626,16 +666,20 @@ async fn send(
             Either::Right(response) => response.await,
         }
         .map_err(io::Error::other)?;
-        let status = response.status();
-        if if require_ok {
-            status != StatusCode::OK
-        } else {
-            !status.is_success()
-        } {
-            return Err(io::Error::other(format!("XHTTP status {status}")));
-        }
-        Ok(response.into_body())
+        response_body(response, require_ok)
     }))
+}
+
+fn response_body(response: hyper::Response<Incoming>, require_ok: bool) -> io::Result<Incoming> {
+    let status = response.status();
+    if if require_ok {
+        status != StatusCode::OK
+    } else {
+        !status.is_success()
+    } {
+        return Err(io::Error::other(format!("XHTTP status {status}")));
+    }
+    Ok(response.into_body())
 }
 
 fn full_body(bytes: Bytes) -> RequestBody {
@@ -655,8 +699,13 @@ fn stream_body(input: impl AsyncRead + Unpin + Send + 'static) -> RequestBody {
     .boxed_unsync()
 }
 
+enum PacketUpload {
+    Connection(Connection),
+    PooledHttp1(Box<http1_upload::Upload>),
+}
+
 async fn packet_upload(
-    mut upload: Connection,
+    mut upload: PacketUpload,
     requests: Arc<Requests>,
     mut input: impl AsyncRead + Unpin,
     session: String,
@@ -689,7 +738,12 @@ async fn packet_upload(
                 data: Bytes::from(payload),
             },
         )?;
-        discard(send(&mut upload, request, true).await?.await?).await?;
+        match &mut upload {
+            PacketUpload::Connection(upload) => {
+                discard(send(upload, request, true).await?.await?).await?;
+            }
+            PacketUpload::PooledHttp1(upload) => upload.send(request).await?,
+        }
         sequence += 1;
     }
 }

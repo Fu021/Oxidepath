@@ -20,6 +20,7 @@ pub(crate) mod xudp;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 
 use tokio::{io::BufReader, net::TcpStream};
@@ -97,8 +98,8 @@ pub(crate) type TcpTunnel = Either<
 
 pub(crate) async fn dial(
     route: &Route,
-    config: &Config,
-    resolver: Option<&Resolver>,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     dial_policy(&route.selection.policy, &route.target, config, resolver).await
 }
@@ -106,15 +107,17 @@ pub(crate) async fn dial(
 pub(crate) async fn dial_policy(
     policy: &Policy,
     target: &Target,
-    config: &Config,
-    resolver: Option<&Resolver>,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
+    let shared_resolver = resolver;
+    let resolver = resolver.map(Arc::as_ref);
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
             if let Entry::Vless(proxy) = proxy.as_ref()
                 && proxy.uses_xhttp_endpoint()
             {
-                let (stream, remote) = proxy.connect_xhttp(target, config, resolver).await?;
+                let (stream, remote) = proxy.connect_xhttp(target, config, shared_resolver).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
                         Box::new(stream),

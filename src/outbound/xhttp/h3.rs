@@ -10,6 +10,7 @@ use std::{
 };
 
 use axum::http::{Request, StatusCode};
+use futures_util::future::Either;
 use http_body_util::BodyExt;
 use hyper::body::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -27,7 +28,10 @@ use crate::{
     tunnel::{Target, quic},
 };
 
-use super::{BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, invalid, reuse, tls};
+use super::{
+    BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, http1_upload, invalid, reuse,
+    tls,
+};
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type Bidi = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -131,6 +135,7 @@ impl Session {
 }
 
 pub(super) enum Link {
+    Http1Upload(Box<http1_upload::Upload>),
     Tcp(super::Connection),
     Quic(Arc<Session>),
 }
@@ -138,7 +143,7 @@ pub(super) enum Link {
 impl Link {
     fn session(&self) -> Option<Arc<Session>> {
         match self {
-            Self::Tcp(_) => None,
+            Self::Http1Upload(_) | Self::Tcp(_) => None,
             Self::Quic(session) => Some(Arc::clone(session)),
         }
     }
@@ -202,6 +207,7 @@ impl Stream {
                     let response = super::send(&mut upload, request, false).await?;
                     tasks.spawn(receive_http(response, output));
                 }
+                Link::Http1Upload(_) => unreachable!(),
             },
             mode => {
                 let session = requests.layout.session_id()?;
@@ -213,25 +219,27 @@ impl Stream {
                             Link::Tcp(super::Connection::Right(upload.clone())),
                             requests.as_ref(),
                         ),
-                        Link::Tcp(super::Connection::Left(_)) => {
+                        Link::Http1Upload(_) | Link::Tcp(super::Connection::Left(_)) => {
                             return Err(invalid("XHTTP HTTP/1.1 cannot multiplex"));
                         }
                     },
                 };
                 let request = download_requests.make(&session, RequestKind::Download)?;
-                match download {
+                let receive = match download {
                     Link::Tcp(mut download) => {
                         let response = super::send(&mut download, request, true).await?;
-                        tasks.spawn(receive_http(response, output));
+                        Either::Left(receive_http(response, output))
                     }
                     Link::Quic(download) => {
                         let mut stream = start(&mut download.sender.clone(), request).await?;
                         stream.finish().await.map_err(io::Error::other)?;
                         let (_, receive) = stream.split();
-                        tasks.spawn(receive_stream(receive, output, true));
+                        Either::Right(receive_stream(receive, output, true))
                     }
-                }
-                tasks.spawn(run_upload(
+                    Link::Http1Upload(_) => unreachable!(),
+                };
+                let close_download = matches!(upload, Link::Http1Upload(_));
+                let send = run_upload(
                     upload,
                     mode,
                     Arc::clone(requests),
@@ -239,7 +247,18 @@ impl Stream {
                     session,
                     client.max_post_bytes.clone(),
                     client.post_interval_ms.clone(),
-                ));
+                );
+                if close_download {
+                    tasks.spawn(async move {
+                        tokio::select! {
+                            result = send => result,
+                            result = receive => result,
+                        }
+                    });
+                } else {
+                    tasks.spawn(send);
+                    tasks.spawn(receive);
+                }
             }
         }
         Ok(Self {
@@ -282,13 +301,32 @@ async fn run_upload(
                 tokio::try_join!(send_stream(send, input), discard_stream(receive, false))?;
                 Ok(())
             }
+            Link::Http1Upload(_) => unreachable!(),
         },
         Mode::PacketUp => {
             let limit = rand::rng().random_range(max_post_bytes).max(1);
             match upload {
+                Link::Http1Upload(upload) => {
+                    super::packet_upload(
+                        super::PacketUpload::PooledHttp1(upload),
+                        requests,
+                        input,
+                        session,
+                        limit,
+                        post_interval_ms,
+                    )
+                    .await
+                }
                 Link::Tcp(upload) => {
-                    super::packet_upload(upload, requests, input, session, limit, post_interval_ms)
-                        .await
+                    super::packet_upload(
+                        super::PacketUpload::Connection(upload),
+                        requests,
+                        input,
+                        session,
+                        limit,
+                        post_interval_ms,
+                    )
+                    .await
                 }
                 Link::Quic(upload) => {
                     packet_upload(

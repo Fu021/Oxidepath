@@ -52,8 +52,9 @@ Oxidepath/
 │   │   ├── xhttp.rs             VLESS XHTTP 请求、流式上传及分包上传
 │   │   └── xhttp/
 │   │       ├── h3.rs            XHTTP 的 QUIC 连接及 HTTP/3 上传和下载
+│   │       ├── http1_upload.rs   XHTTP 分包上传的 HTTP/1.1 空闲连接复用
 │   │       ├── layout.rs        XHTTP 会话、序号、数据及填充请求布局
-│   │       └── reuse.rs         XHTTP 的 HTTP/2 和 HTTP/3 跨会话连接池
+│   │       └── reuse.rs         XHTTP 的跨会话连接池与租用限额
 │   ├── tunnel/
 │   │   ├── mod.rs               目标归一化、路由和 TCP 拨号
 │   │   ├── anytls/

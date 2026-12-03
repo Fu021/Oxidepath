@@ -3,6 +3,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -85,7 +86,7 @@ pub(crate) struct Vless {
     pub xudp: bool,
     uuid: [u8; 16],
     vision: bool,
-    tls: Option<tls::TransportClient>,
+    tls: Option<Arc<tls::TransportClient>>,
     transport: Transport,
 }
 
@@ -202,7 +203,8 @@ impl Vless {
                     reality,
                 )
             })
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
         let xudp = match options.packet_encoding.as_str() {
             "packetaddr" | "packet" => false,
             _ => options.xudp || !options.packet_addr,
@@ -241,8 +243,8 @@ impl Vless {
     pub async fn connect_xhttp(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, std::net::IpAddr)> {
         self.open_xhttp(1, Some(target), config, resolver).await
     }
@@ -250,8 +252,8 @@ impl Vless {
     pub async fn associate_xhttp(
         &self,
         destination: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<VlessAssociation> {
         let magic = Target {
             host: PACKET_ADDR_HOST.into(),
@@ -299,8 +301,8 @@ impl Vless {
         &self,
         command: u8,
         target: Option<&Target>,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, std::net::IpAddr)> {
         if self.vision {
             return Err(invalid("VLESS Vision requires TLS over TCP"));
@@ -314,7 +316,9 @@ impl Vless {
                 .await?;
             (Either::Right(stream), remote)
         } else {
-            client.connect_http3(config, resolver).await?
+            client
+                .connect_http3(config, resolver.map(Arc::as_ref))
+                .await?
         };
         stream.write_all(&self.header(command, target)?).await?;
         Ok((

@@ -24,7 +24,7 @@
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | 普通 TLS 客户端指纹及其与 ECH 的组合、Reality 的更多指纹边界、gRPC 连接池和保活、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
-| VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP、gRPC、HTTP/1.1、HTTP/2 和 HTTP/3 上的 XHTTP TCP/UDP 和独立下载端点、XHTTP 自定义请求布局与 HTTP/2 和 HTTP/3 连接池（XMUX），外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、三种 HTTP 版本的 XHTTP ECH（含 HTTP/3 独立下载）、TCP/Vision/gRPC/XHTTP（HTTP/1.1 和 HTTP/2）的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP HTTP/1.1 跨会话复用、自定义布局线缆细节、独立下载的 Reality 和其他 ECH 组合、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
+| VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP、gRPC、HTTP/1.1、HTTP/2 和 HTTP/3 上的 XHTTP TCP/UDP 和独立下载端点、XHTTP 自定义请求布局与连接池（HTTP/1.1 分包上传及 HTTP/2、HTTP/3），外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、三种 HTTP 版本的 XHTTP ECH（含 HTTP/3 独立下载）、TCP/Vision/gRPC/XHTTP（HTTP/1.1 和 HTTP/2）的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、gRPC 连接复用与保活、XHTTP 自定义布局线缆细节、独立下载的 Reality 和其他 ECH 组合、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
@@ -74,7 +74,7 @@ VLESS XHTTP 出站用例在 HTTP/1.1 和 HTTP/2 上分别验证明文、TLS、Re
 
 HTTP/3 用例通过 QUIC 回环夹具将请求转给固定版 XHTTP 服务端，比较四种模式的跨分包 TCP 载荷、同一关联内的 UDP 多目标，以及明文、Reality、错误证书名称和不受信任证书的配置及连接结果。独立下载用例在 `stream-up` 和 `packet-up` 下验证双端 HTTP/3，以及上下行分别选用 HTTP/3 和 HTTP/1.1 或 HTTP/2 的组合。上下行夹具各自只接收对应的请求，并验证下载端点禁用 TLS 或证书名称错误时连接失败。
 
-XHTTP 连接池用例统计 HTTP/2 和 HTTP/3 上游接受的物理连接数，验证缺省与空配置、会话并发、连接数和使用次数限额、活跃与空闲时的过期、首次并发建立，以及独立下载端点继承或覆盖池参数的行为。
+XHTTP 连接池用例统计上游接受的物理连接数，验证缺省与空配置、会话并发、池条目数和使用次数限额、过期，以及独立下载端点继承或覆盖池参数的行为。HTTP/1.1 用例验证明文与 TLS 的分包上传复用、流式上传的物理连接数，以及 HTTP/1.1 上传和独立 HTTP/2 下载的组合。HTTP/3 用例另验证首次并发建立。
 
 XHTTP ECH 用例验证三种 HTTP 版本的 TCP 和 UDP 转发、内联配置和 DNS HTTPS 记录、错误密钥拒绝，以及 HTTP/2 上行搭配启用 ECH 的独立 HTTP/3 下载端点。HTTP/3 用例由固定版的 Hysteria2 监听器终结带 ECH 的 QUIC，再反向代理到独立的固定版 XHTTP 服务端。
 
@@ -129,6 +129,8 @@ TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`nat
 TUIC UDP over Stream 用例使用固定版服务端验证默认版本及显式 v1/v2、IPv6、空载荷、8 KiB 数据报、多个目标和客户端隔离，并比较版本配置及控制器标记。
 
 VMess 用例使用固定版服务端，验证 `cipher` 配置、老式认证、超过单帧长度的 TCP 载荷、数据帧填充和长度认证、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。传输选项用例验证明文 gRPC、WebSocket early data 和 HTTP Upgrade Fast Open。
+
+VMess AEAD 的长流存在明确差异。固定版使用的 `sing-vmess v0.2.5` 在同一密钥下递增 16 位帧计数器，计数器耗尽后回绕。Oxidepath 每个方向最多处理 65,536 个加密帧，下一帧返回错误，以防同一密钥重复使用 nonce。数据帧大小受写入分块影响，断流边界以帧数计。AES-GCM 逐字节回环观测中，固定版的第 65,537 次回显成功，Oxidepath 在第 65,536 次之后断开。单元测试覆盖 AES-GCM 和 ChaCha20-Poly1305、有无认证长度的最后一帧与超限拒绝。
 
 VMess 和 VLESS 的 HTTP 传输用例检查默认请求、自定义方法与请求头、路径转义，以及收到 HTTP/1.0 非 2xx 响应头后的 TCP 和 UDP 转发。
 

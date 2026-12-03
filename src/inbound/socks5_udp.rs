@@ -547,7 +547,7 @@ pub(super) async fn run_session(
                         if let Entry::Vless(proxy) = entry.as_ref()
                             && proxy.uses_xhttp_endpoint()
                         {
-                            return proxy.associate_xhttp(address, config, resolver).await.map(FramedAssociation::Vless);
+                            return proxy.associate_xhttp(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless);
                         }
                         let stream = dial_endpoint(entry.server(), config, resolver).await?;
                         match entry.as_ref() {

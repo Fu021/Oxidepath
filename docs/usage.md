@@ -390,7 +390,7 @@ XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host
 
 设置 `alpn: [h3]` 和 `tls: true` 可使用 HTTP/3。上行和独立下载端点可以分别使用 HTTP/1.1、HTTP/2 或 HTTP/3。HTTP/3 使用 TLS，可配置 ECH。
 
-在 `xhttp-opts.reuse-settings` 配置 HTTP/2 或 HTTP/3 的跨会话连接池（XMUX）。填写 `{}` 可启用默认复用。启用主池后，独立下载端点默认继承主池参数，也可通过 `download-settings.reuse-settings` 单独设置。
+在 `xhttp-opts.reuse-settings` 配置跨会话连接池（XMUX）。填写 `{}` 可启用默认复用。HTTP/1.1 的 `packet-up` 会复用已完成请求的上传连接，各下载请求使用独立连接。HTTP/2 和 HTTP/3 可在同一连接上承载多条流。启用主池后，独立下载端点默认继承主池参数，也可通过 `download-settings.reuse-settings` 单独设置。
 
 ```yaml
 xhttp-opts:
@@ -402,7 +402,7 @@ xhttp-opts:
     h-keep-alive-period: 15
 ```
 
-`max-concurrency` 限制每条池中连接同时承载的会话数，`max-connections` 用于控制连接池的大小。两者同时配置且现有连接均达到并发上限时，会新建连接。`c-max-reuse-times` 和 `h-max-request-times` 分别控制每条连接的复用和使用次数，`h-max-reusable-secs` 控制空闲连接的复用时限。这些字段接受整数或范围字符串。`h-keep-alive-period` 以秒计，`0` 使用协议默认间隔，负数关闭保活。
+`max-concurrency` 限制每个池条目同时承载的会话数，`max-connections` 控制池条目数。现有条目均达到并发上限时，会新建条目。`c-max-reuse-times` 和 `h-max-request-times` 分别控制条目的复用和使用次数，`h-max-reusable-secs` 控制空闲条目的复用时限。这些字段接受整数或范围字符串。HTTP/1.1 的池条目可包含多条物理连接。HTTP/2 和 HTTP/3 的 `h-keep-alive-period` 以秒计，`0` 使用协议默认间隔，负数关闭保活。
 
 ## 选择出站代理
 

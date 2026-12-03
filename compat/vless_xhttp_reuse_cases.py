@@ -37,8 +37,76 @@ def flow(proxy, target):
         yield
 
 
-def exercise_xhttp_reuse(binary, reference, fixture, running_service, check_config):
+def exercise_xhttp_h1_reuse(binary, reference, running_service):
     results = {}
+    with (
+        stream_origin() as origin,
+        stream_origin() as ready,
+        cover_site() as (_, authority, certificate, key),
+    ):
+        plain, secure, proxy = available_ports(3, udp=True)
+        listener = {
+            "type": "vless", "listen": LOOPBACK, "users": [{"uuid": UUID}],
+            "xhttp-config": {"path": PATH},
+        }
+        server = {
+            "listeners": [
+                listener | {"name": "Plain", "port": plain, "allow-insecure": True},
+                listener | {"name": "TLS", "port": secure, "certificate": certificate.read_text(),
+                            "private-key": key.read_text()},
+            ],
+            "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+        }
+        variants = (
+            ("absent", None, False, 0, "packet-up", False, False),
+            ("empty", {}, False, 0, "packet-up", False, False),
+            ("parallel-sessions", {}, True, 0, "packet-up", False, False),
+            ("max-concurrency", {"max-concurrency": "1"}, True, 0, "packet-up", False, False),
+            ("max-connections", {"max-connections": "2"}, True, 0, "packet-up", False, False),
+            ("max-request-times", {"h-max-request-times": "2"}, False, 0, "packet-up", False, False),
+            ("idle-expiry", {"h-max-reusable-secs": "1"}, False, 1.2, "packet-up", False, False),
+            ("stream-one", {}, False, 0, "stream-one", False, False),
+            ("stream-up", {}, False, 0, "stream-up", False, False),
+            ("tls", {}, False, 0, "packet-up", True, False),
+            ("split-h2", {}, True, 0, "packet-up", False, True),
+        )
+        with running_service(reference, json.dumps(server), plain):
+            for label, reuse, overlap, delay, mode, tls, split in variants:
+                with forward_relay(ConnectionTap) as tap, ExitStack() as flows:
+                    tap.upstream = secure if tls else plain
+                    options = {"path": PATH, "mode": mode, "sc-min-posts-interval-ms": "1"}
+                    if reuse is not None:
+                        options["reuse-settings"] = reuse
+                    if split:
+                        options["download-settings"] = {"port": plain, "alpn": ["h2"]}
+                    node = {
+                        "name": "Relay", "type": "vless", "server": LOOPBACK,
+                        "port": tap.server_address[1], "uuid": UUID, "network": "xhttp",
+                        "alpn": ["http/1.1"], "tls": tls, "servername": COVER_NAME,
+                        "xhttp-opts": options,
+                    }
+                    config = {
+                        "mixed-port": proxy, "proxies": [node],
+                        "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                    }
+                    counts = []
+                    flows.enter_context(running_service(binary, json.dumps(config), proxy, environment={
+                        "SSL_CERT_FILE": str(authority),
+                    }))
+                    wait_for_stream(proxy, ready)
+                    for position in range(3):
+                        if overlap:
+                            flows.enter_context(flow(proxy, origin))
+                        else:
+                            assert stream_probe(proxy, TARGET, origin, b"check")
+                        counts.append(tap.requests.qsize())
+                        time.sleep(delay if position == 0 and delay else 0.05)
+                    results[f"vless-xhttp-reuse-h1-{label}"] = counts
+    return results
+
+
+def exercise_xhttp_reuse(binary, reference, fixture, running_service, check_config):
+    results = exercise_xhttp_h1_reuse(binary, reference, running_service)
     with stream_origin() as origin, stream_origin() as ready:
         upstream, = available_ports(1, udp=True)
         listener = {

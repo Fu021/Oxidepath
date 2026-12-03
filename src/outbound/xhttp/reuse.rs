@@ -10,7 +10,7 @@ use rand::Rng;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use super::{Connection, RangeOption, h3, invalid};
+use super::{Connection, RangeOption, h3, http1_upload, invalid};
 use tokio_util::either::Either;
 
 #[derive(Clone, Default, Deserialize)]
@@ -52,6 +52,7 @@ struct State {
 }
 
 pub(super) enum Link {
+    H1(Arc<http1_upload::Pool>),
     H2(
         hyper::client::conn::http2::SendRequest<super::RequestBody>,
         IpAddr,
@@ -195,6 +196,7 @@ impl State {
 impl Link {
     fn open(&self) -> bool {
         match self {
+            Self::H1(_) => true,
             Self::H2(connection, _) => !connection.is_closed(),
             Self::H3(session, _) => session.is_open(),
         }
@@ -206,29 +208,31 @@ impl Link {
             Either::Left(_) => Err(invalid("XHTTP HTTP/1.1 transport cannot multiplex")),
         }
     }
-
-    pub fn connection(&self) -> h3::Link {
-        match self {
-            Self::H2(connection, _) => h3::Link::Tcp(Either::Right(connection.clone())),
-            Self::H3(session, _) => h3::Link::Quic(Arc::clone(session)),
-        }
-    }
-
-    pub fn remote(&self) -> IpAddr {
-        match self {
-            Self::H2(_, remote) | Self::H3(_, remote) => *remote,
-        }
-    }
 }
 
 impl Lease {
-    pub fn connection(&self) -> io::Result<(h3::Link, IpAddr)> {
-        let link = self
-            .entry
+    fn link(&self) -> io::Result<&Link> {
+        self.entry
             .link
             .get()
-            .ok_or_else(|| invalid("XHTTP pooled connection is unavailable"))?;
-        Ok((link.connection(), link.remote()))
+            .ok_or_else(|| invalid("XHTTP pooled connection is unavailable"))
+    }
+
+    pub fn connection(&self) -> io::Result<(h3::Link, IpAddr)> {
+        match self.link()? {
+            Link::H2(connection, remote) => {
+                Ok((h3::Link::Tcp(Either::Right(connection.clone())), *remote))
+            }
+            Link::H3(session, remote) => Ok((h3::Link::Quic(Arc::clone(session)), *remote)),
+            Link::H1(_) => Err(invalid("XHTTP HTTP/1.1 transport cannot multiplex")),
+        }
+    }
+
+    pub fn http1(&self) -> io::Result<Arc<http1_upload::Pool>> {
+        match self.link()? {
+            Link::H1(pool) => Ok(Arc::clone(pool)),
+            _ => Err(invalid("missing XHTTP HTTP/1.1 upload pool")),
+        }
     }
 }
 
