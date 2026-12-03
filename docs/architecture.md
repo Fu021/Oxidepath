@@ -207,6 +207,6 @@ Oxidepath/
 
 ## QUIC 接收窗口
 
-Hysteria2 通过 `TransportConfig::receive_window_limits` 启用自动增长。QUIC 协议层根据已消费字节与平滑 RTT 调整流和连接窗口，流增长时也会抬高连接窗口的目标下限。TUIC 和 XHTTP 沿用 Quinn 的默认窗口逻辑。
+Hysteria2 和 TUIC 通过 `TransportConfig::receive_window_limits` 设置接收窗口上限。QUIC 协议层根据已消费字节与平滑 RTT 调整流和连接窗口，流增长时也会抬高连接窗口的目标下限。XHTTP 使用 Quinn 的默认窗口逻辑。
 
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。

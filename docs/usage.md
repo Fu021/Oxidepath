@@ -328,6 +328,8 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 设置 `udp-over-stream: true` 可使用 QUIC 双向流传输 UDP，`udp-over-stream-version` 支持 `1` 和 `2`，默认版本为 `1`。
 
+`recv-window-conn` 设置每条 QUIC 流的接收窗口，`recv-window` 设置整个连接的接收窗口，单位均为字节。省略或设为 `0` 时，相应窗口从默认上限的十分之一开始并自动增长，流上限为 15 MiB，连接上限为 64 MiB。指定正值时，初始窗口和上限均使用该值。配置校验会拒绝负数与超出 QUIC 范围的整数。
+
 TUIC v4 的 `token`、0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
 ## 配置 VMess 出站

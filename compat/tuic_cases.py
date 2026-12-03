@@ -4,10 +4,13 @@ from pathlib import Path
 import tempfile
 
 from controller_cases import LOOPBACK, SECRET, request
+from hysteria2_handshake_cases import client_config, start_connect
+from hysteria2_window_cases import read_windows
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket, wait_for_udp
+from vless_xhttp_h3_cases import forwarder
 
 
 UUID = "20c69ac0-c42a-405d-b78e-4733c4341950"
@@ -21,7 +24,7 @@ def rejects(proxy, host, port):
         return True
 
 
-def exercise_tuic(client, reference, running_service, check_config, socks_address):
+def exercise_tuic(client, reference, fixture, running_service, check_config, socks_address):
     results = {}
     with (
         tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
@@ -53,9 +56,34 @@ def exercise_tuic(client, reference, running_service, check_config, socks_addres
             results[f"tuic-v5-udp-option-{name}"] = check_config(
                 client, json.dumps({"proxies": [node | {"udp": value}]}),
             )
+        for name, settings in (
+            ("default", {}),
+            ("zero-null", {"recv-window-conn": 0, "recv-window": None}),
+            ("stream-only", {"recv-window-conn": 8192}),
+            ("connection-only", {"recv-window": 32768}),
+            ("text-float", {"recv-window-conn": "0x2000", "recv-window": 32768.5}),
+        ):
+            with tempfile.NamedTemporaryFile(dir=directory) as capture, forwarder(
+                fixture, origin, certificate, key, "transport-parameters", capture=capture,
+            ) as endpoint:
+                probe, = available_ports(1, udp=True)
+                config = client_config(probe, [node | {"port": endpoint} | settings], origin)
+                with running_service(client, json.dumps(config), probe):
+                    wait_for_stream(probe, origin)
+                    with start_connect(probe, "target.invalid:80"):
+                        results[f"tuic-v5-window-{name}"] = read_windows(Path(capture.name))
+        for name, settings in (
+            ("bool", {"recv-window-conn": True}),
+            ("invalid-text", {"recv-window": "32 KiB"}),
+        ):
+            results[f"tuic-v5-window-config-{name}"] = check_config(
+                client, json.dumps({"proxies": [node | settings]}),
+            )
         with running_service(reference, json.dumps(server_config), ready):
             for mode in ("native", "quic"):
                 relay = node | {"udp": False, "udp-relay-mode": mode, "max-udp-relay-packet-size": 600}
+                if mode == "quic":
+                    relay |= {"recv-window-conn": 8192, "recv-window": 32768}
                 config = {
                     "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
                     "secret": SECRET,

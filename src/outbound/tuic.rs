@@ -6,11 +6,11 @@ use std::{
     time::Duration,
 };
 
-use quinn::{TransportConfig, congestion, crypto::rustls::QuicClientConfig};
+use quinn::{TransportConfig, VarInt, congestion, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, de::IgnoredAny};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, group::invalid, tls};
+use super::{HealthHistory, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
@@ -22,6 +22,9 @@ use crate::{
         vless::parse_standard_uuid,
     },
 };
+
+const DEFAULT_STREAM_WINDOW: u32 = 15 * 1024 * 1024;
+const DEFAULT_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -47,6 +50,8 @@ pub(crate) struct TuicOptions {
     max_udp_relay_packet_size: usize,
     congestion_controller: String,
     heartbeat_interval: u64,
+    recv_window_conn: Option<Scalar>,
+    recv_window: Option<Scalar>,
     disable_mtu_discovery: bool,
     udp_over_stream: bool,
     udp_over_stream_version: i64,
@@ -105,14 +110,29 @@ impl Tuic {
         let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
         let mut config = quinn::ClientConfig::new(Arc::new(tls));
         let mut transport = TransportConfig::default();
+        let (stream_window, max_stream_window) = receive_window(
+            options.recv_window_conn,
+            DEFAULT_STREAM_WINDOW,
+            "recv-window-conn",
+        )?;
+        let (connection_window, max_connection_window) = receive_window(
+            options.recv_window,
+            DEFAULT_CONNECTION_WINDOW,
+            "recv-window",
+        )?;
         let heartbeat = if options.heartbeat_interval == 0 {
             10_000
         } else {
             options.heartbeat_interval
         };
         transport
-            .stream_receive_window((15 * 1024 * 1024u32).into())
-            .receive_window((64 * 1024 * 1024u32).into())
+            .stream_receive_window(stream_window)
+            .receive_window(connection_window)
+            .receive_window_limits(
+                max_stream_window,
+                max_connection_window,
+                std::time::Instant::now,
+            )
             .keep_alive_interval(Some(Duration::from_millis(heartbeat)));
         match options.congestion_controller.as_str() {
             "" | "cubic" => {}
@@ -209,6 +229,25 @@ impl Tuic {
             .into_iter()
             .filter(|address| !config.listens_on(*address, true)))
     }
+}
+
+fn receive_window(
+    value: Option<Scalar>,
+    default: u32,
+    field: &str,
+) -> io::Result<(VarInt, VarInt)> {
+    let value = match value {
+        None => 0,
+        Some(value) => value
+            .integer()
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| invalid(format!("invalid TUIC {field}")))?,
+    };
+    if value == 0 {
+        return Ok(((default / 10).into(), default.into()));
+    }
+    let value = VarInt::from_u64(value).map_err(|_| invalid(format!("invalid TUIC {field}")))?;
+    Ok((value, value))
 }
 
 impl TuicAssociation {
