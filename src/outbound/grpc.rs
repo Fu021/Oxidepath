@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::http::{HeaderValue, Request, Uri};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::either::Either;
 
@@ -30,12 +30,86 @@ use super::{Stream, tls};
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
+    #[serde(deserialize_with = "text")]
     grpc_service_name: String,
+    #[serde(deserialize_with = "text")]
     grpc_user_agent: String,
+    #[serde(deserialize_with = "integer")]
     ping_interval: i64,
+    #[serde(deserialize_with = "integer")]
     max_connections: i64,
+    #[serde(deserialize_with = "integer")]
     min_streams: i64,
+    #[serde(deserialize_with = "integer")]
     max_streams: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Text(String),
+    Integer(i64),
+    Unsigned(u64),
+    Float(f64),
+}
+
+pub(super) fn options<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<Options, Input::Error> {
+    Option::<Options>::deserialize(input).map(Option::unwrap_or_default)
+}
+
+fn text<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {
+    Ok(match Option::<Scalar>::deserialize(input)? {
+        None => String::new(),
+        Some(Scalar::Text(value)) => value,
+        Some(Scalar::Integer(value)) => value.to_string(),
+        Some(Scalar::Unsigned(value)) => value.to_string(),
+        Some(Scalar::Float(value)) => {
+            let value = format!("{value:E}");
+            match value.split_once('E') {
+                Some((mantissa, exponent)) => {
+                    let exponent = exponent.parse::<i32>().map_err(Input::Error::custom)?;
+                    format!("{mantissa}E{exponent:+03}")
+                }
+                None => value,
+            }
+        }
+    })
+}
+
+fn integer<'de, Input: Deserializer<'de>>(input: Input) -> Result<i64, Input::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        None => Ok(0),
+        Some(Scalar::Integer(value)) => Ok(value),
+        Some(Scalar::Unsigned(value)) => Ok(value as i64),
+        Some(Scalar::Float(value)) => Ok(value as i64),
+        Some(Scalar::Text(value)) => {
+            parse_integer(&value).ok_or_else(|| Input::Error::custom("invalid gRPC integer"))
+        }
+    }
+}
+
+fn parse_integer(value: &str) -> Option<i64> {
+    let negative = value.starts_with('-');
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (radix, digits) = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &unsigned[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &unsigned[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &unsigned[2..]),
+        [b'0', ..] if unsigned.len() > 1 => (8, &unsigned[1..]),
+        _ => (10, unsigned),
+    };
+    let digits = if radix != 10 {
+        digits.strip_prefix('_').unwrap_or(digits)
+    } else {
+        digits
+    };
+    if digits.split('_').any(str::is_empty) || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let magnitude = i128::from(u64::from_str_radix(&digits.replace('_', ""), radix).ok()?);
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
 }
 
 pub(super) struct Client {

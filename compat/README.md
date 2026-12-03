@@ -25,7 +25,7 @@
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC，支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，TCP/TLS、WebSocket 和 gRPC 的 ECH，TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | 普通 TLS 客户端指纹及其与 ECH 的组合、Reality 的更多指纹边界、复用扩展和更多证书校验用例 |
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
 | VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP、gRPC、HTTP/1.1、HTTP/2 和 HTTP/3 上的 XHTTP TCP/UDP 和独立下载端点、XHTTP 自定义请求布局与连接池（HTTP/1.1 分包上传及 HTTP/2、HTTP/3），外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、三种 HTTP 版本的 XHTTP ECH（含 HTTP/3 独立下载）、TCP/Vision/gRPC/XHTTP（HTTP/1.1 和 HTTP/2）的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、XHTTP 自定义布局线缆细节、独立下载的 Reality 和其他 ECH 组合、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
-| gRPC 出站传输 | VLESS、VMess、Trojan 的连接复用，TCP 流与 UDP 会话共用连接，`max-connections`、`min-streams`、`max-streams`、服务端单连接流数上限、空闲 PING 和断线后重建连接 | GOAWAY 和流拒绝的更多重试边界 |
+| gRPC 出站传输 | VLESS、VMess、Trojan 的连接复用，TCP 流与 UDP 会话共用连接，`max-connections`、`min-streams`、`max-streams`、服务端单连接流数上限、空闲 PING、断线后重建连接、GOAWAY 后保留既有流并为新流建连 | 流拒绝、异常 GOAWAY 和配置热重载的更多边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、节点覆写、订阅用量、缓存迁移、文件缺失及网络重试边界 |
@@ -87,7 +87,7 @@ VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握
 
 VLESS gRPC 用例分别验证 Oxidepath 出站和入站与固定版互通。明文 HTTP/2 和 TLS 均覆盖默认及自定义服务路径、错误服务名拒绝、共用监听端口的 WebSocket、跨多个 HTTP/2 帧的 TCP 载荷、IPv6，以及 XUDP 和 packetaddr 的多目标转发。
 
-gRPC 出站连接池用例统计固定版服务端接受的物理连接数。VLESS 和 VMess 覆盖明文与 TLS，Trojan 覆盖 TLS，三者均验证 TCP 与 UDP 共用连接。明文 VLESS 还覆盖首次并发建连、连接池参数组合、流关闭后复用、服务端流数限制、空闲 PING 和连接失败后恢复。
+gRPC 出站连接池用例统计固定版服务端接受的物理连接数。VLESS 和 VMess 覆盖明文与 TLS，Trojan 覆盖 TLS，三者均验证 TCP 与 UDP 共用连接。明文 VLESS 还覆盖首次并发转发、带引号的整数与池参数组合、流关闭后复用、服务端流数限制、空闲 PING、漏回 PING 后重连，以及 GOAWAY 后新旧连接同时转发。配置差分验证空值、整数文本及无效类型。
 
 VLESS 入站用例以固定版 mihomo 为客户端，分别连接固定版与 Oxidepath 的监听器。TCP/TLS 用例比较目标地址解析、用户和监听器名称、回包前缀与半关闭行为，并检查 TLS 监听器拒绝明文请求。WebSocket/WSS 用例覆盖路径匹配、查询参数、HTTP Upgrade、Fast Open，以及 VLESS 请求头分布在 early data 与后续 WebSocket 帧中的情况。
 

@@ -49,6 +49,7 @@ pub(crate) struct VmessOptions {
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
     ws_opts: websocket::Options,
+    #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
     h2_opts: v2ray_h2::Options,

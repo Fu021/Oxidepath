@@ -54,6 +54,7 @@ pub(crate) struct TrojanOptions {
     alpn: Option<Vec<String>>,
     network: String,
     ws_opts: websocket::Options,
+    #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,

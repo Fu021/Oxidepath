@@ -54,6 +54,7 @@ pub(crate) struct VlessOptions {
     reality_opts: reality::Options,
     network: String,
     ws_opts: websocket::Options,
+    #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
     http_opts: v2ray_http::Options,
     h2_opts: v2ray_h2::Options,
