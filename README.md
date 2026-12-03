@@ -1,33 +1,48 @@
-# Oxidepath
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oxidepath-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/oxidepath-icon-light.svg">
+    <img src="docs/assets/oxidepath-icon-light.svg" alt="" width="88" height="88">
+  </picture><br>
+  <img src="docs/assets/oxidepath-wordmark.svg" alt="Oxidepath" width="260">
+</h1>
 
-简体中文 · [English](README.en.md)
+<p align="center">
+  简体中文 · <a href="README.en.md">English</a>
+</p>
 
-Oxidepath 是一个实验性的 Rust 代理内核，以 mihomo `v1.19.34` 为固定行为基准。
+Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.19.34` 为基准进行复刻。
 
-## 当前支持
+<p align="center">
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2">试用下载</a> ·
+  <a href="docs/usage.md">使用指南</a> ·
+  <a href="compat/README.md">兼容性矩阵</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a>
+</p>
 
-| 范围 | 预览版 `0.1.0-alpha.2` |
+## 当前兼容进度
+
+| 类别 | `0.1.0-alpha.2` 的主要覆盖 |
 | --- | --- |
-| 入站 | HTTP 正向代理与 CONNECT、SOCKS4/4a CONNECT、SOCKS5 TCP/UDP、Trojan TCP/UDP，以及支持 XUDP/packetaddr 的 VLESS TCP、WebSocket、HTTP Upgrade 和 gRPC。HTTP、SOCKS、mixed、Trojan 和 VLESS 命名监听器支持双向 TLS。HTTP 和 SOCKS 支持 TCP 用户认证、局域网监听和来源限制 |
-| 出站 | SOCKS5 TCP/UDP、HTTP CONNECT、Shadowsocks AEAD 和 AEAD-2022 TCP/UDP 与 UDP over TCP、AnyTLS TCP/UDP（会话复用、浏览器指纹、ECH、ShadowTLS v1–v3）、Hysteria2 QUIC TCP/UDP（Salamander、Gecko、端口跳跃、ECH）、TUIC v5 TCP/UDP。Snell 支持 v1–v6 TCP、v3–v6 UDP，以及 v1–v5 的 HTTP 和 TLS simple-obfs。Trojan 支持 TCP/UDP、WebSocket、HTTP Upgrade、gRPC 和 ECH。VMess 和 VLESS 支持 TCP、WebSocket early data、HTTP、HTTP Upgrade、HTTP/2、gRPC、XUDP/packetaddr 与 ECH。SOCKS5、HTTP CONNECT、Trojan、VMess 和 VLESS 支持 TLS。Trojan、VMess 和 VLESS 支持 TCP 和 gRPC 上的 Reality。VLESS 另支持 Vision 与 HTTP/1.1、HTTP/2、HTTP/3 上的 XHTTP，含 ECH、独立下载、HTTP/1.1 分包上传复用和 HTTP/2、HTTP/3 连接复用。Vision 和 HTTP/1.1、HTTP/2 上的 XHTTP 可与 Reality 组合 |
-| 路由 | 域名、CIDR、端口范围、TCP/UDP、入站名称和规则集匹配，支持逻辑条件、嵌套子规则、`DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、已配置的出站、`select`、`url-test`、`fallback`、`load-balance` 代理组和全局模式 |
-| DNS | UDP/TCP 监听、UDP/TCP/DoT/DoH 上游、按域名和规则集选择上游、域名和 CIDR 回退过滤、静态 hosts、TTL 缓存、内存 fake-IP 和 `redir-host` |
-| 规则集 | 内联、本地文件、HTTP(S)，支持 YAML、文本和 MRS v1、缓存与定时刷新 |
-| 代理订阅 | 内联、本地文件和 HTTP(S) YAML 节点，支持代理组、名称筛选、缓存、刷新和基础健康检查 |
-| 控制器 | 本机 REST/WebSocket、代理组切换与选择持久化、测速、规则和连接统计、规则启停、配置热重载 |
+| **出站协议** | AnyTLS、Shadowsocks、Hysteria2、TUIC v5、Snell、Trojan、VMess、VLESS、SOCKS5、HTTP CONNECT。部分协议支持 Reality、Vision、XHTTP、gRPC、WebSocket、ECH 或 ShadowTLS。 |
+| **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、Trojan、VLESS。部分命名监听器支持 TLS 和客户端证书认证。 |
+| **路由与代理组** | 域名、CIDR、端口、协议和规则集匹配，支持子规则、逻辑条件以及 `select`、`url-test`、`fallback`、`load-balance`。 |
+| **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH 上游，域名分流、回退过滤、hosts、TTL 缓存、内存 fake-IP 和 `redir-host`。 |
+| **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。 |
+| **控制器** | 本机 REST/WebSocket、代理组切换、测速、连接和规则统计，以及配置热重载。 |
 
-Hysteria2 支持配置 BBR 档位、QUIC 流和连接接收窗口的初始值及自动增长上限。其他入站和出站代理协议、其他订阅格式、TUN、透明代理、DoQ 和 fake-IP 持久化仍待实现。差分验证范围见[兼容性矩阵](compat/README.md)。
+TUN、透明代理、DoQ、fake-IP 持久化，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
 
-## 安装
+## 安装和试用
 
-Linux x86-64 和 ARM64 预览包及 SHA-256 校验文件可从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载。安装步骤见[使用指南](docs/usage.md#安装)。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
 
-crates.io 上的 `0.1.0-alpha.1` 预览版支持本机 HTTP CONNECT、SOCKS5 TCP 和基础路由。
+## 开发和贡献
 
-```sh
-cargo install oxidepath --version '=0.1.0-alpha.1' --locked
-```
+欢迎提交可复现的兼容性差异、补充协议和回归用例，或改进文档。从[贡献指南](CONTRIBUTING.md)开始，了解如何报告问题和提交 PR。
 
-[使用指南](docs/usage.md)包含开发版安装和配置示例。其他资料见[文档导航](docs/README.md)。
+- [开发约定](AGENTS.md)包含构建、差分和 Rust Anything 验证命令。
+- [架构与目录](docs/architecture.md)说明协议实现、路由、DNS 和兼容测试的代码位置。
+- [文档导航](docs/README.md)汇总使用指南、兼容矩阵和性能基准。
 
-许可证为 GPL-3.0-only。
+项目采用 [GPL-3.0-only](LICENSE) 许可证。

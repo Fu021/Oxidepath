@@ -1,33 +1,48 @@
-# Oxidepath
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oxidepath-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/oxidepath-icon-light.svg">
+    <img src="docs/assets/oxidepath-icon-light.svg" alt="" width="88" height="88">
+  </picture><br>
+  <img src="docs/assets/oxidepath-wordmark.svg" alt="Oxidepath" width="260">
+</h1>
 
-[简体中文](README.md) · English
+<p align="center">
+  <a href="README.md">简体中文</a> · English
+</p>
 
-Oxidepath is an experimental Rust proxy core targeting behavioral compatibility with mihomo `v1.19.34`.
+Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo using `v1.19.34` as the reference.
 
-## Current support
+<p align="center">
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2">Download the preview</a> ·
+  <a href="docs/usage.md">Usage guide</a> ·
+  <a href="compat/README.md">Compatibility matrix</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-| Area | Preview version `0.1.0-alpha.2` |
+## Compatibility
+
+| Area | Highlights in `0.1.0-alpha.2` |
 | --- | --- |
-| Inbounds | HTTP forwarding and CONNECT, SOCKS4/4a CONNECT, SOCKS5 TCP/UDP, Trojan TCP/UDP, and VLESS over TCP, WebSocket, HTTP Upgrade, and gRPC with XUDP/packetaddr support. Named HTTP, SOCKS, mixed, Trojan, and VLESS listeners support mutual TLS. HTTP and SOCKS support TCP user authentication, LAN binding, and TCP source filtering |
-| Outbounds | SOCKS5 TCP/UDP, HTTP CONNECT, Shadowsocks AEAD and AEAD-2022 TCP/UDP with UDP over TCP, AnyTLS TCP/UDP with session reuse, browser fingerprints, ECH, and ShadowTLS v1–v3, Hysteria2 TCP/UDP over QUIC with Salamander, Gecko, port hopping, and ECH, and TUIC v5 TCP/UDP. Snell supports TCP in v1–v6, UDP in v3–v6, and HTTP and TLS simple-obfs in v1–v5. Trojan supports TCP/UDP, WebSocket, HTTP Upgrade, gRPC, and ECH. VMess and VLESS support TCP, WebSocket early data, HTTP, HTTP Upgrade, HTTP/2, gRPC, XUDP/packetaddr, and ECH. SOCKS5, HTTP CONNECT, Trojan, VMess, and VLESS support TLS. Trojan, VMess, and VLESS support Reality over TCP and gRPC. VLESS also supports Vision and XHTTP over HTTP/1.1, HTTP/2, and HTTP/3, with ECH, separate download endpoints, and connection reuse for HTTP/1.1 packet uploads and over HTTP/2 and HTTP/3. Vision and XHTTP over HTTP/1.1 and HTTP/2 can use Reality |
-| Routing | Domain, CIDR, port range, TCP/UDP, inbound name and rule-set matching, with logical conditions, nested sub-rules, `DIRECT`, `REJECT`, `PASS`, `PASS-RULE`, configured outbounds, `select`, `url-test`, `fallback` and `load-balance` proxy groups, and global mode |
-| DNS | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, upstream selection by domain and rule set, domain and CIDR fallback filters, static hosts, TTL cache, in-memory fake IPs and `redir-host` |
-| Rule providers | Inline, file and HTTP(S) sources, YAML, text and MRS v1, caching and scheduled refresh |
-| Proxy providers | Inline, local file and HTTP(S) YAML nodes, with proxy groups, name filters, caching, refresh and basic health checks |
-| Controller | Loopback REST/WebSocket, proxy group switching and selection persistence, delay tests, rule and connection statistics, rule toggles and config reload |
+| **Outbound protocols** | AnyTLS, Shadowsocks, Hysteria2, TUIC v5, Snell, Trojan, VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. |
+| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, and VLESS. Selected named listeners support TLS and client certificate authentication. |
+| **Routing and proxy groups** | Domain, CIDR, port, protocol, and rule-set matching, with sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
+| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory fake IPs, and `redir-host`. |
+| **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions with refresh and basic health checks. Rule sets support YAML, text, and MRS v1. |
+| **Controller** | Loopback REST/WebSocket, proxy group switching, latency tests, connection and rule statistics, and config reloads. |
 
-Hysteria2 supports BBR profiles and configurable initial sizes and growth limits for QUIC stream and connection receive windows. Other inbound and outbound proxy protocols, other subscription formats, TUN, transparent proxying, DoQ and persistent fake IPs are pending. See the [compatibility matrix](compat/README.md) (Chinese) for verified cases.
+TUN, transparent proxying, DoQ, persistent fake IPs, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
 
-## Install
+## Install and Try
 
-Linux x86-64 and ARM64 preview packages and SHA-256 checksums are available from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2). See the [usage guide](docs/usage.md#安装) for installation.
+Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it, then use the [sample configuration](docs/usage.md#本机运行) to start a local HTTP or SOCKS proxy.
 
-The published `0.1.0-alpha.1` preview provides loopback HTTP CONNECT, SOCKS5 TCP and basic routing.
+## Development and Contributions
 
-```sh
-cargo install oxidepath --version '=0.1.0-alpha.1' --locked
-```
+Reproducible compatibility reports, protocol implementations, regression cases, and documentation improvements are welcome. Start with the [contribution guide](CONTRIBUTING.md) for reporting an issue or opening a pull request.
 
-The [usage guide](docs/usage.md) and [documentation index](docs/README.md) are in Chinese.
+- [Development guidelines](AGENTS.md) cover build commands, differential tests, and Rust Anything checks.
+- [Architecture and layout](docs/architecture.md) show where protocols, routing, DNS, and compatibility cases live.
+- The [documentation index](docs/README.md) links to usage, compatibility, and benchmark documentation. Project documentation is in Chinese.
 
-Licensed under GPL-3.0-only.
+Licensed under [GPL-3.0-only](LICENSE).
