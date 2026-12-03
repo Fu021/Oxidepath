@@ -321,25 +321,21 @@ impl Incoming {
     async fn read(&mut self) -> io::Result<Frame> {
         loop {
             let data = &self.buffered[self.offset..];
-            let reserve = if data.len() >= HEADER_LEN {
+            if data.len() >= HEADER_LEN {
                 let length = usize::from(u16::from_be_bytes([data[5], data[6]]));
-                let frame_len = HEADER_LEN + length;
-                if data.len() >= frame_len {
+                if data.len() >= HEADER_LEN + length {
                     let start = self.offset + HEADER_LEN;
-                    self.offset += frame_len;
+                    self.offset += HEADER_LEN + length;
                     return Ok(Frame {
                         command: data[0],
                         id: u32::from_be_bytes(data[1..5].try_into().unwrap()),
                         payload: start..self.offset,
                     });
                 }
-                (frame_len - data.len()).min(BUFFER_LEN)
-            } else {
-                BUFFER_LEN
-            };
+            }
             self.buffered.drain(..self.offset);
             self.offset = 0;
-            self.buffered.reserve(reserve);
+            self.buffered.reserve(BUFFER_LEN);
             if self.reader.read_buf(&mut self.buffered).await? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
