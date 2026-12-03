@@ -281,6 +281,8 @@ def draw(directory, filename, batch, font):
     if filename.endswith("-controls"):
         title = f"AnyTLS 短回显 · {stream_count} 流后的尾延迟与空闲会话对照"
         panels = ANYTLS_CONTROLS
+    if first["parameters"].get("anytls_echo_origin_process"):
+        title += " · 独立回显进程"
     figure, axes = plt.subplots(len(panels) // 2, 2, figsize=(11.6, 2.8 * len(panels) / 2 + 1.0))
     figure.subplots_adjust(left=0.13, right=0.97, top=0.81 if len(panels) == 4 else 0.86,
                            bottom=0.11, hspace=0.74, wspace=0.35)

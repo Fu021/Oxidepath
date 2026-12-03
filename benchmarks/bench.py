@@ -138,6 +138,8 @@ def origin(server_type, handler, tls=None, *, separate_process=False):
     host = "::1" if server_type.address_family == socket.AF_INET6 else LOOPBACK
     with server_type((host, 0), handler) as server:
         server.tls = tls
+        if isinstance(server, socketserver.ThreadingTCPServer):
+            server.daemon_threads = True
         if separate_process:
             worker = multiprocessing.get_context("fork").Process(target=server.serve_forever)
             worker.start()
@@ -147,8 +149,6 @@ def origin(server_type, handler, tls=None, *, separate_process=False):
                 worker.terminate()
                 worker.join()
             return
-        if isinstance(server, socketserver.ThreadingTCPServer):
-            server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -590,7 +590,8 @@ def rule_config(proxy, scenario, count):
     })
 
 
-def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False, tls=None):
+def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False, tls=None,
+          echo_target=None):
     host, target = server.server_address[:2]
     controller = None
     upstream = None
@@ -671,7 +672,8 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                     time.sleep(remaining)
                 echo_start = time.monotonic()
             result["latency"] = tcp_latency(
-                proxy, target, TCP_LATENCY_REQUESTS, tls, host=host, record_samples=args.suite == "anytls",
+                proxy, echo_target or target, TCP_LATENCY_REQUESTS, tls,
+                host=host, record_samples=args.suite == "anytls",
             )
             if probe_delay is not None:
                 after, current = upstream_sockets(upstream_port)
@@ -747,7 +749,7 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         try:
             with running_process(binary, config, proxy, environment=environment):
                 time.sleep(args.warmup)
-                result["echo_controls"] = anytls_tail_controls(proxy, target, host, upstream_port)
+                result["echo_controls"] = anytls_tail_controls(proxy, echo_target or target, host, upstream_port)
         except (OSError, RuntimeError) as error:
             result["echo_control_error"] = str(error)
     return result
@@ -950,6 +952,8 @@ def main():
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
     parser.add_argument("--anytls-tail-controls", action="store_true",
                         help="measure fresh and reused AnyTLS short echoes on an isolated idle proxy")
+    parser.add_argument("--anytls-echo-origin-process", action="store_true",
+                        help="run the AnyTLS short echo origin separately from the download origin")
     parser.add_argument("--anytls-udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="AnyTLS UDP load (repeatable, default: 1000, 5000, 10000)")
     args = parser.parse_args()
@@ -969,8 +973,10 @@ def main():
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
     ):
         parser.error("--anytls-echo-probe-delay-ms requires a nonnegative delay and an explicit AnyTLS TCP workload")
-    if args.anytls_tail_controls and (args.suite != "anytls" or args.scenario != ["anytls-tcp"]):
-        parser.error("--anytls-tail-controls requires --suite anytls --scenario anytls-tcp")
+    if (args.anytls_tail_controls or args.anytls_echo_origin_process) and (
+        args.suite != "anytls" or args.scenario != ["anytls-tcp"]
+    ):
+        parser.error("AnyTLS echo controls and separate origin require --suite anytls --scenario anytls-tcp")
     if args.tcp_inbound == "http-connect" and (
         not args.scenario or any(name not in TCP_TRANSFERS for name in args.scenario)
     ):
@@ -1047,6 +1053,7 @@ def main():
                 "anytls_seconds": args.anytls_seconds, "anytls_udp_rates": args.anytls_udp_rate,
                 "anytls_echo_probe_delay_ms": args.anytls_echo_probe_delay_ms,
                 "anytls_tail_controls": args.anytls_tail_controls,
+                "anytls_echo_origin_process": args.anytls_echo_origin_process,
                 "udp_origin_process": args.udp_origin_process,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
@@ -1148,8 +1155,17 @@ def main():
                 if args.scenario and workload not in args.scenario:
                     continue
                 client_tls, server_tls = tls_contexts if handler is TlsTcpOrigin else (None, None)
-                with origin(server_type, handler, server_tls,
-                            separate_process=args.udp_origin_process and workload in UDP_WORKLOADS) as server:
+                with ExitStack() as workload_services:
+                    echo_target = None
+                    if args.anytls_echo_origin_process:
+                        echo_server = workload_services.enter_context(
+                            origin(IPv6TcpServer, TcpOrigin, separate_process=True)
+                        )
+                        echo_target = echo_server.server_address[1]
+                    server = workload_services.enter_context(origin(
+                        server_type, handler, server_tls,
+                        separate_process=args.udp_origin_process and workload in UDP_WORKLOADS,
+                    ))
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):
@@ -1164,6 +1180,7 @@ def main():
                                 result = trial(
                                     binaries[name], server, args, scenario, udp_rate, fixture,
                                     relay_size=relay_sizes.get(name), meow=name == "meow", tls=client_tls,
+                                    echo_target=echo_target,
                                 )
                             except (OSError, RuntimeError) as error:
                                 if not args.keep_going:

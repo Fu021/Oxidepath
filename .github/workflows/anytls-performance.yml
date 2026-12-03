@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-buffer, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -355,6 +355,29 @@ jobs:
               "${shared[@]}" --tcp-streams 4 \
               > "$RUNNER_TEMP/anytls-results/anytls-upload-4.json" || status=$?
           fi
+          exit "$status"
+      - name: Isolate the AnyTLS short echo origin
+        if: env.PROFILE == 'anytls-tail-origin'
+        env:
+          REPLICA: ${{ matrix.replica }}
+        run: |
+          status=0
+          modes=(shared separate)
+          if [[ "$REPLICA" == 2 ]]; then
+            modes=(separate shared)
+          fi
+          for mode in "${modes[@]}"; do
+            flags=()
+            if [[ "$mode" == separate ]]; then
+              flags=(--anytls-echo-origin-process)
+            fi
+            python3 benchmarks/bench.py --suite anytls --scenario anytls-tcp \
+              --baseline "$RUNNER_TEMP/oxidepath-main-bin" \
+              --candidate "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+              --meow "$RUNNER_TEMP/meow" --rounds 8 --warmup 0.75 --keep-going \
+              --tcp-streams 64 --anytls-seconds 3 "${flags[@]}" \
+              > "$RUNNER_TEMP/anytls-results/anytls-tcp-64-echo-$mode.json" || status=$?
+          done
           exit "$status"
       - name: Interleave direct UDP and short TCP echo
         if: env.PROFILE == 'direct'

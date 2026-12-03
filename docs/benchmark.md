@@ -87,6 +87,8 @@ done
 
 `anytls-tail` 测 64 流下载后的即时回显，并在 0、25 和 100 毫秒三档采集回显前后的上游 TCP 套接字。0 毫秒档包含快照耗时。记录实际等待、保留连接和新增端点，快照可能漏掉两次采样之间消失的连接。即时回显同轮另启动独立代理，先验证新建一条会话，再验证空闲 50 毫秒后复用这一会话，两次都完成全部回显才进入空闲会话对照图。`python3 benchmarks/analyze_anytls_tail.py benchmarks/results/actions-<运行号>` 汇总建连、第一条回显、建连至第三条和第十二条回显、P99 与套接字观察。
 
+`anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
+
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 
 `additional` 测 VMess AEAD、VLESS TCP/TLS、Snell v3 和 TUIC v5 的四流下载及 UDP 回显。锁定版 meow-rs 缺少 TUIC 客户端，TUIC 使用其余三方。`dns-rules` 分开测 DNS 热缓存、fake-IP，以及 1,000 / 20,000 条域名或 CIDR 的现有规则集匹配路径。规则基准计入真实 SOCKS5 建连和短回显，名单用不合并的 CIDR 项。
