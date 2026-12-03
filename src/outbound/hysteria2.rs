@@ -8,16 +8,16 @@ use std::{
 
 use hyper::header::HeaderValue;
 use quinn::{TransportConfig, crypto::rustls::QuicClientConfig};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, group::invalid, tls};
+use super::{HealthHistory, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria2::{Association, Client, Obfuscation, PortHopping},
+        hysteria2::{Association, Client, Dialer, Obfuscation, PortHopping, Session},
         quic,
         statistics::make_id,
     },
@@ -43,6 +43,10 @@ pub(crate) struct Hysteria2Options {
     certificate: String,
     private_key: String,
     udp_mtu: usize,
+    #[serde(deserialize_with = "handshake_timeout")]
+    handshake_timeout: Option<Duration>,
+    #[serde(deserialize_with = "bandwidth")]
+    down: u64,
     #[serde(rename = "udp")]
     _udp: bool,
     obfs: String,
@@ -55,10 +59,15 @@ pub(crate) struct Hysteria2 {
     pub name: String,
     pub id: String,
     pub health: HealthHistory,
-    pub server: Target,
+    upstream: Arc<Upstream>,
+    client: Client,
+}
+
+struct Upstream {
+    server: Target,
     password: HeaderValue,
     server_name: String,
-    client: Client,
+    dialer: Dialer,
     tls: Tls,
     hopping: Option<PortHopping>,
 }
@@ -136,51 +145,80 @@ impl Hysteria2 {
             name: options.name,
             id: make_id(),
             health: HealthHistory::default(),
-            server: Target {
-                host: options.server,
-                port: options.port,
-            },
-            password,
-            server_name,
-            client: Client::new(options.udp_mtu, obfuscation),
-            tls,
-            hopping,
+            upstream: Arc::new(Upstream {
+                server: Target {
+                    host: options.server,
+                    port: options.port,
+                },
+                password,
+                server_name,
+                dialer: Dialer::new(options.udp_mtu, obfuscation, options.down),
+                tls,
+                hopping,
+            }),
+            client: Client::new(options.handshake_timeout),
         })
+    }
+
+    pub fn server(&self) -> &Target {
+        &self.upstream.server
     }
 
     pub async fn connect(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(quic::Stream, IpAddr)> {
-        let session = self
-            .client
-            .session(
-                self.addresses(config, resolver),
-                self.tls.config(config, resolver),
-                &self.server_name,
-                &self.password,
-            )
-            .await?;
+        let session = self.session(config, resolver).await?;
         let remote = session.remote_ip();
         Ok((session.connect(target).await?, remote))
     }
 
     pub async fn associate(
         &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
+        self.session(config, resolver).await?.associate()
+    }
+
+    async fn session(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Arc<Session>> {
         self.client
-            .session(
-                self.addresses(config, resolver),
-                self.tls.config(config, resolver),
+            .session(|| {
+                let upstream = Arc::clone(&self.upstream);
+                let config = Arc::clone(config);
+                let resolver = resolver.cloned();
+                async move { upstream.connect(config, resolver).await }
+            })
+            .await
+    }
+}
+
+impl Upstream {
+    async fn connect(
+        &self,
+        config: Arc<Config>,
+        resolver: Option<Arc<Resolver>>,
+    ) -> io::Result<Session> {
+        let addresses: Vec<_> = self
+            .addresses(&config, resolver.as_deref())
+            .await?
+            .collect();
+        let tls = self.tls.config(&config, resolver.as_deref()).await?;
+        drop(config);
+        self.dialer
+            .connect(
+                addresses.into_iter(),
+                &tls,
                 &self.server_name,
                 &self.password,
             )
-            .await?
-            .associate()
+            .await
     }
 
     async fn addresses(
@@ -246,4 +284,63 @@ fn range_argument<'de, Input: Deserializer<'de>>(input: Input) -> Result<String,
         Some(Value::Unsigned(value)) => value.to_string(),
         None => String::new(),
     })
+}
+
+fn handshake_timeout<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<Option<Duration>, Input::Error> {
+    let Some(value) = Option::<Scalar>::deserialize(input)? else {
+        return Ok(None);
+    };
+    let seconds = value
+        .integer()
+        .ok_or_else(|| Input::Error::custom("invalid Hysteria2 handshake timeout"))?;
+    let nanos = seconds.wrapping_mul(1_000_000_000);
+    Ok(u64::try_from(nanos)
+        .ok()
+        .filter(|&nanos| nanos != 0)
+        .map(Duration::from_nanos))
+}
+
+fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {
+    Option::<Scalar>::deserialize(input)?
+        .map(|value| value.text().map(|text| bytes_per_second(&text)))
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(Input::Error::custom)
+}
+
+fn bytes_per_second(value: &str) -> u64 {
+    if let Ok(mbps) = value.parse::<i64>() {
+        return u64::try_from(mbps)
+            .unwrap_or_default()
+            .wrapping_mul(1_000_000)
+            / 8;
+    }
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return 0;
+    }
+    let (magnitude, unit) = value.split_at(digits);
+    let unit = unit.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let (unit, divisor) = if let Some(unit) = unit.strip_suffix("bps") {
+        (unit, 8)
+    } else if let Some(unit) = unit.strip_suffix("Bps") {
+        (unit, 1)
+    } else {
+        return 0;
+    };
+    let factor = match unit {
+        "" => 1,
+        "K" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        _ => return 0,
+    };
+    magnitude
+        .parse::<u64>()
+        .unwrap_or(u64::MAX)
+        .wrapping_mul(factor)
+        / divisor
 }

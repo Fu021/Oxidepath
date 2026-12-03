@@ -572,7 +572,9 @@ pub(super) async fn run_session(
                 {
                     let open = async {
                         match entry.as_ref() {
-                            Entry::Hysteria2(proxy) => proxy.associate(config, resolver).await.map(QuicAssociation::Hysteria2),
+                            Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
+                                proxy.associate(config, snapshot.resolver.as_ref())
+                            }).await.map(QuicAssociation::Hysteria2),
                             Entry::Tuic(proxy) => proxy.associate(address, config, resolver).await.map(QuicAssociation::Tuic),
                             _ => unreachable!(),
                         }

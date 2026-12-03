@@ -7,6 +7,7 @@ mod hysteria2;
 mod load_balance;
 mod provider;
 mod reality;
+mod scalar;
 mod shadowsocks;
 mod shadowsocks2022;
 mod snell;
@@ -157,7 +158,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
-            Self::Hysteria2(proxy) => &proxy.server,
+            Self::Hysteria2(proxy) => proxy.server(),
             Self::Trojan(proxy) => &proxy.server,
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,

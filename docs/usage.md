@@ -292,7 +292,9 @@ rules:
 
 使用混淆的节点需设置 `obfs: salamander` 或 `obfs: gecko`，以及与服务端相同的 `obfs-password`。Gecko 可通过 `obfs-min-packet-size` 和 `obfs-max-packet-size` 设置填充后的包大小范围，默认分别为 512 和 1200 字节。
 
-上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。`up`/`down` 和 Realm 仍待支持。
+上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。
+
+`handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接；省略或小于等于零时沿用调用方的期限。`down` 指定接收带宽，例如 `down: "50 Mbps"`，认证时通知服务端；纯整数按 Mbps 解释。`up`、服务端上行带宽限制及 Realm 仍待支持。
 
 上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 

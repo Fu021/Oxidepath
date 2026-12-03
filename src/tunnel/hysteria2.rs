@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
@@ -21,8 +22,9 @@ use quinn::{
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, mpsc, watch},
     task::AbortHandle,
+    time::{Instant, sleep, timeout_at},
 };
 
 use super::{
@@ -42,9 +44,40 @@ const RECEIVE_QUEUE: usize = 64;
 type Receivers = Mutex<HashMap<u32, mpsc::Sender<Bytes>>>;
 
 pub(crate) struct Client {
-    session: AsyncMutex<Option<Arc<Session>>>,
+    state: AsyncMutex<SessionState>,
+    handshake_timeout: Option<Duration>,
+}
+
+#[derive(Default)]
+enum SessionState {
+    #[default]
+    Idle,
+    Connected(Arc<Session>),
+    Handshaking(Handshake),
+}
+
+type HandshakeResult = Result<Arc<Session>, Arc<io::Error>>;
+
+struct Handshake {
+    result: watch::Receiver<Option<HandshakeResult>>,
+    task: AbortHandle,
+}
+
+#[derive(Debug)]
+struct HandshakeTimeout;
+
+impl std::fmt::Display for HandshakeTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Hysteria2 handshake timed out")
+    }
+}
+
+impl std::error::Error for HandshakeTimeout {}
+
+pub(crate) struct Dialer {
     udp_mtu: usize,
     obfuscation: Option<Obfuscation>,
+    download: u64,
 }
 
 pub(crate) struct Session {
@@ -72,42 +105,140 @@ pub(crate) struct Association {
 }
 
 impl Client {
-    pub fn new(udp_mtu: usize, obfuscation: Option<Obfuscation>) -> Self {
+    pub fn new(handshake_timeout: Option<Duration>) -> Self {
         Self {
-            session: AsyncMutex::new(None),
+            state: AsyncMutex::default(),
+            handshake_timeout,
+        }
+    }
+
+    pub async fn session<Dial>(&self, dial: impl FnOnce() -> Dial) -> io::Result<Arc<Session>>
+    where
+        Dial: Future<Output = io::Result<Session>> + Send + 'static,
+    {
+        let mut state = self.state.lock().await;
+        match &*state {
+            SessionState::Connected(session) if session.connection.close_reason().is_none() => {
+                return Ok(Arc::clone(session));
+            }
+            SessionState::Handshaking(handshake) => {
+                let (completed, running) = {
+                    let result = handshake.result.borrow();
+                    (result.clone(), handshake.result.has_changed().is_ok())
+                };
+                if let Some(Ok(session)) = completed {
+                    if session.connection.close_reason().is_none() {
+                        *state = SessionState::Connected(Arc::clone(&session));
+                        return Ok(session);
+                    }
+                } else if completed.is_none() && running {
+                    let result = handshake.result.clone();
+                    drop(state);
+                    return wait_for_handshake(result).await;
+                }
+            }
+            _ => {}
+        }
+
+        let Some(handshake_timeout) = self.handshake_timeout else {
+            let session = Arc::new(dial().await?);
+            *state = SessionState::Connected(Arc::clone(&session));
+            return Ok(session);
+        };
+        let (complete, result) = watch::channel(None);
+        let deadline = Instant::now() + handshake_timeout;
+        let dial = dial();
+        let task = tokio::spawn(async move {
+            let result = match timeout_at(deadline, dial).await {
+                Ok(result) => result,
+                Err(_) => Err(handshake_timeout_error()),
+            };
+            let _ = complete.send(Some(result.map(Arc::new).map_err(Arc::new)));
+        });
+        *state = SessionState::Handshaking(Handshake {
+            result: result.clone(),
+            task: task.abort_handle(),
+        });
+        drop(state);
+        wait_for_handshake(result).await
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn wait_for_handshake(
+    mut result: watch::Receiver<Option<HandshakeResult>>,
+) -> io::Result<Arc<Session>> {
+    let completed = result
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))?;
+    match completed.as_ref().unwrap() {
+        Ok(session) => Ok(Arc::clone(session)),
+        Err(error) if is_handshake_timeout(error) => Err(handshake_timeout_error()),
+        Err(error) => Err(io::Error::new(error.kind(), Arc::clone(error))),
+    }
+}
+
+fn handshake_timeout_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, HandshakeTimeout)
+}
+
+fn is_handshake_timeout(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<HandshakeTimeout>())
+}
+
+pub(crate) async fn retry_handshake<Value, Attempt>(
+    attempt: impl Fn() -> Attempt,
+) -> io::Result<Value>
+where
+    Attempt: Future<Output = io::Result<Value>>,
+{
+    let mut result = attempt().await;
+    for exponent in 0..9 {
+        if !result.as_ref().is_err_and(is_handshake_timeout) {
+            break;
+        }
+        let delay = rand::rng().random_range(10..=(10u64 << exponent).min(1000));
+        sleep(Duration::from_millis(delay)).await;
+        result = attempt().await;
+    }
+    result
+}
+
+impl Dialer {
+    pub fn new(udp_mtu: usize, obfuscation: Option<Obfuscation>, download: u64) -> Self {
+        Self {
             udp_mtu: if udp_mtu == 0 {
                 DEFAULT_UDP_MTU
             } else {
                 udp_mtu
             },
             obfuscation,
+            download,
         }
     }
 
-    pub async fn session(
+    pub async fn connect(
         &self,
-        addresses: impl Future<
-            Output = io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>>,
-        >,
-        config: impl Future<Output = io::Result<quinn::ClientConfig>>,
+        addresses: impl Iterator<Item = (SocketAddr, Option<PortHopping>)>,
+        config: &quinn::ClientConfig,
         server_name: &str,
         password: &HeaderValue,
-    ) -> io::Result<Arc<Session>> {
-        let mut current = self.session.lock().await;
-        if let Some(session) = current.as_ref()
-            && session.connection.close_reason().is_none()
-        {
-            return Ok(Arc::clone(session));
-        }
-        let addresses = addresses.await?;
-        let config = config.await?;
+    ) -> io::Result<Session> {
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
         for (address, hopping) in addresses {
             match self
-                .authenticate(&config, address, server_name, password, hopping)
+                .authenticate(config, address, server_name, password, hopping)
                 .await
             {
-                Ok(session) => return Ok(Arc::clone(current.insert(Arc::new(session)))),
+                Ok(session) => return Ok(session),
                 Err(error) => failure = error,
             }
         }
@@ -137,7 +268,7 @@ impl Client {
                 .map_err(io::Error::other)?;
         let request = Request::post("https://hysteria/auth")
             .header("hysteria-auth", password)
-            .header("hysteria-cc-rx", "0")
+            .header("hysteria-cc-rx", self.download)
             .header("hysteria-padding", padding(256..2048))
             .body(())
             .map_err(io::Error::other)?;

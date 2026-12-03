@@ -101,7 +101,13 @@ pub(crate) async fn dial(
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
-    dial_policy(&route.selection.policy, &route.target, config, resolver).await
+    let policy = &route.selection.policy;
+    let attempt = || dial_policy(policy, &route.target, config, resolver);
+    if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Hysteria2(_))) {
+        hysteria2::retry_handshake(attempt).await
+    } else {
+        attempt().await
+    }
 }
 
 pub(crate) async fn dial_policy(
@@ -157,7 +163,7 @@ pub(crate) async fn dial_policy(
                     Some((Either::Left(Box::new(stream)), remote))
                 }
                 Entry::Hysteria2(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                     Some((Either::Right(Box::new(stream)), remote))
                 }
                 Entry::Tuic(proxy) => {

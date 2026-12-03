@@ -36,6 +36,7 @@ Oxidepath/
 │   │   ├── load_balance.rs     轮询、一致性哈希和会话黏性
 │   │   ├── provider.rs          代理订阅、节点筛选及刷新
 │   │   ├── reality.rs           Reality 客户端密钥交换与服务端认证
+│   │   ├── scalar.rs            配置标量的整数与字符串转换
 │   │   ├── shadowsocks.rs       Shadowsocks AEAD 密钥派生、TCP 分帧和 UDP 封装
 │   │   ├── shadowsocks2022.rs   Shadowsocks AEAD-2022 密钥、TCP 与 UDP 会话
 │   │   ├── snell.rs             Snell 出站选项与拨号
@@ -139,6 +140,7 @@ Oxidepath/
 │   ├── anytls_fingerprint_cases.py AnyTLS 浏览器握手和转发差分
 │   ├── anytls_shadowtls_cases.py AnyTLS ShadowTLS v1–v3 握手和转发差分
 │   ├── hysteria2_cases.py      Hysteria2 的 TCP、UDP、分片和 TLS 差分
+│   ├── hysteria2_handshake_cases.py Hysteria2 握手期限和接收带宽协商差分
 │   ├── hysteria2_hop_cases.py  Hysteria2 的端口集合和会话内端口跳跃差分
 │   ├── hysteria2_obfs_cases.py Hysteria2 的 Salamander 与 Gecko 差分
 │   ├── quic_ech_cases.py       Hysteria2 与 TUIC 的 ECH 行为差分

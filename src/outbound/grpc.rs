@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-use super::{Stream, tls};
+use super::{Stream, scalar::Scalar, tls};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -44,15 +44,6 @@ pub(super) struct Options {
     max_streams: i64,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Scalar {
-    Text(String),
-    Integer(i64),
-    Unsigned(u64),
-    Float(f64),
-}
-
 pub(super) fn options<'de, Input: Deserializer<'de>>(
     input: Input,
 ) -> Result<Options, Input::Error> {
@@ -60,56 +51,20 @@ pub(super) fn options<'de, Input: Deserializer<'de>>(
 }
 
 fn text<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {
-    Ok(match Option::<Scalar>::deserialize(input)? {
-        None => String::new(),
-        Some(Scalar::Text(value)) => value,
-        Some(Scalar::Integer(value)) => value.to_string(),
-        Some(Scalar::Unsigned(value)) => value.to_string(),
-        Some(Scalar::Float(value)) => {
-            let value = format!("{value:E}");
-            match value.split_once('E') {
-                Some((mantissa, exponent)) => {
-                    let exponent = exponent.parse::<i32>().map_err(Input::Error::custom)?;
-                    format!("{mantissa}E{exponent:+03}")
-                }
-                None => value,
-            }
-        }
-    })
+    Option::<Scalar>::deserialize(input)?
+        .map(Scalar::text)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(Input::Error::custom)
 }
 
 fn integer<'de, Input: Deserializer<'de>>(input: Input) -> Result<i64, Input::Error> {
     match Option::<Scalar>::deserialize(input)? {
         None => Ok(0),
-        Some(Scalar::Integer(value)) => Ok(value),
-        Some(Scalar::Unsigned(value)) => Ok(value as i64),
-        Some(Scalar::Float(value)) => Ok(value as i64),
-        Some(Scalar::Text(value)) => {
-            parse_integer(&value).ok_or_else(|| Input::Error::custom("invalid gRPC integer"))
-        }
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| Input::Error::custom("invalid gRPC integer")),
     }
-}
-
-fn parse_integer(value: &str) -> Option<i64> {
-    let negative = value.starts_with('-');
-    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
-    let (radix, digits) = match unsigned.as_bytes() {
-        [b'0', b'x' | b'X', ..] => (16, &unsigned[2..]),
-        [b'0', b'o' | b'O', ..] => (8, &unsigned[2..]),
-        [b'0', b'b' | b'B', ..] => (2, &unsigned[2..]),
-        [b'0', ..] if unsigned.len() > 1 => (8, &unsigned[1..]),
-        _ => (10, unsigned),
-    };
-    let digits = if radix != 10 {
-        digits.strip_prefix('_').unwrap_or(digits)
-    } else {
-        digits
-    };
-    if digits.split('_').any(str::is_empty) || digits.starts_with(['+', '-']) {
-        return None;
-    }
-    let magnitude = i128::from(u64::from_str_radix(&digits.replace('_', ""), radix).ok()?);
-    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
 }
 
 pub(super) struct Client {
