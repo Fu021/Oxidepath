@@ -16,6 +16,6 @@
 
 两架构各档吞吐变化小于 1%。64 流后，x86-64 建连至第三次回显降低 20.3%，ARM64 增加 10.3%。相较[独立回显路由档](../actions-47017859968/)，ARM64 没有复现即时回显收益，且两台整体回显 P99 均升高。综合两批的即时回显和尾延迟，逐帧让出调度的试验撤回。
 
-[兼容性首跑](https://github.com/Fu021/Oxidepath/actions/runs/47017860794/attempts/1)在 x86-64 固定 mihomo 自身的 Trojan ECH UDP 重复观测阶段超时，另行重跑。
+[兼容性首跑](https://github.com/Fu021/Oxidepath/actions/runs/47017860794/attempts/1)在 x86-64 固定 mihomo 自身的 Trojan ECH UDP 重复观测阶段超时。[重跑](https://github.com/Fu021/Oxidepath/actions/runs/47017860794/attempts/2)两架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。
 
 复跑选 `anytls-buffer`，设置 `baseline_ref=c3abf99`、`baseline_kind=previous`。[固定 main 对照](../actions-47017867412/) · [审计](audit.json) · [四流下载图](anytls-tcp-4.png) · [64 流下载图](anytls-tcp-64.png) · [四流上传图](anytls-upload-4.png) · [工作流](https://github.com/Fu021/Oxidepath/actions/runs/47017863731)
