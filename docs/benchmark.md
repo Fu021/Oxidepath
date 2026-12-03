@@ -107,6 +107,8 @@ Tokio I/O 事件轮询间隔从 61 调为 7 的试验已撤回。四机单项对
 
 直接转发让普通 TCP 入站把客户端套接字交给 AnyTLS 会话，避免帧载荷通过双工管道往返。独立对照中 64 流吞吐提高 **5.0% / 14.7%**，CPU/GiB 低 **12.3% / 20.2%**，峰值 RSS 低 **24.1% / 24.3%**。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。[独立对照](../benchmarks/results/actions-47030580796/) · [调用诊断](../benchmarks/results/actions-47030590735/) · [复用与 UDP](../benchmarks/results/actions-47030587521/) · [首包、流量计量与取消](../benchmarks/results/anytls-direct-relay-smoke/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47030583143)
 
+复测各有 **16/16** 个等发包率 UDP 四方配对，两档丢包率中位数均为 0%。x86-64 10k 档 P99 在一台持平、一台升高，ARM64 两台均升高。两架构该档 P99 和 CPU 仍低于 mihomo。候选短流复用 **15/16** 轮通过检查，全部短流完成。[四机复测](../benchmarks/results/actions-47031952727/)
+
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
 `anytls-first-echo` 跟踪同一进程连续三次新建会话，首次写入前的等待集中在第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于抖动熵初始化和采种。同步预热让空闲新建至第三次回显缩短约 **89% / 88%**，同时监听就绪延后 **23.31 / 32.06 ms**，64 流后即时回显在四台均变慢，已撤回。保留混合密钥份额，双架构各通过 1,810 项固定版差分和 Rust Anything 229/229。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [预热跟踪](../benchmarks/results/actions-47010270875/) · [监听时间](../benchmarks/results/actions-47011010925/) · [混合密钥兼容性](https://github.com/Fu021/Oxidepath/actions/runs/47008364823)
