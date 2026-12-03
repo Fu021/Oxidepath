@@ -75,6 +75,8 @@ done
 
 `anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交。
 
+`anytls-syscalls` 用 `strace` 对照四流和 64 流下载的上游 TLS 套接字读取、下游 SOCKS5 套接字写入，分别记录每 GiB 调用数、实际传输大小和 `EAGAIN` 次数。跟踪会改变调用时序，吞吐和 CPU 比较仍使用未跟踪的 `anytls-buffer` 或 `anytls-stress`。
+
 AnyTLS 按不完整帧预留接收缓冲的试验已撤回。独立对照有 **96/96 个四方配对**，64 流吞吐低 **0.7% / 1.0%**，CPU/GiB 高 **0.6% / 0.9%**，x86-64 负载后建连至第三次回显慢 **28.6%**。[独立对照](../benchmarks/results/actions-47013235258/) · [固定 main 对照](../benchmarks/results/actions-47013238935/)
 
 `reality-diagnose` 为无 Vision 的内层 TLS 下载启用客户端和固定服务端调试日志。每台交错 16 轮，保留失败流、预热重试和日志偏移；用 `python3 benchmarks/plot_reality_diagnose.py benchmarks/results/actions-<运行号>` 审计并绘制断流数。调试日志会影响测量，该结果不用于比较性能。

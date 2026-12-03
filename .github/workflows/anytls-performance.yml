@@ -24,7 +24,7 @@ on:
       profile:
         description: Select the relay experiment and runner matrix
         type: choice
-        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-echo-route, anytls-first-echo, anytls-startup, anytls-buffer, vless-base, vmess-diagnose]
+        options: [full, x86-stress, protocols, classic, vision-hy2-udp, hysteria2-payload, vision-isolate, reality, reality-plain, reality-diagnose, direct, additional, dns-rules, anytls-receive, anytls-diagnose, anytls-stress, anytls-tail, anytls-tail-origin, anytls-echo-route, anytls-first-echo, anytls-startup, anytls-buffer, anytls-syscalls, vless-base, vmess-diagnose]
         default: full
 
 permissions:
@@ -391,6 +391,18 @@ jobs:
             --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
             --sessions 3 \
             > "$RUNNER_TEMP/anytls-results/anytls-first-echo.json"
+      - name: Trace AnyTLS download socket calls
+        if: env.PROFILE == 'anytls-syscalls'
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          python3 benchmarks/bench_anytls_syscalls.py \
+            "$RUNNER_TEMP/oxidepath-relay-target/release/oxidepath" \
+            --baseline "$RUNNER_TEMP/oxidepath-main-bin" --meow "$RUNNER_TEMP/meow" \
+            --streams 4 64 --rounds 4 --seconds 2 \
+            > "$RUNNER_TEMP/anytls-results/anytls-syscalls.json"
       - name: Compare three echo paths after AnyTLS downloads
         if: env.PROFILE == 'anytls-echo-route'
         env:
