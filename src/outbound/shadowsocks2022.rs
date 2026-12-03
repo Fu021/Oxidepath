@@ -17,13 +17,14 @@ use chacha20poly1305::{
 };
 use hyper::body::Buf;
 use shadowsocks::{
-    ProxyClientStream, ProxySocket, ServerAddr, ServerConfig,
+    ProxySocket, ServerAddr, ServerConfig,
     config::ServerType,
     context::{Context, SharedContext},
     crypto::CipherKind,
     net::UdpSocket as ProxyUdpSocket,
     relay::{
         socks5::Address,
+        tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
         udprelay::{
             options::UdpSocketControlData,
             proxy_socket::{ProxySocketError, UdpSocketType},
@@ -37,7 +38,7 @@ use tokio::{
 
 use crate::tunnel::Target;
 
-use super::{group::invalid, shadowsocks::decode_datagram};
+use super::{encode_socks_address, group::invalid, shadowsocks::decode_datagram};
 
 const KEY_ENCODING: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -49,6 +50,7 @@ const BLOCK_BITS: u64 = u64::BITS as u64;
 const MAX_PACKET_DISTANCE: u64 = (WINDOW_BLOCKS as u64 - 1) * BLOCK_BITS;
 const CHACHA8_NONCE_SIZE: usize = 24;
 const CHACHA8_TAG_SIZE: usize = 16;
+const MAX_REQUEST_PADDING: u16 = 900;
 const RESPONSE_HEADER_OVERHEAD: usize = 1 + 8 + 2 + 16;
 const MAX_RESPONSE_HEADER: usize = 2 * 32 + RESPONSE_HEADER_OVERHEAD;
 
@@ -57,7 +59,11 @@ pub(super) struct Credentials {
     context: SharedContext,
 }
 
-pub(crate) type Stream = ProxyClientStream<ResponseHeaderStream>;
+pub(crate) struct Stream {
+    inner: CryptoStream<ResponseHeaderStream>,
+    context: SharedContext,
+    checked_response: bool,
+}
 
 impl Credentials {
     pub fn new(server: &Target, method: CipherKind, password: &str) -> io::Result<Self> {
@@ -87,15 +93,11 @@ impl Credentials {
     }
 
     pub async fn connect(&self, socket: TcpStream, target: &Target) -> io::Result<Stream> {
-        let address = match target.host.parse() {
-            Ok(ip) => Address::SocketAddress(SocketAddr::new(ip, target.port)),
-            Err(_) => {
-                if target.host.len() > usize::from(u8::MAX) {
-                    return Err(invalid("Shadowsocks 2022 target domain is too long"));
-                }
-                Address::DomainNameAddress(target.host.clone(), target.port)
-            }
-        };
+        let mut request = Vec::new();
+        encode_socks_address(target, &mut request)?;
+        let padding = rand::random_range(1..=MAX_REQUEST_PADDING);
+        request.extend_from_slice(&padding.to_be_bytes());
+        request.resize(request.len() + usize::from(padding), 0);
         let socket = ResponseHeaderStream {
             socket,
             header: [0; MAX_RESPONSE_HEADER],
@@ -103,10 +105,21 @@ impl Credentials {
             filled: 0,
             delivered: 0,
         };
-        let mut stream =
-            ProxyClientStream::from_stream(self.context.clone(), socket, &self.config, address);
-        let written = stream.write(&[]).await?;
-        debug_assert_eq!(written, 0);
+        let inner = CryptoStream::from_stream_with_identity(
+            &self.context,
+            socket,
+            StreamType::Client,
+            self.config.method(),
+            self.config.key(),
+            self.config.identity_keys(),
+            None,
+        );
+        let mut stream = Stream {
+            inner,
+            context: self.context.clone(),
+            checked_response: false,
+        };
+        stream.write_all(&request).await?;
         stream.flush().await?;
         Ok(stream)
     }
@@ -137,7 +150,53 @@ impl Credentials {
     }
 }
 
-pub(crate) struct ResponseHeaderStream {
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        let filled = buffer.filled().len();
+        ready!(Pin::new(&mut stream.inner).poll_read_decrypted(context, &stream.context, buffer))?;
+        if !stream.checked_response && buffer.filled().len() > filled {
+            if stream.inner.received_request_nonce() != Some(stream.inner.sent_nonce()) {
+                buffer.set_filled(filled);
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "received TCP response header with unmatched salt",
+                )));
+            }
+            stream.checked_response = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner)
+            .poll_write_encrypted(context, buffer)
+            .map_err(Into::into)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().inner.poll_flush(context).map_err(Into::into)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .inner
+            .poll_shutdown(context)
+            .map_err(Into::into)
+    }
+}
+
+struct ResponseHeaderStream {
     socket: TcpStream,
     header: [u8; MAX_RESPONSE_HEADER],
     length: usize,
