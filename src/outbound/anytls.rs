@@ -2,13 +2,12 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::OnceLock,
     time::Duration,
 };
 
 use aws_lc_rs::{
     digest::{SHA256, digest},
-    hmac, rand,
+    hmac,
 };
 use serde::Deserialize;
 use tokio::{io::DuplexStream, net::TcpStream};
@@ -78,8 +77,6 @@ pub(crate) struct AnyTls {
 
 pub(crate) type AnyTlsAssociation = uot::Association<DuplexStream>;
 
-static TLS_RANDOM_READY: OnceLock<io::Result<()>> = OnceLock::new();
-
 impl AnyTls {
     pub fn new(options: AnyTlsOptions, directory: &Path) -> io::Result<Self> {
         if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
@@ -89,10 +86,6 @@ impl AnyTls {
             ));
         }
         let transport = Transport::new(&options, directory)?;
-        TLS_RANDOM_READY
-            .get_or_init(|| rand::fill(&mut [0; 32]).map_err(io::Error::other))
-            .as_ref()
-            .map_err(|error| io::Error::other(error.to_string()))?;
         let interval = |seconds: i64| {
             let seconds = u32::try_from(seconds).unwrap_or_default();
             Duration::from_secs(u64::from(if seconds > 5 { seconds } else { 30 }))

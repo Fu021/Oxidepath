@@ -8,7 +8,7 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 空闲新建会话至第三次回显为 **25.4 / 37.0 ms**，复用为 **1.41 / 1.72 ms**。64 流结束后即时回显仍偏慢，100 毫秒采样档接近 mihomo，独立回显进程复测仍有差距。ARM64 64 流吞吐比 mihomo 低约 **17%**，CPU/GiB 高约 **45%**。[会话对照](../benchmarks/results/actions-47001378218/) · [回显进程对照](../benchmarks/results/actions-47002516245/) · [已撤回的接收缓冲游标](../benchmarks/results/actions-46948546324/) |
+| AnyTLS | 普通 TLS 提前发送混合密钥份额，固定版服务端握手重试从 **48/48** 降至 **0/48**。64 流 ARM64 吞吐比 mihomo 低约 **18%**，CPU/GiB 高约 **48%**，下载后的前几次回显仍偏慢。同步预热已撤回。[握手四方对照](../benchmarks/results/actions-47009698448/) · [64 流四方对照](../benchmarks/results/actions-47009702273/) · [预热试验](../benchmarks/results/actions-47010275380/) |
 | VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
 | VLESS Reality | 无 Vision 的普通 TCP 明文直转已保留。独立对照吞吐提高 **2.9% / 3.0%**，客户端 CPU/GiB 下降 **6.8% / 4.4%**。固定 main 对照比 mihomo 快 **2.4% / 0.8%**，比 meow-rs 慢 **18.1% / 9.3%**。带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**。[固定 main 对照](../benchmarks/results/actions-46992277698/) · [独立对照](../benchmarks/results/actions-46992275177/) · [Vision 基线](../benchmarks/results/actions-46979326422/) · [已撤回的 32 KiB 预读](../benchmarks/results/actions-46987577299/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
@@ -91,7 +91,7 @@ SOCKS5 建连计时截至代理返回成功应答。各客户端可能在不同�
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
-`anytls-first-echo` 用 `strace` 跟踪同一进程连续三次新建会话。首次写入前的等待主要出现在进程第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于初始化抖动熵收集器和提取种子。普通 AnyTLS 提前发送混合密钥份额后，固定版服务端的握手重试从 **48/48** 降至 **0/48**。独立 64 流对照中，吞吐、CPU/GiB 和 RSS 的架构汇总变化均在 1% 内，短回显 P99 的方向因架构而异。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [握手独立对照](../benchmarks/results/actions-47008436847/) · [64 流独立对照](../benchmarks/results/actions-47008441331/)
+`anytls-first-echo` 跟踪同一进程连续三次新建会话，首次写入前的等待集中在第一次握手。本机 ARM64 探针测到 AWS-LC 首次随机数耗费 **55.9 ms** 线程 CPU，主要用于抖动熵初始化和采种。同步预热让空闲新建至第三次回显缩短约 **89% / 88%**，同时监听就绪延后 **23.31 / 32.06 ms**，64 流后即时回显在四台均变慢，已撤回。保留混合密钥份额，双架构各通过 1,810 项固定版差分和 Rust Anything 229/229。[三会话对照](../benchmarks/results/actions-47007261579/) · [冷启动探针](../benchmarks/results/anytls-rng-cold-start/) · [预热跟踪](../benchmarks/results/actions-47010270875/) · [监听时间](../benchmarks/results/actions-47011010925/) · [混合密钥兼容性](https://github.com/Fu021/Oxidepath/actions/runs/47008364823)
 
 `direct` 分别测 SOCKS5 的 3 万、3.5 万和 4 万包档，以及 SOCKS5、HTTP CONNECT 的 4 KiB 顺序回显。UDP 回显服务使用单独进程，减少 Python 发包端与回显端的解释器锁竞争；旧批次使用线程，跨批结果应分别判读。直连 UDP 比较只用各实现实际发包率均达到目标的 95%，且同轮最大差值在目标的 2% 以内的样本。其余试验保留原始数据和未配对原因。
 
