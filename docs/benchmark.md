@@ -109,7 +109,9 @@ Tokio I/O 事件轮询间隔从 61 调为 7 的试验已撤回。四机单项对
 
 复测各有 **16/16** 个等发包率 UDP 四方配对，两档丢包率中位数均为 0%。x86-64 10k 档 P99 在一台持平、一台升高，ARM64 两台均升高。两架构该档 P99 和 CPU 仍低于 mihomo。候选短流复用 **15/16** 轮通过检查，全部短流完成。[四机复测](../benchmarks/results/actions-47031952727/)
 
-**单缓冲写入试验。** `d43bb40` 用普通写入发送连续的 TCP 下载帧。64 流吞吐比 `f4913e3` 高 **1.4% / 1.7%**，系统态 CPU/GiB 低 **2.1% / 3.9%**。负载后建连至第三次回显在 x86-64 缩短 **62.2%**，ARM64 汇总增加 **71.0%**，且两台回显 P99 变化方向不同。另测 64 流核实尾延迟。[独立对照](../benchmarks/results/actions-47033598475/) · [固定 main 对照](../benchmarks/results/actions-47033597229/) · [调用诊断](../benchmarks/results/actions-47033596326/)
+**单缓冲写入试验。** `d43bb40` 用普通写入发送连续的 TCP 下载帧。64 流吞吐比 `f4913e3` 高 **1.4% / 1.7%**，系统态 CPU/GiB 低 **2.1% / 3.9%**。负载后建连至第三次回显在 x86-64 缩短 **62.2%**，ARM64 汇总增加 **71.0%**，且两台回显 P99 变化方向不同。候选双架构各通过 **1,810 项差分**和 **Rust Anything 229/229**。暂停时该候选保留在性能分支，是否采用取决于独立的 64 流尾延迟复测。[独立对照](../benchmarks/results/actions-47033598475/) · [固定 main 对照](../benchmarks/results/actions-47033597229/) · [调用诊断](../benchmarks/results/actions-47033596326/) · [兼容性 CI](https://github.com/Fu021/Oxidepath/actions/runs/47033562977)
+
+**暂停记录（2026-12-03）。** 64 流独立复测的四台 runner 均在构建阶段取消，未产出测量。复跑使用与 `d43bb40` 相同的运行时代码，选 `anytls-stress`，设置 `baseline_ref=f4913e3`、`baseline_kind=previous`。既有四方对照固定在 `a53a645`，后续 Hysteria2 对照需要把远端 main 新增的 QUIC 接收窗口工作纳入候选和基线。[取消的复测](https://github.com/Fu021/Oxidepath/actions/runs/47035261866)
 
 `anytls-tail-origin` 在同四台 runner 上分别使用共用与独立回显进程，重复即时回显负载。每个架构的两台 runner 以相反顺序执行两档，排查 64 个下载线程在回显开始时的竞争。
 
