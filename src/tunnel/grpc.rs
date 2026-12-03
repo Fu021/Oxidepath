@@ -1,10 +1,12 @@
+pub(crate) mod client;
+
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 
-use axum::http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use h2::{RecvStream, SendStream, client::ResponseFuture, server::SendResponse};
 use hyper::body::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -18,33 +20,6 @@ pub(crate) fn service_path(service: &str) -> String {
     } else {
         format!("/{service}/Tun")
     }
-}
-
-pub(crate) async fn connect(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    uri: Uri,
-    user_agent: HeaderValue,
-) -> io::Result<Stream> {
-    let (client, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(io::Error::other)?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header(header::CONTENT_TYPE, CONTENT_TYPE)
-        .header(header::USER_AGENT, user_agent)
-        .body(())
-        .map_err(io::Error::other)?;
-    let (response, send) = client
-        .ready()
-        .await
-        .map_err(io::Error::other)?
-        .send_request(request, false)
-        .map_err(io::Error::other)?;
-    Ok(Stream::new(Incoming::Waiting(response), send))
 }
 
 pub(crate) fn accept(
@@ -96,6 +71,7 @@ pub(crate) struct Stream {
     remaining: u32,
     pending: Bytes,
     send_closed: bool,
+    leases: Option<(client::Lease, client::Lease)>,
 }
 
 impl Stream {
@@ -109,6 +85,7 @@ impl Stream {
             remaining: 0,
             pending: Bytes::new(),
             send_closed: false,
+            leases: None,
         }
     }
 

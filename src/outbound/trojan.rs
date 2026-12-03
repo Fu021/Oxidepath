@@ -6,16 +6,13 @@ use std::{
 
 use aws_lc_rs::digest::{SHA224, digest};
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
-    net::TcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio_util::either::Either;
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, statistics::make_id},
+    tunnel::{Target, dial_endpoint, statistics::make_id},
 };
 
 use super::{
@@ -164,17 +161,15 @@ impl Trojan {
 
     pub async fn connect(
         &self,
-        stream: TcpStream,
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<TrojanStream> {
-        self.open(stream, 1, target, config, resolver).await
+    ) -> io::Result<(TrojanStream, IpAddr)> {
+        self.open(1, target, config, resolver).await
     }
 
     pub async fn associate(
         &self,
-        stream: TcpStream,
         address: SocketAddr,
         config: &Config,
         resolver: Option<&Resolver>,
@@ -183,7 +178,7 @@ impl Trojan {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        let stream = self.open(stream, 3, &target, config, resolver).await?;
+        let (stream, _) = self.open(3, &target, config, resolver).await?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(TrojanAssociation {
             reader,
@@ -194,36 +189,41 @@ impl Trojan {
 
     async fn open(
         &self,
-        stream: TcpStream,
         command: u8,
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<TrojanStream> {
-        let stream = self.tls.connect(stream, config, resolver).await?;
+    ) -> io::Result<(TrojanStream, IpAddr)> {
         let mut header = Vec::with_capacity(96);
         header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");
         header.push(command);
         encode_socks_address(target, &mut header)?;
         header.extend_from_slice(b"\r\n");
-        match &self.transport {
+        if let Transport::Grpc(client) = &self.transport {
+            let (mut stream, remote) = client
+                .connect(&self.server, Some(&self.tls), config, resolver)
+                .await?;
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            return Ok((Either::Right(Either::Right(Box::new(stream))), remote));
+        }
+        let socket = dial_endpoint(&self.server, config, resolver).await?;
+        let remote = socket.peer_addr()?.ip().to_canonical();
+        let stream = self.tls.connect(socket, config, resolver).await?;
+        let stream = match &self.transport {
             Transport::Tcp => {
                 let mut stream = stream;
                 stream.write_all(&header).await?;
                 stream.flush().await?;
-                Ok(Either::Left(stream))
+                Either::Left(stream)
             }
-            Transport::Websocket(client) => Ok(Either::Right(Either::Left(Box::new(
+            Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
                 client.connect(stream, &header).await?,
-            )))),
-            Transport::Grpc(client) => {
-                let mut stream = client.connect(stream).await?;
-                stream.write_all(&header).await?;
-                stream.flush().await?;
-                Ok(Either::Right(Either::Right(Box::new(stream))))
-            }
-        }
+            ))),
+            Transport::Grpc(_) => unreachable!(),
+        };
+        Ok((stream, remote))
     }
 }
 

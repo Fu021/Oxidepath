@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -8,10 +8,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::either::Either;
 
@@ -228,28 +225,14 @@ impl Vless {
 
     pub async fn connect(
         &self,
-        socket: TcpStream,
-        target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<VlessStream> {
-        self.open(socket, 1, Some(target), config, resolver).await
-    }
-
-    pub fn uses_xhttp_endpoint(&self) -> bool {
-        matches!(&self.transport, Transport::Xhttp(client) if client.is_http3() || client.is_pooled())
-    }
-
-    pub async fn connect_xhttp(
-        &self,
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(VlessStream, std::net::IpAddr)> {
-        self.open_xhttp(1, Some(target), config, resolver).await
+    ) -> io::Result<(VlessStream, IpAddr)> {
+        self.open(1, Some(target), config, resolver).await
     }
 
-    pub async fn associate_xhttp(
+    pub async fn associate(
         &self,
         destination: SocketAddr,
         config: &Arc<Config>,
@@ -264,37 +247,14 @@ impl Vless {
         } else {
             (2, Some(&magic))
         };
-        let (stream, _) = self.open_xhttp(command, target, config, resolver).await?;
-        Ok(self.make_association(stream, destination))
-    }
-
-    pub async fn associate(
-        &self,
-        socket: TcpStream,
-        destination: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<VlessAssociation> {
-        let stream = if self.xudp {
-            self.open(socket, 3, None, config, resolver).await?
-        } else {
-            let magic = Target {
-                host: PACKET_ADDR_HOST.into(),
-                port: 443,
-            };
-            self.open(socket, 2, Some(&magic), config, resolver).await?
-        };
-        Ok(self.make_association(stream, destination))
-    }
-
-    fn make_association(&self, stream: VlessStream, destination: SocketAddr) -> VlessAssociation {
-        VlessAssociation {
+        let (stream, _) = self.open(command, target, config, resolver).await?;
+        Ok(VlessAssociation {
             stream,
             xudp: self.xudp,
             first: true,
             destination,
             received: Vec::new(),
-        }
+        })
     }
 
     async fn open_xhttp(
@@ -303,7 +263,7 @@ impl Vless {
         target: Option<&Target>,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(VlessStream, std::net::IpAddr)> {
+    ) -> io::Result<(VlessStream, IpAddr)> {
         if self.vision {
             return Err(invalid("VLESS Vision requires TLS over TCP"));
         }
@@ -350,13 +310,38 @@ impl Vless {
 
     async fn open(
         &self,
-        socket: TcpStream,
         command: u8,
         target: Option<&Target>,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<VlessStream> {
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(VlessStream, IpAddr)> {
+        if matches!(&self.transport, Transport::Xhttp(client) if client.is_http3() || client.is_pooled())
+        {
+            return self.open_xhttp(command, target, config, resolver).await;
+        }
+        let resolver = resolver.map(Arc::as_ref);
         let mut header = self.header(command, target)?;
+        if let Transport::Grpc(client) = &self.transport {
+            if self.vision {
+                return Err(invalid("VLESS Vision requires TLS over TCP"));
+            }
+            let (mut stream, remote) = client
+                .connect(&self.server, self.tls.as_deref(), config, resolver)
+                .await?;
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            return Ok((
+                Either::Left(UnpaddedStream {
+                    stream: Either::Left(Either::Right(Either::Right(Either::Left(Box::new(
+                        stream,
+                    ))))),
+                    response: ResponseHeader::default(),
+                }),
+                remote,
+            ));
+        }
+        let socket = dial_endpoint(&self.server, config, resolver).await?;
+        let remote = socket.peer_addr()?.ip().to_canonical();
         if self.vision {
             let tls = self
                 .tls
@@ -381,9 +366,10 @@ impl Vless {
             vision::append_initial(&mut header, &self.uuid);
             stream.write_all(&header).await?;
             stream.flush().await?;
-            return Ok(Either::Right(Box::new(vision::Stream::new(
-                stream, self.uuid,
-            ))));
+            return Ok((
+                Either::Right(Box::new(vision::Stream::new(stream, self.uuid))),
+                remote,
+            ));
         }
         let mut stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
@@ -398,12 +384,7 @@ impl Vless {
             Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
                 websocket.connect(stream, &header).await?,
             ))),
-            Transport::Grpc(client) => {
-                let mut grpc = client.connect(stream).await?;
-                grpc.write_all(&header).await?;
-                grpc.flush().await?;
-                Either::Right(Either::Right(Either::Left(Box::new(grpc))))
-            }
+            Transport::Grpc(_) => unreachable!(),
             Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
                 Box::new(client.connect(stream, &header).await?),
             )))),
@@ -424,16 +405,22 @@ impl Vless {
                 };
                 let mut stream = client.connect(stream, upload, config, resolver).await?;
                 stream.write_all(&header).await?;
-                return Ok(Either::Left(UnpaddedStream {
-                    stream: Either::Right(Box::new(stream)),
-                    response: ResponseHeader::default(),
-                }));
+                return Ok((
+                    Either::Left(UnpaddedStream {
+                        stream: Either::Right(Box::new(stream)),
+                        response: ResponseHeader::default(),
+                    }),
+                    remote,
+                ));
             }
         };
-        Ok(Either::Left(UnpaddedStream {
-            stream: Either::Left(stream),
-            response: ResponseHeader::default(),
-        }))
+        Ok((
+            Either::Left(UnpaddedStream {
+                stream: Either::Left(stream),
+                response: ResponseHeader::default(),
+            }),
+            remote,
+        ))
     }
 }
 

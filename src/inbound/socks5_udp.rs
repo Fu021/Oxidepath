@@ -510,10 +510,7 @@ pub(super) async fn run_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::Trojan(proxy) = entry.as_ref()
                 {
-                    let open = async {
-                        let stream = dial_endpoint(&proxy.server, config, resolver).await?;
-                        proxy.associate(stream, address, config, resolver).await
-                    };
+                    let open = proxy.associate(address, config, resolver);
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };
@@ -544,16 +541,13 @@ pub(super) async fn run_session(
                     && matches!(entry.as_ref(), Entry::Snell(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
-                        if let Entry::Vless(proxy) = entry.as_ref()
-                            && proxy.uses_xhttp_endpoint()
-                        {
-                            return proxy.associate_xhttp(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless);
-                        }
-                        let stream = dial_endpoint(entry.server(), config, resolver).await?;
                         match entry.as_ref() {
-                            Entry::Snell(proxy) => Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell),
-                            Entry::Vless(proxy) => proxy.associate(stream, address, config, resolver).await.map(FramedAssociation::Vless),
-                            Entry::Vmess(proxy) => proxy.associate(stream, address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),
+                            Entry::Snell(proxy) => {
+                                let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                                Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell)
+                            }
+                            Entry::Vless(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless),
+                            Entry::Vmess(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),
                             _ => unreachable!(),
                         }
                     };

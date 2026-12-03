@@ -1,17 +1,18 @@
-use std::{io, net::SocketAddr, path::Path};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::either::Either;
 
 use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target,
+        Target, dial_endpoint,
         statistics::make_id,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
         vmess::{self, Cipher, Command},
@@ -217,18 +218,15 @@ impl Vmess {
 
     pub async fn connect(
         &self,
-        socket: TcpStream,
         target: &Target,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<VmessStream> {
-        self.open(socket, Command::Connect(target), config, resolver)
-            .await
+    ) -> io::Result<(VmessStream, IpAddr)> {
+        self.open(Command::Connect(target), config, resolver).await
     }
 
     pub async fn associate(
         &self,
-        socket: TcpStream,
         destination: SocketAddr,
         config: &Config,
         resolver: Option<&Resolver>,
@@ -243,14 +241,12 @@ impl Vmess {
                 port: 443,
             },
             PacketEncoding::Xudp => {
-                let stream = self
-                    .open(socket, Command::Multiplex, config, resolver)
-                    .await?;
+                let (stream, _) = self.open(Command::Multiplex, config, resolver).await?;
                 return Ok(self.association(stream, destination));
             }
         };
-        let stream = self
-            .open(socket, Command::Datagram(&target), config, resolver)
+        let (stream, _) = self
+            .open(Command::Datagram(&target), config, resolver)
             .await?;
         Ok(self.association(stream, destination))
     }
@@ -267,12 +263,22 @@ impl Vmess {
 
     async fn open(
         &self,
-        socket: TcpStream,
         command: Command<'_>,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<VmessStream> {
+    ) -> io::Result<(VmessStream, IpAddr)> {
         let handshake = self.client.handshake(command)?;
+        if let Transport::Grpc(client) = &self.transport {
+            let (mut stream, remote) = client
+                .connect(&self.server, self.tls.as_ref(), config, resolver)
+                .await?;
+            stream.write_all(&handshake.request).await?;
+            stream.flush().await?;
+            let stream = Either::Right(Either::Right(Either::Left(Box::new(stream))));
+            return Ok((handshake.bind(stream), remote));
+        }
+        let socket = dial_endpoint(&self.server, config, resolver).await?;
+        let remote = socket.peer_addr()?.ip().to_canonical();
         let mut stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
@@ -286,12 +292,7 @@ impl Vmess {
             Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
                 client.connect(stream, &handshake.request).await?,
             ))),
-            Transport::Grpc(client) => {
-                let mut grpc = client.connect(stream).await?;
-                grpc.write_all(&handshake.request).await?;
-                grpc.flush().await?;
-                Either::Right(Either::Right(Either::Left(Box::new(grpc))))
-            }
+            Transport::Grpc(_) => unreachable!(),
             Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
                 Box::new(client.connect(stream, &handshake.request).await?),
             )))),
@@ -301,7 +302,7 @@ impl Vmess {
                 Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
             }
         };
-        Ok(handshake.bind(stream))
+        Ok((handshake.bind(stream), remote))
     }
 }
 

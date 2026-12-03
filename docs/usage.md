@@ -192,7 +192,7 @@ Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验�
 
 设置 `network: ws` 可使用 TLS WebSocket，`ws-opts.path` 和 `ws-opts.headers` 需与上游配置一致。路径可追加 `?ed=1024` 启用 WebSocket early data。`ws-opts.v2ray-http-upgrade: true` 切换到 HTTP Upgrade，可搭配 `ws-opts.v2ray-http-upgrade-fast-open: true`。
 
-设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。gRPC 连接池和保活选项仍待实现。
+设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。连接复用和保活设置与下文 VLESS 出站相同。
 
 上游支持 ECH 时可设置 `ech-opts.enable: true`，适用于 TCP/TLS、WebSocket 和 gRPC。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略时客户端查询 `sni` 对应的 DNS HTTPS 记录，也可通过 `ech-opts.query-server-name` 覆盖查询名。
 
@@ -376,7 +376,9 @@ HTTP 节点使用 `network: http`。`http-opts.method` 默认是 `GET`，`http-o
 
 VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为候选主机名列表，默认使用 `www.example.com`，`h2-opts.path` 默认是 `/`。启用 TLS 时，客户端使用 `h2` ALPN。
 
-gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。每条代理流目前使用独立的 HTTP/2 连接，连接池和保活参数仍待实现。
+gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。
+
+VLESS、VMess 和 Trojan 的 gRPC 出站默认共用一个 HTTP/2 传输池，TCP 流和 UDP 会话均可复用连接。`grpc-opts.max-connections` 限制传输池中的条目数，`min-streams` 指定开新条目前优先在现有条目上复用的并发流数。`max-connections` 未设为正数时，可用 `max-streams` 指定每个条目复用的并发流数。上游通过 HTTP/2 限制单条连接的流数时，一个池条目可使用多条物理连接。`ping-interval` 以秒计，连接在这段时间内未收到数据时发送 HTTP/2 PING，设为 `0` 时禁用。
 
 VMess 和 VLESS 使用 `tls: true` 时可设置 `ech-opts.enable: true`，适用于上述 TLS 传输及 VLESS Vision。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略该字段时，客户端查询 SNI 对应的 DNS HTTPS 记录，可用 `ech-opts.query-server-name` 指定查询名称。
 

@@ -1,23 +1,56 @@
-use std::{io, net::Ipv6Addr};
+use std::{
+    io,
+    net::{IpAddr, Ipv6Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use axum::http::{HeaderValue, Uri};
+use axum::http::{HeaderValue, Request, Uri};
 use serde::Deserialize;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::either::Either;
 
-use crate::tunnel::grpc;
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{
+        Target, dial_endpoint,
+        grpc::{
+            self,
+            client::{Connection, Lease},
+        },
+    },
+};
 
-use super::Stream;
+use super::{Stream, tls};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
     grpc_service_name: String,
     grpc_user_agent: String,
+    ping_interval: i64,
+    max_connections: i64,
+    min_streams: i64,
+    max_streams: i64,
 }
 
 pub(super) struct Client {
-    uri: Uri,
-    user_agent: HeaderValue,
+    request: Request<()>,
+    ping_interval: Duration,
+    max_connections: usize,
+    min_streams: usize,
+    max_streams: usize,
+    slots: Mutex<Vec<Arc<Slot>>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    active: Arc<AtomicUsize>,
+    connections: AsyncMutex<Vec<Connection>>,
 }
 
 impl Client {
@@ -45,10 +78,104 @@ impl Client {
         } else {
             HeaderValue::from_str(&options.grpc_user_agent).map_err(io::Error::other)?
         };
-        Ok(Self { uri, user_agent })
+        let default_pool =
+            options.max_connections == 0 && options.min_streams == 0 && options.max_streams == 0;
+        let max_connections = if default_pool {
+            1
+        } else {
+            usize::try_from(options.max_connections).unwrap_or_default()
+        };
+        Ok(Self {
+            request: grpc::client::request(uri, user_agent)?,
+            ping_interval: Duration::from_nanos(
+                options.ping_interval.wrapping_mul(1_000_000_000).max(0) as u64,
+            ),
+            max_connections,
+            min_streams: usize::try_from(options.min_streams).unwrap_or_default(),
+            max_streams: usize::try_from(options.max_streams).unwrap_or_default(),
+            slots: Mutex::default(),
+        })
     }
 
-    pub async fn connect(&self, stream: Stream) -> io::Result<grpc::Stream> {
+    pub async fn connect(
+        &self,
+        endpoint: &Target,
+        tls: Option<&tls::TransportClient>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(grpc::Stream, IpAddr)> {
+        let (slot, slot_lease) = self.acquire();
+        let (connection, lease) = match self
+            .connection(&slot, endpoint, tls, config, resolver)
+            .await
+        {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                self.connection(&slot, endpoint, tls, config, resolver)
+                    .await?
+            }
+            result => result?,
+        };
+        match connection.open(self.request.clone()).await {
+            Ok(stream) => Ok((stream.with_leases(slot_lease, lease), connection.remote)),
+            Err(error) if error.is_go_away() || error.is_io() || connection.is_closed() => {
+                connection.retire();
+                let (fresh, lease) = self
+                    .connection(&slot, endpoint, tls, config, resolver)
+                    .await?;
+                let stream = fresh
+                    .open(self.request.clone())
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok((stream.with_leases(slot_lease, lease), fresh.remote))
+            }
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    fn acquire(&self) -> (Arc<Slot>, Lease) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some((slot, active)) = slots
+            .iter()
+            .map(|slot| (slot, slot.active.load(Ordering::Relaxed)))
+            .min_by_key(|(_, active)| *active)
+        {
+            let reuse = if self.max_connections > 0 {
+                slots.len() >= self.max_connections || active < self.min_streams
+            } else {
+                active < self.max_streams
+            };
+            if active == 0 || reuse {
+                return (Arc::clone(slot), Lease::new(&slot.active));
+            }
+        }
+        let slot = Arc::new(Slot::default());
+        let lease = Lease::new(&slot.active);
+        slots.push(Arc::clone(&slot));
+        (slot, lease)
+    }
+
+    async fn connection(
+        &self,
+        slot: &Slot,
+        endpoint: &Target,
+        tls: Option<&tls::TransportClient>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<(Connection, Lease)> {
+        let mut connections = slot.connections.lock().await;
+        connections.retain(|connection| !connection.is_closed());
+        if let Some(connection) = connections
+            .iter()
+            .find(|connection| connection.has_capacity())
+        {
+            return Ok((connection.clone(), connection.reserve()));
+        }
+        let socket = dial_endpoint(endpoint, config, resolver).await?;
+        let remote = socket.peer_addr()?.ip().to_canonical();
+        let stream = match tls {
+            Some(tls) => tls.connect(socket, config, resolver).await?,
+            None => Stream::Left(socket),
+        };
         if let Either::Right(tls) = &stream
             && let Either::Left(tls) = tls.as_ref()
             && tls.get_ref().1.alpn_protocol() != Some(b"h2")
@@ -58,6 +185,9 @@ impl Client {
                 "gRPC upstream did not negotiate HTTP/2",
             ));
         }
-        grpc::connect(stream, self.uri.clone(), self.user_agent.clone()).await
+        let connection = Connection::start(stream, remote, self.ping_interval).await?;
+        let lease = connection.reserve();
+        connections.push(connection.clone());
+        Ok((connection, lease))
     }
 }

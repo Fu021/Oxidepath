@@ -28,7 +28,7 @@ Oxidepath/
 │   ├── outbound/
 │   │   ├── anytls.rs           AnyTLS 出站认证、TLS 与 ShadowTLS 配置、UoT v2
 │   │   ├── mod.rs               出站注册、选择解析和选择持久化
-│   │   ├── grpc.rs              Trojan、VMess 和 VLESS 的 gRPC 出站参数与拨号
+│   │   ├── grpc.rs              Trojan、VMess 和 VLESS 的 gRPC 出站参数、连接池与拨号
 │   │   ├── group.rs             代理组配置、健康状态与成员选择
 │   │   ├── health.rs            测速、健康历史与定时调度
 │   │   ├── http.rs              HTTP CONNECT 出站与认证
@@ -61,6 +61,8 @@ Oxidepath/
 │   │   │   ├── mod.rs           AnyTLS 会话、心跳和流复用
 │   │   │   └── padding.rs       认证填充与服务端下发的填充方案
 │   │   ├── grpc.rs              入站与出站共享的 gRPC 分帧与 HTTP/2 流
+│   │   ├── grpc/
+│   │   │   └── client.rs       HTTP/2 握手、流容量和 PING 保活
 │   │   ├── http.rs              HTTP 请求头和响应头的有界读取
 │   │   ├── hysteria2.rs         Hysteria2 QUIC 会话、HTTP/3 认证与数据报分片
 │   │   ├── hysteria2/
@@ -109,6 +111,7 @@ Oxidepath/
 │   ├── dns_rule_set_cases.py     DNS 规则集策略与刷新差分
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分
 │   ├── dot_cases.py             DoT 上游、引导解析和证书差分
+│   ├── grpc_pool_cases.py       gRPC 出站连接复用、流限额和保活差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
 │   ├── health_cases.py          测速、健康检查与故障切换差分
 │   ├── http_inbound_cases.py    HTTP 正向代理、协议升级和源站 TLS 差分

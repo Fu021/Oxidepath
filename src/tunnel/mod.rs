@@ -114,16 +114,33 @@ pub(crate) async fn dial_policy(
     let resolver = resolver.map(Arc::as_ref);
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
-            if let Entry::Vless(proxy) = proxy.as_ref()
-                && proxy.uses_xhttp_endpoint()
-            {
-                let (stream, remote) = proxy.connect_xhttp(target, config, shared_resolver).await?;
+            if let Entry::Vless(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
                         Box::new(stream),
                     ))))),
                     remote,
                 ));
+            }
+            if let Entry::Vmess(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                return Ok((
+                    Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
+                        Either::Left(Box::new(stream)),
+                    ))))),
+                    remote,
+                ));
+            }
+            if let Entry::Trojan(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                let stream = match stream {
+                    Either::Left(stream) => Either::Left(stream),
+                    Either::Right(stream) => Either::Right(Either::Right(Either::Right(
+                        Either::Left(Either::Right(Either::Right(Either::Left(stream)))),
+                    ))),
+                };
+                return Ok((stream, remote));
             }
             if let Entry::Snell(proxy) = proxy.as_ref() {
                 let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
@@ -174,28 +191,16 @@ pub(crate) async fn dial_policy(
             Entry::Http(proxy) => {
                 Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?)))
             }
-            Entry::Trojan(proxy) => match proxy.connect(stream, target, config, resolver).await? {
-                Either::Left(stream) => Either::Left(stream),
-                Either::Right(stream) => Either::Right(Either::Right(Either::Right(Either::Left(
-                    Either::Right(Either::Right(Either::Left(stream))),
-                )))),
-            },
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
                 proxy.connect(stream, target).await?,
             )))),
-            Entry::Vless(proxy) => {
-                Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
-                    Box::new(proxy.connect(stream, target, config, resolver).await?),
-                )))))
-            }
-            Entry::Vmess(proxy) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Either::Right(Either::Left(Box::new(
-                    proxy.connect(stream, target, config, resolver).await?,
-                ))),
-            )))),
-            Entry::AnyTls(_) | Entry::Hysteria2(_) | Entry::Snell(_) | Entry::Tuic(_) => {
-                unreachable!()
-            }
+            Entry::AnyTls(_)
+            | Entry::Hysteria2(_)
+            | Entry::Snell(_)
+            | Entry::Trojan(_)
+            | Entry::Tuic(_)
+            | Entry::Vless(_)
+            | Entry::Vmess(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),
     };
