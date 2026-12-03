@@ -8,7 +8,7 @@
 
 | 场景 | 已验证的结果与剩余差距 |
 | --- | --- |
-| AnyTLS | 普通 TLS 提前发送混合密钥份额，固定版服务端握手重试从 **48/48** 降至 **0/48**。64 流 ARM64 吞吐比 mihomo 低约 **18%**，CPU/GiB 高约 **48%**。下载后 DIRECT 回显的 SOCKS5 协商与应答耗时 **11.52 / 23.79 ms**。同步预热和按帧预留缓冲均已撤回。[握手四方对照](../benchmarks/results/actions-47009698448/) · [64 流四方对照](../benchmarks/results/actions-47009702273/) · [回显分段](../benchmarks/results/actions-47016316864/) |
+| AnyTLS | 普通 TLS 提前发送混合密钥份额，固定版服务端握手重试从 **48/48** 降至 **0/48**。恢复调度默认值的优化前样本，64 流 ARM64 吞吐为 **11.58 Gbit/s**，比 mihomo 低 **15.6%**，客户端 CPU/GiB 高 **43.7%**。重点查套接字读写开销和高并发后 SOCKS5 方法协商。[握手四方对照](../benchmarks/results/actions-47009698448/) · [64 流独立对照](../benchmarks/results/actions-47022876953/) · [回显分段](../benchmarks/results/actions-47021276818/) |
 | VLESS Vision | 下载单向直通后复用 Linux `splice`，内层 TLS 1.3 客户端 CPU/GiB 比优化前低 **52.8% / 51.9%**。固定 main 对照中比 mihomo 低 **17.0% / 22.1%**、比 meow-rs 低 **73.3% / 74.7%**；吞吐比 mihomo 慢 **5.9% / 1.0%**，ARM64 比 main 慢 **6.2%**。短流单位 CPU 比优化前高 **0.8% / 1.7%**。[四方对照](../benchmarks/results/actions-46973447408/) · [独立对照](../benchmarks/results/actions-46973128103/) · [系统调用诊断](../benchmarks/results/vision-transition-diagnostic/) · [此前小缓冲试验](../benchmarks/results/actions-46966220021/) |
 | VLESS Reality | 无 Vision 的普通 TCP 明文直转已保留。独立对照吞吐提高 **2.9% / 3.0%**，客户端 CPU/GiB 下降 **6.8% / 4.4%**。固定 main 对照比 mihomo 快 **2.4% / 0.8%**，比 meow-rs 慢 **18.1% / 9.3%**。带 Vision 的内层 TLS 下载客户端 CPU/GiB 比 mihomo 低 **16.5% / 22.5%**，两端合计高 **6.3% / 3.1%**。[固定 main 对照](../benchmarks/results/actions-46992277698/) · [独立对照](../benchmarks/results/actions-46992275177/) · [Vision 基线](../benchmarks/results/actions-46979326422/) · [已撤回的 32 KiB 预读](../benchmarks/results/actions-46987577299/) |
 | 基础 VLESS | 32 KiB 下载缓冲让 VLESS TLS 四流在复测中比原版快 **15.5% / 4.8%**，x86-64 与 meow-rs 接近，ARM64 慢 **3.4%**。VLESS TCP 两架构吞吐也超过原版。[缓冲试验](../benchmarks/results/actions-46927790856/) · [复测](../benchmarks/results/actions-46932641955/) |
@@ -75,7 +75,7 @@ done
 
 `anytls-buffer` 测四流和 64 流下载及四流上传。`vision-isolate` 测 Vision 普通 TCP、内层 TLS 1.3 和短连接。单独验证某项改动时，设置 `baseline_kind=previous` 并用 `baseline_ref` 固定改动前的提交。
 
-`anytls-syscalls` 用 `strace` 对照四流和 64 流下载的上游 TLS 套接字读取、下游 SOCKS5 套接字写入，分别记录每 GiB 调用数、实际传输大小和 `EAGAIN` 次数。跟踪会改变调用时序，吞吐和 CPU 比较仍使用未跟踪的 `anytls-buffer` 或 `anytls-stress`。
+`anytls-syscalls` 用 `strace` 对照四流和 64 流下载的上游 TLS 套接字读取、下游 SOCKS5 套接字写入，分别记录每 GiB 调用数、实际传输大小和 `EAGAIN` 次数。用 `python3 benchmarks/plot_anytls_syscalls.py benchmarks/results/actions-<运行号>` 生成图表和配对审计。跟踪会改变调用时序，吞吐和 CPU 比较仍使用未跟踪的 `anytls-buffer` 或 `anytls-stress`。
 
 AnyTLS 按不完整帧预留接收缓冲的试验已撤回。独立对照有 **96/96 个四方配对**，64 流吞吐低 **0.7% / 1.0%**，CPU/GiB 高 **0.6% / 0.9%**，x86-64 负载后建连至第三次回显慢 **28.6%**。[独立对照](../benchmarks/results/actions-47013235258/) · [固定 main 对照](../benchmarks/results/actions-47013238935/)
 

@@ -16,4 +16,6 @@
 
 四流下载和上传的吞吐、CPU/GiB 变化均小于 1%。64 流下载吞吐下降 **1.7% / 2.0%**，CPU/GiB 上升 **0.5% / 2.4%**。ARM64 回显 P99 下降 **41.2%**，建连至第三次回显增加 **12.4%**。
 
+ARM64 64 流在优化前的用户态 CPU 为 **0.654 秒/GiB**，mihomo 为 **0.493**。系统态为 **0.748 秒/GiB**，mihomo 为 **0.479**。两项均有差距，系统态相差约 **0.27 秒/GiB**，适合优先检查上下游套接字调用密度。
+
 复跑选 `anytls-buffer`，设置 `baseline_ref=4acab85`、`baseline_kind=previous`。[审计](audit.json) · [四流下载图](anytls-tcp-4.png) · [64 流下载图](anytls-tcp-64.png) · [四流上传图](anytls-upload-4.png) · [工作流](https://github.com/Fu021/Oxidepath/actions/runs/47022876953)
