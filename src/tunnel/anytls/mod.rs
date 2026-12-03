@@ -386,6 +386,7 @@ impl Incoming {
             match frame.command {
                 PUSH if frame.id == id => {
                     let Some(writer) = &mut local else {
+                        tokio::task::yield_now().await;
                         continue;
                     };
                     tokio::select! {
