@@ -27,11 +27,11 @@ Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo u
 | **Outbound protocols** | AnyTLS, Shadowsocks, Hysteria2, TUIC v5, Snell, Trojan, VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. |
 | **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, and VLESS. Selected named listeners support TLS and client certificate authentication. |
 | **Routing and proxy groups** | Domain, CIDR, port, protocol, and rule-set matching, with sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
-| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory fake IPs, and `redir-host`. |
+| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
 | **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions with refresh and basic health checks. Rule sets support YAML, text, and MRS v1. |
-| **Controller** | Loopback REST/WebSocket, proxy group switching, latency tests, connection and rule statistics, and config reloads. |
+| **Controller** | Loopback REST/WebSocket, proxy group switching, latency tests, connection and rule statistics, cache flushes, and config reloads. |
 
-TUN, transparent proxying, DoQ, persistent fake IPs, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
+TUN, transparent proxying, DoQ, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
 
 ## Install and Try
 

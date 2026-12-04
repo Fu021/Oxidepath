@@ -27,6 +27,7 @@ from controller_cases import exercise_controller
 from connection_cases import exercise_connections
 from doh_cases import exercise_doh
 from dot_cases import exercise_dot
+from fakeip_cache_cases import exercise_fakeip_and_cache
 from grpc_pool_cases import exercise_grpc_config, exercise_grpc_pool
 from group_cases import exercise_groups, exercise_group_udp
 from health_cases import (
@@ -555,6 +556,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
     results.update(exercise_fake_ip_routing(binary))
+    results.update(exercise_fakeip_and_cache(
+        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    ))
     results.update(exercise_redir_host(binary))
     results.update(exercise_udp(
         binary, running_proxy, open_local, socks_request, socks_address

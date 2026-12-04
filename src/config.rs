@@ -83,6 +83,7 @@ struct RawConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawProfile {
     store_selected: Option<bool>,
+    store_fake_ip: Option<bool>,
 }
 
 pub struct Config {
@@ -172,7 +173,12 @@ impl Config {
             named_listeners: NamedListener::parse_all(raw.listeners, directory)?,
             inbound,
             hosts: Hosts::parse(raw.hosts)?,
-            dns: raw.dns.parse(ipv6, &rule_providers)?,
+            dns: raw.dns.parse(
+                ipv6,
+                &rule_providers,
+                directory,
+                raw.profile.store_fake_ip.unwrap_or(false),
+            )?,
             controller,
             secret: raw.secret,
             rule_providers,

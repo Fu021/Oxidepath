@@ -27,11 +27,11 @@ Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.1
 | **出站协议** | AnyTLS、Shadowsocks、Hysteria2、TUIC v5、Snell、Trojan、VMess、VLESS、SOCKS5、HTTP CONNECT。部分协议支持 Reality、Vision、XHTTP、gRPC、WebSocket、ECH 或 ShadowTLS。 |
 | **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、Trojan、VLESS。部分命名监听器支持 TLS 和客户端证书认证。 |
 | **路由与代理组** | 域名、CIDR、端口、协议和规则集匹配，支持子规则、逻辑条件以及 `select`、`url-test`、`fallback`、`load-balance`。 |
-| **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH 上游，域名分流、回退过滤、hosts、TTL 缓存、内存 fake-IP 和 `redir-host`。 |
+| **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH 上游，域名分流、回退过滤、hosts、TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
 | **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。 |
-| **控制器** | 本机 REST/WebSocket、代理组切换、测速、连接和规则统计，以及配置热重载。 |
+| **控制器** | 本机 REST/WebSocket、代理组切换、测速、连接和规则统计、缓存刷新，以及配置热重载。 |
 
-TUN、透明代理、DoQ、fake-IP 持久化，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
+TUN、透明代理、DoQ，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
 
 ## 安装和试用
 

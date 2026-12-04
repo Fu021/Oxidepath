@@ -10,7 +10,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -746,6 +746,18 @@ async fn close_all(Extension(manager): Extension<Arc<Manager>>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn flush_fake_ip(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
+    match runtime.flush_fake_ip() {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => error(StatusCode::BAD_REQUEST, &failure.to_string()),
+    }
+}
+
+async fn flush_dns_cache(Extension(runtime): Extension<Arc<Runtime>>) -> StatusCode {
+    runtime.clear_dns_cache();
+    StatusCode::NO_CONTENT
+}
+
 async fn traffic(Extension(manager): Extension<Arc<Manager>>, request: Request) -> Response {
     let (mut parts, _) = request.into_parts();
     if let Ok(upgrade) =
@@ -833,6 +845,8 @@ pub async fn serve(
         )
         .route("/connections", get(connections).delete(close_all))
         .route("/connections/{id}", axum::routing::delete(close_connection))
+        .route("/cache/fakeip/flush", post(flush_fake_ip))
+        .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/traffic", get(traffic))
         .layer(Extension(proxy_state))
         .layer(Extension(manager))

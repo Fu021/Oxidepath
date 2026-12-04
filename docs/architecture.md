@@ -113,6 +113,7 @@ Oxidepath/
 │   ├── dns_rule_set_cases.py     DNS 规则集策略与刷新差分
 │   ├── doh_cases.py             HTTP(S) DNS 报文、引导和失败差分
 │   ├── dot_cases.py             DoT 上游、引导解析和证书差分
+│   ├── fakeip_cache_cases.py    fake-IP 持久化、重载与缓存刷新差分
 │   ├── grpc_pool_cases.py       gRPC 出站连接复用、流限额和保活差分
 │   ├── group_cases.py           代理组、全局模式和选择持久化差分
 │   ├── health_cases.py          测速、健康检查与故障切换差分

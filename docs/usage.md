@@ -546,7 +546,7 @@ dns:
   nameserver: ['udp://192.0.2.53:53']
 ```
 
-将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用内存中的 IPv4 和可选 IPv6 虚假地址、TCP 路由反查，以及 `blacklist` 或 `whitelist` 模式的域名过滤。
+将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist` 或 `whitelist` 模式的域名过滤；配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。
 
 DoT 上游使用 `tls://`，默认端口为 `853`。DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。固定版也接受使用相同 DNS 报文格式的 `http://` 上游。DoT 和 HTTPS 均使用系统信任根并校验证书中的 IP 或域名。
 
@@ -599,6 +599,6 @@ secret: replace-with-a-secret
 
 控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`PATCH /configs` 可修改 `mode`、`log-level` 和 `ipv6`，`PATCH /rules/disable` 按索引启停规则。
 
-`GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
+`GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。`POST /cache/fakeip/flush` 清空 fake-IP 映射及持久化文件并重置地址分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析与引导解析缓存。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
 
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。

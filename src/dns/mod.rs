@@ -1,9 +1,11 @@
 use std::{
     collections::HashMap,
     error::Error,
-    io,
+    fs,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,7 +19,7 @@ use hickory_proto::{
 };
 use ipnet::IpNet;
 use lru::LruCache;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
@@ -29,7 +31,10 @@ pub(crate) mod domain;
 pub(crate) mod hosts;
 mod upstream;
 
-use crate::{config::Config, rules::provider::RuleProvider};
+use crate::{
+    config::{Config, LogLevel},
+    rules::provider::RuleProvider,
+};
 use hosts::{DomainSet, HostValue, Hosts};
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
@@ -134,6 +139,8 @@ struct FakeIpConfig {
     filter: DomainSet,
     filter_mode: FilterMode,
     ttl: u32,
+    store_ipv4: Option<PathBuf>,
+    store_ipv6: Option<PathBuf>,
 }
 
 impl RawDnsConfig {
@@ -141,6 +148,8 @@ impl RawDnsConfig {
         mut self,
         ipv6: bool,
         providers: &HashMap<String, RuleProvider>,
+        directory: &Path,
+        store_fake_ip: bool,
     ) -> Result<Option<DnsConfig>, Box<dyn Error>> {
         if !self.enable {
             return Ok(None);
@@ -170,6 +179,8 @@ impl RawDnsConfig {
                 filter: DomainSet::parse(self.fake_ip_filter)?,
                 filter_mode: self.fake_ip_filter_mode,
                 ttl: self.fake_ip_ttl.max(1) as u32,
+                store_ipv4: store_fake_ip.then(|| directory.join("oxidepath-fakeip.json")),
+                store_ipv6: store_fake_ip.then(|| directory.join("oxidepath-fakeip6.json")),
             })
         } else {
             None
@@ -201,54 +212,233 @@ fn parse_fake_range(value: &str, ipv4: bool) -> Result<Option<IpNet>, Box<dyn Er
     Ok(Some(network.trunc()))
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredFakePool {
+    offset: IpAddr,
+    cycle: bool,
+    entries: HashMap<String, IpAddr>,
+}
+
+#[derive(Clone)]
+enum FakeStorage {
+    Memory(LruCache<String, IpAddr>),
+    Persistent {
+        path: PathBuf,
+        hosts: HashMap<String, IpAddr>,
+    },
+}
+
+impl FakeStorage {
+    fn get(&mut self, name: &str) -> Option<IpAddr> {
+        match self {
+            Self::Memory(hosts) => hosts.get(name).copied(),
+            Self::Persistent { hosts, .. } => hosts.get(name).copied(),
+        }
+    }
+
+    fn touch(&mut self, name: &str) {
+        if let Self::Memory(hosts) = self {
+            hosts.get(name);
+        }
+    }
+
+    fn insert(&mut self, name: String, ip: IpAddr) -> Option<IpAddr> {
+        match self {
+            Self::Memory(hosts) => hosts.push(name, ip).map(|(_, old)| old),
+            Self::Persistent { hosts, .. } => hosts.insert(name, ip),
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        match self {
+            Self::Memory(hosts) => {
+                hosts.pop(name);
+            }
+            Self::Persistent { hosts, .. } => {
+                hosts.remove(name);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Memory(hosts) => hosts.clear(),
+            Self::Persistent { hosts, .. } => hosts.clear(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct FakePool {
     network: IpNet,
     first: u128,
     last: u128,
-    next: u128,
-    hosts: LruCache<String, IpAddr>,
+    offset: u128,
+    cycle: bool,
+    storage: FakeStorage,
     reverse: HashMap<IpAddr, String>,
 }
 
 impl FakePool {
-    fn new(network: IpNet) -> Self {
+    fn new(network: IpNet, store: Option<PathBuf>, warn: bool) -> Self {
         let first = ip_number(network.network()) + 4;
         let last = match network {
             IpNet::V4(network) => u128::from(u32::from(network.broadcast())),
             IpNet::V6(network) => u128::from(network.broadcast()),
         };
-        Self {
+        let storage = match store {
+            Some(path) => FakeStorage::Persistent {
+                path,
+                hosts: HashMap::new(),
+            },
+            None => FakeStorage::Memory(LruCache::new(NonZeroUsize::new(1000).unwrap())),
+        };
+        let mut pool = Self {
             network,
             first,
             last,
-            next: first,
-            hosts: LruCache::new(NonZeroUsize::new(1000).unwrap()),
+            offset: first - 1,
+            cycle: false,
+            storage,
             reverse: HashMap::new(),
+        };
+        pool.restore(warn);
+        pool
+    }
+
+    fn restore(&mut self, warn: bool) {
+        let FakeStorage::Persistent { path, hosts } = &mut self.storage else {
+            return;
+        };
+        let file = match fs::File::open(&*path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                if warn {
+                    eprintln!("oxidepath: read fake-ip cache: {error}");
+                }
+                let _ = remove_file(path);
+                return;
+            }
+        };
+        let stored: StoredFakePool = match serde_json::from_reader(io::BufReader::new(file)) {
+            Ok(stored) => stored,
+            Err(error) => {
+                if warn {
+                    eprintln!("oxidepath: read fake-ip cache: {error}");
+                }
+                let _ = remove_file(path);
+                return;
+            }
+        };
+        let offset_number = ip_number(stored.offset);
+        if !self.network.contains(&stored.offset)
+            || offset_number < self.first - 1
+            || offset_number >= self.last
+        {
+            let _ = remove_file(path);
+            return;
+        }
+        self.offset = offset_number;
+        self.cycle = stored.cycle;
+        for (host, ip) in stored.entries {
+            if !self.network.contains(&ip) {
+                continue;
+            }
+            let number = ip_number(ip);
+            if number < self.first || number >= self.last {
+                continue;
+            }
+            let host = host.to_ascii_lowercase();
+            if let Some(previous) = self.reverse.insert(ip, host.clone()) {
+                hosts.remove(&previous);
+            }
+            if let Some(old_ip) = hosts.insert(host, ip)
+                && old_ip != ip
+            {
+                self.reverse.remove(&old_ip);
+            }
         }
     }
 
-    fn address(&mut self, name: &str) -> IpAddr {
+    fn persist(&self, warn: bool) {
+        let FakeStorage::Persistent { path, hosts } = &self.storage else {
+            return;
+        };
+        let stored = StoredFakePool {
+            offset: number_ip(self.network, self.offset),
+            cycle: self.cycle,
+            entries: hosts.clone(),
+        };
+        if let Err(error) = save_fake_pool(path, &stored)
+            && warn
+        {
+            eprintln!("oxidepath: save fake-ip cache: {error}");
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let FakeStorage::Persistent { path, .. } = &self.storage {
+            remove_file(path)?;
+        }
+        self.storage.clear();
+        self.reverse.clear();
+        self.offset = self.first - 1;
+        self.cycle = false;
+        Ok(())
+    }
+
+    fn inherit(&mut self, previous: &FakePool, warn: bool) {
+        if self.first != previous.first || self.last != previous.last {
+            return;
+        }
+        match (&mut self.storage, &previous.storage) {
+            (FakeStorage::Memory(current), FakeStorage::Memory(old)) => {
+                *current = old.clone();
+                self.reverse.clone_from(&previous.reverse);
+                self.offset = previous.offset;
+                self.cycle = previous.cycle;
+            }
+            (FakeStorage::Memory(_), FakeStorage::Persistent { .. }) => {
+                self.offset = previous.offset;
+                self.cycle = previous.cycle;
+            }
+            (FakeStorage::Persistent { .. }, FakeStorage::Memory(_)) => {
+                let changed = self.offset != previous.offset || self.cycle != previous.cycle;
+                self.offset = previous.offset;
+                self.cycle = previous.cycle;
+                if changed {
+                    self.persist(warn);
+                }
+            }
+            (FakeStorage::Persistent { .. }, FakeStorage::Persistent { .. }) => {
+                self.offset = previous.offset;
+                self.cycle = previous.cycle;
+            }
+        }
+    }
+
+    fn address(&mut self, name: &str, warn: bool) -> IpAddr {
         let name = name.to_ascii_lowercase();
-        if let Some(ip) = self.hosts.get(&name) {
-            return *ip;
+        if let Some(ip) = self.storage.get(&name) {
+            return ip;
         }
-        let ip = match self.network {
-            IpNet::V4(_) => IpAddr::V4(Ipv4Addr::from(self.next as u32)),
-            IpNet::V6(_) => IpAddr::V6(Ipv6Addr::from(self.next)),
-        };
-        self.next = if self.next == self.last - 1 {
-            self.first
-        } else {
-            self.next + 1
-        };
-        if let Some(previous) = self.reverse.remove(&ip) {
-            self.hosts.pop(&previous);
+        self.offset += 1;
+        if self.offset >= self.last {
+            self.cycle = true;
+            self.offset = self.first;
         }
-        if let Some((_, old_ip)) = self.hosts.push(name.clone(), ip) {
+        let ip = number_ip(self.network, self.offset);
+        if (self.cycle || self.reverse.contains_key(&ip))
+            && let Some(previous) = self.reverse.remove(&ip)
+        {
+            self.storage.remove(&previous);
+        }
+        if let Some(old_ip) = self.storage.insert(name.clone(), ip) {
             self.reverse.remove(&old_ip);
         }
         self.reverse.insert(ip, name);
+        self.persist(warn);
         ip
     }
 
@@ -266,6 +456,35 @@ fn ip_number(ip: IpAddr) -> u128 {
     }
 }
 
+fn number_ip(network: IpNet, number: u128) -> IpAddr {
+    match network {
+        IpNet::V4(_) => IpAddr::V4(Ipv4Addr::from(number as u32)),
+        IpNet::V6(_) => IpAddr::V6(Ipv6Addr::from(number)),
+    }
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(file.as_file_mut(), stored)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     question: Query,
@@ -278,6 +497,10 @@ struct QueryCache(Mutex<LruCache<CacheKey, Cached>>);
 impl QueryCache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self(Mutex::new(LruCache::new(capacity)))
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
     }
 
     async fn query(
@@ -372,7 +595,7 @@ pub enum MappedHost {
 }
 
 impl Resolver {
-    pub fn new(config: &DnsConfig) -> Self {
+    pub fn new(config: &DnsConfig, warn: bool) -> Self {
         Self {
             cache: QueryCache::new(config.cache_max_size),
             proxy_cache: config
@@ -385,20 +608,24 @@ impl Resolver {
             fake_ipv4: config
                 .fake_ip
                 .as_ref()
-                .and_then(|fake| fake.ipv4)
-                .map(FakePool::new)
+                .and_then(|fake| {
+                    fake.ipv4
+                        .map(|network| FakePool::new(network, fake.store_ipv4.clone(), warn))
+                })
                 .map(Mutex::new),
             fake_ipv6: config
                 .fake_ip
                 .as_ref()
-                .and_then(|fake| fake.ipv6)
                 .filter(|_| config.ipv6)
-                .map(FakePool::new)
+                .and_then(|fake| {
+                    fake.ipv6
+                        .map(|network| FakePool::new(network, fake.store_ipv6.clone(), warn))
+                })
                 .map(Mutex::new),
         }
     }
 
-    pub fn inherit(&self, previous: &Resolver) {
+    pub fn inherit(&self, previous: &Resolver, warn: bool) {
         if let (Some(current), Some(previous)) = (&self.mapping, &previous.mapping) {
             *current.lock().unwrap() = previous.lock().unwrap().clone();
         }
@@ -409,11 +636,27 @@ impl Resolver {
             if let (Some(current), Some(previous)) = (current, previous) {
                 let mut current = current.lock().unwrap();
                 let previous = previous.lock().unwrap();
-                if current.network == previous.network {
-                    *current = previous.clone();
-                }
+                current.inherit(&previous, warn);
             }
         }
+    }
+
+    pub fn flush_fake_ip(&self) -> io::Result<()> {
+        if let Some(pool) = &self.fake_ipv4 {
+            pool.lock().unwrap().flush()?;
+        }
+        if let Some(pool) = &self.fake_ipv6 {
+            pool.lock().unwrap().flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_cache(&self, config: &DnsConfig) {
+        self.cache.clear();
+        if let Some(cache) = &self.proxy_cache {
+            cache.clear();
+        }
+        config.upstreams.clear_cache();
     }
 
     pub fn recover_host(&self, ip: IpAddr) -> io::Result<Option<MappedHost>> {
@@ -428,7 +671,7 @@ impl Resolver {
                 let name = pool.reverse.get(&ip).cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "fake DNS record is missing")
                 })?;
-                pool.hosts.get(&name);
+                pool.storage.touch(&name);
                 return Ok(Some(MappedHost::Fake(name)));
             }
         }
@@ -522,8 +765,14 @@ impl Resolver {
         } else if request.queries.len() != 1 {
             empty_response(&request, ResponseCode::FormErr)
         } else {
-            self.answer(&request, dns, &config.hosts, &config.rule_providers)
-                .await
+            self.answer(
+                &request,
+                dns,
+                &config.hosts,
+                &config.rule_providers,
+                config.log_level() >= LogLevel::Warning,
+            )
+            .await
         };
         set_request_metadata(&request, &mut response);
         if let Some(edns) = &request.edns
@@ -553,6 +802,7 @@ impl Resolver {
         config: &DnsConfig,
         hosts: &Hosts,
         providers: &HashMap<String, RuleProvider>,
+        warn: bool,
     ) -> Message {
         let question = &request.queries[0];
         let name = question.name.to_ascii();
@@ -635,7 +885,7 @@ impl Resolver {
                 let Some(pool) = pool else {
                     return empty_response(request, ResponseCode::NoError);
                 };
-                let address = pool.lock().unwrap().address(host);
+                let address = pool.lock().unwrap().address(host, warn);
                 let data = match address {
                     IpAddr::V4(address) => RData::A(A(address)),
                     IpAddr::V6(address) => RData::AAAA(AAAA(address)),
@@ -864,5 +1114,55 @@ pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) ->
                 let _ = socket.send_to(&response, peer).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_fake_pool_keeps_entries_beyond_memory_limit_and_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oxidepath-fakeip.json");
+        let network: IpNet = "198.18.0.0/16".parse().unwrap();
+
+        let mut pool = FakePool::new(network, Some(path.clone()), false);
+        let mut first_ip = None;
+        for index in 0..1050 {
+            let host = format!("host-{index}.test");
+            let address = pool.address(&host, false);
+            if index == 0 {
+                first_ip = Some(address);
+            }
+        }
+        assert_eq!(pool.address("host-0.test", false), first_ip.unwrap());
+        assert_eq!(
+            pool.reverse.get(&first_ip.unwrap()).map(String::as_str),
+            Some("host-0.test")
+        );
+
+        let mut restored = FakePool::new(network, Some(path.clone()), false);
+        assert_eq!(restored.address("host-0.test", false), first_ip.unwrap());
+        assert_eq!(restored.reverse.len(), 1050);
+
+        restored.flush().unwrap();
+        assert!(!path.exists());
+        assert_eq!(restored.address("fresh.test", false), first_ip.unwrap());
+    }
+
+    #[test]
+    fn corrupted_fake_pool_file_resets_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oxidepath-fakeip.json");
+        fs::write(&path, b"{not valid json").unwrap();
+        let network: IpNet = "198.18.0.0/29".parse().unwrap();
+
+        let mut pool = FakePool::new(network, Some(path.clone()), false);
+        assert!(!path.exists());
+        assert_eq!(
+            pool.address("reset.test", false),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))
+        );
     }
 }

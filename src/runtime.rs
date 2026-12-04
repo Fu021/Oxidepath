@@ -102,7 +102,11 @@ impl Runtime {
         config.restore_proxy_selection();
         config.initialize_proxy_providers().await;
         config.initialize_rule_providers().await;
-        let resolver = config.dns.as_ref().map(|dns| Arc::new(Resolver::new(dns)));
+        let warn = config.log_level() >= LogLevel::Warning;
+        let resolver = config
+            .dns
+            .as_ref()
+            .map(|dns| Arc::new(Resolver::new(dns, warn)));
         let runtime = Arc::new(Self {
             current: RwLock::new(Arc::new(Snapshot {
                 config: Arc::new(config),
@@ -148,6 +152,21 @@ impl Runtime {
         let snapshot = self.snapshot();
         let provider = snapshot.config.outbounds.providers.get(name)?;
         Some(provider.refresh().await)
+    }
+
+    pub fn flush_fake_ip(&self) -> io::Result<()> {
+        let snapshot = self.snapshot();
+        if let Some(resolver) = &snapshot.resolver {
+            resolver.flush_fake_ip()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_dns_cache(&self) {
+        let snapshot = self.snapshot();
+        if let (Some(resolver), Some(dns)) = (&snapshot.resolver, &snapshot.config.dns) {
+            resolver.clear_cache(dns);
+        }
     }
 
     pub async fn reload(
@@ -209,10 +228,6 @@ impl Runtime {
             let _provider_updates = updates.write_owned().await;
             config.initialize_proxy_providers().await;
             config.initialize_rule_providers().await;
-            let resolver = config.dns.as_ref().map(|dns| Arc::new(Resolver::new(dns)));
-            if let (Some(resolver), Some(previous)) = (&resolver, &previous_resolver) {
-                resolver.inherit(previous);
-            }
             let prepared = match runtime.rebind(&mut services, prepared).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -220,6 +235,14 @@ impl Runtime {
                     return;
                 }
             };
+            let warn = config.log_level() >= LogLevel::Warning;
+            let resolver = config
+                .dns
+                .as_ref()
+                .map(|dns| Arc::new(Resolver::new(dns, warn)));
+            if let (Some(resolver), Some(previous)) = (&resolver, &previous_resolver) {
+                resolver.inherit(previous, warn);
+            }
             {
                 let mut current = runtime.current.write().unwrap();
                 config.restore_proxy_selection();

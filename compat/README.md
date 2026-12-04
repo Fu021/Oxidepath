@@ -30,9 +30,9 @@
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
 | 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；用量响应头、控制器输出及离线缓存；节点名称正则替换和前后缀、UDP、Shadowsocks UDP over TCP、节点 TLS 校验与 Hysteria2 带宽选项覆写；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、`override-expr` 与拨号选项覆写、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
-| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、代理服务器独立上游及策略、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存 IPv4/IPv6 fake-IP 分配与域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、fake-IP 持久化、更多 EDNS、缓存及反查行为 |
+| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、代理服务器独立上游及策略、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存与 `profile.store-fake-ip` 持久化 IPv4/IPv6 fake-IP 分配、重启与网段切换恢复、域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、mihomo 缓存迁移、更多 EDNS、缓存及反查行为 |
 | UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 透明 UDP 入站、超时边界、生命周期与高负载测试 |
-| 控制器与存储 | 本机 REST、Bearer 与 WebSocket 令牌认证、运行配置与规则统计、出站及代理组列表、代理组切换和重载/重启后恢复、代理及组测速、订阅和单节点健康检查、测速历史、代理订阅列表和刷新、TCP/UDP 连接链和流量统计、连接关闭、`/connections` 和 `/traffic` 订阅、内联和文件配置重载、更新 TCP 认证凭据、强制更换端口和绑定地址、保持已有 TCP 流、切换 DNS 上游并保留 fake IP | 测速参数及错误文案边界、完整配置和代理列表、CORS、日志和内存订阅、更多元数据和速率统计、端口交换和监听类型切换边界、fake-IP 持久化及 mihomo 缓存迁移 |
+| 控制器与存储 | 本机 REST、Bearer 与 WebSocket 令牌认证、运行配置与规则统计、出站及代理组列表、代理组切换和重载/重启后恢复、代理及组测速、订阅和单节点健康检查、测速历史、代理订阅列表和刷新、TCP/UDP 连接链和流量统计、连接关闭、`/connections` 和 `/traffic` 订阅、`POST /cache/fakeip/flush` 与 `POST /cache/dns/flush` 缓存刷新、内联和文件配置重载、更新 TCP 认证凭据、强制更换端口和绑定地址、保持已有 TCP 流、切换 DNS 上游并保留/切换 fake-IP 持久化 | 测速参数及错误文案边界、完整配置和代理列表、CORS、日志和内存订阅、更多元数据和速率统计、端口交换和监听类型切换边界、mihomo 缓存迁移 |
 | 协议与平台 | 已固定 Linux x86-64 和 AArch64 行为基准 | 其他出站协议及传输互通、TUN、透明代理、各平台构建及生命周期 |
 | Linux 日用场景 | 同一客户端进程经订阅加载 AnyTLS，用 HTTP 正向代理、CONNECT、SOCKS5 TCP 和 UDP 转发。上游连续重启十轮，每轮核对停机时 TCP 失败、恢复后四种转发均成功。随后刷新订阅切换到另一服务端，热重载 DNS 上游，再核对转发及解析结果 | 多小时持续运行、资源趋势、不同网络和真实节点的验证 |
 
@@ -112,7 +112,7 @@ HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定
 
 UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客户端队列最多保存 128 个报文。负载下的资源限制、IPv4 与 IPv6 混用时的源端口行为，以及 60 秒过期阈值仍待差分测试。
 
-控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化使用 Oxidepath 自己的 JSON 文件。配置补丁接口会拒绝尚未支持的字段。
+控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化与 fake-IP 持久化使用 Oxidepath 自己的 JSON 文件。`POST /cache/fakeip/flush` 清空 fake-IP 映射并重置分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析及引导解析缓存。配置补丁接口会拒绝尚未支持的字段。
 
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
 

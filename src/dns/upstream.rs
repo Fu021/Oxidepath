@@ -224,6 +224,12 @@ impl Upstreams {
         !self.proxy.is_empty()
     }
 
+    pub(super) fn clear_cache(&self) {
+        if let Some(cache) = self.bootstrap.cache.get() {
+            cache.clear();
+        }
+    }
+
     pub(super) async fn query_proxy(
         &self,
         request: &Message,
