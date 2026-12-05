@@ -28,16 +28,20 @@ jobs:
           cargo +1.89.0 build --locked --bins --examples
       - name: Add a loopback alias for DNS tests
         run: echo '127.0.0.1 oxidepath-system-host.test' | sudo tee -a /etc/hosts >/dev/null
+      - name: Enable user namespaces for compatibility tests
+        run: |
+          if test -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Compare with the official reference
-        run: python3 compat/run.py --candidate target/debug/oxidepath
+        run: |
+          unshare --map-current-user --pid --fork --mount-proc --kill-child \
+            python3 compat/run.py --candidate target/debug/oxidepath
       - name: Compare transparent proxy inbounds
         run: |
           if ! command -v nft >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y nftables
-          fi
-          if test -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           for module in dummy tun nft_tproxy nf_tproxy_ipv4 nft_redir; do
             sudo modprobe "$module"
