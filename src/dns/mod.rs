@@ -42,10 +42,12 @@ use hosts::{HostValue, Hosts};
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HIJACK_UDP_LIMIT: u16 = 2048;
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
 const RESPONSE_EDNS_SIZE: u16 = 1232;
 const HOSTS_TTL: u32 = 10;
-const MAX_CONCURRENT: usize = 128;
+pub(crate) const MAX_CONCURRENT: usize = 128;
 
 tokio::task_local! {
     static PROXY_LOOKUPS: Vec<Query>;
@@ -802,7 +804,12 @@ impl Resolver {
         }
     }
 
-    async fn respond(&self, packet: &[u8], config: &Config, udp: bool) -> Option<Vec<u8>> {
+    async fn respond(
+        &self,
+        packet: &[u8],
+        config: &Config,
+        udp_limit: Option<u16>,
+    ) -> Option<Vec<u8>> {
         let request = Message::from_vec(packet).ok()?;
         if request.metadata.message_type != MessageType::Query {
             return None;
@@ -837,7 +844,7 @@ impl Resolver {
             .edns
             .as_ref()
             .map_or(512, |edns| edns.max_payload().clamp(512, 65507));
-        if udp && payload.len() > usize::from(limit) {
+        if udp_limit.is_some_and(|maximum| payload.len() > usize::from(limit.min(maximum))) {
             return response.truncate().to_vec().ok();
         }
         Some(payload)
@@ -1119,28 +1126,67 @@ pub async fn serve_tcp(tcp: TcpListener, runtime: Arc<crate::runtime::Runtime>) 
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
     loop {
         let slot = Arc::clone(&slots).acquire_owned().await.unwrap();
-        let (mut stream, _) = tcp.accept().await?;
+        let (stream, _) = tcp.accept().await?;
         let runtime = Arc::clone(&runtime);
         tokio::spawn(async move {
             let _slot = slot;
-            while let Ok(Ok(request)) = timeout(DNS_TIMEOUT, read_frame(&mut stream)).await {
-                let snapshot = runtime.snapshot();
-                let Some(resolver) = &snapshot.resolver else {
-                    break;
-                };
-                let Some(response) = resolver.respond(&request, &snapshot.config, false).await
-                else {
-                    break;
-                };
-                if !matches!(
-                    timeout(DNS_TIMEOUT, write_frame(&mut stream, &response)).await,
-                    Ok(Ok(()))
-                ) {
-                    break;
-                }
-            }
+            serve_connection(stream, &runtime, false).await;
         });
     }
+}
+
+pub(crate) async fn serve_connection(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    runtime: &crate::runtime::Runtime,
+    hijacked: bool,
+) {
+    let read_timeout = if hijacked {
+        HIJACK_READ_TIMEOUT
+    } else {
+        DNS_TIMEOUT
+    };
+    while let Ok(Ok(request)) = timeout(read_timeout, read_frame(&mut stream)).await {
+        let snapshot = runtime.snapshot();
+        let response = if hijacked {
+            respond_hijacked(&request, &snapshot, false).await
+        } else if let Some(resolver) = &snapshot.resolver {
+            resolver.respond(&request, &snapshot.config, None).await
+        } else {
+            None
+        };
+        let Some(response) = response else {
+            break;
+        };
+        if !matches!(
+            timeout(DNS_TIMEOUT, write_frame(&mut stream, &response)).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+}
+
+pub(crate) async fn respond_hijacked(
+    packet: &[u8],
+    snapshot: &crate::runtime::Snapshot,
+    udp: bool,
+) -> Option<Vec<u8>> {
+    if let Some(resolver) = &snapshot.resolver
+        && let Ok(response) = timeout(
+            DNS_TIMEOUT,
+            resolver.respond(packet, &snapshot.config, udp.then_some(HIJACK_UDP_LIMIT)),
+        )
+        .await
+    {
+        return response;
+    }
+    let request = Message::from_vec(packet).ok()?;
+    if request.metadata.message_type != MessageType::Query {
+        return None;
+    }
+    let mut response = empty_response(&request, ResponseCode::ServFail);
+    set_request_metadata(&request, &mut response);
+    response.to_vec().ok()
 }
 
 pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {
@@ -1156,7 +1202,9 @@ pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) ->
         tokio::spawn(async move {
             let _slot = slot;
             if let Some(resolver) = &snapshot.resolver
-                && let Some(response) = resolver.respond(&request, &snapshot.config, true).await
+                && let Some(response) = resolver
+                    .respond(&request, &snapshot.config, Some(u16::MAX))
+                    .await
             {
                 let _ = socket.send_to(&response, peer).await;
             }

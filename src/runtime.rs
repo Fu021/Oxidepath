@@ -133,6 +133,7 @@ struct Services {
 #[cfg(target_os = "linux")]
 struct TunService {
     config: crate::inbound::tun::Config,
+    stop: CancellationToken,
     task: JoinHandle<()>,
 }
 
@@ -538,19 +539,27 @@ impl Runtime {
             return;
         }
         if let Some(service) = services.tun.take() {
-            service.task.abort();
+            service.stop.cancel();
             let _ = service.task.await;
         }
         if let Some(config) = config {
             match crate::inbound::tun::bind(config) {
                 Ok(bound) => {
-                    let task = self.supervise(crate::inbound::tun::serve(
-                        bound,
-                        Arc::clone(self),
-                        Arc::clone(&self.manager),
-                    ));
+                    let stop = CancellationToken::new();
+                    let cancelled = stop.clone();
+                    let runtime = Arc::clone(self);
+                    let manager = Arc::clone(&self.manager);
+                    let failures = self.failures.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(error) =
+                            crate::inbound::tun::serve(bound, runtime, manager, cancelled).await
+                        {
+                            let _ = failures.send(error);
+                        }
+                    });
                     services.tun = Some(TunService {
                         config: config.clone(),
+                        stop,
                         task,
                     });
                 }

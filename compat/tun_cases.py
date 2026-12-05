@@ -12,6 +12,8 @@ import time
 PROXY = "10.0.0.1"
 CLIENT = "10.0.0.2"
 ORIGIN = "10.0.0.3"
+CLIENT6 = "fd11:10::2"
+ORIGIN6 = "fd11:10::3"
 DEVICE = "oxide-tun0"
 UP = b"tun\x00up"
 DOWN = b"\xfftun down"
@@ -30,6 +32,158 @@ def exercise_tun(binary, stack="gvisor"):
 
 def command(*arguments):
     subprocess.run(arguments, check=True, capture_output=True, text=True)
+
+
+def dns_packet(name, kind, identifier):
+    from dns_cases import RECORD_TYPES, wire_name
+
+    return (
+        struct.pack("!6H", identifier, 0x0100, 1, 0, 0, 0)
+        + wire_name(name) + struct.pack("!HH", RECORD_TYPES[kind], 1)
+    )
+
+
+def exchange_dns(source, target, kind, protocol):
+    from dns_cases import decode_dns_reply
+
+    name = "tun-origin6.test." if kind == "AAAA" else "tun-origin.test."
+    family = socket.AF_INET6 if ":" in source else socket.AF_INET
+    transport = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
+    with socket.socket(family, transport) as client:
+        client.bind((source, 0))
+        client.settimeout(5)
+        client.connect(target)
+        if protocol == "udp":
+            client.send(dns_packet(name, kind, 0x1234))
+            response, peer = client.recvfrom(65535)
+            return {"source": list(peer[:2]), "response": decode_dns_reply(response, name, kind, 0x1234)}
+        replies = []
+        with client.makefile("rb") as stream:
+            for identifier in (0x1234, 0x4321):
+                packet = dns_packet(name, kind, identifier)
+                client.sendall(struct.pack("!H", len(packet)) + packet)
+                length, = struct.unpack("!H", stream.read(2))
+                replies.append(decode_dns_reply(stream.read(length), name, kind, identifier))
+        return replies
+
+
+def ipv6_forwarding(literal, fake):
+    results = {}
+    with (
+        socket.create_server((literal, 0), family=socket.AF_INET6) as origin,
+        socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp,
+    ):
+        origin.settimeout(5)
+        udp.settimeout(5)
+        port = origin.getsockname()[1]
+        udp.bind((literal, port))
+        for label, target in (("literal", literal), ("fake-ip", fake)):
+            with socket.socket(socket.AF_INET6) as client:
+                client.bind((CLIENT6, 0))
+                client.settimeout(5)
+                client.connect((target, port))
+                with origin.accept()[0] as peer:
+                    peer.settimeout(5)
+                    client.sendall(UP)
+                    payload = peer.recv(len(UP), socket.MSG_WAITALL)
+                    peer.sendall(DOWN)
+                    results[f"tun-ipv6-{label}-tcp"] = {
+                        "origin": payload == UP, "reply": client.recv(len(DOWN), socket.MSG_WAITALL) == DOWN,
+                    }
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as client:
+                client.bind((CLIENT6, 0))
+                client.settimeout(5)
+                client.sendto(UP, (target, port))
+                payload, peer = udp.recvfrom(65535)
+                udp.sendto(DOWN, peer)
+                reply, source = client.recvfrom(65535)
+                results[f"tun-ipv6-{label}-udp"] = {
+                    "origin": payload == UP, "reply": reply == DOWN, "reply-from-target": source[:2] == (target, port),
+                }
+    return results
+
+
+def dns_and_ipv6_cases(binary, config, mixed, controller):
+    import run
+    from controller_cases import request
+    from reload_cases import update, wait_for_controller
+
+    for address in (CLIENT6, ORIGIN6):
+        command("ip", "-6", "addr", "add", f"{address}/64", "dev", "d0", "nodad")
+    command("ip", "-6", "rule", "add", "pref", "100", "lookup", "local")
+    command("ip", "-6", "rule", "del", "pref", "0", "lookup", "local")
+    command("ip", "-6", "rule", "add", "pref", "90", "from", f"{CLIENT6}/128", "lookup", "101")
+    tun = config["tun"] | {
+        "dns-hijack": ["tcp://192.0.2.53:5353"],
+        "inet6-address": ["fdfe:dcba:9876::1/126"],
+    }
+    dns = config["dns"] | {"listen": "", "ipv6": True, "fake-ip-range6": "fd00::1/120"}
+    config = config | {
+        "tun": tun, "dns": dns, "ipv6": True,
+        "hosts": config["hosts"] | {"tun-origin6.test": ORIGIN6},
+        "rules": config["rules"][:-1] + [
+            f"IP-CIDR6,{ORIGIN6}/128,DIRECT", "DOMAIN,tun-origin6.test,DIRECT", "MATCH,REJECT",
+        ],
+    }
+
+    def routes():
+        command("ip", "route", "replace", "192.0.2.0/24", "dev", DEVICE, "table", "101")
+        for network in ("2001:db8::/32", "fd00::/120", f"{ORIGIN6}/128"):
+            command("ip", "-6", "route", "replace", network, "dev", DEVICE, "table", "101")
+
+    def hijack():
+        return request(controller, "/configs")["body"]["tun"]["dns-hijack"]
+
+    results = {}
+    with run.running_service(binary, json.dumps(config), mixed):
+        wait_for_controller(controller)
+        routes()
+        for protocol in ("udp", "tcp"):
+            results[f"tun-dns-exact-{protocol}"] = exchange_dns(CLIENT, ("192.0.2.53", 5353), "A", protocol)
+        results["tun-dns-controller-explicit"] = hijack()
+        with socket.socket(type=socket.SOCK_DGRAM) as client:
+            client.bind((CLIENT, 0))
+            client.settimeout(0.35)
+            client.sendto(dns_packet("tun-origin.test.", "A", 0x1234), ("192.0.2.54", 5353))
+            try:
+                client.recvfrom(65535)
+            except TimeoutError:
+                results["tun-dns-unmatched"] = True
+            else:
+                results["tun-dns-unmatched"] = False
+        results["tun-dns-implicit-v4"] = exchange_dns(CLIENT, ("198.18.0.2", 53), "A", "udp")
+        results["tun-dns-implicit-v6"] = exchange_dns(CLIENT6, ("fdfe:dcba:9876::2", 53), "AAAA", "udp")
+        fake = results["tun-dns-implicit-v6"]["response"]["answers"][0][-1]
+        results.update(ipv6_forwarding(ORIGIN6, fake))
+
+        default_tun = {key: value for key, value in tun.items() if key != "dns-hijack"}
+        results["tun-dns-reload-default"] = update(controller, payload=json.dumps(config | {"tun": default_tun}))
+        routes()
+        for label, source, target, kind, protocol in (
+            ("wildcard-v4", CLIENT, "192.0.2.54", "A", "udp"),
+            ("wildcard-v6", CLIENT6, "2001:db8::53", "AAAA", "tcp"),
+        ):
+            results[f"tun-dns-{label}"] = exchange_dns(source, (target, 53), kind, protocol)
+        results["tun-dns-controller-default"] = hijack()
+        wildcard_tun = tun | {"dns-hijack": ["any:53"]}
+        response = update(controller, payload=json.dumps(config | {"tun": wildcard_tun}))
+        assert response["status"] == 204, response
+        routes()
+        results["tun-dns-any-ipv6"] = exchange_dns(CLIENT6, ("2001:db8::53", 53), "AAAA", "udp")
+        results["tun-dns-controller-any"] = hijack()
+        wildcard_tun = tun | {"dns-hijack": ["0.0.0.0:5353"]}
+        response = update(controller, payload=json.dumps(config | {"tun": wildcard_tun}))
+        assert response["status"] == 204, response
+        routes()
+        results["tun-dns-unspecified-port"] = exchange_dns(CLIENT, ("192.0.2.54", 53), "A", "udp")
+        response = update(controller, payload=json.dumps(config | {
+            "tun": default_tun, "dns": dns | {"enable": False},
+        }))
+        assert response["status"] == 204, response
+        routes()
+        for protocol in ("udp", "tcp"):
+            results[f"tun-dns-disabled-{protocol}"] = exchange_dns(CLIENT, ("192.0.2.54", 53), "A", protocol)
+    return results
 
 
 def run_cases(binary, stack):
@@ -101,11 +255,9 @@ def run_cases(binary, stack):
                 raise RuntimeError("TUN device was not created")
             command("ip", "rule", "add", "from", f"{CLIENT}/32", "lookup", "101")
             command("ip", "route", "add", "198.18.0.0/16", "dev", DEVICE, "table", "101")
-            query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
-            query += b"\x0atun-origin\x04test\0" + struct.pack("!HH", 1, 1)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
                 resolver.settimeout(5)
-                resolver.sendto(query, (LOOPBACK, dns))
+                resolver.sendto(dns_packet("tun-origin.test.", "A", 0x1234), (LOOPBACK, dns))
                 fake = socket.inet_ntoa(resolver.recv(512)[-4:])
             results["tun-fake-ip-range"] = fake.startswith("198.18.")
 
@@ -222,6 +374,7 @@ def run_cases(binary, stack):
     results["tun-device-removed"] = subprocess.run(
         ["ip", "link", "show", "dev", DEVICE], capture_output=True,
     ).returncode != 0
+    results.update(dns_and_ipv6_cases(binary, config, mixed, controller))
     return results
 
 

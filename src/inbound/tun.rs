@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -15,6 +15,7 @@ use tokio::{
     sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use super::{
@@ -23,7 +24,7 @@ use super::{
     transparent,
 };
 use crate::{
-    dns::RawDnsConfig,
+    dns::{self, RawDnsConfig},
     runtime::Runtime,
     tunnel::{
         TcpTunnel,
@@ -64,6 +65,7 @@ pub(crate) struct Config {
     mtu: u16,
     ipv4: Ipv4Addr,
     ipv6: Vec<Ipv6Net>,
+    dns_hijack: Vec<String>,
 }
 
 impl Config {
@@ -80,8 +82,33 @@ impl Config {
             "stack": stack,
             "auto-route": false,
             "auto-detect-interface": false,
-            "dns-hijack": [],
+            "dns-hijack": self.dns_hijack,
         })
+    }
+
+    fn dns_targets(&self) -> io::Result<Arc<[SocketAddr]>> {
+        let mut targets = Vec::with_capacity(self.dns_hijack.len() + 1 + self.ipv6.len());
+        for entry in &self.dns_hijack {
+            let address = entry
+                .split_once("://")
+                .map_or(entry.as_str(), |(_, address)| address);
+            let address = address.replacen("any", "0.0.0.0", 1);
+            targets.push(address.parse().map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid DNS hijack endpoint {entry:?}: {error}"),
+                )
+            })?);
+        }
+        if let Some(next) = self.ipv4.to_bits().checked_add(1) {
+            targets.push(SocketAddr::from((Ipv4Addr::from_bits(next), 53)));
+        }
+        for network in &self.ipv6 {
+            if let Some(next) = network.addr().to_bits().checked_add(1) {
+                targets.push(SocketAddr::from((Ipv6Addr::from_bits(next), 53)));
+            }
+        }
+        Ok(targets.into())
     }
 }
 
@@ -96,9 +123,6 @@ impl RawTun {
         }
         if self.auto_route != Some(false) || self.auto_detect_interface != Some(false) {
             return Err("TUN requires auto-route and auto-detect-interface to be false".into());
-        }
-        if !self.dns_hijack.as_ref().is_some_and(Vec::is_empty) {
-            return Err("TUN requires an empty dns-hijack list".into());
         }
         let mtu = if self.mtu == 0 {
             9000
@@ -120,6 +144,7 @@ impl RawTun {
             mtu,
             ipv4: dns.tun_address()?,
             ipv6,
+            dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
         }))
     }
 }
@@ -132,9 +157,11 @@ pub(crate) struct Bound {
     tcp: TcpListener,
     mtu: usize,
     drop_empty_udp: bool,
+    dns_targets: Arc<[SocketAddr]>,
 }
 
 pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
+    let dns_targets = config.dns_targets()?;
     let name = if config.device.is_empty() {
         "Meta%d"
     } else {
@@ -163,6 +190,7 @@ pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
         tcp: tcp.ok_or_else(|| io::Error::other("missing TUN TCP listener"))?,
         mtu: usize::from(config.mtu),
         drop_empty_udp: config.stack == StackMode::System,
+        dns_targets,
     })
 }
 
@@ -180,6 +208,7 @@ pub(crate) async fn serve(
     bound: Bound,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    stop: CancellationToken,
 ) -> io::Result<()> {
     let (mut input, mut output) = bound.stack.split();
     let mut tasks = JoinSet::new();
@@ -206,19 +235,32 @@ pub(crate) async fn serve(
         bound.tcp,
         Arc::clone(&runtime),
         Arc::clone(&manager),
+        Arc::clone(&bound.dns_targets),
     ));
-    tasks.spawn(serve_udp(
+    let udp = serve_udp(
         bound.udp,
         bound.device,
         runtime,
         manager,
         bound.drop_empty_udp,
-    ));
-    match tasks.join_next().await {
-        Some(Ok(result)) => result,
-        Some(Err(error)) => Err(io::Error::other(error)),
-        None => Err(io::ErrorKind::BrokenPipe.into()),
-    }
+        bound.dns_targets,
+        stop.clone(),
+    );
+    tokio::pin!(udp);
+    let result = tokio::select! {
+        result = &mut udp => result,
+        result = tasks.join_next() => {
+            stop.cancel();
+            let _ = udp.await;
+            match result {
+                Some(Ok(result)) => result,
+                Some(Err(error)) => Err(io::Error::other(error)),
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    };
+    tasks.shutdown().await;
+    result
 }
 
 fn peer(source: SocketAddr) -> Peer {
@@ -229,10 +271,17 @@ fn peer(source: SocketAddr) -> Peer {
     }
 }
 
+fn hijacks_dns(targets: &[SocketAddr], target: SocketAddr) -> bool {
+    targets
+        .iter()
+        .any(|address| *address == target || (address.ip().is_unspecified() && target.port() == 53))
+}
+
 async fn serve_tcp(
     mut listener: TcpListener,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    dns_targets: Arc<[SocketAddr]>,
 ) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut tasks = JoinSet::new();
@@ -241,6 +290,14 @@ async fn serve_tcp(
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
+        if hijacks_dns(&dns_targets, target) {
+            let runtime = Arc::clone(&runtime);
+            tasks.spawn(async move {
+                let _permit = permit;
+                dns::serve_connection(stream, &runtime, true).await;
+            });
+            continue;
+        }
         let snapshot = runtime.snapshot();
         let manager = Arc::clone(&manager);
         tasks.spawn(async move {
@@ -288,15 +345,42 @@ async fn serve_udp(
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
     drop_empty: bool,
+    dns_targets: Arc<[SocketAddr]>,
+    stop: CancellationToken,
 ) -> io::Result<()> {
     let (mut receiver, _writer) = socket.split();
     let sessions = Arc::new(Mutex::new(
         HashMap::<SocketAddr, mpsc::Sender<Packet>>::new(),
     ));
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let dns_slots = Arc::new(Semaphore::new(dns::MAX_CONCURRENT));
     let mut tasks = JoinSet::new();
-    while let Some((payload, source, target)) = receiver.next().await {
+    let result = loop {
+        let received = tokio::select! {
+            () = stop.cancelled() => break Ok(()),
+            datagram = receiver.next() => datagram,
+        };
+        let Some((payload, source, target)) = received else {
+            break Err(io::ErrorKind::BrokenPipe.into());
+        };
         if drop_empty && payload.is_empty() {
+            continue;
+        }
+        while tasks.try_join_next().is_some() {}
+        if hijacks_dns(&dns_targets, target) {
+            if let Ok(permit) = Arc::clone(&dns_slots).try_acquire_owned() {
+                let snapshot = runtime.snapshot();
+                let mut reply = Reply {
+                    device: Arc::clone(&device),
+                    peer: source,
+                };
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Some(response) = dns::respond_hijacked(&payload, &snapshot, true).await {
+                        reply.send(&mut Vec::new(), target, &response).await;
+                    }
+                });
+            }
             continue;
         }
         let packet = Packet {
@@ -322,7 +406,6 @@ async fn serve_udp(
         let device = Arc::clone(&device);
         let snapshot = runtime.snapshot();
         let manager = Arc::clone(&manager);
-        while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _permit = permit;
             let reply = Reply {
@@ -346,6 +429,7 @@ async fn serve_udp(
                 sessions.remove(&source);
             }
         });
-    }
-    Err(io::ErrorKind::BrokenPipe.into())
+    };
+    tasks.shutdown().await;
+    result
 }

@@ -16,7 +16,56 @@
     "tun-reload-removed": true,
     "tun-reload-enable": {"status": 204},
     "tun-reload-forwarding": {"origin": true, "reply": true, "reply-from-target": true},
-    "tun-device-removed": true
+    "tun-device-removed": true,
+    "tun-dns-controller-explicit": ["tcp://192.0.2.53:5353"],
+    "tun-dns-exact-udp": {
+      "source": ["192.0.2.53", 5353],
+      "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]}
+    },
+    "tun-dns-exact-tcp": [
+      {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]},
+      {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]}
+    ],
+    "tun-dns-unmatched": true,
+    "tun-dns-implicit-v4": {
+      "source": ["198.18.0.2", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]}
+    },
+    "tun-dns-implicit-v6": {
+      "source": ["fdfe:dcba:9876::2", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin6.test.", 28, 1, 1, "fd00::4"]]}
+    },
+    "tun-ipv6-literal-tcp": {"origin": true, "reply": true},
+    "tun-ipv6-literal-udp": {"origin": true, "reply": true, "reply-from-target": true},
+    "tun-ipv6-fake-ip-tcp": {"origin": true, "reply": true},
+    "tun-ipv6-fake-ip-udp": {"origin": true, "reply": true, "reply-from-target": true},
+    "tun-dns-reload-default": {"status": 204},
+    "tun-dns-controller-default": ["0.0.0.0:53"],
+    "tun-dns-wildcard-v4": {
+      "source": ["192.0.2.54", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]}
+    },
+    "tun-dns-wildcard-v6": [
+      {"flags": "8580", "answers": [["tun-origin6.test.", 28, 1, 1, "fd00::4"]]},
+      {"flags": "8580", "answers": [["tun-origin6.test.", 28, 1, 1, "fd00::4"]]}
+    ],
+    "tun-dns-any-ipv6": {
+      "source": ["2001:db8::53", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin6.test.", 28, 1, 1, "fd00::4"]]}
+    },
+    "tun-dns-controller-any": ["any:53"],
+    "tun-dns-unspecified-port": {
+      "source": ["192.0.2.54", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "198.18.0.4"]]}
+    },
+    "tun-dns-disabled-udp": {
+      "source": ["192.0.2.54", 53],
+      "response": {"flags": "8102", "answers": []}
+    },
+    "tun-dns-disabled-tcp": [
+      {"flags": "8102", "answers": []},
+      {"flags": "8102", "answers": []}
+    ]
   },
   "stacks": {
     "gvisor": {

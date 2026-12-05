@@ -25,13 +25,13 @@ Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo u
 | Area | Development version highlights |
 | --- | --- |
 | **Outbound protocols** | AnyTLS, Shadowsocks, Hysteria2, TUIC v5, Snell, Trojan, VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. |
-| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, VLESS, TCP/UDP port forwarding, Linux transparent proxying, and Linux TUN with manual routing. Selected named listeners support TLS and client certificate authentication. |
+| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, VLESS, TCP/UDP port forwarding, Linux transparent proxying, and manually routed Linux TUN with IPv4/IPv6 and DNS hijacking. Selected named listeners support TLS and client certificate authentication. |
 | **Routing and proxy groups** | Domain, CIDR, port, protocol, GeoSite, GeoIP, ASN, Linux process and UID, and rule-set matching, with automatic geodata downloads and scheduled updates. Supports sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
 | **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH/DoQ upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
 | **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions with refresh and basic health checks. Rule sets support YAML, text, and MRS v1. |
 | **Controller** | Loopback REST/WebSocket, proxy group switching, latency tests, connection and rule statistics, cache flushes, and config reloads. |
 
-Automatic TUN routing and DNS hijacking, additional transparent proxy platforms and edge cases, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
+Automatic TUN routing, additional transparent proxy platforms and edge cases, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
 
 ## Install and Try
 
