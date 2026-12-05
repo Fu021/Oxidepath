@@ -24,6 +24,7 @@ bench-anytls-relay = []
 
 [dependencies]
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+async-compression = { version = "0.4", default-features = false, features = ["gzip", "tokio"] }
 aws-lc-rs = { version = "1.19", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.22"
@@ -44,7 +45,9 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = { version = "2.12", features = ["serde"] }
 lru = { version = "0.18", default-features = false }
+maxminddb = "0.27.3"
 md5 = "0.8"
+percent-encoding = "2"
 psl = "=2.1.261"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11.19", default-features = false }
@@ -57,18 +60,22 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
 shake = "0.1.0"
 shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher-2022-extra"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6"
 tempfile = "3"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 url = "2"
 zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+etherparse = "0.16"
+libc = "0.2"
+netstack-smoltcp = "=0.2.4"
 rustix = { version = "1.1", features = ["net", "pipe"] }
+tun-rs = { version = "=2.8.13", features = ["async_tokio"] }
 
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }

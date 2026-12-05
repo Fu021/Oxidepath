@@ -1,0 +1,182 @@
+use std::{io, net::SocketAddr};
+
+use hickory_proto::op::Message;
+use tokio::io::AsyncReadExt;
+
+use super::Dialer;
+use crate::{
+    dns::upstream::{MAX_DNS_PACKET, parse_response},
+    outbound::{
+        AnyTlsAssociation, Entry, ShadowsocksAssociation, Socks5Association, TrojanAssociation,
+        TuicAssociation, VlessAssociation, VmessAssociation, encode_socks_address,
+    },
+    tunnel::{Target, dial_endpoint, hysteria2, snell},
+};
+
+pub(in crate::dns::upstream) struct Datagram {
+    address: SocketAddr,
+    transport: Transport,
+}
+
+enum Transport {
+    AnyTls(Box<AnyTlsAssociation>),
+    Hysteria2(Box<hysteria2::Association>),
+    Shadowsocks(Box<ShadowsocksAssociation>),
+    Snell(Box<snell::Association>),
+    Socks5(Box<Socks>),
+    Trojan(Box<TrojanAssociation>),
+    Tuic(Box<TuicAssociation>),
+    Vless(Box<VlessAssociation>),
+    Vmess(Box<VmessAssociation>),
+}
+
+struct Socks {
+    association: Socks5Association,
+    header: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl Datagram {
+    pub(in crate::dns::upstream) async fn open(
+        dialer: &Dialer<'_>,
+        entry: &Entry,
+        address: SocketAddr,
+    ) -> io::Result<Self> {
+        let config = &dialer.resolver.config;
+        let resolver = Some(dialer.resolver.as_ref());
+        let transport = match entry {
+            Entry::AnyTls(proxy) => {
+                Transport::AnyTls(Box::new(proxy.associate(address, config, resolver).await?))
+            }
+            Entry::Hysteria2(proxy) => Transport::Hysteria2(Box::new(
+                hysteria2::retry_handshake(|| proxy.associate(config, Some(dialer.resolver)))
+                    .await?,
+            )),
+            Entry::Shadowsocks(proxy) => {
+                let association = if let Some(version) = proxy.uot {
+                    let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                    proxy.associate_uot(stream, version, address).await?
+                } else {
+                    let relay = config
+                        .lookup_proxy(&proxy.server.host, proxy.server.port, resolver)
+                        .await?
+                        .into_iter()
+                        .find(|relay| !config.listens_on(*relay, true))
+                        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                    proxy.associate(relay).await?
+                };
+                Transport::Shadowsocks(Box::new(association))
+            }
+            Entry::Snell(proxy) => {
+                let stream = dial_endpoint(&proxy.server, config, resolver).await?;
+                Transport::Snell(Box::new(proxy.associate(stream).await?))
+            }
+            Entry::Socks5(proxy) => {
+                let control = dial_endpoint(&proxy.server, config, resolver).await?;
+                let association = proxy.associate(control).await?;
+                let mut header = vec![0, 0, 0];
+                encode_socks_address(
+                    &Target {
+                        host: address.ip().to_string(),
+                        port: address.port(),
+                    },
+                    &mut header,
+                )?;
+                Transport::Socks5(Box::new(Socks {
+                    association,
+                    header,
+                    buffer: vec![0; MAX_DNS_PACKET],
+                }))
+            }
+            Entry::Trojan(proxy) => {
+                Transport::Trojan(Box::new(proxy.associate(address, config, resolver).await?))
+            }
+            Entry::Tuic(proxy) => {
+                Transport::Tuic(Box::new(proxy.associate(address, config, resolver).await?))
+            }
+            Entry::Vless(proxy) => Transport::Vless(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
+                    .await?,
+            )),
+            Entry::Vmess(proxy) => {
+                Transport::Vmess(Box::new(proxy.associate(address, config, resolver).await?))
+            }
+            Entry::Http(_) => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        Ok(Self { address, transport })
+    }
+
+    pub(super) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        let address = self.address;
+        match &mut self.transport {
+            Transport::AnyTls(proxy) => proxy.send(address, packet).await,
+            Transport::Hysteria2(proxy) => proxy.send(address, packet).await,
+            Transport::Shadowsocks(proxy) => proxy.send(address, packet).await,
+            Transport::Snell(proxy) => proxy.send(address, packet).await,
+            Transport::Socks5(proxy) => proxy.send(packet).await,
+            Transport::Trojan(proxy) => proxy.send(address, packet).await,
+            Transport::Tuic(proxy) => proxy.send(address, packet).await,
+            Transport::Vless(proxy) => proxy.send(address, packet).await,
+            Transport::Vmess(proxy) => proxy.send(address, packet).await,
+        }
+    }
+
+    pub(super) async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let (source, data) = match &mut self.transport {
+                Transport::AnyTls(proxy) => proxy.receive().await?,
+                Transport::Hysteria2(proxy) => proxy.receive().await?,
+                Transport::Shadowsocks(proxy) => proxy.receive().await?,
+                Transport::Snell(proxy) => proxy.receive().await?,
+                Transport::Socks5(proxy) => return proxy.receive().await,
+                Transport::Trojan(proxy) => proxy.receive().await?,
+                Transport::Tuic(proxy) => proxy.receive().await?,
+                Transport::Vless(proxy) => proxy.receive().await?,
+                Transport::Vmess(proxy) => proxy.receive().await?,
+            };
+            if source == self.address {
+                return Ok(data);
+            }
+        }
+    }
+
+    pub(in crate::dns::upstream) async fn exchange(
+        mut self,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        self.send(packet).await?;
+        loop {
+            if let Ok(response) = parse_response(&self.receive().await?, request) {
+                return Ok(response);
+            }
+        }
+    }
+}
+
+impl Socks {
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(self.header.len() + packet.len());
+        frame.extend_from_slice(&self.header);
+        frame.extend_from_slice(packet);
+        self.association.socket.send(&frame).await?;
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        let mut control_byte = [0];
+        loop {
+            let size = tokio::select! {
+                result = self.association.socket.recv(&mut self.buffer) => result?,
+                result = self.association.control.read(&mut control_byte) => {
+                    result?;
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            };
+            if let Some(data) = self.buffer[..size].strip_prefix(self.header.as_slice()) {
+                return Ok(data.to_vec());
+            }
+        }
+    }
+}

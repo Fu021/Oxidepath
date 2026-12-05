@@ -14,9 +14,10 @@ use tokio::{
 use tokio_rustls::server::TlsStream;
 
 use crate::{
+    outbound::Policy,
     runtime::Snapshot,
     tunnel::{
-        Network, RouteSource, Target, TcpTunnel, dial, route_target,
+        Network, RouteSource, Target, TcpTunnel, dial, rejected, route_target,
         statistics::{Manager, Metadata, Metered},
         tcp_relay,
     },
@@ -28,7 +29,11 @@ pub(crate) mod named;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
 mod tls;
+pub(crate) mod transparent;
 mod trojan;
+#[cfg(target_os = "linux")]
+pub(crate) mod tun;
+pub(crate) mod tunnel;
 mod vless;
 mod vless_udp;
 mod websocket;
@@ -36,6 +41,7 @@ mod websocket;
 use self::{
     access::{Access, Credentials},
     named::NamedListener,
+    tunnel::Tunnel,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,11 +54,15 @@ pub enum Protocol {
     Mixed,
     Trojan,
     Vless,
+    Redir,
+    Tproxy,
+    #[cfg(target_os = "linux")]
+    Tun,
 }
 
 impl Protocol {
     pub fn supports_udp(self) -> bool {
-        matches!(self, Self::Socks5 | Self::Mixed)
+        matches!(self, Self::Socks5 | Self::Mixed | Self::Tproxy)
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -62,12 +72,19 @@ impl Protocol {
             Self::Mixed => "DEFAULT-MIXED",
             Self::Trojan => "DEFAULT-TROJAN",
             Self::Vless => "DEFAULT-VLESS",
+            Self::Redir => "DEFAULT-REDIR",
+            Self::Tproxy => "DEFAULT-TPROXY",
+            #[cfg(target_os = "linux")]
+            Self::Tun => "DEFAULT-TUN",
         }
     }
 
     fn route_name(self, network: Network) -> &'static str {
         match network {
             Network::Tcp => self.inbound_name(),
+            Network::Udp if self == Self::Tproxy => self.inbound_name(),
+            #[cfg(target_os = "linux")]
+            Network::Udp if self == Self::Tun => self.inbound_name(),
             Network::Udp => Self::Socks5.inbound_name(),
         }
     }
@@ -108,6 +125,7 @@ impl Binding {
 enum Listener {
     Default(Protocol),
     Named(Arc<NamedListener>),
+    Tunnel(Arc<Tunnel>),
 }
 
 impl Listener {
@@ -135,6 +153,14 @@ impl Listener {
                 rule: &listener.rule,
                 user,
             },
+            Self::Tunnel(tunnel) => RouteSource {
+                address,
+                inbound_port,
+                name: &tunnel.name,
+                proxy: &tunnel.proxy,
+                rule: &tunnel.rule,
+                user,
+            },
         }
     }
 
@@ -142,12 +168,13 @@ impl Listener {
         match self {
             Self::Default(protocol) => Cow::Borrowed(protocol.route_name(network)),
             Self::Named(listener) => Cow::Owned(listener.name.to_string()),
+            Self::Tunnel(tunnel) => Cow::Owned(tunnel.name.to_string()),
         }
     }
 
     fn users(&self) -> Option<&Credentials> {
         match self {
-            Self::Default(_) => None,
+            Self::Default(_) | Self::Tunnel(_) => None,
             Self::Named(listener) => listener.users.as_ref(),
         }
     }
@@ -191,17 +218,26 @@ impl Peer {
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
         let destination_port = route.target.port;
-        let (stream, remote) = timeout(
-            DIAL_TIMEOUT,
-            dial(&route, config, snapshot.resolver.as_ref()),
-        )
-        .await??;
+        let (stream, remote) = match route.selection.policy {
+            Policy::Reject => (rejected(false), String::new()),
+            Policy::RejectDrop => (rejected(true), String::new()),
+            _ => {
+                let (stream, remote) = timeout(
+                    DIAL_TIMEOUT,
+                    dial(&route, config, snapshot.resolver.as_ref()),
+                )
+                .await??;
+                (stream, remote.to_string())
+            }
+        };
         let guard = manager.register(Metadata {
             source: self.source,
             inbound: self.inbound,
             destination: route.destination,
+            source_asn: route.source_asn,
+            destination_asn: route.destination_asn,
             destination_port,
-            remote: remote.to_string(),
+            remote,
             proxy: route.selection.policy.name().to_owned(),
             groups: route.selection.groups,
             provider: route.selection.provider,
@@ -214,6 +250,7 @@ impl Peer {
             host: route.host,
             dns_mode: route.dns_mode,
             rule: route.rule,
+            process: route.process,
         });
         Ok(Metered { stream, guard })
     }

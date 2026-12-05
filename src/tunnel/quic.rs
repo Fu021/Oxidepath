@@ -18,7 +18,7 @@ pub(crate) async fn connect(
     connect_endpoint(endpoint, config, address, server_name).await
 }
 
-pub(super) fn bind_address(address: SocketAddr) -> SocketAddr {
+pub(crate) fn bind_address(address: SocketAddr) -> SocketAddr {
     if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
@@ -26,7 +26,7 @@ pub(super) fn bind_address(address: SocketAddr) -> SocketAddr {
     }
 }
 
-pub(super) async fn connect_endpoint(
+pub(crate) async fn connect_endpoint(
     endpoint: Endpoint,
     config: &ClientConfig,
     address: SocketAddr,

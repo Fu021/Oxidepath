@@ -1,6 +1,7 @@
 from collections import Counter
 from contextlib import contextmanager
 import errno
+import json
 import socket
 import socketserver
 import struct
@@ -222,6 +223,58 @@ def running_dns(binary, upstream, running_service, ipv6, hosts="", settings="", 
             yield port
 
 
+def exercise_dns_rcode(binary, upstream, running_service, check_config):
+    address = f"udp://{LOOPBACK}:{upstream.server_address[1]}"
+    codes = ("success", "format_error", "server_failure", "name_error", "not_implemented", "refused")
+    scenarios = [
+        (code, [f"rcode://{code}"], {}) for code in codes
+    ] + [
+        ("precedence", [address, "rcode://refused", "rcode://name_error"], {}),
+        ("policy", [address], {"nameserver-policy": {"forward.test": "rcode://name_error"}}),
+        (
+            "primary-with-fallback",
+            ["rcode://name_error"],
+            {"fallback": [address], "fallback-filter": {"geoip": False}},
+        ),
+        (
+            "fallback-domain",
+            [address],
+            {
+                "fallback": ["rcode://refused"],
+                "fallback-filter": {"geoip": False, "domain": ["forward.test"]},
+            },
+        ),
+    ]
+    results = {}
+    for name, nameservers, settings in scenarios:
+        with dns_config(upstream, True) as (_, port):
+            config = {
+                "enable": True,
+                "listen": f"{LOOPBACK}:{port}",
+                "ipv6": True,
+                "use-system-hosts": False,
+                "nameserver": nameservers,
+                **settings,
+            }
+            key = ("udp", "forward.test.", 1)
+            before = upstream.queries[key]
+            with running_service(binary, json.dumps({"dns": config}), port):
+                entry = {"udp": dns_query(port, "forward.test.", "A")}
+                if name in codes:
+                    entry["tcp-edns"] = dns_query(port, "forward.test.", "A", "tcp", edns=True)
+            entry["upstream-used"] = upstream.queries[key] > before
+            results[f"dns-rcode-{name}"] = entry
+    for label, settings in (
+        ("unknown", {"nameserver": ["rcode://unknown"]}),
+        ("empty", {"nameserver": ["rcode://"]}),
+        ("port", {"nameserver": ["rcode://refused:53"]}),
+        ("bootstrap", {"default-nameserver": ["rcode://success"]}),
+    ):
+        config = {"enable": True, "nameserver": [address], **settings}
+        results[f"dns-rcode-config-{label}"] = check_config(binary, json.dumps({"dns": config}))
+    return results
+
+
 def exercise_dns(binary, upstream, running_service, check_config):
     hosts = """hosts:
   'hosts.test': ['192.0.2.1', '2001:db8::1']
@@ -231,6 +284,13 @@ def exercise_dns(binary, upstream, running_service, check_config):
 """
     results = {
         "config-dns-disabled": check_config(binary, "dns: { enable: false }\n"),
+        "config-dns-default-nameserver": check_config(binary, "dns: { enable: true }\n"),
+        "config-dns-default-nameserver-custom-bootstrap": check_config(
+            binary, "dns: { enable: true, default-nameserver: ['127.0.0.1'] }\n"
+        ),
+        "config-dns-null-nameserver": check_config(
+            binary, "dns: { enable: true, nameserver: null }\n"
+        ),
         "config-dns-empty-nameserver": check_config(binary, "dns: { enable: true, nameserver: [] }\n"),
     }
     with running_dns(binary, upstream, running_service, ipv6=True, hosts=hosts) as port:

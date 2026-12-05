@@ -13,6 +13,8 @@ use std::{
 };
 
 use serde::{Serialize, Serializer, ser::SerializeStruct};
+
+use crate::process::Owner;
 use serde_json::{
     Value, json,
     value::{RawValue, to_raw_value},
@@ -42,6 +44,8 @@ pub struct Metadata {
     pub special_rules: String,
     pub host: String,
     pub destination: Option<IpAddr>,
+    pub source_asn: String,
+    pub destination_asn: String,
     pub destination_port: u16,
     pub remote: String,
     pub proxy: String,
@@ -49,6 +53,7 @@ pub struct Metadata {
     pub provider: String,
     pub dns_mode: &'static str,
     pub rule: Option<(&'static str, String)>,
+    pub process: Option<Arc<Owner>>,
 }
 
 pub struct Connection {
@@ -102,8 +107,8 @@ impl Serialize for Metadata {
         )?;
         object.serialize_field("sourceGeoIP", &None::<()>)?;
         object.serialize_field("destinationGeoIP", &None::<()>)?;
-        object.serialize_field("sourceIPASN", "")?;
-        object.serialize_field("destinationIPASN", "")?;
+        object.serialize_field("sourceIPASN", &self.source_asn)?;
+        object.serialize_field("destinationIPASN", &self.destination_asn)?;
         object.serialize_field("sourcePort", &self.source.port().to_string())?;
         object.serialize_field("destinationPort", &self.destination_port.to_string())?;
         object.serialize_field("inboundIP", &self.inbound.ip().to_canonical().to_string())?;
@@ -113,9 +118,10 @@ impl Serialize for Metadata {
         object.serialize_field("rematchName", "")?;
         object.serialize_field("host", &self.host)?;
         object.serialize_field("dnsMode", self.dns_mode)?;
-        object.serialize_field("uid", &0)?;
-        object.serialize_field("process", "")?;
-        object.serialize_field("processPath", "")?;
+        let process = self.process.as_deref();
+        object.serialize_field("uid", &process.map_or(0, |owner| owner.uid))?;
+        object.serialize_field("process", process.map_or("", Owner::name))?;
+        object.serialize_field("processPath", process.map_or("", |owner| &owner.path))?;
         object.serialize_field("specialProxy", &self.special_proxy)?;
         object.serialize_field("specialRules", &self.special_rules)?;
         object.serialize_field("remoteDestination", &self.remote)?;

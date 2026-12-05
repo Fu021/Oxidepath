@@ -4,13 +4,17 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import select
 import ssl
+import subprocess
 import tempfile
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from dns_cases import LOOPBACK, TIMEOUT, dns_config, dns_query, dns_upstream, upstream_response
+from reload_cases import available_ports
 from tls_fixtures import certificate_authority, issue_certificate
+from vless_xhttp_h3_cases import forwarder
 
 
 class DnsHttpUpstream(BaseHTTPRequestHandler):
@@ -63,6 +67,32 @@ def http_upstream(certificate=None, key=None):
         finally:
             upstream.shutdown()
             worker.join()
+
+
+@contextmanager
+def h2_upstream(fixture, backend, certificate, key):
+    host, port = backend.server_address
+    with (
+        tempfile.NamedTemporaryFile() as log,
+        subprocess.Popen(
+            [fixture, f"{host}:{port}", certificate, key],
+            stdout=subprocess.PIPE, stderr=log, text=True,
+        ) as process,
+    ):
+        try:
+            if not select.select([process.stdout], [], [], TIMEOUT)[0]:
+                raise TimeoutError("DoH HTTP/2 fixture did not open its listening port")
+            address = process.stdout.readline().strip()
+            if not address:
+                raise RuntimeError(f"DoH HTTP/2 fixture exited with {process.wait(timeout=TIMEOUT)}")
+            yield int(address.rsplit(":", 1)[1])
+        except Exception as error:
+            error.add_note(Path(log.name).read_text(encoding="utf-8"))
+            raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=TIMEOUT)
 
 
 def exercise_doh(binary, running_service, check_config):
@@ -120,4 +150,121 @@ def exercise_doh(binary, running_service, check_config):
                     "requests": requests,
                     "udp-bootstrap-used": bootstrap.queries[query_key] > before_bootstrap,
                 }
+    return results
+
+
+def exercise_doh_tls(binary, fixture, running_service, echo_origin, wait_for_forwarding):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, dns_upstream() as bootstrap:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        other = directory / "other-ca"
+        other.mkdir()
+        untrusted = certificate_authority(other)
+        certificate, key = issue_certificate(
+            directory, authority, "doh-tls",
+            "subjectAltName=DNS:dial.test\nextendedKeyUsage=serverAuth\n",
+        )
+        with (
+            http_upstream() as backend,
+            http_upstream(certificate, key) as h1,
+            h2_upstream(fixture, backend, certificate, key) as h2_port,
+            echo_origin() as ready,
+        ):
+            for label, server, port, host, path, fragment, trust in (
+                ("h2", backend, h2_port, "dial.test", "/dns-query", "", authority),
+                ("h2-status", backend, h2_port, "dial.test", "/status-error", "", authority),
+                ("h2-body", backend, h2_port, "dial.test", "/invalid-body", "", authority),
+                ("h2-name-cert-verify", backend, h2_port, LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
+                ("h2-skip-cert-verify", backend, h2_port, LOOPBACK, "/dns-query", "#DIRECT&skip-cert-verify=%74rue", untrusted),
+                ("h2-name-precedence", backend, h2_port, LOOPBACK, "/dns-query", "#skip-cert-verify=true&name-cert-verify=other.test", authority),
+                ("h1-name-cert-verify", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
+                ("h1-skip-cert-verify", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#skip-cert-verify=true", untrusted),
+                ("h1-skip-cert-verify-false", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#skip-cert-verify=false", untrusted),
+            ):
+                start = len(server.requests)
+                bootstrap_key = ("udp", f"{host}.", 1)
+                before = bootstrap.queries[bootstrap_key]
+                with dns_config(server, True, transport="https") as (config, listen):
+                    (proxy_port,) = available_ports(1)
+                    numeric = f"https://{LOOPBACK}:{server.server_address[1]}"
+                    config = config.replace(numeric, f"https://{host}:{port}{path}?discard=1{fragment}")
+                    config += f"  default-nameserver: ['udp://{LOOPBACK}:{bootstrap.server_address[1]}']\n"
+                    config = f"mixed-port: {proxy_port}\n{config}rules: ['MATCH,DIRECT']\n"
+                    with running_service(
+                        binary, config, proxy_port, environment={"SSL_CERT_FILE": str(trust[0])},
+                    ):
+                        wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
+                        response = dns_query(listen, "forward.test.", "A", "tcp")
+                requests = server.requests[start:]
+                results[f"doh-tls-{label}"] = {
+                    "response": response,
+                    "requests": [request for index, request in enumerate(requests)
+                                 if request not in requests[:index]],
+                    "bootstrap-used": bootstrap.queries[bootstrap_key] > before,
+                }
+    return results
+
+
+def exercise_doh_h3(binary, fixture, running_service, echo_origin, wait_for_forwarding):
+    results = {}
+    with (
+        tempfile.TemporaryDirectory() as temporary,
+        tempfile.NamedTemporaryFile() as capture,
+        dns_upstream() as bootstrap,
+        http_upstream() as backend,
+        echo_origin() as ready,
+    ):
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        other = directory / "other-ca"
+        other.mkdir()
+        untrusted = certificate_authority(other)
+        certificate, key = issue_certificate(
+            directory, authority, "doh-h3",
+            "subjectAltName=DNS:dial.test\nextendedKeyUsage=serverAuth\n",
+        )
+        with forwarder(fixture, backend.server_address[1], certificate, key, capture=capture) as port:
+            for label, host, path, options, trust in (
+                ("named-reuse", "dial.test", "/dns-query", "", authority),
+                ("name-cert-verify", LOOPBACK, "/dns-query", "&name-cert-verify=dial.test", authority),
+                ("skip-cert-verify", LOOPBACK, "/dns-query", "&DIRECT&skip-cert-verify=true", untrusted),
+                ("name-precedence", LOOPBACK, "/dns-query", "&skip-cert-verify=true&name-cert-verify=other.test", authority),
+                ("untrusted", "dial.test", "/dns-query", "", untrusted),
+                ("status", "dial.test", "/status-error", "", authority),
+                ("invalid-body", "dial.test", "/invalid-body", "", authority),
+                ("numeric-bootstrap", "dial.test", "/dns-query", "", authority),
+            ):
+                start = len(backend.requests)
+                bootstrap_url = f"udp://{LOOPBACK}:{bootstrap.server_address[1]}"
+                upstream_url = f"https://{host}:{port}{path}?discard=1#h3=true{options}"
+                if label == "numeric-bootstrap":
+                    bootstrap_url = f"https://{LOOPBACK}:{port}/bootstrap#h3=true&name-cert-verify=dial.test"
+                kinds = ("A", "AAAA") if label == "named-reuse" else ("A",)
+                before = Path(capture.name).read_text(encoding="utf-8").count("xhttp-h3-accept")
+                with dns_config(backend, True, transport="https") as (config, listen):
+                    (proxy_port,) = available_ports(1)
+                    config = config.replace(f"https://{LOOPBACK}:{backend.server_address[1]}", upstream_url)
+                    config += f"  default-nameserver: ['{bootstrap_url}']\n"
+                    config = f"mixed-port: {proxy_port}\n{config}rules: ['MATCH,DIRECT']\n"
+                    with running_service(
+                        binary, config, proxy_port, environment={"SSL_CERT_FILE": str(trust[0])},
+                    ):
+                        wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
+                        responses = [
+                            dns_query(listen, "forward.test.", kind, "tcp", identifier=0x1357 + index)
+                            for index, kind in enumerate(kinds)
+                        ]
+                requests = backend.requests[start:]
+                unique_requests = [request for index, request in enumerate(requests)
+                                   if request not in requests[:index]]
+                result = {
+                    "responses": responses,
+                    "requests": sorted(unique_requests, key=lambda request: request["path"]),
+                }
+                if label == "named-reuse":
+                    after = Path(capture.name).read_text(encoding="utf-8").count("xhttp-h3-accept")
+                    result["connections"] = after - before
+                    result["queries"] = len(requests)
+                results[f"doh-h3-{label}"] = result
     return results

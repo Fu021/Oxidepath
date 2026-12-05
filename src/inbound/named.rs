@@ -8,7 +8,13 @@ use std::{
 use serde::Deserialize;
 use tokio_rustls::TlsAcceptor;
 
-use super::{Binding, Protocol, access::Credentials, tls, trojan, vless};
+use super::{
+    Binding, Protocol,
+    access::Credentials,
+    tls, trojan,
+    tunnel::{self, Tunnel},
+    vless,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +24,9 @@ enum Kind {
     Mixed,
     Trojan,
     Vless,
+    Tunnel,
+    Redir,
+    Tproxy,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +74,8 @@ pub(crate) struct RawListener {
     proxy: String,
     #[serde(default)]
     rule: String,
+    network: Option<Vec<String>>,
+    target: Option<String>,
 }
 
 pub(super) enum Server {
@@ -82,6 +93,7 @@ pub(crate) struct NamedListener {
     addresses: Vec<SocketAddr>,
     protocol: Protocol,
     udp: bool,
+    pub(crate) tunnels: Vec<Tunnel>,
 }
 
 impl NamedListener {
@@ -108,9 +120,9 @@ impl NamedListener {
                 .map_err(|_| format!("invalid listen address {listen:?}"))?,
             None => Ipv4Addr::UNSPECIFIED.into(),
         };
-        let ports = match raw.port {
-            Some(Ports::Number(port)) => vec![port as u16],
-            Some(Ports::Text(text)) => parse_ports(&text)?,
+        let ports = match &raw.port {
+            Some(Ports::Number(port)) => vec![*port as u16],
+            Some(Ports::Text(text)) => parse_ports(text)?,
             None => vec![0],
         };
         let protocol = match raw.kind {
@@ -119,7 +131,13 @@ impl NamedListener {
             Kind::Mixed => Protocol::Mixed,
             Kind::Trojan => Protocol::Trojan,
             Kind::Vless => Protocol::Vless,
+            Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
+            Kind::Redir => Protocol::Redir,
+            Kind::Tproxy => Protocol::Tproxy,
         };
+        if raw.network.is_some() || raw.target.is_some() {
+            return Err("network and target require a tunnel listener".into());
+        }
         let tls_options = tls::Options {
             certificate: raw.certificate.as_deref().unwrap_or_default(),
             private_key: raw.private_key.as_deref().unwrap_or_default(),
@@ -219,6 +237,49 @@ impl NamedListener {
                 .collect(),
             protocol,
             udp: protocol.supports_udp() && raw.udp.unwrap_or(true),
+            tunnels: Vec::new(),
+        })
+    }
+
+    /// Tunnel listeners have no inbound binding of their own; the runtime
+    /// starts their forwards next to the top-level `tunnels`.
+    fn parse_tunnel(raw: RawListener, address: IpAddr, ports: Vec<u16>) -> Result<Self, String> {
+        let networks = raw.network.ok_or("tunnel listener requires network")?;
+        let target = raw.target.ok_or("tunnel listener requires target")?;
+        let name: Arc<str> = raw.name.into();
+        let networks = networks
+            .into_iter()
+            .filter(|network| match network.as_str() {
+                "tcp" | "udp" => true,
+                _ => {
+                    eprintln!("oxidepath: unknown tunnel network type {network:?}, skipped");
+                    false
+                }
+            })
+            .collect::<Vec<_>>();
+        let addresses = ports
+            .into_iter()
+            .map(|port| SocketAddr::new(address, port).to_string())
+            .collect::<Vec<_>>();
+        let tunnels = tunnel::forwards(
+            &networks,
+            &addresses,
+            &target,
+            &raw.proxy,
+            &raw.rule,
+            Arc::clone(&name),
+        );
+        Ok(Self {
+            name,
+            users: None,
+            server: None,
+            tls: None,
+            proxy: raw.proxy,
+            rule: raw.rule,
+            addresses: Vec::new(),
+            protocol: Protocol::Mixed,
+            udp: false,
+            tunnels,
         })
     }
 

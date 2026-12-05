@@ -1,6 +1,6 @@
-use std::{collections::HashMap, error::Error};
+use std::error::Error;
 
-use super::{Match, RuleContext, RuleProvider};
+use super::{Match, RuleContext, RuleSources};
 
 pub(super) struct Logical {
     operator: Operator,
@@ -38,13 +38,13 @@ impl Logical {
     pub(super) fn parse(
         operator: Operator,
         payload: &str,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         let body = payload
             .strip_prefix('(')
             .and_then(|body| body.strip_suffix(')'))
             .ok_or("missing logical rule parentheses")?;
-        let children = parse_children(body, providers)?;
+        let children = parse_children(body, sources)?;
         if matches!(operator, Operator::Not) && children.len() != 1 {
             return Err("NOT requires one condition".into());
         }
@@ -85,7 +85,7 @@ impl Logical {
 
 pub(super) fn parse_children(
     body: &str,
-    providers: &HashMap<String, RuleProvider>,
+    sources: RuleSources<'_>,
 ) -> Result<Vec<Match>, Box<dyn Error>> {
     let mut children = Vec::new();
     let mut start = 0;
@@ -113,11 +113,11 @@ pub(super) fn parse_children(
                     }
                     let parameters = &fields[1..];
                     let child = if Operator::from_kind(&kind).is_some() {
-                        Match::parse(&kind, &parameters.join(","), &[], providers)?
+                        Match::parse(&kind, &parameters.join(","), &[], sources)?
                     } else {
                         let (&payload, parameters) =
                             parameters.split_first().ok_or("missing rule payload")?;
-                        Match::parse(&kind, payload, parameters, providers)?
+                        Match::parse(&kind, payload, parameters, sources)?
                     };
                     children.push(child);
                 }

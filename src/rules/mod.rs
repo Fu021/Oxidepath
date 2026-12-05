@@ -1,3 +1,4 @@
+pub(crate) mod geodata;
 mod logical;
 pub(crate) mod provider;
 
@@ -5,28 +6,40 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
+use fancy_regex::{Regex, RegexBuilder};
 use ipnet::IpNet;
-use tokio::time::timeout;
+use tokio::{task, time::timeout};
 
 use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
     outbound::{Outbounds, Policy, Selection, SelectionContext},
-    ranges::U16Ranges,
+    process::{self, FindMode, Owner},
+    ranges::{U16Ranges, U32Ranges},
     tunnel::{Network, RouteSource},
 };
 
+use geodata::{Asn, GeoIp, GeoSite, Geodata};
 use logical::{Logical, Operator, parse_children};
 use provider::{RuleProvider, Rules};
+
+#[derive(Clone, Copy)]
+pub(crate) struct RuleSources<'a> {
+    pub(crate) providers: &'a HashMap<String, RuleProvider>,
+    pub(crate) geodata: &'a Geodata,
+}
 
 pub struct Decision {
     pub selection: Selection,
     pub rule: Option<(&'static str, String)>,
     pub destination: Option<IpAddr>,
+    pub source_asn: String,
+    pub destination_asn: String,
+    pub(crate) process: Option<Arc<Owner>>,
 }
 
 pub enum Condition {
@@ -40,6 +53,9 @@ pub enum Condition {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
+    DomainRegex(Box<Regex>),
+    DomainWildcard(String),
+    GeoSite(GeoSite),
     InboundName {
         names: Vec<String>,
         payload: String,
@@ -49,6 +65,41 @@ pub enum Condition {
         source: bool,
         no_resolve: bool,
     },
+    GeoIp {
+        region: GeoIp,
+        source: bool,
+        no_resolve: bool,
+    },
+    Asn {
+        matcher: Asn,
+        source: bool,
+        no_resolve: bool,
+    },
+    Process {
+        path: bool,
+        matcher: ProcessMatcher,
+        payload: String,
+    },
+    Uid {
+        ranges: U32Ranges,
+        payload: String,
+    },
+}
+
+pub enum ProcessMatcher {
+    Exact,
+    Wildcard(String),
+    Regex(Box<Regex>),
+}
+
+impl ProcessMatcher {
+    fn matches(&self, payload: &str, target: &str) -> bool {
+        match self {
+            Self::Exact => payload.to_lowercase() == target.to_lowercase(),
+            Self::Wildcard(pattern) => wildcard_matches(pattern, &target.to_lowercase()),
+            Self::Regex(regex) => regex.is_match(target).unwrap_or(false),
+        }
+    }
 }
 
 pub enum PortKind {
@@ -109,6 +160,9 @@ impl Condition {
             Self::Domain(domain) => ("Domain", domain.clone()),
             Self::DomainSuffix(domain) => ("DomainSuffix", domain.clone()),
             Self::DomainKeyword(domain) => ("DomainKeyword", domain.clone()),
+            Self::DomainRegex(pattern) => ("DomainRegex", pattern.as_str().to_owned()),
+            Self::DomainWildcard(pattern) => ("DomainWildcard", pattern.clone()),
+            Self::GeoSite(site) => ("GeoSite", site.payload.clone()),
             Self::InboundName { payload, .. } => ("InName", payload.clone()),
             Self::IpCidr {
                 network, source, ..
@@ -116,10 +170,41 @@ impl Condition {
                 if *source { "SrcIPCIDR" } else { "IPCIDR" },
                 network.to_string(),
             ),
+            Self::GeoIp { region, source, .. } => (
+                if *source { "SrcGeoIP" } else { "GeoIP" },
+                region.country.clone(),
+            ),
+            Self::Asn {
+                matcher, source, ..
+            } => (
+                if *source { "SrcIPASN" } else { "IPASN" },
+                matcher.number.clone(),
+            ),
+            Self::Process {
+                path,
+                matcher,
+                payload,
+            } => (
+                match (path, matcher) {
+                    (false, ProcessMatcher::Exact) => "ProcessName",
+                    (false, ProcessMatcher::Wildcard(_)) => "ProcessNameWildcard",
+                    (false, ProcessMatcher::Regex(_)) => "ProcessNameRegex",
+                    (true, ProcessMatcher::Exact) => "ProcessPath",
+                    (true, ProcessMatcher::Wildcard(_)) => "ProcessPathWildcard",
+                    (true, ProcessMatcher::Regex(_)) => "ProcessPathRegex",
+                },
+                payload.clone(),
+            ),
+            Self::Uid { payload, .. } => ("Uid", payload.clone()),
         }
     }
 
-    fn parse(kind: &str, payload: &str, parameters: &[&str]) -> Result<Self, Box<dyn Error>> {
+    fn parse(
+        kind: &str,
+        payload: &str,
+        parameters: &[&str],
+        geodata: &Geodata,
+    ) -> Result<Self, Box<dyn Error>> {
         if payload.is_empty() {
             return Err("missing rule payload".into());
         }
@@ -144,9 +229,6 @@ impl Condition {
                 "UDP" => Network::Udp,
                 _ => return Err("unsupported network type, only TCP/UDP".into()),
             }),
-            "DOMAIN" => Self::Domain(lower_simple(payload)),
-            "DOMAIN-SUFFIX" => Self::DomainSuffix(lower_simple(payload)),
-            "DOMAIN-KEYWORD" => Self::DomainKeyword(lower_simple(payload)),
             "IN-NAME" => {
                 let names = payload
                     .split('/')
@@ -169,15 +251,83 @@ impl Condition {
                     no_resolve: source || parameters.contains(&"no-resolve"),
                 }
             }
+            "GEOIP" | "SRC-GEOIP" => {
+                let source = kind == "SRC-GEOIP" || parameters.contains(&"src");
+                Self::GeoIp {
+                    region: geodata.ip(payload)?,
+                    source,
+                    no_resolve: source || parameters.contains(&"no-resolve"),
+                }
+            }
+            "IP-ASN" | "SRC-IP-ASN" => {
+                let source = kind == "SRC-IP-ASN" || parameters.contains(&"src");
+                Self::Asn {
+                    matcher: geodata.asn(payload)?,
+                    source,
+                    no_resolve: source || parameters.contains(&"no-resolve"),
+                }
+            }
+            "PROCESS-NAME"
+            | "PROCESS-PATH"
+            | "PROCESS-NAME-WILDCARD"
+            | "PROCESS-PATH-WILDCARD"
+            | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX" => Self::Process {
+                path: kind.starts_with("PROCESS-PATH"),
+                matcher: if kind.ends_with("-REGEX") {
+                    ProcessMatcher::Regex(Box::new(
+                        RegexBuilder::new(payload).case_insensitive(true).build()?,
+                    ))
+                } else if kind.ends_with("-WILDCARD") {
+                    ProcessMatcher::Wildcard(payload.to_lowercase())
+                } else {
+                    ProcessMatcher::Exact
+                },
+                payload: payload.to_owned(),
+            },
+            "UID" => {
+                let ranges = U32Ranges::parse(payload)?;
+                if ranges.is_empty() {
+                    return Err("missing UID range".into());
+                }
+                Self::Uid {
+                    ranges,
+                    payload: payload.to_owned(),
+                }
+            }
+            _ => return Self::parse_domain(kind, payload, geodata),
+        })
+    }
+
+    pub(crate) fn parse_domain(
+        kind: &str,
+        payload: &str,
+        geodata: &Geodata,
+    ) -> Result<Self, Box<dyn Error>> {
+        if payload.is_empty() {
+            return Err("missing rule payload".into());
+        }
+        Ok(match kind {
+            "DOMAIN" => Self::Domain(lower_simple(payload)),
+            "DOMAIN-SUFFIX" => Self::DomainSuffix(lower_simple(payload)),
+            "DOMAIN-KEYWORD" => Self::DomainKeyword(lower_simple(payload)),
+            "DOMAIN-REGEX" => Self::DomainRegex(Box::new(
+                RegexBuilder::new(payload).case_insensitive(true).build()?,
+            )),
+            "DOMAIN-WILDCARD" => Self::DomainWildcard(lower_simple(payload)),
+            "GEOSITE" => Self::GeoSite(geodata.site(payload)?),
             _ => return Err(format!("unsupported rule type {kind:?}").into()),
         })
     }
 
-    pub fn parse_provider(text: &str) -> Result<Self, Box<dyn Error>> {
+    pub(super) fn parse_provider(text: &str, geodata: &Geodata) -> Result<Self, Box<dyn Error>> {
         let mut fields = text.split(',').map(|field| field.trim_matches(' '));
         let kind = fields.next().unwrap_or_default().to_ascii_uppercase();
+        if kind == "DOMAIN-REGEX" {
+            return Self::parse_domain(&kind, &fields.collect::<Vec<_>>().join(","), geodata);
+        }
         let payload = fields.next().ok_or("missing rule payload")?;
-        Self::parse(&kind, payload, &fields.collect::<Vec<_>>())
+        Self::parse(&kind, payload, &fields.collect::<Vec<_>>(), geodata)
     }
 
     async fn matches(&self, flow: &mut RuleContext<'_>, swap: bool, allow_resolve: bool) -> bool {
@@ -191,25 +341,70 @@ impl Condition {
                 (PortKind::Inbound, _) => flow.source.inbound_port,
             }),
             Self::Network(network) => *network == flow.network,
-            Self::Domain(_) | Self::DomainSuffix(_) | Self::DomainKeyword(_) => {
-                self.matches_domain(flow.host)
-            }
+            Self::Domain(_)
+            | Self::DomainSuffix(_)
+            | Self::DomainKeyword(_)
+            | Self::DomainRegex(_)
+            | Self::DomainWildcard(_)
+            | Self::GeoSite(_) => self.matches_domain(flow.host),
             Self::InboundName { names, .. } => names.iter().any(|name| name == flow.source.name),
             Self::IpCidr {
                 network,
                 source,
                 no_resolve,
+            } => flow
+                .rule_address(*source, swap, allow_resolve && !no_resolve)
+                .await
+                .is_some_and(|ip| network.contains(&ip)),
+            Self::GeoIp {
+                region,
+                source,
+                no_resolve,
+            } => flow
+                .rule_address(*source, swap, allow_resolve && !no_resolve)
+                .await
+                .is_some_and(|ip| region.matches(ip)),
+            Self::Asn {
+                matcher,
+                source,
+                no_resolve,
             } => {
-                if !source && !no_resolve && allow_resolve {
-                    flow.resolve().await;
-                }
-                flow.address(*source ^ swap)
-                    .is_some_and(|ip| network.contains(&ip))
+                let Some(address) = flow
+                    .rule_address(*source, swap, allow_resolve && !no_resolve)
+                    .await
+                else {
+                    return false;
+                };
+                let Some((number, organization)) = matcher.lookup(address) else {
+                    return false;
+                };
+                let metadata = if *source ^ swap {
+                    &mut flow.source_asn
+                } else {
+                    &mut flow.destination_asn
+                };
+                *metadata = format!("{number} {organization}");
+                matcher.number == number
             }
+            Self::Process {
+                path,
+                matcher,
+                payload,
+            } => {
+                let owner = flow.process().await;
+                let target = owner
+                    .as_deref()
+                    .map_or("", |owner| if *path { &owner.path } else { owner.name() });
+                matcher.matches(payload, target)
+            }
+            Self::Uid { ranges, .. } => flow
+                .process()
+                .await
+                .is_some_and(|owner| owner.uid != 0 && ranges.contains(owner.uid)),
         }
     }
 
-    fn matches_domain(&self, host: &str) -> bool {
+    pub(crate) fn matches_domain(&self, host: &str) -> bool {
         match self {
             Self::Domain(expected) => host == expected,
             Self::DomainSuffix(suffix) => {
@@ -219,9 +414,39 @@ impl Condition {
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
             Self::DomainKeyword(keyword) => host.contains(keyword),
+            Self::DomainRegex(pattern) => pattern.is_match(host).unwrap_or(false),
+            Self::DomainWildcard(pattern) => wildcard_matches(pattern, host),
+            Self::GeoSite(site) => site.matches(host),
             _ => false,
         }
     }
+}
+
+fn wildcard_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let host = host.as_bytes();
+    let (mut part, mut position) = (0, 0);
+    let mut retry = None;
+    while position < host.len() {
+        match pattern.get(part) {
+            Some(b'*') => {
+                part += 1;
+                retry = Some((part, position));
+            }
+            Some(token) if *token == b'?' || *token == host[position] => {
+                part += 1;
+                position += 1;
+            }
+            _ => {
+                let Some((rest, last)) = retry else {
+                    return false;
+                };
+                (part, position) = (rest, last + 1);
+                retry = Some((part, position));
+            }
+        }
+    }
+    pattern[part..].iter().all(|&token| token == b'*')
 }
 
 impl Match {
@@ -238,17 +463,17 @@ impl Match {
         kind: &str,
         payload: &str,
         parameters: &[&str],
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         if payload.is_empty() {
             return Err("missing rule payload".into());
         }
         if let Some(operator) = Operator::from_kind(kind) {
-            return Ok(Self::Logical(Logical::parse(operator, payload, providers)?));
+            return Ok(Self::Logical(Logical::parse(operator, payload, sources)?));
         }
         Ok(match kind {
             "SUB-RULE" => {
-                let mut children = parse_children(payload, providers)?;
+                let mut children = parse_children(payload, sources)?;
                 if children.len() != 1 {
                     return Err("SUB-RULE requires one condition".into());
                 }
@@ -258,7 +483,7 @@ impl Match {
                 }
             }
             "RULE-SET" => {
-                if !providers.contains_key(payload) {
+                if !sources.providers.contains_key(payload) {
                     return Err(format!("rule set [{payload}] not found").into());
                 }
                 Self::RuleSet {
@@ -267,7 +492,12 @@ impl Match {
                     no_resolve: parameters.contains(&"no-resolve"),
                 }
             }
-            _ => Self::Condition(Condition::parse(kind, payload, parameters)?),
+            _ => Self::Condition(Condition::parse(
+                kind,
+                payload,
+                parameters,
+                sources.geodata,
+            )?),
         })
     }
 
@@ -292,7 +522,7 @@ impl Match {
 impl Rule {
     fn parse(
         text: &str,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
         outbounds: &Outbounds,
     ) -> Result<Self, Box<dyn Error>> {
         let fields = text.split(',').map(str::trim).collect::<Vec<_>>();
@@ -302,15 +532,15 @@ impl Rule {
                 Match::Condition(Condition::Any),
                 *fields.get(1).ok_or("missing target")?,
             ),
-            "AND" | "OR" | "NOT" | "SUB-RULE" => {
+            "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX" => {
                 let (&target, payload) = fields[1..].split_last().ok_or("missing target")?;
-                let condition = Match::parse(&kind, &payload.join(","), &[], providers)?;
+                let condition = Match::parse(&kind, &payload.join(","), &[], sources)?;
                 (condition, target)
             }
             _ => {
                 let payload = *fields.get(1).ok_or("missing rule payload")?;
                 let target = *fields.get(2).ok_or("missing target")?;
-                let condition = Match::parse(&kind, payload, &fields[3..], providers)?;
+                let condition = Match::parse(&kind, payload, &fields[3..], sources)?;
                 (condition, target)
             }
         };
@@ -367,17 +597,17 @@ impl RuleTable {
     pub fn parse_tables(
         main: &[String],
         sub_rules: HashMap<String, Vec<String>>,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
         outbounds: &Outbounds,
     ) -> Result<(Self, HashMap<String, Self>), String> {
-        let main = Self::parse(main, providers, outbounds)?;
+        let main = Self::parse(main, sources, outbounds)?;
         let tables = sub_rules
             .into_iter()
             .map(|(name, rules)| {
                 if name.is_empty() {
                     return Err("sub-rule name is empty".into());
                 }
-                let table = Self::parse(&rules, providers, outbounds)
+                let table = Self::parse(&rules, sources, outbounds)
                     .map_err(|error| format!("sub-rules[{name}]: {error}"))?;
                 Ok((name, table))
             })
@@ -393,13 +623,13 @@ impl RuleTable {
 
     fn parse(
         texts: &[String],
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
         outbounds: &Outbounds,
     ) -> Result<Self, String> {
         texts
             .iter()
             .map(|text| {
-                Rule::parse(text, providers, outbounds)
+                Rule::parse(text, sources, outbounds)
                     .map_err(|error| format!("rule {text:?}: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()
@@ -492,7 +722,15 @@ impl RuleTable {
             network,
             destination,
             attempted: destination.is_some(),
+            source_asn: String::new(),
+            destination_asn: String::new(),
+            find_process: config.find_process_mode != FindMode::Off
+                && !source.address.ip().is_unspecified(),
+            process: None,
         };
+        if config.find_process_mode == FindMode::Always {
+            flow.process().await;
+        }
         match config.settings().mode {
             Mode::Direct => {}
             Mode::Global => {
@@ -500,6 +738,9 @@ impl RuleTable {
                     selection: config.outbounds.resolve("GLOBAL", flow.selection_context()),
                     rule: None,
                     destination: flow.destination,
+                    source_asn: flow.source_asn,
+                    destination_asn: flow.destination_asn,
+                    process: flow.process.flatten(),
                 };
             }
             Mode::Rule => {
@@ -522,6 +763,9 @@ impl RuleTable {
                             selection,
                             rule: Some(rule.condition.description()),
                             destination: flow.destination,
+                            source_asn: flow.source_asn,
+                            destination_asn: flow.destination_asn,
+                            process: flow.process.flatten(),
                         };
                     }
                     stats.miss_count += 1;
@@ -533,6 +777,9 @@ impl RuleTable {
             selection: Selection::direct(),
             rule: None,
             destination: flow.destination,
+            source_asn: flow.source_asn,
+            destination_asn: flow.destination_asn,
+            process: flow.process.flatten(),
         }
     }
 }
@@ -546,9 +793,31 @@ struct RuleContext<'a> {
     network: Network,
     destination: Option<IpAddr>,
     attempted: bool,
+    source_asn: String,
+    destination_asn: String,
+    find_process: bool,
+    process: Option<Option<Arc<Owner>>>,
 }
 
 impl RuleContext<'_> {
+    /// Looks up the client process once, the first time a rule needs it.
+    async fn process(&mut self) -> Option<Arc<Owner>> {
+        if self.process.is_none() {
+            let found = if self.find_process {
+                let (network, source) = (self.network, self.source.address);
+                task::spawn_blocking(move || process::find(network, source))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            } else {
+                None
+            };
+            self.process = Some(found);
+        }
+        self.process.clone().flatten()
+    }
+
     fn selection_context(&self) -> SelectionContext<'_> {
         self.source
             .selection_context(self.host, self.destination, self.network)
@@ -560,6 +829,18 @@ impl RuleContext<'_> {
         } else {
             self.destination
         }
+    }
+
+    async fn rule_address(
+        &mut self,
+        source: bool,
+        swap: bool,
+        allow_resolve: bool,
+    ) -> Option<IpAddr> {
+        if !source && allow_resolve {
+            self.resolve().await;
+        }
+        self.address(source ^ swap)
     }
 
     async fn resolve(&mut self) {

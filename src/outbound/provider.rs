@@ -387,16 +387,18 @@ impl ProxyProvider {
                 None,
             ),
             Vehicle::Http => {
-                if !matches!(raw.proxy.as_str(), "" | "DIRECT") {
-                    return Err(invalid("HTTP proxy providers support the DIRECT proxy"));
-                }
                 let path = if raw.path.as_os_str().is_empty() {
                     PathBuf::from("proxies").join(format!("{:x}", md5::compute(raw.url.as_bytes())))
                 } else {
                     raw.path
                 };
-                let remote =
-                    RemoteProvider::new(&raw.url, raw.header, raw.size_limit, etag_support)?;
+                let remote = RemoteProvider::new(
+                    &raw.url,
+                    raw.proxy,
+                    raw.header,
+                    raw.size_limit,
+                    etag_support,
+                )?;
                 (
                     Source::Http {
                         cache: Store::for_proxies(directory, &path)?,
@@ -628,7 +630,7 @@ impl ProxyProvider {
         self.state.read().unwrap().subscription_info
     }
 
-    pub async fn initialize(&self) -> io::Result<()> {
+    pub async fn initialize(&self, snapshot: &Snapshot) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         let store = match &self.source {
             Source::Inline => return Ok(()),
@@ -644,7 +646,7 @@ impl ProxyProvider {
             }
             Err(error) => {
                 if let Source::Http { cache, remote, .. } = &self.source {
-                    self.fetch(cache, remote).await?;
+                    self.fetch(cache, remote, snapshot).await?;
                 } else {
                     let version = store.version().await.ok();
                     self.state.write().unwrap().observed = version;
@@ -662,7 +664,7 @@ impl ProxyProvider {
         Ok(())
     }
 
-    pub async fn refresh(&self) -> io::Result<()> {
+    pub async fn refresh(&self, snapshot: &Snapshot) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         match &self.source {
             Source::Inline => {
@@ -670,7 +672,7 @@ impl ProxyProvider {
                 Ok(())
             }
             Source::File(store) => self.refresh_file(store).await,
-            Source::Http { cache, remote, .. } => self.fetch(cache, remote).await,
+            Source::Http { cache, remote, .. } => self.fetch(cache, remote, snapshot).await,
         }
     }
 
@@ -681,14 +683,19 @@ impl ProxyProvider {
         Ok(())
     }
 
-    async fn fetch(&self, cache: &Store, remote: &RemoteProvider) -> io::Result<()> {
+    async fn fetch(
+        &self,
+        cache: &Store,
+        remote: &RemoteProvider,
+        snapshot: &Snapshot,
+    ) -> io::Result<()> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
         let mut etag = self.state.read().unwrap().etag.clone();
         if etag.is_some() && !fs::try_exists(&cache.path).await? {
             etag = None;
         }
         let downloaded = remote
-            .download(etag, async |headers| {
+            .download(snapshot, etag, async |headers| {
                 if let Some(info) = headers
                     .get("subscription-userinfo")
                     .and_then(SubscriptionInfo::parse)
@@ -738,7 +745,7 @@ impl ProxyProvider {
         state.etag = etag;
     }
 
-    pub async fn watch(&self, active: &AsyncRwLock<()>) {
+    pub async fn watch(&self, snapshot: &Snapshot, active: &AsyncRwLock<()>) {
         match &self.source {
             Source::Inline => {}
             Source::File(store) => loop {
@@ -762,7 +769,7 @@ impl ProxyProvider {
                 loop {
                     time::sleep_until(deadline).await;
                     let _active = active.read().await;
-                    let _ = self.refresh().await;
+                    let _ = self.refresh(snapshot).await;
                     deadline = Instant::now() + *interval;
                 }
             }

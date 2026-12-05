@@ -5,23 +5,46 @@ from pathlib import Path
 import socket
 import socketserver
 import ssl
+import struct
 import tempfile
 from threading import Thread
 
-from dns_cases import LOOPBACK, TcpUpstream, dns_config, dns_query, dns_upstream
+from dns_cases import (
+    LOOPBACK, TIMEOUT, TcpUpstream, dns_config, dns_query, dns_upstream, upstream_response,
+)
 from tls_fixtures import certificate_authority, issue_certificate
 
 
-class IPv6TcpServer(socketserver.ThreadingTCPServer):
+class TlsServer(socketserver.ThreadingTCPServer):
+    connections = 0
+
+    def get_request(self):
+        connection = super().get_request()
+        self.connections += 1
+        return connection
+
+
+class IPv6TlsServer(TlsServer):
     address_family = socket.AF_INET6
 
 
+class CloseAfterFirst(TcpUpstream):
+    def handle(self):
+        if self.server.connections != 1:
+            super().handle()
+            return
+        self.request.settimeout(TIMEOUT)
+        length, = struct.unpack("!H", self.rfile.read(2))
+        response = upstream_response(self.rfile.read(length), self.server.queries, "tcp")
+        self.wfile.write(struct.pack("!H", len(response)) + response)
+
+
 @contextmanager
-def tls_upstream(certificate, key, host=LOOPBACK):
+def tls_upstream(certificate, key, host=LOOPBACK, *, handler=TcpUpstream):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
-    server_type = IPv6TcpServer if ":" in host else socketserver.ThreadingTCPServer
-    with server_type((host, 0), TcpUpstream) as upstream:
+    server_type = IPv6TlsServer if ":" in host else TlsServer
+    with server_type((host, 0), handler) as upstream:
         upstream.daemon_threads = True
         upstream.socket = context.wrap_socket(upstream.socket, server_side=True)
         upstream.queries = Counter()
@@ -44,6 +67,8 @@ def exercise_dot(binary, running_service, check_config):
         ("named-bootstrap", "tls://dial.test:8853", ["tls://bootstrap.test:8853"]),
         ("empty-bootstrap", "tls://dial.test:8853", []),
         ("empty-bootstrap-with-ip", "tls://127.0.0.1", []),
+        ("certificate-options", "tls://127.0.0.1#skip-cert-verify=true&name-cert-verify=dial.test", ["127.0.0.1"]),
+        ("disable-reuse", "tls://127.0.0.1/#disable-reuse=true", ["127.0.0.1"]),
     ):
         config = {"dns": {"enable": True, "nameserver": [server]}}
         if bootstrap is not None:
@@ -99,4 +124,55 @@ def exercise_dot(binary, running_service, check_config):
                     "received-by-tls-upstream": upstream.queries[query_key] > before_query,
                     "bootstrap-used": bootstrap_counter[bootstrap_key] > before_bootstrap,
                 }
+    return results
+
+
+def exercise_dot_sessions(binary, running_service):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        other = directory / "other-ca"
+        other.mkdir()
+        authority = certificate_authority(directory)
+        untrusted = certificate_authority(other)
+        certificate, key = issue_certificate(
+            directory, authority, "dot-reuse",
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        )
+        name_only_certificate, name_only_key = issue_certificate(
+            directory, authority, "dot-name",
+            "subjectAltName=DNS:dial.test\nextendedKeyUsage=serverAuth\n",
+        )
+        with (
+            tls_upstream(certificate, key) as normal,
+            tls_upstream(certificate, key, handler=CloseAfterFirst) as closes,
+            tls_upstream(name_only_certificate, name_only_key) as name_only,
+        ):
+            for name, upstream, suffix, trust in (
+                ("reuse", normal, "", authority),
+                ("disable-reuse", normal, "/ignored?query=1#DIRECT&disable-reuse=%74rue", authority),
+                ("reconnect", closes, "", authority),
+                ("skip-cert-verify", normal, "#skip-cert-verify=true", untrusted),
+                ("name-cert-verify", name_only, "#name-cert-verify=dial.test", authority),
+                (
+                    "name-cert-verify-precedence", name_only,
+                    "#skip-cert-verify=true&name-cert-verify=other.test", authority,
+                ),
+            ):
+                address = f"tls://{LOOPBACK}:{upstream.server_address[1]}"
+                before = upstream.connections
+                before_queries = upstream.queries.total()
+                with dns_config(upstream, True, transport="tls") as (config, port):
+                    config = config.replace(address, address + suffix)
+                    with running_service(
+                        binary, config, port, environment={"SSL_CERT_FILE": str(trust[0])},
+                    ):
+                        responses = [
+                            dns_query(port, "forward.test.", "A", "udp"),
+                            dns_query(port, "canonical.test.", "A", "tcp"),
+                        ]
+                entry = {"responses": responses, "upstream-queries": upstream.queries.total() - before_queries}
+                if upstream.queries.total() > before_queries:
+                    entry["connections"] = upstream.connections - before
+                results[f"dot-session-{name}"] = entry
     return results

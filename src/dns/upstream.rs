@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     error::Error,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -17,29 +16,34 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
-use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::{
-    DNS_TIMEOUT, MAX_DNS_PACKET, QueryCache, RawDnsConfig, lookup_addresses, read_frame,
-    write_frame,
+    DNS_TIMEOUT, MAX_DNS_PACKET, PROXY_LOOKUPS, QueryCache, RESPONSE_EDNS_SIZE, RawDnsConfig,
+    Resolver, hosts::Hosts, lookup_addresses, read_frame, write_frame,
 };
-use crate::{outbound::connect_origin, rules::provider::RuleProvider};
+use crate::{rules::RuleSources, tunnel::Target};
 
+mod encrypted;
 mod fallback;
 mod http;
 mod policy;
+mod quic;
+mod route;
+mod tls;
 
 use fallback::Fallback;
 pub(super) use fallback::RawFallbackFilter;
 use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
+use quic::QuicServer;
+use route::{Dialer, Selector, Udp, datagram::Datagram};
+use tls::TlsServer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Udp,
     Tcp,
-    Tls,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,20 +53,52 @@ struct NumericServer {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Server {
+enum Endpoint {
     Numeric(NumericServer),
-    NamedTls { host: Arc<str>, port: u16 },
+    Tls(Arc<TlsServer>),
     Http(Arc<HttpServer>),
+    Quic(Arc<QuicServer>),
+    Rcode(ResponseCode),
+    System,
 }
 
-impl Server {
+#[derive(PartialEq, Eq)]
+struct Server {
+    endpoint: Endpoint,
+    selector: Selector,
+}
+
+impl Endpoint {
     fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
-        let (transport, address) = value.split_once("://").unwrap_or(("udp", value));
-        let (transport, default_port) = match transport {
-            "udp" => (Transport::Udp, 53),
-            "tcp" => (Transport::Tcp, 53),
-            "tls" => (Transport::Tls, 853),
+        let address_only = value.split_once('#').map_or(value, |(address, _)| address);
+        if matches!(address_only, "system" | "system://" | "dhcp://system") {
+            return Ok(Self::System);
+        }
+        let (transport, address) = address_only
+            .split_once("://")
+            .unwrap_or(("udp", address_only));
+        let transport = match transport {
+            "udp" => Transport::Udp,
+            "tcp" => Transport::Tcp,
+            "tls" => return Ok(Self::Tls(Arc::new(TlsServer::parse(value)?))),
             "http" | "https" => return Ok(Self::Http(Arc::new(HttpServer::parse(value)?))),
+            "quic" => return Ok(Self::Quic(Arc::new(QuicServer::parse(value)?))),
+            "rcode" => {
+                let endpoint = url::Url::parse(value)?;
+                let code = match endpoint.host_str() {
+                    Some("success") => ResponseCode::NoError,
+                    Some("format_error") => ResponseCode::FormErr,
+                    Some("server_failure") => ResponseCode::ServFail,
+                    Some("name_error") => ResponseCode::NXDomain,
+                    Some("not_implemented") => ResponseCode::NotImp,
+                    Some("refused") => ResponseCode::Refused,
+                    _ => return Err(format!("invalid DNS response code in {value:?}").into()),
+                };
+                if endpoint.port().is_some() {
+                    return Err(format!("DNS response-code upstream has a port: {value:?}").into());
+                }
+                return Ok(Self::Rcode(code));
+            }
             _ => return Err(format!("unsupported DNS upstream transport {transport:?}").into()),
         };
         let bare = address
@@ -71,65 +107,60 @@ impl Server {
             .unwrap_or(address);
         let numeric = address
             .parse::<SocketAddr>()
-            .or_else(|_| bare.parse::<IpAddr>().map(|ip| (ip, default_port).into()));
-        if let Ok(address) = numeric {
-            return Ok(Self::Numeric(NumericServer { address, transport }));
-        }
-        if transport != Transport::Tls {
-            return Err(format!("DNS upstream requires a numeric address: {value:?}").into());
-        }
-        let (host, port) = match address.split_once(':') {
-            Some((host, port)) => (host, port.parse()?),
-            None => (address, default_port),
-        };
-        if !matches!(ServerName::try_from(host), Ok(ServerName::DnsName(_))) {
-            return Err(format!("invalid DNS-over-TLS server name: {host:?}").into());
-        }
-        Ok(Self::NamedTls {
-            host: Arc::from(host),
-            port,
-        })
+            .or_else(|_| bare.parse::<IpAddr>().map(|ip| (ip, 53).into()))
+            .map_err(|_| format!("DNS upstream requires a numeric address: {value:?}"))?;
+        Ok(Self::Numeric(NumericServer {
+            address: numeric,
+            transport,
+        }))
     }
 
     fn check_listen(&self, listen: Option<SocketAddr>, field: &str) -> Result<(), Box<dyn Error>> {
         let address = match self {
             Self::Numeric(server) => Some(server.address),
+            Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
-            Self::NamedTls { .. } => None,
+            Self::Quic(server) => server.address(),
+            Self::Rcode(_) | Self::System => None,
         };
         if address.is_some() && address == listen {
             return Err(format!("dns.{field} points to dns.listen").into());
         }
         Ok(())
     }
+}
 
+impl Server {
     async fn exchange(
-        self,
-        bootstrap: &Arc<Bootstrap>,
+        &self,
+        bootstrap: Arc<Bootstrap>,
+        resolver: Arc<Resolver>,
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
-        match self {
-            Self::Numeric(server) => server.exchange(packet, request).await,
-            Self::Http(server) => server.exchange(Some(bootstrap), request).await,
-            Self::NamedTls { host, port } => {
-                let addresses = bootstrap.addresses(&host, port).await;
-                if addresses.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "DNS-over-TLS server could not be resolved",
-                    ));
-                }
-                let stream = TcpStream::connect(addresses.as_slice()).await?;
-                exchange_frame(connect_origin(stream, &host).await?, packet, request).await
-            }
+        let dialer = Dialer {
+            selector: &self.selector,
+            bootstrap: &bootstrap,
+            resolver: &resolver,
+        };
+        match &self.endpoint {
+            Endpoint::Numeric(server) => server.exchange(&dialer, packet, request).await,
+            Endpoint::Tls(server) => server.exchange(&dialer, packet, request).await,
+            Endpoint::Http(server) => server.exchange(&dialer, request).await,
+            Endpoint::Quic(server) => server.exchange(&dialer, request).await,
+            Endpoint::Rcode(code) => Ok(rcode_response(request, *code)),
+            Endpoint::System => system_exchange(request, bootstrap.listen)
+                .await
+                .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into()),
         }
     }
 }
 
 pub(super) struct Upstreams {
-    primary: Vec<Server>,
-    proxy: Vec<Server>,
+    primary: Vec<Arc<Server>>,
+    direct: Vec<Arc<Server>>,
+    direct_follow_policy: bool,
+    proxy: Vec<Arc<Server>>,
     bootstrap: Arc<Bootstrap>,
     policy: Option<Policy>,
     proxy_policy: Option<Policy>,
@@ -138,6 +169,7 @@ pub(super) struct Upstreams {
 
 struct Bootstrap {
     servers: Vec<BootstrapServer>,
+    hosts: Arc<Hosts>,
     listen: Option<SocketAddr>,
     ipv6: bool,
     cache: OnceLock<QueryCache>,
@@ -147,14 +179,18 @@ struct Bootstrap {
 #[derive(Clone)]
 enum BootstrapServer {
     Numeric(NumericServer),
+    Tls(Arc<TlsServer>),
     Http(Arc<HttpServer>),
+    Quic(Arc<QuicServer>),
 }
 
 impl BootstrapServer {
     async fn exchange(self, packet: &[u8], request: &Message) -> io::Result<Message> {
         match self {
-            Self::Numeric(server) => server.exchange(packet, request).await,
-            Self::Http(server) => server.exchange(None, request).await,
+            Self::Numeric(server) => server.exchange_direct(packet, request).await,
+            Self::Tls(server) => server.exchange_numeric(packet, request).await,
+            Self::Http(server) => server.exchange_direct(None, request).await,
+            Self::Quic(server) => server.exchange_numeric(request).await,
         }
     }
 }
@@ -162,25 +198,45 @@ impl BootstrapServer {
 impl Upstreams {
     pub(super) fn parse(
         config: &mut RawDnsConfig,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
         listen: Option<SocketAddr>,
         ipv6: bool,
+        hosts: Arc<Hosts>,
     ) -> Result<Self, Box<dyn Error>> {
         if config.nameserver.is_empty() {
-            return Err(
-                "dns.nameserver requires at least one explicit UDP, TCP, TLS, or HTTP(S) server"
-                    .into(),
-            );
+            return Err("dns.nameserver requires at least one explicit upstream".into());
         }
         if config.default_nameserver.is_empty() {
             return Err("dns.default-nameserver requires at least one server".into());
         }
-        let servers = parse_servers(&config.nameserver, listen, "nameserver")?;
+        if config.respect_rules && config.proxy_server_nameserver.is_empty() {
+            return Err("dns.respect-rules requires proxy-server-nameserver".into());
+        }
+        let servers = parse_servers(
+            &config.nameserver,
+            listen,
+            "nameserver",
+            config.respect_rules,
+        )?;
         let mut bootstrap_servers = Vec::new();
-        for server in parse_servers(&config.default_nameserver, listen, "default-nameserver")? {
-            let server = match server {
-                Server::Numeric(server) => BootstrapServer::Numeric(server),
-                Server::Http(server) if server.address().is_some() => BootstrapServer::Http(server),
+        for server in parse_servers(
+            &config.default_nameserver,
+            listen,
+            "default-nameserver",
+            false,
+        )? {
+            if !server.selector.is_direct() {
+                return Err("dns.default-nameserver requires a direct route".into());
+            }
+            let server = match server.endpoint.clone() {
+                Endpoint::Numeric(server) => BootstrapServer::Numeric(server),
+                Endpoint::Tls(server) if server.address().is_some() => BootstrapServer::Tls(server),
+                Endpoint::Http(server) if server.address().is_some() => {
+                    BootstrapServer::Http(server)
+                }
+                Endpoint::Quic(server) if server.address().is_some() => {
+                    BootstrapServer::Quic(server)
+                }
                 _ => return Err("dns.default-nameserver requires numeric addresses".into()),
             };
             bootstrap_servers.push(server);
@@ -189,12 +245,13 @@ impl Upstreams {
             &config.proxy_server_nameserver,
             listen,
             "proxy-server-nameserver",
+            false,
         )?;
         let proxy_policy = config
             .proxy_server_nameserver_policy
             .take()
             .unwrap_or_default()
-            .compile(listen, providers)?;
+            .compile(listen, sources, false)?;
         if proxy_policy.is_some() && proxy.is_empty() {
             return Err(
                 "dns.proxy-server-nameserver-policy requires proxy-server-nameserver".into(),
@@ -202,16 +259,24 @@ impl Upstreams {
         }
         Ok(Self {
             primary: servers,
+            direct: parse_servers(
+                &config.direct_nameserver,
+                listen,
+                "direct-nameserver",
+                false,
+            )?,
+            direct_follow_policy: config.direct_nameserver_follow_policy,
             proxy,
             proxy_policy,
             policy: config
                 .nameserver_policy
                 .take()
                 .unwrap_or_default()
-                .compile(listen, providers)?,
-            fallback: Fallback::parse(config, listen)?,
+                .compile(listen, sources, config.respect_rules)?,
+            fallback: Fallback::parse(config, listen, sources.geodata)?,
             bootstrap: Arc::new(Bootstrap {
                 servers: bootstrap_servers,
+                hosts,
                 listen,
                 ipv6,
                 cache: OnceLock::new(),
@@ -224,6 +289,10 @@ impl Upstreams {
         !self.proxy.is_empty()
     }
 
+    pub(super) fn has_direct_servers(&self) -> bool {
+        !self.direct.is_empty()
+    }
+
     pub(super) fn clear_cache(&self) {
         if let Some(cache) = self.bootstrap.cache.get() {
             cache.clear();
@@ -233,30 +302,46 @@ impl Upstreams {
     pub(super) async fn query_proxy(
         &self,
         request: &Message,
-        providers: &HashMap<String, RuleProvider>,
+        resolver: &Arc<Resolver>,
     ) -> Option<Message> {
-        if let Some(servers) = self
-            .proxy_policy
-            .as_ref()
-            .and_then(|policy| policy.servers(&request.queries[0].name, providers))
-        {
-            return self.exchange(servers, request).await;
+        if let Some(servers) = self.proxy_policy.as_ref().and_then(|policy| {
+            policy.servers(&request.queries[0].name, &resolver.config.rule_providers)
+        }) {
+            return self.exchange(servers, request, resolver).await;
         }
-        self.exchange(&self.proxy, request).await
+        self.exchange(&self.proxy, request, resolver).await
+    }
+
+    pub(super) async fn query_direct(
+        &self,
+        request: &Message,
+        resolver: &Arc<Resolver>,
+    ) -> Option<Message> {
+        let servers = if self.direct_follow_policy {
+            self.policy
+                .as_ref()
+                .and_then(|policy| {
+                    policy.servers(&request.queries[0].name, &resolver.config.rule_providers)
+                })
+                .unwrap_or(&self.direct)
+        } else {
+            &self.direct
+        };
+        self.exchange(servers, request, resolver).await
     }
 
     pub(super) async fn query(
         &self,
         request: &Message,
-        providers: &HashMap<String, RuleProvider>,
+        resolver: &Arc<Resolver>,
     ) -> Option<Message> {
         let question = &request.queries[0];
         if let Some(servers) = self
             .policy
             .as_ref()
-            .and_then(|policy| policy.servers(&question.name, providers))
+            .and_then(|policy| policy.servers(&question.name, &resolver.config.rule_providers))
         {
-            return self.exchange(servers, request).await;
+            return self.exchange(servers, request, resolver).await;
         }
         if let Some(fallback) = &self.fallback
             && question.query_class == DNSClass::IN
@@ -266,21 +351,24 @@ impl Upstreams {
             )
         {
             if fallback.matches_domain(&question.name) {
-                return self.exchange(&fallback.servers, request).await;
+                return self.exchange(&fallback.servers, request, resolver).await;
             }
-            return self.exchange_with_fallback(fallback, request).await;
+            return self
+                .exchange_with_fallback(fallback, request, resolver)
+                .await;
         }
-        self.exchange(&self.primary, request).await
+        self.exchange(&self.primary, request, resolver).await
     }
 
     async fn exchange_with_fallback(
         &self,
         fallback: &Fallback,
         request: &Message,
+        resolver: &Arc<Resolver>,
     ) -> Option<Message> {
         let deadline = Instant::now() + DNS_TIMEOUT;
-        let primary = self.exchange(&self.primary, request);
-        let backup = self.exchange(&fallback.servers, request);
+        let primary = self.exchange(&self.primary, request, resolver);
+        let backup = self.exchange(&fallback.servers, request, resolver);
         tokio::pin!(primary, backup);
         let (primary_response, backup_response) = if fallback.lazy_query {
             (primary.await, None)
@@ -304,16 +392,36 @@ impl Upstreams {
         }
     }
 
-    async fn exchange(&self, servers: &[Server], request: &Message) -> Option<Message> {
+    async fn exchange(
+        &self,
+        servers: &[Arc<Server>],
+        request: &Message,
+        resolver: &Arc<Resolver>,
+    ) -> Option<Message> {
+        for server in servers {
+            if let Endpoint::Rcode(code) = server.endpoint {
+                return Some(rcode_response(request, code));
+            }
+        }
         first_response(servers, request, |server, packet, request| {
             let bootstrap = Arc::clone(&self.bootstrap);
-            async move { server.exchange(&bootstrap, &packet, &request).await }
+            let resolver = Arc::clone(resolver);
+            let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
+            PROXY_LOOKUPS.scope(chain, async move {
+                server
+                    .exchange(bootstrap, resolver, &packet, &request)
+                    .await
+            })
         })
         .await
     }
 }
 
 pub(super) async fn system_query(request: &Message) -> Option<Message> {
+    system_exchange(request, None).await
+}
+
+async fn system_exchange(request: &Message, listen: Option<SocketAddr>) -> Option<Message> {
     let config = tokio::fs::read_to_string("/etc/resolv.conf").await.ok()?;
     let servers = config
         .lines()
@@ -328,9 +436,10 @@ pub(super) async fn system_query(request: &Message) -> Option<Message> {
                 transport: Transport::Udp,
             })
         })
+        .filter(|server| Some(server.address) != listen)
         .collect::<Vec<_>>();
     first_response(&servers, request, |server, packet, request| async move {
-        server.exchange(&packet, &request).await
+        server.exchange_direct(&packet, &request).await
     })
     .await
 }
@@ -339,11 +448,15 @@ fn parse_servers(
     values: &[String],
     listen: Option<SocketAddr>,
     field: &str,
-) -> Result<Vec<Server>, Box<dyn Error>> {
+    respect_rules: bool,
+) -> Result<Vec<Arc<Server>>, Box<dyn Error>> {
     let mut servers = Vec::new();
     for value in values {
-        let server = Server::parse(value)?;
-        server.check_listen(listen, field)?;
+        let fragment = value.split_once('#').map_or("", |(_, fragment)| fragment);
+        let selector = Selector::parse(fragment, respect_rules)?;
+        let endpoint = Endpoint::parse(value)?;
+        endpoint.check_listen(listen, field)?;
+        let server = Arc::new(Server { endpoint, selector });
         if !servers.contains(&server) {
             servers.push(server);
         }
@@ -353,6 +466,13 @@ fn parse_servers(
 
 impl Bootstrap {
     async fn addresses(&self, host: &str, port: u16) -> Vec<SocketAddr> {
+        if let Some(addresses) = self.hosts.addresses(host) {
+            return addresses
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .filter(|address| Some(*address) != self.listen)
+                .collect();
+        }
         let cache = self.cache.get_or_init(|| QueryCache::new(self.cache_size));
         lookup_addresses(host, self.ipv6, |request| async move {
             let upstream = first_response(
@@ -388,46 +508,100 @@ where
         exchanges.spawn(timeout(DNS_TIMEOUT, response));
     }
     while let Some(result) = exchanges.join_next().await {
-        if let Ok(Ok(Ok(response))) = result
+        if let Ok(Ok(Ok(mut response))) = result
             && !matches!(
                 response.metadata.response_code,
                 ResponseCode::ServFail | ResponseCode::Refused
             )
         {
+            response.edns = None;
+            response.signature = None;
             return Some(response);
         }
     }
     None
 }
 
+fn rcode_response(request: &Message, code: ResponseCode) -> Message {
+    let mut response = Message::error_msg(request.metadata.id, request.metadata.op_code, code);
+    response.queries.clone_from(&request.queries);
+    response.edns.clone_from(&request.edns);
+    if code == ResponseCode::ServFail
+        && let Some(edns) = response.edns.as_mut()
+    {
+        edns.set_max_payload(RESPONSE_EDNS_SIZE);
+    }
+    response
+}
+
 impl NumericServer {
-    async fn exchange(self, packet: &[u8], request: &Message) -> io::Result<Message> {
+    async fn exchange(
+        self,
+        dialer: &Dialer<'_>,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        let target = Target {
+            host: self.address.ip().to_string(),
+            port: self.address.port(),
+        };
         if self.transport == Transport::Udp {
-            let local = if self.address.is_ipv4() {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            };
-            let socket = UdpSocket::bind(local).await?;
-            socket.connect(self.address).await?;
-            socket.send(packet).await?;
-            let mut buffer = vec![0; MAX_DNS_PACKET];
-            loop {
-                let size = socket.recv(&mut buffer).await?;
-                if let Ok(response) = parse_response(&buffer[..size], request) {
-                    if !response.metadata.truncation {
-                        return Ok(response);
-                    }
-                    break;
+            let response = match dialer.udp(&target, self.address).await? {
+                Udp::Direct(interface) => self.exchange_udp(interface, packet, request).await?,
+                Udp::Proxy(entry) => {
+                    Box::pin(Datagram::open(dialer, &entry, self.address))
+                        .await?
+                        .exchange(packet, request)
+                        .await?
                 }
+            };
+            if !response.metadata.truncation {
+                return Ok(response);
             }
         }
-        let stream = TcpStream::connect(self.address).await?;
-        if self.transport == Transport::Tls {
-            let stream = connect_origin(stream, &self.address.ip().to_string()).await?;
-            exchange_frame(stream, packet, request).await
+        exchange_frame(dialer.tcp(&target).await?, packet, request).await
+    }
+
+    async fn exchange_direct(self, packet: &[u8], request: &Message) -> io::Result<Message> {
+        if self.transport == Transport::Udp {
+            let response = self.exchange_udp(None, packet, request).await?;
+            if !response.metadata.truncation {
+                return Ok(response);
+            }
+        }
+        exchange_frame(TcpStream::connect(self.address).await?, packet, request).await
+    }
+
+    async fn exchange_udp(
+        self,
+        interface: Option<&str>,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        let local = if self.address.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
-            exchange_frame(stream, packet, request).await
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let socket = UdpSocket::bind(local).await?;
+        if let Some(interface) = interface
+            && super::is_unicast(self.address.ip().to_canonical())
+        {
+            #[cfg(target_os = "linux")]
+            socket2::SockRef::from(&socket).bind_device(Some(interface.as_bytes()))?;
+            #[cfg(not(target_os = "linux"))]
+            if !interface.is_empty() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+        }
+        socket.connect(self.address).await?;
+        socket.send(packet).await?;
+        let mut buffer = vec![0; MAX_DNS_PACKET];
+        loop {
+            let size = socket.recv(&mut buffer).await?;
+            if let Ok(response) = parse_response(&buffer[..size], request) {
+                return Ok(response);
+            }
         }
     }
 }

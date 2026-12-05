@@ -1,7 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    fs,
     net::{IpAddr, Ipv4Addr},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use rand::prelude::IndexedRandom;
@@ -76,6 +80,67 @@ impl<Value: Clone> Node<Value> {
 
 pub struct Hosts {
     root: Node<HostValue>,
+    system: Option<SystemHosts>,
+}
+
+const SYSTEM_HOSTS_CACHE_TIME: Duration = Duration::from_secs(5);
+
+struct SystemHosts {
+    path: PathBuf,
+    cache: Mutex<SystemHostsCache>,
+}
+
+#[derive(Default)]
+struct SystemHostsCache {
+    entries: HashMap<String, HostValue>,
+    expires: Option<Instant>,
+}
+
+impl SystemHosts {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            cache: Mutex::new(SystemHostsCache::default()),
+        }
+    }
+
+    fn find(&self, host: &str) -> Option<HostValue> {
+        let mut cache = self.cache.lock().unwrap();
+        if cache
+            .expires
+            .is_none_or(|expires| Instant::now() >= expires)
+        {
+            cache.entries = read_system_hosts(&self.path);
+            cache.expires = Some(Instant::now() + SYSTEM_HOSTS_CACHE_TIME);
+        }
+        cache.entries.get(&host.to_ascii_lowercase()).cloned()
+    }
+}
+
+fn read_system_hosts(path: &Path) -> HashMap<String, HostValue> {
+    let mut entries = HashMap::new();
+    if let Ok(contents) = fs::read_to_string(path) {
+        for line in contents.lines() {
+            let mut fields = line
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let Some(address) = fields.next().and_then(|field| field.parse::<IpAddr>().ok()) else {
+                continue;
+            };
+            for host in fields {
+                let key = host.trim_end_matches('.').to_ascii_lowercase();
+                let entry = entries
+                    .entry(key)
+                    .or_insert_with(|| HostValue::Addresses(Vec::new()));
+                if let HostValue::Addresses(addresses) = entry {
+                    addresses.push(address.to_canonical());
+                }
+            }
+        }
+    }
+    entries
 }
 
 #[derive(Default)]
@@ -125,9 +190,13 @@ impl DomainSet {
 }
 
 impl Hosts {
-    pub fn parse(raw: HashMap<String, RawHost>) -> Result<Self, Box<dyn Error>> {
+    pub fn parse(
+        raw: HashMap<String, RawHost>,
+        system_hosts: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut hosts = Self {
             root: Node::default(),
+            system: system_hosts.then(|| SystemHosts::new("/etc/hosts")),
         };
         hosts.root.insert(
             &["localhost"],
@@ -176,6 +245,27 @@ impl Hosts {
         self.root.search(&lower.split('.').collect::<Vec<_>>())
     }
 
+    pub fn find_system(&self, host: &str) -> Option<HostValue> {
+        self.system.as_ref()?.find(host.trim_end_matches('.'))
+    }
+
+    pub fn addresses(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let mut value = self.find(host);
+        if value.is_none() {
+            return match self.find_system(host) {
+                Some(HostValue::Addresses(addresses)) => Some(addresses),
+                _ => None,
+            };
+        }
+        loop {
+            match value {
+                Some(HostValue::Alias(alias)) => value = self.find(alias),
+                Some(HostValue::Addresses(addresses)) => return Some(addresses.clone()),
+                None => return None,
+            }
+        }
+    }
+
     fn check_cycles(&self, node: &Node<HostValue>) -> Result<(), Box<dyn Error>> {
         if let Some(HostValue::Alias(alias)) = node.value.as_ref() {
             let mut visited = HashSet::new();
@@ -198,6 +288,11 @@ impl Hosts {
 
     pub fn resolve<'a>(&'a self, host: &'a str) -> (&'a str, Option<IpAddr>) {
         let mut value = self.find(host);
+        if value.is_none()
+            && let Some(HostValue::Addresses(addresses)) = self.find_system(host)
+        {
+            return (host, addresses.choose(&mut rand::rng()).copied());
+        }
         let rule_host = if let Some(HostValue::Alias(alias)) = value {
             alias.as_str()
         } else {
@@ -212,5 +307,47 @@ impl Hosts {
                 None => return (rule_host, None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, net::IpAddr, thread, time::Duration};
+
+    use super::{HostValue, SYSTEM_HOSTS_CACHE_TIME, SystemHosts};
+
+    #[test]
+    fn system_hosts_parse_aliases_and_refresh_after_cache_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hosts");
+        fs::write(
+            &path,
+            "192.0.2.4 Example.Test alias.test # comment\n::1 alias.test\ninvalid ignored.test\n",
+        )
+        .unwrap();
+        let hosts = SystemHosts::new(&path);
+        let addresses = |name| match hosts.find(name) {
+            Some(HostValue::Addresses(addresses)) => addresses,
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            addresses("ALIAS.TEST"),
+            vec![
+                "192.0.2.4".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap()
+            ]
+        );
+        assert!(addresses("ignored.test").is_empty());
+        fs::write(&path, "192.0.2.9 example.test\n").unwrap();
+        assert_eq!(
+            addresses("example.test"),
+            vec!["192.0.2.4".parse::<IpAddr>().unwrap()]
+        );
+        thread::sleep(SYSTEM_HOSTS_CACHE_TIME + Duration::from_millis(20));
+        assert_eq!(
+            addresses("example.test"),
+            vec!["192.0.2.9".parse::<IpAddr>().unwrap()]
+        );
+        assert!(addresses("alias.test").is_empty());
     }
 }

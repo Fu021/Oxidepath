@@ -3,6 +3,7 @@ pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
 pub(crate) mod quic;
+mod reject;
 pub(crate) mod shadowtls;
 pub(crate) mod shaped_tls;
 pub(crate) mod snell;
@@ -33,6 +34,7 @@ use crate::{
         Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream, TrojanTransport,
         VlessStream, VmessStream,
     },
+    process::Owner,
     rules::{Decision, RuleTable},
 };
 
@@ -69,7 +71,7 @@ impl<'a> RouteSource<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Target {
     pub host: String,
     pub port: u16,
@@ -81,10 +83,14 @@ pub(crate) struct Route {
     pub rule: Option<(&'static str, String)>,
     pub host: String,
     pub destination: Option<IpAddr>,
+    pub source_asn: String,
+    pub destination_asn: String,
     pub dns_mode: &'static str,
+    pub process: Option<Arc<Owner>>,
 }
 
-type MultiplexedStream = Either<Box<anytls::ClientStream>, Box<quic::Stream>>;
+type MultiplexedStream =
+    Either<Box<anytls::ClientStream>, Either<Box<quic::Stream>, reject::Rejected>>;
 type FramedStream =
     Either<Box<VlessStream>, Either<Box<VmessStream>, Either<TrojanTransport, Box<snell::Stream>>>>;
 
@@ -95,6 +101,14 @@ pub(crate) type TcpTunnel = Either<
         Either<Box<ShadowsocksStream>, Either<FramedStream, MultiplexedStream>>,
     >,
 >;
+
+/// The relay end for `REJECT` and `REJECT-DROP`, which mihomo tracks as
+/// ordinary connections instead of failing the dial.
+pub(crate) fn rejected(drop: bool) -> TcpTunnel {
+    Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
+        Either::Right(reject::Rejected::new(drop)),
+    )))))
+}
 
 pub(crate) async fn dial(
     route: &Route,
@@ -164,11 +178,11 @@ pub(crate) async fn dial_policy(
                 }
                 Entry::Hysteria2(proxy) => {
                     let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
-                    Some((Either::Right(Box::new(stream)), remote))
+                    Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 Entry::Tuic(proxy) => {
                     let (stream, remote) = proxy.connect(target, config, resolver).await?;
-                    Some((Either::Right(Box::new(stream)), remote))
+                    Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 _ => None,
             };
@@ -233,7 +247,7 @@ async fn dial_tcp(
             .await?
     } else {
         config
-            .lookup(&endpoint.host, endpoint.port, resolver)
+            .lookup_direct(&endpoint.host, endpoint.port, resolver)
             .await?
     };
     addresses.retain(|address| !config.listens_on(*address, false));
@@ -304,15 +318,15 @@ pub(crate) async fn route_target(
             selection,
             rule: None,
             destination,
+            source_asn: String::new(),
+            destination_asn: String::new(),
+            process: None,
         }
     };
-    if matches!(
-        decision.selection.policy,
-        Policy::Reject | Policy::Pass | Policy::PassRule
-    ) {
+    if matches!(decision.selection.policy, Policy::Pass | Policy::PassRule) {
         return Ok(None);
     }
-    let dns_mode = if dial_ip.is_some() && !host.is_empty() {
+    let dns_mode = if matches!(network, Network::Tcp) && dial_ip.is_some() && !host.is_empty() {
         "hosts"
     } else {
         match &mapping {
@@ -333,6 +347,9 @@ pub(crate) async fn route_target(
         rule: decision.rule,
         host,
         destination: decision.destination,
+        source_asn: decision.source_asn,
+        destination_asn: decision.destination_asn,
         dns_mode,
+        process: decision.process,
     }))
 }

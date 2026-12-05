@@ -1,0 +1,108 @@
+use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex};
+
+use hickory_proto::op::Message;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::outbound::{TlsClient, tls_dns_client};
+
+use super::{encrypted::EncryptedTarget, exchange_frame, route::Dialer};
+
+const MAX_IDLE_CONNECTIONS: usize = 8;
+
+pub(super) struct TlsServer {
+    target: EncryptedTarget,
+    client: TlsClient,
+    idle: Mutex<VecDeque<TlsStream<TcpStream>>>,
+}
+
+impl PartialEq for TlsServer {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
+}
+
+impl Eq for TlsServer {}
+
+impl TlsServer {
+    pub(super) fn parse(value: &str) -> io::Result<Self> {
+        let target = EncryptedTarget::parse(value)?;
+        let client = tls_dns_client(
+            &target.host,
+            target.options.skip_cert_verify,
+            &target.options.name_cert_verify,
+        )?;
+        Ok(Self {
+            target,
+            client,
+            idle: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub(super) fn address(&self) -> Option<SocketAddr> {
+        self.target.address()
+    }
+
+    pub(super) async fn exchange(
+        &self,
+        dialer: &Dialer<'_>,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        if dialer.selector.is_direct() {
+            return self
+                .exchange_with(packet, request, || async {
+                    let addresses = self.target.addresses(dialer.bootstrap).await?;
+                    TcpStream::connect(addresses.as_slice()).await
+                })
+                .await;
+        }
+        let target = self.target.target();
+        let tunnel = dialer.tcp(&target).await?;
+        exchange_frame(self.client.connect_stream(tunnel).await?, packet, request).await
+    }
+
+    pub(super) async fn exchange_numeric(
+        &self,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        let address = self.address().ok_or(io::ErrorKind::InvalidInput)?;
+        self.exchange_with(packet, request, || TcpStream::connect(address))
+            .await
+    }
+
+    async fn exchange_with<Dial, Fut>(
+        &self,
+        packet: &[u8],
+        request: &Message,
+        dial: Dial,
+    ) -> io::Result<Message>
+    where
+        Dial: Fn() -> Fut,
+        Fut: Future<Output = io::Result<TcpStream>>,
+    {
+        loop {
+            let idle = self.idle.lock().unwrap().pop_back();
+            let reused = idle.is_some();
+            let mut stream = match idle {
+                Some(stream) => stream,
+                None => self.client.connect_stream(dial().await?).await?,
+            };
+            match exchange_frame(&mut stream, packet, request).await {
+                Ok(response) => {
+                    if !self.target.options.disable_reuse {
+                        let mut idle = self.idle.lock().unwrap();
+                        if idle.len() == MAX_IDLE_CONNECTIONS {
+                            idle.pop_front();
+                        }
+                        idle.push_back(stream);
+                    }
+                    return Ok(response);
+                }
+                Err(error) if !reused => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+}

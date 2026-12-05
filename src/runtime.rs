@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use futures_util::future::join_all;
 use socket2::{Domain, Socket, Type};
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -18,8 +19,12 @@ use crate::{
     config::{Config, LogLevel},
     controller,
     dns::{self, Resolver},
-    inbound::{Binding, socks5_udp, tcp},
+    inbound::{
+        Binding, Protocol, socks5_udp, tcp, transparent,
+        tunnel::{self, Bound, Tunnel},
+    },
     outbound::SelectError,
+    rules::geodata::Geodata,
     tunnel::statistics::Manager,
 };
 
@@ -29,6 +34,24 @@ pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io
     let controller_address = config.controller;
     let (runtime, mut failures) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
+    let snapshot = runtime.snapshot();
+    if snapshot.config.geo_auto_update {
+        let hours = u64::try_from(snapshot.config.geo_update_interval).unwrap_or_default();
+        if hours == 0 {
+            eprintln!(
+                "oxidepath: invalid GEO update interval: {}",
+                snapshot.config.geo_update_interval
+            );
+        } else {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move {
+                if let Err(error) = Geodata::watch(&runtime, hours).await {
+                    eprintln!("oxidepath: GEO database update: {error}");
+                }
+            });
+        }
+    }
+    drop(snapshot);
     let ticker = Arc::clone(&manager);
     tasks.spawn(async move {
         ticker.tick().await;
@@ -58,10 +81,72 @@ pub struct Snapshot {
     pub resolver: Option<Arc<Resolver>>,
 }
 
+impl Snapshot {
+    fn new(config: Config) -> Self {
+        config.restore_proxy_selection();
+        let config = Arc::new(config);
+        let resolver = Resolver::new(&config, config.log_level() >= LogLevel::Warning);
+        Self { config, resolver }
+    }
+
+    async fn initialize_providers(&self) {
+        let warn = self.config.log_level() >= LogLevel::Warning;
+        join_all(
+            self.config
+                .outbounds
+                .providers
+                .values()
+                .map(|provider| async move {
+                    if let Err(error) = provider.initialize(self).await
+                        && warn
+                    {
+                        eprintln!("oxidepath: proxy provider {:?}: {error}", provider.name);
+                    }
+                }),
+        )
+        .await;
+        join_all(
+            self.config
+                .rule_providers
+                .iter()
+                .map(|(name, provider)| async move {
+                    if let Err(error) = provider.initialize(self).await
+                        && warn
+                    {
+                        eprintln!("oxidepath: rule provider {name:?}: {error}");
+                    }
+                }),
+        )
+        .await;
+    }
+}
+
 struct Services {
     inbounds: HashMap<Binding, InboundService>,
+    tunnels: HashMap<Tunnel, TunnelService>,
+    #[cfg(target_os = "linux")]
+    tun: Option<TunService>,
     dns: Option<(SocketAddr, Vec<JoinHandle<()>>)>,
     providers: JoinSet<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct TunService {
+    config: crate::inbound::tun::Config,
+    task: JoinHandle<()>,
+}
+
+struct TunnelService {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl TunnelService {
+    async fn stop(self) {
+        self.stop.cancel();
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 struct InboundService {
@@ -99,21 +184,15 @@ impl Runtime {
         config_path: PathBuf,
     ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<io::Error>)> {
         let (failures, receiver) = mpsc::unbounded_channel();
-        config.restore_proxy_selection();
-        config.initialize_proxy_providers().await;
-        config.initialize_rule_providers().await;
-        let warn = config.log_level() >= LogLevel::Warning;
-        let resolver = config
-            .dns
-            .as_ref()
-            .map(|dns| Arc::new(Resolver::new(dns, warn)));
+        let snapshot = Snapshot::new(config);
+        snapshot.initialize_providers().await;
         let runtime = Arc::new(Self {
-            current: RwLock::new(Arc::new(Snapshot {
-                config: Arc::new(config),
-                resolver,
-            })),
+            current: RwLock::new(Arc::new(snapshot)),
             services: Arc::new(Mutex::new(Services {
                 inbounds: HashMap::new(),
+                tunnels: HashMap::new(),
+                #[cfg(target_os = "linux")]
+                tun: None,
                 dns: None,
                 providers: JoinSet::new(),
             })),
@@ -126,6 +205,10 @@ impl Runtime {
         let snapshot = runtime.snapshot();
         runtime.install(&snapshot.config).await?;
         Ok((runtime, receiver))
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -144,14 +227,14 @@ impl Runtime {
         let _active = Arc::clone(&self.provider_updates).read_owned().await;
         let snapshot = self.snapshot();
         let provider = snapshot.config.rule_providers.get(name)?;
-        Some(provider.refresh().await)
+        Some(provider.refresh(&snapshot).await)
     }
 
     pub async fn refresh_proxy_provider(&self, name: &str) -> Option<io::Result<()>> {
         let _active = Arc::clone(&self.provider_updates).read_owned().await;
         let snapshot = self.snapshot();
         let provider = snapshot.config.outbounds.providers.get(name)?;
-        Some(provider.refresh().await)
+        Some(provider.refresh(&snapshot).await)
     }
 
     pub fn flush_fake_ip(&self) -> io::Result<()> {
@@ -207,8 +290,9 @@ impl Runtime {
             }
             contents
         };
-        let mut config =
-            Config::parse(&contents, &self.directory).map_err(|error| error.to_string())?;
+        let geodata = self.snapshot().config.geodata.clone();
+        let mut config = Config::parse_with_geodata(&contents, &self.directory, geodata)
+            .map_err(|error| error.to_string())?;
         let mut services = Arc::clone(&self.services).lock_owned().await;
         let previous = self.snapshot();
         if !force {
@@ -226,8 +310,8 @@ impl Runtime {
         let (result, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _provider_updates = updates.write_owned().await;
-            config.initialize_proxy_providers().await;
-            config.initialize_rule_providers().await;
+            let snapshot = Snapshot::new(config);
+            snapshot.initialize_providers().await;
             let prepared = match runtime.rebind(&mut services, prepared).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -235,21 +319,13 @@ impl Runtime {
                     return;
                 }
             };
-            let warn = config.log_level() >= LogLevel::Warning;
-            let resolver = config
-                .dns
-                .as_ref()
-                .map(|dns| Arc::new(Resolver::new(dns, warn)));
-            if let (Some(resolver), Some(previous)) = (&resolver, &previous_resolver) {
-                resolver.inherit(previous, warn);
+            if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous_resolver) {
+                resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
             }
             {
                 let mut current = runtime.current.write().unwrap();
-                config.restore_proxy_selection();
-                *current = Arc::new(Snapshot {
-                    config: Arc::new(config),
-                    resolver,
-                });
+                snapshot.config.restore_proxy_selection();
+                *current = Arc::new(snapshot);
             }
             runtime.replace(&mut services, prepared).await;
             let _ = result.send(Ok(()));
@@ -352,6 +428,9 @@ impl Runtime {
         for (key, tcp, udp) in prepared.inbounds {
             self.spawn_inbound(services, key, tcp, udp);
         }
+        self.replace_tunnels(services).await;
+        #[cfg(target_os = "linux")]
+        self.replace_tun(services).await;
         if let Some((address, tcp, udp)) = prepared.dns {
             let tasks = vec![
                 self.supervise(dns::serve_tcp(tcp, Arc::clone(self))),
@@ -364,14 +443,16 @@ impl Runtime {
         services.providers = JoinSet::new();
         for name in config.rule_providers.keys() {
             let name = name.clone();
-            let config = Arc::clone(config);
+            let snapshot = Arc::clone(&snapshot);
+            let updates = Arc::clone(&self.provider_updates);
             services.providers.spawn(async move {
-                config.rule_providers[&name].watch().await;
+                snapshot.config.rule_providers[&name]
+                    .watch(&snapshot, &updates)
+                    .await;
             });
         }
         for name in config.outbounds.providers.keys() {
             let name = name.clone();
-            let config = Arc::clone(config);
             let updates = Arc::clone(&self.provider_updates);
             let health_snapshot = Arc::clone(&snapshot);
             let health_name = name.clone();
@@ -380,8 +461,11 @@ impl Runtime {
                     .watch_health(&health_snapshot)
                     .await;
             });
+            let snapshot = Arc::clone(&snapshot);
             services.providers.spawn(async move {
-                config.outbounds.providers[&name].watch(&updates).await;
+                snapshot.config.outbounds.providers[&name]
+                    .watch(&snapshot, &updates)
+                    .await;
             });
         }
         for (index, _) in config.outbounds.groups().iter().enumerate() {
@@ -391,6 +475,90 @@ impl Runtime {
                     .watch_health(&snapshot)
                     .await;
             });
+        }
+    }
+
+    /// Keeps unchanged forwards, closes removed ones, then starts new ones.
+    /// Like mihomo, a forward that cannot listen is logged and skipped.
+    async fn replace_tunnels(self: &Arc<Self>, services: &mut Services) {
+        let snapshot = self.snapshot();
+        let wanted = &snapshot.config.tunnels;
+        let removed = services
+            .tunnels
+            .keys()
+            .filter(|key| !wanted.contains(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in removed {
+            services.tunnels.remove(&key).unwrap().stop().await;
+        }
+        for key in wanted {
+            if services.tunnels.contains_key(key) {
+                continue;
+            }
+            let bound = match tunnel::bind(key).await {
+                Ok(bound) => bound,
+                Err(error) => {
+                    if snapshot.config.log_level() >= LogLevel::Error {
+                        let network = if key.udp { "udp" } else { "tcp" };
+                        eprintln!(
+                            "oxidepath: start tunnel {network}/{}:{} at {}: {error}",
+                            key.target.host, key.target.port, key.address
+                        );
+                    }
+                    continue;
+                }
+            };
+            let tunnel = Arc::new(key.clone());
+            let runtime = Arc::clone(self);
+            let manager = Arc::clone(&self.manager);
+            let stop = CancellationToken::new();
+            let task = match bound {
+                Bound::Tcp(listener) => {
+                    tokio::spawn(tunnel::serve_tcp(listener, tunnel, runtime, manager))
+                }
+                Bound::Udp(socket) => {
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        let _ = tunnel::serve_udp(socket, tunnel, runtime, manager, stop).await;
+                    })
+                }
+            };
+            services
+                .tunnels
+                .insert(key.clone(), TunnelService { stop, task });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn replace_tun(self: &Arc<Self>, services: &mut Services) {
+        let snapshot = self.snapshot();
+        let config = snapshot.config.tun.as_ref();
+        if services.tun.as_ref().map(|service| &service.config) == config {
+            return;
+        }
+        if let Some(service) = services.tun.take() {
+            service.task.abort();
+            let _ = service.task.await;
+        }
+        if let Some(config) = config {
+            match crate::inbound::tun::bind(config) {
+                Ok(bound) => {
+                    let task = self.supervise(crate::inbound::tun::serve(
+                        bound,
+                        Arc::clone(self),
+                        Arc::clone(&self.manager),
+                    ));
+                    services.tun = Some(TunService {
+                        config: config.clone(),
+                        task,
+                    });
+                }
+                Err(error) if snapshot.config.log_level() >= LogLevel::Error => {
+                    eprintln!("oxidepath: start TUN: {error}");
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -482,7 +650,7 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
             || (right.ip().is_unspecified() && (right.is_ipv6() || left.is_ipv4())))
 }
 
-fn bind_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
+fn bind_socket(address: SocketAddr, kind: Type, transparent_proxy: bool) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
     if address.is_ipv6() && address.ip().is_unspecified() {
         socket.set_only_v6(false)?;
@@ -491,6 +659,9 @@ fn bind_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
         #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
     }
+    if transparent_proxy {
+        transparent::prepare(&socket, address.is_ipv6(), kind == Type::DGRAM)?;
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     Ok(socket)
@@ -498,7 +669,7 @@ fn bind_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
 
 fn bind_inbound(key: &Binding) -> io::Result<(TcpListener, Option<UdpSocket>)> {
     let address = key.address;
-    let tcp = bind_socket(address, Type::STREAM)
+    let tcp = bind_socket(address, Type::STREAM, key.protocol == Protocol::Tproxy)
         .and_then(|socket| {
             socket.listen(1024)?;
             TcpListener::from_std(socket.into())
@@ -506,7 +677,7 @@ fn bind_inbound(key: &Binding) -> io::Result<(TcpListener, Option<UdpSocket>)> {
         .map_err(|error| io::Error::new(error.kind(), format!("bind {address}: {error}")))?;
     let udp = if key.udp {
         Some(
-            bind_socket(address, Type::DGRAM)
+            bind_socket(address, Type::DGRAM, key.protocol == Protocol::Tproxy)
                 .and_then(|socket| UdpSocket::from_std(socket.into()))
                 .map_err(|error| {
                     io::Error::new(error.kind(), format!("bind UDP {address}: {error}"))

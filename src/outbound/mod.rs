@@ -55,7 +55,10 @@ use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association};
 pub(crate) use tls::material as tls_material;
-pub(crate) use tls::{CertificateCheck, ClientCredentials, SecuredStream, Stream, connect_origin};
+pub(crate) use tls::{
+    CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
+    connect_http_origin, connect_origin, https_dns_config, quic_dns_config, tls_dns_client,
+};
 use trojan::{Trojan, TrojanOptions};
 pub(crate) use trojan::{
     TrojanAssociation, TrojanTransport, UDP_FRAME_LIMIT, password_key as trojan_password_key,
@@ -246,7 +249,7 @@ pub(crate) struct Outbounds {
     groups: Vec<Group>,
     group_indices: HashMap<String, usize>,
     selected: RwLock<HashMap<String, String>>,
-    builtin_health: [HealthHistory; 5],
+    builtin_health: [HealthHistory; 6],
     selection_file: Option<PathBuf>,
     pub providers: HashMap<String, ProxyProvider>,
 }
@@ -255,6 +258,7 @@ pub(crate) struct Outbounds {
 pub(crate) enum Policy {
     Direct,
     Reject,
+    RejectDrop,
     Compatible,
     Pass,
     PassRule,
@@ -266,6 +270,7 @@ impl Policy {
         match self {
             Self::Direct => "DIRECT",
             Self::Reject => "REJECT",
+            Self::RejectDrop => "REJECT-DROP",
             Self::Compatible => "COMPATIBLE",
             Self::Pass => "PASS",
             Self::PassRule => "PASS-RULE",
@@ -277,6 +282,7 @@ impl Policy {
         match self {
             Self::Direct => "Direct",
             Self::Reject => "Reject",
+            Self::RejectDrop => "RejectDrop",
             Self::Compatible => "Compatible",
             Self::Pass => "Pass",
             Self::PassRule => "PassRule",
@@ -525,6 +531,7 @@ impl Outbounds {
         Some(match name {
             "DIRECT" => Policy::Direct,
             "REJECT" => Policy::Reject,
+            "REJECT-DROP" => Policy::RejectDrop,
             "COMPATIBLE" => Policy::Compatible,
             "PASS" => Policy::Pass,
             "PASS-RULE" => Policy::PassRule,
@@ -649,6 +656,7 @@ impl Outbounds {
             Policy::Compatible => &self.builtin_health[2],
             Policy::Pass => &self.builtin_health[3],
             Policy::PassRule => &self.builtin_health[4],
+            Policy::RejectDrop => &self.builtin_health[5],
             Policy::Proxy(entry) => entry.health(),
         }
     }

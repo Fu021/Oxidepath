@@ -22,16 +22,16 @@ Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo u
 
 ## Compatibility
 
-| Area | Highlights in `0.1.0-alpha.2` |
+| Area | Development version highlights |
 | --- | --- |
 | **Outbound protocols** | AnyTLS, Shadowsocks, Hysteria2, TUIC v5, Snell, Trojan, VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. |
-| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, and VLESS. Selected named listeners support TLS and client certificate authentication. |
-| **Routing and proxy groups** | Domain, CIDR, port, protocol, and rule-set matching, with sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
-| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
+| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, VLESS, TCP/UDP port forwarding, Linux transparent proxying, and Linux TUN with manual routing. Selected named listeners support TLS and client certificate authentication. |
+| **Routing and proxy groups** | Domain, CIDR, port, protocol, GeoSite, GeoIP, ASN, Linux process and UID, and rule-set matching, with automatic geodata downloads and scheduled updates. Supports sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
+| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH/DoQ upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
 | **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions with refresh and basic health checks. Rule sets support YAML, text, and MRS v1. |
 | **Controller** | Loopback REST/WebSocket, proxy group switching, latency tests, connection and rule statistics, cache flushes, and config reloads. |
 
-TUN, transparent proxying, DoQ, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
+Automatic TUN routing and DNS hijacking, additional transparent proxy platforms and edge cases, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
 
 ## Install and Try
 
@@ -41,7 +41,7 @@ Download the Linux preview package matching `uname -m` and its `.sha256` file fr
 
 Reproducible compatibility reports, protocol implementations, regression cases, and documentation improvements are welcome. Start with the [contribution guide](CONTRIBUTING.md) for reporting an issue or opening a pull request.
 
-- [Development guidelines](AGENTS.md) cover build commands, differential tests, and Rust Anything checks.
+- [Development guidelines](AGENTS.md) cover the reference behavior, verification practices, and documentation conventions.
 - [Architecture and layout](docs/architecture.md) show where protocols, routing, DNS, and compatibility cases live.
 - The [documentation index](docs/README.md) links to usage, compatibility, and benchmark documentation. Project documentation is in Chinese.
 

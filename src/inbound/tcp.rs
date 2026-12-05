@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, access::Credentials, http,
-    named::Server, relay,
+    named::Server, relay, transparent,
 };
 
 const MAX_SOCKS4_FIELD: u64 = 256;
@@ -209,13 +209,29 @@ async fn handle(
     manager: Arc<Manager>,
     protocol: Protocol,
     listener: Listener,
+    local: SocketAddr,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    let transparent_target = match protocol {
+        Protocol::Redir => Some((transparent::redirected_target(&stream)?, "Redir")),
+        Protocol::Tproxy => Some((transparent::target(stream.local_addr()?), "TProxy")),
+        _ => None,
+    };
     let peer = Peer {
         source: stream.peer_addr()?,
-        inbound: stream.local_addr()?,
+        inbound: if protocol == Protocol::Tproxy {
+            local
+        } else {
+            stream.local_addr()?
+        },
         listener,
     };
+    if let Some((target, inbound_type)) = transparent_target {
+        let origin = peer
+            .open(target, &snapshot, &manager, inbound_type, "")
+            .await?;
+        return relay(BufReader::new(stream), origin, &[]).await;
+    }
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
             return match server {
@@ -283,6 +299,7 @@ pub async fn listen(
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
 ) -> io::Result<()> {
+    let local = listener.local_addr()?;
     loop {
         let (stream, peer) = listener.accept().await?;
         let snapshot = runtime.snapshot();
@@ -296,7 +313,7 @@ pub async fn listen(
         let protocol = binding.protocol;
         tokio::spawn(async move {
             let debug = snapshot.config.log_level() == LogLevel::Debug;
-            if let Err(error) = handle(stream, snapshot, manager, protocol, inbound).await
+            if let Err(error) = handle(stream, snapshot, manager, protocol, inbound, local).await
                 && debug
             {
                 eprintln!("oxidepath: {peer}: {error}");

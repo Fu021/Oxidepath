@@ -83,12 +83,36 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("port".into(), json!(port(Protocol::HttpConnect)));
     fields.insert("socks-port".into(), json!(port(Protocol::Socks5)));
     fields.insert("mixed-port".into(), json!(port(Protocol::Mixed)));
+    fields.insert("redir-port".into(), json!(port(Protocol::Redir)));
+    fields.insert("tproxy-port".into(), json!(port(Protocol::Tproxy)));
+    #[cfg(target_os = "linux")]
+    fields.insert(
+        "tun".into(),
+        config
+            .tun
+            .as_ref()
+            .map_or_else(|| json!({"enable": false}), |tun| tun.controller()),
+    );
     fields.insert("allow-lan".into(), json!(config.inbound.lan.enabled));
     fields.insert(
         "bind-address".into(),
         json!(config.inbound.lan.bind_address),
     );
+    fields.insert("geox-url".into(), json!(config.geodata.urls()));
+    fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
+    fields.insert(
+        "geo-update-interval".into(),
+        json!(config.geo_update_interval),
+    );
     Json(value)
+}
+
+async fn update_geodata(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
+    let snapshot = runtime.snapshot();
+    match snapshot.config.geodata.refresh(&snapshot).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string()),
+    }
 }
 
 async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes) -> Response {
@@ -140,6 +164,7 @@ async fn disable_rules(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes)
 struct Proxies {
     direct_id: String,
     reject_id: String,
+    reject_drop_id: String,
     compatible_id: String,
     pass_id: String,
     pass_rule_id: String,
@@ -150,6 +175,7 @@ impl Proxies {
         let id = match policy {
             Policy::Direct => &self.direct_id,
             Policy::Reject => &self.reject_id,
+            Policy::RejectDrop => &self.reject_drop_id,
             Policy::Compatible => &self.compatible_id,
             Policy::Pass => &self.pass_id,
             Policy::PassRule => &self.pass_rule_id,
@@ -375,7 +401,7 @@ async fn proxies(
     let outbounds = &snapshot.config.outbounds;
     let values = outbounds
         .default_members()
-        .chain(["COMPATIBLE", "PASS", "PASS-RULE", "GLOBAL"])
+        .chain(["REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE", "GLOBAL"])
         .filter_map(|name| {
             proxies
                 .get(outbounds, name)
@@ -802,6 +828,7 @@ pub async fn serve(
     let proxy_state = Arc::new(Proxies {
         direct_id: statistics::make_id(),
         reject_id: statistics::make_id(),
+        reject_drop_id: statistics::make_id(),
         compatible_id: statistics::make_id(),
         pass_id: statistics::make_id(),
         pass_rule_id: statistics::make_id(),
@@ -810,6 +837,7 @@ pub async fn serve(
         .route("/", get(hello))
         .route("/version", get(version))
         .route("/configs", get(configs).patch(patch_configs).put(reload))
+        .route("/configs/geo", axum::routing::post(update_geodata))
         .route("/rules", get(rules))
         .route("/rules/disable", patch(disable_rules))
         .route("/proxies", get(proxies))

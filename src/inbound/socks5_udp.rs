@@ -27,7 +27,7 @@ use crate::{
     },
 };
 
-use super::{Binding, Peer};
+use super::{Binding, Listener, Peer, Protocol, transparent, tunnel::Tunnel};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,6 +57,18 @@ impl DatagramReply for SocksReply {
     async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
         encode(buffer, source, payload);
         let _ = self.socket.send_to(buffer, self.peer).await;
+    }
+}
+
+/// Replies to a tunnel client from the listening socket without a header.
+struct RawReply {
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+}
+
+impl DatagramReply for RawReply {
+    async fn send(&mut self, _: &mut Vec<u8>, _: SocketAddr, payload: &[u8]) {
+        let _ = self.socket.send_to(payload, self.peer).await;
     }
 }
 
@@ -169,9 +181,16 @@ struct Relay {
     sessions: Arc<Sessions>,
     slots: Arc<Semaphore>,
     listener: Arc<UdpSocket>,
-    binding: Binding,
+    source: Source,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+}
+
+/// Where datagrams come from: SOCKS5 UDP framing on an inbound binding, or
+/// raw payloads that a tunnel forwards to its fixed target.
+pub(super) enum Source {
+    Binding(Binding),
+    Tunnel(Arc<Tunnel>),
 }
 
 pub async fn listen(
@@ -181,26 +200,55 @@ pub async fn listen(
     manager: Arc<Manager>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    listen_source(socket, Source::Binding(binding), runtime, manager, stop).await
+}
+
+pub(super) async fn listen_source(
+    socket: UdpSocket,
+    source: Source,
+    runtime: Arc<Runtime>,
+    manager: Arc<Manager>,
+    stop: CancellationToken,
+) -> io::Result<()> {
     let relay = Relay {
         sessions: Arc::default(),
         slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
         listener: Arc::new(socket),
-        binding,
+        source,
         runtime,
         manager,
     };
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
     loop {
-        let (size, peer) = tokio::select! {
+        let (size, peer, destination) = tokio::select! {
             biased;
             _ = stop.cancelled() => {
                 tasks.shutdown().await;
                 return Ok(());
             }
-            result = relay.listener.recv_from(&mut buffer) => result?,
+            result = async {
+                if matches!(&relay.source, Source::Binding(binding) if binding.protocol == Protocol::Tproxy) {
+                    transparent::receive(&relay.listener, &mut buffer).await
+                } else {
+                    relay.listener.recv_from(&mut buffer).await.map(|(size, peer)| (size, peer, None))
+                }
+            } => result?,
         };
-        let Some(packet) = parse(&buffer[..size]) else {
+        let packet = match &relay.source {
+            Source::Binding(binding) if binding.protocol == Protocol::Tproxy => {
+                destination.map(|destination| Packet {
+                    target: transparent::target(destination),
+                    payload: buffer[..size].to_vec(),
+                })
+            }
+            Source::Binding(_) => parse(&buffer[..size]),
+            Source::Tunnel(tunnel) => Some(Packet {
+                target: tunnel.target.clone(),
+                payload: buffer[..size].to_vec(),
+            }),
+        };
+        let Some(packet) = packet else {
             continue;
         };
         let mut session_map = relay.sessions.lock().await;
@@ -227,9 +275,22 @@ impl Relay {
         tasks: &mut JoinSet<()>,
     ) {
         let snapshot = self.runtime.snapshot();
-        let Some(inbound) = self.binding.listener(&snapshot) else {
-            return;
+        let (inbound, inbound_type) = match &self.source {
+            Source::Binding(binding) => match binding.listener(&snapshot) {
+                Some(listener) => (
+                    listener,
+                    if binding.protocol == Protocol::Tproxy {
+                        "TProxy"
+                    } else {
+                        "Socks5"
+                    },
+                ),
+                None => return,
+            },
+            Source::Tunnel(tunnel) => (Listener::Tunnel(Arc::clone(tunnel)), "Tunnel"),
         };
+        let raw = matches!(self.source, Source::Tunnel(_));
+        let transparent = matches!(&self.source, Source::Binding(binding) if binding.protocol == Protocol::Tproxy);
         let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
             return;
         };
@@ -237,29 +298,28 @@ impl Relay {
         let _ = sender.try_send(packet);
         session_map.insert(peer, sender.clone());
         let sessions = Arc::clone(&self.sessions);
-        let reply = SocksReply {
-            socket: Arc::clone(&self.listener),
-            peer,
-        };
+        let socket = Arc::clone(&self.listener);
         let manager = Arc::clone(&self.manager);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _permit = permit;
-            if let Ok(address) = reply.socket.local_addr() {
+            if let Ok(address) = socket.local_addr() {
                 let inbound = Peer {
                     source: peer,
                     inbound: address,
                     listener: inbound,
                 };
-                run_session(
-                    receiver,
-                    reply,
-                    &snapshot,
-                    &inbound,
-                    &manager,
-                    ("Socks5", ""),
-                )
-                .await;
+                let context = (inbound_type, "");
+                if transparent {
+                    let reply = transparent::Reply::new(peer, sender.clone());
+                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
+                } else if raw {
+                    let reply = RawReply { socket, peer };
+                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
+                } else {
+                    let reply = SocksReply { socket, peer };
+                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
+                }
             }
             let mut sessions = sessions.lock().await;
             if sessions
@@ -401,6 +461,7 @@ pub(super) async fn run_session(
     let mut anytls: Option<AnyTlsAssociation> = None;
     let mut quic = None;
     let mut first = true;
+    let mut direct_route = false;
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
     let mut buffer4 = vec![0; MAX_PACKET];
@@ -425,10 +486,13 @@ pub(super) async fn run_session(
                 let mut target = packet.target;
                 let mut route_info = None;
                 if first {
-                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, ..}))) = tokio::time::timeout(
+                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
                         route_target(target, source, config, resolver, Network::Udp),
                     ).await else { break };
+                    if matches!(selection.policy, Policy::Reject | Policy::RejectDrop) {
+                        break;
+                    }
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
                         matches!(proxy.as_ref(), Entry::Http(_))
                             || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)
@@ -440,7 +504,8 @@ pub(super) async fn run_session(
                         break;
                     }
                     target = routed;
-                    route_info = Some((selection, host, dns_mode, rule));
+                    direct_route = matches!(selection.policy, Policy::Direct | Policy::Compatible);
+                    route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process));
                 } else if cached.is_none()
                     && let Some(ip) = original_ip
                     && let Some(resolver) = resolver
@@ -478,7 +543,13 @@ pub(super) async fn run_session(
                     if let Some(ip) = static_ip {
                         target.host = ip.to_string();
                     }
-                    let lookup = tokio::time::timeout(Duration::from_secs(10), config.lookup(&target.host, target.port, resolver));
+                    let lookup = tokio::time::timeout(Duration::from_secs(10), async {
+                        if direct_route {
+                            config.lookup_direct(&target.host, target.port, resolver).await
+                        } else {
+                            config.lookup(&target.host, target.port, resolver).await
+                        }
+                    });
                     let addresses = match tokio::select! {
                         biased;
                         _ = cancelled(&mut guard) => break,
@@ -661,7 +732,7 @@ pub(super) async fn run_session(
                         continue;
                     }
                 }
-                if let Some((selection, host, dns_mode, rule)) = route_info {
+                if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process)) = route_info {
                     let remote = match &selection.policy {
                         Policy::Proxy(entry) => entry.server().host.clone(),
                         _ => String::new(),
@@ -671,7 +742,7 @@ pub(super) async fn run_session(
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
                         network: "udp", inbound_type, inbound_name: inbound.listener.metadata_name(Network::Udp),
                         inbound_user: user.to_owned(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
-                        host, dns_mode, rule,
+                        host, dns_mode, rule, source_asn, destination_asn, process,
                     }));
                 }
                 if let Some(guard) = &guard {

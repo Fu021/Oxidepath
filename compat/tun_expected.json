@@ -1,0 +1,39 @@
+{
+  "common": {
+    "tun-config-enabled": {"exit": 0},
+    "tun-config-disabled": {"exit": 0},
+    "tun-config-system": {"exit": 0},
+    "tun-config-mixed": {"exit": 0},
+    "tun-config-mips": {"exit": 0},
+    "tun-config-invalid-stack": {"exit": 1},
+    "tun-fake-ip-range": true,
+    "tun-tcp-fake-ip": {"metadata": {"network": "tcp", "type": "Tun", "inboundName": "DEFAULT-TUN", "source": "10.0.0.2", "destination": "10.0.0.3", "host": "tun-origin.test", "dnsMode": "hosts", "chains": ["DIRECT"], "rule": "Domain"}, "origin": true, "reply": true},
+    "tun-udp-fake-ip": {"origin": true, "reply": true, "reply-from-target": true, "metadata": {"network": "udp", "type": "Tun", "inboundName": "DEFAULT-TUN", "source": "10.0.0.2", "destination": "10.0.0.3", "host": "tun-origin.test", "dnsMode": "fake-ip", "chains": ["DIRECT"], "rule": "Domain"}},
+    "tun-tcp-half-close": {"origin": true, "half-closed": true, "reply": true},
+    "tun-reload-preserves-stream": {"status": 204, "origin": true, "reply": true},
+    "tun-reload-disable": {"status": 204},
+    "tun-controller-disabled": false,
+    "tun-reload-removed": true,
+    "tun-reload-enable": {"status": 204},
+    "tun-reload-forwarding": {"origin": true, "reply": true, "reply-from-target": true},
+    "tun-device-removed": true
+  },
+  "stacks": {
+    "gvisor": {
+      "tun-controller": {"enable": true, "device": "oxide-tun0", "stack": "gVisor", "auto-route": false, "auto-detect-interface": false, "dns-hijack": []},
+      "tun-udp-empty": {"origin": true, "reply": true, "reply-from-target": true}
+    },
+    "system": {
+      "tun-controller": {"enable": true, "device": "oxide-tun0", "stack": "System", "auto-route": false, "auto-detect-interface": false, "dns-hijack": []},
+      "tun-udp-empty": {"origin": false}
+    },
+    "mixed": {
+      "tun-controller": {"enable": true, "device": "oxide-tun0", "stack": "Mixed", "auto-route": false, "auto-detect-interface": false, "dns-hijack": []},
+      "tun-udp-empty": {"origin": true, "reply": true, "reply-from-target": true}
+    },
+    "mips": {
+      "tun-controller": {"enable": true, "device": "oxide-tun0", "stack": "Mips", "auto-route": false, "auto-detect-interface": false, "dns-hijack": []},
+      "tun-udp-empty": {"origin": true, "reply": true, "reply-from-target": true}
+    }
+  }
+}

@@ -3,6 +3,7 @@ mod controller;
 mod dns;
 mod inbound;
 mod outbound;
+mod process;
 mod ranges;
 mod rules;
 mod runtime;

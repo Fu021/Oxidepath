@@ -1,13 +1,26 @@
-use std::{collections::HashMap, io, sync::OnceLock, time::Duration};
+use std::{collections::HashMap, io, time::Duration};
 
-use reqwest::{
-    Client, StatusCode,
-    header::{ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH},
+use async_compression::tokio::bufread::GzipDecoder;
+use futures_util::TryStreamExt;
+use http_body_util::BodyExt;
+use hyper::{
+    StatusCode,
+    header::{
+        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, COOKIE, ETAG, HOST, HeaderMap,
+        HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, PROXY_AUTHORIZATION, RANGE, USER_AGENT,
+    },
 };
+use tokio::{io::AsyncReadExt, time};
+use tokio_util::io::StreamReader;
 use url::Url;
+
+use crate::runtime::Snapshot;
+
+mod http;
 
 pub struct RemoteProvider {
     url: Url,
+    proxy: String,
     headers: HeaderMap,
     limit: usize,
     etag_support: bool,
@@ -24,12 +37,13 @@ pub enum Download {
 impl RemoteProvider {
     pub fn new(
         url: &str,
+        proxy: String,
         headers: HashMap<String, Vec<String>>,
         limit: i64,
         etag_support: bool,
     ) -> io::Result<Self> {
         let url = Url::parse(url).map_err(io::Error::other)?;
-        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        if !is_http(&url) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected an HTTP or HTTPS provider URL",
@@ -51,6 +65,7 @@ impl RemoteProvider {
         };
         Ok(Self {
             url,
+            proxy,
             headers: parsed,
             limit,
             etag_support,
@@ -59,27 +74,84 @@ impl RemoteProvider {
 
     pub async fn download(
         &self,
+        snapshot: &Snapshot,
         etag: Option<HeaderValue>,
         observe_headers: impl AsyncFnOnce(&HeaderMap),
     ) -> io::Result<Download> {
-        static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-        let client = CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(20))
-                    .user_agent(concat!("oxidepath/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| io::Error::other(error.clone()))?;
-        let mut request = client.get(self.url.clone()).headers(self.headers.clone());
+        time::timeout(
+            Duration::from_secs(20),
+            self.fetch(Some(snapshot), etag, observe_headers),
+        )
+        .await?
+    }
+
+    pub(crate) async fn download_database(
+        &self,
+        snapshot: Option<&Snapshot>,
+    ) -> io::Result<Vec<u8>> {
+        let Download::Changed { contents, .. } = time::timeout(
+            Duration::from_secs(90),
+            self.fetch(snapshot, None, async |_| {}),
+        )
+        .await??
+        else {
+            return Err(io::Error::other("unexpected 304 database response"));
+        };
+        Ok(contents)
+    }
+
+    async fn fetch(
+        &self,
+        snapshot: Option<&Snapshot>,
+        etag: Option<HeaderValue>,
+        observe_headers: impl AsyncFnOnce(&HeaderMap),
+    ) -> io::Result<Download> {
+        let mut headers = self.headers.clone();
+        headers
+            .entry(USER_AGENT)
+            .or_insert(HeaderValue::from_static(concat!(
+                "oxidepath/",
+                env!("CARGO_PKG_VERSION")
+            )));
+        let gzip = !headers.contains_key(ACCEPT_ENCODING) && !headers.contains_key(RANGE);
+        if gzip {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        }
         let conditional = self.etag_support && etag.is_some();
         if conditional && let Some(etag) = etag {
-            request = request.header(IF_NONE_MATCH, etag);
+            headers.insert(IF_NONE_MATCH, etag);
         }
-        let mut response = request.send().await.map_err(request_error)?;
+        let mut url = self.url.clone();
+        let mut redirects = 0;
+        let (response, _connection) = loop {
+            let (response, connection) =
+                http::get(snapshot, &self.proxy, &url, headers.clone()).await?;
+            if !matches!(
+                response.status(),
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) || !response.headers().contains_key(LOCATION)
+            {
+                break (response, connection);
+            }
+            let location = response.headers()[LOCATION]
+                .to_str()
+                .map_err(io::Error::other)?;
+            let next = url.join(location).map_err(io::Error::other)?;
+            if redirects == 10 || !is_http(&next) {
+                return Err(io::Error::other("invalid provider redirect"));
+            }
+            if url.origin() != next.origin() {
+                for field in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, HOST] {
+                    headers.remove(field);
+                }
+            }
+            url = next;
+            redirects += 1;
+        };
         observe_headers(response.headers()).await;
         if response.status() == StatusCode::NOT_MODIFIED && conditional {
             return Ok(Download::NotModified);
@@ -91,18 +163,30 @@ impl RemoteProvider {
             .etag_support
             .then(|| response.headers().get(ETAG).cloned())
             .flatten();
+        let compressed = gzip
+            && response
+                .headers()
+                .get(CONTENT_ENCODING)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let stream = StreamReader::new(
+            response
+                .into_body()
+                .into_data_stream()
+                .map_err(io::Error::other),
+        );
+        let limit = self.limit as u64;
         let mut contents = Vec::new();
-        while contents.len() < self.limit {
-            let Some(chunk) = response.chunk().await.map_err(request_error)? else {
-                break;
-            };
-            let remaining = self.limit - contents.len();
-            contents.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if compressed {
+            let mut decoder = GzipDecoder::new(stream);
+            decoder.multiple_members(true);
+            decoder.take(limit).read_to_end(&mut contents).await?;
+        } else {
+            stream.take(limit).read_to_end(&mut contents).await?;
         }
         Ok(Download::Changed { contents, etag })
     }
 }
 
-fn request_error(error: reqwest::Error) -> io::Error {
-    io::Error::other(error.without_url())
+fn is_http(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.host().is_some()
 }

@@ -41,7 +41,7 @@ pub(crate) async fn relay(
             .await;
     }
     let download_buffer = match &origin {
-        Right(Right(Right(Right(Right(stream))))) => Some(stream.download_buffer),
+        Right(Right(Right(Right(Right(Left(stream)))))) => Some(stream.download_buffer),
         Right(Right(Right(Left(Left(_))))) => Some(VLESS_DOWNLOAD_BUFFER),
         _ => None,
     };

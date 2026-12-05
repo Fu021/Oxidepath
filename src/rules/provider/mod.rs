@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, RwLock as AsyncRwLock, Semaphore},
     time::{self, Instant},
 };
 
@@ -22,8 +22,13 @@ pub(crate) static DOWNLOAD_LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semapho
 mod mrs;
 pub(crate) mod remote;
 
-use crate::{dns::hosts::DomainSet, rules::Condition};
-use mrs::{IpRanges, MrsDomains};
+use crate::{
+    dns::hosts::DomainSet,
+    rules::{Condition, geodata::Geodata},
+    runtime::Snapshot,
+};
+pub(super) use mrs::IpRanges;
+use mrs::MrsDomains;
 use remote::{Download, RemoteProvider};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -51,7 +56,7 @@ impl Behavior {
         }
     }
 
-    fn compile(self, entries: &[String]) -> (Rules, usize) {
+    fn compile(self, entries: &[String], geodata: &Geodata) -> (Rules, usize) {
         match self {
             Self::Domain => {
                 let mut domains = DomainSet::default();
@@ -72,7 +77,7 @@ impl Behavior {
             Self::Classical => {
                 let conditions: Vec<_> = entries
                     .iter()
-                    .filter_map(|entry| Condition::parse_provider(entry).ok())
+                    .filter_map(|entry| Condition::parse_provider(entry, geodata).ok())
                     .collect();
                 let count = conditions.len();
                 (Rules::Classical(conditions), count)
@@ -99,7 +104,12 @@ impl Format {
         }
     }
 
-    fn compile(self, behavior: Behavior, contents: &[u8]) -> io::Result<(Rules, usize)> {
+    fn compile(
+        self,
+        behavior: Behavior,
+        contents: &[u8],
+        geodata: &Geodata,
+    ) -> io::Result<(Rules, usize)> {
         let text = || {
             str::from_utf8(contents)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -132,7 +142,7 @@ impl Format {
                 })?
             }
         };
-        Ok(behavior.compile(&entries))
+        Ok(behavior.compile(&entries, geodata))
     }
 }
 
@@ -223,14 +233,20 @@ struct State {
 
 pub struct RuleProvider {
     behavior: Behavior,
+    geodata: Geodata,
     source: Source,
     state: RwLock<State>,
     refresh: Mutex<()>,
 }
 
 impl RuleProvider {
-    pub fn parse(raw: RawProvider, directory: &Path, etag_support: bool) -> io::Result<Self> {
-        let (rules, count) = raw.behavior.compile(&raw.payload);
+    pub(crate) fn parse(
+        raw: RawProvider,
+        directory: &Path,
+        etag_support: bool,
+        geodata: Geodata,
+    ) -> io::Result<Self> {
+        let (rules, count) = raw.behavior.compile(&raw.payload, &geodata);
         let (source, updated_at) = match raw.vehicle {
             Vehicle::Inline => (Source::Inline(raw.payload), Some(SystemTime::now())),
             Vehicle::File => (
@@ -238,19 +254,18 @@ impl RuleProvider {
                 None,
             ),
             Vehicle::Http => {
-                if !matches!(raw.proxy.as_str(), "" | "DIRECT") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "HTTP rule providers support the DIRECT proxy",
-                    ));
-                }
                 let path = if raw.path.as_os_str().is_empty() {
                     PathBuf::from("rules").join(format!("{:x}", md5::compute(raw.url.as_bytes())))
                 } else {
                     raw.path
                 };
-                let remote =
-                    RemoteProvider::new(&raw.url, raw.header, raw.size_limit, etag_support)?;
+                let remote = RemoteProvider::new(
+                    &raw.url,
+                    raw.proxy,
+                    raw.header,
+                    raw.size_limit,
+                    etag_support,
+                )?;
                 (
                     Source::Http {
                         cache: Store::new(directory, &path, raw.format)?,
@@ -263,6 +278,7 @@ impl RuleProvider {
         };
         Ok(Self {
             behavior: raw.behavior,
+            geodata,
             source,
             state: RwLock::new(State {
                 rules: Arc::new(rules),
@@ -320,13 +336,13 @@ impl RuleProvider {
         view
     }
 
-    pub async fn initialize(&self) -> io::Result<()> {
+    pub async fn initialize(&self, snapshot: &Snapshot) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         let store = match &self.source {
             Source::Inline(_) => return Ok(()),
             Source::File(store) | Source::Http { cache: store, .. } => store,
         };
-        match store.read(self.behavior).await {
+        match store.read(self.behavior, &self.geodata).await {
             Ok((version, compiled)) => {
                 let updated_at = version.modified;
                 self.apply(compiled, updated_at, Some(version), None);
@@ -334,7 +350,7 @@ impl RuleProvider {
             }
             Err(error) => {
                 if let Source::Http { cache, remote, .. } = &self.source {
-                    return self.fetch(cache, remote).await;
+                    return self.fetch(cache, remote, snapshot).await;
                 }
                 let version = store.version().await.ok();
                 self.state.write().unwrap().observed_file = version;
@@ -343,7 +359,7 @@ impl RuleProvider {
         }
     }
 
-    pub async fn refresh(&self) -> io::Result<()> {
+    pub async fn refresh(&self, snapshot: &Snapshot) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         match &self.source {
             Source::Inline(_) => {
@@ -351,15 +367,16 @@ impl RuleProvider {
                 Ok(())
             }
             Source::File(store) => self.refresh_file(store).await,
-            Source::Http { cache, remote, .. } => self.fetch(cache, remote).await,
+            Source::Http { cache, remote, .. } => self.fetch(cache, remote, snapshot).await,
         }
     }
 
-    pub async fn watch(&self) {
+    pub async fn watch(&self, snapshot: &Snapshot, active: &AsyncRwLock<()>) {
         match &self.source {
             Source::Inline(_) => {}
             Source::File(store) => loop {
                 time::sleep(Duration::from_millis(250)).await;
+                let _active = active.read().await;
                 if let Ok(version) = store.version().await {
                     let _refresh = self.refresh.lock().await;
                     let changed =
@@ -374,13 +391,21 @@ impl RuleProvider {
                 remote,
                 interval,
             } if !interval.is_zero() => {
-                self.watch_remote(cache, remote, *interval).await;
+                self.watch_remote(cache, remote, *interval, snapshot, active)
+                    .await;
             }
             Source::Http { .. } => {}
         }
     }
 
-    async fn watch_remote(&self, cache: &Store, remote: &RemoteProvider, interval: Duration) {
+    async fn watch_remote(
+        &self,
+        cache: &Store,
+        remote: &RemoteProvider,
+        interval: Duration,
+        snapshot: &Snapshot,
+        active: &AsyncRwLock<()>,
+    ) {
         let first_retry = Instant::now() + interval;
         let mut retry_at = None;
         loop {
@@ -390,12 +415,13 @@ impl RuleProvider {
                 now + interval.saturating_sub(updated.elapsed().unwrap_or_default())
             });
             time::sleep_until(deadline.max(retry_at.unwrap_or(now))).await;
+            let _active = active.read().await;
             let _refresh = self.refresh.lock().await;
             if self.state.read().unwrap().updated_at != updated_at {
                 continue;
             }
             retry_at = self
-                .fetch(cache, remote)
+                .fetch(cache, remote, snapshot)
                 .await
                 .err()
                 .map(|_| Instant::now() + interval);
@@ -403,18 +429,23 @@ impl RuleProvider {
     }
 
     async fn refresh_file(&self, store: &Store) -> io::Result<()> {
-        let (version, compiled) = store.read(self.behavior).await?;
+        let (version, compiled) = store.read(self.behavior, &self.geodata).await?;
         self.apply(compiled, SystemTime::now(), Some(version), None);
         Ok(())
     }
 
-    async fn fetch(&self, cache: &Store, remote: &RemoteProvider) -> io::Result<()> {
+    async fn fetch(
+        &self,
+        cache: &Store,
+        remote: &RemoteProvider,
+        snapshot: &Snapshot,
+    ) -> io::Result<()> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
         let mut etag = self.state.read().unwrap().etag.clone();
         if etag.is_some() && !fs::try_exists(&cache.path).await? {
             etag = None;
         }
-        let (contents, etag) = match remote.download(etag, async |_| {}).await? {
+        let (contents, etag) = match remote.download(snapshot, etag, async |_| {}).await? {
             Download::Changed { contents, etag } => (contents, etag),
             Download::NotModified => {
                 cache.touch().await?;
@@ -422,7 +453,9 @@ impl RuleProvider {
                 return Ok(());
             }
         };
-        let compiled = cache.format.compile(self.behavior, &contents)?;
+        let compiled = cache
+            .format
+            .compile(self.behavior, &contents, &self.geodata)?;
         cache.write(&contents).await?;
         self.apply(compiled, SystemTime::now(), None, etag);
         Ok(())
@@ -489,9 +522,13 @@ impl Store {
         Ok((version, contents))
     }
 
-    async fn read(&self, behavior: Behavior) -> io::Result<(FileVersion, (Rules, usize))> {
+    async fn read(
+        &self,
+        behavior: Behavior,
+        geodata: &Geodata,
+    ) -> io::Result<(FileVersion, (Rules, usize))> {
         let (version, contents) = self.read_bytes().await?;
-        Ok((version, self.format.compile(behavior, &contents)?))
+        Ok((version, self.format.compile(behavior, &contents, geodata)?))
     }
 
     pub(crate) async fn write(&self, contents: &[u8]) -> io::Result<()> {

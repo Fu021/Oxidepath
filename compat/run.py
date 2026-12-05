@@ -18,16 +18,28 @@ from anytls_cases import exercise_anytls
 from anytls_ech_cases import exercise_anytls_ech
 from anytls_fingerprint_cases import exercise_anytls_fingerprints
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
+from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
-from dns_cases import dns_config, dns_query, dns_upstream, exercise_dns, exercise_fake_dns, upstream_config
+from dns_cases import (
+    dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
+    upstream_config,
+)
+from dns_fake_ip_rule_cases import exercise_fake_ip_lists, exercise_fake_ip_rules
+from dns_direct_cases import exercise_dns_direct
 from dns_fallback_cases import exercise_dns_fallback
 from dns_policy_cases import exercise_dns_policy
+from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
+from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import exercise_controller
 from connection_cases import exercise_connections
-from doh_cases import exercise_doh
-from dot_cases import exercise_dot
+from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
+from doq_cases import exercise_doq
+from dot_cases import exercise_dot, exercise_dot_sessions
 from fakeip_cache_cases import exercise_fakeip_and_cache
+from geodata_update_cases import exercise_geodata_updates
+from geoip_cases import exercise_geodata_reload, exercise_geoip
+from geosite_cases import exercise_geosite
 from grpc_pool_cases import exercise_grpc_config, exercise_grpc_pool
 from group_cases import exercise_groups, exercise_group_udp
 from health_cases import (
@@ -55,6 +67,7 @@ from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies
 from port_rule_cases import exercise_port_rules
+from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
 from trojan_cases import exercise_trojan
 from trojan_ech_cases import exercise_trojan_ech
@@ -67,7 +80,9 @@ from proxy_provider_cases import (
     exercise_proxy_provider_outbound_tls, exercise_proxy_provider_overrides, exercise_proxy_providers,
     exercise_proxy_provider_subscription_info,
 )
+from provider_route_cases import exercise_provider_routes
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
+from reject_drop_cases import exercise_reject_drop
 from reload_cases import exercise_reload
 from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
@@ -79,6 +94,8 @@ from shadowsocks_cases import exercise_shadowsocks
 from snell_cases import exercise_snell
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
+from system_hosts_cases import exercise_system_hosts
+from tunnel_cases import exercise_tunnels
 from udp_cases import exercise_udp
 from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
@@ -155,12 +172,14 @@ def binary_env(directory):
     return environment
 
 
-def check_config(binary, contents, stdin=False):
+def check_config(binary, contents, stdin=False, *, files=None):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         path = directory / "config.yaml"
         if not stdin:
             path.write_text(contents, encoding="utf-8")
+        for name, value in (files or {}).items():
+            (directory / name).write_bytes(value)
         result = subprocess.run(
             [binary, "-d", directory, "-t", "-f", "-" if stdin else path],
             input=contents if stdin else "",
@@ -396,6 +415,8 @@ def exercise_routing(binary):
         ("domain-suffix-boundary", "socks5", "routing.test", "DIRECT", ["DOMAIN-SUFFIX,ting.test,REJECT"]),
         ("domain-suffix-child", "socks5", "alias.test", "REJECT", ["DOMAIN-SUFFIX,test,REJECT"]),
         ("domain-keyword", "1.1", "routing.test", "REJECT", ["DOMAIN-KEYWORD,UTING,REJECT"]),
+        ("domain-regex", "socks5", "Routing.TEST", "REJECT", ["DOMAIN-REGEX,^routing[.][a-z]{{4,5}}$,REJECT"]),
+        ("domain-wildcard", "socks5", "deep.outer.edge.test", "REJECT", ["DOMAIN-WILDCARD,?eep.*.edge.test,REJECT"]),
         ("domain-ip-literal", "socks5", LOOPBACK, "DIRECT", ["DOMAIN,127.0.0.1,REJECT"]),
         ("cidr-literal", "1.1", LOOPBACK, "REJECT", ["IP-CIDR,127.0.0.9/24,REJECT,no-resolve"]),
         ("cidr-v4-mapped", "socks5", "::ffff:127.0.0.1", "REJECT", ["IP-CIDR,127.0.0.0/8,REJECT"]),
@@ -514,7 +535,7 @@ def exercise_redir_host(binary):
     return results
 
 
-def exercise(binary, mrs, reference, xhttp_h3_fixture):
+def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -544,17 +565,63 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results.update(exercise_routing(binary))
     results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
     results.update(exercise_pass_policies(binary, running_service, socks_address))
+    results.update(exercise_reject_drop(
+        binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
+    ))
+    results.update(exercise_process_rules(
+        binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
+    ))
     with dns_upstream() as upstream:
         results.update(exercise_dns(binary, upstream, running_service, check_config))
+        results.update(exercise_dns_rcode(binary, upstream, running_service, check_config))
+    results.update(exercise_system_hosts(
+        binary, doq_fixture, running_service, echo_origin, probe, wait_for_forwarding, REPLY
+    ))
     results.update(exercise_dot(binary, running_service, check_config))
+    results.update(exercise_dot_sessions(binary, running_service))
     results.update(exercise_doh(binary, running_service, check_config))
+    results.update(exercise_doh_tls(
+        binary, doh_h2_fixture, running_service, echo_origin, wait_for_forwarding
+    ))
+    results.update(exercise_doh_h3(
+        binary, xhttp_h3_fixture, running_service, echo_origin, wait_for_forwarding
+    ))
+    results.update(exercise_doq(
+        binary, doq_fixture, running_service, check_config, echo_origin, wait_for_forwarding
+    ))
     results.update(exercise_dns_policy(binary, running_service, check_config))
     results.update(exercise_dns_rule_sets(binary, mrs, running_service, check_config))
     results.update(exercise_dns_fallback(binary, running_service, check_config, routing_probe))
     results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
     results.update(exercise_dns_routing(binary))
+    results.update(exercise_dns_direct(
+        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
+        socks_address, REPLY,
+    ))
+    results.update(exercise_dns_upstream_routes(
+        binary, reference, doh_h2_fixture, running_service, check_config
+    ))
+    results.update(exercise_dns_quic_routes(
+        binary, reference, doq_fixture, xhttp_h3_fixture, running_service
+    ))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
+    results.update(exercise_fake_ip_rules(binary, running_service, check_config))
+    results.update(exercise_fake_ip_lists(binary, mrs, running_service, check_config))
+    results.update(exercise_geosite(
+        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+    ))
+    results.update(exercise_geoip(
+        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+    ))
+    results.update(exercise_geodata_reload(binary, running_service, echo_origin, probe, wait_for_forwarding))
+    results.update(exercise_asn(
+        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
+        socks_request, socks_address,
+    ))
+    results.update(exercise_geodata_updates(
+        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+    ))
     results.update(exercise_fake_ip_routing(binary))
     results.update(exercise_fakeip_and_cache(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
@@ -566,6 +633,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
     results.update(exercise_inbound(binary, running_service, socks_address))
     results.update(exercise_socks4(binary, running_service))
     results.update(exercise_named_listeners(binary, running_service, check_config, socks_address))
+    results.update(exercise_tunnels(binary, running_service, check_config))
     results.update(exercise_named_listener_tls(binary, running_service, socks_address))
     results.update(exercise_http_inbound(binary, running_service))
     results.update(exercise_http_inbound_outbound(binary, running_service))
@@ -741,6 +809,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture):
         binary, xhttp_h3_fixture, running_service, check_config,
     ))
     results.update(exercise_proxy_provider_subscription_info(binary, running_service))
+    results.update(exercise_provider_routes(binary, running_service, check_config))
     return results
 
 
@@ -772,17 +841,30 @@ def main():
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--xhttp-h3-fixture", type=Path)
+    parser.add_argument("--doq-fixture", type=Path)
+    parser.add_argument("--doh-h2-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     args = parser.parse_args()
     fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
     if not fixture.is_file():
         parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")
     fixture = fixture.resolve()
+    doq_fixture = args.doq_fixture or ROOT.parent / "target/debug/examples/doq_fixture"
+    if not doq_fixture.is_file():
+        parser.error("build the doq_fixture example or pass --doq-fixture")
+    doq_fixture = doq_fixture.resolve()
+    doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
+    if not doh_h2_fixture.is_file():
+        parser.error("build the doh_h2_fixture example or pass --doh-h2-fixture")
+    doh_h2_fixture = doh_h2_fixture.resolve()
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         mrs = mrs_fixtures(reference, Path(directory))
-        observed = exercise(reference, mrs, reference, fixture)
-        compare(observed, exercise(reference, mrs, reference, fixture), "reference repeat")
+        observed = exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture)
+        compare(
+            observed, exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture),
+            "reference repeat",
+        )
         if args.observe:
             print(json.dumps(observed, ensure_ascii=False, indent=2))
         else:
@@ -790,7 +872,10 @@ def main():
             compare(golden, observed, "reference")
         if args.candidate:
             candidate = args.candidate.resolve()
-            compare(observed, exercise(candidate, mrs, reference, fixture), "candidate")
+            compare(
+                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture),
+                "candidate",
+            )
             print(f"Candidate matches reference on {len(observed)} scenarios.")
             verify_http_interop(candidate, reference)
             verify_http_interop(reference, candidate)

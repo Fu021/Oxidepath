@@ -7,24 +7,26 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use futures_util::future::join_all;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::net::lookup_host;
 
 use crate::{
     dns::{
-        DnsConfig, RawDnsConfig, Resolver,
+        DnsConfig, Lookup, RawDnsConfig, Resolver,
         hosts::{Hosts, RawHost},
     },
     inbound::{
         Binding, Protocol,
         access::{Access, Lan},
         named::{NamedListener, RawListener},
+        tunnel::{RawTunnel, Tunnel},
     },
     outbound::{GroupOptions, Outbounds, RawOutbound, RawProvider as RawProxyProvider},
+    process::FindMode,
     rules::{
-        RuleTable,
+        RuleSources, RuleTable,
+        geodata::{Geodata, Urls},
         provider::{RawProvider, RuleProvider},
     },
 };
@@ -55,7 +57,13 @@ struct RawConfig {
     port: u16,
     socks_port: u16,
     mixed_port: u16,
+    redir_port: i64,
+    tproxy_port: i64,
     listeners: Vec<RawListener>,
+    tunnels: Vec<RawTunnel>,
+    #[cfg(target_os = "linux")]
+    tun: crate::inbound::tun::RawTun,
+    find_process_mode: FindMode,
     allow_lan: bool,
     bind_address: Option<String>,
     lan_allowed_ips: Option<Vec<IpNet>>,
@@ -71,6 +79,10 @@ struct RawConfig {
     proxy_providers: HashMap<String, RawProxyProvider>,
     profile: RawProfile,
     rule_providers: HashMap<String, RawProvider>,
+    geodata_mode: Option<bool>,
+    geox_url: Urls,
+    geo_auto_update: bool,
+    geo_update_interval: Option<i64>,
     etag_support: Option<bool>,
     hosts: HashMap<String, RawHost>,
     dns: RawDnsConfig,
@@ -89,11 +101,18 @@ struct RawProfile {
 pub struct Config {
     pub listeners: Vec<(SocketAddr, Protocol)>,
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
+    pub(crate) tunnels: Vec<Tunnel>,
+    #[cfg(target_os = "linux")]
+    pub(crate) tun: Option<crate::inbound::tun::Config>,
+    pub(crate) find_process_mode: FindMode,
     pub inbound: Access,
-    pub hosts: Hosts,
+    pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
     pub controller: Option<SocketAddr>,
     pub secret: String,
+    pub(crate) geodata: Geodata,
+    pub(crate) geo_auto_update: bool,
+    pub(crate) geo_update_interval: i64,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
     pub sub_rules: HashMap<String, RuleTable>,
@@ -119,6 +138,14 @@ pub struct SettingsPatch {
 
 impl Config {
     pub fn parse(input: &str, directory: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::parse_with_geodata(input, directory, Geodata::new(directory))
+    }
+
+    pub(crate) fn parse_with_geodata(
+        input: &str,
+        directory: &Path,
+        geodata: Geodata,
+    ) -> Result<Self, Box<dyn Error>> {
         let raw: RawConfig = serde_saphyr::from_str(input)?;
         let lan = Lan {
             enabled: raw.allow_lan,
@@ -133,18 +160,28 @@ impl Config {
             (raw.port, Protocol::HttpConnect),
             (raw.socks_port, Protocol::Socks5),
             (raw.mixed_port, Protocol::Mixed),
+            (
+                u16::try_from(raw.redir_port).unwrap_or_default(),
+                Protocol::Redir,
+            ),
+            (
+                u16::try_from(raw.tproxy_port).unwrap_or_default(),
+                Protocol::Tproxy,
+            ),
         ]
         .into_iter()
         .filter(|(port, _)| *port != 0)
         .map(|(port, protocol)| (SocketAddr::new(address, port), protocol))
         .collect();
         let etag_support = raw.etag_support.unwrap_or(true);
+        let geodata = geodata.configure(raw.geodata_mode, raw.geox_url);
         let rule_providers = raw
             .rule_providers
             .into_iter()
             .map(|(name, provider)| {
-                let provider = RuleProvider::parse(provider, directory, etag_support)
-                    .map_err(|error| format!("rule provider {name:?}: {error}"))?;
+                let provider =
+                    RuleProvider::parse(provider, directory, etag_support, geodata.clone())
+                        .map_err(|error| format!("rule provider {name:?}: {error}"))?;
                 Ok::<_, String>((name, provider))
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
@@ -156,8 +193,12 @@ impl Config {
             raw.profile.store_selected.unwrap_or(true),
             etag_support,
         )?;
+        let sources = RuleSources {
+            providers: &rule_providers,
+            geodata: &geodata,
+        };
         let (rules, sub_rules) =
-            RuleTable::parse_tables(&raw.rules, raw.sub_rules, &rule_providers, &outbounds)?;
+            RuleTable::parse_tables(&raw.rules, raw.sub_rules, sources, &outbounds)?;
         let ipv6 = raw.ipv6.unwrap_or(true);
         let controller = if raw.external_controller.is_empty() {
             None
@@ -168,19 +209,45 @@ impl Config {
             }
             Some(address)
         };
+        let hosts = Arc::new(Hosts::parse(raw.hosts, raw.dns.use_system_hosts())?);
+        let named_listeners = NamedListener::parse_all(raw.listeners, directory)?;
+        let mut tunnels = Vec::new();
+        for tunnel in raw.tunnels {
+            let (proxy, forwards) = tunnel.parse()?;
+            if !proxy.is_empty() && !outbounds.contains(&proxy) {
+                return Err(format!("tunnel proxy {proxy} not found").into());
+            }
+            tunnels.extend(forwards);
+        }
+        let mut named_tunnels = named_listeners
+            .values()
+            .flat_map(|listener| listener.tunnels.iter().cloned())
+            .collect::<Vec<_>>();
+        named_tunnels.sort_by(|left, right| left.name.cmp(&right.name));
+        tunnels.extend(named_tunnels);
+        #[cfg(target_os = "linux")]
+        let tun = raw.tun.parse(&raw.dns, ipv6)?;
         Ok(Self {
             listeners,
-            named_listeners: NamedListener::parse_all(raw.listeners, directory)?,
+            named_listeners,
+            tunnels,
+            #[cfg(target_os = "linux")]
+            tun,
+            find_process_mode: raw.find_process_mode,
             inbound,
-            hosts: Hosts::parse(raw.hosts)?,
+            hosts: Arc::clone(&hosts),
             dns: raw.dns.parse(
                 ipv6,
-                &rule_providers,
+                sources,
                 directory,
                 raw.profile.store_fake_ip.unwrap_or(false),
+                hosts,
             )?,
             controller,
             secret: raw.secret,
+            geodata,
+            geo_auto_update: raw.geo_auto_update,
+            geo_update_interval: raw.geo_update_interval.unwrap_or(24),
             rule_providers,
             rules,
             sub_rules,
@@ -231,37 +298,6 @@ impl Config {
         }
     }
 
-    pub async fn initialize_rule_providers(&self) {
-        join_all(
-            self.rule_providers
-                .iter()
-                .map(|(name, provider)| async move {
-                    if let Err(error) = provider.initialize().await
-                        && self.log_level() >= LogLevel::Warning
-                    {
-                        eprintln!("oxidepath: rule provider {name:?}: {error}");
-                    }
-                }),
-        )
-        .await;
-    }
-
-    pub async fn initialize_proxy_providers(&self) {
-        join_all(
-            self.outbounds
-                .providers
-                .values()
-                .map(|provider| async move {
-                    if let Err(error) = provider.initialize().await
-                        && self.log_level() >= LogLevel::Warning
-                    {
-                        eprintln!("oxidepath: proxy provider {:?}: {error}", provider.name);
-                    }
-                }),
-        )
-        .await;
-    }
-
     pub fn patch(&self, patch: SettingsPatch) {
         let mut settings = self.settings.write().unwrap();
         if let Some(mode) = patch.mode {
@@ -281,7 +317,18 @@ impl Config {
         port: u16,
         resolver: Option<&Resolver>,
     ) -> io::Result<Vec<SocketAddr>> {
-        self.lookup_addresses(host, port, resolver, false).await
+        self.lookup_addresses(host, port, resolver, Lookup::Default)
+            .await
+    }
+
+    pub async fn lookup_direct(
+        &self,
+        host: &str,
+        port: u16,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        self.lookup_addresses(host, port, resolver, Lookup::Direct)
+            .await
     }
 
     pub async fn lookup_proxy(
@@ -290,7 +337,8 @@ impl Config {
         port: u16,
         resolver: Option<&Resolver>,
     ) -> io::Result<Vec<SocketAddr>> {
-        self.lookup_addresses(host, port, resolver, true).await
+        self.lookup_addresses(host, port, resolver, Lookup::Proxy)
+            .await
     }
 
     async fn lookup_addresses(
@@ -298,16 +346,14 @@ impl Config {
         host: &str,
         port: u16,
         resolver: Option<&Resolver>,
-        proxy: bool,
+        lookup: Lookup,
     ) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
         }
         let ipv6 = self.settings().ipv6;
-        if let Some((dns, resolver)) = self.dns.as_ref().zip(resolver) {
-            let addresses = resolver
-                .lookup(host, dns, &self.rule_providers, ipv6, proxy)
-                .await;
+        if let Some(resolver) = resolver {
+            let addresses = resolver.lookup(host, ipv6, lookup).await;
             return Ok(addresses
                 .into_iter()
                 .map(|address| SocketAddr::new(address, port))

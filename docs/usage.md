@@ -40,6 +40,8 @@ oxidepath -f config.yaml
 
 客户端可使用 `http://127.0.0.1:7890` 转发 HTTP 请求或建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
+`REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
+
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。
 
 ## 入站认证与局域网监听
@@ -82,6 +84,73 @@ rules:
 省略 `users` 时，命名监听器继承全局 TCP 凭据、来源限制和免认证网段。设置 `users` 后使用该监听器自己的 TCP 接入设置，条目包含 `username` 和 `password`，空列表允许匿名访问。通过 `PUT /configs` 即可重载命名监听器。
 
 `http`、`socks` 和 `mixed` 监听器可同时配置 `certificate` 和 `private-key`，使 TCP 客户端通过 TLS 接入。`client-auth-type` 和 `client-auth-cert` 的用法与下文的 VLESS 监听器相同。SOCKS5 的 UDP ASSOCIATE 通过 TLS 控制连接协商，UDP 数据报仍按标准 SOCKS5 格式直接发送到监听端口。
+
+## Linux 透明代理
+
+开发版可接收防火墙重定向的流量。`redir-port` 接收 REDIRECT 转发的 TCP，`tproxy-port` 接收 TPROXY 转发的 TCP 和 UDP：
+
+```yaml
+redir-port: 7892
+tproxy-port: 7893
+rules:
+  - MATCH,DIRECT
+```
+
+命名监听器可使用 `type: redir` 或 `type: tproxy`，并可设置 `proxy`、`rule` 和 `IN-NAME`。透明流量的目标地址由内核提供，也支持 fake-IP 域名还原。创建 TPROXY 监听套接字需要相应的网络权限，例如 `CAP_NET_ADMIN`。配置监听端口不会自动创建防火墙或策略路由；需要按网络拓扑配置 REDIRECT 或 TPROXY、标记和路由，并排除代理自身的出站流量以免形成环路。
+
+当前差分覆盖 Linux IPv4，IPv6 和长期运行边界尚待验证。同一 UDP 客户端在一个会话中先后访问真实地址及映射到该地址的 fake IP 时，回包源地址可能无法还原；固定版 mihomo 在相同用例中也有此行为。
+
+## Linux TUN
+
+开发版可创建 TUN 接口并转发经系统路由送入接口的 TCP 和 UDP。运行环境需要可访问 `/dev/net/tun`，进程需要在对应网络命名空间中拥有 `CAP_NET_ADMIN`。启用时必须显式关闭自动路由和出口接口探测，并配置空的 DNS 劫持列表。
+
+```yaml
+tun:
+  enable: true
+  device: oxidepath0
+  stack: gvisor
+  auto-route: false
+  auto-detect-interface: false
+  dns-hijack: []
+rules:
+  - MATCH,DIRECT
+```
+
+启动后用 `ip link show dev oxidepath0` 确认接口已创建，再把所需的目的网段手动路由到该接口。例如，当客户端配置为使用 Oxidepath 的 fake-IP DNS 且使用默认地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。若捕获的范围包含真实目标地址，请用策略路由排除 Oxidepath 自身的出站连接，避免环路。客户端需要单独配置 DNS。
+
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。当前差分验证了 IPv4 TCP/UDP、fake-IP 还原和配置重载。IPv6 转发和长期运行尚待验证。
+
+## 配置端口转发
+
+端口转发把本机端口收到的 TCP 连接或 UDP 数据报转发到固定目标，适合让不支持代理的程序经规则或指定节点访问某个服务。顶层 `tunnels` 支持两种写法：
+
+```yaml
+tunnels:
+  # 网络,监听地址,目标[,出站]
+  - tcp/udp,127.0.0.1:6553,8.8.8.8:53,Proxy
+  - network: [tcp]
+    address: 127.0.0.1:7022
+    target: example.com:22
+rules:
+  - IN-PORT,7022,DIRECT
+  - MATCH,REJECT
+```
+
+字符串写法的网络只能是 `tcp`、`udp` 或 `tcp/udp`，监听地址和目标都需带端口，第四项可选。写了出站时直接使用该出站或代理组，不经过规则；未写时按当前模式和规则选路，可用 `IN-PORT` 匹配监听端口。出站名称必须存在，否则配置无效。目标可以是 IP 或域名，域名使用配置的 hosts 和 DNS。
+
+命名监听器也可使用 `type: tunnel`，此时必须写 `network` 和 `target`，并可配合 `proxy`、`rule` 和 `IN-NAME`：
+
+```yaml
+listeners:
+  - name: ssh-forward
+    type: tunnel
+    listen: 127.0.0.1
+    port: 7022
+    network: [tcp]
+    target: example.com:22
+```
+
+转发不检查局域网来源限制和入站认证，监听地址请按需写成回环地址。UDP 按客户端地址建立会话，回包从监听端口发回，空数据报也会转发。通过 `PUT /configs` 重载时，未变化的转发保持运行，删除或修改的转发关闭监听端口，已建立的 TCP 连接不受影响。某个转发无法监听或目标无效时只记录错误，不影响其他入站。
 
 ## 配置 VLESS 入站
 
@@ -455,7 +524,7 @@ rules:
   - MATCH,Egress
 ```
 
-`nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http`，提供 `url` 和 `proxy: DIRECT`，可从 HTTP(S) 地址直连下载 YAML。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
+`nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载 YAML。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
 订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 
@@ -519,7 +588,52 @@ rules:
 
 用 `format: mrs` 从本地文件或 HTTP(S) URL 加载二进制 `domain` 或 `ipcidr` 规则集。Oxidepath 读取 mihomo 生成的 MRS v1 文件，每个文件的解压上限是 128 MiB。刷新失败时保留活动规则和上一次有效下载。
 
-远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。当前规则集下载走直连。
+远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+
+## GeoSite、GeoIP 和 ASN 规则
+
+`GEOSITE` 可用于路由和 `classical` 规则集，数据来自 `-d` 指定配置目录下的 `GeoSite.dat`。文件缺失或损坏时会自动下载，详见[下载与更新](#地理数据库下载与更新)。
+
+```yaml
+rules:
+  - 'GEOSITE,geolocation-!cn,Proxy'
+  - 'GEOSITE,cn,DIRECT'
+  - MATCH,DIRECT
+```
+
+示例中的 `Proxy` 需要替换为配置中的出站或代理组。分组名称和属性不区分大小写。`分组@属性一@属性二` 选择同时带有两个属性的记录，`!分组` 匹配不属于该组的域名。用 `geosite:分组` 可在 DNS 策略和 fake-IP 名单中引用同一数据。
+
+`GEOIP` 匹配目标 IP，`SRC-GEOIP` 匹配来源 IP。两者也可写入 `classical` 规则集。`GEOIP` 可用 `no-resolve` 跳过规则匹配触发的域名解析，或用 `src` 改查来源 IP。`LAN` 匹配私有、未指定、回环、组播和链路本地地址，可直接使用。
+
+GeoIP 默认从配置目录读取 `geoip.metadb`，也识别 `Country.mmdb` 和 `geoip.db`。设置 `geodata-mode: true` 后读取 `GeoIP.dat`，此时 `!CN` 等取反条件可匹配不属于对应分组的地址。数据库缺失时按当前模式下载对应文件。
+
+`IP-ASN` 和 `SRC-IP-ASN` 分别匹配目标与来源 IP 的自治系统编号，编号写纯数字，例如 `IP-ASN,64513,DIRECT`。它们也支持 `classical` 规则集、`src` 和 `no-resolve`。数据来自配置目录下的 `ASN.mmdb`，支持 GeoLite2-ASN、DBIP ASN 兼容库和 ipinfo ASN 库。
+
+```yaml
+geodata-mode: true
+rules:
+  - GEOIP,LAN,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,Proxy
+```
+
+### 地理数据库下载与更新
+
+首次使用 GeoSite、GeoIP 或 ASN 规则时，若配置目录中缺少数据库或文件无法解析，启动和 `-t` 检查会直连下载并保存。`geox-url` 可替换下载地址，未写的项沿用 MetaCubeX `meta-rules-dat` 的默认地址：
+
+```yaml
+geox-url:
+  geosite: https://example.com/geosite.dat
+  geoip: https://example.com/geoip.dat
+  mmdb: https://example.com/geoip.metadb
+  asn: https://example.com/GeoLite2-ASN.mmdb
+geo-auto-update: true
+geo-update-interval: 24
+```
+
+控制器的 `POST /configs/geo` 只更新已被规则引用的数据库；GeoIP 按 `geodata-mode` 选择 `.dat` 或 MMDB。下载按当前模式和规则选路，内容与本地文件相同时不改写。新文件校验通过后替换，新连接立即使用新数据。下载失败、校验失败或已有更新进行时返回 500，并保留原文件。
+
+`geo-auto-update: true` 在进程启动时开始定时更新，间隔为 `geo-update-interval` 小时，默认 24。数据库修改时间早于一个间隔时会立即更新一次。间隔不大于 0 时不启用定时更新。配置重载会更新下载地址，但不重新开启或关闭定时任务。直接替换磁盘上的文件仍需重启进程。
 
 ## 组合路由条件
 
@@ -536,6 +650,26 @@ sub-rules:
 
 `PASS` 继续外层规则匹配。`SUB-RULE` 调用的子表命中 `PASS-RULE` 时，在当前子表继续匹配。顶层规则或监听器用 `rule` 直接选中的表命中 `PASS-RULE` 时，结束转发。`select` 组按当前选中的最终策略执行这些行为。
 
+## 按进程和用户选路
+
+在 Linux 上，可按发起连接的本机进程或用户选择出站，适用于 HTTP、SOCKS 和 mixed 等入站收到的本机连接：
+
+```yaml
+find-process-mode: strict
+rules:
+  - PROCESS-NAME,curl,DIRECT
+  - PROCESS-PATH-WILDCARD,/opt/browser/*,Proxy
+  - PROCESS-NAME-REGEX,^steam,DIRECT
+  - UID,1000-1999,Proxy
+  - MATCH,DIRECT
+```
+
+`PROCESS-NAME` 匹配可执行文件名，`PROCESS-PATH` 匹配完整路径，两者都不区分大小写。加上 `-WILDCARD` 后缀时可用 `*` 和 `?` 通配，加上 `-REGEX` 后缀时按不区分大小写的正则匹配。`UID` 接受单个用户 ID、`起-止` 范围，以及用 `/` 分隔的多个值，UID 为 0 的进程不会命中。这些条件也可用于逻辑规则和 `classical` 规则集。
+
+`find-process-mode` 默认为 `strict`，规则模式下匹配到进程或 UID 条件时才查找进程。设为 `always` 时每个连接都查找，包括直连和全局模式，便于在控制器的连接列表中查看进程。设为 `off` 时不查找，进程条件按空名称匹配。查找结果显示在连接元数据的 `process`、`processPath` 和 `uid` 中。指定了 `proxy` 的监听器或端口转发不经过规则，也不查找进程。
+
+查找依赖内核的 socket 诊断接口和 `/proc`，只能识别同一用户或 Oxidepath 有权读取的进程。远程客户端的连接无法对应到本机进程。
+
 ## 启用 DNS
 
 ```yaml
@@ -546,17 +680,48 @@ dns:
   nameserver: ['udp://192.0.2.53:53']
 ```
 
-将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist` 或 `whitelist` 模式的域名过滤；配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。
+将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist`、`whitelist` 或 `rule` 模式的域名过滤。配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。
 
-DoT 上游使用 `tls://`，默认端口为 `853`。DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。固定版也接受使用相同 DNS 报文格式的 `http://` 上游。DoT 和 HTTPS 均使用系统信任根并校验证书中的 IP 或域名。
+在 `dns` 中启用规则模式后，`fake-ip-filter` 按顺序执行，首条命中的 `real-ip` 查询上游，`fake-ip` 分配虚假地址。没有命中时默认分配虚假地址。
 
-域名上游通过 `dns.default-nameserver` 解析。该字段接受以 IP 为地址的 UDP、TCP、DoT 或 HTTP(S) 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
+```yaml
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN,login.example.com,fake-ip
+    - DOMAIN-SUFFIX,example.com,real-ip
+    - MATCH,fake-ip
+```
+
+规则模式支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`RULE-SET` 和 `MATCH`。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
+
+`blacklist` 和 `whitelist` 支持域名模式、`rule-set:名称一,名称二` 及 `geosite:分组一,分组二`。`blacklist` 中的匹配项使用真实地址，`whitelist` 中的匹配项使用 fake-IP。规则集名称区分大小写。
+
+启用 DNS 且省略 `nameserver` 时，默认使用 `https://doh.pub/dns-query` 和 `tls://223.5.5.5:853`；显式设置空列表会被拒绝。
+
+启用 DNS 时默认读取 `/etc/hosts`，配置中的 `hosts` 优先。设置 `dns.use-system-hosts: false` 可关闭系统 hosts；设置 `dns.use-hosts: false` 可让 DNS 查询跳过两类 hosts。系统文件在内存中缓存五秒后重新读取。
+
+DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853`，两者均支持连接复用与断线重连。DoT 可附加 `#disable-reuse=true` 关闭复用。DoQ 使用 TLS 1.3、`doq` ALPN 和 RFC 9250 报文格式。
+
+DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游。附加 `#h3=true` 可强制使用 HTTP/3，并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。多个 URL 片段选项用 `&` 拼接。
+
+`nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
+
+域名上游通过 `dns.default-nameserver` 解析。该字段接受以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
+
+在 DNS 上游地址后加 `#代理名` 或 `#代理组名`，例如 `'https://dns.example/dns-query#DNS出口'`，即可把上游连接交给对应出站。带空格的名称可写成 `#DNS%20Relay`。普通 UDP DNS、DoQ 和 HTTP/3 DoH 可经启用 UDP 的 AnyTLS、SOCKS5、Shadowsocks、Trojan、VLESS、VMess、Snell、Hysteria2 或 TUIC 出站转发；HTTP 出站不能转发 UDP。
+
+`#RULES` 按当前模式和规则选择连接 DNS 上游的出站。此时匹配的是上游服务器的地址和端口，域名上游先用引导 DNS 解析。`dns.respect-rules: true` 会把 `nameserver`、`fallback` 和 `nameserver-policy` 中未指定路由的地址按 `#RULES` 处理。启用它时需配置非空 `proxy-server-nameserver` 供代理节点解析。显式 `#DIRECT` 可覆盖这项默认行为。
+
+DoT 和 HTTP/1.1、HTTP/2 DoH 通过代理、代理组或 `#RULES` 选路时，每次查询重新建立上游连接。DoQ 和 HTTP/3 DoH 经代理时复用 QUIC 连接。Linux 上普通 UDP/TCP DNS、DoT、DoH 和 DoQ 的路由片段也可指定网卡名，回环目标会跳过绑定。`default-nameserver` 仅接受直连。
+
+`dns.direct-nameserver` 为 `DIRECT` 和 `COMPATIBLE` 出站配置独立的目标域名上游，适用于 TCP 和 UDP。省略或设为空列表时沿用普通 DNS。可填写 `system` 使用 Linux `/etc/resolv.conf` 中的服务器。设置 `direct-nameserver-follow-policy: true` 后，匹配 `nameserver-policy` 的域名优先使用该策略。直连解析使用独立缓存，控制器清理 DNS 缓存时也会清理它。
 
 在 `dns.nameserver-policy` 中可为指定域名选择上游，值可以是单个地址或地址列表。`*.example.com` 匹配一层子域名，`+.example.com` 匹配 `example.com` 及其各层子域名。多个域名可用逗号连接，逗号两侧省略空格。
 
 使用 `rule-set:名称` 引用已配置的域名规则集或 classical 规则集中的域名条件，也可用 `rule-set:名称一,名称二` 引用多个规则集。以域名开头的列表也可以混写，例如 `example.com,rule-set:Internal`。文件和远程规则集刷新后，未缓存的查询使用更新后的内容。
 
-策略按配置顺序分组查找。连续的域名映射构成一组，组内优先使用更具体的匹配，重复写入的匹配项采用后写的值。每个规则集单独成组。匹配到空地址列表时继续查找下一组，所有组都未提供上游时使用 `dns.nameserver`。
+使用 `geosite:分组一,分组二` 可匹配配置目录中的 GeoSite 数据。策略按配置顺序分组查找。连续的域名映射构成一组，组内优先使用更具体的匹配，重复写入的匹配项采用后写的值。每个规则集和 GeoSite 分组单独成组。匹配到空地址列表时继续查找下一组，所有组都未提供上游时使用 `dns.nameserver`。
 
 ```yaml
 rule-providers:
@@ -574,9 +739,11 @@ dns:
     'rule-set:Internal': 'udp://192.0.2.56:53'
 ```
 
-`dns.fallback` 可配置回退上游。当 `nameserver-policy` 提供了上游时，优先使用该策略。对 IN 类的 A、AAAA 和 CNAME 查询，命中 `fallback-filter.domain` 的域名直接查询回退上游。其他域名先判断主上游响应。如果主上游失败、响应没有 IP，或任一 IP 落入 `fallback-filter.ipcidr`，就采用回退结果。
+`dns.fallback` 可配置回退上游。当 `nameserver-policy` 提供了上游时，优先使用该策略。对 IN 类的 A、AAAA 和 CNAME 查询，命中 `fallback-filter.domain` 或 `fallback-filter.geosite` 的域名直接查询回退上游。后者接受 GeoSite 分组名列表。其他域名先判断主上游响应。如果主上游失败、响应没有 IP，或任一 IP 落入 `fallback-filter.ipcidr`，就采用回退结果。
 
-回退默认与主上游并发查询，主上游响应可用时立即返回。设置 `fallback-lazy-query: true` 可等到主上游结果需要回退时再发起查询。启用回退时须设置 `fallback-filter.geoip: false`，GeoIP 和 GeoSite 过滤待实现。
+配置回退时，`fallback-filter.geoip` 默认开启，`geoip-code` 默认为 `CN`。主上游任一返回地址不属于指定地区时采用回退响应。GeoIP 检查放行 `LAN` 范围的地址，`ipcidr` 仍可单独过滤这些地址。仅使用域名或 CIDR 过滤时，可显式设置 `geoip: false`。
+
+回退默认与主上游并发查询，主上游响应可用时立即返回。设置 `fallback-lazy-query: true` 可等到主上游结果需要回退时再发起查询。
 
 ```yaml
 dns:

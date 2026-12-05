@@ -32,6 +32,7 @@ use tokio_rustls::{
             CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime, pem::PemObject,
         },
         server::ParsedCertificate,
+        version::TLS13,
     },
 };
 use tokio_util::either::Either;
@@ -53,14 +54,19 @@ static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     roots
 });
 
-static ORIGIN_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+static ORIGIN_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| origin_connector(Vec::new()));
+static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
+    LazyLock::new(|| origin_connector(vec![b"h2".to_vec(), b"http/1.1".to_vec()]));
+
+fn origin_connector(alpn: Vec<Vec<u8>>) -> TlsConnector {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .expect("TLS provider supports the default versions")
         .with_root_certificates(Arc::new(NATIVE_ROOTS.clone()))
         .with_no_client_auth();
+    config.alpn_protocols = alpn;
     TlsConnector::from(Arc::new(config))
-});
+}
 
 pub(crate) async fn connect_origin<Stream>(
     stream: Stream,
@@ -72,6 +78,69 @@ where
     ORIGIN_CONNECTOR.connect(parse_name(name)?, stream).await
 }
 
+pub(crate) async fn connect_http_origin<Stream>(
+    stream: Stream,
+    name: &str,
+) -> io::Result<TlsStream<Stream>>
+where
+    Stream: AsyncRead + AsyncWrite + Unpin,
+{
+    HTTP_ORIGIN_CONNECTOR
+        .connect(parse_name(name)?, stream)
+        .await
+}
+
+pub(crate) fn quic_dns_config(
+    alpn: &str,
+    skip_cert_verify: bool,
+    name_cert_verify: &str,
+) -> io::Result<ClientConfig> {
+    let alpn = [alpn.to_owned()];
+    dns_client_config(skip_cert_verify, name_cert_verify, Some(&alpn), &[&TLS13])
+}
+
+pub(crate) fn tls_dns_client(
+    name: &str,
+    skip_cert_verify: bool,
+    name_cert_verify: &str,
+) -> io::Result<Client> {
+    let config = dns_client_config(skip_cert_verify, name_cert_verify, None, DEFAULT_VERSIONS)?;
+    Client::with_config(name, config)
+}
+
+pub(crate) fn https_dns_config(
+    skip_cert_verify: bool,
+    name_cert_verify: &str,
+) -> io::Result<ClientConfig> {
+    let alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+    dns_client_config(
+        skip_cert_verify,
+        name_cert_verify,
+        Some(&alpn),
+        DEFAULT_VERSIONS,
+    )
+}
+
+fn dns_client_config(
+    skip_cert_verify: bool,
+    name_cert_verify: &str,
+    alpn: Option<&[String]>,
+    versions: &[&'static SupportedProtocolVersion],
+) -> io::Result<ClientConfig> {
+    client_config(
+        Path::new(""),
+        Options {
+            skip_cert_verify,
+            name_cert_verify,
+            fingerprint: "",
+            certificate: "",
+            private_key: "",
+            alpn,
+        },
+        versions,
+    )
+}
+
 pub(super) struct Options<'a> {
     pub skip_cert_verify: bool,
     pub name_cert_verify: &'a str,
@@ -81,7 +150,7 @@ pub(super) struct Options<'a> {
     pub alpn: Option<&'a [String]>,
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     connector: TlsConnector,
     server_name: ServerName<'static>,
 }
@@ -290,7 +359,7 @@ pub(super) fn client_credentials(
 }
 
 impl Client {
-    pub fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
+    pub(super) fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
         Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)
     }
 

@@ -9,7 +9,7 @@ use serde::{
 use super::{Server, parse_servers};
 use crate::{
     dns::{domain::lower_simple, hosts::DomainMap},
-    rules::provider::RuleProvider,
+    rules::{RuleSources, geodata::GeoSite, provider::RuleProvider},
 };
 
 #[derive(Deserialize)]
@@ -49,10 +49,14 @@ impl<'de> Deserialize<'de> for RawPolicy {
 pub(super) struct Policy(Vec<Selector>);
 
 enum Selector {
-    Domains(DomainMap<Arc<[Server]>>),
+    Domains(DomainMap<Arc<[Arc<Server>]>>),
     RuleSet {
         name: String,
-        servers: Arc<[Server]>,
+        servers: Arc<[Arc<Server>]>,
+    },
+    GeoSite {
+        site: GeoSite,
+        servers: Arc<[Arc<Server>]>,
     },
 }
 
@@ -60,7 +64,8 @@ impl RawPolicy {
     pub(super) fn compile(
         self,
         listen: Option<SocketAddr>,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
+        respect_rules: bool,
     ) -> Result<Option<Policy>, Box<dyn Error>> {
         if self.0.is_empty() {
             return Ok(None);
@@ -72,13 +77,38 @@ impl RawPolicy {
                 Addresses::Single(address) => std::slice::from_ref(address),
                 Addresses::Multiple(addresses) => addresses.as_slice(),
             };
-            let servers: Arc<[Server]> =
-                parse_servers(addresses, listen, "nameserver-policy")?.into();
+            let servers: Arc<[Arc<Server>]> =
+                parse_servers(addresses, listen, "nameserver-policy", respect_rules)?.into();
             let rule_set_list = patterns
                 .split_once(':')
                 .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))
                 .map(|(_, names)| names);
-            for pattern in rule_set_list.unwrap_or(&patterns).split(',') {
+            let geosite_list = patterns
+                .split_once(':')
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("geosite"))
+                .map(|(_, names)| names);
+            for pattern in rule_set_list
+                .or(geosite_list)
+                .unwrap_or(&patterns)
+                .split(',')
+            {
+                let geosite = if geosite_list.is_some() {
+                    Some(pattern)
+                } else if rule_set_list.is_none() {
+                    pattern.strip_prefix("geosite:")
+                } else {
+                    None
+                };
+                if let Some(name) = geosite {
+                    if let Some(domains) = domains.take() {
+                        selectors.push(Selector::Domains(domains));
+                    }
+                    selectors.push(Selector::GeoSite {
+                        site: sources.geodata.site(name)?,
+                        servers: Arc::clone(&servers),
+                    });
+                    continue;
+                }
                 let rule_set = if rule_set_list.is_some() {
                     Some(pattern)
                 } else {
@@ -88,7 +118,7 @@ impl RawPolicy {
                     if let Some(domains) = domains.take() {
                         selectors.push(Selector::Domains(domains));
                     }
-                    let provider = providers.get(name).ok_or_else(|| {
+                    let provider = sources.providers.get(name).ok_or_else(|| {
                         format!("DNS nameserver policy references unknown rule set {name:?}")
                     })?;
                     if !provider.supports_domain_matching() {
@@ -99,14 +129,6 @@ impl RawPolicy {
                         servers: Arc::clone(&servers),
                     });
                     continue;
-                }
-                if pattern
-                    .get(.."geosite:".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("geosite:"))
-                {
-                    return Err(
-                        format!("unsupported DNS nameserver policy selector {pattern:?}").into(),
-                    );
                 }
                 domains
                     .get_or_insert_with(DomainMap::default)
@@ -126,7 +148,7 @@ impl Policy {
         &self,
         name: &Name,
         providers: &HashMap<String, RuleProvider>,
-    ) -> Option<&[Server]> {
+    ) -> Option<&[Arc<Server>]> {
         let name = name.to_ascii();
         let domain = name.trim_end_matches('.');
         let mut normalized = None;
@@ -140,6 +162,9 @@ impl Policy {
                     .get(name)?
                     .matches_domain(normalized.get_or_insert_with(|| lower_simple(domain))))
             .then_some(servers.as_ref()),
+            Selector::GeoSite { site, servers } => {
+                (!servers.is_empty() && site.matches(domain)).then_some(servers.as_ref())
+            }
         })
     }
 }

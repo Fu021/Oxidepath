@@ -6,10 +6,11 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
+use futures_util::{FutureExt, future::BoxFuture};
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
@@ -28,14 +29,16 @@ use tokio::{
 };
 
 pub(crate) mod domain;
+mod fake_ip_filter;
 pub(crate) mod hosts;
 mod upstream;
 
 use crate::{
     config::{Config, LogLevel},
-    rules::provider::RuleProvider,
+    rules::RuleSources,
 };
-use hosts::{DomainSet, HostValue, Hosts};
+use fake_ip_filter::{Filter, FilterMode};
+use hosts::{HostValue, Hosts};
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +46,10 @@ const MAX_DNS_PACKET: usize = u16::MAX as usize;
 const RESPONSE_EDNS_SIZE: u16 = 1232;
 const HOSTS_TTL: u32 = 10;
 const MAX_CONCURRENT: usize = 128;
+
+tokio::task_local! {
+    static PROXY_LOOKUPS: Vec<Query>;
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -53,14 +60,6 @@ enum EnhancedMode {
     FakeIp,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FilterMode {
-    #[default]
-    Blacklist,
-    Whitelist,
-}
-
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RawDnsConfig {
@@ -69,8 +68,11 @@ pub struct RawDnsConfig {
     ipv6: bool,
     use_hosts: bool,
     use_system_hosts: bool,
+    respect_rules: bool,
     enhanced_mode: EnhancedMode,
     nameserver: Vec<String>,
+    direct_nameserver: Vec<String>,
+    direct_nameserver_follow_policy: bool,
     proxy_server_nameserver: Vec<String>,
     default_nameserver: Vec<String>,
     nameserver_policy: Option<RawPolicy>,
@@ -93,9 +95,15 @@ impl Default for RawDnsConfig {
             listen: String::new(),
             ipv6: false,
             use_hosts: true,
-            use_system_hosts: false,
+            use_system_hosts: true,
+            respect_rules: false,
             enhanced_mode: EnhancedMode::default(),
-            nameserver: Vec::new(),
+            nameserver: ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            direct_nameserver: Vec::new(),
+            direct_nameserver_follow_policy: false,
             proxy_server_nameserver: Vec::new(),
             default_nameserver: ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
                 .into_iter()
@@ -136,26 +144,39 @@ pub struct DnsConfig {
 struct FakeIpConfig {
     ipv4: Option<IpNet>,
     ipv6: Option<IpNet>,
-    filter: DomainSet,
-    filter_mode: FilterMode,
+    filter: Filter,
     ttl: u32,
     store_ipv4: Option<PathBuf>,
     store_ipv6: Option<PathBuf>,
 }
 
 impl RawDnsConfig {
-    pub fn parse(
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_address(&self) -> Result<std::net::Ipv4Addr, String> {
+        match self.fake_ip_range.parse::<IpNet>() {
+            Ok(IpNet::V4(network)) => Ok(network.addr()),
+            _ => Err("TUN requires an IPv4 fake-ip-range".into()),
+        }
+    }
+
+    pub fn use_system_hosts(&self) -> bool {
+        self.enable
+            && self.use_system_hosts
+            && !std::env::var("DISABLE_SYSTEM_HOSTS").is_ok_and(|value| {
+                matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
+            })
+    }
+
+    pub(crate) fn parse(
         mut self,
         ipv6: bool,
-        providers: &HashMap<String, RuleProvider>,
+        sources: RuleSources<'_>,
         directory: &Path,
         store_fake_ip: bool,
+        hosts: Arc<Hosts>,
     ) -> Result<Option<DnsConfig>, Box<dyn Error>> {
         if !self.enable {
             return Ok(None);
-        }
-        if self.use_system_hosts {
-            return Err("dns.use-system-hosts: true is unavailable in this alpha".into());
         }
         let listen = if self.listen.is_empty() {
             None
@@ -166,7 +187,7 @@ impl RawDnsConfig {
             }
             (address.port() != 0).then_some(address)
         };
-        let upstreams = Upstreams::parse(&mut self, providers, listen, ipv6)?;
+        let upstreams = Upstreams::parse(&mut self, sources, listen, ipv6, hosts)?;
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;
@@ -176,8 +197,7 @@ impl RawDnsConfig {
             Some(FakeIpConfig {
                 ipv4,
                 ipv6,
-                filter: DomainSet::parse(self.fake_ip_filter)?,
-                filter_mode: self.fake_ip_filter_mode,
+                filter: Filter::parse(self.fake_ip_filter_mode, self.fake_ip_filter, sources)?,
                 ttl: self.fake_ip_ttl.max(1) as u32,
                 store_ipv4: store_fake_ip.then(|| directory.join("oxidepath-fakeip.json")),
                 store_ipv6: store_fake_ip.then(|| directory.join("oxidepath-fakeip6.json")),
@@ -487,7 +507,9 @@ fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
-    question: Query,
+    name: String,
+    kind: RecordType,
+    class: DNSClass,
     checking_disabled: bool,
     dnssec_ok: bool,
 }
@@ -508,8 +530,11 @@ impl QueryCache {
         request: &Message,
         exchange: impl Future<Output = Option<Message>>,
     ) -> Option<Message> {
+        let question = &request.queries[0];
         let key = CacheKey {
-            question: request.queries[0].clone(),
+            name: question.name.to_ascii(),
+            kind: question.query_type,
+            class: question.query_class,
             checking_disabled: request.metadata.checking_disabled,
             dnssec_ok: request
                 .edns
@@ -520,17 +545,14 @@ impl QueryCache {
             .edns
             .as_ref()
             .is_none_or(|edns| edns.options().as_ref().is_empty())
-            && !(key.question.query_type == RecordType::TXT
-                && key.question.name.to_ascii().starts_with("_acme-challenge."));
+            && !(key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge."));
         if cacheable
             && let Some(cached) = self.0.lock().unwrap().get(&key).and_then(Cached::response)
         {
             return Some(cached);
         }
 
-        let mut response = exchange.await?;
-        response.edns = None;
-        response.signature = None;
+        let response = exchange.await?;
         if cacheable
             && !response.metadata.truncation
             && let Some(ttl) = response.all_sections().map(|record| record.ttl).min()
@@ -576,7 +598,10 @@ impl Cached {
 }
 
 pub struct Resolver {
+    config: Arc<Config>,
+    weak: Weak<Self>,
     cache: QueryCache,
+    direct_cache: Option<QueryCache>,
     proxy_cache: Option<QueryCache>,
     mapping: Option<Mutex<LruCache<IpAddr, HostMapping>>>,
     fake_ipv4: Option<Mutex<FakePool>>,
@@ -594,18 +619,32 @@ pub enum MappedHost {
     Fake(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Lookup {
+    Default,
+    Direct,
+    Proxy,
+}
+
 impl Resolver {
-    pub fn new(config: &DnsConfig, warn: bool) -> Self {
-        Self {
-            cache: QueryCache::new(config.cache_max_size),
-            proxy_cache: config
+    pub fn new(config: &Arc<Config>, warn: bool) -> Option<Arc<Self>> {
+        let dns = config.dns.as_ref()?;
+        Some(Arc::new_cyclic(|weak| Self {
+            config: Arc::clone(config),
+            weak: weak.clone(),
+            cache: QueryCache::new(dns.cache_max_size),
+            direct_cache: dns
+                .upstreams
+                .has_direct_servers()
+                .then(|| QueryCache::new(dns.cache_max_size)),
+            proxy_cache: dns
                 .upstreams
                 .has_proxy_servers()
-                .then(|| QueryCache::new(config.cache_max_size)),
-            mapping: config
+                .then(|| QueryCache::new(dns.cache_max_size)),
+            mapping: dns
                 .map_hosts
                 .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap()))),
-            fake_ipv4: config
+            fake_ipv4: dns
                 .fake_ip
                 .as_ref()
                 .and_then(|fake| {
@@ -613,16 +652,16 @@ impl Resolver {
                         .map(|network| FakePool::new(network, fake.store_ipv4.clone(), warn))
                 })
                 .map(Mutex::new),
-            fake_ipv6: config
+            fake_ipv6: dns
                 .fake_ip
                 .as_ref()
-                .filter(|_| config.ipv6)
+                .filter(|_| dns.ipv6)
                 .and_then(|fake| {
                     fake.ipv6
                         .map(|network| FakePool::new(network, fake.store_ipv6.clone(), warn))
                 })
                 .map(Mutex::new),
-        }
+        }))
     }
 
     pub fn inherit(&self, previous: &Resolver, warn: bool) {
@@ -653,6 +692,9 @@ impl Resolver {
 
     pub fn clear_cache(&self, config: &DnsConfig) {
         self.cache.clear();
+        if let Some(cache) = &self.direct_cache {
+            cache.clear();
+        }
         if let Some(cache) = &self.proxy_cache {
             cache.clear();
         }
@@ -709,49 +751,55 @@ impl Resolver {
         }
     }
 
-    pub async fn lookup(
-        &self,
-        host: &str,
-        config: &DnsConfig,
-        providers: &HashMap<String, RuleProvider>,
-        ipv6: bool,
-        proxy: bool,
-    ) -> Vec<IpAddr> {
+    pub async fn lookup(&self, host: &str, ipv6: bool, lookup: Lookup) -> Vec<IpAddr> {
         lookup_addresses(host, ipv6, |request| async move {
-            if proxy {
-                self.forward_proxy(&request, config, providers).await
-            } else {
-                self.forward(&request, config, providers).await
-            }
+            self.forward(&request, lookup).await
         })
         .await
     }
 
-    async fn forward_proxy(
-        &self,
-        request: &Message,
-        config: &DnsConfig,
-        providers: &HashMap<String, RuleProvider>,
-    ) -> Option<Message> {
-        match &self.proxy_cache {
-            Some(cache) => {
-                cache
-                    .query(request, config.upstreams.query_proxy(request, providers))
-                    .await
+    fn forward<'a>(
+        &'a self,
+        request: &'a Message,
+        lookup: Lookup,
+    ) -> BoxFuture<'a, Option<Message>> {
+        async move {
+            let response = self.forward_query(request, lookup);
+            if matches!(lookup, Lookup::Proxy) {
+                let mut chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
+                let query = &request.queries[0];
+                if chain.contains(query) {
+                    return None;
+                }
+                chain.push(query.clone());
+                PROXY_LOOKUPS.scope(chain, response).await
+            } else {
+                response.await
             }
-            None => self.forward(request, config, providers).await,
         }
+        .boxed()
     }
 
-    async fn forward(
-        &self,
-        request: &Message,
-        config: &DnsConfig,
-        providers: &HashMap<String, RuleProvider>,
-    ) -> Option<Message> {
-        self.cache
-            .query(request, config.upstreams.query(request, providers))
-            .await
+    async fn forward_query(&self, request: &Message, lookup: Lookup) -> Option<Message> {
+        let upstreams = &self.config.dns.as_ref()?.upstreams;
+        let resolver = self.weak.upgrade()?;
+        match (lookup, &self.direct_cache, &self.proxy_cache) {
+            (Lookup::Direct, Some(cache), _) => {
+                cache
+                    .query(request, upstreams.query_direct(request, &resolver))
+                    .await
+            }
+            (Lookup::Proxy, _, Some(cache)) => {
+                cache
+                    .query(request, upstreams.query_proxy(request, &resolver))
+                    .await
+            }
+            _ => {
+                self.cache
+                    .query(request, upstreams.query(request, &resolver))
+                    .await
+            }
+        }
     }
 
     async fn respond(&self, packet: &[u8], config: &Config, udp: bool) -> Option<Vec<u8>> {
@@ -769,7 +817,6 @@ impl Resolver {
                 &request,
                 dns,
                 &config.hosts,
-                &config.rule_providers,
                 config.log_level() >= LogLevel::Warning,
             )
             .await
@@ -801,7 +848,6 @@ impl Resolver {
         request: &Message,
         config: &DnsConfig,
         hosts: &Hosts,
-        providers: &HashMap<String, RuleProvider>,
         warn: bool,
     ) -> Message {
         let question = &request.queries[0];
@@ -815,7 +861,15 @@ impl Resolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             )
         {
-            let mut value = hosts.find(name.trim_end_matches('.'));
+            let value = hosts.find(name.trim_end_matches('.'));
+            let system = if value.is_none()
+                && matches!(question.query_type, RecordType::A | RecordType::AAAA)
+            {
+                hosts.find_system(name.trim_end_matches('.'))
+            } else {
+                None
+            };
+            let mut value = value.or(system.as_ref());
             if question.query_type != RecordType::CNAME {
                 while let Some(HostValue::Alias(target)) = value {
                     let Some(next) = hosts.find(target) else {
@@ -865,13 +919,10 @@ impl Resolver {
         let effective_question = &effective.queries[0];
         let effective_name = effective_question.name.to_ascii();
         let host = effective_name.trim_end_matches('.');
-        let fake = config.fake_ip.as_ref().filter(|fake| {
-            let matched = fake.filter.contains(host);
-            match fake.filter_mode {
-                FilterMode::Blacklist => !matched,
-                FilterMode::Whitelist => matched,
-            }
-        });
+        let fake = config
+            .fake_ip
+            .as_ref()
+            .filter(|fake| fake.filter.synthesize(host, &self.config.rule_providers));
         let synthetic = if let Some(fake) = fake {
             let pool = match question.query_type {
                 RecordType::A => Some(&self.fake_ipv4),
@@ -907,7 +958,7 @@ impl Resolver {
             response
         } else if !config.ipv6 && question.query_type == RecordType::AAAA {
             empty_response(request, ResponseCode::NoError)
-        } else if let Some(response) = self.forward(effective, config, providers).await {
+        } else if let Some(response) = self.forward(effective, Lookup::Default).await {
             if effective_question.query_class == DNSClass::IN
                 && matches!(
                     effective_question.query_type,
@@ -944,11 +995,7 @@ pub(crate) async fn resolve_ech(
     let name = Name::from_ascii(host).map_err(io::Error::other)?;
     let request = lookup_query(name, RecordType::HTTPS);
     let response = match (config.dns.as_ref(), resolver) {
-        (Some(dns), Some(resolver)) => {
-            resolver
-                .forward_proxy(&request, dns, &config.rule_providers)
-                .await
-        }
+        (Some(_), Some(resolver)) => resolver.forward(&request, Lookup::Proxy).await,
         _ => upstream::system_query(&request).await,
     };
     response

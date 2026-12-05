@@ -6,7 +6,11 @@
 
 行为基准为 mihomo `v1.19.34`，提交 `0455d0d28c4526937380505153e65a843d8612e8`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
-使用 Python 3.11 或更高版本及 OpenSSL，先用 `cargo +1.89.0 build --locked --example xhttp_h3_fixture` 编译 HTTP/3 回环夹具，再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，通过 `--xhttp-h3-fixture` 指定夹具路径。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
+使用 Python 3.11 或更高版本及 OpenSSL，先用 `cargo +1.89.0 build --locked --examples` 编译回环夹具，再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture` 和 `--doh-h2-fixture` 指定夹具路径。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
+
+透明代理使用独立的 Linux 差分：`python3 compat/transparent_cases.py --candidate target/debug/oxidepath`。它需要 `unshare -rn`、`ip`、`nft`、可用的用户和网络命名空间，以及宿主机加载相应的 TPROXY 和 REDIRECT 模块。测试只修改临时网络命名空间，固定结果保存在 `transparent_expected.json`。同样可使用 `--reference-archive` 指定已下载的官方压缩包，运行前会校验 SHA-256。
+
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`ip`、`dummy` 和 `tun` 模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的共 76 项场景，也可用 `--stack` 选定一个配置。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
@@ -18,6 +22,9 @@
 | CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
+| Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4 REDIRECT TCP、TPROXY TCP/UDP、规则与指定出站、fake-IP 域名还原、连接元数据、空数据报、多目标和重载 | IPv6、来源限制、更多路由及重载组合、长连接和高负载 |
+| Linux TUN | 手动路由下的 IPv4 TCP/UDP、fake-IP 域名及回包地址还原、TCP 半关闭、空 UDP 数据报、控制器字段和重载。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动路由、接口探测、DNS 劫持、各模式的协议栈差异、IPv6、长期运行及其他平台 |
+| 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
 | Trojan 入站 | TCP/TLS、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | WebSocket、gRPC、Reality、ECH、smux、Shadowsocks 扩展及更多重载边界 |
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC 连接生命周期和异常帧边界、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
@@ -26,23 +33,47 @@
 | Shadowsocks 出站 | `type: ss`，支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件和插件 |
 | VLESS 出站 | TCP、WebSocket 与 early data、HTTP、HTTP Upgrade、原生 HTTP/2 的 TCP、gRPC、HTTP/1.1、HTTP/2 和 HTTP/3 上的 XHTTP TCP/UDP 和独立下载端点、XHTTP 自定义请求布局与连接池（HTTP/1.1 分包上传及 HTTP/2、HTTP/3），外层 TLS 1.3 的 Vision、ECH 内联配置和 DNS HTTPS 记录、Vision 与 ECH 组合、三种 HTTP 版本的 XHTTP ECH（含 HTTP/3 独立下载）、TCP/Vision/gRPC/XHTTP（HTTP/1.1 和 HTTP/2）的 Reality 认证与 TCP/UDP、UUID 与名称映射、IPv4/IPv6 及域名目标、TCP 传输半关闭、TLS 信任链和 SNI/ALPN、XUDP 与 packetaddr 的 UDP 中继、关闭 UDP 后规则回退、内联订阅和控制器列表 | Reality 的其他指纹、更多传输和失败回退边界，原生 HTTP/2 的 UDP 差分、XHTTP 自定义布局线缆细节、独立下载的 Reality 和其他 ECH 组合、VLESS 加密、XUDP 跨连接会话恢复和更多 TLS 及分帧边界 |
 | gRPC 出站传输 | VLESS、VMess、Trojan 的连接复用，TCP 流与 UDP 会话共用连接，`max-connections`、`min-streams`、`max-streams`、服务端单连接流数上限、空闲 PING、断线后重建连接、GOAWAY 后保留既有流并为新流建连 | 流拒绝、异常 GOAWAY 和配置热重载的更多边界 |
-| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、地理数据、进程规则、`REJECT-DROP` 等策略 |
+| 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-ASN`、`PROCESS-NAME`、`PROCESS-PATH` 及其通配和正则形式、`UID`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`REJECT-DROP`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、正则语法边界、其他平台的进程查找、远程来源及 TIME_WAIT 套接字的进程回退、`REJECT-DROP` 满 60 秒后的关闭时机 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
-| 代理订阅 | 内联、本地文件和直连 HTTP(S) YAML，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；用量响应头、控制器输出及离线缓存；节点名称正则替换和前后缀、UDP、Shadowsocks UDP over TCP、节点 TLS 校验与 Hysteria2 带宽选项覆写；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、通过规则或指定代理下载、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、`override-expr` 与拨号选项覆写、缓存迁移、文件缺失及网络重试边界 |
-| 规则集 | 内联、本地文件和 HTTP(S)，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | 经代理或配置内 DNS 下载、ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
-| DNS | 本机 UDP/TCP 监听、IP 地址的 UDP/TCP 上游、IP 或域名的 DoT 和 DoH 上游、TLS 证书验证、HTTP/1.1 GET 报文与错误处理、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符和域名规则集、代理服务器独立上游及策略、`fallback` 并发及延迟查询、域名和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、静态 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存与 `profile.store-fake-ip` 持久化 IPv4/IPv6 fake-IP 分配、重启与网段切换恢复、域名过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 默认主上游、DoQ、DoT 连接复用、DoH 的 HTTP/2 和 HTTP/3 差分、重定向及附加参数、系统 hosts、`geosite` DNS 策略、GeoIP 和 GeoSite 回退过滤、按出站区分的 DNS、基于规则的 fake-IP 过滤、mihomo 缓存迁移、更多 EDNS、缓存及反查行为 |
-| UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 透明 UDP 入站、超时边界、生命周期与高负载测试 |
+| 代理订阅 | 内联、本地文件和 HTTP(S) YAML，下载可指定节点、代理组或走规则，已支持的出站节点、备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；用量响应头、控制器输出及离线缓存；节点名称正则替换和前后缀、UDP、Shadowsocks UDP over TCP、节点 TLS 校验与 Hysteria2 带宽选项覆写；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 其他出站协议和订阅格式、依赖其他订阅时的启动顺序、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、`override-expr` 与拨号选项覆写、缓存迁移、文件缺失及网络重试边界 |
+| 规则集 | 内联、本地文件和 HTTP(S)，下载可走规则或指定代理、直连使用配置内 DNS，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
+| DNS | 本机 UDP/TCP 监听、默认或显式配置的 UDP/TCP/DoT/DoH/DoQ 上游、DoT 关闭复用、DoH HTTP/1.1、HTTP/2 和显式 HTTP/3 的 GET 及错误处理、TLS 证书校验与名称覆写、DNS 上游指定代理或按规则选路、普通 UDP DNS 经 AnyTLS、SOCKS5、Shadowsocks（含 UoT）、Trojan、VLESS、VMess、Snell、Hysteria2 和 TUIC 转发、DoQ 和 HTTP/3 DoH 的代理转发及连接复用、`respect-rules` 与 `#DIRECT` 覆写、`rcode://` 本地响应、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符、域名规则集和 GeoSite、代理节点与直连出站独立上游及策略、`fallback` 并发及延迟查询、域名、GeoSite、GeoIP 和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、配置与系统 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存与 `profile.store-fake-ip` 持久化 IPv4/IPv6 fake-IP 分配、重启与网段切换恢复、名单和规则模式中的规则集与 GeoSite 过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 经代理的引导上游、代理 DoT 和 HTTP/1.1、HTTP/2 DoH 连接复用、更多 QUIC 代理组合及断线恢复差分、网卡路由差分、DoH 的 `prefer-h3` 探测和 0-RTT、重定向及附加参数、mihomo 缓存迁移、更多 EDNS、缓存及反查行为 |
+| UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 超时边界、生命周期与高负载测试 |
 | 控制器与存储 | 本机 REST、Bearer 与 WebSocket 令牌认证、运行配置与规则统计、出站及代理组列表、代理组切换和重载/重启后恢复、代理及组测速、订阅和单节点健康检查、测速历史、代理订阅列表和刷新、TCP/UDP 连接链和流量统计、连接关闭、`/connections` 和 `/traffic` 订阅、`POST /cache/fakeip/flush` 与 `POST /cache/dns/flush` 缓存刷新、内联和文件配置重载、更新 TCP 认证凭据、强制更换端口和绑定地址、保持已有 TCP 流、切换 DNS 上游并保留/切换 fake-IP 持久化 | 测速参数及错误文案边界、完整配置和代理列表、CORS、日志和内存订阅、更多元数据和速率统计、端口交换和监听类型切换边界、mihomo 缓存迁移 |
-| 协议与平台 | 已固定 Linux x86-64 和 AArch64 行为基准 | 其他出站协议及传输互通、TUN、透明代理、各平台构建及生命周期 |
+| 协议与平台 | 已固定 Linux x86-64 和 AArch64 行为基准 | 其他出站协议及传输互通、其他平台的透明代理和 TUN |
 | Linux 日用场景 | 同一客户端进程经订阅加载 AnyTLS，用 HTTP 正向代理、CONNECT、SOCKS5 TCP 和 UDP 转发。上游连续重启十轮，每轮核对停机时 TCP 失败、恢复后四种转发均成功。随后刷新订阅切换到另一服务端，热重载 DNS 上游，再核对转发及解析结果 | 多小时持续运行、资源趋势、不同网络和真实节点的验证 |
 
 用 `python3 compat/linux_soak.py --candidate /path/to/oxidepath` 对安装后的 Linux 内核运行长测。默认保持同一客户端进程运行约一小时，分十二轮重启固定版 AnyTLS 上游，每轮恢复后每十秒检查四种转发。脚本逐行输出 JSON，记录进程常驻内存、峰值常驻内存、文件描述符和线程数，最后输出汇总。用 `--reference-archive` 指定已有的官方压缩包。短跑可设 `--restarts 2 --hold-seconds 3 --probe-seconds 1`。手动运行 `Linux Packages` 工作流时，可通过 `soak-minutes` 在两种架构的安装包上跑十五分钟或一小时，并下载采样数据。
 
 测试检查退出码、握手响应、端到端载荷和目的端是否收到连接。SOCKS5 测试比较握手返回的绑定端口与配置的监听端口。由于 mihomo 可能在内部转发就绪前开始监听，测试用一次实际转发确认服务就绪。DNS 测试服务器记录每次上游查询的协议、名称和类型，并检查响应标志、ID、记录、TTL，以及规则或缓存是否避免了上游查询。
 
+透明 UDP 多目标用例记录了固定版的一个边界：同一客户端先访问真实地址，再访问映射到相同目标的 fake IP 时，回包源地址可能是该真实地址。
+
+订阅选路用例记录 HTTP CONNECT 目标和配置内 DNS 查询，验证按规则下载规则集、通过指定代理组下载 HTTPS 节点、`DIRECT` 覆写、重定向、ETag 及 gzip。代理组切换到 `REJECT` 后保留旧节点，未知代理或拒绝规则下源站不收到请求。热重载用例在订阅下载暂停时切换代理组，确认重载完成后仍采用最新选择。
+
+在仅接受 `h2` 的回环测试中，Oxidepath 经指定代理下载了规则集。固定版的下载在 TLS 协商后以 EOF 结束。
+
 测试为子进程设置 `SKIP_SYSTEM_IPV6_CHECK=true`，使仅有 IPv6 回环地址的环境也能验证 fake-IPv6 分配。差分和长测只在固定版 mihomo 测试进程关闭回环检测，避免其把同机回显服务误判为代理环路。宿主机网卡地址对 mihomo 默认行为的影响、回环检测本身均待单独验证。
 
 DNS 回退用例以不同地址响应区分主上游和回退上游，记录实际查询路径。覆盖策略优先、仅回退域名、IPv4 映射地址、CNAME、主上游静默和错误响应，以及通过回退解析发起的代理连接。启用回退需显式设置 `fallback-filter.geoip: false`。
+
+直连 DNS 用例比较 `direct-nameserver` 对 TCP 和 UDP 拨号的影响、`direct-nameserver-follow-policy`、IP-CIDR 先匹配再解析、hosts 优先及直连上游返回 NXDOMAIN 时的行为。用例还检查主查询、代理节点和直连目标使用各自的上游，控制器可以清理直连缓存，并核对 `system` 与 `system://` 的配置接受情况。
+
+fake-IP 规则用例检查域名条件的优先级、IPv4 与 IPv6、真实地址是否触发上游查询、默认动作、hosts 优先级和规则集刷新。`RULE-SET` 覆盖域名及 classical 规则集，配置校验覆盖无效动作、无效正则、未知规则集及不适用的 IP 条件。
+
+DNS 上游路由用例记录 HTTP CONNECT 的目标、引导 DNS 查询和代理节点 DNS 查询。覆盖显式代理及含空格的代理组、域名及 IP 规则、主上游、策略和回退、直连覆写与拒绝，以及回环地址跳过网卡绑定。AnyTLS 和 SOCKS5 用例通过固定版上游验证 UDP DNS，另检查 SOCKS5 截断后改走 TCP，以及 AnyTLS 鉴权失败时源站收到的查询数为零。
+
+QUIC DNS 路由用例通过固定版的九种入站验证普通 UDP DNS。DoQ 和 HTTP/3 DoH 使用 AnyTLS、SOCKS5、Hysteria2 和 VLESS 上游，覆盖指定节点、代理组、规则、IPv6、连接复用、拒绝及认证失败，并检查数据确实经代理到达 DNS 上游。
+
+DoQ 用例使用基于 Quinn 的回环夹具（ALPN `doq`），覆盖默认端口、IPv4/IPv6 与域名上游、IP 地址的 DoQ 引导上游、引导缓存、连接复用与重连、RFC 9250 线缆零消息 ID 与响应 ID 还原、`#DIRECT` 及证书校验选项。
+
+DoT 用例覆盖 IPv4/IPv6、引导解析、复用与禁用复用、连接失效后重试以及证书选项。
+
+DoH 用例分别使用只协商 `h2` 的 TLS 回环服务和只接收 QUIC 的 HTTP/3 回环服务，比较 HTTP/1.1、HTTP/2 和 HTTP/3 的引导解析、GET 报文、非 200 响应、无效 DNS 报文，以及证书校验跳过和名称覆写。HTTP/3 另验证多次查询复用同一连接，并用数字地址的 DoH 上游引导域名上游。
+
+系统 hosts 用例从本机 `/etc/hosts` 选取一个非 `localhost` 的回环地址别名，比较默认启用、禁用、配置覆写、fake-IP、代理拨号及 DoT/DoQ 域名上游的引导解析；独立单元测试检查文件解析和缓存到期后的刷新。CI 会添加专用别名 `oxidepath-system-host.test`，本地没有其他合适别名时也需要先添加该回环别名。
+
+`rcode://` 上游用例覆盖六种本地响应、UDP/TCP 和 EDNS、多上游优先级、域名策略、回退以及禁止作为引导上游。
 
 MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。用例覆盖精确域名、通配符、Unicode、IPv4 范围边界、IPv6、控制器列表、缓存字节一致性，以及更新无效时保留当前规则和缓存。
 
@@ -109,6 +140,18 @@ UDP 入站用例检查固定目标数据报的长度前缀和连接元数据，�
 负载均衡用例覆盖嵌套选择组中的 TCP 轮询、独立 UDP 会话轮询、`disable-udp` 规则回退、同一可注册域名的子域名归组，以及两种哈希策略下认证用户访问不同目标时的节点稳定性。轮询与一致性哈希验证了跳过故障节点，轮询还验证了恢复后重新加入。两种内核分别在进程内初始化哈希种子，差分比较分配是否稳定和失效时的行为。Oxidepath 将 `psl` 的公共后缀数据编入二进制。
 
 HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定向透传、Host 路由、逐跳请求头和响应头过滤、保活、上游主动关闭、101 升级、两类出站、HTTPS 源站证书校验及控制器断连。Oxidepath 使用 HTTP/1.1 连接源站。HTTP/2 源站协商、自动重试和完整的 HTTP/1.0 转发边界仍待差分。
+
+GeoSite 夹具用自建 `geosite.dat` 验证精确域名、后缀、子串和正则、属性交集与取反，覆盖路由、classical 规则集刷新、DNS 策略、回退和三种 fake-IP 过滤模式。DNS 用例分别检查查询大小写对匹配和缓存的影响。
+
+GeoIP 差分使用固定的 `GeoIP.dat` 和 MMDB 夹具。覆盖 IPv4/IPv6 目标、IPv4 来源、按需解析、`no-resolve`、classical 与逻辑条件，以及 DNS 回退中地区取反、IPv4 映射、LAN 例外及 CIDR 叠加。MMDB 夹具分别验证 `Meta-geoip0` 的国家代码列表、`sing-geoip` 的字符串记录和 MaxMind 的 `country.iso_code`。已加载的地区在普通配置重载后保持缓存。
+
+ASN 差分覆盖 IPv4/IPv6 目标和 IPv4 来源、按需解析与 `no-resolve`、classical 与逻辑条件、不同数据库格式，以及 TCP/UDP 控制器连接元数据。
+
+地理数据库更新用例由回环 HTTP 服务提供 GeoSite、`GeoIP.dat`、MMDB 和 ASN 文件，覆盖 `-t` 与启动时的缺失和损坏修复、`geox-url`、`POST /configs/geo` 在未引用数据库、内容相同、下载失败、内容无效和并发请求时的结果、下载期间旧数据继续生效、替换后新连接立即采用新数据，以及 `geo-auto-update` 和 `geo-update-interval` 的启动更新与控制器字段。
+
+进程规则用例以测试进程自身为客户端，进程名、路径、UID 和规则载荷在结果中替换为占位符，使基线不依赖主机解释器和用户。覆盖名称、路径、通配、正则、大小写、UID 单值、范围和列表，逻辑条件与 classical 规则集，SOCKS5 UDP，配置错误，`find-process-mode` 的 `strict`、`always`、`off` 在规则、直连模式和指定出站监听器下的查找时机，以及连接元数据。
+
+`REJECT-DROP` 用例与 `REJECT` 对照，记录 SOCKS5 和 HTTP CONNECT 的握手应答、发送数据后连接是否保持、源站是否被连接、`/connections` 中的链和规则，以及 SOCKS5 UDP 丢弃、代理组成员与切换、`/proxies` 中的类型字段和配置校验。
 
 UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客户端队列最多保存 128 个报文。负载下的资源限制、IPv4 与 IPv6 混用时的源端口行为，以及 60 秒过期阈值仍待差分测试。
 
