@@ -8,7 +8,7 @@
 
 使用 Python 3.11 或更高版本及 OpenSSL，先用 `cargo +1.89.0 build --locked --examples` 编译回环夹具，再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture` 和 `--doh-h2-fixture` 指定夹具路径。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
 
-固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。
+固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
 透明代理使用独立的 Linux 差分：`python3 compat/transparent_cases.py --candidate target/debug/oxidepath`。它需要 `unshare -rn`、`ip`、`nft`、可用的用户和网络命名空间，以及宿主机加载相应的 TPROXY 和 REDIRECT 模块。测试只修改临时网络命名空间，固定结果保存在 `transparent_expected.json`。同样可使用 `--reference-archive` 指定已下载的官方压缩包，运行前会校验 SHA-256。
 

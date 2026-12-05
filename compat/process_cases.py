@@ -10,6 +10,7 @@ from udp_cases import udp_socket
 EXECUTABLE = os.readlink("/proc/self/exe")
 NAME = os.path.basename(EXECUTABLE)
 UID = os.getuid()
+CLIENT_SOURCE = "127.0.0.97"
 
 
 def normalize(value):
@@ -95,7 +96,9 @@ def exercise_process_rules(
         sent = []
 
         def connection(port=mixed):
-            with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
+            with socket.create_connection(
+                (LOOPBACK, port), TIMEOUT, source_address=(CLIENT_SOURCE, 0),
+            ) as client:
                 with client.makefile("rb") as stream:
                     client.sendall(b"\x05\x01\x00")
                     assert stream.read(2) == b"\x05\x00"
@@ -127,7 +130,9 @@ def exercise_process_rules(
             }
 
         def datagram():
-            with socket.create_connection((LOOPBACK, mixed), TIMEOUT) as control:
+            with socket.create_connection(
+                (LOOPBACK, mixed), TIMEOUT, source_address=(CLIENT_SOURCE, 0),
+            ) as control:
                 with control.makefile("rb") as stream:
                     control.sendall(b"\x05\x01\x00")
                     assert stream.read(2) == b"\x05\x00"
@@ -135,7 +140,7 @@ def exercise_process_rules(
                     reply = stream.read(10)
                     if reply[1] != 0:
                         return "rejected"
-                    with udp_socket() as client:
+                    with udp_socket(CLIENT_SOURCE) as client:
                         header = b"\0\0\0" + socks_address(*udp_origin.getsockname())
                         client.sendto(header + b"process", (LOOPBACK, mixed))
                         try:
