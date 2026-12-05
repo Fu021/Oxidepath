@@ -195,12 +195,12 @@ def exercise_doq(
                 )
                 before_bootstrap = bootstrap.queries[bootstrap_key]
                 with dns_config(upstream, True, transport="quic") as (config, port):
-                    (proxy_port,) = available_ports(1)
+                    proxy_port = next(value for value in available_ports(2) if value != port)
                     target = f"quic://{LOOPBACK}:{upstream.server_address[1]}"
                     replacement = f"quic://{host}:{upstream.server_address[1]}{fragment}"
                     config = config.replace(target, replacement)
                     config += f"  default-nameserver: ['{nameserver}']\n"
-                    config = f"mixed-port: {proxy_port}\n{config}rules:\n  - MATCH,DIRECT\n"
+                    config = f"port: {proxy_port}\n{config}rules:\n  - MATCH,DIRECT\n"
                     environment = {"SSL_CERT_FILE": str(trust[0])}
                     with running_service(binary, config, proxy_port, environment=environment):
                         wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
@@ -241,9 +241,9 @@ def exercise_doq(
 
             before_connects, before_ids = reconnect_server.events()
             with dns_config(reconnect_server, True, transport="quic") as (config, port):
-                (proxy_port,) = available_ports(1)
+                proxy_port = next(value for value in available_ports(2) if value != port)
                 config += f"  default-nameserver: ['{plain_bootstrap}']\n"
-                config = f"mixed-port: {proxy_port}\n{config}rules:\n  - MATCH,DIRECT\n"
+                config = f"port: {proxy_port}\n{config}rules:\n  - MATCH,DIRECT\n"
                 environment = {"SSL_CERT_FILE": str(authority[0])}
                 with running_service(binary, config, proxy_port, environment=environment):
                     wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
