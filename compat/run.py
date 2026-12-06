@@ -32,7 +32,7 @@ from dns_policy_cases import exercise_dns_policy
 from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
-from controller_cases import exercise_controller, exercise_lan_configs
+from controller_cases import exercise_controller, exercise_lan_configs, request as controller_request
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
@@ -58,7 +58,7 @@ from hysteria2_hop_cases import exercise_hysteria2_hop
 from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
-from inbound_cases import exercise_inbound, exercise_socks4
+from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
 from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
@@ -244,6 +244,57 @@ def exercise_config_string(binary):
     return results
 
 
+def exercise_controller_overrides(binary):
+    with (
+        socket.socket() as yaml_reservation,
+        socket.socket() as env_reservation,
+        socket.socket() as flag_reservation,
+    ):
+        for reservation in (yaml_reservation, env_reservation, flag_reservation):
+            reservation.bind((LOOPBACK, 0))
+        yaml_port = yaml_reservation.getsockname()[1]
+        env_port = env_reservation.getsockname()[1]
+        flag_port = flag_reservation.getsockname()[1]
+    yaml_address, env_address, flag_address = (
+        f"{LOOPBACK}:{port}" for port in (yaml_port, env_port, flag_port)
+    )
+    contents = f"external-controller: '{yaml_address}'\nsecret: yaml-fixture\n"
+    environment = {
+        "CLASH_OVERRIDE_EXTERNAL_CONTROLLER": env_address,
+        "CLASH_OVERRIDE_SECRET": "env-fixture",
+    }
+    results = {}
+    for label, arguments, variables, port in (
+        ("flags", ["-ext-ctl", flag_address, "-secret", "flag-fixture"], {}, flag_port),
+        ("environment", [], environment, env_port),
+        ("flags-over-environment",
+         [f"--ext-ctl={flag_address}", "--secret=flag-fixture"], environment, flag_port),
+        ("empty-flags", ["-ext-ctl=", "-secret", ""], environment, yaml_port),
+    ):
+        with running_process(binary, contents, port, environment=variables, extra_args=arguments):
+            results[f"config-controller-{label}"] = {
+                name: controller_request(port, "/version", headers={
+                    "Authorization": f"Bearer {name}-fixture",
+                })["status"]
+                for name in ("yaml", "env", "flag")
+            }
+            if label == "flags":
+                headers = {"Authorization": "Bearer flag-fixture"}
+                results["config-controller-reload"] = {
+                    "reload": controller_request(port, "/configs", method="PUT",
+                                                 headers=headers, value={"payload": contents})["status"],
+                    "authorization": controller_request(port, "/version", headers=headers)["status"],
+                }
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        result = subprocess.run(
+            [binary, "-d", directory, "-t", "-f", "-", "-ext-ctl", "invalid-address"],
+            input=contents, env=binary_env(directory), capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        results["config-controller-check"] = {"exit": result.returncode}
+    return results
+
+
 class EchoHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.server.contacted.set()
@@ -288,6 +339,7 @@ def running_service(binary, contents, ready_port, files=None, environment=None, 
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
+    extra_args=(),
 ):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
@@ -300,7 +352,7 @@ def running_process(
                 seed_file.write_bytes(value)
             else:
                 seed_file.write_text(value, encoding="utf-8")
-        arguments = [binary, "-d", directory, "-f", path]
+        arguments = [binary, "-d", directory, "-f", path, *extra_args]
         if config_string is not None:
             arguments.extend(["-config", config_string])
         with (directory / "proxy.log").open("w+", encoding="utf-8") as logs:
@@ -606,6 +658,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         ),
     }
     results.update(exercise_config_string(binary))
+    results.update(exercise_controller_overrides(binary))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
@@ -691,6 +744,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_inbound(binary, running_service, socks_address))
     results.update(exercise_socks4(binary, running_service))
+    results.update(exercise_inbound_rules(binary, running_service, check_config, socks_address))
     results.update(exercise_named_listeners(binary, running_service, check_config, socks_address))
     results.update(exercise_tunnels(binary, running_service, check_config))
     results.update(exercise_named_listener_tls(binary, running_service, socks_address))

@@ -29,6 +29,7 @@ async fn connect(
     let source = RouteSource {
         address: ([0, 0, 0, 0], 0).into(),
         inbound_port: 0,
+        inbound_type: "Inner",
         name: "",
         proxy,
         rule: "",

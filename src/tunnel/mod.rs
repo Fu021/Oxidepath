@@ -49,6 +49,7 @@ pub(crate) enum Network {
 pub(crate) struct RouteSource<'a> {
     pub address: SocketAddr,
     pub inbound_port: u16,
+    pub inbound_type: &'static str,
     pub name: &'a str,
     pub proxy: &'a str,
     pub rule: &'a str,

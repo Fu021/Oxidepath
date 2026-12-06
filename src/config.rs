@@ -163,8 +163,20 @@ pub struct SettingsPatch {
 }
 
 impl Config {
-    pub fn parse(input: &str, directory: &Path) -> Result<Self, Box<dyn Error>> {
-        Self::parse_with_geodata(input, directory, Geodata::new(directory))
+    pub fn parse(
+        input: &str,
+        directory: &Path,
+        controller: Option<String>,
+        secret: Option<String>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut raw: RawConfig = serde_saphyr::from_str(input)?;
+        if let Some(controller) = controller {
+            raw.external_controller = controller;
+        }
+        if let Some(secret) = secret {
+            raw.secret = secret;
+        }
+        Self::from_raw(raw, directory, Geodata::new(directory))
     }
 
     pub(crate) fn parse_with_geodata(
@@ -172,7 +184,14 @@ impl Config {
         directory: &Path,
         geodata: Geodata,
     ) -> Result<Self, Box<dyn Error>> {
-        let raw: RawConfig = serde_saphyr::from_str(input)?;
+        Self::from_raw(serde_saphyr::from_str(input)?, directory, geodata)
+    }
+
+    fn from_raw(
+        raw: RawConfig,
+        directory: &Path,
+        geodata: Geodata,
+    ) -> Result<Self, Box<dyn Error>> {
         let lan = Lan {
             enabled: raw.allow_lan,
             bind_address: raw.bind_address.unwrap_or_else(|| "*".to_owned()),

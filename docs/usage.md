@@ -42,9 +42,13 @@ oxidepath -f config.yaml
 
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
+启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
+
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。
+
+`IN-TYPE` 匹配实际入站协议，忽略大小写。`SOCKS` 同时匹配 SOCKS4 和 SOCKS5，HTTP CONNECT 使用 `HTTPS`，HTTP 正向代理使用 `HTTP`。`IN-USER` 匹配区分大小写的认证用户名。可用斜杠指定多个值，例如 `IN-USER,alice/bob,DIRECT`。
 
 ## 入站认证与局域网监听
 

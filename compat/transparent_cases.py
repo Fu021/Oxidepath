@@ -29,6 +29,7 @@ ORIGIN6 = "fd00:1::3"
 TPROXY_CLIENT6 = "fd00:1::4"
 REMOTE6 = "2001:db8::10"
 FAKE_RANGE6 = "fd00:2::1/120"
+LISTENER_PORTS = range(18080, 18087)
 TIMEOUT = 5
 UP = b"transparent\x00up"
 DOWN = b"\xfftransparent down"
@@ -42,8 +43,7 @@ def exercise_transparent(binary):
     )
     if result.returncode != 0:
         raise RuntimeError(
-            "transparent proxy cases need unprivileged user namespaces "
-            f"(unshare -rn) and nftables:\n{result.stdout}\n{result.stderr}"
+            f"transparent proxy cases failed in the network namespace:\n{result.stdout}\n{result.stderr}"
         )
     return json.loads(result.stdout.strip().splitlines()[-1])
 
@@ -126,9 +126,9 @@ def run_cases(binary):
     import run
     from connection_cases import wait_snapshot
     from controller_cases import LOOPBACK, SECRET, request
-    from reload_cases import available_ports, update, wait_for_controller
+    from reload_cases import update, wait_for_controller
 
-    mixed, controller, redir, tproxy, dns, named_redir, named_tproxy = available_ports(7)
+    mixed, controller, redir, tproxy, dns, named_redir, named_tproxy = LISTENER_PORTS
     setup_network(redir, tproxy)
     results = {}
 

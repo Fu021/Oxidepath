@@ -28,6 +28,8 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -d  Set the default configuration directory\n\
                      -f  Read a YAML file or use - for standard input\n\
                      -config  Read a Base64-encoded YAML configuration\n\
+                     -ext-ctl  Override the controller address\n\
+                     -secret  Override the controller secret\n\
                      -v  Print the version";
 
 #[derive(Default)]
@@ -35,6 +37,8 @@ struct Options {
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
     config: Option<OsString>,
+    controller: Option<String>,
+    secret: Option<String>,
     check: bool,
 }
 
@@ -43,6 +47,13 @@ fn next_path(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> io::
         .next()
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} needs a path")))
+}
+
+fn next_text(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<String> {
+    arguments
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} needs a value")))
 }
 
 fn default_directory() -> PathBuf {
@@ -110,9 +121,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                         .ok_or("-config needs a Base64-encoded configuration")?,
                 );
             }
-            Some(value) if value.starts_with("-config=") || value.starts_with("--config=") => {
-                options.config = Some(value.split_once('=').unwrap().1.into());
+            Some("-ext-ctl" | "--ext-ctl") => {
+                options.controller = Some(next_text(&mut arguments, "-ext-ctl")?);
             }
+            Some("-secret" | "--secret") => {
+                options.secret = Some(next_text(&mut arguments, "-secret")?);
+            }
+            Some(value) => match value.split_once('=') {
+                Some(("-config" | "--config", value)) => options.config = Some(value.into()),
+                Some(("-ext-ctl" | "--ext-ctl", value)) => {
+                    options.controller = Some(value.to_owned())
+                }
+                Some(("-secret" | "--secret", value)) => options.secret = Some(value.to_owned()),
+                _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
+            },
             _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
         }
     }
@@ -131,7 +153,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         read_configuration(&path)?
     };
-    let config = Config::parse(&input, &directory)?;
+    let (controller, secret) = if options.check {
+        (None, None)
+    } else {
+        (
+            options
+                .controller
+                .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok())
+                .filter(|value| !value.is_empty()),
+            options
+                .secret
+                .or_else(|| env::var("CLASH_OVERRIDE_SECRET").ok())
+                .filter(|value| !value.is_empty()),
+        )
+    };
+    let config = Config::parse(&input, &directory, controller, secret)?;
     if options.check {
         println!("configuration test is successful");
         return Ok(());

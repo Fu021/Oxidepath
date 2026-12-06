@@ -134,12 +134,14 @@ impl Listener {
         address: SocketAddr,
         inbound_port: u16,
         network: Network,
+        inbound_type: &'static str,
         user: &'a str,
     ) -> RouteSource<'a> {
         match self {
             Self::Default(protocol) => RouteSource {
                 address,
                 inbound_port,
+                inbound_type,
                 name: protocol.route_name(network),
                 proxy: "",
                 rule: "",
@@ -148,6 +150,7 @@ impl Listener {
             Self::Named(listener) => RouteSource {
                 address,
                 inbound_port,
+                inbound_type,
                 name: &listener.name,
                 proxy: &listener.proxy,
                 rule: &listener.rule,
@@ -156,6 +159,7 @@ impl Listener {
             Self::Tunnel(tunnel) => RouteSource {
                 address,
                 inbound_port,
+                inbound_type,
                 name: &tunnel.name,
                 proxy: &tunnel.proxy,
                 rule: &tunnel.rule,
@@ -212,9 +216,13 @@ impl Peer {
         let config = &snapshot.config;
         let mode = config.settings().mode;
         let resolver = snapshot.resolver.as_deref();
-        let source =
-            self.listener
-                .route_source(self.source, self.inbound.port(), Network::Tcp, user);
+        let source = self.listener.route_source(
+            self.source,
+            self.inbound.port(),
+            Network::Tcp,
+            inbound_type,
+            user,
+        );
         let route = route_target(target, source, config, resolver, Network::Tcp)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;

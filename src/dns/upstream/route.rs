@@ -88,6 +88,7 @@ impl Dialer<'_> {
                 let source = RouteSource {
                     address: SocketAddr::from(([0, 0, 0, 0], 0)),
                     inbound_port: 0,
+                    inbound_type: "Inner",
                     name: "",
                     proxy: "",
                     rule: "",

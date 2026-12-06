@@ -56,8 +56,9 @@ pub enum Condition {
     DomainRegex(Box<Regex>),
     DomainWildcard(String),
     GeoSite(GeoSite),
-    InboundName {
-        names: Vec<String>,
+    Inbound {
+        kind: InboundKind,
+        values: Vec<String>,
         payload: String,
     },
     IpCidr {
@@ -106,6 +107,56 @@ pub enum PortKind {
     Destination,
     Source,
     Inbound,
+}
+
+const INBOUND_TYPES: &[&str] = &[
+    "HTTP",
+    "HTTPS",
+    "SOCKS",
+    "SOCKS4",
+    "SOCKS5",
+    "SHADOWSOCKS",
+    "SNELL",
+    "VMESS",
+    "VLESS",
+    "REDIR",
+    "TPROXY",
+    "TROJAN",
+    "TUNNEL",
+    "TUN",
+    "TUIC",
+    "HYSTERIA2",
+    "ANYTLS",
+    "MIERU",
+    "SUDOKU",
+    "TRUSTTUNNEL",
+    "SHADOWQUIC",
+    "INNER",
+];
+
+pub enum InboundKind {
+    Name,
+    Type,
+    User,
+}
+
+impl InboundKind {
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Name => "InName",
+            Self::Type => "InType",
+            Self::User => "InUser",
+        }
+    }
+
+    fn matches(&self, value: &str, source: RouteSource<'_>) -> bool {
+        match self {
+            Self::Name => value == source.name,
+            Self::User => value == source.user,
+            Self::Type if value == "SOCKS" => matches!(source.inbound_type, "Socks4" | "Socks5"),
+            Self::Type => value.eq_ignore_ascii_case(source.inbound_type),
+        }
+    }
 }
 
 enum Match {
@@ -163,7 +214,7 @@ impl Condition {
             Self::DomainRegex(pattern) => ("DomainRegex", pattern.as_str().to_owned()),
             Self::DomainWildcard(pattern) => ("DomainWildcard", pattern.clone()),
             Self::GeoSite(site) => ("GeoSite", site.payload.clone()),
-            Self::InboundName { payload, .. } => ("InName", payload.clone()),
+            Self::Inbound { kind, payload, .. } => (kind.description(), payload.clone()),
             Self::IpCidr {
                 network, source, ..
             } => (
@@ -229,18 +280,34 @@ impl Condition {
                 "UDP" => Network::Udp,
                 _ => return Err("unsupported network type, only TCP/UDP".into()),
             }),
-            "IN-NAME" => {
-                let names = payload
+            "IN-NAME" | "IN-TYPE" | "IN-USER" => {
+                let (kind, payload) = match kind {
+                    "IN-TYPE" => (InboundKind::Type, payload.to_ascii_uppercase()),
+                    "IN-USER" => (InboundKind::User, payload.to_owned()),
+                    _ => (InboundKind::Name, payload.to_owned()),
+                };
+                let values = payload
                     .split('/')
                     .map(str::trim)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                if names.iter().any(String::is_empty) {
-                    return Err("inbound name cannot be empty".into());
-                }
-                Self::InboundName {
-                    names,
-                    payload: payload.to_owned(),
+                    .map(|value| {
+                        if value.is_empty() {
+                            return Err(match kind {
+                                InboundKind::Name => "inbound name cannot be empty",
+                                InboundKind::Type => "inbound type cannot be empty",
+                                InboundKind::User => "inbound user cannot be empty",
+                            }
+                            .into());
+                        }
+                        if matches!(kind, InboundKind::Type) && !INBOUND_TYPES.contains(&value) {
+                            return Err(format!("unknown inbound type: {value}").into());
+                        }
+                        Ok(value.to_owned())
+                    })
+                    .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                Self::Inbound {
+                    kind,
+                    values,
+                    payload,
                 }
             }
             "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
@@ -347,7 +414,9 @@ impl Condition {
             | Self::DomainRegex(_)
             | Self::DomainWildcard(_)
             | Self::GeoSite(_) => self.matches_domain(flow.host),
-            Self::InboundName { names, .. } => names.iter().any(|name| name == flow.source.name),
+            Self::Inbound { kind, values, .. } => {
+                values.iter().any(|value| kind.matches(value, flow.source))
+            }
             Self::IpCidr {
                 network,
                 source,

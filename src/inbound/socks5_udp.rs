@@ -442,10 +442,13 @@ pub(super) async fn run_session(
 ) {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_deref();
-    let source =
-        inbound
-            .listener
-            .route_source(inbound.source, inbound.inbound.port(), Network::Udp, user);
+    let source = inbound.listener.route_source(
+        inbound.source,
+        inbound.inbound.port(),
+        Network::Udp,
+        inbound_type,
+        user,
+    );
     let mut ipv4 = None;
     let mut ipv6 = None;
     let mut association: Option<Socks5Association> = None;

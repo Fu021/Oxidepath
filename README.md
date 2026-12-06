@@ -26,10 +26,10 @@ Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.1
 | --- | --- |
 | **出站协议** | AnyTLS、Shadowsocks、Hysteria2、TUIC v5、Snell、Trojan、VMess、VLESS、SOCKS5、HTTP CONNECT。部分协议支持 Reality、Vision、XHTTP、gRPC、WebSocket、ECH 或 ShadowTLS。 |
 | **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、Trojan、VLESS、TCP/UDP 端口转发、Linux IPv4/IPv6 透明代理，以及支持 IPv4/IPv6 自动路由和重定向、规则集标记、接口和 UID 筛选、出口接口探测和 DNS 劫持的 Linux TUN。部分命名监听器支持 TLS 和客户端证书认证。 |
-| **路由与代理组** | 域名、CIDR、端口、协议、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件以及 `select`、`url-test`、`fallback`、`load-balance`。 |
+| **路由与代理组** | 域名、CIDR、端口、传输协议、入站类型与用户名、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件以及 `select`、`url-test`、`fallback`、`load-balance`。 |
 | **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH/DoQ 上游，域名分流、回退过滤、hosts、TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
 | **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v5 的明文与 Base64 链接、刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。 |
-| **控制器** | 本机 REST/WebSocket、浏览器 CORS 配置、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。 |
+| **控制器** | 本机 REST/WebSocket、启动参数覆盖回环地址和认证密钥、浏览器 CORS 配置、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。 |
 
 TUN 的实网长测、透明代理的更多平台及边界，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
 

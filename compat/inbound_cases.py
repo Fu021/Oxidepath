@@ -34,12 +34,11 @@ def basic(password, scheme="Basic"):
     return f"{scheme} {encoded}"
 
 
-def socks_auth(client, stream, password, methods=b"\x00\x02"):
+def socks_auth(client, stream, password, methods=b"\x00\x02", *, username=b"operator"):
     client.sendall(bytes([5, len(methods)]) + methods)
     method = stream.read(2)
     if method != b"\x05\x02":
         return [method.hex()]
-    username = b"operator"
     password = password.encode()
     client.sendall(bytes([1, len(username)]) + username + bytes([len(password)]) + password)
     return [method.hex(), stream.read(2).hex()]
@@ -98,6 +97,70 @@ def wait_for_tunnel(host, port, authorization=None):
                 pass
             time.sleep(0.02)
     raise RuntimeError("Authenticated inbound did not finish starting")
+
+
+def exercise_inbound_rules(binary, running_service, check_config, socks_address):
+    results = {}
+    for label, rule in (
+        ("unknown-type", "IN-TYPE,mixed,DIRECT"),
+        ("empty-type", "IN-TYPE,HTTP//SOCKS,DIRECT"),
+        ("empty-user", "IN-USER,operator/,DIRECT"),
+    ):
+        results[f"inbound-rule-{label}"] = check_config(binary, json.dumps({"rules": [rule]}))
+    mixed, controller = available_ports(2, udp=True)
+    config = {
+        "mixed-port": mixed,
+        "external-controller": f"{LOOPBACK}:{controller}",
+        "secret": SECRET,
+        "authentication": ["operator:password", "Operator:password", "legacy:"],
+        "rule-providers": {
+            "udp-inbound": {"type": "inline", "behavior": "classical", "payload": ["IN-TYPE,socks5"]},
+        },
+        "rules": [
+            "IN-TYPE,http / https,DIRECT",
+            "AND,((NETWORK,UDP),(RULE-SET,udp-inbound)),DIRECT",
+            "IN-USER,invalid / Operator,REJECT",
+            "AND,((IN-TYPE,socks),(IN-USER,operator / legacy)),DIRECT",
+            "MATCH,REJECT",
+        ],
+    }
+    with (
+        socket.create_server((LOOPBACK, 0)) as origin,
+        udp_socket() as datagrams,
+        running_service(binary, json.dumps(config), mixed),
+    ):
+        origin.settimeout(TIMEOUT)
+        target = origin.getsockname()[1]
+        wait_for_controller(controller)
+        wait_for_tunnel(LOOPBACK, mixed, basic("password"))
+        with socket.create_connection((LOOPBACK, mixed), TIMEOUT) as client, client.makefile("rb") as stream:
+            assert " 200 " in http_handshake(client, stream, target, basic("password"))[0]
+            results["inbound-rule-connect"] = accepted(client, stream, origin, controller)
+        with socket.create_connection((LOOPBACK, mixed), TIMEOUT) as client, client.makefile("rb") as stream:
+            client.sendall(b"\x04\x01" + target.to_bytes(2, "big") + socket.inet_aton(LOOPBACK) + b"legacy\0")
+            assert stream.read(8)[:2] == b"\x00\x5a"
+            results["inbound-rule-socks4"] = accepted(client, stream, origin, controller)
+        for username in (b"operator", b"Operator"):
+            with socket.create_connection((LOOPBACK, mixed), TIMEOUT) as client, client.makefile("rb") as stream:
+                assert socks_auth(client, stream, "password", username=username) == ["0502", "0100"]
+                assert connect_request(client, stream, socks_address(LOOPBACK, target)) == "05000001"
+                if username == b"operator":
+                    results["inbound-rule-socks5"] = accepted(client, stream, origin, controller)
+                else:
+                    try:
+                        client.sendall(UP)
+                        results["inbound-rule-user-rejected"] = stream.read(1) == b""
+                    except (ConnectionResetError, BrokenPipeError):
+                        results["inbound-rule-user-rejected"] = True
+        with udp_socket() as client:
+            address = socks_address(*datagrams.getsockname())
+            round_trip(client, mixed, datagrams, address, address)
+            results["inbound-rule-socks5-udp"] = True
+        rules = request(controller, "/rules")["body"]["rules"]
+        results["inbound-rule-display"] = [
+            [rules[index]["type"], rules[index]["payload"]] for index in (0, 2)
+        ]
+    return results
 
 
 def exercise_socks4(binary, running_service):
