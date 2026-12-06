@@ -21,11 +21,11 @@ def exercise_port_rules(
     ):
         results[f"port-rule-config-{label}"] = check_config(binary, json.dumps({"rules": [rule]}))
 
-    proxy, controller, alternate = available_ports(3)
     with (
         echo_origin() as wanted, echo_origin() as excluded, echo_origin() as ready,
         udp_socket() as origin, udp_socket() as allowed_client, udp_socket() as denied_client,
     ):
+        proxy, controller, alternate = available_ports(3, udp=True)
         target = wanted.server_address[1]
         excluded_port = excluded.server_address[1]
         ready_port = ready.server_address[1]

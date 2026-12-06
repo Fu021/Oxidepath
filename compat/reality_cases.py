@@ -257,6 +257,9 @@ def exercise_vmess_trojan_reality(binary, reference, running_service, check_conf
                                 proxy, TARGET, target, b"reality-client" * 2048,
                             )
                             with udp_socket(timeout=TIMEOUT) as sender:
-                                round_trip(sender, proxy, receiver, address, address)
+                                try:
+                                    round_trip(sender, proxy, receiver, address, address)
+                                except (OSError, AssertionError) as error:
+                                    raise AssertionError(f"{prefix}-udp failed") from error
                             results[f"{prefix}-udp"] = True
     return results

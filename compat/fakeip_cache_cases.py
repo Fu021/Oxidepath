@@ -3,9 +3,11 @@ from pathlib import Path
 import tempfile
 import time
 
-from controller_cases import LOOPBACK, SECRET, request
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from dns_cases import dns_query, dns_upstream, upstream_response
+from http_inbound_cases import ForwardHttpRelay, forward_relay
 from reload_cases import available_ports, update, wait_for_controller
+from shadowsocks_cases import stream_origin, stream_probe
 
 
 def first_answer(port, name, kind="A"):
@@ -313,7 +315,7 @@ def exercise_fakeip_flush(
     return results
 
 
-def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding, probe_fn):
+def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding):
     results = {}
     main_answers = {("cache-flush.test.", 1): ("203.0.113.10", 120)}
     proxy_answers = {("proxy-host.test.", 1): (LOOPBACK, 120)}
@@ -327,17 +329,12 @@ def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding
     with (
         dns_upstream(main_respond) as main_upstream,
         dns_upstream(proxy_respond) as proxy_upstream,
-        echo_origin() as origin,
+        stream_origin() as target,
         echo_origin() as ready,
+        forward_relay(ForwardHttpRelay) as relay,
     ):
         ready_port = ready.server_address[1]
-        target = origin.server_address[1]
-        proxy, controller, dns_port, relay_port = available_ports(4, udp=True)
-        relay_config = json.dumps({
-            "mixed-port": relay_port,
-            "log-level": "debug",
-            "rules": ["MATCH,DIRECT"],
-        })
+        proxy, controller, dns_port = available_ports(3, udp=True)
         tested_config = fakeip_config(
             proxy,
             controller,
@@ -357,14 +354,16 @@ def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding
                     "name": "Relay",
                     "type": "http",
                     "server": "proxy-host.test",
-                    "port": relay_port,
+                    "port": relay.server_address[1],
                 }
             ],
         )
-        with (
-            running_service(binary, relay_config, relay_port),
-            running_service(binary, tested_config, proxy),
-        ):
+        def probe_relay(payload):
+            if not stream_probe(proxy, LOOPBACK, target, payload):
+                return False
+            return relay.requests.get(timeout=TIMEOUT)[:3] == ("CONNECT", LOOPBACK, target)
+
+        with running_service(binary, tested_config, proxy):
             wait_for_controller(controller)
             wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
 
@@ -380,16 +379,16 @@ def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding
             cached_main = first_answer(dns_port, "cache-flush.test.", "A")
 
             proxy_key = ("udp", "proxy-host.test.", 1)
-            first_relay = probe_origin(proxy, LOOPBACK, target, origin, probe_fn, "DIRECT")
+            first_relay = probe_relay(b"first DNS relay")
             after_first_queries = proxy_upstream.queries[proxy_key]
-            second_relay = probe_origin(proxy, LOOPBACK, target, origin, probe_fn, "DIRECT")
+            second_relay = probe_relay(b"cached DNS relay")
             after_second_queries = proxy_upstream.queries[proxy_key]
 
             flush_response = request(controller, "/cache/dns/flush", "POST")
             time.sleep(0.05)
 
             flushed_main = first_answer(dns_port, "cache-flush.test.", "A")
-            third_relay = probe_origin(proxy, LOOPBACK, target, origin, probe_fn, "DIRECT")
+            third_relay = probe_relay(b"flushed DNS relay")
             after_third_queries = proxy_upstream.queries[proxy_key]
 
             results["cache-dns-flush-active"] = {
@@ -397,9 +396,9 @@ def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding
                 "main-first": first_main,
                 "main-cached": cached_main,
                 "main-flushed": flushed_main,
-                "relay-first-ok": first_relay["origin-contacted"],
-                "relay-second-ok": second_relay["origin-contacted"],
-                "relay-third-ok": third_relay["origin-contacted"],
+                "relay-first-ok": first_relay,
+                "relay-second-ok": second_relay,
+                "relay-third-ok": third_relay,
                 "proxy-dns-cached": after_first_queries > 0
                 and after_second_queries == after_first_queries,
                 "proxy-dns-flushed": after_third_queries > after_second_queries,
@@ -450,6 +449,6 @@ def exercise_fakeip_and_cache(
             )
         )
     results.update(
-        exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding, probe_fn)
+        exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding)
     )
     return results
