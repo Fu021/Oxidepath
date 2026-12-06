@@ -486,7 +486,7 @@ pub(super) async fn run_session(
                 let mut target = packet.target;
                 let mut route_info = None;
                 if first {
-                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, ..}))) = tokio::time::timeout(
+                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
                         route_target(target, source, config, resolver, Network::Udp),
                     ).await else { break };
@@ -505,7 +505,7 @@ pub(super) async fn run_session(
                     }
                     target = routed;
                     direct_route = matches!(selection.policy, Policy::Direct | Policy::Compatible);
-                    route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process));
+                    route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules));
                 } else if cached.is_none()
                     && let Some(ip) = original_ip
                     && let Some(resolver) = resolver
@@ -732,16 +732,16 @@ pub(super) async fn run_session(
                         continue;
                     }
                 }
-                if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process)) = route_info {
+                if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules)) = route_info {
                     let remote = match &selection.policy {
-                        Policy::Proxy(entry) => entry.server().host.clone(),
+                        Policy::Proxy(entry) => entry.server().map_or_else(String::new, |server| server.host.clone()),
                         _ => String::new(),
                     };
                     guard = Some(manager.register(Metadata {
                         source: inbound.source, inbound: inbound.inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
                         network: "udp", inbound_type, dscp: inbound.dscp, inbound_name: inbound.listener.metadata_name(Network::Udp),
-                        inbound_user: user.to_owned(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
+                        inbound_user: user.to_owned(), rematch_name, special_proxy: source.proxy.to_owned(), special_rules,
                         host, dns_mode, rule, source_asn, destination_asn, process,
                     }, config.settings().mode));
                 }

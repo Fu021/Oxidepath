@@ -17,7 +17,7 @@ use tokio::{task, time::timeout};
 use crate::{
     config::{Config, Mode},
     dns::{Resolver, domain::lower_simple},
-    outbound::{Outbounds, Policy, Selection, SelectionContext},
+    outbound::{Entry, Outbounds, Policy, Selection, SelectionContext},
     process::{self, FindMode, Owner},
     ranges::{U8Ranges, U16Ranges, U32Ranges},
     tunnel::{Network, RouteSource},
@@ -40,6 +40,8 @@ pub struct Decision {
     pub source_asn: String,
     pub destination_asn: String,
     pub(crate) process: Option<Arc<Owner>>,
+    pub(crate) rematch_name: String,
+    pub(crate) special_rules: String,
 }
 
 pub enum Condition {
@@ -142,6 +144,7 @@ pub enum InboundKind {
     Name,
     Type,
     User,
+    RematchName,
 }
 
 impl InboundKind {
@@ -150,15 +153,19 @@ impl InboundKind {
             Self::Name => "InName",
             Self::Type => "InType",
             Self::User => "InUser",
+            Self::RematchName => "RematchName",
         }
     }
 
-    fn matches(&self, value: &str, source: RouteSource<'_>) -> bool {
+    fn matches(&self, value: &str, flow: &RuleContext<'_>) -> bool {
         match self {
-            Self::Name => value == source.name,
-            Self::User => value == source.user,
-            Self::Type if value == "SOCKS" => matches!(source.inbound_type, "Socks4" | "Socks5"),
-            Self::Type => value.eq_ignore_ascii_case(source.inbound_type),
+            Self::Name => value == flow.source.name,
+            Self::User => value == flow.source.user,
+            Self::RematchName => value == flow.rematch_name,
+            Self::Type if value == "SOCKS" => {
+                matches!(flow.source.inbound_type, "Socks4" | "Socks5")
+            }
+            Self::Type => value.eq_ignore_ascii_case(flow.source.inbound_type),
         }
     }
 }
@@ -329,10 +336,11 @@ impl Condition {
                     payload: payload.to_owned(),
                 }
             }
-            "IN-NAME" | "IN-TYPE" | "IN-USER" => {
+            "IN-NAME" | "IN-TYPE" | "IN-USER" | "REMATCH-NAME" => {
                 let (kind, payload) = match kind {
                     "IN-TYPE" => (InboundKind::Type, payload.to_ascii_uppercase()),
                     "IN-USER" => (InboundKind::User, payload.to_owned()),
+                    "REMATCH-NAME" => (InboundKind::RematchName, payload.to_owned()),
                     _ => (InboundKind::Name, payload.to_owned()),
                 };
                 let values = payload
@@ -344,6 +352,7 @@ impl Condition {
                                 InboundKind::Name => "inbound name cannot be empty",
                                 InboundKind::Type => "inbound type cannot be empty",
                                 InboundKind::User => "inbound user cannot be empty",
+                                InboundKind::RematchName => "rematch name cannot be empty",
                             }
                             .into());
                         }
@@ -475,7 +484,7 @@ impl Condition {
             | Self::DomainWildcard(_)
             | Self::GeoSite(_) => self.matches_domain(flow.host),
             Self::Inbound { kind, values, .. } => {
-                values.iter().any(|value| kind.matches(value, flow.source))
+                values.iter().any(|value| kind.matches(value, flow))
             }
             Self::Ip {
                 matcher,
@@ -857,6 +866,8 @@ impl RuleTable {
             find_process: settings.find_process_mode != FindMode::Off
                 && !source.address.ip().is_unspecified(),
             process: None,
+            rematch_name: String::new(),
+            special_rules: source.rule.to_owned(),
         };
         if settings.find_process_mode == FindMode::Always {
             flow.process().await;
@@ -871,35 +882,53 @@ impl RuleTable {
                     source_asn: flow.source_asn,
                     destination_asn: flow.destination_asn,
                     process: flow.process.flatten(),
+                    rematch_name: flow.rematch_name,
+                    special_rules: flow.special_rules,
                 };
             }
             Mode::Rule => {
-                let rules = config.sub_rules.get(source.rule).unwrap_or(&config.rules);
-                for rule in &rules.0 {
-                    if rule.stats.lock().unwrap().disabled {
-                        continue;
-                    }
-                    let matched = rule.matching_selection(&mut flow).await;
-                    let mut stats = rule.stats.lock().unwrap();
-                    if let Some(selection) = matched {
-                        stats.hit_count += 1;
-                        stats.hit_at = Some(SystemTime::now());
-                        if matches!(selection.policy, Policy::Pass)
-                            || (matches!(network, Network::Udp) && !selection.udp)
-                        {
+                let mut rematches = HashSet::new();
+                'rematch: loop {
+                    let rules = config
+                        .sub_rules
+                        .get(&flow.special_rules)
+                        .unwrap_or(&config.rules);
+                    for rule in &rules.0 {
+                        if rule.stats.lock().unwrap().disabled {
                             continue;
                         }
-                        return Decision {
-                            selection,
-                            rule: Some(rule.condition.description()),
-                            destination: flow.destination,
-                            source_asn: flow.source_asn,
-                            destination_asn: flow.destination_asn,
-                            process: flow.process.flatten(),
-                        };
+                        let matched = rule.matching_selection(&mut flow).await;
+                        let mut stats = rule.stats.lock().unwrap();
+                        if let Some(selection) = matched {
+                            stats.hit_count += 1;
+                            stats.hit_at = Some(SystemTime::now());
+                            if let Policy::Proxy(proxy) = &selection.policy
+                                && let Entry::Rematch(rematch) = proxy.as_ref()
+                            {
+                                if rematches.insert(rematch.name.clone()) {
+                                    rematch.apply(&mut flow.rematch_name, &mut flow.special_rules);
+                                    continue 'rematch;
+                                }
+                            } else if matches!(selection.policy, Policy::Pass)
+                                || (matches!(network, Network::Udp) && !selection.udp)
+                            {
+                                continue;
+                            }
+                            return Decision {
+                                selection,
+                                rule: Some(rule.condition.description()),
+                                destination: flow.destination,
+                                source_asn: flow.source_asn,
+                                destination_asn: flow.destination_asn,
+                                process: flow.process.flatten(),
+                                rematch_name: flow.rematch_name,
+                                special_rules: flow.special_rules,
+                            };
+                        }
+                        stats.miss_count += 1;
+                        stats.miss_at = Some(SystemTime::now());
                     }
-                    stats.miss_count += 1;
-                    stats.miss_at = Some(SystemTime::now());
+                    break;
                 }
             }
         }
@@ -910,6 +939,8 @@ impl RuleTable {
             source_asn: flow.source_asn,
             destination_asn: flow.destination_asn,
             process: flow.process.flatten(),
+            rematch_name: flow.rematch_name,
+            special_rules: flow.special_rules,
         }
     }
 }
@@ -927,6 +958,8 @@ struct RuleContext<'a> {
     destination_asn: String,
     find_process: bool,
     process: Option<Option<Arc<Owner>>>,
+    rematch_name: String,
+    special_rules: String,
 }
 
 impl RuleContext<'_> {

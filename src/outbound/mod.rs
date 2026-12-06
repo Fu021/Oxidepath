@@ -71,7 +71,7 @@ pub(crate) use vless::{VlessAssociation, VlessStream};
 use vmess::{Vmess, VmessOptions};
 pub(crate) use vmess::{VmessAssociation, VmessStream};
 
-use crate::tunnel::{Network, Target};
+use crate::tunnel::{Network, Target, statistics::make_id};
 
 const RESERVED: &[&str] = &[
     "DIRECT",
@@ -97,6 +97,34 @@ pub(crate) enum RawOutbound {
     Snell(SnellOptions),
     Vless(VlessOptions),
     Vmess(VmessOptions),
+    Rematch(RematchOptions),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct RematchOptions {
+    name: String,
+    target_rematch_name: Option<String>,
+    target_sub_rule: Option<String>,
+}
+
+pub(crate) struct Rematch {
+    pub name: String,
+    pub id: String,
+    pub health: HealthHistory,
+    pub target_rematch_name: Option<String>,
+    pub target_sub_rule: Option<String>,
+}
+
+impl Rematch {
+    pub fn apply(&self, name: &mut String, rule: &mut String) {
+        if let Some(target) = &self.target_rematch_name {
+            name.clone_from(target);
+        }
+        if let Some(target) = &self.target_sub_rule {
+            rule.clone_from(target);
+        }
+    }
 }
 
 pub(crate) enum Entry {
@@ -110,6 +138,7 @@ pub(crate) enum Entry {
     Snell(Snell),
     Vless(Vless),
     Vmess(Box<Vmess>),
+    Rematch(Rematch),
 }
 
 impl Entry {
@@ -125,6 +154,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
+            Self::Rematch(proxy) => &proxy.name,
         }
     }
 
@@ -140,6 +170,7 @@ impl Entry {
             Self::Snell(_) => "Snell",
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
+            Self::Rematch(_) => "Rematch",
         }
     }
 
@@ -154,11 +185,12 @@ impl Entry {
             Self::Snell(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
+            Self::Rematch(_) => true,
         }
     }
 
-    pub(crate) fn server(&self) -> &Target {
-        match self {
+    pub(crate) fn server(&self) -> Option<&Target> {
+        Some(match self {
             Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
@@ -169,7 +201,8 @@ impl Entry {
             Self::Snell(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
-        }
+            Self::Rematch(_) => return None,
+        })
     }
 
     pub fn id(&self) -> &str {
@@ -184,6 +217,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
+            Self::Rematch(proxy) => &proxy.id,
         }
     }
 
@@ -199,6 +233,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
+            Self::Rematch(proxy) => &proxy.health,
         }
     }
 
@@ -216,6 +251,20 @@ impl Entry {
             RawOutbound::Snell(options) => Self::Snell(Snell::new(options)?),
             RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawOutbound::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
+            RawOutbound::Rematch(options) => {
+                if options.name.is_empty()
+                    || (options.target_rematch_name.is_none() && options.target_sub_rule.is_none())
+                {
+                    return Err(invalid("rematch requires a name and a target"));
+                }
+                Self::Rematch(Rematch {
+                    name: options.name,
+                    id: make_id(),
+                    health: HealthHistory::default(),
+                    target_rematch_name: options.target_rematch_name,
+                    target_sub_rule: options.target_sub_rule,
+                })
+            }
         })
     }
 }

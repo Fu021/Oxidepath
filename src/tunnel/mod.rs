@@ -90,6 +90,8 @@ pub(crate) struct Route {
     pub destination_asn: String,
     pub dns_mode: &'static str,
     pub process: Option<Arc<Owner>>,
+    pub rematch_name: String,
+    pub special_rules: String,
 }
 
 type MultiplexedStream =
@@ -137,6 +139,9 @@ pub(crate) async fn dial_policy(
     let resolver = resolver.map(Arc::as_ref);
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
+            if matches!(proxy.as_ref(), Entry::Rematch(_)) {
+                return Ok((rejected(false), IpAddr::from([0, 0, 0, 0])));
+            }
             if let Entry::Vless(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((
@@ -195,7 +200,7 @@ pub(crate) async fn dial_policy(
                     remote,
                 ));
             }
-            proxy.server()
+            proxy.server().ok_or(io::ErrorKind::Unsupported)?
         }
         Policy::Direct | Policy::Compatible => target,
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -223,7 +228,8 @@ pub(crate) async fn dial_policy(
             | Entry::Trojan(_)
             | Entry::Tuic(_)
             | Entry::Vless(_)
-            | Entry::Vmess(_) => unreachable!(),
+            | Entry::Vmess(_)
+            | Entry::Rematch(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),
     };
@@ -292,7 +298,7 @@ pub(crate) async fn route_target(
             (host, address, address)
         }
     };
-    let decision = if source.proxy.is_empty() {
+    let mut decision = if source.proxy.is_empty() {
         RuleTable::policy(
             config,
             host,
@@ -324,10 +330,20 @@ pub(crate) async fn route_target(
             source_asn: String::new(),
             destination_asn: String::new(),
             process: None,
+            rematch_name: String::new(),
+            special_rules: source.rule.to_owned(),
         }
     };
     if matches!(decision.selection.policy, Policy::Pass | Policy::PassRule) {
         return Ok(None);
+    }
+    if let Policy::Proxy(proxy) = &decision.selection.policy
+        && let Entry::Rematch(rematch) = proxy.as_ref()
+    {
+        if network == Network::Udp {
+            return Ok(None);
+        }
+        rematch.apply(&mut decision.rematch_name, &mut decision.special_rules);
     }
     let dns_mode = if matches!(network, Network::Tcp) && dial_ip.is_some() && !host.is_empty() {
         "hosts"
@@ -354,5 +370,7 @@ pub(crate) async fn route_target(
         destination_asn: decision.destination_asn,
         dns_mode,
         process: decision.process,
+        rematch_name: decision.rematch_name,
+        special_rules: decision.special_rules,
     }))
 }

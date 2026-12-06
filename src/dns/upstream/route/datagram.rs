@@ -102,7 +102,7 @@ impl Datagram {
             Entry::Vmess(proxy) => {
                 Transport::Vmess(Box::new(proxy.associate(address, config, resolver).await?))
             }
-            Entry::Http(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Entry::Http(_) | Entry::Rematch(_) => return Err(io::ErrorKind::Unsupported.into()),
         };
         Ok(Self { address, transport })
     }

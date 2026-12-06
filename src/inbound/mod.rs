@@ -14,7 +14,7 @@ use tokio::{
 use tokio_rustls::server::TlsStream;
 
 use crate::{
-    outbound::Policy,
+    outbound::{Entry, Policy},
     runtime::Snapshot,
     tunnel::{
         Network, RouteSource, Target, TcpTunnel, dial, rejected, route_target,
@@ -236,6 +236,9 @@ impl Peer {
         let (stream, remote) = match route.selection.policy {
             Policy::Reject => (rejected(false), String::new()),
             Policy::RejectDrop => (rejected(true), String::new()),
+            Policy::Proxy(ref proxy) if matches!(proxy.as_ref(), Entry::Rematch(_)) => {
+                (rejected(false), String::new())
+            }
             _ => {
                 let (stream, remote) = timeout(
                     DIAL_TIMEOUT,
@@ -264,8 +267,9 @@ impl Peer {
                 dscp: self.dscp,
                 inbound_name: self.listener.metadata_name(Network::Tcp),
                 inbound_user: user.to_owned(),
+                rematch_name: route.rematch_name,
                 special_proxy: source.proxy.to_owned(),
-                special_rules: source.rule.to_owned(),
+                special_rules: route.special_rules,
                 host: route.host,
                 dns_mode: route.dns_mode,
                 rule: route.rule,

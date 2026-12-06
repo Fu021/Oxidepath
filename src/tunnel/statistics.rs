@@ -53,6 +53,7 @@ pub struct Metadata {
     pub dscp: u8,
     pub inbound_name: Cow<'static, str>,
     pub inbound_user: String,
+    pub rematch_name: String,
     pub special_proxy: String,
     pub special_rules: String,
     pub host: String,
@@ -128,7 +129,7 @@ impl Serialize for Metadata {
         object.serialize_field("inboundPort", &self.inbound.port().to_string())?;
         object.serialize_field("inboundName", &self.inbound_name)?;
         object.serialize_field("inboundUser", &self.inbound_user)?;
-        object.serialize_field("rematchName", "")?;
+        object.serialize_field("rematchName", &self.rematch_name)?;
         object.serialize_field("host", &self.host)?;
         object.serialize_field("dnsMode", self.dns_mode)?;
         let process = self.process.as_deref();

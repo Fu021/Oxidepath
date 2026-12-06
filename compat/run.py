@@ -68,7 +68,7 @@ from mrs_cases import exercise_mrs, mrs_fixtures
 from named_listener_cases import exercise_named_listeners
 from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
-from policy_cases import exercise_pass_policies
+from policy_cases import exercise_pass_policies, exercise_rematch
 from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
@@ -727,6 +727,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_ip_suffix(binary))
     results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
     results.update(exercise_pass_policies(binary, running_service, socks_address))
+    results.update(exercise_rematch(binary, running_service, check_config, socks_address))
     results.update(exercise_reject_drop(
         binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
     ))
