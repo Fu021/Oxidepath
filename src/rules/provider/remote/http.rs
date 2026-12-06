@@ -10,11 +10,11 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::percent_decode_str;
-use tokio::net::TcpStream;
 use tokio_util::{either::Either, task::AbortOnDropHandle};
 use url::{Position, Url};
 
 use crate::{
+    egress,
     outbound::{Policy, connect_http_origin},
     runtime::Snapshot,
     tunnel::{Network, RouteSource, Target, dial, route_target},
@@ -80,7 +80,10 @@ pub(super) async fn get(
     };
     let stream = match snapshot {
         Some(snapshot) => Either::Left(Box::new(connect(snapshot, proxy, target).await?)),
-        None => Either::Right(TcpStream::connect((host.as_str(), target.port)).await?),
+        None => {
+            let addresses = egress::lookup(&host, target.port, true).await?;
+            Either::Right(egress::connect(&addresses, None).await?)
+        }
     };
     let (stream, http2) = if url.scheme() == "https" {
         let stream = connect_http_origin(stream, &host).await?;

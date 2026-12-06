@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
 };
 
@@ -119,12 +119,7 @@ impl Socks5 {
         if relay.ip().is_unspecified() {
             relay.set_ip(peer);
         }
-        let socket = UdpSocket::bind(if relay.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        })
-        .await?;
+        let socket = crate::egress::udp(relay, None).await?;
         socket.connect(relay).await?;
         Ok(Socks5Association { socket, control })
     }

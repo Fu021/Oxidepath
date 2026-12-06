@@ -1,6 +1,6 @@
 use std::{
     io::{self, IoSliceMut},
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
@@ -18,7 +18,7 @@ use tokio_util::sync::PollSemaphore;
 
 use super::{Dialer, Udp, datagram::Datagram};
 use crate::{
-    dns::is_unicast,
+    egress,
     tunnel::{Target, quic},
 };
 
@@ -33,9 +33,9 @@ impl Dialer<'_> {
         let mut error = io::ErrorKind::AddrNotAvailable.into();
         for address in self.addresses(target).await? {
             let result = match self.udp(target, address).await? {
-                Udp::Direct(None) => quic::connect(config, address, &target.host).await,
-                Udp::Direct(Some(interface)) => {
-                    connect_direct(config, address, &target.host, interface).await
+                Udp::Direct(interface) => {
+                    let endpoint = quic::client_endpoint(address, interface)?;
+                    quic::connect_endpoint(endpoint, config, address, &target.host).await
                 }
                 Udp::Proxy(entry) => {
                     async {
@@ -58,31 +58,6 @@ impl Dialer<'_> {
         }
         Err(error)
     }
-}
-
-async fn connect_direct(
-    config: &ClientConfig,
-    address: SocketAddr,
-    host: &str,
-    interface: &str,
-) -> io::Result<(Endpoint, Connection)> {
-    if !is_unicast(address.ip().to_canonical()) {
-        return quic::connect(config, address, host).await;
-    }
-    let socket = UdpSocket::bind(quic::bind_address(address))?;
-    #[cfg(target_os = "linux")]
-    socket2::SockRef::from(&socket).bind_device(Some(interface.as_bytes()))?;
-    #[cfg(not(target_os = "linux"))]
-    if !interface.is_empty() {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    let endpoint = Endpoint::new(
-        EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )?;
-    quic::connect_endpoint(endpoint, config, address, host).await
 }
 
 struct QueuedPacket {
@@ -203,6 +178,6 @@ impl AsyncUdpSocket for Socket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(quic::bind_address(self.remote))
+        Ok(egress::udp_address(self.remote))
     }
 }

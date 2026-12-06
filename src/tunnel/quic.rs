@@ -1,29 +1,46 @@
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{SocketAddr, UdpSocket},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
-use quinn::{ClientConfig, Connection, Endpoint, SendStream};
+use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, SendStream, TokioRuntime};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::egress;
 
 pub(crate) async fn connect(
     config: &ClientConfig,
     address: SocketAddr,
     server_name: &str,
 ) -> io::Result<(Endpoint, Connection)> {
-    let endpoint = Endpoint::client(bind_address(address))?;
+    let endpoint = client_endpoint(address, None)?;
     connect_endpoint(endpoint, config, address, server_name).await
 }
 
-pub(crate) fn bind_address(address: SocketAddr) -> SocketAddr {
-    if address.is_ipv4() {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+pub(crate) fn client_endpoint(
+    address: SocketAddr,
+    interface: Option<&str>,
+) -> io::Result<Endpoint> {
+    if interface.is_none() && !egress::detecting() {
+        return Endpoint::client(egress::udp_address(address));
     }
+    let socket = udp_socket(address, interface)?;
+    Endpoint::new(
+        EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(TokioRuntime),
+    )
+}
+
+pub(super) fn udp_socket(address: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(egress::udp_address(address))?;
+    egress::bind_interface(SockRef::from(&socket), address, interface)?;
+    Ok(socket)
 }
 
 pub(crate) async fn connect_endpoint(

@@ -29,9 +29,28 @@ use crate::{
 };
 
 pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let shutdown = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let shutdown = std::future::pending::<()>();
+    let controller = match config.controller {
+        Some(address) => Some(TcpListener::bind(address).await.map_err(|error| {
+            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
+        })?),
+        None => None,
+    };
     let mut tasks = JoinSet::new();
     let manager = Arc::new(Manager::default());
-    let controller_address = config.controller;
     let (runtime, mut failures) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
     let snapshot = runtime.snapshot();
@@ -57,23 +76,27 @@ pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io
         ticker.tick().await;
         Ok(())
     });
-    if let Some(address) = controller_address {
-        let listener = TcpListener::bind(address).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
-        })?;
+    if let Some(listener) = controller {
         tasks.spawn(controller::serve(
             listener,
             Arc::clone(&runtime),
             Arc::clone(&manager),
         ));
     }
-    tokio::select! {
+    let result = tokio::select! {
         result = tasks.join_next() => match result {
-            Some(result) => result?,
+            Some(result) => result.map_err(io::Error::other).and_then(|result| result),
             None => Err(io::Error::other("runtime stopped")),
         },
         result = failures.recv() => Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
+        _ = shutdown => Ok(()),
+    };
+    tasks.shutdown().await;
+    #[cfg(target_os = "linux")]
+    if let Some(service) = runtime.services.lock().await.tun.take() {
+        service.stop().await;
     }
+    result
 }
 
 pub struct Snapshot {
@@ -135,6 +158,14 @@ struct TunService {
     config: crate::inbound::tun::Config,
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl TunService {
+    async fn stop(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
 }
 
 struct TunnelService {
@@ -539,8 +570,7 @@ impl Runtime {
             return;
         }
         if let Some(service) = services.tun.take() {
-            service.stop.cancel();
-            let _ = service.task.await;
+            service.stop().await;
         }
         if let Some(config) = config {
             match crate::inbound::tun::bind(config) {

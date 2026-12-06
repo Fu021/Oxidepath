@@ -19,10 +19,13 @@ UP = b"tun\x00up"
 DOWN = b"\xfftun down"
 
 
-def exercise_tun(binary, stack="gvisor"):
+def exercise_tun(binary, stack="gvisor", *, auto_route=False):
+    script = Path(__file__).with_name("tun_auto_route_cases.py") if auto_route else Path(__file__)
+    arguments = [str(Path(binary).resolve())]
+    if not auto_route:
+        arguments = ["--inside", *arguments, "--stack", stack]
     result = subprocess.run(
-        ["unshare", "-rn", sys.executable, "-B", str(Path(__file__).resolve()),
-         "--inside", str(Path(binary).resolve()), "--stack", stack],
+        ["unshare", "-rn", sys.executable, "-B", str(script.resolve()), *arguments],
         capture_output=True, text=True, timeout=180, cwd=Path(__file__).resolve().parent,
     )
     if result.returncode:
@@ -31,7 +34,23 @@ def exercise_tun(binary, stack="gvisor"):
 
 
 def command(*arguments):
-    subprocess.run(arguments, check=True, capture_output=True, text=True)
+    try:
+        subprocess.run(arguments, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        error.add_note(error.stderr)
+        raise
+
+
+def wait_for_device():
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        link = subprocess.run(
+            ["ip", "-j", "link", "show", "up", "dev", DEVICE], capture_output=True, text=True,
+        )
+        if link.returncode == 0 and json.loads(link.stdout):
+            return
+        time.sleep(0.05)
+    raise TimeoutError("TUN device did not become ready")
 
 
 def dns_packet(name, kind, identifier):
@@ -47,10 +66,11 @@ def exchange_dns(source, target, kind, protocol):
     from dns_cases import decode_dns_reply
 
     name = "tun-origin6.test." if kind == "AAAA" else "tun-origin.test."
-    family = socket.AF_INET6 if ":" in source else socket.AF_INET
+    family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
     transport = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
     with socket.socket(family, transport) as client:
-        client.bind((source, 0))
+        if source is not None:
+            client.bind((source, 0))
         client.settimeout(5)
         client.connect(target)
         if protocol == "udp":
@@ -127,6 +147,7 @@ def dns_and_ipv6_cases(binary, config, mixed, controller):
     }
 
     def routes():
+        wait_for_device()
         command("ip", "route", "replace", "192.0.2.0/24", "dev", DEVICE, "table", "101")
         for network in ("2001:db8::/32", "fd00::/120", f"{ORIGIN6}/128"):
             command("ip", "-6", "route", "replace", network, "dev", DEVICE, "table", "101")
@@ -246,13 +267,7 @@ def run_cases(binary, stack):
                 "auto-detect-interface": settings.get("auto-detect-interface"),
                 "dns-hijack": settings.get("dns-hijack"),
             }
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if subprocess.run(["ip", "link", "show", "dev", DEVICE], capture_output=True).returncode == 0:
-                    break
-                time.sleep(0.05)
-            else:
-                raise RuntimeError("TUN device was not created")
+            wait_for_device()
             command("ip", "rule", "add", "from", f"{CLIENT}/32", "lookup", "101")
             command("ip", "route", "add", "198.18.0.0/16", "dev", DEVICE, "table", "101")
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
@@ -359,6 +374,7 @@ def run_cases(binary, stack):
                 ["ip", "link", "show", "dev", DEVICE], capture_output=True,
             ).returncode != 0
             results["tun-reload-enable"] = update(controller, payload=json.dumps(config))
+            wait_for_device()
             command("ip", "route", "add", "198.18.0.0/16", "dev", DEVICE, "table", "101")
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                 client.bind((CLIENT, 0))
@@ -408,6 +424,13 @@ def main():
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, stack), f"{stack} candidate")
             observations[stack] = observed
+        if "gvisor" in stacks:
+            observed = exercise_tun(reference, auto_route=True)
+            run.compare(observed, exercise_tun(reference, auto_route=True), "auto-route reference repeat")
+            run.compare(golden["auto-route"], observed, "auto-route reference")
+            if args.candidate:
+                run.compare(observed, exercise_tun(args.candidate, auto_route=True), "auto-route candidate")
+            observations["auto-route"] = observed
     if args.observe:
         print(json.dumps(observations, ensure_ascii=False, indent=2))
     total = sum(map(len, observations.values()))

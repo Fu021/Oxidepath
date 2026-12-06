@@ -102,25 +102,28 @@ rules:
 
 ## Linux TUN
 
-开发版可创建 TUN 接口并转发经系统路由送入接口的 IPv4 和 IPv6 TCP、UDP。运行环境需要可访问 `/dev/net/tun`，进程需要在对应网络命名空间中拥有 `CAP_NET_ADMIN`。启用时须显式关闭自动路由和出口接口探测。
+Linux TUN 转发经接口收到的 IPv4 和 IPv6 TCP、UDP。进程需要可访问 `/dev/net/tun`，并在对应网络命名空间中拥有 `CAP_NET_ADMIN`。自动路由和出口接口探测需要 iproute2 的 `ip` 命令，启用 TUN 时两项都默认开启。
 
 ```yaml
 tun:
   enable: true
   device: oxidepath0
   stack: gvisor
-  auto-route: false
-  auto-detect-interface: false
-  dns-hijack: []
+  auto-route: true
+  auto-detect-interface: true
 rules:
   - MATCH,DIRECT
 ```
 
-启动后用 `ip link show dev oxidepath0` 确认接口已创建，再把所需的目的网段手动路由到该接口。例如，使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获的范围包含真实目标地址，请用策略路由排除 Oxidepath 自身的出站连接，避免环路。
+自动路由默认使用路由表 `2022` 和规则优先级 `9000`，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用空闲编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。
+
+出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。强制终止进程后可能需要清理遗留的策略规则。
+
+手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，被截获的请求收到 `SERVFAIL`。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持和配置重载。长期运行留待实网验证。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、出口切换和配置重载。长期运行留待实网验证。
 
 ## 配置端口转发
 

@@ -16,6 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    egress,
     outbound::{
         AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association, Stream,
         TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
@@ -399,14 +400,7 @@ async fn send_direct(
 ) -> io::Result<usize> {
     let socket = match socket {
         Some(socket) => socket,
-        None => {
-            let bind = if address.is_ipv4() {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            };
-            socket.insert(UdpSocket::bind(bind).await?)
-        }
+        None => socket.insert(egress::udp(address, None).await?),
     };
     socket.send_to(payload, address).await
 }

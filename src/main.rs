@@ -1,6 +1,7 @@
 mod config;
 mod controller;
 mod dns;
+mod egress;
 mod inbound;
 mod outbound;
 mod process;

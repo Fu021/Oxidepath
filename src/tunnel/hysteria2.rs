@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     future::{Future, pending},
     io,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -402,9 +402,9 @@ impl Dialer {
         bandwidth: Option<Arc<brutal::Bandwidth>>,
     ) -> io::Result<(Endpoint, Option<Arc<hop::Socket>>)> {
         if hopping.is_none() && self.obfuscation.is_none() && bandwidth.is_none() {
-            return Ok((Endpoint::client(quic::bind_address(address))?, None));
+            return Ok((quic::client_endpoint(address, None)?, None));
         }
-        let socket = UdpSocket::bind(quic::bind_address(address))?;
+        let socket = quic::udp_socket(address, None)?;
         socket.set_nonblocking(true)?;
         let runtime = Arc::new(TokioRuntime);
         let mut socket = runtime.wrap_udp_socket(socket)?;

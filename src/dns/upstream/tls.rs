@@ -4,7 +4,10 @@ use hickory_proto::op::Message;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::outbound::{TlsClient, tls_dns_client};
+use crate::{
+    egress,
+    outbound::{TlsClient, tls_dns_client},
+};
 
 use super::{encrypted::EncryptedTarget, exchange_frame, route::Dialer};
 
@@ -53,7 +56,7 @@ impl TlsServer {
             return self
                 .exchange_with(packet, request, || async {
                     let addresses = self.target.addresses(dialer.bootstrap).await?;
-                    TcpStream::connect(addresses.as_slice()).await
+                    egress::connect(&addresses, None).await
                 })
                 .await;
         }
@@ -68,7 +71,8 @@ impl TlsServer {
         request: &Message,
     ) -> io::Result<Message> {
         let address = self.address().ok_or(io::ErrorKind::InvalidInput)?;
-        self.exchange_with(packet, request, || TcpStream::connect(address))
+        let addresses = [address];
+        self.exchange_with(packet, request, || egress::connect(&addresses, None))
             .await
     }
 

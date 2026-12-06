@@ -6,7 +6,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 
 ## 流量与配置边界
 
-- `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux TUN 将接口读入的 IP 包交给 Rust 用户态栈。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。四种 TUN 配置共用该栈，系统路由由部署方管理。
+- `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux TUN 将接口读入的 IP 包交给 Rust 用户态栈。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。TUN 服务管理其自动安装的策略路由，`egress.rs` 为出站、DNS 和下载套接字提供一致的出口选择。
 - `tunnel/` 统一目标归一化、路由和连接统计。`rules/` 匹配规则并管理规则集，`dns/` 管理解析、缓存和 fake-IP 映射，`outbound/` 处理出站协议、代理组和节点订阅。
 - 代理订阅、规则集和地理数据库共享下载实现。启动、刷新和重载按对应快照使用出站、规则与 DNS。
 - 行为差分放在 `compat/`，共用的回环服务夹具放在 `examples/`，基准脚本和逐轮原始结果分别放在 `benchmarks/` 和 `benchmarks/results/`。测试范围和入口见[兼容性矩阵](../compat/README.md)。

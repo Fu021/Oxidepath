@@ -5,12 +5,12 @@ use std::{
 };
 
 use percent_encoding::percent_decode_str;
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio_util::either::Either;
 
 use super::{Bootstrap, Resolver};
 use crate::{
-    dns::is_unicast,
+    egress,
     outbound::{Entry, Policy, Selection, SelectionContext},
     rules::RuleTable,
     tunnel::{Network, RouteSource, Target, TcpTunnel, dial_policy, hysteria2},
@@ -45,7 +45,6 @@ impl Selector {
         matches!(self, Self::Direct)
     }
 }
-
 pub(super) type Tcp = Either<TcpStream, Box<TcpTunnel>>;
 
 pub(super) enum Udp<'a> {
@@ -140,7 +139,7 @@ impl Dialer<'_> {
                 } else {
                     addresses
                 };
-                connect_direct(&addresses, interface)
+                egress::connect(&addresses, interface)
                     .await
                     .map(Either::Left)
             }
@@ -169,34 +168,4 @@ impl Dialer<'_> {
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
-}
-
-async fn connect_direct(
-    addresses: &[SocketAddr],
-    interface: Option<&str>,
-) -> io::Result<TcpStream> {
-    let Some(interface) = interface else {
-        return TcpStream::connect(addresses).await;
-    };
-    let mut error = io::ErrorKind::AddrNotAvailable.into();
-    for address in addresses {
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        if is_unicast(address.ip().to_canonical()) {
-            #[cfg(target_os = "linux")]
-            socket.bind_device(Some(interface.as_bytes()))?;
-            #[cfg(not(target_os = "linux"))]
-            if !interface.is_empty() {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
-        match socket.connect(*address).await {
-            Ok(stream) => return Ok(stream),
-            Err(failure) => error = failure,
-        }
-    }
-    Err(error)
 }

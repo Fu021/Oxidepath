@@ -67,6 +67,48 @@
       {"flags": "8102", "answers": []}
     ]
   },
+  "auto-route": {
+    "default-routes": {
+      "4": {"routes": [["default", "198.18.0.2", "oxide-tun0"]], "rule-priorities": [9000, 9001, 9002, 9010]},
+      "6": {"routes": [["default", "fdfe:dcba:9876::2", "oxide-tun0"]], "rule-priorities": [9000, 9001, 9002, 9010]}
+    },
+    "controller-defaults": {"auto-route": true, "auto-detect-interface": true},
+    "ipv4-destination": "oxide-tun0",
+    "ipv4-tcp-egress": "10.90.0.1 echo",
+    "ipv4-udp-egress": "10.90.0.1 echo",
+    "ipv6-destination": "oxide-tun0",
+    "ipv6-tcp-egress": "fd90::1 echo",
+    "ipv6-udp-egress": "fd90::1 echo",
+    "dns-egress": {
+      "source": ["198.18.0.2", 53],
+      "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "192.0.2.2"]]}
+    },
+    "changed-egress": "10.91.0.1 echo",
+    "reload": {"status": 204},
+    "original-table-after-reload": {
+      "4": {"routes": [], "rule-priorities": []},
+      "6": {"routes": [], "rule-priorities": []}
+    },
+    "custom-routes": {
+      "4": {"routes": [["192.0.2.0/25", "198.18.0.2", "oxide-tun0"]], "rule-priorities": [9100, 9101, 9102, 9110]},
+      "6": {"routes": [["2001:db8::/33", "fdfe:dcba:9876::2", "oxide-tun0"]], "rule-priorities": [9100, 9101, 9102, 9110]}
+    },
+    "ipv4-included": "oxide-tun0",
+    "ipv4-excluded": "wan1",
+    "ipv6-included": "oxide-tun0",
+    "ipv6-excluded": "wan1",
+    "custom-route-egress": "10.91.0.1 echo",
+    "disable": {"status": 204},
+    "disabled-routes": {
+      "4": {"routes": [], "rule-priorities": []},
+      "6": {"routes": [], "rule-priorities": []}
+    },
+    "routes-after-exit": {
+      "4": {"routes": [], "rule-priorities": []},
+      "6": {"routes": [], "rule-priorities": []}
+    },
+    "unrelated-routes-preserved": true
+  },
   "stacks": {
     "gvisor": {
       "tun-controller": {"enable": true, "device": "oxide-tun0", "stack": "gVisor", "auto-route": false, "auto-detect-interface": false, "dns-hijack": []},

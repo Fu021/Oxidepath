@@ -1073,7 +1073,22 @@ async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
     addresses
 }
 
-fn is_unicast(ip: IpAddr) -> bool {
+pub(crate) async fn lookup_system(host: &str, ipv6: bool) -> Vec<IpAddr> {
+    static HOSTS: std::sync::LazyLock<Hosts> =
+        std::sync::LazyLock::new(|| Hosts::parse(HashMap::new(), true).unwrap());
+    if let Some(addresses) = HOSTS.addresses(host) {
+        return addresses
+            .into_iter()
+            .filter(|address| ipv6 || address.is_ipv4())
+            .collect();
+    }
+    lookup_addresses(host, ipv6, |request| async move {
+        upstream::system_query(&request).await
+    })
+    .await
+}
+
+pub(crate) fn is_unicast(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_loopback()
         && !ip.is_multicast()

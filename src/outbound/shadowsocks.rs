@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -230,12 +230,7 @@ impl Shadowsocks {
     }
 
     pub async fn associate(&self, address: SocketAddr) -> io::Result<ShadowsocksAssociation> {
-        let bind = if address.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let socket = UdpSocket::bind(bind).await?;
+        let socket = crate::egress::udp(address, None).await?;
         socket.connect(address).await?;
         Ok(match &self.credentials {
             CipherCredentials::Legacy(credentials) => {

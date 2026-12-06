@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     sync::{Arc, OnceLock},
 };
@@ -12,7 +12,6 @@ use hickory_proto::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
@@ -21,7 +20,7 @@ use super::{
     DNS_TIMEOUT, MAX_DNS_PACKET, PROXY_LOOKUPS, QueryCache, RESPONSE_EDNS_SIZE, RawDnsConfig,
     Resolver, hosts::Hosts, lookup_addresses, read_frame, write_frame,
 };
-use crate::{rules::RuleSources, tunnel::Target};
+use crate::{egress, rules::RuleSources, tunnel::Target};
 
 mod encrypted;
 mod fallback;
@@ -569,7 +568,12 @@ impl NumericServer {
                 return Ok(response);
             }
         }
-        exchange_frame(TcpStream::connect(self.address).await?, packet, request).await
+        exchange_frame(
+            egress::connect(&[self.address], None).await?,
+            packet,
+            request,
+        )
+        .await
     }
 
     async fn exchange_udp(
@@ -578,22 +582,7 @@ impl NumericServer {
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
-        let local = if self.address.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let socket = UdpSocket::bind(local).await?;
-        if let Some(interface) = interface
-            && super::is_unicast(self.address.ip().to_canonical())
-        {
-            #[cfg(target_os = "linux")]
-            socket2::SockRef::from(&socket).bind_device(Some(interface.as_bytes()))?;
-            #[cfg(not(target_os = "linux"))]
-            if !interface.is_empty() {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
+        let socket = egress::udp(self.address, interface).await?;
         socket.connect(self.address).await?;
         socket.send(packet).await?;
         let mut buffer = vec![0; MAX_DNS_PACKET];

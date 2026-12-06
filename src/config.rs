@@ -9,7 +9,6 @@ use std::{
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use tokio::net::lookup_host;
 
 use crate::{
     dns::{
@@ -359,10 +358,6 @@ impl Config {
                 .map(|address| SocketAddr::new(address, port))
                 .collect());
         }
-        Ok(lookup_host((host, port))
-            .await?
-            .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
-            .filter(|address| ipv6 || address.is_ipv4())
-            .collect())
+        crate::egress::lookup(host, port, ipv6).await
     }
 }

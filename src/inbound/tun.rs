@@ -7,7 +7,7 @@ use std::{
 
 use etherparse::PacketBuilder;
 use futures_util::{SinkExt, StreamExt};
-use ipnet::Ipv6Net;
+use ipnet::{IpNet, Ipv6Net};
 use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, TcpStream, UdpSocket};
 use serde::Deserialize;
 use tokio::{
@@ -25,12 +25,15 @@ use super::{
 };
 use crate::{
     dns::{self, RawDnsConfig},
+    egress::Monitor,
     runtime::Runtime,
     tunnel::{
         TcpTunnel,
         statistics::{Manager, Metered},
     },
 };
+
+mod route;
 
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
@@ -54,6 +57,11 @@ pub(crate) struct RawTun {
     mtu: u32,
     auto_route: Option<bool>,
     auto_detect_interface: Option<bool>,
+    strict_route: bool,
+    iproute2_table_index: u32,
+    iproute2_rule_index: u32,
+    route_address: Vec<IpNet>,
+    route_exclude_address: Vec<IpNet>,
     dns_hijack: Option<Vec<String>>,
     inet6_address: Option<Vec<Ipv6Net>>,
 }
@@ -66,6 +74,13 @@ pub(crate) struct Config {
     ipv4: Ipv4Addr,
     ipv6: Vec<Ipv6Net>,
     dns_hijack: Vec<String>,
+    auto_route: bool,
+    auto_detect_interface: bool,
+    strict_route: bool,
+    iproute2_table_index: u32,
+    iproute2_rule_index: u32,
+    route_address: Vec<IpNet>,
+    route_exclude_address: Vec<IpNet>,
 }
 
 impl Config {
@@ -76,14 +91,44 @@ impl Config {
             StackMode::Mixed => "Mixed",
             StackMode::Mips => "Mips",
         };
-        serde_json::json!({
+        let mut config = serde_json::json!({
             "enable": true,
             "device": self.device,
             "stack": stack,
-            "auto-route": false,
-            "auto-detect-interface": false,
+            "auto-route": self.auto_route,
+            "auto-detect-interface": self.auto_detect_interface,
             "dns-hijack": self.dns_hijack,
-        })
+        });
+        if self.strict_route {
+            config["strict-route"] = true.into();
+        }
+        if self.iproute2_table_index != 0 {
+            config["iproute2-table-index"] = self.iproute2_table_index.into();
+        }
+        if self.iproute2_rule_index != 0 {
+            config["iproute2-rule-index"] = self.iproute2_rule_index.into();
+        }
+        if !self.route_address.is_empty() {
+            config["route-address"] = serde_json::json!(self.route_address);
+        }
+        if !self.route_exclude_address.is_empty() {
+            config["route-exclude-address"] = serde_json::json!(self.route_exclude_address);
+        }
+        config
+    }
+
+    fn table_index(&self) -> u32 {
+        match self.iproute2_table_index {
+            0 => route::DEFAULT_TABLE,
+            value => value,
+        }
+    }
+
+    fn rule_index(&self) -> u32 {
+        match self.iproute2_rule_index {
+            0 => route::DEFAULT_PRIORITY,
+            value => value,
+        }
     }
 
     fn dns_targets(&self) -> io::Result<Arc<[SocketAddr]>> {
@@ -121,8 +166,14 @@ impl RawTun {
         if !self.enable {
             return Ok(None);
         }
-        if self.auto_route != Some(false) || self.auto_detect_interface != Some(false) {
-            return Err("TUN requires auto-route and auto-detect-interface to be false".into());
+        let auto_route = self.auto_route.unwrap_or(true);
+        if auto_route && (253..=255).contains(&self.iproute2_table_index) {
+            return Err("TUN iproute2-table-index is reserved by Linux".into());
+        }
+        if auto_route && self.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
+            return Err(
+                "TUN iproute2-rule-index must leave room before the main routing table rule".into(),
+            );
         }
         let mtu = if self.mtu == 0 {
             9000
@@ -145,11 +196,20 @@ impl RawTun {
             ipv4: dns.tun_address()?,
             ipv6,
             dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
+            auto_route,
+            auto_detect_interface: self.auto_detect_interface.unwrap_or(true),
+            strict_route: self.strict_route,
+            iproute2_table_index: self.iproute2_table_index,
+            iproute2_rule_index: self.iproute2_rule_index,
+            route_address: self.route_address,
+            route_exclude_address: self.route_exclude_address,
         }))
     }
 }
 
 pub(crate) struct Bound {
+    _routes: Option<route::Routes>,
+    monitor: Option<Monitor>,
     device: Arc<AsyncDevice>,
     stack: Stack,
     runner: Runner,
@@ -182,7 +242,17 @@ pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
         .tcp_recv_buffer_size(64 * 1024)
         .tcp_send_buffer_size(64 * 1024)
         .build()?;
+    let monitor = config
+        .auto_detect_interface
+        .then(|| Monitor::start(device.name()?))
+        .transpose()?;
+    let routes = config
+        .auto_route
+        .then(|| route::Routes::install(config, &device.name()?))
+        .transpose()?;
     Ok(Bound {
+        _routes: routes,
+        monitor,
         device,
         stack,
         runner: runner.ok_or_else(|| io::Error::other("missing TUN stack runner"))?,
@@ -239,15 +309,23 @@ pub(crate) async fn serve(
     ));
     let udp = serve_udp(
         bound.udp,
-        bound.device,
+        Arc::clone(&bound.device),
         runtime,
         manager,
         bound.drop_empty_udp,
         bound.dns_targets,
         stop.clone(),
     );
+    let refresh = async {
+        if let Some(monitor) = &bound.monitor {
+            monitor.refresh().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::pin!(udp);
     let result = tokio::select! {
+        _ = refresh => unreachable!(),
         result = &mut udp => result,
         result = tasks.join_next() => {
             stop.cancel();

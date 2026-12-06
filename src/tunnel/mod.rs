@@ -30,6 +30,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{MappedHost, Resolver},
+    egress,
     outbound::{
         Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream, TrojanTransport,
         VlessStream, VmessStream,
@@ -251,7 +252,7 @@ async fn dial_tcp(
             .await?
     };
     addresses.retain(|address| !config.listens_on(*address, false));
-    let stream = TcpStream::connect(addresses.as_slice()).await?;
+    let stream = egress::connect(&addresses, None).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
 }

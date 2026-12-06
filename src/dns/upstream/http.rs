@@ -1,7 +1,7 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,7 +13,7 @@ use reqwest::{
 };
 use url::{Host, Url};
 
-use crate::{outbound::https_dns_config, tunnel::Target};
+use crate::{egress, outbound::https_dns_config, tunnel::Target};
 
 use super::{
     Bootstrap, DNS_TIMEOUT, MAX_DNS_PACKET, encrypted::UpstreamOptions, parse_response,
@@ -24,8 +24,13 @@ mod h3;
 mod routed;
 
 enum Transport {
-    Http(OnceLock<Result<Client, String>>),
+    Http(Mutex<Option<CachedHttp>>),
     Http3(Box<h3::Client>),
+}
+
+struct CachedHttp {
+    interface: Option<Arc<str>>,
+    client: Result<Client, String>,
 }
 
 pub(super) struct HttpServer {
@@ -56,7 +61,7 @@ impl HttpServer {
         let transport = if options.http3 {
             Transport::Http3(Box::new(h3::Client::new(&options)?))
         } else {
-            Transport::Http(OnceLock::new())
+            Transport::Http(Mutex::new(None))
         };
         Ok(Self {
             endpoint,
@@ -80,7 +85,7 @@ impl HttpServer {
         dialer: &Dialer<'_>,
         request: &Message,
     ) -> io::Result<Message> {
-        if dialer.selector.is_direct() {
+        if dialer.selector.is_direct() && !egress::detecting() {
             return self.exchange_direct(Some(dialer.bootstrap), request).await;
         }
         let target = self.target()?;
@@ -146,17 +151,34 @@ impl HttpServer {
 
     async fn exchange_http(
         &self,
-        client: &OnceLock<Result<Client, String>>,
+        cache: &Mutex<Option<CachedHttp>>,
         bootstrap: Option<&Arc<Bootstrap>>,
         url: Url,
     ) -> io::Result<Vec<u8>> {
-        let client = client
-            .get_or_init(|| {
-                self.build_client(bootstrap)
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| io::Error::other(error.clone()))?;
+        #[cfg(target_os = "linux")]
+        let interface = self
+            .address()
+            .and_then(|address| egress::interface(address.ip()));
+        #[cfg(not(target_os = "linux"))]
+        let interface = None;
+        let client = {
+            let mut cache = cache.lock().unwrap();
+            if cache
+                .as_ref()
+                .is_none_or(|cached| cached.interface != interface)
+            {
+                let client = self
+                    .build_client(bootstrap, interface.as_deref())
+                    .map_err(|error| error.to_string());
+                *cache = Some(CachedHttp { interface, client });
+            }
+            cache
+                .as_ref()
+                .unwrap()
+                .client
+                .clone()
+                .map_err(io::Error::other)?
+        };
         let mut response = client
             .get(url)
             .header(ACCEPT, "application/dns-message")
@@ -172,11 +194,21 @@ impl HttpServer {
         Ok(packet)
     }
 
-    fn build_client(&self, bootstrap: Option<&Arc<Bootstrap>>) -> io::Result<Client> {
+    fn build_client(
+        &self,
+        bootstrap: Option<&Arc<Bootstrap>>,
+        interface: Option<&str>,
+    ) -> io::Result<Client> {
         let mut builder = Client::builder()
             .no_proxy()
             .timeout(DNS_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
+        #[cfg(target_os = "linux")]
+        if let Some(interface) = interface {
+            builder = builder.interface(interface);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = interface;
         if self.endpoint.scheme() == "https" {
             let tls_config = https_dns_config(
                 self.options.skip_cert_verify,
