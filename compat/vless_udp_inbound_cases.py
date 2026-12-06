@@ -6,6 +6,7 @@ import tempfile
 import time
 import uuid
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
 from tls_fixtures import certificate_authority, issue_certificate
@@ -17,12 +18,17 @@ def frame(payload):
     return len(payload).to_bytes(2, "big") + payload
 
 
+def fixed_header(port, host):
+    address = b"\x01" + socket.inet_aton(LOOPBACK)
+    if host != LOOPBACK:
+        encoded = host.encode("ascii")
+        address = bytes((2, len(encoded))) + encoded
+    return b"\x00" + uuid.UUID(UUID).bytes + b"\x00\x02" + port.to_bytes(2, "big") + address
+
+
 @contextmanager
-def fixed_udp(upstream, origin):
-    header = (
-        b"\x00" + uuid.UUID(UUID).bytes + b"\x00\x02"
-        + origin.getsockname()[1].to_bytes(2, "big") + b"\x01" + socket.inet_aton(LOOPBACK)
-    )
+def fixed_udp(upstream, origin, host=LOOPBACK):
+    header = fixed_header(origin.getsockname()[1], host)
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         with socket.create_connection((LOOPBACK, upstream), TIMEOUT) as client:
@@ -36,6 +42,44 @@ def fixed_udp(upstream, origin):
                 yield client, stream, peer
                 return
     raise RuntimeError("VLESS UDP listener did not finish starting")
+
+
+def exercise_fixed_udp_domains(binary, running_service, server, upstream, controller):
+    permitted, blocked = "vless-udp-allow.test", "vless-udp-deny.test"
+    config = server | {
+        "hosts": {permitted: LOOPBACK, blocked: LOOPBACK},
+        "rules": [f"DOMAIN,{permitted},DIRECT", f"DOMAIN,{blocked},REJECT", "MATCH,REJECT"],
+    }
+    with (
+        udp_socket() as origin,
+        running_service(binary, json.dumps(config), upstream),
+    ):
+        wait_for_controller(controller)
+        with fixed_udp(upstream, origin, permitted) as (client, stream, peer):
+            source = str(client.getsockname()[1])
+
+            def active(snapshot):
+                return next((entry for entry in snapshot["connections"] or []
+                             if entry["metadata"]["sourcePort"] == source), None)
+
+            origin.sendto(b"domain", peer)
+            expected = b"\x00\x00" + frame(b"domain")
+            result = {"forwarded": stream.read(len(expected)) == expected}
+            entry = active(wait_snapshot(controller, active))
+            result.update({
+                "rule": entry["rule"],
+                "rule-payload": entry["rulePayload"],
+                "host": entry["metadata"]["host"],
+                "destination": entry["metadata"]["destinationIP"],
+            })
+        with socket.create_connection((LOOPBACK, upstream), TIMEOUT) as client:
+            client.sendall(fixed_header(origin.getsockname()[1], blocked) + frame(b"blocked"))
+            try:
+                origin.recvfrom(65535)
+                dropped = False
+            except TimeoutError:
+                dropped = True
+    return {"vless-inbound-udp-domain": result, "vless-inbound-udp-domain-rejected": dropped}
 
 
 def exercise_udp_inbound(binary, reference, running_service, socks_address):
@@ -131,4 +175,5 @@ def exercise_udp_inbound(binary, reference, running_service, socks_address):
                         results[f"vless-inbound-wss-{encoding}"] = (
                             round_trip(client, proxy, origin, address, address, b"wss-udp") == peer
                         )
+    results.update(exercise_fixed_udp_domains(binary, running_service, server, upstream, controller))
     return results
