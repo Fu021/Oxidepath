@@ -20,18 +20,21 @@ use std::{
     process::ExitCode,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use config::Config;
 
 const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -t  Check the configuration and exit\n\
                      -d  Set the default configuration directory\n\
                      -f  Read a YAML file or use - for standard input\n\
+                     -config  Read a Base64-encoded YAML configuration\n\
                      -v  Print the version";
 
 #[derive(Default)]
 struct Options {
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
+    config: Option<OsString>,
     check: bool,
 }
 
@@ -100,12 +103,35 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("-t") => options.check = true,
             Some("-d") => options.directory = Some(next_path(&mut arguments, "-d")?),
             Some("-f") => options.file = Some(next_path(&mut arguments, "-f")?),
+            Some("-config" | "--config") => {
+                options.config = Some(
+                    arguments
+                        .next()
+                        .ok_or("-config needs a Base64-encoded configuration")?,
+                );
+            }
+            Some(value) if value.starts_with("-config=") || value.starts_with("--config=") => {
+                options.config = Some(value.split_once('=').unwrap().1.into());
+            }
             _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
         }
     }
 
     let (directory, path) = configuration_location(&options);
-    let config = Config::parse(&read_configuration(&path)?, &directory)?;
+    let encoded = options
+        .config
+        .or_else(|| env::var_os("CLASH_CONFIG_STRING"))
+        .filter(|value| !value.is_empty());
+    let input = if let Some(encoded) = encoded {
+        let encoded = encoded
+            .into_string()
+            .map_err(|_| "configuration is not valid Base64")?
+            .replace(['\r', '\n'], "");
+        String::from_utf8(STANDARD.decode(encoded)?)?
+    } else {
+        read_configuration(&path)?
+    };
+    let config = Config::parse(&input, &directory)?;
     if options.check {
         println!("configuration test is successful");
         return Ok(());

@@ -21,7 +21,7 @@
 | TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，ECH 内联配置和 DNS HTTPS 记录，TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2 及 v4 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，控制器列表 | ShadowTLS、Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
-| CLI 和 YAML | `-t -f` 读取文件或标准输入，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
+| CLI 和 YAML | `-t -f` 读取文件或标准输入、`-config` 和 `CLASH_CONFIG_STRING` 读取标准 Base64 YAML 及优先级，无效 YAML、无效模式及未知规则目标 | 默认值、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
 | Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4/IPv6 REDIRECT TCP、TPROXY TCP/UDP、规则拒绝、fake-IP 域名还原、连接元数据、空数据报、UDP 多目标和回包源地址、热重载。IPv4 另覆盖指定出站 | 来源限制、更多路由组合、长连接和高负载 |

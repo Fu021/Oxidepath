@@ -40,6 +40,8 @@ oxidepath -f config.yaml
 
 客户端可使用 `http://127.0.0.1:7890` 转发 HTTP 请求或建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
+也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
+
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。

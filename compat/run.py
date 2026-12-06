@@ -1,4 +1,5 @@
 import argparse
+import base64
 from contextlib import contextmanager, nullcontext
 import gzip
 import json
@@ -198,6 +199,51 @@ def check_config(binary, contents, stdin=False, *, files=None):
         return {"exit": result.returncode}
 
 
+def exercise_config_string(binary):
+    valid = "rules: ['MATCH,DIRECT']\n "
+    invalid = "rules: ['NOT-A-RULE,DIRECT']\n"
+    encoded = base64.b64encode(valid.encode()).decode()
+    broken = base64.b64encode(invalid.encode()).decode()
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        path = directory / "fixture.yaml"
+        path.write_text(valid, encoding="utf-8")
+        for label, arguments, extra, stdin in (
+            ("flag", ["-config", encoded], {}, ""),
+            ("equals", [f"-config={encoded}"], {}, ""),
+            ("file-overridden", ["-f", str(path), "-config", broken], {}, ""),
+            ("env-overrides-file", ["-f", str(path)], {"CLASH_CONFIG_STRING": broken}, ""),
+            ("flag-overrides-env", ["-config", encoded], {"CLASH_CONFIG_STRING": broken}, ""),
+            ("empty-flag-clears-env", ["-f", str(path), "-config", ""], {"CLASH_CONFIG_STRING": broken}, ""),
+            ("invalid-base64", ["-config", "%%"], {}, ""),
+            ("missing-padding", ["-config", encoded.rstrip("=")], {}, ""),
+            ("embedded-newline", ["-config", encoded[:8] + "\r\n" + encoded[8:]], {}, ""),
+            ("surplus-padding", ["-config", encoded + "="], {}, ""),
+            ("stdin-overridden", ["-f", "-", "-config", encoded], {}, invalid),
+        ):
+            environment = binary_env(directory)
+            environment.pop("CLASH_CONFIG_STRING", None)
+            environment.update(extra)
+            process = subprocess.run(
+                [binary, "-d", directory, "-t", *arguments], input=stdin,
+                env=environment, capture_output=True, text=True, timeout=TIMEOUT,
+            )
+            results[f"config-base64-{label}"] = {"exit": process.returncode}
+        with socket.socket() as reservation:
+            reservation.bind((LOOPBACK, 0))
+            port = reservation.getsockname()[1]
+            configuration = f"mixed-port: {port}\nrules: ['MATCH,DIRECT']\n"
+            running = base64.b64encode(configuration.encode()).decode()
+        with (
+            echo_origin() as origin,
+            running_process(binary, valid, port, directory=directory, config_string=running),
+        ):
+            wait_for_forwarding(port, "1.1", LOOPBACK, origin.server_address[1])
+            results["config-base64-runtime"] = {"forwarded": True}
+    return results
+
+
 class EchoHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.server.contacted.set()
@@ -240,7 +286,9 @@ def running_service(binary, contents, ready_port, files=None, environment=None, 
 
 
 @contextmanager
-def running_process(binary, contents, ready_port, files=None, environment=None, *, directory=None):
+def running_process(
+    binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
+):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
         path = directory / "config.yaml"
@@ -252,9 +300,12 @@ def running_process(binary, contents, ready_port, files=None, environment=None, 
                 seed_file.write_bytes(value)
             else:
                 seed_file.write_text(value, encoding="utf-8")
+        arguments = [binary, "-d", directory, "-f", path]
+        if config_string is not None:
+            arguments.extend(["-config", config_string])
         with (directory / "proxy.log").open("w+", encoding="utf-8") as logs:
             process = subprocess.Popen(
-                [binary, "-d", directory, "-f", path],
+                arguments,
                 stdin=subprocess.DEVNULL,
                 stdout=logs,
                 stderr=logs,
@@ -554,6 +605,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
             binary, "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }\n"
         ),
     }
+    results.update(exercise_config_string(binary))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
