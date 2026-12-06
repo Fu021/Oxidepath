@@ -55,7 +55,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         let scheme = scheme.to_ascii_lowercase();
         if matches!(
             scheme.as_str(),
-            "hysteria" | "hysteria2+realm" | "hy2+realm" | "tuic" | "ssr" | "mierus"
+            "hysteria" | "hysteria2+realm" | "hy2+realm" | "ssr" | "mierus"
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -200,6 +200,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         }
         "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
+        "tuic" => parse_tuic(&parsed, body, &mut node)?,
         "vless" | "vmess" => parse_xray_share(scheme, &parsed, &mut node)?,
         _ => return None,
     }
@@ -327,6 +328,33 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
             node.insert("network".into(), network.into());
         }
     }
+}
+
+fn parse_tuic(url: &Url, body: &str, node: &mut Map<String, Value>) -> Option<()> {
+    let authority = body.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let (uuid, password) = userinfo.split_once(':')?;
+    let query = |name| query_value(url, name);
+    node.insert("type".into(), "tuic".into());
+    node.insert("uuid".into(), unescape(uuid).into());
+    node.insert("password".into(), unescape(password).into());
+    node.insert("udp".into(), true.into());
+    node.insert("disable-sni".into(), (query("disable_sni") == "1").into());
+    for (parameter, option) in [
+        ("congestion_control", "congestion-controller"),
+        ("sni", "sni"),
+        ("udp_relay_mode", "udp-relay-mode"),
+    ] {
+        let value = query(parameter);
+        if !value.is_empty() {
+            node.insert(option.into(), value.into_owned().into());
+        }
+    }
+    let alpn = query("alpn");
+    if !alpn.is_empty() {
+        node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+    }
+    Some(())
 }
 
 fn parse_xray_share(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> Option<()> {

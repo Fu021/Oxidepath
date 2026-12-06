@@ -21,6 +21,7 @@ from remote_provider_cases import requests_for, rule_origin, set_response
 from shadowsocks_cases import CIPHERS, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from trojan_transport_cases import PASSWORD as TROJAN_PASSWORD, SERVER_NAME as TROJAN_NAME
+from tuic_cases import UUID as TUIC_UUID
 from udp_cases import round_trip, udp_socket
 from vless_cases import UUID
 from vless_xhttp_h3_cases import forwarder
@@ -488,6 +489,70 @@ def exercise_xhttp_provider_download(binary, reference, running_service, socks_a
                 round_trip(sender, proxy, target, address, address)
             result["proxy-provider-xhttp-download-udp"] = True
     return result
+
+
+def exercise_tuic_provider_links(binary, reference, running_service, socks_address):
+    results = {}
+    with (
+        tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
+        udp_socket(timeout=TIMEOUT) as first, udp_socket("::1", timeout=TIMEOUT) as second,
+    ):
+        directory = Path(temporary)
+        sni = "tuic-link.test"
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "tuic-link",
+            f"subjectAltName=DNS:{sni},IP:{LOOPBACK}\nextendedKeyUsage=serverAuth\n",
+        )
+        password = "fixture@tunnel:pass/+"
+        upstream, ready, proxy, controller = available_ports(4, udp=True, dualstack=True)
+        server = {
+            "mixed-port": ready,
+            "listeners": [{
+                "name": "TUIC", "type": "tuic", "listen": LOOPBACK, "port": upstream,
+                "users": {TUIC_UUID: password},
+                "certificate": certificate.read_text(), "private-key": key.read_text(),
+            }],
+            "rules": ["MATCH,DIRECT"],
+        }
+        client = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "proxy-providers": {"links": {"type": "file", "path": "tuic.txt"}},
+            "proxy-groups": [selector("Use", [], use=["links"])],
+            "rules": ["MATCH,Use"],
+        }
+        with running_service(reference, json.dumps(server), ready):
+            for mode, options in (
+                ("native", f"sni={sni}&congestion_control=bbr"),
+                ("quic", "disable_sni=1&congestion_control=cubic"),
+            ):
+                link = (
+                    f"tuic://{TUIC_UUID}:{quote(password, safe='')}@{LOOPBACK}:{upstream}/"
+                    f"?udp_relay_mode={mode}&alpn=h3&{options}#TUIC%20Link\n"
+                )
+                if mode == "quic":
+                    link = base64.b64encode(link.encode()).decode()
+                with (
+                    running_service(
+                        binary, json.dumps(client), proxy, files={"tuic.txt": link},
+                        environment={"SSL_CERT_FILE": str(authority[0])},
+                    ),
+                    udp_socket(timeout=TIMEOUT) as sender,
+                ):
+                    wait_for_controller(controller)
+                    wait_for_members(controller, "Use", ["TUIC Link"])
+                    wait_for_stream(proxy, origin)
+                    prefix = f"proxy-provider-tuic-link-{mode}"
+                    results[f"{prefix}-inventory"] = provider_view(controller, "links")["proxies"]
+                    results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+                    address = socks_address(*first.getsockname())
+                    peer = round_trip(sender, proxy, first, address, address)
+                    address6 = socks_address(*second.getsockname()[:2])
+                    results[f"{prefix}-udp"] = (
+                        round_trip(sender, proxy, second, address6, address6)[0] == "::1"
+                        and round_trip(sender, proxy, first, address, address, PAYLOAD) == peer
+                    )
+    return results
 
 
 def exercise_proxy_provider_overrides(binary, running_service, check_config):
