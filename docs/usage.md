@@ -541,7 +541,7 @@ rules:
 
 Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 
-VLESS 链接支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP、HTTP/2 和 XHTTP 的基本传输选项。`type=tcp&headerType=http` 使用 HTTP 传输，`type=http` 使用 HTTP/2。WebSocket 的 `ed` 和 `eh` 配置早期数据，HTTP Upgrade 的 `ed` 启用 Fast Open。含 XHTTP `extra` 的链接会被跳过，可用 YAML 配置对应的 `xhttp-opts`。
+VLESS 链接支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP、HTTP/2 和 XHTTP 的传输选项。`type=tcp&headerType=http` 使用 HTTP 传输，`type=http` 使用 HTTP/2。WebSocket 的 `ed` 和 `eh` 配置早期数据，HTTP Upgrade 的 `ed` 启用 Fast Open。XHTTP 的 `extra` JSON 可配置请求布局、连接复用和独立下载端点。
 
 VMess 链接支持 Base64 JSON 格式和 Xray AEAD URI 格式；JSON 链接使用 `ps` 命名，支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP 和 HTTP/2 选项。Xray AEAD URI 使用与 VLESS 相同的基础传输参数。
 

@@ -200,14 +200,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         }
         "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
-        "vless" => parse_vless(&parsed, &mut node)?,
-        "vmess" => {
-            parse_vless(&parsed, &mut node)?;
-            node.insert("type".into(), "vmess".into());
-            node.insert("alterId".into(), 0.into());
-            let cipher = node.remove("encryption").unwrap_or_else(|| "auto".into());
-            node.insert("cipher".into(), cipher);
-        }
+        "vless" | "vmess" => parse_xray_share(scheme, &parsed, &mut node)?,
         _ => return None,
     }
     node.insert("name".into(), name.into());
@@ -336,9 +329,9 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
     }
 }
 
-fn parse_vless(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
+fn parse_xray_share(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> Option<()> {
     let query = |name| query_value(url, name);
-    node.insert("type".into(), "vless".into());
+    node.insert("type".into(), scheme.into());
     node.insert("uuid".into(), unescape(url.username()).into());
     node.insert("udp".into(), true.into());
     let security = query("security").to_ascii_lowercase();
@@ -363,15 +356,27 @@ fn parse_vless(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
             node.insert("fingerprint".into(), pin.into_owned().into());
         }
     }
-    for (parameter, option) in [("sni", "servername"), ("encryption", "encryption")] {
-        let value = query(parameter);
-        if !value.is_empty() {
-            node.insert(option.into(), value.into_owned().into());
-        }
+    let servername = query("sni");
+    if !servername.is_empty() {
+        node.insert("servername".into(), servername.into_owned().into());
     }
-    let flow = query("flow");
-    if !flow.is_empty() {
-        node.insert("flow".into(), flow.to_ascii_lowercase().into());
+    let encryption = query("encryption");
+    if scheme == "vmess" {
+        node.insert("alterId".into(), 0.into());
+        let cipher = if encryption.is_empty() {
+            Cow::Borrowed("auto")
+        } else {
+            encryption
+        };
+        node.insert("cipher".into(), cipher.into_owned().into());
+    } else {
+        let flow = query("flow");
+        if !flow.is_empty() {
+            node.insert("flow".into(), flow.to_ascii_lowercase().into());
+        }
+        if !encryption.is_empty() {
+            node.insert("encryption".into(), encryption.into_owned().into());
+        }
     }
     let public_key = query("pbk");
     if !public_key.is_empty() {
@@ -393,10 +398,10 @@ fn parse_vless(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
             node.insert("xudp".into(), true.into());
         }
     }
-    parse_vless_transport(url, node)
+    parse_xray_transport(scheme, url, node)
 }
 
-fn parse_vless_transport(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
+fn parse_xray_transport(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> Option<()> {
     let query = |name| query_value(url, name);
     let network = query("type").to_ascii_lowercase();
     let network = match network.as_str() {
@@ -455,20 +460,215 @@ fn parse_vless_transport(url: &Url, node: &mut Map<String, Value>) -> Option<()>
             );
             network
         }
-        "xhttp" => {
-            if !query("extra").is_empty() {
-                return None;
+        "xhttp" if scheme == "vless" => {
+            let mut options = Map::new();
+            options.insert("path".into(), path.into_owned().into());
+            options.insert("host".into(), host.into_owned().into());
+            options.insert("mode".into(), query("mode").into_owned().into());
+            if let Ok(Value::Object(extra)) = serde_json::from_str(&query("extra")) {
+                parse_xhttp_extra(&extra, &mut options);
             }
-            node.insert(
-                "xhttp-opts".into(),
-                json!({"path": path, "host": host, "mode": query("mode")}),
-            );
+            node.insert("xhttp-opts".into(), options.into());
             network
         }
         network => network,
     };
     node.insert("network".into(), network.into());
     Some(())
+}
+
+fn copy_strings(
+    input: &Map<String, Value>,
+    output: &mut Map<String, Value>,
+    pairs: &[(&str, &str)],
+) {
+    for (source, destination) in pairs {
+        if let Some(value) = input
+            .get(*source)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            output.insert((*destination).into(), value.into());
+        }
+    }
+}
+
+fn copy_numbers(
+    input: &Map<String, Value>,
+    output: &mut Map<String, Value>,
+    pairs: &[(&str, &str)],
+) {
+    for (source, destination) in pairs {
+        if let Some(value) = input.get(*source).and_then(Value::as_f64) {
+            output.insert((*destination).into(), (value as i64).into());
+        }
+    }
+}
+
+fn xhttp_reuse(input: &Map<String, Value>) -> Map<String, Value> {
+    let mut reuse = Map::new();
+    for (source, destination) in [
+        ("maxConnections", "max-connections"),
+        ("maxConcurrency", "max-concurrency"),
+        ("cMaxReuseTimes", "c-max-reuse-times"),
+        ("hMaxRequestTimes", "h-max-request-times"),
+        ("hMaxReusableSecs", "h-max-reusable-secs"),
+    ] {
+        let value = match input.get(source) {
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            Some(Value::Number(value)) => value.as_f64().map(|value| (value as i64).to_string()),
+            _ => None,
+        };
+        if let Some(value) = value {
+            reuse.insert(destination.into(), value.into());
+        }
+    }
+    copy_numbers(
+        input,
+        &mut reuse,
+        &[("hKeepAlivePeriod", "h-keep-alive-period")],
+    );
+    reuse
+}
+
+fn copy_reuse(input: &Map<String, Value>, output: &mut Map<String, Value>) {
+    if let Some(settings) = input.get("xmux").and_then(Value::as_object) {
+        let reuse = xhttp_reuse(settings);
+        if !reuse.is_empty() {
+            output.insert("reuse-settings".into(), reuse.into());
+        }
+    }
+}
+
+fn parse_xhttp_extra(extra: &Map<String, Value>, options: &mut Map<String, Value>) {
+    copy_strings(
+        extra,
+        options,
+        &[
+            ("xPaddingBytes", "x-padding-bytes"),
+            ("xPaddingKey", "x-padding-key"),
+            ("xPaddingHeader", "x-padding-header"),
+            ("xPaddingPlacement", "x-padding-placement"),
+            ("xPaddingMethod", "x-padding-method"),
+            ("uplinkHTTPMethod", "uplink-http-method"),
+            ("sessionIDTable", "session-table"),
+            ("seqPlacement", "seq-placement"),
+            ("seqKey", "seq-key"),
+            ("uplinkDataPlacement", "uplink-data-placement"),
+            ("uplinkDataKey", "uplink-data-key"),
+        ],
+    );
+    for (source, alternate, destination) in [
+        (
+            "sessionIDPlacement",
+            "sessionPlacement",
+            "session-placement",
+        ),
+        ("sessionIDKey", "sessionKey", "session-key"),
+    ] {
+        if let Some(value) = [source, alternate]
+            .into_iter()
+            .filter_map(|key| extra.get(key).and_then(Value::as_str))
+            .find(|value| !value.is_empty())
+        {
+            options.insert(destination.into(), value.into());
+        }
+    }
+    if let Some(length) = extra.get("sessionIDLength") {
+        let value = length
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| length.as_f64().map(|value| (value as i64).to_string()));
+        if let Some(value) = value {
+            options.insert("session-length".into(), value.into());
+        }
+    }
+    copy_numbers(
+        extra,
+        options,
+        &[
+            ("uplinkChunkSize", "uplink-chunk-size"),
+            ("scMaxEachPostBytes", "sc-max-each-post-bytes"),
+            ("scMinPostsIntervalMs", "sc-min-posts-interval-ms"),
+        ],
+    );
+    if let Some(obfs) = extra.get("xPaddingObfsMode").and_then(Value::as_bool) {
+        options.insert("x-padding-obfs-mode".into(), obfs.into());
+    }
+    if extra.get("noGRPCHeader").and_then(Value::as_bool) == Some(true) {
+        options.insert("no-grpc-header".into(), true.into());
+    }
+    if let Some(headers) = extra.get("headers").and_then(Value::as_object)
+        && !headers.is_empty()
+    {
+        options.insert("headers".into(), headers.clone().into());
+    }
+    copy_reuse(extra, options);
+    if let Some(settings) = extra.get("downloadSettings").and_then(Value::as_object) {
+        let download = xhttp_download(settings);
+        if !download.is_empty() {
+            options.insert("download-settings".into(), download.into());
+        }
+    }
+}
+
+fn xhttp_download(input: &Map<String, Value>) -> Map<String, Value> {
+    let mut output = Map::new();
+    copy_strings(input, &mut output, &[("address", "server")]);
+    copy_numbers(input, &mut output, &[("port", "port")]);
+    let security = input
+        .get("security")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(security.as_str(), "tls" | "reality") {
+        output.insert("tls".into(), true.into());
+        if let Some(tls) = input.get("tlsSettings").and_then(Value::as_object) {
+            copy_strings(
+                tls,
+                &mut output,
+                &[
+                    ("serverName", "servername"),
+                    ("fingerprint", "client-fingerprint"),
+                ],
+            );
+            if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+                let alpn: Vec<_> = alpn.iter().filter_map(Value::as_str).collect();
+                if !alpn.is_empty() {
+                    output.insert("alpn".into(), json!(alpn));
+                }
+            }
+            if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+                output.insert("skip-cert-verify".into(), true.into());
+            }
+        }
+        if security == "reality"
+            && let Some(reality) = input.get("realitySettings").and_then(Value::as_object)
+        {
+            let mut settings = Map::new();
+            copy_strings(
+                reality,
+                &mut settings,
+                &[("publicKey", "public-key"), ("shortId", "short-id")],
+            );
+            if !settings.is_empty() {
+                output.insert("reality-opts".into(), settings.into());
+            }
+        }
+    }
+    if let Some(xhttp) = input.get("xhttpSettings").and_then(Value::as_object) {
+        copy_strings(xhttp, &mut output, &[("path", "path"), ("host", "host")]);
+        if let Some(headers) = xhttp.get("headers").and_then(Value::as_object)
+            && !headers.is_empty()
+        {
+            output.insert("headers".into(), headers.clone().into());
+        }
+        if let Some(extra) = xhttp.get("extra").and_then(Value::as_object) {
+            copy_reuse(extra, &mut output);
+        }
+    }
+    output
 }
 
 fn parse_vmess_json(contents: &str) -> Option<Map<String, Value>> {
@@ -511,7 +711,7 @@ fn parse_vmess_json(contents: &str) -> Option<Map<String, Value>> {
         node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
     }
     let network = text("net").to_ascii_lowercase();
-    let network = if text("type") == "http" && !network.is_empty() {
+    let network = if text("type") == "http" && values.get("net").is_some_and(Value::is_string) {
         "http"
     } else if network == "http" {
         "h2"

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from group_cases import group_view, select, selector
+from http_inbound_cases import forward_relay
 from http_outbound_cases import PREFACE, http_upstream
 from hysteria2_cases import rejects
 from hysteria2_handshake_cases import BASE, SNI, auth_capture, next_auth, start_connect
@@ -23,6 +24,7 @@ from trojan_transport_cases import PASSWORD as TROJAN_PASSWORD, SERVER_NAME as T
 from udp_cases import round_trip, udp_socket
 from vless_cases import UUID
 from vless_xhttp_h3_cases import forwarder
+from vless_xhttp_cases import HttpTap, PATH as XHTTP_PATH, SERVER_ENV
 from vmess_cases import UUID as VMESS_UUID
 
 
@@ -265,6 +267,26 @@ def exercise_vless_provider_links(binary, reference, running_service, socks_addr
         )
         pem = certificate.read_text()
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        extra = {
+            "xPaddingBytes": "64", "xPaddingObfsMode": True,
+            "xPaddingPlacement": "header", "xPaddingHeader": "X-Pad",
+            "sessionIDPlacement": "header", "sessionIDKey": "X-Flow-ID",
+            "sessionIDTable": "Base62", "sessionIDLength": 20,
+            "seqPlacement": "header", "seqKey": "X-Order",
+            "uplinkDataPlacement": "header", "uplinkDataKey": "X-Blob",
+            "uplinkChunkSize": 256, "uplinkHTTPMethod": "PUT",
+            "scMaxEachPostBytes": 1024, "scMinPostsIntervalMs": 1,
+            "xmux": {"maxConnections": 2, "hMaxRequestTimes": "8-16"},
+        }
+        layout = {
+            "mode": "packet-up", "path": "/link", "host": sni, "x-padding-bytes": "64",
+            "x-padding-obfs-mode": True, "x-padding-placement": "header", "x-padding-header": "X-Pad",
+            "session-placement": "header", "session-key": "X-Flow-ID",
+            "session-table": "Base62", "session-length": "20",
+            "seq-placement": "header", "seq-key": "X-Order",
+            "uplink-data-placement": "header", "uplink-data-key": "X-Blob",
+            "uplink-chunk-size": 256, "uplink-http-method": "PUT",
+        }
         for label, query, upstream_options, encoded in (
             ("tcp", "type=tcp&packetEncoding=none", {}, False),
             ("ws", "type=ws&path=%2Flink&host=vless-link.test&ed=2048", {"ws-path": "/link"}, True),
@@ -274,6 +296,9 @@ def exercise_vless_provider_links(binary, reference, running_service, socks_addr
             ("xhttp", "type=xhttp&path=%2Flink&host=vless-link.test&mode=stream-one", {
                 "xhttp-config": {"mode": "auto", "path": "/link", "host": sni},
             }, True),
+            ("xhttp-extra",
+             f"type=xhttp&path=%2Flink&host={sni}&mode=packet-up&extra={quote(json.dumps(extra), safe='')}",
+             {"xhttp-config": layout}, True),
         ):
             upstream, proxy, controller = available_ports(3, udp=True, dualstack=True)
             server = {
@@ -390,6 +415,79 @@ def exercise_vmess_provider_links(binary, reference, running_service, socks_addr
                 peer = round_trip(sender, proxy, target, address, address)
                 results[f"{prefix}-udp"] = round_trip(sender, proxy, target, address, address, PAYLOAD) == peer
     return results
+
+
+def exercise_xhttp_provider_download(binary, reference, running_service, socks_address):
+    with (
+        tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
+        forward_relay(HttpTap) as upload, forward_relay(HttpTap) as download,
+    ):
+        directory = Path(temporary)
+        sni = "vless-split-link.test"
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "vless-split-link",
+            f"subjectAltName=DNS:{sni}\nextendedKeyUsage=serverAuth\n",
+        )
+        upstream, proxy, controller = available_ports(3, udp=True)
+        for relay in (upload, download):
+            relay.upstream = upstream
+            relay.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            relay.tls_context.load_cert_chain(certificate, key)
+            relay.tls_context.set_alpn_protocols(["http/1.1"])
+            relay.inspect = "x-split-test"
+        extra = {
+            "headers": {"X-Split-Test": "upload"}, "xPaddingBytes": "32",
+            "scMinPostsIntervalMs": 1, "xmux": {"maxConnections": "2"},
+            "downloadSettings": {
+                "address": LOOPBACK, "port": download.server_address[1], "security": "tls",
+                "tlsSettings": {"serverName": sni, "alpn": ["http/1.1"]},
+                "xhttpSettings": {
+                    "path": XHTTP_PATH, "host": "download.test", "headers": {"X-Split-Test": "download"},
+                    "extra": {"xmux": {"maxConnections": 2}},
+                },
+            },
+        }
+        link = (
+            f"vless://{UUID}@{LOOPBACK}:{upload.server_address[1]}"
+            f"?security=tls&sni={sni}&alpn=http%2F1.1&type=xhttp&mode=stream-up"
+            f"&path={quote(XHTTP_PATH, safe='')}&host=upload.test"
+            f"&extra={quote(json.dumps(extra), safe='')}#Split%20Link\n"
+        )
+        server = {
+            "listeners": [{
+                "name": "VLESS", "type": "vless", "listen": LOOPBACK, "port": upstream,
+                "users": [{"uuid": UUID}], "allow-insecure": True,
+                "xhttp-config": {"mode": "auto", "path": XHTTP_PATH, "x-padding-bytes": "32"},
+            }],
+            "rules": ["MATCH,DIRECT"],
+        }
+        client = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "proxy-providers": {"links": {"type": "file", "path": "xhttp.txt"}},
+            "proxy-groups": [selector("Use", [], use=["links"])],
+            "rules": ["MATCH,Use"],
+        }
+        with (
+            running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV),
+            running_service(
+                binary, json.dumps(client), proxy, files={"xhttp.txt": link},
+                environment={"SSL_CERT_FILE": str(authority[0])},
+            ),
+        ):
+            wait_for_controller(controller)
+            wait_for_members(controller, "Use", ["Split Link"])
+            wait_for_stream(proxy, origin)
+            result = {"proxy-provider-xhttp-download-tcp": stream_probe(proxy, LOOPBACK, origin, PAYLOAD)}
+            result["proxy-provider-xhttp-download-wires"] = [
+                [record[name] for name in ("method", "host", "header", "tls")]
+                for record in (upload.requests.get(timeout=TIMEOUT), download.requests.get(timeout=TIMEOUT))
+            ]
+            with udp_socket(timeout=TIMEOUT) as sender, udp_socket(timeout=TIMEOUT) as target:
+                address = socks_address(*target.getsockname())
+                round_trip(sender, proxy, target, address, address)
+            result["proxy-provider-xhttp-download-udp"] = True
+    return result
 
 
 def exercise_proxy_provider_overrides(binary, running_service, check_config):
