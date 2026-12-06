@@ -21,6 +21,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt,clippy
       - name: Check and build
+        id: build
         run: |
           cargo +1.89.0 fmt --all -- --check
           cargo +1.89.0 clippy --locked --all-targets -- -D warnings
@@ -29,32 +30,35 @@ jobs:
       - name: Add a loopback alias for DNS tests
         run: echo '127.0.0.1 oxidepath-system-host.test' | sudo tee -a /etc/hosts >/dev/null
       - name: Enable user namespaces for compatibility tests
+        id: namespaces
         run: |
           if test -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Compare with the official reference
-        run: |
-          unshare --map-current-user --pid --fork --mount-proc --kill-child \
-            python3 compat/run.py --candidate target/debug/oxidepath
-      - name: Compare transparent proxy inbounds
+      - name: Prepare Linux network fixtures
+        id: network
         run: |
           if ! command -v nft >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y nftables
           fi
-          for module in dummy tun nft_tproxy nf_tproxy_ipv4 nf_tproxy_ipv6 nft_redir; do
-            sudo modprobe "$module"
-          done
-          python3 compat/transparent_cases.py --candidate target/debug/oxidepath
-      - name: Compare TUN inbounds
-        run: |
-          for module in veth nft_chain_nat nft_nat nft_ct; do
+          for module in dummy tun nft_tproxy nf_tproxy_ipv4 nf_tproxy_ipv6 nft_redir veth nft_chain_nat nft_nat nft_ct; do
             sudo modprobe "$module"
           done
           sudo mkdir -p /dev/net
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 666 /dev/net/tun
-          python3 compat/tun_cases.py --candidate target/debug/oxidepath
+      - name: Compare with the official reference
+        if: ${{ !cancelled() && steps.namespaces.outcome == 'success' }}
+        run: |
+          unshare --map-current-user --pid --fork --mount-proc --kill-child \
+            python3 compat/run.py --candidate target/debug/oxidepath
+      - name: Compare transparent proxy inbounds
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/transparent_cases.py --candidate target/debug/oxidepath
+      - name: Compare TUN inbounds
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/tun_cases.py --candidate target/debug/oxidepath
       - name: Replay Go component behavior with Rust Anything
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 -m compat.rust_anything.check

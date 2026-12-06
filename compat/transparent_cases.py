@@ -243,15 +243,16 @@ def run_cases(binary):
             return outcome
 
     def udp_multiple(client_address, fake, port, origin):
-        with udp_origin(0) as second, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        address = origin.getsockname()[0]
+        with udp_origin(0, address) as second, socket.socket(address_family(address), socket.SOCK_DGRAM) as client:
             client.bind((client_address, 0))
             client.settimeout(TIMEOUT)
             second_port = second.getsockname()[1]
             attempts = [
-                (ORIGIN, port, origin, b""),
-                (ORIGIN, second_port, second, b"second target"),
+                (address, port, origin, b""),
+                (address, second_port, second, b"second target"),
                 (fake, port, origin, b"fake target"),
-                (ORIGIN, port, origin, b"first target"),
+                (address, port, origin, b"first target"),
             ]
             outcomes = []
             for host, target_port, server, payload in attempts:
@@ -263,7 +264,7 @@ def run_cases(binary):
                     outcomes.append({
                         "forwarded": received == payload,
                         "reply": reply == b"echo:" + payload,
-                        "reply-from-target": source == (host, target_port),
+                        "reply-from-target": source[:2] == (host, target_port),
                     })
                 except TimeoutError:
                     outcomes.append({"timeout": True})
@@ -340,13 +341,13 @@ def run_cases(binary):
         f"enhanced-mode: fake-ip, fake-ip-range: '{FAKE_RANGE}', fake-ip-range6: '{FAKE_RANGE6}', "
         "use-hosts: false, nameserver: ['127.0.0.1:9']}\n"
     )
+    ipv6_listeners = [
+        {"name": "named-redir", "type": "redir", "listen": "::1", "port": named_redir},
+        {"name": "named-tproxy", "type": "tproxy", "listen": "::1", "port": named_tproxy, "udp": True},
+    ]
     contents = config(
         ipv6_dns, [f"IP-CIDR6,{REMOTE6}/128,REJECT", "DOMAIN,origin.test,DIRECT", "MATCH,DIRECT"],
-        listeners=[
-            {"name": "named-redir", "type": "redir", "listen": "::1", "port": named_redir},
-            {"name": "named-tproxy", "type": "tproxy", "listen": "::1", "port": named_tproxy, "udp": True},
-        ],
-        host_address=ORIGIN6,
+        listeners=ipv6_listeners, host_address=ORIGIN6,
     )
     with tcp_origin(ORIGIN6) as origin:
         target = origin.getsockname()[1]
@@ -366,12 +367,23 @@ def run_cases(binary):
                 results["transparent-ipv6-tproxy-udp-fake-ip"] = udp(
                     TPROXY_CLIENT6, fake, target, datagrams, b"",
                 )
+                results["transparent-ipv6-udp-multiple-targets"] = udp_multiple(
+                    TPROXY_CLIENT6, fake, target, datagrams,
+                )
                 intercept(
                     "ip6", REDIR_CLIENT6, TPROXY_CLIENT6, named_redir, f"[::1]:{named_tproxy}", replace=True,
                 )
                 results["transparent-ipv6-named-redir"] = tcp(REDIR_CLIENT6, ORIGIN6, target, origin)
                 results["transparent-ipv6-named-tproxy-tcp"] = tcp(TPROXY_CLIENT6, ORIGIN6, target, origin)
                 results["transparent-ipv6-named-tproxy-udp"] = udp(TPROXY_CLIENT6, ORIGIN6, target, datagrams)
+                results["transparent-ipv6-reload"] = update(controller, payload=config(
+                    ipv6_dns, [f"IN-PORT,{named_redir},REJECT", "MATCH,DIRECT"],
+                    listeners=ipv6_listeners, host_address=ORIGIN6,
+                ))
+                results["transparent-ipv6-reload-redir"] = tcp(REDIR_CLIENT6, ORIGIN6, target, origin)
+                results["transparent-ipv6-reload-tproxy"] = udp(
+                    TPROXY_CLIENT6, ORIGIN6, target, datagrams, b"after reload",
+                )
     return results
 
 
