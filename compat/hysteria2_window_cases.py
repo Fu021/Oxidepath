@@ -220,8 +220,9 @@ def read_window_offsets(log, minimum):
     with log.open(encoding="utf-8") as source:
         connection = stream = 0
         sent = {}
+        partial = ""
         while time.monotonic() < deadline:
-            contents = source.read()
+            contents, _, partial = (partial + source.read()).rpartition("\n")
             data = re.findall(r"<- &wire\.MaxDataFrame\{MaximumData: (\d+)\}", contents)
             streams = re.findall(r"<- &wire\.MaxStreamDataFrame\{StreamID: 4, MaximumStreamData: (\d+)\}", contents)
             sent_frames = re.findall(
