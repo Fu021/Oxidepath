@@ -21,6 +21,7 @@ from shadowsocks_cases import CIPHERS, stream_origin, stream_probe, wait_for_str
 from tls_fixtures import certificate_authority, issue_certificate
 from trojan_transport_cases import PASSWORD as TROJAN_PASSWORD, SERVER_NAME as TROJAN_NAME
 from udp_cases import round_trip, udp_socket
+from vless_cases import UUID
 from vless_xhttp_h3_cases import forwarder
 
 
@@ -248,6 +249,73 @@ def exercise_hysteria2_provider_links(binary, reference, running_service, socks_
                     results[f"{prefix}-{label}-udp"] = round_trip(sender, proxy, target, address, address, b"") == peer
             assert select(controller, "Use", "Bad Pin")["status"] == 204
             results[f"{prefix}-bad-pin"] = rejects(proxy, LOOPBACK, origin)
+    return results
+
+
+def exercise_vless_provider_links(binary, reference, running_service, socks_address):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, stream_origin() as origin:
+        directory = Path(temporary)
+        sni = "vless-link.test"
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "vless-link",
+            f"subjectAltName=DNS:{sni}\nextendedKeyUsage=serverAuth\n",
+        )
+        pem = certificate.read_text()
+        pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        for label, query, upstream_options, encoded in (
+            ("tcp", "type=tcp&packetEncoding=none", {}, False),
+            ("ws", "type=ws&path=%2Flink&host=vless-link.test&ed=2048", {"ws-path": "/link"}, True),
+            ("upgrade", "type=httpupgrade&path=%2Flink&ed=1024", {"ws-path": "/link"}, False),
+            ("grpc", "type=grpc&serviceName=%2Flink%2Ftunnel&packetEncoding=packet",
+             {"grpc-service-name": "/link/tunnel"}, True),
+            ("xhttp", "type=xhttp&path=%2Flink&host=vless-link.test&mode=stream-one", {
+                "xhttp-config": {"mode": "auto", "path": "/link", "host": sni},
+            }, True),
+        ):
+            upstream, proxy, controller = available_ports(3, udp=True, dualstack=True)
+            server = {
+                "listeners": [{
+                    "name": "VLESS", "type": "vless", "listen": LOOPBACK, "port": upstream,
+                    "users": [{"username": "fixture", "uuid": UUID}],
+                    "certificate": pem, "private-key": key.read_text(),
+                } | upstream_options],
+                "rules": ["MATCH,DIRECT"],
+            }
+            endpoint = f"{LOOPBACK}:{upstream}"
+            if label == "tcp":
+                endpoint = base64.b64encode(endpoint.encode()).decode()
+            link = (
+                f"vless://{UUID}@{endpoint}"
+                f"?security=tls&sni={sni}&fp=chrome&alpn=h2,http%2F1.1&pcs={pin}"
+                f"&encryption=none&{query}#VLESS%20Link\n"
+            )
+            if label == "upgrade":
+                link += link.replace("ed=1024", "ed=invalid").replace("VLESS%20Link", "Invalid")
+            if encoded:
+                link = base64.b64encode(link.encode()).decode()
+            client = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxy-providers": {"links": {"type": "file", "path": "vless.txt"}},
+                "proxy-groups": [selector("Use", [], use=["links"])],
+                "rules": ["MATCH,Use"],
+            }
+            with (
+                running_service(reference, json.dumps(server), upstream),
+                running_service(binary, json.dumps(client), proxy, files={"vless.txt": link}),
+                udp_socket(timeout=TIMEOUT) as sender,
+                udp_socket(timeout=TIMEOUT) as target,
+            ):
+                wait_for_controller(controller)
+                wait_for_members(controller, "Use", ["VLESS Link"])
+                wait_for_stream(proxy, origin)
+                prefix = f"proxy-provider-vless-link-{label}"
+                results[f"{prefix}-inventory"] = provider_view(controller, "links")["proxies"]
+                results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+                address = socks_address(*target.getsockname())
+                peer = round_trip(sender, proxy, target, address, address)
+                results[f"{prefix}-udp"] = round_trip(sender, proxy, target, address, address, PAYLOAD) == peer
     return results
 
 

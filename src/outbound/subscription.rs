@@ -55,14 +55,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         let scheme = scheme.to_ascii_lowercase();
         if matches!(
             scheme.as_str(),
-            "hysteria"
-                | "hysteria2+realm"
-                | "hy2+realm"
-                | "vless"
-                | "vmess"
-                | "tuic"
-                | "ssr"
-                | "mierus"
+            "hysteria" | "hysteria2+realm" | "hy2+realm" | "vmess" | "tuic" | "ssr" | "mierus"
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -110,14 +103,21 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         let decoded = decode(encoded, false)?;
         parsed = Url::parse(&format!("proxy://{decoded}")).ok()?;
     }
-    let server = match parsed.host()? {
+    let decoded_endpoint = if scheme == "vless" && parsed.port().is_none() {
+        let decoded = decode(parsed.host_str()?, false)?;
+        Some(Url::parse(&format!("proxy://{decoded}")).ok()?)
+    } else {
+        None
+    };
+    let endpoint = decoded_endpoint.as_ref().unwrap_or(&parsed);
+    let server = match endpoint.host()? {
         url::Host::Ipv6(address) => address.to_string(),
         host => host.to_string(),
     };
     let port = if hysteria2 {
         parsed.port().unwrap_or(443)
     } else {
-        parsed.port()?
+        endpoint.port()?
     };
     let mut node = Map::new();
     let mut name = name;
@@ -195,6 +195,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         }
         "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
+        "vless" => parse_vless(&parsed, &mut node)?,
         _ => return None,
     }
     node.insert("name".into(), name.into());
@@ -321,6 +322,141 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
             node.insert("network".into(), network.into());
         }
     }
+}
+
+fn parse_vless(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
+    let query = |name| query_value(url, name);
+    node.insert("type".into(), "vless".into());
+    node.insert("uuid".into(), unescape(url.username()).into());
+    node.insert("udp".into(), true.into());
+    let security = query("security").to_ascii_lowercase();
+    if security.ends_with("tls") || security == "reality" {
+        node.insert("tls".into(), true.into());
+        let fingerprint = query("fp");
+        node.insert(
+            "client-fingerprint".into(),
+            if fingerprint.is_empty() {
+                "chrome"
+            } else {
+                &fingerprint
+            }
+            .into(),
+        );
+        let alpn = query("alpn");
+        if !alpn.is_empty() {
+            node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+        }
+        let pin = query("pcs");
+        if !pin.is_empty() {
+            node.insert("fingerprint".into(), pin.into_owned().into());
+        }
+    }
+    for (parameter, option) in [("sni", "servername"), ("encryption", "encryption")] {
+        let value = query(parameter);
+        if !value.is_empty() {
+            node.insert(option.into(), value.into_owned().into());
+        }
+    }
+    let flow = query("flow");
+    if !flow.is_empty() {
+        node.insert("flow".into(), flow.to_ascii_lowercase().into());
+    }
+    let public_key = query("pbk");
+    if !public_key.is_empty() {
+        node.insert(
+            "reality-opts".into(),
+            json!({
+                "public-key": public_key,
+                "short-id": query("sid"),
+                "support-x25519mlkem768": query_bool(&query("support-x25519mlkem768")),
+            }),
+        );
+    }
+    match query("packetEncoding").as_ref() {
+        "none" => {}
+        "packet" => {
+            node.insert("packet-addr".into(), true.into());
+        }
+        _ => {
+            node.insert("xudp".into(), true.into());
+        }
+    }
+    parse_vless_transport(url, node)
+}
+
+fn parse_vless_transport(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
+    let query = |name| query_value(url, name);
+    let network = query("type").to_ascii_lowercase();
+    let network = match network.as_str() {
+        "" | "tcp" if query("headerType").eq_ignore_ascii_case("http") => "http",
+        "" => "tcp",
+        "http" => "h2",
+        network => network,
+    };
+    let host = query("host");
+    let path = query("path");
+    let network = match network {
+        "http" | "h2" => {
+            let path = if path.is_empty() { "/" } else { path.as_ref() };
+            let hosts = if host.is_empty() { vec![] } else { vec![host] };
+            let options = if network == "http" {
+                json!({"path": [path], "headers": {"Host": hosts}, "method": query("method")})
+            } else {
+                json!({"path": path, "host": hosts})
+            };
+            node.insert(format!("{network}-opts"), options);
+            network
+        }
+        "ws" | "httpupgrade" => {
+            let data = query("ed");
+            let mut early_header = query("eh");
+            let mut limit = 0;
+            let mut fast_open = false;
+            if !data.is_empty() {
+                let parsed = data.parse::<i64>().ok()?;
+                if network == "ws" {
+                    limit = parsed;
+                    if early_header.is_empty() {
+                        early_header = Cow::Borrowed("Sec-WebSocket-Protocol");
+                    }
+                } else {
+                    fast_open = true;
+                }
+            }
+            node.insert(
+                "ws-opts".into(),
+                json!({
+                    "headers": {"Host": host},
+                    "path": path,
+                    "max-early-data": limit,
+                    "early-data-header-name": early_header,
+                    "v2ray-http-upgrade": network == "httpupgrade",
+                    "v2ray-http-upgrade-fast-open": fast_open,
+                }),
+            );
+            "ws"
+        }
+        "grpc" => {
+            node.insert(
+                "grpc-opts".into(),
+                json!({"grpc-service-name": query("serviceName")}),
+            );
+            network
+        }
+        "xhttp" => {
+            if !query("extra").is_empty() {
+                return None;
+            }
+            node.insert(
+                "xhttp-opts".into(),
+                json!({"path": path, "host": host, "mode": query("mode")}),
+            );
+            network
+        }
+        network => network,
+    };
+    node.insert("network".into(), network.into());
+    Some(())
 }
 
 #[cfg(test)]
