@@ -32,7 +32,9 @@ from dns_policy_cases import exercise_dns_policy
 from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
-from controller_cases import exercise_controller, exercise_lan_configs, request as controller_request
+from controller_cases import (
+    controller_proxy, exercise_controller, exercise_lan_configs, request as controller_request,
+)
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
@@ -570,6 +572,53 @@ def exercise_routing(binary):
     return results
 
 
+def exercise_ip_suffix(binary):
+    results = {}
+    provider = (
+        "rule-providers:\n  suffixes: {type: inline, behavior: classical, "
+        "payload: ['IP-SUFFIX,198.51.100.33/5']}\n"
+    )
+    for name, address, origin, condition, policy, extra in (
+        ("ipv4-byte", LOOPBACK, LOOPBACK, "IP-SUFFIX,198.51.100.1/8,DIRECT", "DIRECT", ""),
+        ("ipv4-partial", LOOPBACK, LOOPBACK, "IP-SUFFIX,198.51.100.33/5,DIRECT", "DIRECT", ""),
+        ("ipv4-partial-miss", LOOPBACK, LOOPBACK, "IP-SUFFIX,198.51.100.33/6,DIRECT", "REJECT", ""),
+        ("ipv6-partial", "::1", "::1", "IP-SUFFIX,2001:DB8::201/9,DIRECT", "DIRECT", ""),
+        ("ipv6-partial-miss", "::1", "::1", "IP-SUFFIX,2001:DB8::201/10,DIRECT", "REJECT", ""),
+        ("full-width", "::1", "::1", "IP-SUFFIX,::1/128,DIRECT", "DIRECT", ""),
+        ("zero-width", "::1", "::1", "IP-SUFFIX,2001:db8::/0,DIRECT", "DIRECT", ""),
+        ("other-family", LOOPBACK, LOOPBACK, "IP-SUFFIX,2001:db8::/0,DIRECT", "REJECT", ""),
+        ("ipv4-mapped", "::ffff:127.0.0.1", LOOPBACK, "IP-SUFFIX,198.51.100.1/8,DIRECT", "DIRECT", ""),
+        ("source", "::1", "::1", "SRC-IP-SUFFIX,198.51.100.1/8,DIRECT", "DIRECT", ""),
+        ("source-param", "::1", "::1", "IP-SUFFIX,198.51.100.1/8,DIRECT,src", "DIRECT", ""),
+        ("classical", LOOPBACK, LOOPBACK, "RULE-SET,suffixes,DIRECT", "DIRECT", provider),
+    ):
+        result = routing_probe(
+            binary, "mixed-port", "socks5", policy, [condition, "MATCH,REJECT"],
+            address, extra, origin_ip=origin,
+        )
+        results[f"ip-suffix-{name}"] = result["origin-contacted"]
+    for name, suffix in (("missing-width", "127.0.0.1"), ("invalid-width", "2001:db8::/129")):
+        results[f"ip-suffix-{name}"] = check_config(binary, f"rules: ['IP-SUFFIX,{suffix},DIRECT']\n")
+    with dns_upstream() as upstream:
+        dns = "dns:\n  enable: true\n  use-system-hosts: false\n" + upstream_config(upstream)
+        for name, condition, host, policy in (
+            ("resolve", "IP-SUFFIX,198.51.100.1/8,DIRECT", "resolve-rule.test", "DIRECT"),
+            ("no-resolve", "IP-SUFFIX,198.51.100.1/8,DIRECT,no-resolve", "no-resolve.test", "REJECT"),
+        ):
+            result = routing_probe(
+                binary, "mixed-port", "socks5", policy, [condition, "MATCH,REJECT"], host, dns,
+            )
+            results[f"ip-suffix-{name}"] = {
+                "forwarded": result["origin-contacted"],
+                "queried": upstream.queries["udp", f"{host}.", 1] > 0,
+            }
+    rules = ["IP-SUFFIX,2001:0DB8::0001/9,DIRECT", "SRC-IP-SUFFIX,198.51.100.1/8,DIRECT"]
+    with controller_proxy(binary, rules, running_proxy) as (_, controller):
+        entries = controller_request(controller, "/rules")["body"]["rules"]
+        results["ip-suffix-display"] = [[entry["type"], entry["payload"]] for entry in entries]
+    return results
+
+
 def exercise_dns_routing(binary):
     with dns_upstream() as upstream:
         dns = "dns:\n  enable: true\n  use-system-hosts: false\n" + upstream_config(upstream)
@@ -675,6 +724,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
             binary, listener, protocol, policy, rules
         )
     results.update(exercise_routing(binary))
+    results.update(exercise_ip_suffix(binary))
     results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
     results.update(exercise_pass_policies(binary, running_service, socks_address))
     results.update(exercise_reject_drop(

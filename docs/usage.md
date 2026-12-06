@@ -50,6 +50,8 @@ oxidepath -f config.yaml
 
 `IN-TYPE` 匹配实际入站协议，忽略大小写。`SOCKS` 同时匹配 SOCKS4 和 SOCKS5，HTTP CONNECT 使用 `HTTPS`，HTTP 正向代理使用 `HTTP`。`IN-USER` 匹配区分大小写的认证用户名。可用斜杠指定多个值，例如 `IN-USER,alice/bob,DIRECT`。
 
+`IP-SUFFIX` 和 `SRC-IP-SUFFIX` 分别匹配目的地址和源地址的低位。`IP-SUFFIX,198.51.100.1/8,DIRECT` 匹配最后八位为 `1` 的 IPv4 地址。IPv6 使用相同的位数语义。目的地址可通过 DNS 解析，传入 `no-resolve` 时只使用已经取得的 IP 地址。
+
 ## 入站认证与局域网监听
 
 开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`。

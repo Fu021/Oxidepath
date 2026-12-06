@@ -61,8 +61,8 @@ pub enum Condition {
         values: Vec<String>,
         payload: String,
     },
-    IpCidr {
-        network: IpNet,
+    Ip {
+        matcher: IpMatcher,
         source: bool,
         no_resolve: bool,
     },
@@ -159,6 +159,43 @@ impl InboundKind {
     }
 }
 
+pub enum IpMatcher {
+    Cidr(IpNet),
+    Suffix { network: IpNet, payload: String },
+}
+
+impl IpMatcher {
+    fn description(&self, source: bool) -> (&'static str, String) {
+        match self {
+            Self::Cidr(network) => (
+                if source { "SrcIPCIDR" } else { "IPCIDR" },
+                network.to_string(),
+            ),
+            Self::Suffix { payload, .. } => (
+                if source { "SrcIPSuffix" } else { "IPSuffix" },
+                payload.clone(),
+            ),
+        }
+    }
+
+    fn matches(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Cidr(network) => network.contains(&ip),
+            Self::Suffix { network, .. } => match (network, ip) {
+                (IpNet::V4(network), IpAddr::V4(ip)) => {
+                    (u32::from(network.addr()) ^ u32::from(ip)).trailing_zeros()
+                        >= u32::from(network.prefix_len())
+                }
+                (IpNet::V6(network), IpAddr::V6(ip)) => {
+                    (u128::from(network.addr()) ^ u128::from(ip)).trailing_zeros()
+                        >= u32::from(network.prefix_len())
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
 enum Match {
     Condition(Condition),
     RuleSet {
@@ -215,12 +252,9 @@ impl Condition {
             Self::DomainWildcard(pattern) => ("DomainWildcard", pattern.clone()),
             Self::GeoSite(site) => ("GeoSite", site.payload.clone()),
             Self::Inbound { kind, payload, .. } => (kind.description(), payload.clone()),
-            Self::IpCidr {
-                network, source, ..
-            } => (
-                if *source { "SrcIPCIDR" } else { "IPCIDR" },
-                network.to_string(),
-            ),
+            Self::Ip {
+                matcher, source, ..
+            } => matcher.description(*source),
             Self::GeoIp { region, source, .. } => (
                 if *source { "SrcGeoIP" } else { "GeoIP" },
                 region.country.clone(),
@@ -310,10 +344,20 @@ impl Condition {
                     payload,
                 }
             }
-            "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
-                let source = kind == "SRC-IP-CIDR" || parameters.contains(&"src");
-                Self::IpCidr {
-                    network: payload.parse()?,
+            "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
+                let source =
+                    matches!(kind, "SRC-IP-CIDR" | "SRC-IP-SUFFIX") || parameters.contains(&"src");
+                let network = payload.parse()?;
+                let matcher = if matches!(kind, "IP-SUFFIX" | "SRC-IP-SUFFIX") {
+                    IpMatcher::Suffix {
+                        network,
+                        payload: payload.to_owned(),
+                    }
+                } else {
+                    IpMatcher::Cidr(network)
+                };
+                Self::Ip {
+                    matcher,
                     source,
                     no_resolve: source || parameters.contains(&"no-resolve"),
                 }
@@ -417,14 +461,14 @@ impl Condition {
             Self::Inbound { kind, values, .. } => {
                 values.iter().any(|value| kind.matches(value, flow.source))
             }
-            Self::IpCidr {
-                network,
+            Self::Ip {
+                matcher,
                 source,
                 no_resolve,
             } => flow
                 .rule_address(*source, swap, allow_resolve && !no_resolve)
                 .await
-                .is_some_and(|ip| network.contains(&ip)),
+                .is_some_and(|ip| matcher.matches(ip)),
             Self::GeoIp {
                 region,
                 source,
