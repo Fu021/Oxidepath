@@ -12,6 +12,7 @@ mod shadowsocks;
 mod shadowsocks2022;
 mod snell;
 mod socks5;
+mod subscription;
 mod tls;
 mod tls_fingerprint;
 mod trojan;

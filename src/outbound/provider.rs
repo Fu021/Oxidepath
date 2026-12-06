@@ -487,13 +487,11 @@ impl ProxyProvider {
             proxies: Vec<serde_json::Value>,
         }
         let contents = str::from_utf8(contents).map_err(invalid)?;
-        let file: ProxyFile = serde_saphyr::from_str(contents).map_err(invalid)?;
-        Self::parse_values(
-            &file.proxies,
-            &self.directory,
-            &self.filters,
-            &self.overrides,
-        )
+        let values = match serde_saphyr::from_str::<ProxyFile>(contents) {
+            Ok(file) => file.proxies,
+            Err(_) => super::subscription::parse(contents)?,
+        };
+        Self::parse_values(&values, &self.directory, &self.filters, &self.overrides)
     }
 
     pub fn entries(&self) -> Vec<Arc<Entry>> {

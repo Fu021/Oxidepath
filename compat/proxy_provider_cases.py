@@ -1,3 +1,4 @@
+import base64
 import json
 from pathlib import Path
 import ssl
@@ -14,7 +15,7 @@ from hysteria2_handshake_cases import BASE, SNI, auth_capture, next_auth, start_
 from outbound_cases import socks_upstream
 from reload_cases import available_ports, wait_for_controller
 from remote_provider_cases import requests_for, rule_origin, set_response
-from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from shadowsocks_cases import CIPHERS, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from vless_xhttp_h3_cases import forwarder
 
@@ -51,6 +52,71 @@ def wait_for_members(controller, group, members):
             return observed["now"]
         time.sleep(0.03)
     raise AssertionError(f"Group {group!r} did not converge: {observed}")
+
+
+def exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for_forwarding):
+    proxy, controller = available_ports(2)
+    credentials = b"relay:fixture"
+    encoded_auth = base64.b64encode(credentials).decode()
+    auth_header = f"Basic {encoded_auth}"
+    ss_cipher = CIPHERS[0]
+    ss_credentials = f"{ss_cipher}:fixture"
+    ss_auth = base64.urlsafe_b64encode(ss_credentials.encode()).decode().rstrip("=")
+    legacy_ss = base64.b64encode(f"{ss_credentials}@{LOOPBACK}:31000".encode()).decode().rstrip("=")
+    with (
+        socks_upstream(tuple(credentials.split(b":", 1))) as socks,
+        http_upstream() as http, echo_origin() as ready, rule_origin() as remote,
+    ):
+        socks_port, http_port, ready_port = (server.server_address[1] for server in (socks, http, ready))
+        local = "\r\n".join([
+            f"socks5://{encoded_auth}@{LOOPBACK}:{socks_port}#Linked%20SOCKS",
+            f"SOCKS5H://{credentials.decode()}@{LOOPBACK}:{socks_port}#Linked%20SOCKS",
+            f"ss://{ss_auth}@{LOOPBACK}:31001/?uot=1#SIP002",
+            f"ss://{legacy_ss}#Legacy",
+            f"ss://{ss_credentials}@{LOOPBACK}:31002#Clear",
+            "anytls://any-password@127.0.0.1:31003/?insecure=1#Any%20TLS",
+            "socks://127.0.0.1:31004",
+            "not a valid link ",
+        ]) + "\r\n"
+        http_link = f"http://{encoded_auth}@{LOOPBACK}:{http_port}#Linked%20HTTP"
+        remote_body = base64.b64encode((http_link + "\nhttps://127.0.0.1:31005#HTTPS\n").encode()).decode()
+        refresh_body = base64.b64encode((http_link.replace("Linked", "Refreshed") + "\n").encode()).decode().rstrip("=")
+        set_response(remote, "/links", remote_body, '"first"')
+        settings = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "proxy-providers": {
+                "local": {"type": "file", "path": "local.txt"},
+                "remote": {"type": "http", "url": f"http://{LOOPBACK}:{remote.server_address[1]}/links",
+                           "path": "remote.txt", "proxy": "DIRECT"},
+            },
+            "proxy-groups": [selector("Use", [], use=["local", "remote"])],
+            "rules": [f"DST-PORT,{ready_port},DIRECT", "MATCH,Use"],
+        }
+        with running_service(binary, json.dumps(settings), proxy, files={"local.txt": local}) as directory:
+            wait_for_controller(controller)
+            wait_for_forwarding(proxy, "socks5", LOOPBACK, ready_port)
+            result = {
+                "proxy-provider-links-local": provider_view(controller, "local"),
+                "proxy-provider-links-base64": provider_view(controller, "remote"),
+                "proxy-provider-links-initial-cache": (directory / "remote.txt").read_text() == remote_body,
+            }
+            assert select(controller, "Use", "Linked SOCKS")["status"] == 204
+            result["proxy-provider-links-socks-forward"] = stream_probe(proxy, "links.test", 443, PAYLOAD)
+            result["proxy-provider-links-socks-auth"] = socks.requests.get(timeout=TIMEOUT)[1]
+            assert select(controller, "Use", "Linked HTTP")["status"] == 204
+            result["proxy-provider-links-http-forward"] = stream_probe(proxy, "links.test", 443, PAYLOAD, greeting=PREFACE)
+            result["proxy-provider-links-http-auth"] = http.requests.get(timeout=TIMEOUT)["headers"].get(
+                "Proxy-Authorization",
+            ) == auth_header
+
+            set_response(remote, "/links", refresh_body, '"second"')
+            result["proxy-provider-links-refresh"] = request(controller, "/providers/proxies/remote", "PUT")
+            result["proxy-provider-links-refreshed"] = provider_view(controller, "remote")
+            set_response(remote, "/links", "garbage\n", '"bad"')
+            result["proxy-provider-links-invalid-status"] = request(controller, "/providers/proxies/remote", "PUT")["status"]
+            result["proxy-provider-links-retained-cache"] = (directory / "remote.txt").read_text() == refresh_body
+            result["proxy-provider-links-retained-provider"] = provider_view(controller, "remote")
+    return result
 
 
 def exercise_proxy_provider_overrides(binary, running_service, check_config):

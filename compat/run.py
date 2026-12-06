@@ -77,6 +77,7 @@ from tuic_cases import exercise_tuic
 from tuic_uot_cases import exercise_tuic_uot
 from proxy_provider_cases import (
     exercise_proxy_provider_bandwidth, exercise_proxy_provider_cache, exercise_proxy_provider_https,
+    exercise_proxy_provider_links,
     exercise_proxy_provider_outbound_tls, exercise_proxy_provider_overrides, exercise_proxy_providers,
     exercise_proxy_provider_subscription_info,
 )
@@ -797,6 +798,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, check_config,
     ))
+    results.update(exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for_forwarding))
     results.update(exercise_proxy_provider_cache(
         binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
