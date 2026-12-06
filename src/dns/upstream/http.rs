@@ -85,7 +85,7 @@ impl HttpServer {
         dialer: &Dialer<'_>,
         request: &Message,
     ) -> io::Result<Message> {
-        if dialer.selector.is_direct() && !egress::detecting() {
+        if dialer.selector.is_direct() && !egress::uses_socket_options() {
             return self.exchange_direct(Some(dialer.bootstrap), request).await;
         }
         let target = self.target()?;

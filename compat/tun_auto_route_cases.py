@@ -203,6 +203,8 @@ def route_filter_cases(binary, settings, mixed, controller):
                     for family, target, first, second in route_inputs
                 },
             }
+            response = update(controller, payload=json.dumps(settings | {"tun": tun | {"enable": False}}))
+            assert response["status"] == 204, response
         assert routing(2022, 9100) == {
             family: {"routes": [], "rule-priorities": []} for family in ("4", "6")
         }
@@ -331,6 +333,124 @@ def auto_redirect_cases(binary, settings, mixed, controller):
     return result
 
 
+def redirect_set(table, name):
+    answer = subprocess.run(
+        ["nft", "-j", "list", "set", "inet", table, name], check=True, capture_output=True,
+    )
+    return next(item["set"].get("elem", []) for item in json.loads(answer.stdout)["nftables"] if "set" in item)
+
+
+def wait_for_redirect_set(table, name, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        observed = redirect_set(table, name)
+        if observed == expected:
+            return observed
+        time.sleep(0.05)
+    raise AssertionError(f"Set {name} did not reach {expected}: {observed}")
+
+
+def auto_redirect_mark_cases(binary, settings, mixed, controller):
+    import run
+
+    marks = {
+        "auto-redirect-input-mark": 0x2300, "auto-redirect-output-mark": 0x2301,
+        "auto-redirect-iproute2-fallback-rule-index": 32770,
+    }
+    tun = settings["tun"] | marks | {
+        "auto-redirect": True, "iproute2-rule-index": 9100,
+        "route-address-set": ["include"], "route-exclude-address-set": ["exclude"],
+    }
+    providers = {
+        "include": {"type": "file", "behavior": "ipcidr", "format": "text", "path": "include.txt"},
+        "exclude": {"type": "inline", "behavior": "ipcidr", "payload": ["203.0.113.3/32"]},
+    }
+    contents = json.dumps(settings | {"tun": tun, "rule-providers": providers})
+    result = {}
+    before = nft_tables()
+    with network() as (port, port6), forwarded_client() as namespace:
+        with run.running_process(
+            binary, contents, mixed, files={"include.txt": f"{IPV4}/32\n{IPV6}/128\n"},
+        ) as (directory, process):
+            wait_for_controller(controller)
+            wait_for_redirect_table(before)
+            _, table = (nft_tables() - before).pop()
+            result["mark-included-ipv4"] = wait_for_redirect_set(table, "inet4_route_address_set", [IPV4])
+            result["mark-included-ipv6"] = wait_for_redirect_set(table, "inet6_route_address_set", [IPV6])
+            for label, address, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
+                result[f"mark-{label}-local-tcp"] = redirect_tcp([], address, service, controller)
+                result[f"mark-{label}-forwarded-tcp"] = redirect_tcp(namespace, address, service, controller)
+                result[f"mark-{label}-local-udp"] = echo(address, service, "udp")
+                result[f"mark-{label}-forwarded-udp"] = subprocess.check_output([
+                    *namespace, sys.executable, "-B", str(Path(__file__).resolve()),
+                    "--redirect-udp", address, str(service),
+                ], timeout=8, text=True).strip()
+            result["mark-controller"] = {
+                key: value for key, value in request(controller, "/configs")["body"]["tun"].items()
+                if key in marks or key in ("route-address-set", "route-exclude-address-set")
+            }
+            result["mark-routing"] = {
+                str(family): [
+                    [rule["priority"], rule.get("fwmark"), rule.get("goto"), rule.get("table")]
+                    for rule in ip_json(family, "rule", "show")
+                    if rule["priority"] in (9100, 9101, 9102, 32770)
+                ]
+                for family in (4, 6)
+            }
+            result["mark-local-dns"] = exchange_dns(None, ("203.0.113.53", 53), "A", "udp")
+            result["mark-excluded-set"] = redirect_set(table, "inet4_route_exclude_address_set")
+            replacement = directory / "replacement.txt"
+            replacement.write_text(f"{IPV6}/128\n", encoding="utf-8")
+            replacement.replace(directory / "include.txt")
+            result["mark-provider-refresh"] = request(controller, "/providers/rules/include", "PUT")
+            result["mark-refreshed-ipv4"] = wait_for_redirect_set(
+                table, "inet4_route_address_set", [{"prefix": {"addr": "0.0.0.0", "len": 0}}],
+            )
+            result["mark-refreshed-ipv6"] = redirect_set(table, "inet6_route_address_set")
+            response = update(controller, payload=json.dumps(settings | {"tun": tun | {"enable": False}}))
+            result["mark-disable"] = response
+            assert response["status"] == 204, response
+            result["mark-tables-after-reload"] = nft_tables() == before
+            result["mark-rules-after-reload"] = all(
+                rule["priority"] not in (9100, 9101, 9102, 32770)
+                for family in (4, 6) for rule in ip_json(family, "rule", "show")
+            )
+        assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
+        result["mark-tables-after-exit"] = nft_tables() == before
+        result["mark-rules-after-exit"] = all(
+            rule["priority"] not in (9100, 9101, 9102, 32770)
+            for family in (4, 6) for rule in ip_json(family, "rule", "show")
+        )
+        default_tun = settings["tun"] | {
+            "auto-redirect": True, "route-exclude-address-set": ["exclude"],
+        }
+        default_providers = providers | {
+            "exclude": {"type": "inline", "behavior": "ipcidr", "payload": [f"{IPV4}/32"]},
+        }
+        with run.running_process(
+            binary, json.dumps(settings | {
+                "tun": default_tun, "rule-providers": default_providers, "rules": ["MATCH,REJECT"],
+            }), mixed,
+            files={"include.txt": f"{IPV4}/32\n{IPV6}/128\n"},
+        ) as (_, process):
+            wait_for_controller(controller)
+            wait_for_redirect_table(before)
+            _, table = (nft_tables() - before).pop()
+            wait_for_redirect_set(table, "inet4_route_exclude_address_set", [IPV4])
+            result["mark-default-routing"] = {
+                str(family): [
+                    [rule["priority"], rule.get("fwmark"), rule.get("goto"), rule.get("table")]
+                    for rule in ip_json(family, "rule", "show")
+                    if rule["priority"] in (9000, 9001, 9002, 32768)
+                ]
+                for family in (4, 6)
+            }
+            result["mark-excluded-tcp"] = echo(IPV4, port, "tcp")
+            result["mark-default-udp"] = echo(IPV4, port, "udp")
+        assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
+    return result
+
+
 def run_cases(binary):
     import run
 
@@ -390,6 +510,7 @@ def run_cases(binary):
         result.update(route_filter_cases(binary, settings, mixed, controller))
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
+    result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
     return result
 
 
@@ -398,6 +519,8 @@ if __name__ == "__main__":
         origin()
     elif sys.argv[1] == "--redirect-client":
         redirect_tcp_client(sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1] == "--redirect-udp":
+        print(echo(sys.argv[2], int(sys.argv[3]), "udp"))
     elif sys.argv[1] == "--redirect-dns":
         print(json.dumps(exchange_dns(None, (sys.argv[2], 53), "A", sys.argv[3])))
     else:

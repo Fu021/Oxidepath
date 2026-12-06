@@ -126,7 +126,38 @@
     "redirect-ipv6-dns-udp": {"source": ["fd92::1", 53], "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "192.0.2.2"]]}},
     "redirect-disable": {"status": 204},
     "redirect-tables-after-reload": true,
-    "redirect-tables-after-exit": true
+    "redirect-tables-after-exit": true,
+    "mark-included-ipv4": ["192.0.2.2"],
+    "mark-included-ipv6": ["2001:db8::2"],
+    "mark-ipv4-local-tcp": {"metadata": {"type": "Redir", "inboundName": "DEFAULT-TUN", "inboundIP": "127.0.0.1", "sourceIP": "10.90.0.1", "destinationIP": "192.0.2.2", "network": "tcp"}, "egress": "10.90.0.1 echo", "chains": ["DIRECT"]},
+    "mark-ipv4-forwarded-tcp": {"metadata": {"type": "Redir", "inboundName": "DEFAULT-TUN", "inboundIP": "10.92.0.1", "sourceIP": "10.92.0.2", "destinationIP": "192.0.2.2", "network": "tcp"}, "egress": "10.90.0.1 echo", "chains": ["DIRECT"]},
+    "mark-ipv4-local-udp": "10.90.0.1 echo",
+    "mark-ipv4-forwarded-udp": "10.90.0.1 echo",
+    "mark-ipv6-local-tcp": {"metadata": {"type": "Redir", "inboundName": "DEFAULT-TUN", "inboundIP": "::1", "sourceIP": "fd90::1", "destinationIP": "2001:db8::2", "network": "tcp"}, "egress": "fd90::1 echo", "chains": ["DIRECT"]},
+    "mark-ipv6-forwarded-tcp": {"metadata": {"type": "Redir", "inboundName": "DEFAULT-TUN", "inboundIP": "fd92::1", "sourceIP": "fd92::2", "destinationIP": "2001:db8::2", "network": "tcp"}, "egress": "fd90::1 echo", "chains": ["DIRECT"]},
+    "mark-ipv6-local-udp": "fd90::1 echo",
+    "mark-ipv6-forwarded-udp": "fd90::1 echo",
+    "mark-controller": {"auto-redirect-input-mark": 8960, "auto-redirect-output-mark": 8961, "auto-redirect-iproute2-fallback-rule-index": 32770, "route-address-set": ["include"], "route-exclude-address-set": ["exclude"]},
+    "mark-routing": {
+      "4": [[9100, "0x2301", 9102, null], [9101, "0x2300", null, "2022"], [9102, null, null, null], [32770, null, null, "2022"]],
+      "6": [[9100, "0x2301", 9102, null], [9101, "0x2300", null, "2022"], [9102, null, null, null], [32770, null, null, "2022"]]
+    },
+    "mark-local-dns": {"source": ["203.0.113.53", 53], "response": {"flags": "8580", "answers": [["tun-origin.test.", 1, 1, 1, "192.0.2.2"]]}},
+    "mark-excluded-set": ["203.0.113.3"],
+    "mark-provider-refresh": {"status": 204},
+    "mark-refreshed-ipv4": [{"prefix": {"addr": "0.0.0.0", "len": 0}}],
+    "mark-refreshed-ipv6": ["2001:db8::2"],
+    "mark-disable": {"status": 204},
+    "mark-tables-after-reload": true,
+    "mark-rules-after-reload": true,
+    "mark-tables-after-exit": true,
+    "mark-rules-after-exit": true,
+    "mark-default-routing": {
+      "4": [[9000, "0x2024", 9002, null], [9001, "0x2023", null, "2022"], [9002, null, null, null], [32768, null, null, "2022"]],
+      "6": [[9000, "0x2024", 9002, null], [9001, "0x2023", null, "2022"], [9002, null, null, null], [32768, null, null, "2022"]]
+    },
+    "mark-excluded-tcp": "10.90.0.1 echo",
+    "mark-default-udp": "10.90.0.1 echo"
   },
   "stacks": {
     "gvisor": {

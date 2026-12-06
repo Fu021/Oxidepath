@@ -50,7 +50,10 @@ impl Routes {
             }
             if ip_json::<PolicyRule>(family, &["rule", "show"])?
                 .iter()
-                .any(|rule| (priority..=priority + PRIORITY_SPAN).contains(&rule.priority))
+                .any(|rule| {
+                    (priority..=priority + PRIORITY_SPAN).contains(&rule.priority)
+                        || (config.mark_mode() && rule.priority == config.fallback_rule_index())
+                })
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -104,6 +107,24 @@ impl Routes {
         }
 
         let table = table.to_string();
+        if config.mark_mode() {
+            let skip = (priority + 2).to_string();
+            let input = config.input_mark().to_string();
+            let output = config.output_mark().to_string();
+            for family in ["-4", "-6"]
+                .into_iter()
+                .take(if ipv6.is_some() { 2 } else { 1 })
+            {
+                routes.add_rule(family, priority + 2, &["nop"])?;
+                routes.add_rule(family, priority, &["fwmark", &output, "goto", &skip])?;
+                routes.add_rule(family, priority + 1, &["fwmark", &input, "lookup", &table])?;
+                routes.add_rule(family, config.fallback_rule_index(), &["lookup", &table])?;
+            }
+            if ipv6.is_none() && config.strict_route {
+                routes.add_rule("-6", priority, &["unreachable"])?;
+            }
+            return Ok(routes);
+        }
         let finish = (priority + PRIORITY_SPAN).to_string();
         let main = [
             "not",

@@ -573,7 +573,7 @@ impl Runtime {
             service.stop().await;
         }
         if let Some(config) = config {
-            match crate::inbound::tun::bind(config) {
+            match crate::inbound::tun::bind(config, &snapshot.config.rule_providers) {
                 Ok(bound) => {
                     let stop = CancellationToken::new();
                     let cancelled = stop.clone();

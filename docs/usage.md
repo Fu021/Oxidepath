@@ -121,7 +121,7 @@ rules:
 
 `include-interface` 和 `exclude-interface` 按入站接口筛选自动路由，本机发起的流量对应 `lo`。两项同时配置时采用 `include-interface`。`include-uid`、`exclude-uid` 接受 UID 列表，`include-uid-range`、`exclude-uid-range` 接受形如 `"1000:1999"` 的闭区间。UID 排除先于接口匹配，排除的流量交回系统选路。Linux 需要在代理所在用户命名空间中识别这些 UID。
 
-在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，需要安装 `nft` 并加载 nftables 的 NAT 支持。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。其他 UDP 数据报沿用自动路由。重载关闭功能或正常退出时会清理 Oxidepath 创建的 nftables 表。`route-address-set` 和 `route-exclude-address-set` 的标记模式仍待支持。
+在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，需要安装 `nft` 并加载 nftables 的 NAT 和连接跟踪支持。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则和 nftables 表。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。强制终止进程后可能需要清理遗留的策略规则。
 

@@ -25,7 +25,7 @@ pub(crate) fn client_endpoint(
     address: SocketAddr,
     interface: Option<&str>,
 ) -> io::Result<Endpoint> {
-    if interface.is_none() && !egress::detecting() {
+    if interface.is_none() && !egress::uses_socket_options() {
         return Endpoint::client(egress::udp_address(address));
     }
     let socket = udp_socket(address, interface)?;

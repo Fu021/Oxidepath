@@ -9,7 +9,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 pub(crate) async fn lookup(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<SocketAddr>> {
     let addresses = if let Ok(address) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(address.to_canonical(), port)]);
-    } else if detecting() {
+    } else if uses_socket_options() {
         crate::dns::lookup_system(host, ipv6)
             .await
             .into_iter()
@@ -29,7 +29,7 @@ pub(crate) async fn connect(
     addresses: &[SocketAddr],
     interface: Option<&str>,
 ) -> io::Result<TcpStream> {
-    if interface.is_none() && !detecting() {
+    if interface.is_none() && !uses_socket_options() {
         return TcpStream::connect(addresses).await;
     }
     let mut error = io::ErrorKind::AddrNotAvailable.into();
@@ -72,6 +72,10 @@ pub(crate) fn bind_interface(
     }
     #[cfg(target_os = "linux")]
     {
+        let mark = linux::routing_mark();
+        if mark != 0 {
+            socket.set_mark(mark)?;
+        }
         let detected = explicit
             .is_none()
             .then(|| interface(address.ip()))
@@ -91,19 +95,22 @@ pub(crate) fn bind_interface(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn detecting() -> bool {
+pub(crate) fn uses_socket_options() -> bool {
     false
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Monitor, detecting, interface, ip, ip_json};
+pub(crate) use linux::{Monitor, RoutingMark, interface, ip, ip_json, uses_socket_options};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
         net::IpAddr,
         process::{Command, Output},
-        sync::{Arc, RwLock},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicU32, Ordering},
+        },
         time::Duration,
     };
 
@@ -113,6 +120,26 @@ mod linux {
     use super::*;
 
     static INTERFACES: RwLock<Option<Interfaces>> = RwLock::new(None);
+    static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
+
+    pub(crate) struct RoutingMark;
+
+    impl RoutingMark {
+        pub(crate) fn new(mark: u32) -> Self {
+            ROUTING_MARK.store(mark, Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for RoutingMark {
+        fn drop(&mut self) {
+            ROUTING_MARK.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn routing_mark() -> u32 {
+        ROUTING_MARK.load(Ordering::Relaxed)
+    }
 
     pub(crate) struct Monitor {
         tun: String,
@@ -250,8 +277,8 @@ mod linux {
         }
     }
 
-    pub(crate) fn detecting() -> bool {
-        INTERFACES.read().unwrap().is_some()
+    pub(crate) fn uses_socket_options() -> bool {
+        routing_mark() != 0 || INTERFACES.read().unwrap().is_some()
     }
 
     pub(crate) fn interface(address: IpAddr) -> Option<Arc<str>> {

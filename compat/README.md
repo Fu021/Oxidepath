@@ -12,7 +12,7 @@
 
 透明代理使用独立的 Linux 差分：`python3 compat/transparent_cases.py --candidate target/debug/oxidepath`。它需要 `unshare -rn`、`ip`、`nft`、可用的用户和网络命名空间，以及宿主机加载相应的 TPROXY 和 REDIRECT 模块。测试只修改临时网络命名空间，固定结果保存在 `transparent_expected.json`。同样可使用 `--reference-archive` 指定已下载的官方压缩包，运行前会校验 SHA-256。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT 模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景和 41 项自动路由及重定向场景。可用 `--stack` 选定一个配置，自动路由及重定向场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景和 66 项自动路由及重定向场景。可用 `--stack` 选定一个配置，自动路由及重定向场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
 | Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4/IPv6 REDIRECT TCP、TPROXY TCP/UDP、规则拒绝、fake-IP 域名还原、连接元数据、空数据报和 UDP 回包源地址。IPv4 另覆盖指定出站、多目标及重载 | 来源限制、IPv6 多目标及重载、更多路由组合、长连接和高负载 |
-| Linux TUN | IPv4/IPv6 TCP/UDP、fake-IP 域名及回包地址还原、TCP/UDP DNS 劫持、TCP 半关闭、空 UDP 数据报、控制器字段和重载。自动路由覆盖默认及自定义表和优先级、网段和接口包含与排除、UID 和 UID 范围筛选、出口探测及切换、DNS 上游绕过 TUN、重载及退出清理。nftables 自动重定向覆盖本机和转发的 IPv4/IPv6 TCP、转发 DNS 及规则清理。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动重定向的规则集标记模式和更多组合、各模式的协议栈差异、复杂主机路由、多 UID 实机验证、实网长测及其他平台 |
+| Linux TUN | IPv4/IPv6 TCP/UDP、fake-IP 域名及回包地址还原、TCP/UDP DNS 劫持、TCP 半关闭、空 UDP 数据报、控制器字段和重载。自动路由覆盖默认及自定义表和优先级、网段和接口包含与排除、UID 和 UID 范围筛选、出口探测及切换、DNS 上游绕过 TUN、重载及退出清理。nftables 自动重定向覆盖本机和转发的 IPv4/IPv6 TCP、转发 DNS、规则集标记模式的双栈 TCP/UDP、规则集更新和清理。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动重定向的更多规则集组合与重载边界、各模式的协议栈差异、复杂主机路由、多 UID 实机验证、实网长测及其他平台 |
 | 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
 | Trojan 入站 | TCP/TLS、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | WebSocket、gRPC、Reality、ECH、smux、Shadowsocks 扩展及更多重载边界 |
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP、单会话 XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证 | UDP 域名和路由边界、通用 Mux、多会话 XUDP、gRPC 连接生命周期和异常帧边界、XHTTP、Vision、Reality、VLESS 加密及更多路径、配置和重载边界 |

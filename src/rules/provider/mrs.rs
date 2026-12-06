@@ -80,6 +80,11 @@ impl IpRanges {
         let index = self.0.partition_point(|range| *range.start() <= address);
         index != 0 && self.0[index - 1].contains(&address)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ranges(&self) -> &[RangeInclusive<IpAddr>] {
+        &self.0
+    }
 }
 
 pub struct MrsDomains {

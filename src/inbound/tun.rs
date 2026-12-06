@@ -25,7 +25,8 @@ use super::{
 };
 use crate::{
     dns::{self, RawDnsConfig},
-    egress::Monitor,
+    egress::{Monitor, RoutingMark},
+    rules::provider::RuleProvider,
     runtime::Runtime,
     tunnel::{
         TcpTunnel,
@@ -58,12 +59,17 @@ pub(crate) struct RawTun {
     mtu: u32,
     auto_route: Option<bool>,
     auto_redirect: bool,
+    auto_redirect_input_mark: u32,
+    auto_redirect_output_mark: u32,
+    auto_redirect_iproute2_fallback_rule_index: u32,
     auto_detect_interface: Option<bool>,
     strict_route: bool,
     iproute2_table_index: u32,
     iproute2_rule_index: u32,
     route_address: Vec<IpNet>,
     route_exclude_address: Vec<IpNet>,
+    route_address_set: Vec<String>,
+    route_exclude_address_set: Vec<String>,
     include_interface: Vec<String>,
     exclude_interface: Vec<String>,
     include_uid: Vec<u32>,
@@ -84,12 +90,17 @@ pub(crate) struct Config {
     dns_hijack: Vec<String>,
     auto_route: bool,
     auto_redirect: bool,
+    auto_redirect_input_mark: u32,
+    auto_redirect_output_mark: u32,
+    auto_redirect_iproute2_fallback_rule_index: u32,
     auto_detect_interface: bool,
     strict_route: bool,
     iproute2_table_index: u32,
     iproute2_rule_index: u32,
     route_address: Vec<IpNet>,
     route_exclude_address: Vec<IpNet>,
+    route_address_set: Vec<String>,
+    route_exclude_address_set: Vec<String>,
     include_interface: Vec<String>,
     exclude_interface: Vec<String>,
     include_uid: Vec<u32>,
@@ -121,6 +132,18 @@ impl Config {
         if self.auto_redirect {
             config["auto-redirect"] = true.into();
         }
+        for (key, value) in [
+            ("auto-redirect-input-mark", self.auto_redirect_input_mark),
+            ("auto-redirect-output-mark", self.auto_redirect_output_mark),
+            (
+                "auto-redirect-iproute2-fallback-rule-index",
+                self.auto_redirect_iproute2_fallback_rule_index,
+            ),
+        ] {
+            if value != 0 {
+                config[key] = value.into();
+            }
+        }
         if self.iproute2_table_index != 0 {
             config["iproute2-table-index"] = self.iproute2_table_index.into();
         }
@@ -134,6 +157,14 @@ impl Config {
             config["route-exclude-address"] = serde_json::json!(self.route_exclude_address);
         }
         for (key, value) in [
+            (
+                "route-address-set",
+                serde_json::json!(self.route_address_set),
+            ),
+            (
+                "route-exclude-address-set",
+                serde_json::json!(self.route_exclude_address_set),
+            ),
             (
                 "include-interface",
                 serde_json::json!(self.include_interface),
@@ -170,6 +201,32 @@ impl Config {
     fn rule_index(&self) -> u32 {
         match self.iproute2_rule_index {
             0 => route::DEFAULT_PRIORITY,
+            value => value,
+        }
+    }
+
+    fn mark_mode(&self) -> bool {
+        self.auto_redirect
+            && !(self.route_address_set.is_empty() && self.route_exclude_address_set.is_empty())
+    }
+
+    fn input_mark(&self) -> u32 {
+        match self.auto_redirect_input_mark {
+            0 => 0x2023,
+            value => value,
+        }
+    }
+
+    fn output_mark(&self) -> u32 {
+        match self.auto_redirect_output_mark {
+            0 => 0x2024,
+            value => value,
+        }
+    }
+
+    fn fallback_rule_index(&self) -> u32 {
+        match self.auto_redirect_iproute2_fallback_rule_index {
+            0 => 32768,
             value => value,
         }
     }
@@ -253,12 +310,18 @@ impl RawTun {
             dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
             auto_route,
             auto_redirect: self.auto_redirect,
+            auto_redirect_input_mark: self.auto_redirect_input_mark,
+            auto_redirect_output_mark: self.auto_redirect_output_mark,
+            auto_redirect_iproute2_fallback_rule_index: self
+                .auto_redirect_iproute2_fallback_rule_index,
             auto_detect_interface: self.auto_detect_interface.unwrap_or(true),
             strict_route: self.strict_route,
             iproute2_table_index: self.iproute2_table_index,
             iproute2_rule_index: self.iproute2_rule_index,
             route_address: self.route_address,
             route_exclude_address: self.route_exclude_address,
+            route_address_set: self.route_address_set,
+            route_exclude_address_set: self.route_exclude_address_set,
             include_interface: self.include_interface,
             exclude_interface: self.exclude_interface,
             include_uid: self.include_uid,
@@ -274,6 +337,7 @@ pub(crate) struct Bound {
     redirect: Option<redirect::Redirect>,
     _routes: Option<route::Routes>,
     monitor: Option<Monitor>,
+    _routing_mark: Option<RoutingMark>,
     device: Arc<AsyncDevice>,
     stack: Stack,
     runner: Runner,
@@ -284,12 +348,29 @@ pub(crate) struct Bound {
     dns_targets: Arc<[SocketAddr]>,
 }
 
-pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
+pub(crate) fn bind(
+    config: &Config,
+    providers: &HashMap<String, RuleProvider>,
+) -> io::Result<Bound> {
     if config.auto_redirect && !config.auto_route {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN auto-redirect requires auto-route",
         ));
+    }
+    if config.mark_mode() {
+        for name in config
+            .route_address_set
+            .iter()
+            .chain(&config.route_exclude_address_set)
+        {
+            if !providers.contains_key(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TUN route rule provider {name:?} not found"),
+                ));
+            }
+        }
     }
     let dns_targets = config.dns_targets()?;
     let name = if config.device.is_empty() {
@@ -322,12 +403,15 @@ pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
         .transpose()?;
     let redirect = config
         .auto_redirect
-        .then(|| redirect::Redirect::install(config, &device.name()?))
+        .then(|| redirect::Redirect::install(config, &device.name()?, providers))
         .transpose()?;
     Ok(Bound {
         redirect,
         _routes: routes,
         monitor,
+        _routing_mark: config
+            .mark_mode()
+            .then(|| RoutingMark::new(config.output_mark())),
         device,
         stack,
         runner: runner.ok_or_else(|| io::Error::other("missing TUN stack runner"))?,
