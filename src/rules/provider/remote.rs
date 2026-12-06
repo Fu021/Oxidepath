@@ -14,7 +14,7 @@ use tokio::{io::AsyncReadExt, time};
 use tokio_util::io::StreamReader;
 use url::Url;
 
-use crate::runtime::Snapshot;
+use crate::{config::DEFAULT_USER_AGENT, runtime::Snapshot};
 
 mod http;
 
@@ -107,12 +107,13 @@ impl RemoteProvider {
         observe_headers: impl AsyncFnOnce(&HeaderMap),
     ) -> io::Result<Download> {
         let mut headers = self.headers.clone();
-        headers
-            .entry(USER_AGENT)
-            .or_insert(HeaderValue::from_static(concat!(
-                "oxidepath/",
-                env!("CARGO_PKG_VERSION")
-            )));
+        let user_agent = snapshot.map_or(DEFAULT_USER_AGENT, |snapshot| &snapshot.config.global_ua);
+        if !user_agent.is_empty() && !headers.contains_key(USER_AGENT) {
+            headers.insert(
+                USER_AGENT,
+                HeaderValue::from_str(user_agent).map_err(io::Error::other)?,
+            );
+        }
         let gzip = !headers.contains_key(ACCEPT_ENCODING) && !headers.contains_key(RANGE);
         if gzip {
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));

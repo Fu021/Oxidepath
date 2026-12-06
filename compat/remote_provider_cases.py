@@ -28,6 +28,7 @@ class RulesHandler(BaseHTTPRequestHandler):
                 self.path, self.headers.get_all("X-Rule-Fixture"),
                 self.headers.get("If-None-Match"),
             ))
+            self.server.user_agents.append((self.path, self.headers.get_all("User-Agent")))
             status, body, etag, headers = self.server.responses.get(self.path, (404, "", None, {}))
         if gate:
             gate[0].set()
@@ -61,6 +62,7 @@ def rule_origin(tls_context=None):
         server.lock = threading.Lock()
         server.responses = {}
         server.requests = []
+        server.user_agents = []
         server.blocked = {}
         worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()

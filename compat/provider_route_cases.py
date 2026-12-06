@@ -175,3 +175,56 @@ def exercise_provider_routes(binary, running_service, check_config):
                 selected = request(controller, "/proxies/Provider%20Route")["body"]["now"]
                 results["provider-route-selection-during-reload"] = [loaded, changed, selected]
             return results
+
+
+def exercise_provider_user_agent(binary, running_service):
+    with rule_origin() as origin:
+        mixed, controller = available_ports(2)
+        base = f"http://{LOOPBACK}:{origin.server_address[1]}"
+        for path in ("/rule", "/custom-rule"):
+            set_response(origin, path, INITIAL)
+        for path in ("/proxy", "/custom-proxy"):
+            set_response(origin, path, "proxies:\n  - {name: fixture, type: socks5, server: 127.0.0.1, port: 9}\n")
+        providers = {
+            "rule-providers": {
+                "normal": {"type": "http", "behavior": "domain", "url": base + "/rule"},
+                "custom": {
+                    "type": "http", "behavior": "domain", "url": base + "/custom-rule",
+                    "header": {"User-Agent": ["rule-specific"]},
+                },
+            },
+            "proxy-providers": {
+                "normal": {"type": "http", "url": base + "/proxy"},
+                "custom": {
+                    "type": "http", "url": base + "/custom-proxy",
+                    "header": {"User-Agent": ["proxy-specific"]},
+                },
+            },
+        }
+        base_config = {
+            "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{controller}",
+            "secret": SECRET, "rules": ["MATCH,DIRECT"], **providers,
+        }
+        results = {}
+        with running_service(binary, json.dumps(base_config), mixed):
+            wait_for_controller(controller)
+            for label, user_agent in (("default", None), ("custom", "fixture-agent/1"), ("empty", "")):
+                if user_agent is not None:
+                    config = base_config | {"global-ua": user_agent}
+                    response = request(controller, "/configs", "PUT", value={"payload": json.dumps(config)})
+                    assert response["status"] == 204, response
+                with origin.lock:
+                    origin.user_agents.clear()
+                statuses = [
+                    request(controller, f"/providers/{kind}/{name}", "PUT")["status"]
+                    for kind in ("rules", "proxies") for name in ("normal", "custom")
+                ]
+                with origin.lock:
+                    captured = dict(origin.user_agents)
+                config = request(controller, "/configs")["body"]
+                results[f"provider-user-agent-{label}"] = {
+                    "status": statuses, "global": config["global-ua"],
+                    "rule": captured["/rule"], "custom-rule": captured["/custom-rule"],
+                    "proxy": captured["/proxy"], "custom-proxy": captured["/custom-proxy"],
+                }
+        return results

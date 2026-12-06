@@ -84,6 +84,7 @@ struct RawConfig {
     geo_auto_update: bool,
     geo_update_interval: Option<i64>,
     etag_support: Option<bool>,
+    global_ua: Option<String>,
     hosts: HashMap<String, RawHost>,
     dns: RawDnsConfig,
     ipv6: Option<bool>,
@@ -91,6 +92,8 @@ struct RawConfig {
     external_controller_cors: CorsSettings,
     secret: String,
 }
+
+pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.34";
 
 fn default_lan_allowed_ips() -> Option<Vec<IpNet>> {
     Some(vec![
@@ -138,6 +141,7 @@ pub struct Config {
     pub(crate) geo_auto_update: bool,
     pub(crate) geo_update_interval: i64,
     pub(crate) etag_support: bool,
+    pub(crate) global_ua: String,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
     pub sub_rules: HashMap<String, RuleTable>,
@@ -295,6 +299,9 @@ impl Config {
             geo_auto_update: raw.geo_auto_update,
             geo_update_interval: raw.geo_update_interval.unwrap_or(24),
             etag_support,
+            global_ua: raw
+                .global_ua
+                .unwrap_or_else(|| DEFAULT_USER_AGENT.to_owned()),
             rule_providers,
             rules,
             sub_rules,

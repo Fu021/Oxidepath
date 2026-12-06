@@ -75,7 +75,7 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 
-控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码；没有有效用户名时返回 `null`。该接口的 `etag-support` 反映当前订阅和规则集的 ETag 配置，配置重载后随之更新。
+控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码。没有有效用户名时返回 `null`。该接口的 `etag-support` 和 `global-ua` 反映当前配置，重载后随之更新。
 
 ## 配置命名监听器
 
@@ -579,6 +579,8 @@ TUIC v5 链接的认证部分为 `UUID:密码`；查询参数支持 `congestion_
 订阅按原名筛选和去重，再覆写字段、顺序应用改名规则，最后加前后缀。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`，以及 Hysteria2 的 `up` 和 `down`。`override-expr` 和拨号选项覆写仍待支持。
 
 HTTP(S) 订阅可通过 `Subscription-Userinfo` 响应头上报流量和到期时间。控制器在 `GET /providers/proxies` 和 `GET /providers/proxies/{name}` 的 `subscriptionInfo` 中显示 `Upload`、`Download`、`Total` 和 `Expire`。用量按订阅名称保存，离线重启时可随已缓存的节点恢复。
+
+顶层 `global-ua` 设置 HTTP(S) 代理订阅和规则集下载的默认 `User-Agent`，省略时使用 `clash.meta/v1.19.34`，设为空字符串时省略请求头。单个订阅或规则集的 `header.User-Agent` 优先，重载后新请求使用更新后的配置。
 
 订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
 

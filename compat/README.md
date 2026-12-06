@@ -57,6 +57,8 @@ IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` �
 
 订阅选路用例记录 HTTP CONNECT 目标和配置内 DNS 查询，验证按规则下载规则集、通过指定代理组下载 HTTPS 节点、`DIRECT` 覆写、重定向、ETag 及 gzip。代理组切换到 `REJECT` 后保留旧节点，未知代理或拒绝规则下源站不收到请求。热重载用例在订阅下载暂停时切换代理组，确认重载完成后仍采用最新选择。
 
+代理订阅和规则集的 User-Agent 差分覆盖 `global-ua` 的默认值、自定义值、空值、配置重载和逐订阅请求头覆盖，并在回环源站核对真实请求。
+
 Trojan 订阅链接用例从明文和 Base64 文件加载节点，验证百分号编码的密码和名称、控制器列表，以及 TCP、WebSocket、HTTP Upgrade 和 gRPC 各自的 TCP 与 UDP 转发。WebSocket 握手中的 User-Agent 差异尚未对齐。
 
 Hysteria2 订阅链接用例覆盖明文与 Base64、认证字段的百分号编码、IPv6 地址、省略端口时的节点加载、IPv4 端口范围与列表、Salamander、证书指纹匹配与拒绝，以及 TCP 和 UDP 转发。

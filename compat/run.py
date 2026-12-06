@@ -91,7 +91,7 @@ from proxy_provider_cases import (
     exercise_vmess_provider_links,
     exercise_xhttp_provider_download,
 )
-from provider_route_cases import exercise_provider_routes
+from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from reject_drop_cases import exercise_reject_drop
 from reload_cases import exercise_reload
@@ -1029,6 +1029,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_proxy_provider_subscription_info(binary, running_service))
     results.update(exercise_provider_routes(binary, running_service, check_config))
+    results.update(exercise_provider_user_agent(binary, running_service))
     return results
 
 

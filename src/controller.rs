@@ -106,6 +106,7 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("skip-auth-prefixes".into(), json!(lan.skip_auth));
     fields.insert("authentication".into(), json!(config.inbound.usernames()));
     fields.insert("etag-support".into(), json!(config.etag_support));
+    fields.insert("global-ua".into(), json!(config.global_ua));
     fields.insert("geox-url".into(), json!(config.geodata.urls()));
     fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
     fields.insert(
