@@ -304,7 +304,7 @@ def auto_redirect_cases(binary, settings, mixed, controller):
     with network() as (port, port6), forwarded_client() as namespace:
         command("nft", "add", "table", "inet", "unrelated_fixture")
         before = nft_tables()
-        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
+        with run.running_process(binary, json.dumps(settings | {"tun": tun}), mixed) as (_, process):
             wait_for_controller(controller)
             wait_for_redirect_table(before)
             result["redirect-enabled"] = request(controller, "/configs")["body"]["tun"].get("auto-redirect")
@@ -319,12 +319,15 @@ def auto_redirect_cases(binary, settings, mixed, controller):
                         "--redirect-dns", gateway, protocol,
                     ], timeout=8)
                     result[f"redirect-{label}-dns-{protocol}"] = json.loads(output)
+        assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
+        result["redirect-tables-after-exit"] = nft_tables() == before
+        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
+            wait_for_controller(controller)
+            wait_for_redirect_table(before)
+            assert redirect_tcp([], IPV4, port, controller)["egress"] == f"{EGRESS4} echo"
             response = update(controller, payload=json.dumps(settings))
             result["redirect-disable"] = response
             result["redirect-tables-after-reload"] = nft_tables() == before
-        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
-            wait_for_redirect_table(before)
-        result["redirect-tables-after-exit"] = nft_tables() == before
     return result
 
 
