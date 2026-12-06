@@ -737,7 +737,7 @@ pub(super) async fn run_session(
                         network: "udp", inbound_type, inbound_name: inbound.listener.metadata_name(Network::Udp),
                         inbound_user: user.to_owned(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
                         host, dns_mode, rule, source_asn, destination_asn, process,
-                    }));
+                    }, config.settings().mode));
                 }
                 if let Some(guard) = &guard {
                     guard.uploaded(packet.payload.len());

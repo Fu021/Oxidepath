@@ -210,6 +210,7 @@ impl Peer {
         user: &str,
     ) -> io::Result<Metered<TcpTunnel>> {
         let config = &snapshot.config;
+        let mode = config.settings().mode;
         let resolver = snapshot.resolver.as_deref();
         let source =
             self.listener
@@ -226,32 +227,37 @@ impl Peer {
                     DIAL_TIMEOUT,
                     dial(&route, config, snapshot.resolver.as_ref()),
                 )
-                .await??;
+                .await
+                .unwrap_or_else(|elapsed| Err(elapsed.into()))
+                .inspect_err(|error| manager.dial_failed(&route, self.source, error))?;
                 (stream, remote.to_string())
             }
         };
-        let guard = manager.register(Metadata {
-            source: self.source,
-            inbound: self.inbound,
-            destination: route.destination,
-            source_asn: route.source_asn,
-            destination_asn: route.destination_asn,
-            destination_port,
-            remote,
-            proxy: route.selection.policy.name().to_owned(),
-            groups: route.selection.groups,
-            provider: route.selection.provider,
-            network: "tcp",
-            inbound_type,
-            inbound_name: self.listener.metadata_name(Network::Tcp),
-            inbound_user: user.to_owned(),
-            special_proxy: source.proxy.to_owned(),
-            special_rules: source.rule.to_owned(),
-            host: route.host,
-            dns_mode: route.dns_mode,
-            rule: route.rule,
-            process: route.process,
-        });
+        let guard = manager.register(
+            Metadata {
+                source: self.source,
+                inbound: self.inbound,
+                destination: route.destination,
+                source_asn: route.source_asn,
+                destination_asn: route.destination_asn,
+                destination_port,
+                remote,
+                proxy: route.selection.policy.name().to_owned(),
+                groups: route.selection.groups,
+                provider: route.selection.provider,
+                network: "tcp",
+                inbound_type,
+                inbound_name: self.listener.metadata_name(Network::Tcp),
+                inbound_user: user.to_owned(),
+                special_proxy: source.proxy.to_owned(),
+                special_rules: source.rule.to_owned(),
+                host: route.host,
+                dns_mode: route.dns_mode,
+                rule: route.rule,
+                process: route.process,
+            },
+            mode,
+        );
         Ok(Metered { stream, guard })
     }
 }

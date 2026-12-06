@@ -795,4 +795,6 @@ secret: replace-with-a-secret
 
 `GET /memory` 支持 WebSocket 和逐行 JSON 的 HTTP 响应，每秒发送一次 `inuse` 和 `oslimit`。首帧两个字段均为零。Linux 后续帧的 `inuse` 返回进程驻留内存字节数，连接快照的 `memory` 字段复用最近一次采样。
 
+`GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送 TCP 与 UDP 转发事件和 TCP 拨号失败。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
+
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。

@@ -32,7 +32,7 @@ from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import exercise_controller
-from connection_cases import exercise_connections, exercise_memory
+from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
 from dot_cases import exercise_dot, exercise_dot_sessions
@@ -652,6 +652,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_proxy, open_local, socks_request, socks_address
     ))
     results.update(exercise_memory(binary, running_proxy))
+    results.update(exercise_logs(
+        binary, running_proxy, echo_origin, wait_for_forwarding, probe, socks_address
+    ))
     results.update(exercise_reload(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request
     ))

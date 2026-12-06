@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
+use futures_util::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -30,6 +31,7 @@ use crate::{
 
 mod cors;
 mod dns_query;
+mod logs;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()
@@ -688,21 +690,33 @@ async fn proxy_provider_member_health(
     }
 }
 
+fn interval_reports<Report>(
+    report: impl FnMut() -> Report,
+    delay: Duration,
+    immediate: bool,
+) -> impl Stream<Item = Report> {
+    let start = tokio::time::Instant::now() + if immediate { Duration::ZERO } else { delay };
+    let mut interval = tokio::time::interval_at(start, delay);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    futures_util::stream::unfold(
+        (interval, report),
+        |(mut interval, mut report)| async move {
+            interval.tick().await;
+            Some((report(), (interval, report)))
+        },
+    )
+}
+
 async fn websocket_stream<Report: Serialize>(
     mut socket: WebSocket,
-    delay: Duration,
-    send_initial: bool,
-    mut report: impl FnMut() -> Report,
+    reports: impl Stream<Item = Report>,
 ) {
-    let mut interval = tokio::time::interval(delay);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    if !send_initial {
-        interval.tick().await;
-    }
+    tokio::pin!(reports);
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                let Ok(mut message) = serde_json::to_string(&report()) else {
+            report = reports.next() => {
+                let Some(report) = report else { break; };
+                let Ok(mut message) = serde_json::to_string(&report) else {
                     break;
                 };
                 message.push('\n');
@@ -750,9 +764,12 @@ async fn connections(Extension(manager): Extension<Arc<Manager>>, request: Reque
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |socket| {
-            websocket_stream(socket, Duration::from_millis(interval), true, move || {
-                manager.snapshot()
-            })
+            let reports = interval_reports(
+                move || manager.snapshot(),
+                Duration::from_millis(interval),
+                true,
+            );
+            websocket_stream(socket, reports)
         })
         .into_response()
 }
@@ -798,7 +815,10 @@ async fn controller_stream(
             .max_message_size(64 * 1024)
             .max_frame_size(64 * 1024)
             .on_upgrade(move |socket| {
-                websocket_stream(socket, Duration::from_secs(1), false, report)
+                websocket_stream(
+                    socket,
+                    interval_reports(report, Duration::from_secs(1), false),
+                )
             })
             .into_response();
     }
@@ -891,6 +911,7 @@ pub async fn serve(
         .route("/dns/query", get(dns_query::query))
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
+        .route("/logs", get(logs::subscribe))
         .layer(Extension(proxy_state))
         .layer(Extension(manager))
         .layer(Extension(runtime))

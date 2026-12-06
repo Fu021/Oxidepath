@@ -14,14 +14,18 @@ use std::{
 
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
-use crate::process::Owner;
+use crate::{
+    config::{LogLevel, Mode},
+    process::Owner,
+    tunnel::Route,
+};
 use serde_json::{
     Value, json,
     value::{RawValue, to_raw_value},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
+    sync::{broadcast, watch},
 };
 
 #[derive(Default)]
@@ -32,6 +36,13 @@ pub struct Manager {
     upload_rate: AtomicU64,
     download_rate: AtomicU64,
     memory: AtomicU64,
+    events: OnceLock<broadcast::Sender<LogEvent>>,
+}
+
+#[derive(Clone)]
+pub struct LogEvent {
+    pub level: LogLevel,
+    pub message: Arc<str>,
 }
 
 pub struct Metadata {
@@ -203,8 +214,99 @@ fn resident_memory() -> Option<u64> {
     None
 }
 
+fn log_source(source: SocketAddr, owner: Option<&Owner>) -> String {
+    let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+    match owner {
+        Some(owner) if !owner.name().is_empty() && owner.uid != 0 => {
+            format!("{source}({}, uid={})", owner.name(), owner.uid)
+        }
+        Some(owner) if !owner.name().is_empty() => format!("{source}({})", owner.name()),
+        Some(owner) if owner.uid != 0 => format!("{source}(uid={})", owner.uid),
+        _ => source.to_string(),
+    }
+}
+
 impl Manager {
-    pub fn register(self: &Arc<Self>, metadata: Metadata) -> Guard {
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
+        self.events
+            .get_or_init(|| broadcast::channel(1024).0)
+            .subscribe()
+    }
+
+    fn publish_log(&self, level: LogLevel, message: impl FnOnce() -> String) {
+        if let Some(events) = self
+            .events
+            .get()
+            .filter(|events| events.receiver_count() > 0)
+        {
+            let _ = events.send(LogEvent {
+                level,
+                message: Arc::from(message()),
+            });
+        }
+    }
+
+    pub fn dial_failed(&self, route: &Route, source: SocketAddr, error: &io::Error) {
+        self.publish_log(LogLevel::Warning, || {
+            let source = log_source(source, route.process.as_deref());
+            let destination = if let Ok(ip) = route.target.host.parse::<IpAddr>()
+                && route.host.is_empty()
+            {
+                SocketAddr::new(ip, route.target.port).to_string()
+            } else {
+                let host = if route.host.is_empty() {
+                    &route.target.host
+                } else {
+                    &route.host
+                };
+                format!("{host}:{}", route.target.port)
+            };
+            let proxy = route
+                .selection
+                .groups
+                .first()
+                .map_or_else(|| route.selection.policy.name(), String::as_str);
+            let matched = route
+                .rule
+                .as_ref()
+                .map_or_else(String::new, |(kind, value)| {
+                    format!(" (match {kind}/{value})")
+                });
+            let detail = if error.kind() == io::ErrorKind::ConnectionRefused {
+                format!("dial tcp {destination}: connect: connection refused")
+            } else {
+                error.to_string()
+            };
+            format!("[TCP] dial {proxy}{matched} {source} --> {destination} error: {detail}")
+        });
+    }
+
+    pub fn register(self: &Arc<Self>, metadata: Metadata, mode: Mode) -> Guard {
+        self.publish_log(LogLevel::Info, || {
+            let source = log_source(metadata.source, metadata.process.as_deref());
+            let target = match metadata.destination {
+                Some(address) if metadata.host.is_empty() => {
+                    SocketAddr::new(address, metadata.destination_port).to_string()
+                }
+                _ => format!("{}:{}", metadata.host, metadata.destination_port),
+            };
+            let chain = metadata.groups.first().map_or_else(
+                || metadata.proxy.clone(),
+                |group| format!("{group}[{}]", metadata.proxy),
+            );
+            let route = match (&metadata.rule, mode) {
+                _ if !metadata.special_proxy.is_empty() => format!("using {chain}"),
+                (Some((kind, payload)), _) if payload.is_empty() => {
+                    format!("match {kind} using {chain}")
+                }
+                (Some((kind, payload)), _) => format!("match {kind}({payload}) using {chain}"),
+                (None, Mode::Global) => "using GLOBAL".to_owned(),
+                (None, Mode::Direct) => "using DIRECT".to_owned(),
+                (None, Mode::Rule) => format!("doesn't match any rule using {chain}"),
+            };
+            let network = metadata.network.to_ascii_uppercase();
+            format!("[{network}] {source} --> {target} {route}")
+        });
         let id = make_id();
         let start = SystemTime::now();
         let (cancel, cancelled) = watch::channel(false);

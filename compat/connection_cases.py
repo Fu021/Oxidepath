@@ -1,16 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import base64
 import hashlib
 import http.client
 import json
 import mmap
+import re
 import socket
 import struct
+import threading
 import time
 from urllib.parse import urlencode
 
 from controller_cases import AUTH, LOOPBACK, SECRET, TIMEOUT, controller_proxy, request
-from udp_cases import udp_socket
+from udp_cases import round_trip, udp_socket
 
 
 UP = b"measure\x00upload"
@@ -128,6 +131,85 @@ def exercise_memory(binary, running_proxy):
                 "first": read_frame(stream),
                 "second": memory_sample(read_frame(stream), port),
             }
+    return results
+
+
+def log_message(payload, target):
+    payload = payload.replace(f"{LOOPBACK}:{target}", "<target>")
+    return re.sub(r"127\.0\.0\.1:[0-9]+ --> ", "<client> --> ", payload)
+
+
+def structured_log(event, target):
+    return {
+        **event,
+        "time": bool(re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", event["time"])),
+        "message": log_message(event["message"], target),
+    }
+
+
+def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe, socks_address):
+    with (
+        echo_origin() as origin, socket.socket() as unavailable,
+        udp_socket() as udp_origin, udp_socket() as udp_client,
+    ):
+        target = origin.server_address[1]
+        unavailable.bind((LOOPBACK, 0))
+        refused = unavailable.getsockname()[1]
+        with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (proxy, port):
+            wait_for_forwarding(proxy, "1.1", LOOPBACK, target)
+            outcome = request(port, "/configs", "PATCH", value={"log-level": "silent"})
+            assert outcome["status"] == 204, outcome
+            results = {
+                "controller-logs-unauthorized": request(port, "/logs", headers={}),
+                "controller-logs-invalid-level": request(port, "/logs?level=INFO"),
+            }
+            with websocket(port, "/logs", token="wrong", headers=AUTH) as (status, _):
+                results["controller-logs-websocket-bad-token"] = status
+            with websocket(port, "/logs?level=&format=unknown", token=SECRET) as (status, stream):
+                assert status == 101, status
+                request(port, "/version")
+                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                event = read_frame(stream)
+                results["controller-logs-websocket"] = {
+                    "status": status, **event, "payload": log_message(event["payload"], target),
+                }
+                udp_target = udp_origin.getsockname()[1]
+                address = socks_address(LOOPBACK, udp_target)
+                round_trip(udp_client, proxy, udp_origin, address, address)
+                event = read_frame(stream)
+                results["controller-logs-udp"] = {
+                    **event, "payload": log_message(event["payload"], udp_target),
+                }
+            with websocket(port, "/logs?format=structured", headers=AUTH) as (status, stream):
+                assert status == 101, status
+                request(port, "/version")
+                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                results["controller-logs-websocket-structured"] = {
+                    "status": status, **structured_log(read_frame(stream), target),
+                }
+
+            sent = threading.Event()
+
+            def read_warning():
+                connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
+                try:
+                    connection.request("GET", "/logs?level=warning&format=structured", headers=AUTH)
+                    sent.set()
+                    response = connection.getresponse()
+                    return {
+                        "status": response.status,
+                        "content-type": response.getheader("Content-Type"),
+                        **structured_log(json.loads(response.readline()), refused),
+                    }
+                finally:
+                    connection.close()
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                warning = worker.submit(read_warning)
+                assert sent.wait(TIMEOUT)
+                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                assert not probe(proxy, LOOPBACK, refused, "1.1", "REJECT")["payload"]
+                results["controller-logs-http-warning"] = warning.result(timeout=TIMEOUT)
     return results
 
 
