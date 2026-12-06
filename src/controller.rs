@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod cors;
+mod dns_query;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()
@@ -877,6 +878,7 @@ pub async fn serve(
         .route("/connections/{id}", axum::routing::delete(close_connection))
         .route("/cache/fakeip/flush", post(flush_fake_ip))
         .route("/cache/dns/flush", post(flush_dns_cache))
+        .route("/dns/query", get(dns_query::query))
         .route("/traffic", get(traffic))
         .layer(Extension(proxy_state))
         .layer(Extension(manager))

@@ -69,6 +69,34 @@ def config_fields(port, proxy_port):
     } | {"mixed-port-matches-listener": config["mixed-port"] == proxy_port}
 
 
+def exercise_controller_dns(binary, running_proxy):
+    from dns_cases import dns_upstream
+
+    results = {}
+    with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (_, controller):
+        results["controller-dns-disabled"] = request(controller, "/dns/query?name=forward.test")
+    with dns_upstream() as upstream:
+        options = (
+            f"ipv6: true\nhosts: {{forward.test: '203.0.113.77'}}\n"
+            f"dns: {{enable: true, ipv6: true, enhanced-mode: fake-ip, nameserver: ['{LOOPBACK}:{upstream.server_address[1]}']}}\n"
+        )
+        with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, options=options) as (_, controller):
+            for label, query in (
+                ("default", "name=forward.test"),
+                ("aaaa", "name=forward.test.&type=AAAA"),
+                ("cname", "name=forward.test&type=CNAME"),
+                ("nxdomain", "name=nonexistent.test&type=A"),
+                ("lowercase-type", "name=forward.test&type=aaaa"),
+                ("unknown-type", "name=forward.test&type=BOGUS"),
+                ("empty-type", "name=canonical.test&type="),
+            ):
+                results[f"controller-dns-{label}"] = request(controller, f"/dns/query?{query}")
+            results["controller-dns-unauthorized"] = request(
+                controller, "/dns/query?name=forward.test", headers={},
+            )
+    return results
+
+
 def exercise_controller_cors(binary, running_proxy):
     origin = "https://panel.example.test"
     preflight = {
@@ -217,4 +245,5 @@ def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding,
     with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, secret="") as (_, port):
         results["controller-no-secret"] = {"status": request(port, "/version", headers={})["status"]}
     results.update(exercise_controller_cors(binary, running_proxy))
+    results.update(exercise_controller_dns(binary, running_proxy))
     return results

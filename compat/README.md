@@ -161,6 +161,8 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化与 fake-IP 持久化使用 Oxidepath 自己的 JSON 文件。`POST /cache/fakeip/flush` 清空 fake-IP 映射并重置分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析及引导解析缓存。配置补丁接口会拒绝尚未支持的字段。
 
+`GET /dns/query` 差分覆盖默认 A、AAAA、CNAME、NXDOMAIN、非法类型、DNS 关闭和 Bearer 认证。该接口返回上游答复，可在配置 hosts 和 fake-IP 模式时查询上游记录。
+
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
 
 AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。与浏览器指纹组合时，覆盖 Chrome 和 Firefox 各两个版本的外层 SNI、ECH 密文、密钥交换、ALPN、证书压缩及实际转发，同时验证 Safari、iOS、Edge 和 QQ 组合的连接失败行为。

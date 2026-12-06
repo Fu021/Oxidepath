@@ -760,6 +760,11 @@ impl Resolver {
         .await
     }
 
+    pub(crate) async fn query(&self, name: Name, kind: RecordType) -> Option<Message> {
+        self.forward(&lookup_query(name, kind), Lookup::Default)
+            .await
+    }
+
     fn forward<'a>(
         &'a self,
         request: &'a Message,
