@@ -165,7 +165,7 @@ ASN 差分覆盖 IPv4/IPv6 目标和 IPv4 来源、按需解析与 `no-resolve`�
 
 地理数据库更新用例由回环 HTTP 服务提供 GeoSite、`GeoIP.dat`、MMDB 和 ASN 文件，覆盖 `-t` 与启动时的缺失和损坏修复、`geox-url`、`POST /configs/geo` 在未引用数据库、内容相同、下载失败、内容无效和并发请求时的结果、下载期间旧数据继续生效、替换后新连接立即采用新数据，以及 `geo-auto-update` 和 `geo-update-interval` 的启动更新与控制器字段。
 
-进程规则用例以测试进程自身为客户端，进程名、路径、UID 和规则载荷在结果中替换为占位符，使基线不依赖主机解释器和用户。覆盖名称、路径、通配、正则、大小写、UID 单值、范围和列表，逻辑条件与 classical 规则集，SOCKS5 UDP，配置错误，`find-process-mode` 的 `strict`、`always`、`off` 在规则、直连模式和指定出站监听器下的查找时机，以及连接元数据。
+进程规则用例以测试进程自身为客户端，进程名、路径、UID 和规则载荷在结果中替换为占位符，使基线不依赖主机解释器和用户。覆盖名称、路径、通配、正则、大小写、UID 单值、范围和列表，逻辑条件与 classical 规则集，SOCKS5 UDP，配置错误，`find-process-mode` 的 `strict`、`always`、`off` 在规则、直连模式和指定出站监听器下的查找时机、控制器热更新以及连接元数据。
 
 `REJECT-DROP` 用例与 `REJECT` 对照，记录 SOCKS5 和 HTTP CONNECT 的握手应答、发送数据后连接是否保持、源站是否被连接、`/connections` 中的链和规则，以及 SOCKS5 UDP 丢弃、代理组成员与切换、`/proxies` 中的类型字段和配置校验。
 

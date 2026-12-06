@@ -3,7 +3,7 @@ import os
 import socket
 
 from connection_cases import DOWN, UP, wait_snapshot
-from controller_cases import LOOPBACK, SECRET, TIMEOUT
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, update, wait_for_controller
 from udp_cases import udp_socket
 
@@ -160,6 +160,19 @@ def exercise_process_rules(
             wait_for_controller(controller)
             wait_for_forwarding(mixed, "socks5", LOOPBACK, ready.server_address[1])
             results["process-without-rules"] = connection()
+            results["process-controller-mode-default"] = request(
+                controller, "/configs",
+            )["body"]["find-process-mode"]
+            for label, mode in (
+                ("always", "ALWAYS"),
+                ("invalid", "sometimes"),
+                ("off", "off"),
+                ("null", None),
+                ("strict", "strict"),
+            ):
+                outcome = request(controller, "/configs", "PATCH", value={"find-process-mode": mode})
+                observed = request(controller, "/configs")["body"]["find-process-mode"]
+                results[f"process-controller-mode-{label}"] = [outcome, observed, connection()]
             for name, entries in rule_sets.items():
                 sent[:] = [entry.split(",", 1)[1] for entry in entries if "," in entry]
                 outcome = update(controller, payload=config(rules_for(entries)))

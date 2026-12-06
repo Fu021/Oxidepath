@@ -713,6 +713,7 @@ impl RuleTable {
         resolver: Option<&Resolver>,
         network: Network,
     ) -> Decision {
+        let settings = config.settings();
         let mut flow = RuleContext {
             config,
             resolver,
@@ -724,14 +725,14 @@ impl RuleTable {
             attempted: destination.is_some(),
             source_asn: String::new(),
             destination_asn: String::new(),
-            find_process: config.find_process_mode != FindMode::Off
+            find_process: settings.find_process_mode != FindMode::Off
                 && !source.address.ip().is_unspecified(),
             process: None,
         };
-        if config.find_process_mode == FindMode::Always {
+        if settings.find_process_mode == FindMode::Always {
             flow.process().await;
         }
-        match config.settings().mode {
+        match settings.mode {
             Mode::Direct => {}
             Mode::Global => {
                 return Decision {

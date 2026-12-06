@@ -120,7 +120,6 @@ pub struct Config {
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Config>,
-    pub(crate) find_process_mode: FindMode,
     pub inbound: Access,
     pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
@@ -141,6 +140,7 @@ pub struct Config {
 #[serde(rename_all = "kebab-case")]
 pub struct Settings {
     pub(crate) mode: Mode,
+    pub(crate) find_process_mode: FindMode,
     log_level: LogLevel,
     ipv6: bool,
 }
@@ -149,6 +149,7 @@ pub struct Settings {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SettingsPatch {
     mode: Option<Mode>,
+    find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
     ipv6: Option<bool>,
 }
@@ -250,7 +251,6 @@ impl Config {
             tunnels,
             #[cfg(target_os = "linux")]
             tun,
-            find_process_mode: raw.find_process_mode,
             inbound,
             hosts: Arc::clone(&hosts),
             dns: raw.dns.parse(
@@ -272,6 +272,7 @@ impl Config {
             outbounds,
             settings: RwLock::new(Settings {
                 mode: raw.mode,
+                find_process_mode: raw.find_process_mode,
                 log_level: raw.log_level,
                 ipv6,
             }),
@@ -320,6 +321,9 @@ impl Config {
         let mut settings = self.settings.write().unwrap();
         if let Some(mode) = patch.mode {
             settings.mode = mode;
+        }
+        if let Some(mode) = patch.find_process_mode {
+            settings.find_process_mode = mode;
         }
         if let Some(log_level) = patch.log_level {
             settings.log_level = log_level;
