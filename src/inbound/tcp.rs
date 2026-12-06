@@ -211,12 +211,10 @@ async fn handle(
     listener: Listener,
     local: SocketAddr,
 ) -> io::Result<()> {
+    if protocol == Protocol::Redir {
+        return serve_redirected(stream, listener, &snapshot, &manager).await;
+    }
     stream.set_nodelay(true)?;
-    let transparent_target = match protocol {
-        Protocol::Redir => Some((transparent::redirected_target(&stream)?, "Redir")),
-        Protocol::Tproxy => Some((transparent::target(stream.local_addr()?), "TProxy")),
-        _ => None,
-    };
     let peer = Peer {
         source: stream.peer_addr()?,
         inbound: if protocol == Protocol::Tproxy {
@@ -226,10 +224,9 @@ async fn handle(
         },
         listener,
     };
-    if let Some((target, inbound_type)) = transparent_target {
-        let origin = peer
-            .open(target, &snapshot, &manager, inbound_type, "")
-            .await?;
+    if protocol == Protocol::Tproxy {
+        let target = transparent::target(stream.local_addr()?);
+        let origin = peer.open(target, &snapshot, &manager, "TProxy", "").await?;
         return relay(BufReader::new(stream), origin, &[]).await;
     }
     if let Listener::Named(listener) = &peer.listener {
@@ -245,6 +242,23 @@ async fn handle(
         }
     }
     serve(BufReader::new(stream), peer, snapshot, manager, protocol).await
+}
+
+pub(super) async fn serve_redirected(
+    stream: TcpStream,
+    listener: Listener,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let target = transparent::redirected_target(&stream)?;
+    let peer = Peer {
+        source: stream.peer_addr()?,
+        inbound: stream.local_addr()?,
+        listener,
+    };
+    let origin = peer.open(target, snapshot, manager, "Redir", "").await?;
+    relay(BufReader::new(stream), origin, &[]).await
 }
 
 async fn serve(

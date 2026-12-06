@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, request
 from dns_cases import upstream_response
 from reload_cases import available_ports, update, wait_for_controller
@@ -208,6 +209,125 @@ def route_filter_cases(binary, settings, mixed, controller):
     return result
 
 
+@contextmanager
+def forwarded_client():
+    with subprocess.Popen(
+        ["unshare", "-n", "sh", "-c", "printf 'ready\\n'; exec cat >/dev/null"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as client:
+        assert client.stdout.readline().strip() == "ready"
+        namespace = ["nsenter", "-t", str(client.pid), "-n"]
+        for args in (
+            ("link", "add", "lan0", "type", "veth", "peer", "name", "client0"),
+            ("link", "set", "client0", "netns", str(client.pid)),
+            ("link", "set", "lan0", "up"),
+            ("addr", "add", "10.92.0.1/30", "dev", "lan0"),
+            ("-6", "addr", "add", "fd92::1/64", "dev", "lan0", "nodad"),
+        ):
+            command("ip", *args)
+        for args in (
+            ("link", "set", "lo", "up"),
+            ("link", "set", "client0", "up"),
+            ("addr", "add", "10.92.0.2/30", "dev", "client0"),
+            ("-6", "addr", "add", "fd92::2/64", "dev", "client0", "nodad"),
+            ("route", "add", "default", "via", "10.92.0.1"),
+            ("-6", "route", "add", "default", "via", "fd92::1"),
+        ):
+            command(*namespace, "ip", *args)
+        command("sysctl", "-w", "net.ipv4.ip_forward=1")
+        command("sysctl", "-w", "net.ipv6.conf.all.forwarding=1")
+        try:
+            yield namespace
+        finally:
+            client.stdin.close()
+            client.wait(timeout=10)
+
+
+def redirect_tcp_client(target, port):
+    with socket.create_connection((target, port), timeout=5) as client:
+        print(client.getsockname()[1], flush=True)
+        if not sys.stdin.readline():
+            return
+        client.sendall(b"echo")
+        with client.makefile("rb") as stream:
+            print(stream.read().decode(), flush=True)
+
+
+def redirect_tcp(namespace, target, port, controller):
+    with subprocess.Popen(
+        [*namespace, sys.executable, "-B", str(Path(__file__).resolve()), "--redirect-client", target, str(port)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as client:
+        try:
+            source = client.stdout.readline().strip()
+            assert source.isdecimal(), (target, port, source)
+            snapshot = wait_snapshot(controller, lambda state: any(
+                entry["metadata"]["sourcePort"] == source for entry in state["connections"] or []
+            ))
+            entry = next(entry for entry in snapshot["connections"] if entry["metadata"]["sourcePort"] == source)
+            metadata = entry["metadata"]
+            client.stdin.write("send\n")
+            client.stdin.flush()
+            return {
+                "metadata": {
+                    key: metadata[key] for key in
+                    ("type", "inboundName", "inboundIP", "sourceIP", "destinationIP", "network")
+                },
+                "egress": client.stdout.readline().strip(),
+                "chains": entry["chains"],
+            }
+        finally:
+            client.stdin.close()
+            assert client.wait(timeout=10) == 0
+
+
+def nft_tables():
+    result = subprocess.run(["nft", "-j", "list", "tables"], check=True, capture_output=True)
+    return {(entry["table"]["family"], entry["table"]["name"])
+            for entry in json.loads(result.stdout)["nftables"] if "table" in entry}
+
+
+def wait_for_redirect_table(existing):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if nft_tables() - existing:
+            return
+        time.sleep(0.025)
+    raise TimeoutError("TUN did not install its automatic redirect table")
+
+
+def auto_redirect_cases(binary, settings, mixed, controller):
+    import run
+
+    tun = settings["tun"] | {"auto-redirect": True}
+    result = {}
+    with network() as (port, port6), forwarded_client() as namespace:
+        command("nft", "add", "table", "inet", "unrelated_fixture")
+        before = nft_tables()
+        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
+            wait_for_controller(controller)
+            wait_for_redirect_table(before)
+            result["redirect-enabled"] = request(controller, "/configs")["body"]["tun"].get("auto-redirect")
+            for label, target, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
+                result[f"redirect-{label}-local-tcp"] = redirect_tcp([], target, service, controller)
+                result[f"redirect-{label}-forwarded-tcp"] = redirect_tcp(namespace, target, service, controller)
+                result[f"redirect-{label}-local-udp"] = echo(target, service, "udp")
+            for label, gateway in (("ipv4", "10.92.0.1"), ("ipv6", "fd92::1")):
+                for protocol in ("tcp", "udp"):
+                    output = subprocess.check_output([
+                        *namespace, sys.executable, "-B", str(Path(__file__).resolve()),
+                        "--redirect-dns", gateway, protocol,
+                    ], timeout=8)
+                    result[f"redirect-{label}-dns-{protocol}"] = json.loads(output)
+            response = update(controller, payload=json.dumps(settings))
+            result["redirect-disable"] = response
+            result["redirect-tables-after-reload"] = nft_tables() == before
+        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
+            wait_for_redirect_table(before)
+        result["redirect-tables-after-exit"] = nft_tables() == before
+    return result
+
+
 def run_cases(binary):
     import run
 
@@ -266,11 +386,16 @@ def run_cases(binary):
         result["routes-after-exit"] = routing(2022, 9000)
         result.update(route_filter_cases(binary, settings, mixed, controller))
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
+    result.update(auto_redirect_cases(binary, settings, mixed, controller))
     return result
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--origin":
         origin()
+    elif sys.argv[1] == "--redirect-client":
+        redirect_tcp_client(sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1] == "--redirect-dns":
+        print(json.dumps(exchange_dns(None, (sys.argv[2], 53), "A", sys.argv[3])))
     else:
         print(json.dumps(run_cases(sys.argv[1])))

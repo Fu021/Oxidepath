@@ -33,6 +33,7 @@ use crate::{
     },
 };
 
+mod redirect;
 mod route;
 
 const MAX_CLIENTS: usize = 1024;
@@ -56,6 +57,7 @@ pub(crate) struct RawTun {
     stack: StackMode,
     mtu: u32,
     auto_route: Option<bool>,
+    auto_redirect: bool,
     auto_detect_interface: Option<bool>,
     strict_route: bool,
     iproute2_table_index: u32,
@@ -81,6 +83,7 @@ pub(crate) struct Config {
     ipv6: Vec<Ipv6Net>,
     dns_hijack: Vec<String>,
     auto_route: bool,
+    auto_redirect: bool,
     auto_detect_interface: bool,
     strict_route: bool,
     iproute2_table_index: u32,
@@ -114,6 +117,9 @@ impl Config {
         });
         if self.strict_route {
             config["strict-route"] = true.into();
+        }
+        if self.auto_redirect {
+            config["auto-redirect"] = true.into();
         }
         if self.iproute2_table_index != 0 {
             config["iproute2-table-index"] = self.iproute2_table_index.into();
@@ -246,6 +252,7 @@ impl RawTun {
             ipv6,
             dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
             auto_route,
+            auto_redirect: self.auto_redirect,
             auto_detect_interface: self.auto_detect_interface.unwrap_or(true),
             strict_route: self.strict_route,
             iproute2_table_index: self.iproute2_table_index,
@@ -264,6 +271,7 @@ impl RawTun {
 }
 
 pub(crate) struct Bound {
+    redirect: Option<redirect::Redirect>,
     _routes: Option<route::Routes>,
     monitor: Option<Monitor>,
     device: Arc<AsyncDevice>,
@@ -277,6 +285,12 @@ pub(crate) struct Bound {
 }
 
 pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
+    if config.auto_redirect && !config.auto_route {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUN auto-redirect requires auto-route",
+        ));
+    }
     let dns_targets = config.dns_targets()?;
     let name = if config.device.is_empty() {
         "Meta%d"
@@ -306,7 +320,12 @@ pub(crate) fn bind(config: &Config) -> io::Result<Bound> {
         .auto_route
         .then(|| route::Routes::install(config, &device.name()?))
         .transpose()?;
+    let redirect = config
+        .auto_redirect
+        .then(|| redirect::Redirect::install(config, &device.name()?))
+        .transpose()?;
     Ok(Bound {
+        redirect,
         _routes: routes,
         monitor,
         device,
@@ -363,6 +382,9 @@ pub(crate) async fn serve(
         Arc::clone(&manager),
         Arc::clone(&bound.dns_targets),
     ));
+    if let Some(redirect) = bound.redirect {
+        tasks.spawn(redirect.serve(Arc::clone(&runtime), Arc::clone(&manager)));
+    }
     let udp = serve_udp(
         bound.udp,
         Arc::clone(&bound.device),
