@@ -28,6 +28,8 @@ use crate::{
     tunnel::statistics::{self, Manager},
 };
 
+mod cors;
+
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()
 }
@@ -882,6 +884,10 @@ pub async fn serve(
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&config),
             authorize,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&config),
+            cors::apply,
         ))
         .with_state(config);
     axum::serve(listener, router).await

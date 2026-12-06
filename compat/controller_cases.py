@@ -11,7 +11,7 @@ AUTH = {"Authorization": f"Bearer {SECRET}"}
 TIMEOUT = 5
 
 
-def request(port, path, method="GET", headers=None, value=None):
+def request(port, path, method="GET", headers=None, value=None, *, cors=False):
     headers = dict(AUTH if headers is None else headers)
     body = None
     if value is not None:
@@ -25,20 +25,27 @@ def request(port, path, method="GET", headers=None, value=None):
         outcome = {"status": response.status}
         if content and response.getheader("Content-Type", "").startswith("application/json"):
             outcome["body"] = json.loads(content)
+        if cors:
+            outcome["cors"] = {
+                name.lower().removeprefix("access-control-"): value
+                for name, value in response.getheaders() if name.lower().startswith("access-control-")
+            }
+            outcome["vary"] = [value for name, value in response.getheaders() if name.lower() == "vary"]
+            outcome.pop("body", None)
         return outcome
     finally:
         connection.close()
 
 
 @contextmanager
-def controller_proxy(binary, rules, running_proxy, secret=SECRET):
+def controller_proxy(binary, rules, running_proxy, secret=SECRET, *, options=""):
     with socket.socket() as controller_reservation, socket.socket() as proxy_reservation:
         controller_reservation.bind((LOOPBACK, 0))
         proxy_reservation.bind((LOOPBACK, 0))
         port = controller_reservation.getsockname()[1]
         proxy_port = proxy_reservation.getsockname()[1]
     extra = f"external-controller: '{LOOPBACK}:{port}'\nsecret: {json.dumps(secret)}\n"
-    with running_proxy(binary, rules, "mixed-port", extra, port=proxy_port) as proxy:
+    with running_proxy(binary, rules, "mixed-port", extra + options, port=proxy_port) as proxy:
         deadline = time.monotonic() + TIMEOUT
         while True:
             try:
@@ -60,6 +67,49 @@ def config_fields(port, proxy_port):
         name: config[name]
         for name in ("port", "socks-port", "allow-lan", "mode", "log-level", "ipv6", "bind-address")
     } | {"mixed-port-matches-listener": config["mixed-port"] == proxy_port}
+
+
+def exercise_controller_cors(binary, running_proxy):
+    origin = "https://panel.example.test"
+    preflight = {
+        "Origin": origin, "Access-Control-Request-Method": "patch",
+        "Access-Control-Request-Headers": "authorization,, CONTENT-TYPE, origin",
+        "Access-Control-Request-Private-Network": "true",
+    }
+    observed = {}
+    for config, options, cases in (
+        ("default", "", (
+            ("no-origin", "GET", "/version", AUTH),
+            ("actual", "GET", "/version", AUTH | {"Origin": origin}),
+            ("unauthorized", "GET", "/version", {"Origin": origin}),
+            ("missing-path", "GET", "/missing", AUTH | {"Origin": origin}),
+            ("null-origin", "GET", "/version", AUTH | {"Origin": "null"}),
+            ("preflight", "OPTIONS", "/configs", preflight),
+            ("preflight-missing-path", "OPTIONS", "/missing", preflight),
+            ("preflight-empty-origin", "OPTIONS", "/version", preflight | {"Origin": ""}),
+            ("invalid-header", "OPTIONS", "/version", preflight | {"Access-Control-Request-Headers": "Accept"}),
+            ("invalid-method", "OPTIONS", "/version", preflight | {"Access-Control-Request-Method": "HEAD"}),
+            ("false-private-network", "OPTIONS", "/version", preflight | {
+                "Access-Control-Request-Private-Network": "false",
+            }),
+            ("method-missing", "OPTIONS", "/version", AUTH | {"Origin": origin}),
+        )),
+        ("restricted", "external-controller-cors: {allow-origins: ['https://*.example.test', "
+         "'https://trusted.test'], allow-private-network: false}\n", (
+            ("wildcard", "GET", "/version", AUTH | {"Origin": origin.upper()}),
+            ("exact", "GET", "/version", AUTH | {"Origin": "https://trusted.test"}),
+            ("excluded", "GET", "/version", AUTH | {"Origin": "https://outside.test"}),
+            ("preflight", "OPTIONS", "/configs", preflight),
+            ("excluded-preflight", "OPTIONS", "/configs", preflight | {"Origin": "https://outside.test"}),
+        )),
+        ("empty", "external-controller-cors: {allow-origins: []}\n", (
+            ("preflight", "OPTIONS", "/configs", preflight),
+        )),
+    ):
+        with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, options=options) as (_, port):
+            for name, method, path, headers in cases:
+                observed[f"controller-cors-{config}-{name}"] = request(port, path, method, headers, cors=True)
+    return observed
 
 
 def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding, probe):
@@ -166,4 +216,5 @@ def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding,
             )
     with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, secret="") as (_, port):
         results["controller-no-secret"] = {"status": request(port, "/version", headers={})["status"]}
+    results.update(exercise_controller_cors(binary, running_proxy))
     return results

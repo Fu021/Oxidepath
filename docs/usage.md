@@ -777,6 +777,8 @@ secret: replace-with-a-secret
 
 控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`PATCH /configs` 可修改 `mode`、`log-level` 和 `ipv6`，`PATCH /rules/disable` 按索引启停规则。
 
+浏览器控制面板可通过 `external-controller-cors` 配置跨域请求。`allow-origins` 接受来源列表，也可写 `https://*.example.com` 一类的通配来源。省略该字段或设为空列表时允许任意来源。`allow-private-network` 默认为 `true`，允许控制器响应浏览器的私有网络预检。控制器启动时读取这些选项，业务请求仍使用 Bearer 认证。
+
 `GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。`POST /cache/fakeip/flush` 清空 fake-IP 映射及持久化文件并重置地址分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析与引导解析缓存。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
 
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。

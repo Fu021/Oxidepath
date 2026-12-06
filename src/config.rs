@@ -87,7 +87,24 @@ struct RawConfig {
     dns: RawDnsConfig,
     ipv6: Option<bool>,
     external_controller: String,
+    external_controller_cors: CorsSettings,
     secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct CorsSettings {
+    pub(crate) allow_origins: Vec<String>,
+    pub(crate) allow_private_network: bool,
+}
+
+impl Default for CorsSettings {
+    fn default() -> Self {
+        Self {
+            allow_origins: vec!["*".to_owned()],
+            allow_private_network: true,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -108,6 +125,7 @@ pub struct Config {
     pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
     pub controller: Option<SocketAddr>,
+    pub(crate) controller_cors: CorsSettings,
     pub secret: String,
     pub(crate) geodata: Geodata,
     pub(crate) geo_auto_update: bool,
@@ -243,6 +261,7 @@ impl Config {
                 hosts,
             )?,
             controller,
+            controller_cors: raw.external_controller_cors,
             secret: raw.secret,
             geodata,
             geo_auto_update: raw.geo_auto_update,
