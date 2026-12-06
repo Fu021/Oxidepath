@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from itertools import count
 from pathlib import Path
 
 PROXY = "10.0.0.1"
@@ -175,13 +176,20 @@ def run_cases(binary):
         value["inbound-port"] = names.get(value["inbound-port"], value["inbound-port"])
         return value
 
-    def tracked(source_port, *, include_dscp=False):
+    def tracked(client, *, include_dscp=False):
+        source_ip, source_port = client.getsockname()[:2]
+        network = "udp" if client.type == socket.SOCK_DGRAM else "tcp"
+
+        def matches(entry):
+            metadata = entry["metadata"]
+            return (metadata["network"], metadata["sourceIP"], metadata["sourcePort"]) == (
+                network, source_ip, str(source_port),
+            )
+
         state = wait_snapshot(controller, lambda snapshot: any(
-            entry["metadata"]["sourcePort"] == str(source_port)
-            for entry in snapshot["connections"] or []
+            matches(entry) for entry in snapshot["connections"] or []
         ))
-        entry = next(entry for entry in state["connections"]
-                     if entry["metadata"]["sourcePort"] == str(source_port))
+        entry = next(entry for entry in state["connections"] if matches(entry))
         metadata = label_ports(describe(entry))
         if include_dscp:
             metadata["dscp"] = entry["metadata"]["dscp"]
@@ -195,8 +203,7 @@ def run_cases(binary):
                 client.connect((host, port))
             except OSError as error:
                 return {"connect": error.__class__.__name__}
-            source = client.getsockname()[1]
-            outcome = {"metadata": tracked(source)}
+            outcome = {"metadata": tracked(client)}
             try:
                 client.sendall(UP)
             except OSError:
@@ -221,7 +228,7 @@ def run_cases(binary):
                     outcome["closed"] = error.__class__.__name__
             return outcome
 
-    def udp(client_address, host, port, origin, payload=b"udp transparent", *, traffic_class=None):
+    def udp(client_address, host, port, origin, payload=b"udp transparent", *, traffic_class=None, source_port=0):
         with socket.socket(address_family(client_address), socket.SOCK_DGRAM) as client:
             if traffic_class is not None:
                 level, option = (
@@ -229,7 +236,7 @@ def run_cases(binary):
                     else (socket.IPPROTO_IP, socket.IP_TOS)
                 )
                 client.setsockopt(level, option, traffic_class)
-            client.bind((client_address, 0))
+            client.bind((client_address, source_port))
             client.settimeout(1)
             client.sendto(payload, (host, port))
             try:
@@ -252,7 +259,7 @@ def run_cases(binary):
                 outcome["second-forwarded"] = received == b"second"
             except TimeoutError:
                 outcome["second-forwarded"] = False
-            outcome["metadata"] = tracked(client.getsockname()[1], include_dscp=traffic_class is not None)
+            outcome["metadata"] = tracked(client, include_dscp=traffic_class is not None)
             return outcome
 
     def udp_multiple(client_address, fake, port, origin):
@@ -404,8 +411,13 @@ def run_cases(binary):
         udp_origin(0) as datagrams,
         udp_origin(0, ORIGIN6) as datagrams6,
     ):
+        dscp_source_ports = count(19000)
+
         def dscp_probe(label, client, host, origin, value):
-            outcome = udp(client, host, origin.getsockname()[1], origin, traffic_class=value)
+            outcome = udp(
+                client, host, origin.getsockname()[1], origin,
+                traffic_class=value, source_port=next(dscp_source_ports),
+            )
             results[f"transparent-dscp-{label}"] = {
                 "forwarded": outcome["forwarded"],
                 "dscp": outcome["metadata"]["dscp"] if outcome["forwarded"] else None,
