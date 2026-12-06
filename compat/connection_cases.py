@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.client
 import json
+import mmap
 import socket
 import struct
 import time
@@ -80,6 +81,54 @@ def read_frame(stream):
     elif length == 127:
         length, = struct.unpack("!Q", stream.read(8))
     return json.loads(stream.read(length))
+
+
+def memory_sample(report, port):
+    rss = report["inuse"]
+    return {
+        **report,
+        "inuse": type(rss) is int and rss > 0 and rss % mmap.PAGESIZE == 0,
+        "same-as-connections": snapshot(port)["memory"] == rss,
+    }
+
+
+def exercise_memory(binary, running_proxy):
+    with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (_, port):
+        results = {
+            "controller-memory-before-subscription": snapshot(port)["memory"],
+            "controller-memory-unauthorized": request(port, "/memory", headers={}),
+            "controller-memory-http-query-token": request(port, f"/memory?token={SECRET}", headers={}),
+        }
+        connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
+        try:
+            start = time.monotonic()
+            connection.request("GET", "/memory?interval=1", headers=AUTH)
+            response = connection.getresponse()
+            first = json.loads(response.readline())
+            first_delayed = time.monotonic() - start >= 0.8
+            second = json.loads(response.readline())
+            results["controller-memory-http"] = {
+                "status": response.status,
+                "content-type": response.getheader("Content-Type"),
+                "first": first,
+                "second": memory_sample(second, port),
+                "first-delayed": first_delayed,
+                "second-delayed": time.monotonic() - start >= 1.8,
+            }
+        finally:
+            connection.close()
+
+    with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (_, port):
+        with websocket(port, "/memory", token="wrong", headers=AUTH) as (status, _):
+            results["controller-memory-websocket-bad-token"] = status
+        with websocket(port, "/memory", token=SECRET) as (status, stream):
+            assert status == 101, status
+            results["controller-memory-websocket"] = {
+                "status": status,
+                "first": read_frame(stream),
+                "second": memory_sample(read_frame(stream), port),
+            }
+    return results
 
 
 def observe_entry(info, source, target, inbound):

@@ -31,6 +31,7 @@ pub struct Manager {
     download: AtomicU64,
     upload_rate: AtomicU64,
     download_rate: AtomicU64,
+    memory: AtomicU64,
 }
 
 pub struct Metadata {
@@ -190,6 +191,18 @@ pub fn make_id() -> String {
     id
 }
 
+#[cfg(target_os = "linux")]
+fn resident_memory() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = stat.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    pages.checked_mul(rustix::param::page_size() as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_memory() -> Option<u64> {
+    None
+}
+
 impl Manager {
     pub fn register(self: &Arc<Self>, metadata: Metadata) -> Guard {
         let id = make_id();
@@ -227,7 +240,16 @@ impl Manager {
             upload_total: self.upload.load(Ordering::Relaxed),
             download_total: self.download.load(Ordering::Relaxed),
             connections,
-            memory: 0,
+            memory: self.memory.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn sample_memory(&self) -> u64 {
+        if let Some(bytes) = resident_memory() {
+            self.memory.store(bytes, Ordering::Relaxed);
+            bytes
+        } else {
+            self.memory.load(Ordering::Relaxed)
         }
     }
 

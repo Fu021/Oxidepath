@@ -29,7 +29,7 @@ Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo u
 | **Routing and proxy groups** | Domain, CIDR, port, protocol, GeoSite, GeoIP, ASN, Linux process and UID, and rule-set matching, with automatic geodata downloads and scheduled updates. Supports sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
 | **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH/DoQ upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
 | **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions, with plain-text and Base64 links for SOCKS, HTTP(S), Shadowsocks, AnyTLS, Trojan, Hysteria2, VLESS, VMess, and TUIC v5, refreshes, and basic health checks. Rule sets support YAML, text, and MRS v1. |
-| **Controller** | Loopback REST/WebSocket, browser CORS settings, proxy group switching, latency tests, connection and rule statistics, DNS queries, cache flushes, and config reloads. |
+| **Controller** | Loopback REST/WebSocket, browser CORS settings, proxy group switching, latency tests, connection and rule statistics, Linux memory streaming, DNS queries, cache flushes, and config reloads. |
 
 Long-running TUN tests on live networks, additional transparent proxy platforms and edge cases, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
 

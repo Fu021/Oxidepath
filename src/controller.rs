@@ -690,10 +690,9 @@ async fn proxy_provider_member_health(
 
 async fn websocket_stream<Report: Serialize>(
     mut socket: WebSocket,
-    manager: Arc<Manager>,
     delay: Duration,
     send_initial: bool,
-    report: fn(&Manager) -> Report,
+    mut report: impl FnMut() -> Report,
 ) {
     let mut interval = tokio::time::interval(delay);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -703,7 +702,7 @@ async fn websocket_stream<Report: Serialize>(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let Ok(mut message) = serde_json::to_string(&report(&manager)) else {
+                let Ok(mut message) = serde_json::to_string(&report()) else {
                     break;
                 };
                 message.push('\n');
@@ -751,13 +750,9 @@ async fn connections(Extension(manager): Extension<Arc<Manager>>, request: Reque
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |socket| {
-            websocket_stream(
-                socket,
-                manager,
-                Duration::from_millis(interval),
-                true,
-                Manager::snapshot,
-            )
+            websocket_stream(socket, Duration::from_millis(interval), true, move || {
+                manager.snapshot()
+            })
         })
         .into_response()
 }
@@ -787,7 +782,10 @@ async fn flush_dns_cache(Extension(runtime): Extension<Arc<Runtime>>) -> StatusC
     StatusCode::NO_CONTENT
 }
 
-async fn traffic(Extension(manager): Extension<Arc<Manager>>, request: Request) -> Response {
+async fn controller_stream(
+    request: Request,
+    report: impl FnMut() -> Value + Send + 'static,
+) -> Response {
     let (mut parts, _) = request.into_parts();
     if let Ok(upgrade) =
         <WebSocketUpgrade as axum::extract::FromRequestParts<()>>::from_request_parts(
@@ -800,26 +798,38 @@ async fn traffic(Extension(manager): Extension<Arc<Manager>>, request: Request) 
             .max_message_size(64 * 1024)
             .max_frame_size(64 * 1024)
             .on_upgrade(move |socket| {
-                websocket_stream(
-                    socket,
-                    manager,
-                    Duration::from_secs(1),
-                    false,
-                    Manager::traffic,
-                )
+                websocket_stream(socket, Duration::from_secs(1), false, report)
             })
             .into_response();
     }
-    let stream = futures_util::stream::unfold(manager, |manager| async move {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let line = format!("{}\n", manager.traffic());
-        Some((Ok::<_, io::Error>(line), manager))
+    let stream = futures_util::stream::unfold(report, |mut report| async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let line = format!("{}\n", report());
+        Some((Ok::<_, io::Error>(line), report))
     });
     (
         [(header::CONTENT_TYPE, "application/json")],
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+async fn traffic(Extension(manager): Extension<Arc<Manager>>, request: Request) -> Response {
+    controller_stream(request, move || manager.traffic()).await
+}
+
+async fn memory(Extension(manager): Extension<Arc<Manager>>, request: Request) -> Response {
+    let mut first = true;
+    controller_stream(request, move || {
+        let bytes = manager.sample_memory();
+        let inuse = if std::mem::replace(&mut first, false) {
+            0
+        } else {
+            bytes
+        };
+        json!({"inuse": inuse, "oslimit": 0})
+    })
+    .await
 }
 
 pub async fn serve(
@@ -880,6 +890,7 @@ pub async fn serve(
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/dns/query", get(dns_query::query))
         .route("/traffic", get(traffic))
+        .route("/memory", get(memory))
         .layer(Extension(proxy_state))
         .layer(Extension(manager))
         .layer(Extension(runtime))
