@@ -166,6 +166,7 @@ pub(crate) async fn serve_tcp(
             let peer = Peer {
                 source,
                 inbound,
+                dscp: 0,
                 listener: Listener::Tunnel(Arc::clone(&tunnel)),
             };
             let result = async {

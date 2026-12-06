@@ -154,17 +154,17 @@ def echo(target, port, protocol, timeout=6):
         return client.recv(128).decode()
 
 
-def wait_for_egress(port, expected):
+def wait_for_egress(port, expected, *, target=IPV4):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
-            response = echo(IPV4, port, "tcp", timeout=1)
+            response = echo(target, port, "tcp", timeout=1)
         except OSError:
             continue
         if response == expected:
             return response
         time.sleep(0.05)
-    raise TimeoutError(f"TUN did not switch egress to {expected}")
+    raise TimeoutError(f"TUN did not echo from {expected!r} for {target}:{port}")
 
 
 def route_filter_cases(binary, settings, mixed, controller):
@@ -477,10 +477,12 @@ def run_cases(binary):
             result["controller-defaults"] = {
                 key: controller_tun[key] for key in ("auto-route", "auto-detect-interface")
             }
-            for family, target, service in ((4, IPV4, port), (6, IPV6, port6)):
+            for family, target, service, egress in (
+                (4, IPV4, port, EGRESS4), (6, IPV6, port6, EGRESS6),
+            ):
                 result[f"ipv{family}-destination"] = ip_json(family, "route", "get", target)[0]["dev"]
-                for protocol in ("tcp", "udp"):
-                    result[f"ipv{family}-{protocol}-egress"] = echo(target, service, protocol)
+                result[f"ipv{family}-tcp-egress"] = wait_for_egress(service, f"{egress} echo", target=target)
+                result[f"ipv{family}-udp-egress"] = echo(target, service, "udp")
             result["dns-egress"] = exchange_dns(None, ("198.18.0.2", 53), "A", "udp")
             command("ip", "route", "replace", "default", "via", "10.91.0.2", "dev", "wan1")
             command("ip", "-6", "route", "replace", "default", "via", "fd91::2", "dev", "wan1")

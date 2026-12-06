@@ -152,6 +152,10 @@ def run_cases(binary):
             {"name": "r", "type": "redir", "listen": LOOPBACK, "port": named_redir, "udp": True},
         ])),
         ("negative-port", config().replace(f"redir-port: {redir}", "redir-port: -1")),
+        ("dscp-ranges", config(rules=["DSCP,0/8-16/46/63,DIRECT"])),
+        ("dscp-overflow", config(rules=["DSCP,60-64,DIRECT"])),
+        ("dscp-negative", config(rules=["DSCP,-1,DIRECT"])),
+        ("dscp-wildcard", config(rules=["DSCP,*,DIRECT"])),
     ):
         results[f"transparent-config-{name}"] = run.check_config(binary, contents)
 
@@ -171,14 +175,17 @@ def run_cases(binary):
         value["inbound-port"] = names.get(value["inbound-port"], value["inbound-port"])
         return value
 
-    def tracked(source_port):
+    def tracked(source_port, *, include_dscp=False):
         state = wait_snapshot(controller, lambda snapshot: any(
             entry["metadata"]["sourcePort"] == str(source_port)
             for entry in snapshot["connections"] or []
         ))
         entry = next(entry for entry in state["connections"]
                      if entry["metadata"]["sourcePort"] == str(source_port))
-        return label_ports(describe(entry))
+        metadata = label_ports(describe(entry))
+        if include_dscp:
+            metadata["dscp"] = entry["metadata"]["dscp"]
+        return metadata
 
     def tcp(client_address, host, port, origin=None):
         with socket.socket(address_family(client_address)) as client:
@@ -214,8 +221,14 @@ def run_cases(binary):
                     outcome["closed"] = error.__class__.__name__
             return outcome
 
-    def udp(client_address, host, port, origin, payload=b"udp transparent"):
+    def udp(client_address, host, port, origin, payload=b"udp transparent", *, traffic_class=None):
         with socket.socket(address_family(client_address), socket.SOCK_DGRAM) as client:
+            if traffic_class is not None:
+                level, option = (
+                    (socket.IPPROTO_IPV6, socket.IPV6_TCLASS) if client.family == socket.AF_INET6
+                    else (socket.IPPROTO_IP, socket.IP_TOS)
+                )
+                client.setsockopt(level, option, traffic_class)
             client.bind((client_address, 0))
             client.settimeout(1)
             client.sendto(payload, (host, port))
@@ -239,7 +252,7 @@ def run_cases(binary):
                 outcome["second-forwarded"] = received == b"second"
             except TimeoutError:
                 outcome["second-forwarded"] = False
-            outcome["metadata"] = tracked(client.getsockname()[1])
+            outcome["metadata"] = tracked(client.getsockname()[1], include_dscp=traffic_class is not None)
             return outcome
 
     def udp_multiple(client_address, fake, port, origin):
@@ -384,6 +397,43 @@ def run_cases(binary):
                 results["transparent-ipv6-reload-tproxy"] = udp(
                     TPROXY_CLIENT6, ORIGIN6, target, datagrams, b"after reload",
                 )
+    intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, redir, f"127.0.0.1:{tproxy}", replace=True)
+    intercept("ip6", REDIR_CLIENT6, TPROXY_CLIENT6, redir, f"[::1]:{tproxy}", replace=True)
+    with (
+        run.echo_origin() as ready,
+        udp_origin(0) as datagrams,
+        udp_origin(0, ORIGIN6) as datagrams6,
+    ):
+        def dscp_probe(label, client, host, origin, value):
+            outcome = udp(client, host, origin.getsockname()[1], origin, traffic_class=value)
+            results[f"transparent-dscp-{label}"] = {
+                "forwarded": outcome["forwarded"],
+                "dscp": outcome["metadata"]["dscp"] if outcome["forwarded"] else None,
+            }
+
+        ready_port = ready.server_address[1]
+        dual_stack = "ipv6: true\nallow-lan: true\n"
+        dscp_rules = ["DSCP,46,DIRECT", f"DST-PORT,{ready_port},DIRECT", "MATCH,REJECT"]
+        with run.running_service(binary, config(dual_stack, rules=dscp_rules), mixed):
+            wait_for_controller(controller)
+            run.wait_for_forwarding(mixed, "socks5", LOOPBACK, ready_port)
+            for label, client, host, origin, value in (
+                ("ipv4-marked", TPROXY_CLIENT, ORIGIN, datagrams, 46 << 2),
+                ("ipv4-ecn", TPROXY_CLIENT, ORIGIN, datagrams, (46 << 2) | 3),
+                ("ipv4-zero", TPROXY_CLIENT, ORIGIN, datagrams, 0),
+                ("ipv6-marked", TPROXY_CLIENT6, ORIGIN6, datagrams6, 46 << 2),
+                ("ipv6-zero", TPROXY_CLIENT6, ORIGIN6, datagrams6, 0),
+            ):
+                dscp_probe(label, client, host, origin, value)
+            entries = request(controller, "/rules")["body"]["rules"]
+            results["transparent-dscp-display"] = [entries[0]["type"], entries[0]["payload"]]
+            for label, rule, value in (
+                ("wildcard", "DSCP,*,DIRECT", 0),
+                ("range", "DSCP,12/40-50,DIRECT", 46 << 2),
+            ):
+                response = update(controller, payload=config(dual_stack, rules=[rule, "MATCH,REJECT"]))
+                assert response["status"] == 204, response
+                dscp_probe(label, TPROXY_CLIENT, ORIGIN, datagrams, value)
     return results
 
 

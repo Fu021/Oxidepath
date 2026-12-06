@@ -75,7 +75,7 @@ pub(super) fn target(address: SocketAddr) -> Target {
 pub(super) async fn receive(
     socket: &UdpSocket,
     buffer: &mut [u8],
-) -> io::Result<(usize, SocketAddr, Option<SocketAddr>)> {
+) -> io::Result<(usize, SocketAddr, Option<SocketAddr>, u8)> {
     loop {
         socket.readable().await?;
         match socket.try_io(tokio::io::Interest::READABLE, || {
@@ -175,8 +175,10 @@ mod platform {
 
     pub(super) fn receive_original_destination(socket: &Socket, ipv6: bool) -> io::Result<()> {
         set(socket, libc::SOL_IP, libc::IP_RECVORIGDSTADDR)?;
+        let _ = set(socket, libc::SOL_IP, libc::IP_RECVTOS);
         if ipv6 {
             set(socket, libc::SOL_IPV6, libc::IPV6_RECVORIGDSTADDR)?;
+            let _ = set(socket, libc::SOL_IPV6, libc::IPV6_RECVTCLASS);
         }
         Ok(())
     }
@@ -203,7 +205,7 @@ mod platform {
     pub(super) fn receive(
         socket: &UdpSocket,
         buffer: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr, Option<SocketAddr>)> {
+    ) -> io::Result<(usize, SocketAddr, Option<SocketAddr>, u8)> {
         // SAFETY: zeroed `sockaddr_storage` and `msghdr` are valid values.
         let mut name: libc::sockaddr_storage = unsafe { mem::zeroed() };
         let mut control = [0u64; 64];
@@ -233,25 +235,34 @@ mod platform {
         let source = unsafe { address(ptr::from_ref(&name).cast(), message.msg_namelen as usize) }
             .ok_or_else(|| io::Error::other("unsupported datagram source"))?;
         let mut destination = None;
+        let mut dscp = 0;
         // SAFETY: the control buffer was filled by `recvmsg`, and the CMSG
         // macros only walk headers within `msg_controllen`.
         unsafe {
             let mut header = libc::CMSG_FIRSTHDR(&message);
             while !header.is_null() {
-                let level = (*header).cmsg_level;
-                let kind = (*header).cmsg_type;
-                if (level == libc::SOL_IP && kind == libc::IP_ORIGDSTADDR)
-                    || (level == libc::SOL_IPV6 && kind == libc::IPV6_ORIGDSTADDR)
-                {
-                    let offset = libc::CMSG_DATA(header) as usize - header as usize;
-                    if let Some(length) = ((*header).cmsg_len as usize).checked_sub(offset) {
-                        destination = address(libc::CMSG_DATA(header).cast(), length);
+                let data = libc::CMSG_DATA(header);
+                let offset = data as usize - header as usize;
+                let length = ((*header).cmsg_len as usize).saturating_sub(offset);
+                match ((*header).cmsg_level, (*header).cmsg_type) {
+                    (libc::SOL_IP, libc::IP_ORIGDSTADDR)
+                    | (libc::SOL_IPV6, libc::IPV6_ORIGDSTADDR) => {
+                        destination = address(data.cast(), length);
                     }
+                    (libc::SOL_IP, libc::IP_TOS) if length >= 1 => {
+                        dscp = *data >> 2;
+                    }
+                    (libc::SOL_IPV6, libc::IPV6_TCLASS)
+                        if length >= mem::size_of::<libc::c_int>() =>
+                    {
+                        dscp = (ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) >> 2;
+                    }
+                    _ => {}
                 }
                 header = libc::CMSG_NXTHDR(&message, header);
             }
         }
-        Ok((size as usize, source, destination))
+        Ok((size as usize, source, destination, dscp))
     }
 
     /// # Safety
@@ -301,7 +312,7 @@ mod platform {
     pub(super) fn receive(
         _: &UdpSocket,
         _: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr, Option<SocketAddr>)> {
+    ) -> io::Result<(usize, SocketAddr, Option<SocketAddr>, u8)> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

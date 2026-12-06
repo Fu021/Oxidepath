@@ -89,6 +89,7 @@ impl Dialer<'_> {
                     address: SocketAddr::from(([0, 0, 0, 0], 0)),
                     inbound_port: 0,
                     inbound_type: "Inner",
+                    dscp: 0,
                     name: "",
                     proxy: "",
                     rule: "",

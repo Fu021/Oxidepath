@@ -12,6 +12,12 @@ impl Bound for u16 {
     }
 }
 
+impl Bound for u8 {
+    fn truncate(value: u64) -> Self {
+        value as u8
+    }
+}
+
 impl Bound for u32 {
     fn truncate(value: u64) -> Self {
         value as u32
@@ -23,6 +29,7 @@ pub(crate) struct Ranges<T>(Vec<RangeInclusive<T>>);
 
 pub(crate) type U16Ranges = Ranges<u16>;
 pub(crate) type U32Ranges = Ranges<u32>;
+pub(crate) type U8Ranges = Ranges<u8>;
 
 impl<T> Default for Ranges<T> {
     fn default() -> Self {
@@ -67,6 +74,10 @@ impl<T: Bound> Ranges<T> {
 
     pub fn contains(&self, value: T) -> bool {
         self.0.iter().any(|range| range.contains(&value))
+    }
+
+    pub fn exceeds(&self, limit: T) -> bool {
+        self.0.iter().any(|range| *range.end() > limit)
     }
 }
 

@@ -19,7 +19,7 @@ use crate::{
     dns::{Resolver, domain::lower_simple},
     outbound::{Outbounds, Policy, Selection, SelectionContext},
     process::{self, FindMode, Owner},
-    ranges::{U16Ranges, U32Ranges},
+    ranges::{U8Ranges, U16Ranges, U32Ranges},
     tunnel::{Network, RouteSource},
 };
 
@@ -50,6 +50,10 @@ pub enum Condition {
         payload: String,
     },
     Network(Network),
+    Dscp {
+        ranges: U8Ranges,
+        payload: String,
+    },
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
@@ -245,6 +249,7 @@ impl Condition {
                 }
                 .into(),
             ),
+            Self::Dscp { payload, .. } => ("DSCP", payload.clone()),
             Self::Domain(domain) => ("Domain", domain.clone()),
             Self::DomainSuffix(domain) => ("DomainSuffix", domain.clone()),
             Self::DomainKeyword(domain) => ("DomainKeyword", domain.clone()),
@@ -314,6 +319,16 @@ impl Condition {
                 "UDP" => Network::Udp,
                 _ => return Err("unsupported network type, only TCP/UDP".into()),
             }),
+            "DSCP" => {
+                let ranges = U8Ranges::parse(payload)?;
+                if ranges.exceeds(63) {
+                    return Err("DSCP cannot exceed 63".into());
+                }
+                Self::Dscp {
+                    ranges,
+                    payload: payload.to_owned(),
+                }
+            }
             "IN-NAME" | "IN-TYPE" | "IN-USER" => {
                 let (kind, payload) = match kind {
                     "IN-TYPE" => (InboundKind::Type, payload.to_ascii_uppercase()),
@@ -452,6 +467,7 @@ impl Condition {
                 (PortKind::Inbound, _) => flow.source.inbound_port,
             }),
             Self::Network(network) => *network == flow.network,
+            Self::Dscp { ranges, .. } => ranges.is_empty() || ranges.contains(flow.source.dscp),
             Self::Domain(_)
             | Self::DomainSuffix(_)
             | Self::DomainKeyword(_)

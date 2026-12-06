@@ -50,6 +50,7 @@ pub struct Metadata {
     pub inbound: SocketAddr,
     pub network: &'static str,
     pub inbound_type: &'static str,
+    pub dscp: u8,
     pub inbound_name: Cow<'static, str>,
     pub inbound_user: String,
     pub special_proxy: String,
@@ -137,7 +138,7 @@ impl Serialize for Metadata {
         object.serialize_field("specialProxy", &self.special_proxy)?;
         object.serialize_field("specialRules", &self.special_rules)?;
         object.serialize_field("remoteDestination", &self.remote)?;
-        object.serialize_field("dscp", &0)?;
+        object.serialize_field("dscp", &self.dscp)?;
         object.serialize_field("sniffHost", "")?;
         object.end()
     }

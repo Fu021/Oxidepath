@@ -222,7 +222,7 @@ pub(super) async fn listen_source(
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
     loop {
-        let (size, peer, destination) = tokio::select! {
+        let (size, peer, destination, dscp) = tokio::select! {
             biased;
             _ = stop.cancelled() => {
                 tasks.shutdown().await;
@@ -232,7 +232,7 @@ pub(super) async fn listen_source(
                 if matches!(&relay.source, Source::Binding(binding) if binding.protocol == Protocol::Tproxy) {
                     transparent::receive(&relay.listener, &mut buffer).await
                 } else {
-                    relay.listener.recv_from(&mut buffer).await.map(|(size, peer)| (size, peer, None))
+                    relay.listener.recv_from(&mut buffer).await.map(|(size, peer)| (size, peer, None, 0))
                 }
             } => result?,
         };
@@ -258,11 +258,11 @@ pub(super) async fn listen_source(
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
                 Err(mpsc::error::TrySendError::Closed(packet)) => {
                     session_map.remove(&peer);
-                    relay.start_session(packet, peer, &mut session_map, &mut tasks);
+                    relay.start_session(packet, peer, dscp, &mut session_map, &mut tasks);
                 }
             }
         } else {
-            relay.start_session(packet, peer, &mut session_map, &mut tasks);
+            relay.start_session(packet, peer, dscp, &mut session_map, &mut tasks);
         }
     }
 }
@@ -272,6 +272,7 @@ impl Relay {
         &self,
         packet: Packet,
         peer: SocketAddr,
+        dscp: u8,
         session_map: &mut HashMap<SocketAddr, mpsc::Sender<Packet>>,
         tasks: &mut JoinSet<()>,
     ) {
@@ -308,6 +309,7 @@ impl Relay {
                 let inbound = Peer {
                     source: peer,
                     inbound: address,
+                    dscp,
                     listener: inbound,
                 };
                 let context = (inbound_type, "");
@@ -447,6 +449,7 @@ pub(super) async fn run_session(
         inbound.inbound.port(),
         Network::Udp,
         inbound_type,
+        inbound.dscp,
         user,
     );
     let mut ipv4 = None;
@@ -737,7 +740,7 @@ pub(super) async fn run_session(
                     guard = Some(manager.register(Metadata {
                         source: inbound.source, inbound: inbound.inbound, destination: Some(address.ip()), destination_port: address.port(), remote,
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
-                        network: "udp", inbound_type, inbound_name: inbound.listener.metadata_name(Network::Udp),
+                        network: "udp", inbound_type, dscp: inbound.dscp, inbound_name: inbound.listener.metadata_name(Network::Udp),
                         inbound_user: user.to_owned(), special_proxy: source.proxy.to_owned(), special_rules: source.rule.to_owned(),
                         host, dns_mode, rule, source_asn, destination_asn, process,
                     }, config.settings().mode));

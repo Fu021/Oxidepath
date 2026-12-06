@@ -135,6 +135,7 @@ impl Listener {
         inbound_port: u16,
         network: Network,
         inbound_type: &'static str,
+        dscp: u8,
         user: &'a str,
     ) -> RouteSource<'a> {
         match self {
@@ -142,6 +143,7 @@ impl Listener {
                 address,
                 inbound_port,
                 inbound_type,
+                dscp,
                 name: protocol.route_name(network),
                 proxy: "",
                 rule: "",
@@ -151,6 +153,7 @@ impl Listener {
                 address,
                 inbound_port,
                 inbound_type,
+                dscp,
                 name: &listener.name,
                 proxy: &listener.proxy,
                 rule: &listener.rule,
@@ -160,6 +163,7 @@ impl Listener {
                 address,
                 inbound_port,
                 inbound_type,
+                dscp,
                 name: &tunnel.name,
                 proxy: &tunnel.proxy,
                 rule: &tunnel.rule,
@@ -201,6 +205,7 @@ impl Listener {
 struct Peer {
     source: SocketAddr,
     inbound: SocketAddr,
+    dscp: u8,
     listener: Listener,
 }
 
@@ -221,6 +226,7 @@ impl Peer {
             self.inbound.port(),
             Network::Tcp,
             inbound_type,
+            self.dscp,
             user,
         );
         let route = route_target(target, source, config, resolver, Network::Tcp)
@@ -255,6 +261,7 @@ impl Peer {
                 provider: route.selection.provider,
                 network: "tcp",
                 inbound_type,
+                dscp: self.dscp,
                 inbound_name: self.listener.metadata_name(Network::Tcp),
                 inbound_user: user.to_owned(),
                 special_proxy: source.proxy.to_owned(),

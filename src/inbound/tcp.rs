@@ -217,6 +217,7 @@ async fn handle(
     stream.set_nodelay(true)?;
     let peer = Peer {
         source: stream.peer_addr()?,
+        dscp: 0,
         inbound: if protocol == Protocol::Tproxy {
             local
         } else {
@@ -254,6 +255,7 @@ pub(super) async fn serve_redirected(
     let target = transparent::redirected_target(&stream)?;
     let peer = Peer {
         source: stream.peer_addr()?,
+        dscp: 0,
         inbound: stream.local_addr()?,
         listener,
     };

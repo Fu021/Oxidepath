@@ -30,6 +30,7 @@ async fn connect(
         address: ([0, 0, 0, 0], 0).into(),
         inbound_port: 0,
         inbound_type: "Inner",
+        dscp: 0,
         name: "",
         proxy,
         rule: "",

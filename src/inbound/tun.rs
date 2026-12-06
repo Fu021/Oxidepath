@@ -507,6 +507,7 @@ fn peer(source: SocketAddr) -> Peer {
     Peer {
         source,
         inbound: SocketAddr::from(([0, 0, 0, 0], 0)),
+        dscp: 0,
         listener: Listener::Default(Protocol::Tun),
     }
 }
