@@ -537,7 +537,9 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS 和 Trojan 链接。Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
+文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan 和 Hysteria2 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
+
+Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 
 订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 

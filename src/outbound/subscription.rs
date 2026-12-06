@@ -1,12 +1,24 @@
-use std::{collections::HashMap, io};
+use std::{borrow::Cow, collections::HashMap, io};
 
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use serde_json::{Map, Value, json};
 use url::Url;
+
+const USERINFO_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'=');
 
 fn decode(value: &str, url_safe: bool) -> Option<String> {
     let value = value.replace(['\r', '\n'], "");
@@ -44,8 +56,6 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         if matches!(
             scheme.as_str(),
             "hysteria"
-                | "hysteria2"
-                | "hy2"
                 | "hysteria2+realm"
                 | "hy2+realm"
                 | "vless"
@@ -88,7 +98,13 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
 fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     let (authority, fragment) = body.split_once('#').unwrap_or((body, ""));
     let name = unescape(fragment);
-    let mut parsed = Url::parse(&format!("proxy://{body}")).ok()?;
+    let hysteria2 = matches!(scheme, "hysteria2" | "hy2");
+    let (link, ports) = if hysteria2 {
+        split_hysteria2_ports(body)
+    } else {
+        (Cow::Borrowed(body), None)
+    };
+    let mut parsed = Url::parse(&format!("proxy://{link}")).ok()?;
     if scheme == "ss" && parsed.port().is_none() {
         let encoded = authority.split('/').next()?;
         let decoded = decode(encoded, false)?;
@@ -98,7 +114,11 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         url::Host::Ipv6(address) => address.to_string(),
         host => host.to_string(),
     };
-    let port = parsed.port()?;
+    let port = if hysteria2 {
+        parsed.port().unwrap_or(443)
+    } else {
+        parsed.port()?
+    };
     let mut node = Map::new();
     let mut name = name;
     node.insert("server".into(), server.clone().into());
@@ -173,6 +193,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
                 }
             }
         }
+        "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
         _ => return None,
     }
@@ -180,23 +201,81 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     Some(node)
 }
 
+fn query_value<'url>(url: &'url Url, name: &str) -> Cow<'url, str> {
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+        .unwrap_or_default()
+}
+
+fn query_bool(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn split_hysteria2_ports(body: &str) -> (Cow<'_, str>, Option<&str>) {
+    let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let (authority, suffix) = body.split_at(authority_end);
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if let Some((_, ports)) = host.rsplit_once(':')
+        && !host.contains(']')
+        && let Some((first, _)) = ports.split_once([',', '-'])
+        && !first.is_empty()
+    {
+        let prefix = &authority[..authority.len() - ports.len()];
+        return (Cow::Owned(format!("{prefix}{first}{suffix}")), Some(ports));
+    }
+    (Cow::Borrowed(body), None)
+}
+
+fn parse_hysteria2(url: &Url, body: &str, ports: Option<&str>, node: &mut Map<String, Value>) {
+    let query = |name| query_value(url, name);
+    node.insert("type".into(), "hysteria2".into());
+    let authority = body.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        let escape = |part: &str| {
+            let decoded = percent_decode_str(part).collect::<Vec<_>>();
+            percent_encode(&decoded, USERINFO_ESCAPE).to_string()
+        };
+        let password = match userinfo.split_once(':') {
+            Some((username, password)) => format!("{}:{}", escape(username), escape(password)),
+            None => escape(userinfo),
+        };
+        node.insert("password".into(), password.into());
+    }
+    if let Some(ports) = ports {
+        node.insert("ports".into(), ports.into());
+    }
+    node.insert(
+        "skip-cert-verify".into(),
+        query_bool(&query("insecure")).into(),
+    );
+    for (parameter, option) in [
+        ("obfs", "obfs"),
+        ("obfs-password", "obfs-password"),
+        ("sni", "sni"),
+        ("pinSHA256", "fingerprint"),
+        ("up", "up"),
+        ("down", "down"),
+    ] {
+        let value = query(parameter);
+        if !value.is_empty() {
+            node.insert(option.into(), value.into_owned().into());
+        }
+    }
+    let alpn = query("alpn");
+    if !alpn.is_empty() {
+        node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+    }
+}
+
 fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
-    let query = |name| {
-        url.query_pairs()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-            .unwrap_or_default()
-    };
+    let query = |name| query_value(url, name);
     node.insert("type".into(), "trojan".into());
     node.insert("password".into(), unescape(url.username()).into());
     node.insert("udp".into(), true.into());
     node.insert(
         "skip-cert-verify".into(),
-        matches!(
-            query("allowInsecure").as_ref(),
-            "1" | "t" | "T" | "true" | "TRUE" | "True"
-        )
-        .into(),
+        query_bool(&query("allowInsecure")).into(),
     );
     let fingerprint = query("fp");
     node.insert(
@@ -241,5 +320,23 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
         _ => {
             node.insert("network".into(), network.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hysteria2_preserves_the_hop_range_and_defaults_to_port_443() {
+        let nodes = parse(
+            "hy2://fixture@127.0.0.1:11000-11005,12000/#Hop\n\
+             hysteria2://fixture@[::1]#Default",
+        )
+        .unwrap();
+        assert_eq!(nodes[0]["port"], 11000);
+        assert_eq!(nodes[0]["ports"], "11000-11005,12000");
+        assert_eq!(nodes[1]["port"], 443);
+        assert!(nodes[1].get("ports").is_none());
     }
 }

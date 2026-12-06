@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 from pathlib import Path
 import ssl
@@ -11,6 +12,7 @@ from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from group_cases import group_view, select, selector
 from http_outbound_cases import PREFACE, http_upstream
+from hysteria2_cases import rejects
 from hysteria2_handshake_cases import BASE, SNI, auth_capture, next_auth, start_connect
 from outbound_cases import socks_upstream
 from reload_cases import available_ports, wait_for_controller
@@ -168,6 +170,84 @@ def exercise_trojan_provider_links(binary, reference, running_service, socks_add
                 address = socks_address(*target.getsockname())
                 peer = round_trip(sender, proxy, target, address, address)
                 results[f"{prefix}-udp"] = round_trip(sender, proxy, target, address, address, b"") == peer
+    return results
+
+
+def exercise_hysteria2_provider_links(binary, reference, running_service, socks_address):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, stream_origin() as origin:
+        directory = Path(temporary)
+        sni = "hy2-link.test"
+        certificate, key = issue_certificate(
+            directory, certificate_authority(directory), "hy2-link",
+            f"subjectAltName=DNS:{sni}\nextendedKeyUsage=serverAuth\n",
+        )
+        pem = certificate.read_text()
+        pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        upstream, obfuscated, ipv6, ready, proxy, controller = available_ports(6, udp=True, dualstack=True)
+        auth = "%66ixture%40user:pass%2fword"
+        obfs_password = "salty+fixture"
+        base_listener = {
+            "type": "hysteria2", "users": {"fixture": "fixture%40user:pass%2Fword"},
+            "certificate": pem, "private-key": key.read_text(),
+        }
+        server = {
+            "mixed-port": ready,
+            "listeners": [
+                base_listener | {"name": "Plain", "listen": LOOPBACK, "port": upstream},
+                base_listener | {
+                    "name": "Obfuscated", "listen": LOOPBACK, "port": obfuscated,
+                    "obfs": "salamander", "obfs-password": obfs_password,
+                },
+                base_listener | {"name": "IPv6", "listen": "::1", "port": ipv6},
+            ],
+            "rules": ["MATCH,DIRECT"],
+        }
+        base_query = f"sni={sni}&alpn=h3&insecure=True&pinSHA256={pin}"
+        plain = f"hysteria2://{auth}@{LOOPBACK}:{upstream}/?{base_query}"
+        alias = (
+            f"hy2://{auth}@{LOOPBACK}:{obfuscated}-{obfuscated},{obfuscated}/?{base_query}"
+            f"&obfs=salamander&obfs-password={quote(obfs_password, safe='')}&up=10%20Mbps&down=12%20Mbps"
+        )
+        files = {
+            "plain.txt": "\n".join([
+                f"{plain}#Pinned%20Link",
+                f"{plain.replace(pin, '0' * 64)}#Bad%20Pin",
+                f"hy2://{auth}@{LOOPBACK}#Default%20Port",
+                f"hysteria2://{auth}@[::1]:{ipv6}/?{base_query}#IPv6%20Link",
+            ]),
+            "encoded.txt": base64.b64encode(f"{alias}#Salamander%20Link\n".encode()).decode(),
+        }
+        client = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "proxy-providers": {
+                "plain": {"type": "file", "path": "plain.txt"},
+                "encoded": {"type": "file", "path": "encoded.txt"},
+            },
+            "proxy-groups": [selector("Use", [], use=["plain", "encoded"])],
+            "rules": ["MATCH,Use"],
+        }
+        with (
+            running_service(reference, json.dumps(server), ready),
+            running_service(binary, json.dumps(client), proxy, files=files),
+        ):
+            wait_for_controller(controller)
+            wait_for_members(controller, "Use", [
+                "Pinned Link", "Bad Pin", "Default Port", "IPv6 Link", "Salamander Link",
+            ])
+            prefix = "proxy-provider-hysteria2-link"
+            for provider in ("plain", "encoded"):
+                results[f"{prefix}-{provider}-inventory"] = provider_view(controller, provider)["proxies"]
+            for label, name in (("pinned", "Pinned Link"), ("ipv6", "IPv6 Link"), ("salamander", "Salamander Link")):
+                assert select(controller, "Use", name)["status"] == 204
+                wait_for_stream(proxy, origin)
+                results[f"{prefix}-{label}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+                with udp_socket(timeout=TIMEOUT) as sender, udp_socket(timeout=TIMEOUT) as target:
+                    address = socks_address(*target.getsockname())
+                    peer = round_trip(sender, proxy, target, address, address)
+                    results[f"{prefix}-{label}-udp"] = round_trip(sender, proxy, target, address, address, b"") == peer
+            assert select(controller, "Use", "Bad Pin")["status"] == 204
+            results[f"{prefix}-bad-pin"] = rejects(proxy, LOOPBACK, origin)
     return results
 
 
