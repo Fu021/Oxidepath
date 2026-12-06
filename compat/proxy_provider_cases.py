@@ -23,6 +23,7 @@ from trojan_transport_cases import PASSWORD as TROJAN_PASSWORD, SERVER_NAME as T
 from udp_cases import round_trip, udp_socket
 from vless_cases import UUID
 from vless_xhttp_h3_cases import forwarder
+from vmess_cases import UUID as VMESS_UUID
 
 
 PAYLOAD = b"oxidepath\x00\xff\r\n"
@@ -311,6 +312,78 @@ def exercise_vless_provider_links(binary, reference, running_service, socks_addr
                 wait_for_members(controller, "Use", ["VLESS Link"])
                 wait_for_stream(proxy, origin)
                 prefix = f"proxy-provider-vless-link-{label}"
+                results[f"{prefix}-inventory"] = provider_view(controller, "links")["proxies"]
+                results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+                address = socks_address(*target.getsockname())
+                peer = round_trip(sender, proxy, target, address, address)
+                results[f"{prefix}-udp"] = round_trip(sender, proxy, target, address, address, PAYLOAD) == peer
+    return results
+
+
+def exercise_vmess_provider_links(binary, reference, running_service, socks_address):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, stream_origin() as origin:
+        directory = Path(temporary)
+        sni = "vmess-link.test"
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "vmess-link",
+            f"subjectAltName=DNS:{sni}\nextendedKeyUsage=serverAuth\n",
+        )
+        pem = certificate.read_text()
+        pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        for label, options, listener_options in (
+            ("legacy", {"net": "tcp", "aid": "4", "scy": "chacha20-poly1305"}, {}),
+            ("ws", {"net": "ws", "path": "/link?ed=2048&version=2", "host": sni}, {"ws-path": "/link"}),
+            ("upgrade", {"net": "httpupgrade", "path": "/link?ed=1024"}, {"ws-path": "/link"}),
+            ("grpc-aead", None, {"grpc-service-name": "/link/tunnel"}),
+        ):
+            upstream, proxy, controller = available_ports(3, udp=True, dualstack=True)
+            server = {
+                "listeners": [{
+                    "name": "VMess", "type": "vmess", "listen": LOOPBACK, "port": upstream,
+                    "users": [{
+                        "username": "fixture", "uuid": VMESS_UUID, "alterId": 4 if label == "legacy" else 0,
+                    }],
+                    "certificate": pem, "private-key": key.read_text(),
+                } | listener_options],
+                "rules": ["MATCH,DIRECT"],
+            }
+            if options is None:
+                link = (
+                    f"vmess://{VMESS_UUID}@{LOOPBACK}:{upstream}"
+                    f"?security=tls&sni={sni}&pcs={pin}&fp=chrome&alpn=h2"
+                    "&type=grpc&serviceName=%2Flink%2Ftunnel&encryption=chacha20-poly1305"
+                    "&packetEncoding=packet#Linked%20VMess\n"
+                )
+            else:
+                document = {
+                    "v": "2", "ps": "Linked VMess", "add": LOOPBACK, "port": str(upstream),
+                    "id": VMESS_UUID, "tls": "tls", "sni": sni, "alpn": "http/1.1",
+                } | options
+                payload = base64.b64encode(json.dumps(document).encode()).decode().rstrip("=")
+                link = f"vmess://{payload}\n"
+            if label in ("ws", "grpc-aead"):
+                link = base64.b64encode(link.encode()).decode()
+            client = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxy-providers": {"links": {"type": "file", "path": "vmess.txt"}},
+                "proxy-groups": [selector("Use", [], use=["links"])],
+                "rules": ["MATCH,Use"],
+            }
+            with (
+                running_service(reference, json.dumps(server), upstream),
+                running_service(
+                    binary, json.dumps(client), proxy, files={"vmess.txt": link},
+                    environment={"SSL_CERT_FILE": str(authority[0])},
+                ),
+                udp_socket(timeout=TIMEOUT) as sender,
+                udp_socket(timeout=TIMEOUT) as target,
+            ):
+                wait_for_controller(controller)
+                wait_for_members(controller, "Use", ["Linked VMess"])
+                wait_for_stream(proxy, origin)
+                prefix = f"proxy-provider-vmess-link-{label}"
                 results[f"{prefix}-inventory"] = provider_view(controller, "links")["proxies"]
                 results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
                 address = socks_address(*target.getsockname())

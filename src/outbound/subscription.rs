@@ -55,7 +55,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         let scheme = scheme.to_ascii_lowercase();
         if matches!(
             scheme.as_str(),
-            "hysteria" | "hysteria2+realm" | "hy2+realm" | "vmess" | "tuic" | "ssr" | "mierus"
+            "hysteria" | "hysteria2+realm" | "hy2+realm" | "tuic" | "ssr" | "mierus"
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -89,6 +89,11 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
 }
 
 fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
+    if scheme == "vmess"
+        && let Some(decoded) = decode(body, false)
+    {
+        return parse_vmess_json(&decoded);
+    }
     let (authority, fragment) = body.split_once('#').unwrap_or((body, ""));
     let name = unescape(fragment);
     let hysteria2 = matches!(scheme, "hysteria2" | "hy2");
@@ -196,6 +201,13 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
         "vless" => parse_vless(&parsed, &mut node)?,
+        "vmess" => {
+            parse_vless(&parsed, &mut node)?;
+            node.insert("type".into(), "vmess".into());
+            node.insert("alterId".into(), 0.into());
+            let cipher = node.remove("encryption").unwrap_or_else(|| "auto".into());
+            node.insert("cipher".into(), cipher);
+        }
         _ => return None,
     }
     node.insert("name".into(), name.into());
@@ -457,6 +469,128 @@ fn parse_vless_transport(url: &Url, node: &mut Map<String, Value>) -> Option<()>
     };
     node.insert("network".into(), network.into());
     Some(())
+}
+
+fn parse_vmess_json(contents: &str) -> Option<Map<String, Value>> {
+    let values: Map<String, Value> = serde_json::from_str(contents).ok()?;
+    let text = |name| values.get(name).and_then(Value::as_str).unwrap_or_default();
+    let number = |name: &str, fallback: i64| {
+        values.get(name).map_or(Some(fallback), |value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+        })
+    };
+    let mut node = Map::new();
+    node.insert("name".into(), values.get("ps")?.as_str()?.into());
+    node.insert("type".into(), "vmess".into());
+    node.insert("server".into(), text("add").into());
+    node.insert("port".into(), number("port", 0)?.into());
+    node.insert("uuid".into(), text("id").into());
+    node.insert("alterId".into(), number("aid", 0)?.into());
+    node.insert("udp".into(), true.into());
+    node.insert("xudp".into(), true.into());
+    node.insert(
+        "cipher".into(),
+        if text("scy").is_empty() {
+            "auto"
+        } else {
+            text("scy")
+        }
+        .into(),
+    );
+    if !text("sni").is_empty() {
+        node.insert("servername".into(), text("sni").into());
+    }
+    if text("tls").to_ascii_lowercase().ends_with("tls") {
+        node.insert("tls".into(), true.into());
+    }
+    if values.get("tls").is_some_and(Value::is_string)
+        && let Some(alpn) = values.get("alpn").and_then(Value::as_str)
+    {
+        node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+    }
+    let network = text("net").to_ascii_lowercase();
+    let network = if text("type") == "http" && !network.is_empty() {
+        "http"
+    } else if network == "http" {
+        "h2"
+    } else {
+        network.as_str()
+    };
+    let path = if text("path").is_empty() {
+        "/"
+    } else {
+        text("path")
+    };
+    let host = text("host");
+    match network {
+        "http" => {
+            let hosts: Vec<_> = (!host.is_empty()).then_some(host).into_iter().collect();
+            node.insert(
+                "http-opts".into(),
+                json!({"path": [path], "headers": {"Host": hosts}}),
+            );
+        }
+        "h2" => {
+            let hosts: Vec<_> = (!host.is_empty()).then_some(host).into_iter().collect();
+            node.insert("h2-opts".into(), json!({"path": path, "host": hosts}));
+        }
+        "ws" | "httpupgrade" => {
+            let mut path = Url::parse("http://localhost/").ok()?.join(path).ok()?;
+            let early = path
+                .query_pairs()
+                .find(|(key, _)| key == "ed")
+                .and_then(|(_, value)| value.parse::<i64>().ok());
+            let header = path
+                .query_pairs()
+                .find(|(key, _)| key == "eh")
+                .map(|(_, value)| value.into_owned());
+            if early.is_some() {
+                let pairs: Vec<_> = path
+                    .query_pairs()
+                    .filter(|(key, _)| key != "ed")
+                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                    .collect();
+                path.set_query(None);
+                if !pairs.is_empty() {
+                    path.query_pairs_mut().extend_pairs(pairs);
+                }
+            }
+            let path = path[url::Position::BeforePath..].to_owned();
+            let upgrade = network == "httpupgrade";
+            node.insert(
+                "ws-opts".into(),
+                json!({
+                    "path": path,
+                    "headers": {"Host": host},
+                    "max-early-data": if upgrade { 0 } else { early.unwrap_or_default() },
+                    "early-data-header-name": header.as_deref().unwrap_or(
+                        if early.is_some() && !upgrade { "Sec-WebSocket-Protocol" } else { "" },
+                    ),
+                    "v2ray-http-upgrade": upgrade,
+                    "v2ray-http-upgrade-fast-open": upgrade && early.is_some(),
+                }),
+            );
+        }
+        "grpc" => {
+            node.insert(
+                "grpc-opts".into(),
+                json!({"grpc-service-name": text("path")}),
+            );
+        }
+        _ => {}
+    }
+    node.insert(
+        "network".into(),
+        if network == "httpupgrade" {
+            "ws"
+        } else {
+            network
+        }
+        .into(),
+    );
+    Some(node)
 }
 
 #[cfg(test)]
