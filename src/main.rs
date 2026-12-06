@@ -70,20 +70,14 @@ fn configuration_location(options: &Options) -> (PathBuf, PathBuf) {
     let directory = options
         .directory
         .clone()
-        .or_else(|| {
-            env::var_os("CLASH_HOME_DIR")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| env::var_os("CLASH_HOME_DIR").map(PathBuf::from))
+        .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(default_directory);
     let path = options
         .file
         .clone()
-        .or_else(|| {
-            env::var_os("CLASH_CONFIG_FILE")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| env::var_os("CLASH_CONFIG_FILE").map(PathBuf::from))
+        .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| directory.join("config.yaml"));
     (directory, path)
 }
@@ -111,9 +105,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("oxidepath {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            Some("-t") => options.check = true,
-            Some("-d") => options.directory = Some(next_path(&mut arguments, "-d")?),
-            Some("-f") => options.file = Some(next_path(&mut arguments, "-f")?),
+            Some("--") => break,
+            Some("-t" | "--t") => options.check = true,
+            Some("-d" | "--d") => options.directory = Some(next_path(&mut arguments, "-d")?),
+            Some("-f" | "--f") => options.file = Some(next_path(&mut arguments, "-f")?),
             Some("-config" | "--config") => {
                 options.config = Some(
                     arguments
@@ -128,6 +123,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 options.secret = Some(next_text(&mut arguments, "-secret")?);
             }
             Some(value) => match value.split_once('=') {
+                Some(("-t" | "--t", value)) => {
+                    options.check = match value {
+                        "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+                        "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+                        _ => return Err(format!("-t expects a boolean, got {value:?}").into()),
+                    };
+                }
+                Some(("-d" | "--d", value)) => options.directory = Some(value.into()),
+                Some(("-f" | "--f", value)) => options.file = Some(value.into()),
                 Some(("-config" | "--config", value)) => options.config = Some(value.into()),
                 Some(("-ext-ctl" | "--ext-ctl", value)) => {
                     options.controller = Some(value.to_owned())

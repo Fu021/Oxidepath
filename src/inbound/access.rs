@@ -76,14 +76,24 @@ impl Credentials {
 pub struct Access {
     pub lan: Lan,
     users: Credentials,
+    usernames: Vec<String>,
 }
 
 impl Access {
     pub fn new(lan: Lan, authentication: Vec<String>) -> Self {
         Self {
             lan,
+            usernames: authentication
+                .iter()
+                .filter_map(|record| record.split_once(':'))
+                .map(|(user, _)| user.to_owned())
+                .collect(),
             users: Credentials::parse(authentication),
         }
+    }
+
+    pub fn usernames(&self) -> Option<&[String]> {
+        (!self.usernames.is_empty()).then_some(&self.usernames)
     }
 
     pub fn credentials(&self, source: IpAddr) -> Option<&Credentials> {

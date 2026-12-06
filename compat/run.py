@@ -33,7 +33,8 @@ from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import (
-    controller_proxy, exercise_controller, exercise_lan_configs, request as controller_request,
+    controller_proxy, exercise_controller, exercise_controller_runtime_settings,
+    exercise_lan_configs, request as controller_request,
 )
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
@@ -199,6 +200,46 @@ def check_config(binary, contents, stdin=False, *, files=None):
             env=binary_env(directory),
         )
         return {"exit": result.returncode}
+
+
+def exercise_config_paths(binary):
+    valid = "rules: ['MATCH,DIRECT']\n"
+    invalid = "rules: ['MATCH,missing']\n"
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        for name, contents in (
+            ("good-home/config.yaml", valid),
+            ("bad-home/config.yaml", invalid),
+            ("good-home/relative.yaml", invalid),
+            ("relative.yaml", valid),
+            ("invalid.yaml", invalid),
+            ("mihomo/config.yaml", valid),
+            ("oxidepath/config.yaml", valid),
+        ):
+            path = directory / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+        results = {}
+        for label, arguments, variables, stdin in (
+            ("env-directory", ["-t"], {"CLASH_HOME_DIR": "good-home"}, ""),
+            ("env-file", ["-t"], {"CLASH_HOME_DIR": "good-home", "CLASH_CONFIG_FILE": "invalid.yaml"}, ""),
+            ("explicit-directory", ["-t", "-d", "good-home"], {"CLASH_HOME_DIR": "bad-home"}, ""),
+            ("relative-file", ["-t", "-d", "good-home", "-f", "relative.yaml"], {}, ""),
+            ("equals", ["-t", "-d=good-home", "-f=relative.yaml"], {}, ""),
+            ("long-form", ["--t", "--d", "bad-home", "--f", "relative.yaml"], {}, ""),
+            ("long-equals", ["--t=TRUE", "--d=bad-home", "--f=relative.yaml"], {}, ""),
+            ("empty-directory", ["-t=1", "-d="], {"CLASH_HOME_DIR": "bad-home"}, ""),
+            ("empty-file", ["-t", "-d", "good-home", "-f="], {"CLASH_CONFIG_FILE": "invalid.yaml"}, ""),
+            ("repeated-file", ["-t", "-d", "good-home", "-f", "invalid.yaml", "-f=relative.yaml"], {}, ""),
+            ("stdin", ["-t", "-d=good-home", "--f=-"], {"CLASH_CONFIG_FILE": "invalid.yaml"}, valid),
+            ("end-of-options", ["-t", "-d=good-home", "--", "-f=invalid.yaml"], {}, ""),
+        ):
+            process = subprocess.run(
+                [binary, *arguments], input=stdin, cwd=directory,
+                env=binary_env(directory) | variables, capture_output=True, text=True, timeout=TIMEOUT,
+            )
+            results[f"config-path-{label}"] = {"exit": process.returncode}
+        return results
 
 
 def exercise_config_string(binary):
@@ -706,6 +747,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
             binary, "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }\n"
         ),
     }
+    results.update(exercise_config_paths(binary))
     results.update(exercise_config_string(binary))
     results.update(exercise_controller_overrides(binary))
     for listener, protocol, policy in (
@@ -806,6 +848,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_proxy, echo_origin, wait_for_forwarding, probe
     ))
     results.update(exercise_lan_configs(binary, running_proxy))
+    results.update(exercise_controller_runtime_settings(binary, running_proxy))
     results.update(exercise_connections(
         binary, running_proxy, open_local, socks_request, socks_address
     ))

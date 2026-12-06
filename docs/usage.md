@@ -40,6 +40,8 @@ oxidepath -f config.yaml
 
 客户端可使用 `http://127.0.0.1:7890` 转发 HTTP 请求或建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
+`-d` 和 `-f` 分别覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，可写成 `-d=目录` 或 `--f=文件`。相对的 `-f` 路径从当前工作目录解析，`-f=-` 从标准输入读取。显式传入空值会清除相应的环境变量覆盖，恢复默认目录或在所选目录读取 `config.yaml`。`--t=true` 也可用于检查配置。
+
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
 启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
@@ -72,6 +74,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。SOCKS5 TCP 握手使用用户名和密码。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
+
+控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码；没有有效用户名时返回 `null`。该接口的 `etag-support` 反映当前订阅和规则集的 ETag 配置，配置重载后随之更新。
 
 ## 配置命名监听器
 

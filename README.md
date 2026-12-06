@@ -29,13 +29,15 @@ Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.1
 | **路由与代理组** | 域名、CIDR、IP 后缀、端口、传输协议、入站类型与用户名、TPROXY UDP 的 DSCP、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件、`rematch` 重选以及 `select`、`url-test`、`fallback`、`load-balance`。 |
 | **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH/DoQ 上游，域名分流、回退过滤、hosts、TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
 | **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v5 的明文与 Base64 链接、刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。 |
-| **控制器** | 本机 REST/WebSocket、启动参数覆盖回环地址和认证密钥、浏览器 CORS 配置、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。 |
+| **控制器** | 本机 REST/WebSocket、启动参数覆盖回环地址和认证密钥、浏览器 CORS 配置、运行配置和认证用户名、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。 |
 
 TUN 的实网长测、透明代理的更多平台及边界，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
 
 ## 安装和试用
 
 从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
+
+开发版可用 `oxidepath -t --f=config.yaml` 检查配置。
 
 ## 开发和贡献
 

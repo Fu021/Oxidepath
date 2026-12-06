@@ -162,6 +162,29 @@ def exercise_lan_configs(binary, running_proxy):
     return results
 
 
+def exercise_controller_runtime_settings(binary, running_proxy):
+    results = {}
+    fields = ("authentication", "etag-support")
+    with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (_, port):
+        for label, payload in (
+            ("default", None),
+            ("reloaded", (
+                "authentication: ['zeta:old', invalid, 'alpha:', 'zeta:new:password']\n"
+                "etag-support: false\n"
+            )),
+            ("cleared", "authentication: [invalid]\n"),
+        ):
+            if payload is not None:
+                reload = request(port, "/configs", "PUT", value={"payload": payload})
+                assert reload["status"] == 204, reload
+            config = request(port, "/configs")
+            assert config["status"] == 200, config
+            results[f"controller-runtime-settings-{label}"] = {
+                field: config["body"][field] for field in fields
+            }
+    return results
+
+
 def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding, probe):
     with echo_origin() as origin, echo_origin() as ready:
         ready_port = ready.server_address[1]
