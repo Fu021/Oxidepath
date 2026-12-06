@@ -23,6 +23,12 @@ ORIGIN = "10.0.0.3"
 TPROXY_CLIENT = "10.0.0.4"
 REMOTE = "192.0.2.10"
 FAKE_RANGE = "198.18.0.1/16"
+PROXY6 = "fd00:1::1"
+REDIR_CLIENT6 = "fd00:1::2"
+ORIGIN6 = "fd00:1::3"
+TPROXY_CLIENT6 = "fd00:1::4"
+REMOTE6 = "2001:db8::10"
+FAKE_RANGE6 = "fd00:2::1/120"
 TIMEOUT = 5
 UP = b"transparent\x00up"
 DOWN = b"\xfftransparent down"
@@ -54,35 +60,63 @@ def setup_network(redir, tproxy):
     ]
     for command in commands:
         subprocess.run(command.split(), check=True)
-    ruleset = f"""
-table ip oxidepath {{
+    intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, redir, f"127.0.0.1:{tproxy}")
+
+
+def setup_ipv6(redir, tproxy):
+    commands = [
+        *(f"ip -6 addr add {address}/64 dev d0 nodad"
+          for address in (PROXY6, REDIR_CLIENT6, ORIGIN6, TPROXY_CLIENT6)),
+        "ip -6 route add default dev d0",
+        "ip -6 rule add fwmark 1 lookup 100",
+        "ip -6 route add local ::/0 dev lo table 100",
+    ]
+    for command in commands:
+        subprocess.run(command.split(), check=True)
+    intercept("ip6", REDIR_CLIENT6, TPROXY_CLIENT6, redir, f"[::1]:{tproxy}")
+
+
+def intercept(family, redir_client, tproxy_client, redir_port, tproxy_address, *, replace=False):
+    ruleset = f"delete table {family} oxidepath\n" if replace else ""
+    ruleset += f"""
+table {family} oxidepath {{
     chain output_nat {{
         type nat hook output priority dstnat; policy accept;
-        ip saddr {REDIR_CLIENT} meta l4proto tcp redirect to :{redir}
+        {family} saddr {redir_client} meta l4proto tcp redirect to :{redir_port}
     }}
     chain output_route {{
         type route hook output priority mangle; policy accept;
-        ip saddr {TPROXY_CLIENT} meta l4proto {{ tcp, udp }} meta mark set 1
+        {family} saddr {tproxy_client} meta l4proto {{ tcp, udp }} meta mark set 1
     }}
     chain prerouting {{
         type filter hook prerouting priority mangle; policy accept;
-        meta mark 1 meta l4proto {{ tcp, udp }} tproxy to 127.0.0.1:{tproxy} accept
+        meta mark 1 meta l4proto {{ tcp, udp }} tproxy to {tproxy_address} accept
     }}
 }}
 """
     subprocess.run(["nft", "-f", "-"], input=ruleset, text=True, check=True)
 
 
-def tcp_origin():
-    server = socket.create_server((ORIGIN, 0))
+def address_family(address):
+    return socket.AF_INET6 if ":" in address else socket.AF_INET
+
+
+def origin_source(address):
+    if address_family(address) == socket.AF_INET6:
+        return {"origin-source": address}
+    return {"origin-sees-proxy": address == PROXY}
+
+
+def tcp_origin(address=ORIGIN):
+    server = socket.create_server((address, 0), family=address_family(address))
     server.settimeout(0.5)
     return server
 
 
-def udp_origin(port):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def udp_origin(port, address=ORIGIN):
+    sock = socket.socket(address_family(address), socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((ORIGIN, port))
+    sock.bind((address, port))
     sock.settimeout(0.5)
     return sock
 
@@ -98,12 +132,12 @@ def run_cases(binary):
     setup_network(redir, tproxy)
     results = {}
 
-    def config(extra="", rules=None, *, listeners=()):
+    def config(extra="", rules=None, *, listeners=(), host_address=ORIGIN):
         rules = rules or [f"IP-CIDR,{REMOTE}/32,REJECT", "DOMAIN,origin.test,DIRECT", "MATCH,DIRECT"]
         return (
             f"mixed-port: {mixed}\nredir-port: {redir}\ntproxy-port: {tproxy}\n"
             f"external-controller: '{LOOPBACK}:{controller}'\nsecret: {json.dumps(SECRET)}\n"
-            f"log-level: silent\nhosts: {{origin.test: {ORIGIN}}}\n"
+            f"log-level: silent\nhosts: {{origin.test: '{host_address}'}}\n"
             f"listeners: {json.dumps(list(listeners))}\n{extra}rules: {json.dumps(rules)}\n"
         )
 
@@ -147,7 +181,7 @@ def run_cases(binary):
         return label_ports(describe(entry))
 
     def tcp(client_address, host, port, origin=None):
-        with socket.socket() as client:
+        with socket.socket(address_family(client_address)) as client:
             client.bind((client_address, 0))
             client.settimeout(TIMEOUT)
             try:
@@ -170,7 +204,7 @@ def run_cases(binary):
                     with peer:
                         peer.settimeout(TIMEOUT)
                         outcome["origin"] = peer.recv(len(UP), socket.MSG_WAITALL) == UP
-                        outcome["origin-sees-proxy"] = peer_address[0] == PROXY
+                        outcome.update(origin_source(peer_address[0]))
                         peer.sendall(DOWN)
                         outcome["reply"] = client.recv(len(DOWN), socket.MSG_WAITALL) == DOWN
             else:
@@ -181,7 +215,7 @@ def run_cases(binary):
             return outcome
 
     def udp(client_address, host, port, origin, payload=b"udp transparent"):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        with socket.socket(address_family(client_address), socket.SOCK_DGRAM) as client:
             client.bind((client_address, 0))
             client.settimeout(1)
             client.sendto(payload, (host, port))
@@ -195,8 +229,9 @@ def run_cases(binary):
             except TimeoutError:
                 reply, source = None, None
             outcome = {
-                "forwarded": received == payload, "origin-sees-proxy": peer[0] == PROXY,
-                "reply": reply == b"echo:" + payload, "reply-from-target": source == (host, port),
+                "forwarded": received == payload, **origin_source(peer[0]),
+                "reply": reply == b"echo:" + payload,
+                "reply-from-target": source is not None and source[:2] == (host, port),
             }
             client.sendto(b"second", (host, port))
             try:
@@ -234,15 +269,16 @@ def run_cases(binary):
                     outcomes.append({"timeout": True})
             return outcomes
 
-    def resolve(name):
+    def resolve(name, family=socket.AF_INET):
         query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
         query += b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\0"
-        query += struct.pack("!HH", 1, 1)
+        ipv6 = family == socket.AF_INET6
+        query += struct.pack("!HH", 28 if ipv6 else 1, 1)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             client.settimeout(TIMEOUT)
             client.sendto(query, (LOOPBACK, dns))
             answer = client.recv(512)
-        return socket.inet_ntoa(answer[-4:])
+        return socket.inet_ntop(family, answer[-16:] if ipv6 else answer[-4:])
 
     fake_dns = (
         f"dns: {{enable: true, listen: '{LOOPBACK}:{dns}', enhanced-mode: fake-ip, "
@@ -288,14 +324,7 @@ def run_cases(binary):
                     TPROXY_CLIENT, fake, target, datagrams,
                 )
 
-                subprocess.run(["nft", "flush", "chain", "ip", "oxidepath", "output_nat"], check=True)
-                subprocess.run(["nft", "flush", "chain", "ip", "oxidepath", "prerouting"], check=True)
-                subprocess.run(["nft", "add", "rule", "ip", "oxidepath", "output_nat", "ip", "saddr",
-                                REDIR_CLIENT, "meta", "l4proto", "tcp", "redirect", "to", f":{named_redir}"],
-                               check=True)
-                subprocess.run(["nft", "add", "rule", "ip", "oxidepath", "prerouting", "meta", "mark", "1",
-                                "meta", "l4proto", "{", "tcp,", "udp", "}", "tproxy", "to",
-                                f"127.0.0.1:{named_tproxy}", "accept"], check=True)
+                intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, named_redir, f"127.0.0.1:{named_tproxy}", replace=True)
                 results["transparent-named-redir"] = tcp(REDIR_CLIENT, ORIGIN, target, origin)
                 results["transparent-named-tproxy-special-proxy"] = tcp(TPROXY_CLIENT, ORIGIN, target)
                 results["transparent-named-tproxy-udp-rejected"] = udp(TPROXY_CLIENT, ORIGIN, target, datagrams)
@@ -304,6 +333,45 @@ def run_cases(binary):
                     fake_dns, [f"IN-PORT,{named_redir},REJECT", "MATCH,DIRECT"], listeners=listeners,
                 ))
                 results["transparent-reload-named-redir"] = tcp(REDIR_CLIENT, ORIGIN, target, origin)
+
+    setup_ipv6(redir, tproxy)
+    ipv6_dns = (
+        f"ipv6: true\nallow-lan: true\ndns: {{enable: true, ipv6: true, listen: '{LOOPBACK}:{dns}', "
+        f"enhanced-mode: fake-ip, fake-ip-range: '{FAKE_RANGE}', fake-ip-range6: '{FAKE_RANGE6}', "
+        "use-hosts: false, nameserver: ['127.0.0.1:9']}\n"
+    )
+    contents = config(
+        ipv6_dns, [f"IP-CIDR6,{REMOTE6}/128,REJECT", "DOMAIN,origin.test,DIRECT", "MATCH,DIRECT"],
+        listeners=[
+            {"name": "named-redir", "type": "redir", "listen": "::1", "port": named_redir},
+            {"name": "named-tproxy", "type": "tproxy", "listen": "::1", "port": named_tproxy, "udp": True},
+        ],
+        host_address=ORIGIN6,
+    )
+    with tcp_origin(ORIGIN6) as origin:
+        target = origin.getsockname()[1]
+        with udp_origin(target, ORIGIN6) as datagrams, run.echo_origin(ORIGIN6) as ready:
+            with run.running_service(binary, contents, mixed):
+                wait_for_controller(controller)
+                run.wait_for_forwarding(mixed, "socks5", ORIGIN6, ready.server_address[1])
+                results["transparent-ipv6-redir-direct"] = tcp(REDIR_CLIENT6, ORIGIN6, target, origin)
+                results["transparent-ipv6-redir-reject"] = tcp(REDIR_CLIENT6, REMOTE6, 80)
+                results["transparent-ipv6-tproxy-direct"] = tcp(TPROXY_CLIENT6, ORIGIN6, target, origin)
+                results["transparent-ipv6-tproxy-reject"] = tcp(TPROXY_CLIENT6, REMOTE6, 80)
+                results["transparent-ipv6-tproxy-udp"] = udp(TPROXY_CLIENT6, ORIGIN6, target, datagrams)
+                fake = resolve("origin.test", socket.AF_INET6)
+                results["transparent-ipv6-fake-ip-range"] = fake.startswith("fd00:2::")
+                results["transparent-ipv6-redir-fake-ip"] = tcp(REDIR_CLIENT6, fake, target, origin)
+                results["transparent-ipv6-tproxy-fake-ip"] = tcp(TPROXY_CLIENT6, fake, target, origin)
+                results["transparent-ipv6-tproxy-udp-fake-ip"] = udp(
+                    TPROXY_CLIENT6, fake, target, datagrams, b"",
+                )
+                intercept(
+                    "ip6", REDIR_CLIENT6, TPROXY_CLIENT6, named_redir, f"[::1]:{named_tproxy}", replace=True,
+                )
+                results["transparent-ipv6-named-redir"] = tcp(REDIR_CLIENT6, ORIGIN6, target, origin)
+                results["transparent-ipv6-named-tproxy-tcp"] = tcp(TPROXY_CLIENT6, ORIGIN6, target, origin)
+                results["transparent-ipv6-named-tproxy-udp"] = udp(TPROXY_CLIENT6, ORIGIN6, target, datagrams)
     return results
 
 

@@ -98,6 +98,8 @@ rules:
 
 命名监听器可使用 `type: redir` 或 `type: tproxy`，并可设置 `proxy`、`rule` 和 `IN-NAME`。透明流量的目标地址由内核提供，也支持 fake-IP 域名还原。创建 TPROXY 监听套接字需要相应的网络权限，例如 `CAP_NET_ADMIN`。配置监听端口不会自动创建防火墙或策略路由；需要按网络拓扑配置 REDIRECT 或 TPROXY、标记和路由，并排除代理自身的出站流量以免形成环路。
 
+REDIRECT TCP 与 TPROXY TCP/UDP 均支持 IPv4 和 IPv6。接收 IPv6 时，默认端口可配置 `allow-lan: true` 和 `bind-address: "*"`，命名监听器可将 `listen` 设为对应的 IPv6 地址。防火墙也需要匹配 IPv6 流量，TPROXY 另外需要 IPv6 策略路由。
+
 当前差分覆盖 Linux IPv4，IPv6 和长期运行边界尚待验证。同一 UDP 客户端在一个会话中先后访问真实地址及映射到该地址的 fake IP 时，回包源地址可能无法还原；固定版 mihomo 在相同用例中也有此行为。
 
 ## Linux TUN

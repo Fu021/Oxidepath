@@ -25,7 +25,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.1
 | 类别 | 开发版的主要覆盖 |
 | --- | --- |
 | **出站协议** | AnyTLS、Shadowsocks、Hysteria2、TUIC v5、Snell、Trojan、VMess、VLESS、SOCKS5、HTTP CONNECT。部分协议支持 Reality、Vision、XHTTP、gRPC、WebSocket、ECH 或 ShadowTLS。 |
-| **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、Trojan、VLESS、TCP/UDP 端口转发、Linux 透明代理，以及支持 IPv4/IPv6 自动路由、出口接口探测和 DNS 劫持的 Linux TUN。部分命名监听器支持 TLS 和客户端证书认证。 |
+| **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、Trojan、VLESS、TCP/UDP 端口转发、Linux IPv4/IPv6 透明代理，以及支持 IPv4/IPv6 自动路由、出口接口探测和 DNS 劫持的 Linux TUN。部分命名监听器支持 TLS 和客户端证书认证。 |
 | **路由与代理组** | 域名、CIDR、端口、协议、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件以及 `select`、`url-test`、`fallback`、`load-balance`。 |
 | **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH/DoQ 上游，域名分流、回退过滤、hosts、TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
 | **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。 |
