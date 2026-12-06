@@ -62,6 +62,12 @@ pub(crate) struct RawTun {
     iproute2_rule_index: u32,
     route_address: Vec<IpNet>,
     route_exclude_address: Vec<IpNet>,
+    include_interface: Vec<String>,
+    exclude_interface: Vec<String>,
+    include_uid: Vec<u32>,
+    include_uid_range: Vec<String>,
+    exclude_uid: Vec<u32>,
+    exclude_uid_range: Vec<String>,
     dns_hijack: Option<Vec<String>>,
     inet6_address: Option<Vec<Ipv6Net>>,
 }
@@ -81,6 +87,13 @@ pub(crate) struct Config {
     iproute2_rule_index: u32,
     route_address: Vec<IpNet>,
     route_exclude_address: Vec<IpNet>,
+    include_interface: Vec<String>,
+    exclude_interface: Vec<String>,
+    include_uid: Vec<u32>,
+    include_uid_range: Vec<String>,
+    exclude_uid: Vec<u32>,
+    exclude_uid_range: Vec<String>,
+    uid_exclusions: Vec<(u32, u32)>,
 }
 
 impl Config {
@@ -113,6 +126,30 @@ impl Config {
         }
         if !self.route_exclude_address.is_empty() {
             config["route-exclude-address"] = serde_json::json!(self.route_exclude_address);
+        }
+        for (key, value) in [
+            (
+                "include-interface",
+                serde_json::json!(self.include_interface),
+            ),
+            (
+                "exclude-interface",
+                serde_json::json!(self.exclude_interface),
+            ),
+            ("include-uid", serde_json::json!(self.include_uid)),
+            (
+                "include-uid-range",
+                serde_json::json!(self.include_uid_range),
+            ),
+            ("exclude-uid", serde_json::json!(self.exclude_uid)),
+            (
+                "exclude-uid-range",
+                serde_json::json!(self.exclude_uid_range),
+            ),
+        ] {
+            if value.as_array().is_some_and(|entries| !entries.is_empty()) {
+                config[key] = value;
+            }
         }
         config
     }
@@ -159,7 +196,7 @@ impl Config {
 
 impl RawTun {
     pub(crate) fn parse(
-        self,
+        mut self,
         dns: &RawDnsConfig,
         ipv6_enabled: bool,
     ) -> Result<Option<Config>, String> {
@@ -189,6 +226,18 @@ impl RawTun {
         } else {
             Vec::new()
         };
+        self.include_interface.sort_unstable();
+        self.exclude_interface.sort_unstable();
+        self.include_uid.sort_unstable();
+        self.include_uid_range.sort_unstable();
+        self.exclude_uid.sort_unstable();
+        self.exclude_uid_range.sort_unstable();
+        let uid_exclusions = route::uid_exclusions(
+            &self.include_uid,
+            &self.include_uid_range,
+            &self.exclude_uid,
+            &self.exclude_uid_range,
+        )?;
         Ok(Some(Config {
             device: self.device,
             stack: self.stack,
@@ -203,6 +252,13 @@ impl RawTun {
             iproute2_rule_index: self.iproute2_rule_index,
             route_address: self.route_address,
             route_exclude_address: self.route_exclude_address,
+            include_interface: self.include_interface,
+            exclude_interface: self.exclude_interface,
+            include_uid: self.include_uid,
+            include_uid_range: self.include_uid_range,
+            exclude_uid: self.exclude_uid,
+            exclude_uid_range: self.exclude_uid_range,
+            uid_exclusions,
         }))
     }
 }

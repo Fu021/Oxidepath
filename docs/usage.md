@@ -100,7 +100,7 @@ rules:
 
 REDIRECT TCP 与 TPROXY TCP/UDP 均支持 IPv4 和 IPv6。接收 IPv6 时，默认端口可配置 `allow-lan: true` 和 `bind-address: "*"`，命名监听器可将 `listen` 设为对应的 IPv6 地址。防火墙也需要匹配 IPv6 流量，TPROXY 另外需要 IPv6 策略路由。
 
-当前差分覆盖 Linux IPv4，IPv6 和长期运行边界尚待验证。同一 UDP 客户端在一个会话中先后访问真实地址及映射到该地址的 fake IP 时，回包源地址可能无法还原；固定版 mihomo 在相同用例中也有此行为。
+当前差分覆盖 Linux IPv4 和 IPv6，长期运行边界尚待验证。同一 UDP 客户端在一个会话中先后访问真实地址及映射到该地址的 fake IP 时，回包源地址可能无法还原；固定版 mihomo 在相同用例中也有此行为。
 
 ## Linux TUN
 
@@ -119,13 +119,15 @@ rules:
 
 自动路由默认使用路由表 `2022` 和规则优先级 `9000`，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用空闲编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。
 
+`include-interface` 和 `exclude-interface` 按入站接口筛选自动路由，本机发起的流量对应 `lo`。两项同时配置时采用 `include-interface`。`include-uid`、`exclude-uid` 接受 UID 列表，`include-uid-range`、`exclude-uid-range` 接受形如 `"1000:1999"` 的闭区间。UID 排除先于接口匹配，排除的流量交回系统选路。Linux 需要在代理所在用户命名空间中识别这些 UID。
+
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。强制终止进程后可能需要清理遗留的策略规则。
 
 手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，被截获的请求收到 `SERVFAIL`。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、出口切换和配置重载。长期运行留待实网验证。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。长期运行留待实网验证。
 
 ## 配置端口转发
 

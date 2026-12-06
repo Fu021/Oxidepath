@@ -13,6 +13,7 @@ use super::Config;
 pub(super) const DEFAULT_TABLE: u32 = 2022;
 pub(super) const DEFAULT_PRIORITY: u32 = 9000;
 pub(super) const PRIORITY_SPAN: u32 = 10;
+const MAX_UID: u32 = u32::MAX - 1;
 
 pub(super) struct Routes {
     applied: Vec<Change>,
@@ -103,9 +104,6 @@ impl Routes {
         }
 
         let table = table.to_string();
-        let base = priority.to_string();
-        let next = (priority + 1).to_string();
-        let lookup = (priority + 2).to_string();
         let finish = (priority + PRIORITY_SPAN).to_string();
         let main = [
             "not",
@@ -117,27 +115,30 @@ impl Routes {
             "0",
         ];
         let ipv4 = ipv4.to_string();
+        let base = routes.add_filters("-4", priority, &finish, config)?;
+        let next = base + 1;
+        let lookup = base + 2;
         for (priority, rule) in [
-            (&finish, &["nop"][..]),
-            (&base, &["to", &ipv4, "lookup", &table]),
-            (&next, &main),
-            (&next, &["iif", device, "goto", &finish]),
-            (&lookup, &["not", "iif", "lo", "lookup", &table]),
+            (base, &["to", &ipv4, "lookup", &table][..]),
+            (next, &main),
+            (next, &["iif", device, "goto", &finish]),
+            (lookup, &["not", "iif", "lo", "lookup", &table]),
             (
-                &lookup,
+                lookup,
                 &["from", "0.0.0.0/32", "iif", "lo", "lookup", &table],
             ),
-            (&lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
+            (lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
         ] {
             routes.add_rule("-4", priority, rule)?;
         }
         if ipv6.is_some() {
-            routes.add_rule("-6", &finish, &["nop"])?;
-            routes.add_rule("-6", &base, &main)?;
+            let base = routes.add_filters("-6", priority, &finish, config)?;
+            let next = base + 1;
+            routes.add_rule("-6", base, &main)?;
             for network in &config.ipv6 {
                 routes.add_rule(
                     "-6",
-                    &base,
+                    base,
                     &[
                         "from",
                         &network.trunc().to_string(),
@@ -153,13 +154,46 @@ impl Routes {
                 &["from", "::/1", "iif", "lo", "goto", &finish],
                 &["from", "8000::/1", "iif", "lo", "goto", &finish],
             ] {
-                routes.add_rule("-6", &next, rule)?;
+                routes.add_rule("-6", next, rule)?;
             }
-            routes.add_rule("-6", &lookup, &["lookup", &table])?;
+            routes.add_rule("-6", base + 2, &["lookup", &table])?;
         } else if config.strict_route {
-            routes.add_rule("-6", &base, &["unreachable"])?;
+            routes.add_rule("-6", priority, &["unreachable"])?;
         }
         Ok(routes)
+    }
+
+    fn add_filters(
+        &mut self,
+        family: &'static str,
+        mut priority: u32,
+        finish: &str,
+        config: &Config,
+    ) -> io::Result<u32> {
+        self.add_rule(family, priority + PRIORITY_SPAN, &["nop"])?;
+        for (start, end) in &config.uid_exclusions {
+            let range = format!("{start}-{end}");
+            self.add_rule(family, priority, &["uidrange", &range, "goto", finish])?;
+        }
+        if !config.uid_exclusions.is_empty() {
+            priority += 1;
+        }
+        if !config.include_interface.is_empty() {
+            let matched = priority + 2;
+            self.add_rule(family, matched, &["nop"])?;
+            self.add_rule(family, priority + 1, &["goto", finish])?;
+            let matched = matched.to_string();
+            for interface in &config.include_interface {
+                self.add_rule(family, priority, &["iif", interface, "goto", &matched])?;
+            }
+            priority += 3;
+        } else if !config.exclude_interface.is_empty() {
+            for interface in &config.exclude_interface {
+                self.add_rule(family, priority, &["iif", interface, "goto", finish])?;
+            }
+            priority += 1;
+        }
+        Ok(priority)
     }
 
     fn add_networks(
@@ -206,10 +240,11 @@ impl Routes {
     fn add_rule(
         &mut self,
         family: &'static str,
-        priority: &str,
+        priority: u32,
         selectors: &[&str],
     ) -> io::Result<()> {
-        let mut arguments = vec!["pref", priority];
+        let priority = priority.to_string();
+        let mut arguments = vec!["pref", &priority];
         arguments.extend_from_slice(selectors);
         self.apply(family, "rule", &arguments)
     }
@@ -241,6 +276,72 @@ impl Drop for Routes {
     }
 }
 
+pub(super) fn uid_exclusions(
+    include: &[u32],
+    include_ranges: &[String],
+    exclude: &[u32],
+    exclude_ranges: &[String],
+) -> Result<Vec<(u32, u32)>, String> {
+    let included = uid_ranges(include, include_ranges)?;
+    let mut excluded = uid_ranges(exclude, exclude_ranges)?;
+    if !included.is_empty() {
+        let mut next = 0;
+        for (start, end) in merge_uids(included) {
+            if start > next {
+                excluded.push((next, start - 1));
+            }
+            next = end + 1;
+        }
+        if next <= MAX_UID {
+            excluded.push((next, MAX_UID));
+        }
+    }
+    Ok(merge_uids(excluded))
+}
+
+fn uid_ranges(ids: &[u32], ranges: &[String]) -> Result<Vec<(u32, u32)>, String> {
+    let mut result = Vec::with_capacity(ids.len() + ranges.len());
+    for &id in ids {
+        if id > MAX_UID {
+            return Err(format!("invalid TUN UID {id}"));
+        }
+        result.push((id, id));
+    }
+    for range in ranges {
+        let parsed = range
+            .split_once(':')
+            .and_then(|(start, end)| Some((parse_uid(start)?, parse_uid(end)?)))
+            .filter(|(start, end)| start <= end && *end <= MAX_UID);
+        result.push(parsed.ok_or_else(|| format!("invalid TUN UID range {range:?}"))?);
+    }
+    Ok(result)
+}
+
+fn parse_uid(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    let (base, digits) = match bytes {
+        [b'0', b'x' | b'X', ..] => (16, &value[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &value[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &value[2..]),
+        [b'0', _, ..] => (8, value),
+        _ => (10, value),
+    };
+    u32::from_str_radix(digits, base).ok()
+}
+
+fn merge_uids(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1 + 1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
 fn exclude(network: IpNet, excluded: IpNet) -> Vec<IpNet> {
     if excluded.contains(&network) {
         return Vec::new();
@@ -261,4 +362,26 @@ fn exclude(network: IpNet, excluded: IpNet) -> Vec<IpNet> {
         }
     }
     remainder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_UID, uid_exclusions};
+
+    #[test]
+    fn includes_uid_values_and_overlapping_ranges_then_applies_exclusions() {
+        let exclusions = uid_exclusions(
+            &[0, 16],
+            &[
+                "0x10:20".into(),
+                "20:22".into(),
+                format!("{MAX_UID}:{MAX_UID}"),
+            ],
+            &[18],
+            &["22:25".into()],
+        )
+        .unwrap();
+
+        assert_eq!(exclusions, vec![(1, 15), (18, 18), (22, MAX_UID - 1)]);
+    }
 }

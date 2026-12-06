@@ -166,6 +166,48 @@ def wait_for_egress(port, expected):
     raise TimeoutError(f"TUN did not switch egress to {expected}")
 
 
+def route_filter_cases(binary, settings, mixed, controller):
+    import run
+
+    command("sysctl", "-w", "net.ipv4.ip_forward=1")
+    command("sysctl", "-w", "net.ipv6.conf.all.forwarding=1")
+    result = {}
+    route_inputs = (
+        (4, IPV4, "10.90.0.2", "10.91.0.2"),
+        (6, IPV6, "fd90::2", "fd91::2"),
+    )
+    for name, filters in (
+        ("include-interface", {"include-interface": ["wan0"], "exclude-interface": ["wan0"]}),
+        ("exclude-interface", {"exclude-interface": ["lo", "wan0"]}),
+        ("exclude-uid", {"exclude-uid": [0]}),
+        ("include-uid-range", {"include-uid-range": ["0:4294967294"], "include-interface": ["lo"]}),
+        ("exclude-uid-range", {
+            "include-uid-range": ["0:4294967294"], "exclude-uid-range": ["0:0"],
+            "include-interface": ["lo", "wan0"],
+        }),
+    ):
+        tun = settings["tun"] | filters | {"iproute2-rule-index": 9100}
+        with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
+            wait_for_controller(controller)
+            wait_for_routes(2022, 9100)
+            controller_tun = request(controller, "/configs")["body"]["tun"]
+            result[f"filters-{name}"] = {
+                "config": {key: controller_tun.get(key) for key in filters},
+                "routes": {
+                    str(family): {
+                        "local": ip_json(family, "route", "get", target, "uid", "0")[0]["dev"],
+                        "wan0": ip_json(family, "route", "get", target, "from", first, "iif", "wan0")[0]["dev"],
+                        "wan1": ip_json(family, "route", "get", target, "from", second, "iif", "wan1")[0]["dev"],
+                    }
+                    for family, target, first, second in route_inputs
+                },
+            }
+        assert routing(2022, 9100) == {
+            family: {"routes": [], "rule-priorities": []} for family in ("4", "6")
+        }
+    return result
+
+
 def run_cases(binary):
     import run
 
@@ -222,6 +264,7 @@ def run_cases(binary):
             assert response["status"] == 204, response
             wait_for_routes(2022, 9000)
         result["routes-after-exit"] = routing(2022, 9000)
+        result.update(route_filter_cases(binary, settings, mixed, controller))
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     return result
 

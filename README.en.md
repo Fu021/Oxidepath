@@ -25,7 +25,7 @@ Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo u
 | Area | Development version highlights |
 | --- | --- |
 | **Outbound protocols** | AnyTLS, Shadowsocks, Hysteria2, TUIC v5, Snell, Trojan, VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. |
-| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, VLESS, TCP/UDP port forwarding, Linux IPv4/IPv6 transparent proxying, and Linux TUN with automatic IPv4/IPv6 routing, outbound interface detection, and DNS hijacking. Selected named listeners support TLS and client certificate authentication. |
+| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, Trojan, VLESS, TCP/UDP port forwarding, Linux IPv4/IPv6 transparent proxying, and Linux TUN with automatic IPv4/IPv6 routing, interface and UID filters, outbound interface detection, and DNS hijacking. Selected named listeners support TLS and client certificate authentication. |
 | **Routing and proxy groups** | Domain, CIDR, port, protocol, GeoSite, GeoIP, ASN, Linux process and UID, and rule-set matching, with automatic geodata downloads and scheduled updates. Supports sub-rules and logical conditions. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
 | **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH/DoQ upstreams, domain-based routing, fallback filtering, hosts, a TTL cache, in-memory/persistent fake IPs, and `redir-host`. |
 | **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions with refresh and basic health checks. Rule sets support YAML, text, and MRS v1. |
