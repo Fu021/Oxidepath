@@ -39,14 +39,23 @@ def handshake_relay(upstream, *, drop_first_peer):
 
         def forward():
             peer = None
+            pending_initial = None
             while not halted.is_set():
+                if pending_initial is not None and released.is_set():
+                    packet, peer = pending_initial
+                    server.sendto(packet, (LOOPBACK, upstream))
+                    pending_initial = None
                 for key, _ in selector.select(0.05):
                     socket = key.fileobj
                     packet, sender = socket.recvfrom(65535)
                     if socket is client:
                         attempts.setdefault(sender, time.monotonic())
                         first.set()
-                        if (drop_first_peer and len(attempts) == 1) or not released.is_set():
+                        if drop_first_peer and len(attempts) == 1:
+                            continue
+                        if not released.is_set():
+                            if pending_initial is None:
+                                pending_initial = packet, sender
                             continue
                         peer = sender
                         server.sendto(packet, (LOOPBACK, upstream))

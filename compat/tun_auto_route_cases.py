@@ -429,7 +429,8 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
         }
         with run.running_process(
             binary, json.dumps(settings | {
-                "tun": default_tun, "rule-providers": default_providers, "rules": ["MATCH,REJECT"],
+                "tun": default_tun, "rule-providers": default_providers,
+                "rules": [f"IP-CIDR6,{IPV6}/128,DIRECT", "MATCH,REJECT"],
             }), mixed,
             files={"include.txt": f"{IPV4}/32\n{IPV6}/128\n"},
         ) as (_, process):
@@ -447,6 +448,7 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
             }
             result["mark-excluded-tcp"] = echo(IPV4, port, "tcp")
             result["mark-default-udp"] = echo(IPV4, port, "udp")
+            assert redirect_tcp([], IPV6, port6, controller)["egress"] == f"{EGRESS6} echo"
         assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
     return result
 
