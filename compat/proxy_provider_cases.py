@@ -64,7 +64,6 @@ def wait_for_members(controller, group, members):
 
 
 def exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for_forwarding):
-    proxy, controller = available_ports(2)
     credentials = b"relay:fixture"
     encoded_auth = base64.b64encode(credentials).decode()
     auth_header = f"Basic {encoded_auth}"
@@ -76,6 +75,7 @@ def exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for
         socks_upstream(tuple(credentials.split(b":", 1))) as socks,
         http_upstream() as http, echo_origin() as ready, rule_origin() as remote,
     ):
+        proxy, controller = available_ports(2)
         socks_port, http_port, ready_port = (server.server_address[1] for server in (socks, http, ready))
         local = "\r\n".join([
             f"socks5://{encoded_auth}@{LOOPBACK}:{socks_port}#Linked%20SOCKS",

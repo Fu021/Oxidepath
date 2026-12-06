@@ -49,7 +49,8 @@ def wait_for_controller(port):
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         try:
-            assert request(port, "/version")["status"] == 200
+            status = request(port, "/version")["status"]
+            assert status == 200, f"Controller on port {port} returned HTTP {status}"
             return
         except ConnectionRefusedError:
             time.sleep(0.02)
