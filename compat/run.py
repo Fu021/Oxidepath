@@ -80,6 +80,7 @@ from proxy_provider_cases import (
     exercise_proxy_provider_links,
     exercise_proxy_provider_outbound_tls, exercise_proxy_provider_overrides, exercise_proxy_providers,
     exercise_proxy_provider_subscription_info,
+    exercise_trojan_provider_links,
 )
 from provider_route_cases import exercise_provider_routes
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
@@ -799,6 +800,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         socks_request, check_config,
     ))
     results.update(exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for_forwarding))
+    results.update(exercise_trojan_provider_links(binary, reference, running_service, socks_address))
     results.update(exercise_proxy_provider_cache(
         binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))

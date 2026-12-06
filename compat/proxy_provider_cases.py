@@ -17,6 +17,8 @@ from reload_cases import available_ports, wait_for_controller
 from remote_provider_cases import requests_for, rule_origin, set_response
 from shadowsocks_cases import CIPHERS, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
+from trojan_transport_cases import PASSWORD as TROJAN_PASSWORD, SERVER_NAME as TROJAN_NAME
+from udp_cases import round_trip, udp_socket
 from vless_xhttp_h3_cases import forwarder
 
 
@@ -117,6 +119,56 @@ def exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for
             result["proxy-provider-links-retained-cache"] = (directory / "remote.txt").read_text() == refresh_body
             result["proxy-provider-links-retained-provider"] = provider_view(controller, "remote")
     return result
+
+
+def exercise_trojan_provider_links(binary, reference, running_service, socks_address):
+    results = {}
+    with tempfile.TemporaryDirectory() as temporary, stream_origin() as origin:
+        directory = Path(temporary)
+        certificate, key = issue_certificate(
+            directory, certificate_authority(directory), "trojan-link",
+            f"subjectAltName=DNS:{TROJAN_NAME}\nextendedKeyUsage=serverAuth\n",
+        )
+        for transport, parameters, upstream_options in (
+            ("tcp", "alpn=h2,http%2F1.1", {}),
+            ("ws", "path=%2Fsubscribe", {"ws-path": "/subscribe"}),
+            ("httpupgrade", "path=%2Fsubscribe", {"ws-path": "/subscribe"}),
+            ("grpc", "serviceName=%2Fcustom%2Ftunnel", {"grpc-service-name": "/custom/tunnel"}),
+        ):
+            upstream, proxy, controller = available_ports(3, udp=True)
+            listener = {
+                "name": "Trojan", "type": "trojan", "listen": LOOPBACK, "port": upstream,
+                "users": [{"username": "fixture", "password": TROJAN_PASSWORD}],
+                "certificate": certificate.read_text(), "private-key": key.read_text(),
+            } | upstream_options
+            link = (
+                f"trojan://{quote(TROJAN_PASSWORD, safe='')}@{LOOPBACK}:{upstream}"
+                f"?allowInsecure=True&sni={TROJAN_NAME}&type={transport}&{parameters}#Trojan%20Link\n"
+            )
+            if transport != "tcp":
+                link = base64.b64encode(link.encode()).decode()
+            settings = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxy-providers": {"links": {"type": "file", "path": "trojan.txt"}},
+                "proxy-groups": [selector("Use", [], use=["links"])],
+                "rules": ["MATCH,Use"],
+            }
+            with (
+                running_service(reference, json.dumps({"listeners": [listener], "rules": ["MATCH,DIRECT"]}), upstream),
+                running_service(binary, json.dumps(settings), proxy, files={"trojan.txt": link}),
+                udp_socket(timeout=TIMEOUT) as sender,
+                udp_socket(timeout=TIMEOUT) as target,
+            ):
+                wait_for_controller(controller)
+                wait_for_members(controller, "Use", ["Trojan Link"])
+                wait_for_stream(proxy, origin)
+                prefix = f"proxy-provider-trojan-link-{transport}"
+                results[f"{prefix}-inventory"] = provider_view(controller, "links")["proxies"]
+                results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+                address = socks_address(*target.getsockname())
+                peer = round_trip(sender, proxy, target, address, address)
+                results[f"{prefix}-udp"] = round_trip(sender, proxy, target, address, address, b"") == peer
+    return results
 
 
 def exercise_proxy_provider_overrides(binary, running_service, check_config):

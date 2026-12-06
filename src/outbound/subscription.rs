@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use percent_encoding::percent_decode_str;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 fn decode(value: &str, url_safe: bool) -> Option<String> {
@@ -48,7 +48,6 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
                 | "hy2"
                 | "hysteria2+realm"
                 | "hy2+realm"
-                | "trojan"
                 | "vless"
                 | "vmess"
                 | "tuic"
@@ -174,8 +173,73 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
                 }
             }
         }
+        "trojan" => parse_trojan(&parsed, &mut node),
         _ => return None,
     }
     node.insert("name".into(), name.into());
     Some(node)
+}
+
+fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
+    let query = |name| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    };
+    node.insert("type".into(), "trojan".into());
+    node.insert("password".into(), unescape(url.username()).into());
+    node.insert("udp".into(), true.into());
+    node.insert(
+        "skip-cert-verify".into(),
+        matches!(
+            query("allowInsecure").as_ref(),
+            "1" | "t" | "T" | "true" | "TRUE" | "True"
+        )
+        .into(),
+    );
+    let fingerprint = query("fp");
+    node.insert(
+        "client-fingerprint".into(),
+        if fingerprint.is_empty() {
+            "chrome"
+        } else {
+            &fingerprint
+        }
+        .into(),
+    );
+    for (parameter, option) in [("sni", "sni"), ("pcs", "fingerprint")] {
+        let value = query(parameter);
+        if !value.is_empty() {
+            node.insert(option.into(), value.into_owned().into());
+        }
+    }
+    let alpn = query("alpn");
+    if !alpn.is_empty() {
+        node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+    }
+    let network = query("type").to_ascii_lowercase();
+    match network.as_str() {
+        "ws" | "httpupgrade" => {
+            node.insert("network".into(), "ws".into());
+            node.insert(
+                "ws-opts".into(),
+                json!({
+                    "path": query("path"),
+                    "v2ray-http-upgrade": network == "httpupgrade",
+                }),
+            );
+        }
+        "grpc" => {
+            node.insert("network".into(), network.into());
+            node.insert(
+                "grpc-opts".into(),
+                json!({"grpc-service-name": query("serviceName")}),
+            );
+        }
+        "" => {}
+        _ => {
+            node.insert("network".into(), network.into());
+        }
+    }
 }
