@@ -117,10 +117,18 @@ def exercise_dns_upstream_routes(binary, reference, h2_fixture, running_service,
                     "rules": options.get("rules", ["DOMAIN,dial.test,Relay", "IP-CIDR,127.0.0.1/32,Relay,no-resolve",
                                                     "MATCH,REJECT"]),
                 }
+                if label == "doh-h2":
+                    config["log-level"] = "debug"
+                http_start = len(http.requests)
                 with running_service(
                     binary, json.dumps(config), mixed, environment={"SSL_CERT_FILE": str(authority[0])},
                 ):
                     answer = dns_query(listen, "forward.test.", "A", timeout=TIMEOUT + 3)
+                    if label == "doh-h2" and not answer["answers"]:
+                        raise AssertionError(
+                            f"DoH HTTP/2 through CONNECT returned {answer}; "
+                            f"upstream requests: {http.requests[http_start:]}"
+                        )
                 relayed = set()
                 while not proxy.requests.empty():
                     relayed.add(proxy.requests.get_nowait())
