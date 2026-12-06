@@ -133,17 +133,18 @@ def exercise_window_growth(binary, reference, running_service, server, upstream,
                         pass
                     forwarded = status == [b"200"] and response.read(len(PAYLOAD) + 5) == PAYLOAD + b"probe"
                     minimum = (len(PAYLOAD) + 3 * connection_limit // 4, len(PAYLOAD) + 3 * stream_limit // 4)
-                    connection, stream = read_max_offsets(service / "proxy.log", minimum)
-        # Allow for HTTP/3 authentication and Hysteria2 response framing.
-        connection_overhead = 4096
-        stream_overhead = 1024
+                    connection, stream, sent = read_window_offsets(service / "proxy.log", minimum)
+        connection_window = connection - sum(sent.values())
+        stream_window = stream - sent[4]
         results[f"hysteria2-window-wire-{label}"] = {
-            "connection-grew": connection > len(PAYLOAD) + connection_overhead + initial_connection,
-            "stream-grew": stream > len(PAYLOAD) + stream_overhead + initial_stream,
-            "connection-within-cap": 0 < connection <= len(PAYLOAD) + connection_overhead + connection_limit,
-            "stream-within-cap": 0 < stream <= len(PAYLOAD) + stream_overhead + stream_limit,
+            "connection-grew": connection_window > initial_connection,
+            "stream-grew": stream_window > initial_stream,
+            "connection-within-cap": 0 < connection_window <= connection_limit,
+            "stream-within-cap": 0 < stream_window <= stream_limit,
             "forwarded": forwarded,
         }
+        if not 0 < connection_window <= connection_limit or not 0 < stream_window <= stream_limit:
+            results[f"hysteria2-window-wire-{label}"]["observed-windows"] = [connection_window, stream_window]
     return results
 
 
@@ -214,20 +215,28 @@ def delayed_download(upstream, *, drop_packet=None):
             worker.join()
 
 
-def read_max_offsets(log, minimum):
+def read_window_offsets(log, minimum):
     deadline = time.monotonic() + TIMEOUT
     with log.open(encoding="utf-8") as source:
         connection = stream = 0
+        sent = {}
         while time.monotonic() < deadline:
             contents = source.read()
             data = re.findall(r"<- &wire\.MaxDataFrame\{MaximumData: (\d+)\}", contents)
             streams = re.findall(r"<- &wire\.MaxStreamDataFrame\{StreamID: 4, MaximumStreamData: (\d+)\}", contents)
+            sent_frames = re.findall(
+                r"-> &wire\.StreamFrame\{StreamID: (\d+), [^\n]+Offset \+ Data length: (\d+)\}",
+                contents,
+            )
+            for identifier, end in sent_frames:
+                identifier, end = int(identifier), int(end)
+                sent[identifier] = max(sent.get(identifier, 0), end)
             connection = max(connection, *map(int, data)) if data else connection
             stream = max(stream, *map(int, streams)) if streams else stream
-            if connection >= minimum[0] and stream >= minimum[1]:
-                return connection, stream
+            if connection >= minimum[0] and stream >= minimum[1] and sent.get(4, 0) >= len(PAYLOAD) + 5:
+                return connection, stream, sent
             time.sleep(0.01)
-    raise TimeoutError(f"QUIC receive offsets {(connection, stream)} did not reach {minimum}")
+    raise TimeoutError(f"QUIC offsets {(connection, stream)} did not reach {minimum}; sent {sent}")
 
 
 def read_windows(capture):
