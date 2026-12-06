@@ -140,6 +140,28 @@ def exercise_controller_cors(binary, running_proxy):
     return observed
 
 
+def exercise_lan_configs(binary, running_proxy):
+    fields = ("lan-allowed-ips", "lan-disallowed-ips", "skip-auth-prefixes")
+    results = {}
+    for label, options in (
+        ("default", ""),
+        ("empty", "".join(f"{field}: []\n" for field in fields)),
+        ("null", "".join(f"{field}: null\n" for field in fields)),
+        ("configured", (
+            "lan-allowed-ips: [192.0.2.24/24, '2001:db8::ff/64']\n"
+            "lan-disallowed-ips: [192.0.2.90/32]\n"
+            "skip-auth-prefixes: [127.0.0.1/32, '::1/128']\n"
+        )),
+    ):
+        with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy, options=options) as (_, port):
+            response = request(port, "/configs")
+            assert response["status"] == 200, response
+            results[f"controller-lan-configs-{label}"] = {
+                field: response["body"][field] for field in fields
+            }
+    return results
+
+
 def exercise_controller(binary, running_proxy, echo_origin, wait_for_forwarding, probe):
     with echo_origin() as origin, echo_origin() as ready:
         ready_port = ready.server_address[1]

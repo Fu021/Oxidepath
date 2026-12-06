@@ -31,7 +31,7 @@ from dns_policy_cases import exercise_dns_policy
 from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
-from controller_cases import exercise_controller
+from controller_cases import exercise_controller, exercise_lan_configs
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
@@ -648,6 +648,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_controller(
         binary, running_proxy, echo_origin, wait_for_forwarding, probe
     ))
+    results.update(exercise_lan_configs(binary, running_proxy))
     results.update(exercise_connections(
         binary, running_proxy, open_local, socks_request, socks_address
     ))

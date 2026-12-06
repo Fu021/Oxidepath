@@ -98,11 +98,12 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
             .as_ref()
             .map_or_else(|| json!({"enable": false}), |tun| tun.controller()),
     );
-    fields.insert("allow-lan".into(), json!(config.inbound.lan.enabled));
-    fields.insert(
-        "bind-address".into(),
-        json!(config.inbound.lan.bind_address),
-    );
+    let lan = &config.inbound.lan;
+    fields.insert("allow-lan".into(), json!(lan.enabled));
+    fields.insert("bind-address".into(), json!(lan.bind_address));
+    fields.insert("lan-allowed-ips".into(), json!(lan.allowed));
+    fields.insert("lan-disallowed-ips".into(), json!(lan.denied));
+    fields.insert("skip-auth-prefixes".into(), json!(lan.skip_auth));
     fields.insert("geox-url".into(), json!(config.geodata.urls()));
     fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
     fields.insert(

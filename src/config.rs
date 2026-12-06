@@ -65,9 +65,10 @@ struct RawConfig {
     find_process_mode: FindMode,
     allow_lan: bool,
     bind_address: Option<String>,
+    #[serde(default = "default_lan_allowed_ips")]
     lan_allowed_ips: Option<Vec<IpNet>>,
-    lan_disallowed_ips: Vec<IpNet>,
-    skip_auth_prefixes: Vec<IpNet>,
+    lan_disallowed_ips: Option<Vec<IpNet>>,
+    skip_auth_prefixes: Option<Vec<IpNet>>,
     authentication: Vec<String>,
     mode: Mode,
     log_level: LogLevel,
@@ -89,6 +90,13 @@ struct RawConfig {
     external_controller: String,
     external_controller_cors: CorsSettings,
     secret: String,
+}
+
+fn default_lan_allowed_ips() -> Option<Vec<IpNet>> {
+    Some(vec![
+        ipnet::Ipv4Net::default().into(),
+        ipnet::Ipv6Net::default().into(),
+    ])
 }
 
 #[derive(Deserialize)]

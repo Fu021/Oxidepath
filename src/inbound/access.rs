@@ -11,8 +11,8 @@ pub struct Lan {
     pub enabled: bool,
     pub bind_address: String,
     pub allowed: Option<Vec<IpNet>>,
-    pub denied: Vec<IpNet>,
-    pub skip_auth: Vec<IpNet>,
+    pub denied: Option<Vec<IpNet>>,
+    pub skip_auth: Option<Vec<IpNet>>,
 }
 
 impl Lan {
@@ -38,7 +38,10 @@ impl Lan {
         self.allowed
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|prefix| prefix.contains(&source)))
-            && !self.denied.iter().any(|prefix| prefix.contains(&source))
+            && self
+                .denied
+                .as_ref()
+                .is_none_or(|denied| !denied.iter().any(|prefix| prefix.contains(&source)))
     }
 }
 
@@ -89,6 +92,8 @@ impl Access {
             || self
                 .lan
                 .skip_auth
+                .as_deref()
+                .unwrap_or_default()
                 .iter()
                 .any(|prefix| prefix.contains(&source))
         {

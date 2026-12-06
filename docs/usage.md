@@ -785,7 +785,7 @@ external-controller: 127.0.0.1:9090
 secret: replace-with-a-secret
 ```
 
-控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`PATCH /configs` 可修改 `mode`、`log-level` 和 `ipv6`，`PATCH /rules/disable` 按索引启停规则。
+控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`GET /configs` 提供 `lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。`PATCH /configs` 可修改 `mode`、`log-level`、`ipv6` 和 `find-process-mode`，`PATCH /rules/disable` 按索引启停规则。
 
 浏览器控制面板可通过 `external-controller-cors` 配置跨域请求。`allow-origins` 接受来源列表，也可写 `https://*.example.com` 一类的通配来源。省略该字段或设为空列表时允许任意来源。`allow-private-network` 默认为 `true`，允许控制器响应浏览器的私有网络预检。控制器启动时读取这些选项，业务请求仍使用 Bearer 认证。
 
