@@ -11,7 +11,7 @@ mod reality;
 mod scalar;
 mod shadowsocks;
 mod shadowsocks2022;
-mod shadowtls;
+pub(crate) mod shadowtls;
 mod snell;
 mod socks5;
 mod subscription;
@@ -252,7 +252,7 @@ impl Entry {
             RawOutbound::Shadowsocks(options) => {
                 Self::Shadowsocks(Shadowsocks::new(options, directory)?)
             }
-            RawOutbound::Snell(options) => Self::Snell(Snell::new(options)?),
+            RawOutbound::Snell(options) => Self::Snell(Snell::new(options, directory)?),
             RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawOutbound::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
             RawOutbound::Rematch(options) => {

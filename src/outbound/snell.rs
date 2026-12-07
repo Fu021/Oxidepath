@@ -1,8 +1,8 @@
-use std::{io, net::IpAddr, sync::Arc};
+use std::{io, net::IpAddr, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use tokio::net::TcpStream;
-use tokio_util::bytes::Bytes;
+use tokio_util::{bytes::Bytes, either::Either};
 
 use crate::{
     config::Config,
@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-use super::group::invalid;
+use super::{group::invalid, shadowtls, tls};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -27,7 +27,77 @@ pub(crate) struct SnellOptions {
     udp: bool,
     reuse: bool,
     mode: String,
-    obfs_opts: Option<obfs::Options>,
+    obfs_opts: serde_json::Value,
+    client_fingerprint: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct ShadowTlsObfsOptions {
+    version: Option<i32>,
+    password: String,
+    host: String,
+    alpn: Option<Vec<String>>,
+    fingerprint: String,
+    certificate: String,
+    private_key: String,
+    skip_cert_verify: bool,
+    name_cert_verify: String,
+}
+
+enum SnellTransport {
+    Obfs(obfs::Mode),
+    ShadowTls(Box<shadowtls::Client>),
+}
+
+impl SnellTransport {
+    fn parse(options: &SnellOptions, directory: &Path) -> io::Result<Self> {
+        if options.obfs_opts.is_null() {
+            return Ok(Self::Obfs(obfs::Mode::None));
+        }
+        let mode = options
+            .obfs_opts
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if mode == "shadow-tls" {
+            let parsed: ShadowTlsObfsOptions = serde_json::from_value(options.obfs_opts.clone())
+                .map_err(|error| invalid(format!("invalid Snell shadow-tls options: {error}")))?;
+            if parsed.host.is_empty() {
+                return Err(invalid("Snell shadow-tls requires host"));
+            }
+            let client = shadowtls::Client::new(
+                shadowtls::Options {
+                    version: parsed.version.unwrap_or(2),
+                    password: &parsed.password,
+                    server: &parsed.host,
+                    client_fingerprint: &options.client_fingerprint,
+                    tls: tls::Options {
+                        skip_cert_verify: parsed.skip_cert_verify,
+                        name_cert_verify: &parsed.name_cert_verify,
+                        fingerprint: &parsed.fingerprint,
+                        certificate: &parsed.certificate,
+                        private_key: &parsed.private_key,
+                        alpn: parsed.alpn.as_deref(),
+                    },
+                },
+                directory,
+            )?;
+            return Ok(Self::ShadowTls(Box::new(client)));
+        }
+        let obfs_options: obfs::Options = serde_json::from_value(options.obfs_opts.clone())
+            .map_err(|error| invalid(format!("invalid Snell obfs options: {error}")))?;
+        Ok(Self::Obfs(
+            obfs_options.mode(options.port, options.version)?,
+        ))
+    }
+
+    async fn wrap(&self, socket: TcpStream) -> io::Result<snell::Socket> {
+        match self {
+            Self::Obfs(mode) => Ok(Either::Left(obfs::Socket::new(socket, mode.clone()))),
+            Self::ShadowTls(client) => Ok(Either::Right(client.connect(socket).await?)),
+        }
+    }
 }
 
 pub(crate) struct Snell {
@@ -39,11 +109,11 @@ pub(crate) struct Snell {
     psk: Bytes,
     version: Version,
     pool: Option<Arc<Pool>>,
-    obfs: obfs::Mode,
+    transport: SnellTransport,
 }
 
 impl Snell {
-    pub fn new(options: SnellOptions) -> io::Result<Self> {
+    pub fn new(options: SnellOptions, directory: &Path) -> io::Result<Self> {
         if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
             return Err(invalid(
                 "Snell outbounds require a name, server and nonzero port",
@@ -68,10 +138,7 @@ impl Snell {
         if options.version != 6 && !options.mode.is_empty() {
             return Err(invalid("Snell mode requires version 6"));
         }
-        let obfs = options
-            .obfs_opts
-            .unwrap_or_default()
-            .mode(options.port, options.version)?;
+        let transport = SnellTransport::parse(&options, directory)?;
         let reuse = matches!(version, Version::V2)
             || options.reuse
                 && matches!(
@@ -90,7 +157,7 @@ impl Snell {
             psk: Bytes::from(options.psk),
             version,
             pool: reuse.then(Arc::default),
-            obfs,
+            transport,
         })
     }
 
@@ -101,17 +168,21 @@ impl Snell {
         resolver: Option<&Resolver>,
     ) -> io::Result<(snell::Stream, IpAddr)> {
         snell::Stream::connect(
-            dial_endpoint(&self.server, config, resolver),
+            async {
+                let socket = dial_endpoint(&self.server, config, resolver).await?;
+                let remote = socket.peer_addr()?.ip().to_canonical();
+                Ok((self.transport.wrap(socket).await?, remote))
+            },
             self.psk.clone(),
             &self.version,
             target,
             self.pool.clone(),
-            &self.obfs,
         )
         .await
     }
 
     pub async fn associate(&self, socket: TcpStream) -> io::Result<snell::Association> {
-        snell::Stream::associate(socket, self.psk.clone(), &self.version, &self.obfs).await
+        let socket = self.transport.wrap(socket).await?;
+        snell::Stream::associate(socket, self.psk.clone(), &self.version).await
     }
 }

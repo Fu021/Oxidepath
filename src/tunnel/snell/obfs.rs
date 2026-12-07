@@ -83,10 +83,6 @@ impl Socket {
         }
     }
 
-    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.socket.peer_addr()
-    }
-
     fn flush_pending(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.written < self.outgoing.len() {
             let count = ready!(

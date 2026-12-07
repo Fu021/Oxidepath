@@ -12,13 +12,11 @@ use std::{
 };
 
 use futures_util::{Sink, SinkExt, Stream as FuturesStream, StreamExt};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::{
     bytes::{Buf, Bytes},
     codec::Framed,
+    either::Either,
 };
 
 use super::Target;
@@ -34,8 +32,11 @@ pub(crate) enum Version {
     V6Raw,
 }
 
+pub(crate) type Socket = Either<obfs::Socket, crate::outbound::shadowtls::Stream>;
+
 pub(crate) struct Stream {
     framed: Option<Transport>,
+    remote: IpAddr,
     remaining: Bytes,
     ended: bool,
     response_pending: bool,
@@ -44,26 +45,28 @@ pub(crate) struct Stream {
     flushed_end: bool,
 }
 
-type Transport = Box<Framed<obfs::Socket, Codec>>;
+type Transport = Box<Framed<Socket, Codec>>;
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<Vec<(Instant, Transport)>>);
+pub(crate) struct Pool(Mutex<Vec<(Instant, IpAddr, Transport)>>);
 
 impl Pool {
-    fn put(&self, transport: Transport) {
+    fn put(&self, remote: IpAddr, transport: Transport) {
         let now = Instant::now();
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|(finished, _)| now.duration_since(*finished) < Duration::from_secs(15));
+        entries.retain(|(finished, _, _)| now.duration_since(*finished) < Duration::from_secs(15));
         if entries.len() < 10 {
-            entries.push((now, transport));
+            entries.push((now, remote, transport));
         }
     }
 
-    fn take(&self) -> Option<Transport> {
+    fn take(&self) -> Option<(IpAddr, Transport)> {
         let now = Instant::now();
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|(finished, _)| now.duration_since(*finished) < Duration::from_secs(15));
-        entries.pop().map(|(_, transport)| transport)
+        entries.retain(|(finished, _, _)| now.duration_since(*finished) < Duration::from_secs(15));
+        entries
+            .pop()
+            .map(|(_, remote, transport)| (remote, transport))
     }
 }
 
@@ -86,12 +89,11 @@ impl Version {
 
 impl Stream {
     pub async fn connect(
-        dial: impl Future<Output = io::Result<TcpStream>>,
+        dial: impl Future<Output = io::Result<(Socket, IpAddr)>>,
         psk: Bytes,
         version: &Version,
         target: &Target,
         pool: Option<Arc<Pool>>,
-        obfs: &obfs::Mode,
     ) -> io::Result<(Self, IpAddr)> {
         let host = target.host.as_bytes();
         let length = u8::try_from(host.len())
@@ -102,46 +104,40 @@ impl Stream {
         header.extend_from_slice(&[1, if pool.is_some() { 5 } else { 1 }, 0, length]);
         header.extend_from_slice(host);
         header.extend_from_slice(&target.port.to_be_bytes());
-        let transport = match pool.as_ref().and_then(|pool| pool.take()) {
-            Some(transport) => transport,
-            None => Self::open_transport(dial.await?, psk, version, obfs),
+        let (remote, transport) = match pool.as_ref().and_then(|pool| pool.take()) {
+            Some(entry) => entry,
+            None => {
+                let (socket, remote) = dial.await?;
+                (remote, Self::open_transport(socket, psk, version))
+            }
         };
-        let remote = transport.get_ref().peer_addr()?.ip().to_canonical();
-        let mut stream = Self::new(transport, pool);
+        let mut stream = Self::new(transport, remote, pool);
         stream.write_all(&header).await?;
         stream.flush().await?;
         Ok((stream, remote))
     }
 
     pub async fn associate(
-        socket: TcpStream,
+        socket: Socket,
         psk: Bytes,
         version: &Version,
-        obfs: &obfs::Mode,
     ) -> io::Result<Association> {
-        let transport = Self::open_transport(socket, psk, version, obfs);
-        let mut stream = Self::new(transport, None);
+        let transport = Self::open_transport(socket, psk, version);
+        let mut stream = Self::new(transport, IpAddr::V4(Ipv4Addr::UNSPECIFIED), None);
         stream.write_all(&[1, 6, 0]).await?;
         stream.flush().await?;
         stream.read_reply().await?;
         Ok(Association { stream })
     }
 
-    fn open_transport(
-        socket: TcpStream,
-        psk: Bytes,
-        version: &Version,
-        obfs: &obfs::Mode,
-    ) -> Transport {
-        Box::new(Framed::new(
-            obfs::Socket::new(socket, obfs.clone()),
-            Codec::new(version.mode(), psk),
-        ))
+    fn open_transport(socket: Socket, psk: Bytes, version: &Version) -> Transport {
+        Box::new(Framed::new(socket, Codec::new(version.mode(), psk)))
     }
 
-    fn new(framed: Transport, pool: Option<Arc<Pool>>) -> Self {
+    fn new(framed: Transport, remote: IpAddr, pool: Option<Arc<Pool>>) -> Self {
         Self {
             framed: Some(framed),
+            remote,
             remaining: Bytes::new(),
             ended: false,
             response_pending: true,
@@ -151,7 +147,7 @@ impl Stream {
         }
     }
 
-    fn transport(&mut self) -> &mut Framed<obfs::Socket, Codec> {
+    fn transport(&mut self) -> &mut Framed<Socket, Codec> {
         self.framed.as_mut().unwrap()
     }
 
@@ -206,7 +202,7 @@ impl Drop for Stream {
             && let Some(pool) = &self.pool
             && let Some(transport) = self.framed.take()
         {
-            pool.put(transport);
+            pool.put(self.remote, transport);
         }
     }
 }

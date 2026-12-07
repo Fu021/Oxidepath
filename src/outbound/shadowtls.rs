@@ -9,7 +9,7 @@ use crate::tunnel::{shadowtls, shaped_tls};
 
 use super::{tls, tls_fingerprint};
 
-pub(super) type Stream =
+pub(crate) type Stream =
     Either<TcpStream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
 
 pub(super) struct Options<'a> {
