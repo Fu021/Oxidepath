@@ -21,18 +21,41 @@ use super::{
     vless::{decode_packet_address, encode_packet_address},
 };
 
-const VERSION: u8 = 5;
+const VERSION_V4: u8 = 4;
+const VERSION_V5: u8 = 5;
 const AUTHENTICATE: u8 = 0;
 const CONNECT: u8 = 1;
 const PACKET: u8 = 2;
 const DISSOCIATE: u8 = 3;
+const RESPONSE: u8 = 0xff;
 const NO_ADDRESS: u8 = 255;
-const PACKET_HEADER: usize = 10;
+const PACKET_HEADER_V4: usize = 8;
+const PACKET_HEADER_V5: usize = 10;
 const MAX_IP_ADDRESS: usize = 19;
 const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
 const MAX_NATIVE_FRAGMENT: usize = 1168;
 const RECEIVE_QUEUE: usize = 64;
 const MAX_PACKET_STREAMS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    V4,
+    V5,
+}
+
+impl Protocol {
+    fn version(self) -> u8 {
+        match self {
+            Self::V4 => VERSION_V4,
+            Self::V5 => VERSION_V5,
+        }
+    }
+}
+
+pub(crate) enum Auth {
+    V4([u8; 32]),
+    V5 { uuid: [u8; 16], password: String },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayMode {
@@ -43,10 +66,10 @@ pub(crate) enum RelayMode {
 pub(crate) struct Client {
     config: quinn::ClientConfig,
     session: AsyncMutex<Option<Arc<Session>>>,
-    uuid: [u8; 16],
-    password: String,
+    auth: Auth,
     mode: RelayMode,
     max_fragment: usize,
+    request_timeout: Duration,
 }
 
 pub(crate) struct Session {
@@ -54,8 +77,10 @@ pub(crate) struct Session {
     connection: Connection,
     associations: Arc<Mutex<Associations>>,
     dissociate: mpsc::Sender<u16>,
+    protocol: Protocol,
     mode: RelayMode,
     max_fragment: usize,
+    request_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -75,22 +100,22 @@ pub(crate) struct Association {
 impl Client {
     pub fn new(
         config: quinn::ClientConfig,
-        uuid: [u8; 16],
-        password: String,
+        auth: Auth,
         mode: RelayMode,
         max_fragment: usize,
+        request_timeout: Duration,
     ) -> Self {
         Self {
             config,
             session: AsyncMutex::new(None),
-            uuid,
-            password,
+            auth,
             mode,
             max_fragment: if max_fragment == 0 {
                 MAX_NATIVE_FRAGMENT
             } else {
                 max_fragment.min(MAX_NATIVE_FRAGMENT)
             },
+            request_timeout,
         }
     }
 
@@ -117,15 +142,27 @@ impl Client {
 
     async fn authenticate(&self, address: SocketAddr, server_name: &str) -> io::Result<Session> {
         let (endpoint, connection) = quic::connect(&self.config, address, server_name).await?;
-        let mut token = [0; 32];
-        connection
-            .export_keying_material(&mut token, &self.uuid, self.password.as_bytes())
-            .map_err(|_| io::Error::other("failed to derive the TUIC session token"))?;
-        let mut frame = [0; 50];
-        frame[..2].copy_from_slice(&[VERSION, AUTHENTICATE]);
-        frame[2..18].copy_from_slice(&self.uuid);
-        frame[18..].copy_from_slice(&token);
-        send_stream(&connection, &frame).await?;
+        let protocol = match &self.auth {
+            Auth::V4(token) => {
+                let mut frame = [0; 34];
+                frame[..2].copy_from_slice(&[VERSION_V4, AUTHENTICATE]);
+                frame[2..].copy_from_slice(token);
+                send_stream(&connection, &frame).await?;
+                Protocol::V4
+            }
+            Auth::V5 { uuid, password } => {
+                let mut token = [0; 32];
+                connection
+                    .export_keying_material(&mut token, uuid, password.as_bytes())
+                    .map_err(|_| io::Error::other("failed to derive the TUIC session token"))?;
+                let mut frame = [0; 50];
+                frame[..2].copy_from_slice(&[VERSION_V5, AUTHENTICATE]);
+                frame[2..18].copy_from_slice(uuid);
+                frame[18..].copy_from_slice(&token);
+                send_stream(&connection, &frame).await?;
+                Protocol::V5
+            }
+        };
         let associations = Arc::<Mutex<Associations>>::default();
         let (dissociate, requests) = mpsc::channel(RECEIVE_QUEUE);
         let mode = self.mode;
@@ -134,8 +171,8 @@ impl Client {
             let associations = Arc::clone(&associations);
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = receive_packets(&connection, &associations, mode) => {},
-                    _ = close_associations(&connection, requests) => {},
+                    _ = receive_packets(&connection, &associations, protocol, mode) => {},
+                    _ = close_associations(&connection, protocol, requests) => {},
                     _ = connection.closed() => {},
                 }
                 associations.lock().unwrap().receivers.clear();
@@ -146,8 +183,10 @@ impl Client {
             connection,
             associations,
             dissociate,
+            protocol,
             mode,
             max_fragment: self.max_fragment,
+            request_timeout: self.request_timeout,
         })
     }
 }
@@ -158,7 +197,7 @@ impl Session {
     }
 
     pub async fn connect(self: &Arc<Self>, target: &Target) -> io::Result<quic::Stream> {
-        let mut request = vec![VERSION, CONNECT];
+        let mut request = vec![self.protocol.version(), CONNECT];
         if let Ok(ip) = target.host.parse::<IpAddr>() {
             encode_packet_address(
                 SocketAddr::new(ip.to_canonical(), target.port),
@@ -173,8 +212,19 @@ impl Session {
             request.extend_from_slice(target.host.as_bytes());
             request.extend_from_slice(&target.port.to_be_bytes());
         }
-        let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
+        let (mut send, mut receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
         send.write_all(&request).await.map_err(io::Error::from)?;
+        if self.protocol == Protocol::V4 {
+            let mut response = [0; 3];
+            timeout(self.request_timeout, receive.read_exact(&mut response))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUIC v4 response timed out"))?
+                .map_err(io::Error::other)?;
+            if response != [VERSION_V4, RESPONSE, 0] {
+                let _ = send.reset(0u32.into());
+                return Err(io::Error::other("TUIC v4 connect rejected"));
+            }
+        }
         Ok(quic::Stream::new(
             send,
             receive,
@@ -221,10 +271,27 @@ impl Association {
         }
         let mut destination = Vec::with_capacity(MAX_IP_ADDRESS);
         encode_packet_address(address, &mut destination);
+        if self.session.protocol == Protocol::V4 {
+            let frame = encode_v4_packet(self.id, &destination, payload);
+            if self.session.mode == RelayMode::Stream {
+                return send_stream(&self.session.connection, &frame).await;
+            }
+            let connection = &self.session.connection;
+            let datagram_limit = connection
+                .max_datagram_size()
+                .ok_or(io::ErrorKind::BrokenPipe)?;
+            if frame.len() > datagram_limit {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            return connection
+                .send_datagram_wait(frame.into())
+                .await
+                .map_err(io::Error::other);
+        }
         let packet = self.next_packet;
         self.next_packet = packet.wrapping_add(1);
         if self.session.mode == RelayMode::Stream {
-            let frame = encode_packet(self.id, packet, 1, 0, &destination, payload);
+            let frame = encode_v5_packet(self.id, packet, 1, 0, &destination, payload);
             return send_stream(&self.session.connection, &frame).await;
         }
         let connection = &self.session.connection;
@@ -232,7 +299,7 @@ impl Association {
             .max_datagram_size()
             .ok_or(io::ErrorKind::BrokenPipe)?;
         let part_size = datagram_limit
-            .checked_sub(PACKET_HEADER + destination.len())
+            .checked_sub(PACKET_HEADER_V5 + destination.len())
             .filter(|size| *size != 0)
             .ok_or(io::ErrorKind::InvalidInput)?
             .min(self.session.max_fragment);
@@ -246,7 +313,7 @@ impl Association {
             } else {
                 &[NO_ADDRESS]
             };
-            let frame = encode_packet(self.id, packet, count, index, target, part);
+            let frame = encode_v5_packet(self.id, packet, count, index, target, part);
             connection
                 .send_datagram_wait(frame.into())
                 .await
@@ -283,17 +350,31 @@ async fn send_stream(connection: &Connection, frame: &[u8]) -> io::Result<()> {
     stream.finish().map_err(io::Error::from)
 }
 
-async fn close_associations(connection: &Connection, mut requests: mpsc::Receiver<u16>) {
+async fn close_associations(
+    connection: &Connection,
+    protocol: Protocol,
+    mut requests: mpsc::Receiver<u16>,
+) {
     while let Some(id) = requests.recv().await {
-        let id = id.to_be_bytes();
-        let frame = [VERSION, DISSOCIATE, id[0], id[1]];
-        let _ = timeout(Duration::from_secs(2), send_stream(connection, &frame)).await;
+        match protocol {
+            Protocol::V4 => {
+                let id = u32::from(id).to_be_bytes();
+                let frame = [VERSION_V4, DISSOCIATE, id[0], id[1], id[2], id[3]];
+                let _ = timeout(Duration::from_secs(2), send_stream(connection, &frame)).await;
+            }
+            Protocol::V5 => {
+                let id = id.to_be_bytes();
+                let frame = [VERSION_V5, DISSOCIATE, id[0], id[1]];
+                let _ = timeout(Duration::from_secs(2), send_stream(connection, &frame)).await;
+            }
+        }
     }
 }
 
 async fn receive_packets(
     connection: &Connection,
     associations: &Mutex<Associations>,
+    protocol: Protocol,
     mode: RelayMode,
 ) {
     let mut streams = FuturesUnordered::new();
@@ -316,7 +397,11 @@ async fn receive_packets(
                 packet
             }
         };
-        if let Some((id, fragment)) = parse_packet(frame)
+        let parsed = match protocol {
+            Protocol::V4 => parse_v4_packet(frame),
+            Protocol::V5 => parse_v5_packet(frame),
+        };
+        if let Some((id, fragment)) = parsed
             && let Some(sender) = associations.lock().unwrap().receivers.get(&id)
         {
             let _ = sender.try_send(fragment);
@@ -326,13 +411,23 @@ async fn receive_packets(
 
 async fn read_packet_stream(mut stream: RecvStream) -> io::Result<Bytes> {
     let data = stream
-        .read_to_end(PACKET_HEADER + MAX_IP_ADDRESS + MAX_UDP_PAYLOAD)
+        .read_to_end(PACKET_HEADER_V5 + MAX_IP_ADDRESS + MAX_UDP_PAYLOAD)
         .await
         .map_err(io::Error::other)?;
     Ok(data.into())
 }
 
-fn encode_packet(
+fn encode_v4_packet(association: u16, address: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(PACKET_HEADER_V4 + address.len() + payload.len());
+    frame.extend_from_slice(&[VERSION_V4, PACKET]);
+    frame.extend_from_slice(&u32::from(association).to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(address);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn encode_v5_packet(
     association: u16,
     packet: u16,
     count: u8,
@@ -340,8 +435,8 @@ fn encode_packet(
     address: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(PACKET_HEADER + address.len() + payload.len());
-    frame.extend_from_slice(&[VERSION, PACKET]);
+    let mut frame = Vec::with_capacity(PACKET_HEADER_V5 + address.len() + payload.len());
+    frame.extend_from_slice(&[VERSION_V5, PACKET]);
     frame.extend_from_slice(&association.to_be_bytes());
     frame.extend_from_slice(&packet.to_be_bytes());
     frame.extend_from_slice(&[count, index]);
@@ -351,9 +446,33 @@ fn encode_packet(
     frame
 }
 
-fn parse_packet(frame: Bytes) -> Option<(u16, Fragment)> {
-    let header = frame.get(..PACKET_HEADER)?;
-    if header[..2] != [VERSION, PACKET] {
+fn parse_v4_packet(frame: Bytes) -> Option<(u16, Fragment)> {
+    let header = frame.get(..PACKET_HEADER_V4)?;
+    if header[..2] != [VERSION_V4, PACKET] {
+        return None;
+    }
+    let id = u16::try_from(u32::from_be_bytes(header[2..6].try_into().ok()?)).ok()?;
+    let size = usize::from(u16::from_be_bytes(header[6..8].try_into().ok()?));
+    let (source, address_len) = decode_packet_address(&frame[PACKET_HEADER_V4..]).ok()?;
+    let offset = PACKET_HEADER_V4 + address_len;
+    if frame.len() != offset + size {
+        return None;
+    }
+    Some((
+        id,
+        Fragment {
+            packet: 0,
+            index: 0,
+            count: 1,
+            source: Some(source),
+            payload: frame.slice(offset..),
+        },
+    ))
+}
+
+fn parse_v5_packet(frame: Bytes) -> Option<(u16, Fragment)> {
+    let header = frame.get(..PACKET_HEADER_V5)?;
+    if header[..2] != [VERSION_V5, PACKET] {
         return None;
     }
     let [
@@ -367,18 +486,18 @@ fn parse_packet(frame: Bytes) -> Option<(u16, Fragment)> {
         index,
         size_high,
         size_low,
-    ] = <[u8; PACKET_HEADER]>::try_from(header).ok()?;
+    ] = <[u8; PACKET_HEADER_V5]>::try_from(header).ok()?;
     let size = usize::from(u16::from_be_bytes([size_high, size_low]));
-    let (source, address_len) = if *frame.get(PACKET_HEADER)? == NO_ADDRESS {
+    let (source, address_len) = if *frame.get(PACKET_HEADER_V5)? == NO_ADDRESS {
         if index == 0 {
             return None;
         }
         (None, 1)
     } else {
-        let (address, length) = decode_packet_address(&frame[PACKET_HEADER..]).ok()?;
+        let (address, length) = decode_packet_address(&frame[PACKET_HEADER_V5..]).ok()?;
         (Some(address), length)
     };
-    let offset = PACKET_HEADER + address_len;
+    let offset = PACKET_HEADER_V5 + address_len;
     if frame.len() != offset + size {
         return None;
     }

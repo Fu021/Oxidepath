@@ -17,7 +17,7 @@ use crate::{
     tunnel::{
         Target, quic,
         statistics::make_id,
-        tuic::{Association, Client, RelayMode},
+        tuic::{Association, Auth, Client, RelayMode},
         uot,
         vless::parse_standard_uuid,
     },
@@ -33,6 +33,7 @@ pub(crate) struct TuicOptions {
     server: String,
     port: u16,
     ip: String,
+    token: String,
     uuid: String,
     password: String,
     sni: String,
@@ -50,6 +51,8 @@ pub(crate) struct TuicOptions {
     max_udp_relay_packet_size: usize,
     congestion_controller: String,
     heartbeat_interval: u64,
+    request_timeout: u64,
+    fast_open: bool,
     recv_window_conn: Option<Scalar>,
     recv_window: Option<Scalar>,
     disable_mtu_discovery: bool,
@@ -158,6 +161,20 @@ impl Tuic {
         } else {
             RelayMode::Native
         };
+        let auth = if options.token.is_empty() {
+            Auth::V5 {
+                uuid: parse_standard_uuid(&options.uuid).unwrap_or_default(),
+                password: options.password,
+            }
+        } else {
+            Auth::V4(*blake3::hash(options.token.as_bytes()).as_bytes())
+        };
+        let request_timeout = Duration::from_millis(if options.request_timeout == 0 {
+            8_000
+        } else {
+            options.request_timeout
+        });
+        let _ = options.fast_open;
         Ok(Self {
             name: options.name,
             id: make_id(),
@@ -174,10 +191,10 @@ impl Tuic {
             uot: options.udp_over_stream.then_some(version),
             client: Client::new(
                 config,
-                parse_standard_uuid(&options.uuid).unwrap_or_default(),
-                options.password,
+                auth,
                 mode,
                 options.max_udp_relay_packet_size,
+                request_timeout,
             ),
         })
     }

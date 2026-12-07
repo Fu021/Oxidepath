@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | AnyTLS 出站 | TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、v2 心跳响应、服务端下发填充方案、Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`、ECH 内联或 DNS HTTPS 记录、Chrome 和 Firefox 指纹与 ECH 的转发、ShadowTLS v1–v3 的 TCP 和 UDP 转发、ShadowTLS v2/v3 与 Chrome 和 Firefox 指纹组合、v3 的握手重试线缆和连接结果、控制器列表 | `android`、`360`、旧版 Chrome 变体、`randomized`、v3 握手重试的更多指纹和线缆细节、ECH 外层扩展排列和完整线缆差分、ECH 重试及更多握手和 DNS 边界、ResTLS、JLS、空闲会话到期和重载的更多边界 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、流和连接的初始接收窗口及自动增长上限、低窗口下的双流丢包恢复、`cwnd` 初始拥塞窗口、三档 `bbr-profile` 的配置与转发、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 各 BBR 档位的带宽采样、ACK 聚合与丢包恢复细节、极小 `cwnd` 下的初始发包细节、Realm、持续丢包和多流争用时的窗口调整、更多重连边界 |
-| TUIC v5 出站 | QUIC/TLS、`ip` 覆盖拨号地址、UUID 和密码认证、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | TUIC v4、0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
+| TUIC 出站 | TUIC v4（`token` 认证、`request-timeout`）与 v5（UUID 和密码认证），QUIC/TLS、`ip` 覆盖拨号地址、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | 0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，普通 TLS 浏览器指纹及其与 ECH 的组合，ECH 内联配置和 DNS HTTPS 记录，TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），控制器列表 | Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t` 检查配置，`-d` 和 `-f` 支持双短横线及等号写法，覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，空值恢复默认路径，支持相对文件及标准输入，`-config` 和 `CLASH_CONFIG_STRING` 读取标准 Base64 YAML 及优先级，`-ext-ctl` 和 `-secret` 覆盖启动时的控制器回环地址和认证密钥，无效 YAML、无效模式及未知规则目标 | 默认配置创建、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
@@ -37,7 +37,7 @@
 | gRPC 出站传输 | VLESS、VMess、Trojan 的连接复用，TCP 流与 UDP 会话共用连接，`max-connections`、`min-streams`、`max-streams`、服务端单连接流数上限、空闲 PING、断线后重建连接、GOAWAY 后保留既有流并为新流建连 | 流拒绝、异常 GOAWAY 和配置热重载的更多边界 |
 | 路由 | 按配置顺序执行 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`GEOIP`、`SRC-GEOIP`、`IP-ASN`、`SRC-IP-ASN`、`PROCESS-NAME`、`PROCESS-PATH` 及其通配和正则形式、`UID`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`IP-SUFFIX`、`SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`IN-NAME`、`IN-TYPE`、`IN-USER`、`RULE-SET` 和 `MATCH`，支持端口范围、`AND`、`OR`、`NOT` 和嵌套 `SUB-RULE`，以及 `DIRECT`、`REJECT`、`REJECT-DROP`、`PASS`、`PASS-RULE`、命名出站和已实现的代理组 | 更多规则类型和参数、正则语法边界、其他平台的进程查找、远程来源及 TIME_WAIT 套接字的进程回退、`REJECT-DROP` 满 60 秒后的关闭时机 |
 | 代理组 | `select` 组、嵌套和环路检查、静态及订阅成员、名称正则筛选和排序、`default-selected`、`disable-udp`、`include-all`、`exclude-type`、`empty-fallback`、`GLOBAL`、TCP/UDP 切换与会话保留，`fallback` 定期探测、故障切换与恢复，`url-test` 基础测速选择，`load-balance` 的 TCP/UDP 轮询、域名一致性哈希、会话黏性和 `hash-key: in-user` | 测速容差和切换缓存的更多时序、嵌套组及订阅成员的自动选路边界、失败触发的额外探测、固定选择失效边界、负载均衡的缓存淘汰和动态成员、公共后缀数据版本差异、更多正则与内置策略边界 |
-| 代理订阅 | 内联、本地文件和 HTTP(S) YAML。文件与 HTTP(S) 也可导入明文或 Base64 编码的 SOCKS、HTTP(S)、Shadowsocks（含 `obfs` 插件参数）、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v5 链接。下载可指定节点、代理组或走规则，支持备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；用量响应头、控制器输出及离线缓存；节点名称正则替换和前后缀、UDP、Shadowsocks UDP over TCP、节点 TLS 校验与 Hysteria2 带宽选项覆写；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 更多协议链接、TUIC v4 token 链接、Hysteria2 Realm 链接、Shadowsocks 其他链接插件及其他订阅格式、XHTTP 链接 Reality 与更多传输线缆差分、依赖其他订阅时的启动顺序、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、`override-expr` 与拨号选项覆写、缓存迁移、文件缺失及网络重试边界 |
+| 代理订阅 | 内联、本地文件和 HTTP(S) YAML。文件与 HTTP(S) 也可导入明文或 Base64 编码的 SOCKS、HTTP(S)、Shadowsocks（含 `obfs` 插件参数）、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v4/v5 链接。下载可指定节点、代理组或走规则，支持备用 `payload`、去重和名称筛选、ETag、缓存、文件监听、手动与定时刷新、选择器动态更新、连接链及无效更新保留；用量响应头、控制器输出及离线缓存；节点名称正则替换和前后缀、UDP、Shadowsocks UDP over TCP、节点 TLS 校验与 Hysteria2 带宽选项覆写；健康检查 URL、定时、懒检查、预期状态码及手动触发 | 更多协议链接、Hysteria2 Realm 链接、Shadowsocks 其他链接插件及其他订阅格式、XHTTP 链接 Reality 与更多传输线缆差分、依赖其他订阅时的启动顺序、多个健康检查 URL 的复杂并发及筛选、刷新后的健康检查时序、`override-expr` 与拨号选项覆写、缓存迁移、文件缺失及网络重试边界 |
 | 规则集 | 内联、本地文件和 HTTP(S)，下载可走规则或指定代理、直连使用配置内 DNS，域名和 CIDR、已实现的 `classical` 规则、YAML/文本/MRS v1、备用 `payload`、重启与重载时复用缓存、gzip、ETag、字节限制、手动与自动刷新、控制器列表 | ETag 持久化、HTTP 重试与重定向边界、MRS 转换、规则包、安全路径选项、更多 `classical` 规则、YAML 解析与文件监听边界 |
 | DNS | 本机 UDP/TCP 监听、默认或显式配置的 UDP/TCP/DoT/DoH/DoQ 上游、DoT 关闭复用、DoH HTTP/1.1、HTTP/2 和显式 HTTP/3 的 GET 及错误处理、TLS 证书校验与名称覆写、DNS 上游指定代理或按规则选路、普通 UDP DNS 经 AnyTLS、SOCKS5、Shadowsocks（含 UoT）、Trojan、VLESS、VMess、Snell、Hysteria2 和 TUIC 转发、DoQ 和 HTTP/3 DoH 的代理转发及连接复用、`respect-rules` 与 `#DIRECT` 覆写、`rcode://` 本地响应、`default-nameserver` 引导解析、`nameserver-policy` 精确域名、通配符、域名规则集和 GeoSite、代理节点与直连出站独立上游及策略、`fallback` 并发及延迟查询、域名、GeoSite、GeoIP 和 IPv4/IPv6 CIDR 过滤、上游响应截断后重试、A/AAAA/CNAME/NXDOMAIN、配置与系统 hosts 和别名、查询与引导解析的 TTL 缓存、路由和拨号解析、内存与 `profile.store-fake-ip` 持久化 IPv4/IPv6 fake-IP 分配、重启与网段切换恢复、名单和规则模式中的规则集与 GeoSite 过滤、根据 fake IP 和 `redir-host` 静态响应做 TCP 路由 | 经代理的引导上游、代理 DoT 和 HTTP/1.1、HTTP/2 DoH 连接复用、更多 QUIC 代理组合及断线恢复差分、网卡路由差分、DoH 的 `prefer-h3` 探测和 0-RTT、重定向及附加参数、mihomo 缓存迁移、更多 EDNS、缓存及反查行为 |
 | UDP 入站 | SOCKS5 UDP ASSOCIATE、直连与拒绝、IPv4/IPv6/域名目标、fake-IP 源地址还原、空载荷、拒绝错误报文、多个目标、客户端相互隔离、数据报独立于 TCP 认证及控制连接 | 超时边界、生命周期与高负载测试 |
@@ -71,7 +71,7 @@ XHTTP 链接的 `extra` 差分验证自定义填充、会话和序列位置、�
 
 VMess 订阅链接用例覆盖 Base64 JSON 和 Xray AEAD 格式、整份 Base64 订阅、旧式 `alterId`、密码套件、TLS、早期数据和 XUDP/packetaddr，以及 TCP、WebSocket、HTTP Upgrade 和 gRPC 的 TCP/UDP 载荷转发。
 
-TUIC v5 订阅链接用例覆盖认证信息编码、拥塞控制、SNI 与 `disable_sni`、native 和 QUIC 两种 UDP 中继模式，以及跨 IPv4/IPv6 目标的 TCP/UDP 转发。
+TUIC 订阅链接用例覆盖 v5（`UUID:密码`）与 v4（`token`）认证信息编码、拥塞控制、SNI 与 `disable_sni`、native 和 QUIC 两种 UDP 中继模式，以及跨 IPv4/IPv6 目标的 TCP/UDP 转发。
 
 在仅接受 `h2` 的回环测试中，Oxidepath 经指定代理下载了规则集。固定版的下载在 TLS 协商后以 EOF 结束。
 
@@ -216,6 +216,8 @@ TUIC v5 用例使用固定版服务端，分别验证 `native` 与 `quic`。`nat
 TUIC 窗口用例观察 QUIC 握手中默认及自定义的流和连接窗口，涵盖 `recv-window-conn`、`recv-window`、空值、零值以及字符串和小数写法，并使用自定义小窗口验证 `quic` 模式下的 TCP 和 UDP 转发。超出 QUIC 窗口范围的值会在 Oxidepath 加载配置时被拒绝。
 
 TUIC UDP over Stream 用例使用固定版服务端验证默认版本及显式 v1/v2、IPv6、空载荷、8 KiB 数据报、多个目标和客户端隔离，并比较版本配置及控制器标记。
+
+TUIC v4 用例连接固定版 `token` 认证服务端，验证配置选项、IPv4/IPv6 与域名并发 TCP、上游拒绝与错误 `token` 拒绝、`native` 与 `quic`（含 3 KiB 载荷）UDP 多目标及会话隔离、UDP over Stream v1/v2，以及 Base64 编码的 `tuic://token@...` 分享链接导入与转发。
 
 VMess 用例使用固定版服务端，验证 `cipher` 配置、老式认证、超过单帧长度的 TCP 载荷、数据帧填充和长度认证、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。传输选项用例验证明文 gRPC、WebSocket early data 和 HTTP Upgrade Fast Open。
 

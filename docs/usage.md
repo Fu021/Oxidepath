@@ -404,7 +404,7 @@ rules:
 
 上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 
-## 配置 TUIC v5 出站
+## 配置 TUIC 出站
 
 ```yaml
 proxies:
@@ -426,7 +426,7 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 `recv-window-conn` 设置每条 QUIC 流的接收窗口，`recv-window` 设置整个连接的接收窗口，单位均为字节。省略或设为 `0` 时，相应窗口从默认上限的十分之一开始并自动增长，流上限为 15 MiB，连接上限为 64 MiB。指定正值时，初始窗口和上限均使用该值。配置校验会拒绝负数与超出 QUIC 范围的整数。
 
-TUIC v4 的 `token`、0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
+设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
 ## 配置 VMess 出站
 
@@ -553,7 +553,7 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v5 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
+文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan、Hysteria2、VLESS、VMess 和 TUIC v4/v5 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
 
 Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 
@@ -561,7 +561,7 @@ VLESS 链接支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP、HTTP/2 和 XHT
 
 VMess 链接支持 Base64 JSON 格式和 Xray AEAD URI 格式；JSON 链接使用 `ps` 命名，支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP 和 HTTP/2 选项。Xray AEAD URI 使用与 VLESS 相同的基础传输参数。
 
-TUIC v5 链接的认证部分为 `UUID:密码`；查询参数支持 `congestion_control`、`alpn`、`sni`、`disable_sni` 和 `udp_relay_mode`。当前尚不支持 TUIC v4 的 token 链接。
+TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询参数支持 `congestion_control`、`alpn`、`sni`、`disable_sni` 和 `udp_relay_mode`。
 
 订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 

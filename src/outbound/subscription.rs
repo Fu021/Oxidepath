@@ -378,11 +378,17 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
 fn parse_tuic(url: &Url, body: &str, node: &mut Map<String, Value>) -> Option<()> {
     let authority = body.split(['/', '?', '#']).next()?;
     let (userinfo, _) = authority.rsplit_once('@')?;
-    let (uuid, password) = userinfo.split_once(':')?;
     let query = |name| query_value(url, name);
     node.insert("type".into(), "tuic".into());
-    node.insert("uuid".into(), unescape(uuid).into());
-    node.insert("password".into(), unescape(password).into());
+    match userinfo.split_once(':') {
+        Some((uuid, password)) => {
+            node.insert("uuid".into(), unescape(uuid).into());
+            node.insert("password".into(), unescape(password).into());
+        }
+        None => {
+            node.insert("token".into(), unescape(userinfo).into());
+        }
+    }
     node.insert("udp".into(), true.into());
     node.insert("disable-sni".into(), (query("disable_sni") == "1").into());
     for (parameter, option) in [

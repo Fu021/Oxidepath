@@ -81,6 +81,7 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from tuic_cases import exercise_tuic
 from tuic_uot_cases import exercise_tuic_uot
+from tuic_v4_cases import exercise_tuic_v4
 from proxy_provider_cases import (
     exercise_hysteria2_provider_links,
     exercise_proxy_provider_bandwidth, exercise_proxy_provider_cache, exercise_proxy_provider_https,
@@ -958,6 +959,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
     results.update(exercise_tuic_uot(
+        binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_tuic_v4(
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_quic_ech(
