@@ -105,6 +105,7 @@ impl Trojan {
             "ws" => Transport::Websocket(Box::new(websocket::Client::new(
                 server_name,
                 true,
+                false,
                 options.ws_opts,
             )?)),
             "grpc" => Transport::Grpc(Box::new(grpc::Client::new(

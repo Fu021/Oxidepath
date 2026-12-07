@@ -8,6 +8,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_e
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::disguise;
+
 const USERINFO_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -312,6 +314,7 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
                 "ws-opts".into(),
                 json!({
                     "path": query("path"),
+                    "headers": {"User-Agent": disguise::user_agent()},
                     "v2ray-http-upgrade": network == "httpupgrade",
                 }),
             );
@@ -471,7 +474,7 @@ fn parse_xray_transport(scheme: &str, url: &Url, node: &mut Map<String, Value>) 
             node.insert(
                 "ws-opts".into(),
                 json!({
-                    "headers": {"Host": host},
+                    "headers": {"Host": host, "User-Agent": disguise::user_agent()},
                     "path": path,
                     "max-early-data": limit,
                     "early-data-header-name": early_header,

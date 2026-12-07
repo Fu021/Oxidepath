@@ -2,7 +2,6 @@ use std::{collections::BTreeMap, io, net::Ipv6Addr};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::distr::{Alphanumeric, SampleString};
 use serde::Deserialize;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::{
@@ -14,7 +13,7 @@ use url::Url;
 
 use crate::tunnel::{http::read_header, websocket::Websocket};
 
-use super::tls::Stream;
+use super::{disguise, tls::Stream};
 
 const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
 
@@ -34,7 +33,7 @@ pub(super) struct Client {
     query: Option<String>,
     headers: HeaderMap,
     server: String,
-    tls: bool,
+    disguise: bool,
     raw_upgrade: bool,
     fast_open: bool,
     early_data: Option<EarlyData>,
@@ -48,7 +47,9 @@ struct EarlyData {
 pub(super) type Transport = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
 
 impl Client {
-    pub fn new(server: &str, tls: bool, options: Options) -> io::Result<Self> {
+    /// `disguise` reproduces mihomo's plain VLESS behavior: without a `Host` header, each
+    /// connection uses a random CDN host and, when unset, a random browser user agent.
+    pub fn new(server: &str, tls: bool, disguise: bool, options: Options) -> io::Result<Self> {
         let base = Url::parse("http://localhost/").expect("valid WebSocket path base");
         let mut url = base.join(&options.path).map_err(io::Error::other)?;
         let query_limit = url
@@ -100,7 +101,7 @@ impl Client {
                 .map(str::to_owned),
             headers,
             server: server.to_owned(),
-            tls,
+            disguise: disguise && !tls,
             raw_upgrade: options.v2ray_http_upgrade,
             fast_open: options.v2ray_http_upgrade && options.v2ray_http_upgrade_fast_open,
             early_data,
@@ -118,16 +119,17 @@ impl Client {
         let mut stream = BufReader::new(stream);
         let mut headers = self.headers.clone();
         if self.host_override().is_none() {
-            let host = if !self.tls {
-                let label = Alphanumeric
-                    .sample_string(&mut rand::rng(), 13)
-                    .to_ascii_lowercase();
-                format!(
-                    "{}---{}-{}.alicdn.com",
-                    &label[..3],
-                    &label[3..5],
-                    &label[5..]
-                )
+            let host = if self.disguise {
+                let empty_agent = headers
+                    .get("user-agent")
+                    .is_none_or(|value| value.is_empty());
+                if empty_agent {
+                    headers.insert(
+                        "user-agent",
+                        HeaderValue::from_static(disguise::user_agent()),
+                    );
+                }
+                disguise::host()
             } else if self.server.parse::<Ipv6Addr>().is_ok() {
                 format!("[{}]", self.server)
             } else {

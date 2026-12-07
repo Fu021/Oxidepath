@@ -128,6 +128,7 @@ impl Vmess {
             "ws" => Transport::Websocket(websocket::Client::new(
                 &options.server,
                 options.tls,
+                false,
                 options.ws_opts,
             )?),
             "grpc" => Transport::Grpc(grpc::Client::new(

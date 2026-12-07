@@ -126,6 +126,7 @@ from vless_xhttp_h3_cases import exercise_vless_xhttp_h3, exercise_xhttp_h3_down
 from vless_xhttp_reuse_cases import exercise_xhttp_reuse
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
+from websocket_header_cases import exercise_websocket_headers
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1030,6 +1031,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_proxy_provider_subscription_info(binary, running_service))
     results.update(exercise_provider_routes(binary, running_service, check_config))
     results.update(exercise_provider_user_agent(binary, running_service))
+    results.update(exercise_websocket_headers(binary, running_service))
     return results
 
 

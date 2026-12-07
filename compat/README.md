@@ -59,7 +59,9 @@ IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` �
 
 代理订阅和规则集的 User-Agent 差分覆盖 `global-ua` 的默认值、自定义值、空值、配置重载和逐订阅请求头覆盖，并在回环源站核对真实请求。
 
-Trojan 订阅链接用例从明文和 Base64 文件加载节点，验证百分号编码的密码和名称、控制器列表，以及 TCP、WebSocket、HTTP Upgrade 和 gRPC 各自的 TCP 与 UDP 转发。WebSocket 握手中的 User-Agent 差异尚未对齐。
+Trojan 订阅链接用例从明文和 Base64 文件加载节点，验证百分号编码的密码和名称、控制器列表，以及 TCP、WebSocket、HTTP Upgrade 和 gRPC 各自的 TCP 与 UDP 转发。
+
+WebSocket 握手请求头差分覆盖 VLESS、VMess 和 Trojan 的直连配置与分享链接：VLESS 明文 WebSocket 和 HTTP Upgrade 未设 `Host` 时逐连接生成随机 CDN `Host`，并在未设或为空时填充随机浏览器 `User-Agent`；Trojan、VLESS 和 URL 形式 VMess 分享链接在导入时固定写入随机浏览器 `User-Agent`，Base64 JSON 形式 VMess 分享链接与其余默认场景发送 `Go-http-client/1.1`。
 
 Hysteria2 订阅链接用例覆盖明文与 Base64、认证字段的百分号编码、IPv6 地址、省略端口时的节点加载、IPv4 端口范围与列表、Salamander、证书指纹匹配与拒绝，以及 TCP 和 UDP 转发。
 

@@ -142,6 +142,7 @@ impl Vless {
             "ws" => Transport::WebSocket(websocket::Client::new(
                 &options.server,
                 options.tls,
+                true,
                 options.ws_opts,
             )?),
             "grpc" => Transport::Grpc(grpc::Client::new(
