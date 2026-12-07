@@ -225,7 +225,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手。
+Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。配置 `ws-path` 后可接收 WebSocket（含 `Sec-WebSocket-Protocol` early data）和 HTTP Upgrade；配置 `grpc-service-name` 后可接收 gRPC，两者也可在同一监听端口共用。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手或明文传输。
 
 ## 配置 SOCKS5 出站
 

@@ -1,17 +1,21 @@
 use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc};
 
+use axum::body::Bytes;
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split},
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional, split,
+    },
     net::TcpStream,
     sync::mpsc,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+use tokio_util::either::Either;
 
 use crate::{
     outbound::{UDP_FRAME_LIMIT, encode_socks_address, trojan_password_key},
     runtime::Snapshot,
-    tunnel::{Target, statistics::Manager},
+    tunnel::{Target, grpc, statistics::Manager},
 };
 
 use super::{
@@ -19,11 +23,14 @@ use super::{
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
     tls,
+    websocket::{self, Replay},
 };
 
 pub(super) struct Server {
-    users: HashMap<[u8; 56], String>,
+    users: Arc<HashMap<[u8; 56], String>>,
     tls: Option<TlsAcceptor>,
+    websocket_path: String,
+    grpc_path: Option<Arc<str>>,
 }
 
 impl Server {
@@ -32,8 +39,22 @@ impl Server {
         directory: &Path,
         options: tls::Options<'_>,
         allow_insecure: bool,
+        websocket_path: String,
+        grpc_service: String,
     ) -> io::Result<Self> {
-        let tls = options.acceptor(directory, Vec::new())?;
+        if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
+            return Err(invalid("Trojan ws-path must start with a slash"));
+        }
+        let mut alpn = Vec::new();
+        if !websocket_path.is_empty() {
+            alpn.push(b"http/1.1".to_vec());
+        }
+        let grpc_path =
+            (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
+        if grpc_path.is_some() {
+            alpn.insert(0, b"h2".to_vec());
+        }
+        let tls = options.acceptor(directory, alpn)?;
         if tls.is_none() && !allow_insecure {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -44,25 +65,107 @@ impl Server {
             .into_iter()
             .map(|(user, password)| (trojan_password_key(&password), user))
             .collect();
-        Ok(Self { users, tls })
+        Ok(Self {
+            users: Arc::new(users),
+            tls,
+            websocket_path,
+            grpc_path,
+        })
     }
 
     pub async fn serve(
         &self,
         stream: TcpStream,
         peer: &Peer,
-        snapshot: &Snapshot,
+        snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        if let Some(tls) = &self.tls {
-            let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
-            self.forward(stream, peer, snapshot, manager).await
-        } else {
-            self.forward(stream, peer, snapshot, manager).await
+        if self.websocket_path.is_empty() && self.grpc_path.is_none() {
+            return if let Some(tls) = &self.tls {
+                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                self.forward_raw(stream, peer, snapshot, manager).await
+            } else {
+                self.forward_raw(stream, peer, snapshot, manager).await
+            };
         }
+        let mut stream = match &self.tls {
+            Some(tls) => Either::Right(Box::new(
+                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
+            )),
+            None => Either::Left(stream),
+        };
+        let mut prefix = Bytes::new();
+        if let Some(path) = &self.grpc_path {
+            if self.websocket_path.is_empty() {
+                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
+            }
+            let mut first = [0; 4];
+            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
+            prefix = Bytes::copy_from_slice(&first);
+            if &first == b"PRI " {
+                return self
+                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
+                    .await;
+            }
+        }
+        let (transport, early_data) = timeout(
+            HANDSHAKE_TIMEOUT,
+            websocket::accept(
+                BufReader::new(Replay { prefix, stream }),
+                &self.websocket_path,
+            ),
+        )
+        .await??;
+        forward_transport(
+            Replay {
+                prefix: early_data,
+                stream: transport,
+            },
+            &self.users,
+            peer,
+            snapshot,
+            manager,
+        )
+        .await
     }
 
-    async fn forward(
+    async fn serve_grpc(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        path: &Arc<str>,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let mut connection = timeout(HANDSHAKE_TIMEOUT, h2::server::handshake(stream))
+            .await?
+            .map_err(io::Error::other)?;
+        while let Some(accepted) = connection.accept().await {
+            let (request, response) = accepted.map_err(io::Error::other)?;
+            let path = Arc::clone(path);
+            let peer = peer.clone();
+            let manager = Arc::clone(manager);
+            let users = Arc::clone(&self.users);
+            let snapshot = Arc::clone(snapshot);
+            tokio::spawn(async move {
+                let result = async {
+                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                        return Ok(());
+                    };
+                    forward_transport(stream, &users, &peer, &snapshot, &manager).await
+                }
+                .await;
+                if let Err(error) = result
+                    && snapshot.config.log_level() == crate::config::LogLevel::Debug
+                {
+                    eprintln!("oxidepath: Trojan gRPC stream {error}");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn forward_raw(
         &self,
         stream: impl RelayStream,
         peer: &Peer,
@@ -70,52 +173,92 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let mut client = BufReader::new(stream);
-        let (user, command, target) = timeout(HANDSHAKE_TIMEOUT, async {
-            let mut key = [0; 56];
-            client.read_exact(&mut key).await?;
-            let user = self.users.get(&key).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, "unknown Trojan user")
-            })?;
-            client.read_u16().await?;
-            let command = client.read_u8().await?;
-            if !matches!(command, 1 | 3) {
-                return Err(invalid("unsupported Trojan command"));
-            }
-            let address_type = client.read_u8().await?;
-            let target = read_socks_target(&mut client, address_type).await?;
-            client.read_u16().await?;
-            Ok((user, command, target))
-        })
-        .await??;
+        let (user, command, target) = read_request(&mut client, &self.users).await?;
         if command == 1 {
             let origin = peer.open(target, snapshot, manager, "Trojan", user).await?;
             return relay(client, origin, &[]).await;
         }
-        let (mut reader, writer) = split(client);
-        let (sender, receiver) = mpsc::channel(16);
-        let receive = async {
-            loop {
-                let address_type = reader.read_u8().await?;
-                if !matches!(address_type, 1 | 4) {
-                    return Err(invalid("invalid Trojan UDP address"));
-                }
-                let target = read_socks_target(&mut reader, address_type).await?;
-                let length = usize::from(reader.read_u16().await?);
-                if length > UDP_FRAME_LIMIT {
-                    return Err(invalid("Trojan UDP packet too large"));
-                }
-                reader.read_u16().await?;
-                let mut payload = vec![0; length];
-                reader.read_exact(&mut payload).await?;
-                if sender.send(Packet { target, payload }).await.is_err() {
-                    return Ok(());
-                }
-            }
-        };
+        relay_udp(client, peer, snapshot, manager, user).await
+    }
+}
+
+async fn forward_transport(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    users: &HashMap<[u8; 56], String>,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+) -> io::Result<()> {
+    let mut client = BufReader::new(stream);
+    let (user, command, target) = read_request(&mut client, users).await?;
+    if command == 1 {
+        let mut origin = peer.open(target, snapshot, manager, "Trojan", user).await?;
+        let mut cancelled = origin.guard.cancelled.clone();
         tokio::select! {
-            result = receive => result,
-            _ = run_session(receiver, Reply(writer), snapshot, peer, manager, ("Trojan", user)) => Ok(()),
+            result = copy_bidirectional(&mut client, &mut origin) => {
+                result?;
+            }
+            _ = cancelled.changed() => {}
         }
+        return Ok(());
+    }
+    relay_udp(client, peer, snapshot, manager, user).await
+}
+
+async fn read_request<'a>(
+    client: &mut BufReader<impl AsyncRead + Unpin>,
+    users: &'a HashMap<[u8; 56], String>,
+) -> io::Result<(&'a str, u8, Target)> {
+    timeout(HANDSHAKE_TIMEOUT, async {
+        let mut key = [0; 56];
+        client.read_exact(&mut key).await?;
+        let user = users.get(&key).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "unknown Trojan user")
+        })?;
+        client.read_u16().await?;
+        let command = client.read_u8().await?;
+        if !matches!(command, 1 | 3) {
+            return Err(invalid("unsupported Trojan command"));
+        }
+        let address_type = client.read_u8().await?;
+        let target = read_socks_target(client, address_type).await?;
+        client.read_u16().await?;
+        Ok((user.as_str(), command, target))
+    })
+    .await?
+}
+
+async fn relay_udp(
+    client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+    user: &str,
+) -> io::Result<()> {
+    let (mut reader, writer) = split(client);
+    let (sender, receiver) = mpsc::channel(16);
+    let receive = async {
+        loop {
+            let address_type = reader.read_u8().await?;
+            if !matches!(address_type, 1 | 4) {
+                return Err(invalid("invalid Trojan UDP address"));
+            }
+            let target = read_socks_target(&mut reader, address_type).await?;
+            let length = usize::from(reader.read_u16().await?);
+            if length > UDP_FRAME_LIMIT {
+                return Err(invalid("Trojan UDP packet too large"));
+            }
+            reader.read_u16().await?;
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).await?;
+            if sender.send(Packet { target, payload }).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    tokio::select! {
+        result = receive => result,
+        _ = run_session(receiver, Reply(writer), snapshot, peer, manager, ("Trojan", user)) => Ok(()),
     }
 }
 

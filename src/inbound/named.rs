@@ -170,9 +170,6 @@ impl NamedListener {
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Vless(server)), None)
         } else if protocol == Protocol::Trojan {
-            if raw.ws_path.is_some_and(|path| !path.is_empty()) {
-                return Err("Trojan ws-path is not yet supported".into());
-            }
             let users = raw
                 .users
                 .unwrap_or_default()
@@ -189,6 +186,8 @@ impl NamedListener {
                 directory,
                 tls_options,
                 raw.allow_insecure.unwrap_or_default(),
+                raw.ws_path.unwrap_or_default(),
+                raw.grpc_service_name.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Trojan(server)), None)
@@ -198,7 +197,8 @@ impl NamedListener {
                 || raw.grpc_service_name.is_some()
             {
                 return Err(
-                    "allow-insecure, ws-path and grpc-service-name require a VLESS listener".into(),
+                    "allow-insecure, ws-path and grpc-service-name require a Trojan or VLESS listener"
+                        .into(),
                 );
             }
             let users = raw
