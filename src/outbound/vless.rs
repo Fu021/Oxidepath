@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    V2rayTransport, grpc, reality,
+    V2rayTransport, grpc, reality, shadowtls,
     tls::{self, Stream},
     v2ray_h2, v2ray_http, websocket, xhttp,
 };
@@ -52,6 +52,7 @@ pub(crate) struct VlessOptions {
     alpn: Option<Vec<String>>,
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
+    shadow_tls_opts: shadowtls::ConfigOptions,
     network: String,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
@@ -181,6 +182,24 @@ impl Vless {
             options.tls,
             &options.network,
         )?;
+        let alpn_slice = alpn
+            .as_ref()
+            .map(|values| values.as_slice())
+            .or(options.alpn.as_deref());
+        let shadow_tls = options.shadow_tls_opts.client(
+            server_name,
+            directory,
+            tls::Options {
+                skip_cert_verify: options.skip_cert_verify,
+                name_cert_verify: &options.name_cert_verify,
+                fingerprint: &options.fingerprint,
+                certificate: &options.certificate,
+                private_key: &options.private_key,
+                alpn: alpn_slice,
+            },
+            &options.client_fingerprint,
+            options.tls,
+        )?;
         let tls = options
             .tls
             .then(|| {
@@ -193,15 +212,13 @@ impl Vless {
                         fingerprint: &options.fingerprint,
                         certificate: &options.certificate,
                         private_key: &options.private_key,
-                        alpn: alpn
-                            .as_ref()
-                            .map(|values| values.as_slice())
-                            .or(options.alpn.as_deref()),
+                        alpn: alpn_slice,
                     },
                     &options.client_fingerprint,
                     matches!(transport, Transport::WebSocket(_)),
                     ech,
                     reality,
+                    shadow_tls,
                 )
             })
             .transpose()?
@@ -507,6 +524,24 @@ impl VlessOptions {
                 ech,
             )?))
         } else {
+            let shadow_tls = settings
+                .shadow_tls_opts
+                .as_ref()
+                .unwrap_or(&self.shadow_tls_opts)
+                .client(
+                    servername,
+                    directory,
+                    tls::Options {
+                        skip_cert_verify: tls_options.skip_cert_verify,
+                        name_cert_verify: tls_options.name_cert_verify,
+                        fingerprint: tls_options.fingerprint,
+                        certificate: tls_options.certificate,
+                        private_key: tls_options.private_key,
+                        alpn: tls_options.alpn,
+                    },
+                    fingerprint,
+                    use_tls,
+                )?;
             let tls = use_tls
                 .then(|| {
                     tls::TransportClient::new(
@@ -517,6 +552,7 @@ impl VlessOptions {
                         false,
                         ech,
                         reality,
+                        shadow_tls,
                     )
                 })
                 .transpose()?;
@@ -552,7 +588,7 @@ impl UnpaddedStream {
         let Either::Left(Either::Left(Stream::Right(secured))) = &mut self.stream else {
             return None;
         };
-        let Either::Right(reality) = secured.as_mut() else {
+        let Either::Left(Either::Right(reality)) = secured.as_mut() else {
             return None;
         };
         Some((reality, &mut self.response))

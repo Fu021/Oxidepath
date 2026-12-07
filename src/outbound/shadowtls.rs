@@ -1,6 +1,7 @@
 use std::{io, path::Path};
 
 use aws_lc_rs::hmac;
+use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
 use tokio_util::either::Either;
@@ -11,6 +12,52 @@ use super::{tls, tls_fingerprint};
 
 pub(crate) type Stream =
     Either<TcpStream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ConfigOptions {
+    pub version: i32,
+    pub password: String,
+}
+
+impl ConfigOptions {
+    pub(super) fn client(
+        &self,
+        server: &str,
+        directory: &Path,
+        tls: tls::Options<'_>,
+        client_fingerprint: &str,
+        tls_enabled: bool,
+    ) -> io::Result<Option<Client>> {
+        let version = match self.version {
+            0 if !self.password.is_empty() => 2,
+            0 => return Ok(None),
+            supported @ 1..=3 => supported,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported ShadowTLS version",
+                ));
+            }
+        };
+        if !tls_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ShadowTLS requires TLS",
+            ));
+        }
+        Ok(Some(Client::new(
+            Options {
+                version,
+                password: &self.password,
+                server,
+                client_fingerprint,
+                tls,
+            },
+            directory,
+        )?))
+    }
+}
 
 pub(super) struct Options<'a> {
     pub version: i32,

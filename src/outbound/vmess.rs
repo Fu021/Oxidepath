@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    V2rayTransport, grpc, reality,
+    V2rayTransport, grpc, reality, shadowtls,
     tls::{self, Stream},
     v2ray_h2, v2ray_http, websocket,
 };
@@ -48,6 +48,7 @@ pub(crate) struct VmessOptions {
     alpn: Option<Vec<String>>,
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
+    shadow_tls_opts: shadowtls::ConfigOptions,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
@@ -161,6 +162,24 @@ impl Vmess {
             options.tls,
             &options.network,
         )?;
+        let alpn_slice = alpn
+            .as_ref()
+            .map(|values| values.as_slice())
+            .or(options.alpn.as_deref());
+        let shadow_tls = options.shadow_tls_opts.client(
+            server_name,
+            directory,
+            tls::Options {
+                skip_cert_verify: options.skip_cert_verify,
+                name_cert_verify: &options.name_cert_verify,
+                fingerprint: &options.fingerprint,
+                certificate: &options.certificate,
+                private_key: &options.private_key,
+                alpn: alpn_slice,
+            },
+            &options.client_fingerprint,
+            options.tls,
+        )?;
         let tls = options
             .tls
             .then(|| {
@@ -173,15 +192,13 @@ impl Vmess {
                         fingerprint: &options.fingerprint,
                         certificate: &options.certificate,
                         private_key: &options.private_key,
-                        alpn: alpn
-                            .as_ref()
-                            .map(|values| values.as_slice())
-                            .or(options.alpn.as_deref()),
+                        alpn: alpn_slice,
                     },
                     &options.client_fingerprint,
                     matches!(transport, Transport::Websocket(_)),
                     ech,
                     reality,
+                    shadow_tls,
                 )
             })
             .transpose()?;

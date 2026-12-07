@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    encode_socks_address, grpc, reality,
+    encode_socks_address, grpc, reality, shadowtls,
     tls::{self, Stream},
     websocket,
 };
@@ -58,6 +58,7 @@ pub(crate) struct TrojanOptions {
     grpc_opts: grpc::Options,
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
+    shadow_tls_opts: shadowtls::ConfigOptions,
     udp: bool,
 }
 
@@ -134,6 +135,20 @@ impl Trojan {
             private_key: &options.private_key,
             alpn: Some(alpn),
         };
+        let shadow_tls = options.shadow_tls_opts.client(
+            server_name,
+            directory,
+            tls::Options {
+                skip_cert_verify: options.skip_cert_verify,
+                name_cert_verify: &options.name_cert_verify,
+                fingerprint: &options.fingerprint,
+                certificate: &options.certificate,
+                private_key: &options.private_key,
+                alpn: Some(alpn),
+            },
+            &options.client_fingerprint,
+            true,
+        )?;
         let tls = tls::TransportClient::new(
             server_name,
             directory,
@@ -147,6 +162,7 @@ impl Trojan {
                 true,
                 &options.network,
             )?,
+            shadow_tls,
         )?;
         Ok(Self {
             id: make_id(),
