@@ -26,6 +26,7 @@ use crate::{
 pub(crate) mod access;
 mod http;
 pub(crate) mod named;
+pub(crate) mod shadowsocks;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
 mod tls;
@@ -52,6 +53,7 @@ pub enum Protocol {
     HttpConnect,
     Socks5,
     Mixed,
+    Shadowsocks,
     Trojan,
     Vless,
     Redir,
@@ -62,7 +64,10 @@ pub enum Protocol {
 
 impl Protocol {
     pub fn supports_udp(self) -> bool {
-        matches!(self, Self::Socks5 | Self::Mixed | Self::Tproxy)
+        matches!(
+            self,
+            Self::Socks5 | Self::Mixed | Self::Shadowsocks | Self::Tproxy
+        )
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -70,6 +75,7 @@ impl Protocol {
             Self::HttpConnect => "DEFAULT-HTTP",
             Self::Socks5 => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
+            Self::Shadowsocks => "DEFAULT-SHADOWSOCKS",
             Self::Trojan => "DEFAULT-TROJAN",
             Self::Vless => "DEFAULT-VLESS",
             Self::Redir => "DEFAULT-REDIR",
@@ -82,6 +88,7 @@ impl Protocol {
     fn route_name(self, network: Network) -> &'static str {
         match network {
             Network::Tcp => self.inbound_name(),
+            Network::Udp if self == Self::Shadowsocks => self.inbound_name(),
             Network::Udp if self == Self::Tproxy => self.inbound_name(),
             #[cfg(target_os = "linux")]
             Network::Udp if self == Self::Tun => self.inbound_name(),

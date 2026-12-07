@@ -233,6 +233,9 @@ async fn handle(
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
             return match server {
+                Server::Shadowsocks(server) => {
+                    server.serve(stream, &peer, &snapshot, &manager).await
+                }
                 Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
             };

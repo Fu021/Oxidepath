@@ -20,7 +20,7 @@ use crate::{
     controller,
     dns::{self, Resolver},
     inbound::{
-        Binding, Protocol, socks5_udp, tcp, transparent,
+        Binding, Protocol, shadowsocks as shadowsocks_inbound, socks5_udp, tcp, transparent,
         tunnel::{self, Bound, Tunnel},
     },
     outbound::SelectError,
@@ -622,7 +622,12 @@ impl Runtime {
             let failures = self.failures.clone();
             let binding = key.clone();
             tokio::spawn(async move {
-                if let Err(error) = socks5_udp::listen(udp, binding, runtime, manager, stop).await {
+                let result = if binding.protocol == Protocol::Shadowsocks {
+                    shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
+                } else {
+                    socks5_udp::listen(udp, binding, runtime, manager, stop).await
+                };
+                if let Err(error) = result {
                     let _ = failures.send(error);
                 }
             })

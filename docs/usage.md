@@ -227,6 +227,26 @@ rules:
 
 Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。配置 `ws-path` 后可接收 WebSocket（含 `Sec-WebSocket-Protocol` early data）和 HTTP Upgrade；配置 `grpc-service-name` 后可接收 gRPC，两者也可在同一监听端口共用。启用 `ss-option: { enabled: true, method, password }` 后会在 Trojan 协议外再叠加一层 Shadowsocks AEAD 流加密（`method` 缺省为 `AES-128-GCM`，支持 `AES-128/192/256-GCM`、`CHACHA20-IETF-POLY1305` 及对应 `AEAD_*` 别名），此时也可省略服务端 TLS 证书。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手或明文传输。
 
+## 配置 Shadowsocks 入站
+
+```yaml
+listeners:
+  - name: ss-server
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 10819
+    cipher: 2022-blake3-aes-128-gcm
+    password: <16字节Base64主密钥>
+    udp: true
+    users:
+      alice: <16字节Base64用户密钥>
+rules:
+  - IN-USER,alice,DIRECT
+  - MATCH,REJECT
+```
+
+Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。AEAD-2022 AES-GCM 可配置 `users` 映射识别用户（客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
+
 ## 配置 SOCKS5 出站
 
 ```yaml

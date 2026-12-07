@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    tls, trojan,
+    shadowsocks, tls, trojan,
     tunnel::{self, Tunnel},
     vless,
 };
@@ -22,6 +22,7 @@ enum Kind {
     Http,
     Socks,
     Mixed,
+    Shadowsocks,
     Trojan,
     Vless,
     Tunnel,
@@ -53,6 +54,13 @@ enum User {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Users {
+    List(Vec<User>),
+    Map(BTreeMap<String, String>),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct RawListener {
     #[serde(default)]
@@ -62,7 +70,10 @@ pub(crate) struct RawListener {
     listen: Option<String>,
     port: Option<Ports>,
     udp: Option<bool>,
-    users: Option<Vec<User>>,
+    users: Option<Users>,
+    cipher: Option<String>,
+    password: Option<String>,
+    simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     certificate: Option<String>,
     private_key: Option<String>,
@@ -80,6 +91,7 @@ pub(crate) struct RawListener {
 }
 
 pub(super) enum Server {
+    Shadowsocks(shadowsocks::Server),
     Trojan(trojan::Server),
     Vless(vless::Server),
 }
@@ -130,6 +142,7 @@ impl NamedListener {
             Kind::Http => Protocol::HttpConnect,
             Kind::Socks => Protocol::Socks5,
             Kind::Mixed => Protocol::Mixed,
+            Kind::Shadowsocks => Protocol::Shadowsocks,
             Kind::Trojan => Protocol::Trojan,
             Kind::Vless => Protocol::Vless,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
@@ -142,16 +155,53 @@ impl NamedListener {
         if raw.ss_option.is_some() && protocol != Protocol::Trojan {
             return Err("ss-option requires a Trojan listener".into());
         }
+        if (raw.cipher.is_some() || raw.password.is_some() || raw.simple_obfs.is_some())
+            && protocol != Protocol::Shadowsocks
+        {
+            return Err("cipher, password and simple-obfs require a Shadowsocks listener".into());
+        }
         let tls_options = tls::Options {
             certificate: raw.certificate.as_deref().unwrap_or_default(),
             private_key: raw.private_key.as_deref().unwrap_or_default(),
             client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
         };
-        let (users, server, tls) = if protocol == Protocol::Vless {
-            let users = raw
-                .users
-                .unwrap_or_default()
+        let (users, server, tls) = if protocol == Protocol::Shadowsocks {
+            if raw.allow_insecure.is_some()
+                || raw.ws_path.is_some()
+                || raw.grpc_service_name.is_some()
+                || raw.certificate.is_some()
+                || raw.private_key.is_some()
+            {
+                return Err(
+                    "TLS, ws-path and grpc-service-name are not supported on Shadowsocks listeners"
+                        .into(),
+                );
+            }
+            let ss_users = match raw.users {
+                Some(Users::Map(map)) => Some(map),
+                Some(Users::List(_)) => {
+                    return Err(
+                        "Shadowsocks listener users must be a username-to-password mapping".into(),
+                    );
+                }
+                None => None,
+            };
+            let server = shadowsocks::Server::new(
+                raw.cipher.as_deref().unwrap_or_default(),
+                raw.password.as_deref().unwrap_or_default(),
+                ss_users,
+                raw.simple_obfs,
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::Vless {
+            let raw_users = match raw.users {
+                Some(Users::List(list)) => list,
+                Some(Users::Map(_)) => return Err("VLESS listener users must be a list".into()),
+                None => Vec::new(),
+            };
+            let users = raw_users
                 .into_iter()
                 .map(|user| match user {
                     User::Vless {
@@ -174,9 +224,12 @@ impl NamedListener {
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Vless(server)), None)
         } else if protocol == Protocol::Trojan {
-            let users = raw
-                .users
-                .unwrap_or_default()
+            let raw_users = match raw.users {
+                Some(Users::List(list)) => list,
+                Some(Users::Map(_)) => return Err("Trojan listener users must be a list".into()),
+                None => Vec::new(),
+            };
+            let users = raw_users
                 .into_iter()
                 .map(|user| match user {
                     User::Password { username, password } => {
@@ -213,9 +266,8 @@ impl NamedListener {
                         .into(),
                 );
             }
-            let users = raw
-                .users
-                .map(|users| {
+            let users = match raw.users {
+                Some(Users::List(users)) => Some(
                     users
                         .into_iter()
                         .map(|user| match user {
@@ -227,15 +279,20 @@ impl NamedListener {
                                 Err("HTTP and SOCKS listener users require a password")
                             }
                         })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()?
-                .map(Credentials::from_pairs);
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                Some(Users::Map(_)) => {
+                    return Err("HTTP and SOCKS listener users must be a list".into());
+                }
+                None => None,
+            }
+            .map(Credentials::from_pairs);
             let tls = tls_options
                 .acceptor(directory, Vec::new())
                 .map_err(|error| error.to_string())?;
             (users, None, tls)
         };
+        let default_udp = protocol != Protocol::Shadowsocks;
         Ok(Self {
             name: raw.name.into(),
             users,
@@ -248,7 +305,7 @@ impl NamedListener {
                 .map(|port| SocketAddr::new(address, port))
                 .collect(),
             protocol,
-            udp: protocol.supports_udp() && raw.udp.unwrap_or(true),
+            udp: protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
         })
     }
