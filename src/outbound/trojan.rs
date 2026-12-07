@@ -138,6 +138,8 @@ impl Trojan {
             server_name,
             directory,
             tls_options,
+            &options.client_fingerprint,
+            matches!(transport, Transport::Websocket(_)),
             options.ech_opts.parse(server_name)?,
             options.reality_opts.client(
                 server_name,

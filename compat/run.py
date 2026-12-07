@@ -73,6 +73,7 @@ from policy_cases import exercise_pass_policies, exercise_rematch
 from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
+from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
 from trojan_cases import exercise_trojan
 from trojan_ech_cases import exercise_trojan_ech
 from trojan_transport_cases import exercise_trojan_transports
@@ -917,6 +918,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_trojan_ech(
         binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_outbound_tls_fingerprints(
+        binary, reference, running_service, socks_address,
     ))
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transport_inbound(binary, reference, running_service, socks_address))

@@ -198,6 +198,8 @@ impl Vless {
                             .map(|values| values.as_slice())
                             .or(options.alpn.as_deref()),
                     },
+                    &options.client_fingerprint,
+                    matches!(transport, Transport::WebSocket(_)),
                     ech,
                     reality,
                 )
@@ -473,15 +475,11 @@ impl VlessOptions {
             .unwrap_or(&self.ech_opts)
             .parse(servername)?;
         let reality_options = settings.reality_opts.as_ref().unwrap_or(&self.reality_opts);
-        let reality = reality_options.client(
-            servername,
-            settings
-                .client_fingerprint
-                .as_deref()
-                .unwrap_or(&self.client_fingerprint),
-            use_tls,
-            "xhttp",
-        )?;
+        let fingerprint = settings
+            .client_fingerprint
+            .as_deref()
+            .unwrap_or(&self.client_fingerprint);
+        let reality = reality_options.client(servername, fingerprint, use_tls, "xhttp")?;
         let protocol = xhttp::protocol(settings.alpn.as_deref().or(self.alpn.as_deref()));
         let alpn = [protocol.to_owned()];
         let tls_options = tls::Options {
@@ -511,7 +509,15 @@ impl VlessOptions {
         } else {
             let tls = use_tls
                 .then(|| {
-                    tls::TransportClient::new(servername, directory, tls_options, ech, reality)
+                    tls::TransportClient::new(
+                        servername,
+                        directory,
+                        tls_options,
+                        fingerprint,
+                        false,
+                        ech,
+                        reality,
+                    )
                 })
                 .transpose()?;
             xhttp::DownloadTransport::Tcp { target, tls }

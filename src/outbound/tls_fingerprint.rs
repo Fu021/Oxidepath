@@ -24,7 +24,10 @@ use rustls_shaped::{
     compress::{BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR},
     pki_types::ServerName,
 };
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 
 use crate::{
     config::Config,
@@ -499,6 +502,7 @@ enum Transport {
         settings: shaped_tls::ClientSettings,
         profile: Profile,
         source: tls::EchSource,
+        http1_only: bool,
     },
 }
 
@@ -509,6 +513,7 @@ impl Client {
         options: tls::Options<'_>,
         profile: Profile,
         ech: Option<tls::EchSource>,
+        http1_only: bool,
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -518,8 +523,9 @@ impl Client {
                 settings,
                 profile,
                 source,
+                http1_only,
             },
-            None => Transport::Tls(Self::config(&settings, profile, None)?),
+            None => Transport::Tls(Self::config(&settings, profile, None, http1_only)?),
         };
         Ok(Self { transport, name })
     }
@@ -528,10 +534,14 @@ impl Client {
         settings: &shaped_tls::ClientSettings,
         profile: Profile,
         ech: Option<&[u8]>,
+        http1_only: bool,
     ) -> io::Result<Arc<ClientConfig>> {
         let mut config = settings.config(ech)?;
         let mode = if ech.is_some() { Mode::Ech } else { Mode::Tls };
         configure(&mut config, profile, mode);
+        if http1_only {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
         Ok(Arc::new(config))
     }
 
@@ -541,12 +551,25 @@ impl Client {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<shaped_tls::Stream> {
+        self.connect_stream(socket, config, resolver).await
+    }
+
+    pub(super) async fn connect_stream<Io>(
+        &self,
+        socket: Io,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<shaped_tls::Stream<Io>>
+    where
+        Io: AsyncRead + AsyncWrite + Unpin,
+    {
         let tls = match &self.transport {
             Transport::Tls(config) => Arc::clone(config),
             Transport::Ech {
                 settings,
                 profile,
                 source,
+                http1_only,
             } => {
                 let bytes = source.config_bytes(config, resolver).await?;
                 if !profile.definition().order.contains(&ECH) {
@@ -555,7 +578,7 @@ impl Client {
                         "TLS client fingerprint cannot negotiate ECH",
                     ));
                 }
-                Self::config(settings, *profile, Some(&bytes))?
+                Self::config(settings, *profile, Some(&bytes), *http1_only)?
             }
         };
         shaped_tls::Stream::connect(socket, tls, self.name.clone()).await

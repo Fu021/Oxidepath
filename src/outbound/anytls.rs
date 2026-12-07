@@ -229,6 +229,7 @@ impl Transport {
                     tls_options,
                     profile,
                     ech,
+                    false,
                 )?));
             }
             return match ech {

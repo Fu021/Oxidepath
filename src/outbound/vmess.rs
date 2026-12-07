@@ -178,6 +178,8 @@ impl Vmess {
                             .map(|values| values.as_slice())
                             .or(options.alpn.as_deref()),
                     },
+                    &options.client_fingerprint,
+                    matches!(transport, Transport::Websocket(_)),
                     ech,
                     reality,
                 )

@@ -43,7 +43,7 @@ use crate::{
     tunnel::shaped_tls,
 };
 
-use super::reality;
+use super::{reality, tls_fingerprint};
 
 pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
 pub(crate) type Stream = Either<TcpStream, Box<SecuredStream<TcpStream>>>;
@@ -157,6 +157,7 @@ pub(crate) struct Client {
 
 pub(super) enum TransportClient {
     Standard(Client),
+    Fingerprint(Box<tls_fingerprint::Client>),
     Ech(Box<EchClient>),
     Reality(Box<reality::Client>),
 }
@@ -166,11 +167,18 @@ impl TransportClient {
         server: &str,
         directory: &Path,
         options: Options<'_>,
+        client_fingerprint: &str,
+        http1_only: bool,
         ech: Option<EchSource>,
         reality: Option<reality::Client>,
     ) -> io::Result<Self> {
         if let Some(client) = reality {
             return Ok(Self::Reality(Box::new(client)));
+        }
+        if let Some(profile) = tls_fingerprint::Profile::parse(client_fingerprint)? {
+            return Ok(Self::Fingerprint(Box::new(tls_fingerprint::Client::new(
+                server, directory, options, profile, ech, http1_only,
+            )?)));
         }
         match ech {
             Some(source) => Ok(Self::Ech(Box::new(EchClient::new(
@@ -202,6 +210,10 @@ impl TransportClient {
     {
         match self {
             Self::Standard(client) => client.connect_stream(stream).await.map(Either::Left),
+            Self::Fingerprint(client) => client
+                .connect_stream(stream, config, resolver)
+                .await
+                .map(Either::Right),
             Self::Ech(client) => client
                 .connect_stream(stream, config, resolver)
                 .await
