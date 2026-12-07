@@ -79,6 +79,7 @@ from trojan_cases import exercise_trojan
 from trojan_ech_cases import exercise_trojan_ech
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
+from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from tuic_cases import exercise_tuic
 from tuic_uot_cases import exercise_tuic_uot
@@ -932,6 +933,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transport_inbound(binary, reference, running_service, socks_address))
+    results.update(exercise_trojan_ss(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_linux_daily(binary, reference, running_service, socks_address, socks_request))
     results.update(exercise_anytls_ech(

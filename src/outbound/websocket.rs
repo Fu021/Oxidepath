@@ -232,7 +232,7 @@ impl Client {
     }
 }
 
-pub(super) struct FastOpenUpgrade {
+pub(crate) struct FastOpenUpgrade {
     stream: BufReader<Stream>,
     response_header: Vec<u8>,
     confirmed: bool,

@@ -165,7 +165,7 @@ enum ReadState {
     Eof,
 }
 
-pub(super) struct MuxStream<S> {
+pub(crate) struct MuxStream<S> {
     inner: S,
     id: [u8; 2],
     read_state: ReadState,

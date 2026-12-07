@@ -12,7 +12,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, dial_endpoint, statistics::make_id},
+    tunnel::{Target, dial_endpoint, shadowaead, statistics::make_id},
 };
 
 use super::{
@@ -59,6 +59,7 @@ pub(crate) struct TrojanOptions {
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
+    ss_opts: shadowaead::TrojanOptions,
     udp: bool,
 }
 
@@ -71,6 +72,7 @@ pub(crate) struct Trojan {
     password: [u8; 56],
     tls: tls::TransportClient,
     transport: Transport,
+    ss_cipher: Option<shadowaead::Cipher>,
 }
 
 enum Transport {
@@ -79,8 +81,17 @@ enum Transport {
     Grpc(Box<grpc::Client>),
 }
 
-pub(crate) type TrojanTransport =
-    Either<Box<websocket::Transport>, Box<crate::tunnel::grpc::Stream>>;
+type TrojanBase = Either<
+    Stream,
+    Either<
+        Box<websocket::Transport>,
+        Either<Box<websocket::FastOpenUpgrade>, Box<crate::tunnel::grpc::Stream>>,
+    >,
+>;
+pub(crate) type TrojanTransport = Either<
+    Either<Box<websocket::Transport>, Box<crate::tunnel::grpc::Stream>>,
+    Box<shadowaead::Stream<TrojanBase>>,
+>;
 type TrojanStream = Either<Stream, TrojanTransport>;
 
 pub(crate) struct TrojanAssociation {
@@ -164,6 +175,7 @@ impl Trojan {
             )?,
             shadow_tls,
         )?;
+        let ss_cipher = options.ss_opts.cipher()?;
         Ok(Self {
             id: make_id(),
             health: Default::default(),
@@ -176,6 +188,7 @@ impl Trojan {
             password: password_key(&options.password),
             tls,
             transport,
+            ss_cipher,
         })
     }
 
@@ -224,13 +237,42 @@ impl Trojan {
             let (mut stream, remote) = client
                 .connect(&self.server, Some(&self.tls), config, resolver)
                 .await?;
+            if let Some(cipher) = &self.ss_cipher {
+                let mut wrapped = cipher.stream(Either::Right(Either::Right(Either::Right(
+                    Box::new(stream),
+                ))));
+                wrapped.write_all(&header).await?;
+                wrapped.flush().await?;
+                return Ok((Either::Right(Either::Right(Box::new(wrapped))), remote));
+            }
             stream.write_all(&header).await?;
             stream.flush().await?;
-            return Ok((Either::Right(Either::Right(Box::new(stream))), remote));
+            return Ok((
+                Either::Right(Either::Left(Either::Right(Box::new(stream)))),
+                remote,
+            ));
         }
         let socket = dial_endpoint(&self.server, config, resolver).await?;
         let remote = socket.peer_addr()?.ip().to_canonical();
         let stream = self.tls.connect(socket, config, resolver).await?;
+        if let Some(cipher) = &self.ss_cipher {
+            let base: TrojanBase = match &self.transport {
+                Transport::Tcp => Either::Left(stream),
+                Transport::Websocket(client) if client.is_fast_open() => {
+                    Either::Right(Either::Right(Either::Left(Box::new(
+                        client.connect_fast_open(stream).await?,
+                    ))))
+                }
+                Transport::Websocket(client) => {
+                    Either::Right(Either::Left(Box::new(client.connect(stream, &[]).await?)))
+                }
+                Transport::Grpc(_) => unreachable!(),
+            };
+            let mut wrapped = cipher.stream(base);
+            wrapped.write_all(&header).await?;
+            wrapped.flush().await?;
+            return Ok((Either::Right(Either::Right(Box::new(wrapped))), remote));
+        }
         let stream = match &self.transport {
             Transport::Tcp => {
                 let mut stream = stream;
@@ -238,9 +280,9 @@ impl Trojan {
                 stream.flush().await?;
                 Either::Left(stream)
             }
-            Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
+            Transport::Websocket(client) => Either::Right(Either::Left(Either::Left(Box::new(
                 client.connect(stream, &header).await?,
-            ))),
+            )))),
             Transport::Grpc(_) => unreachable!(),
         };
         Ok((stream, remote))

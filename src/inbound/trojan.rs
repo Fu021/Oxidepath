@@ -15,7 +15,7 @@ use tokio_util::either::Either;
 use crate::{
     outbound::{UDP_FRAME_LIMIT, encode_socks_address, trojan_password_key},
     runtime::Snapshot,
-    tunnel::{Target, grpc, statistics::Manager},
+    tunnel::{Target, grpc, shadowaead, statistics::Manager},
 };
 
 use super::{
@@ -31,6 +31,7 @@ pub(super) struct Server {
     tls: Option<TlsAcceptor>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
+    ss_cipher: Option<shadowaead::Cipher>,
 }
 
 impl Server {
@@ -41,6 +42,7 @@ impl Server {
         allow_insecure: bool,
         websocket_path: String,
         grpc_service: String,
+        ss_cipher: Option<shadowaead::Cipher>,
     ) -> io::Result<Self> {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("Trojan ws-path must start with a slash"));
@@ -55,10 +57,10 @@ impl Server {
             alpn.insert(0, b"h2".to_vec());
         }
         let tls = options.acceptor(directory, alpn)?;
-        if tls.is_none() && !allow_insecure {
+        if tls.is_none() && !allow_insecure && ss_cipher.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Trojan listener requires TLS or allow-insecure",
+                "Trojan listener requires TLS, ss-option or allow-insecure",
             ));
         }
         let users = users
@@ -70,6 +72,7 @@ impl Server {
             tls,
             websocket_path,
             grpc_path,
+            ss_cipher,
         })
     }
 
@@ -116,17 +119,22 @@ impl Server {
             ),
         )
         .await??;
-        forward_transport(
-            Replay {
-                prefix: early_data,
-                stream: transport,
-            },
-            &self.users,
-            peer,
-            snapshot,
-            manager,
-        )
-        .await
+        let transport = Replay {
+            prefix: early_data,
+            stream: transport,
+        };
+        if let Some(cipher) = &self.ss_cipher {
+            forward_transport(
+                cipher.stream(transport),
+                &self.users,
+                peer,
+                snapshot,
+                manager,
+            )
+            .await
+        } else {
+            forward_transport(transport, &self.users, peer, snapshot, manager).await
+        }
     }
 
     async fn serve_grpc(
@@ -146,13 +154,19 @@ impl Server {
             let peer = peer.clone();
             let manager = Arc::clone(manager);
             let users = Arc::clone(&self.users);
+            let ss_cipher = self.ss_cipher.clone();
             let snapshot = Arc::clone(snapshot);
             tokio::spawn(async move {
                 let result = async {
                     let Some(stream) = grpc::accept(request, response, &path)? else {
                         return Ok(());
                     };
-                    forward_transport(stream, &users, &peer, &snapshot, &manager).await
+                    if let Some(cipher) = ss_cipher {
+                        forward_transport(cipher.stream(stream), &users, &peer, &snapshot, &manager)
+                            .await
+                    } else {
+                        forward_transport(stream, &users, &peer, &snapshot, &manager).await
+                    }
                 }
                 .await;
                 if let Err(error) = result
@@ -172,6 +186,10 @@ impl Server {
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
+        if let Some(cipher) = &self.ss_cipher {
+            return forward_transport(cipher.stream(stream), &self.users, peer, snapshot, manager)
+                .await;
+        }
         let mut client = BufReader::new(stream);
         let (user, command, target) = read_request(&mut client, &self.users).await?;
         if command == 1 {

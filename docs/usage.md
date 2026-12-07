@@ -225,7 +225,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。配置 `ws-path` 后可接收 WebSocket（含 `Sec-WebSocket-Protocol` early data）和 HTTP Upgrade；配置 `grpc-service-name` 后可接收 gRPC，两者也可在同一监听端口共用。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手或明文传输。
+Trojan 监听器通过同一 TLS 端口接收 TCP 和流式 UDP，客户端需在 Trojan 节点上设置 `udp: true` 才能转发数据报。配置 `ws-path` 后可接收 WebSocket（含 `Sec-WebSocket-Protocol` early data）和 HTTP Upgrade；配置 `grpc-service-name` 后可接收 gRPC，两者也可在同一监听端口共用。启用 `ss-option: { enabled: true, method, password }` 后会在 Trojan 协议外再叠加一层 Shadowsocks AEAD 流加密（`method` 缺省为 `AES-128-GCM`，支持 `AES-128/192/256-GCM`、`CHACHA20-IETF-POLY1305` 及对应 `AEAD_*` 别名），此时也可省略服务端 TLS 证书。证书、私钥和客户端证书验证的配置与 VLESS 监听器相同。本地协议测试可以省略服务端证书并设定 `allow-insecure: true`，此时明文客户端需直接发送 Trojan 握手或明文传输。
 
 ## 配置 SOCKS5 出站
 
@@ -290,7 +290,7 @@ Trojan 通过 TLS 传输 TCP 和 UDP。`sni` 默认取 `server`，证书校验�
 
 设置 `network: ws` 可使用 TLS WebSocket，`ws-opts.path` 和 `ws-opts.headers` 需与上游配置一致。路径可追加 `?ed=1024` 启用 WebSocket early data。`ws-opts.v2ray-http-upgrade: true` 切换到 HTTP Upgrade，可搭配 `ws-opts.v2ray-http-upgrade-fast-open: true`。
 
-设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。连接复用和保活设置与下文 VLESS 出站相同。
+设置 `network: grpc` 可使用基于 TLS 的 gRPC，通过 `grpc-opts.grpc-service-name` 指定上游服务名，缺省为 `GunService`。连接复用和保活设置与下文 VLESS 出站相同。若上游启用了 Trojan-Go Shadowsocks 扩展，可配置 `ss-opts: { enabled: true, method, password }`（`method` 缺省为 `AES-128-GCM`，支持与 Trojan 入站相同的 AEAD 套件及别名），适用于 TCP/TLS、WebSocket/HTTP Upgrade 和 gRPC。
 
 上游支持 ECH 时可设置 `ech-opts.enable: true`，适用于 TCP/TLS、WebSocket 和 gRPC。`ech-opts.config` 接受 Base64 编码的 ECH 配置列表。省略时客户端查询 `sni` 对应的 DNS HTTPS 记录，也可通过 `ech-opts.query-server-name` 覆盖查询名。
 

@@ -4,6 +4,7 @@ pub(crate) mod http;
 pub(crate) mod hysteria2;
 pub(crate) mod quic;
 mod reject;
+pub(crate) mod shadowaead;
 pub(crate) mod shadowtls;
 pub(crate) mod shaped_tls;
 pub(crate) mod snell;

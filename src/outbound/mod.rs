@@ -21,10 +21,10 @@ mod trojan;
 mod tuic;
 mod v2ray_h2;
 mod v2ray_http;
-mod v2ray_plugin;
+pub(crate) mod v2ray_plugin;
 mod vless;
 mod vmess;
-mod websocket;
+pub(crate) mod websocket;
 mod xhttp;
 
 use std::{

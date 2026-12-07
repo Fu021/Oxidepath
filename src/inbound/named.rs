@@ -70,6 +70,7 @@ pub(crate) struct RawListener {
     client_auth_cert: Option<String>,
     ws_path: Option<String>,
     grpc_service_name: Option<String>,
+    ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -138,6 +139,9 @@ impl NamedListener {
         if raw.network.is_some() || raw.target.is_some() {
             return Err("network and target require a tunnel listener".into());
         }
+        if raw.ss_option.is_some() && protocol != Protocol::Trojan {
+            return Err("ss-option requires a Trojan listener".into());
+        }
         let tls_options = tls::Options {
             certificate: raw.certificate.as_deref().unwrap_or_default(),
             private_key: raw.private_key.as_deref().unwrap_or_default(),
@@ -181,6 +185,13 @@ impl NamedListener {
                     User::Vless { .. } => Err("Trojan listener users require a password"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let ss_cipher = raw
+                .ss_option
+                .as_ref()
+                .map(|options| options.cipher())
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .flatten();
             let server = trojan::Server::new(
                 users,
                 directory,
@@ -188,6 +199,7 @@ impl NamedListener {
                 raw.allow_insecure.unwrap_or_default(),
                 raw.ws_path.unwrap_or_default(),
                 raw.grpc_service_name.unwrap_or_default(),
+                ss_cipher,
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Trojan(server)), None)
