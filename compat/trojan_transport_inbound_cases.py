@@ -131,11 +131,14 @@ def exercise_trojan_transport_inbound(binary, reference, running_service, socks_
                     assert stream.read(4) == b"meta"
                     connections = request(controller, "/connections")["body"]["connections"] or []
                     fields = ("type", "network", "inboundName", "inboundUser")
-                    results["trojan-inbound-wss-metadata"] = sorted({
-                        tuple(item["metadata"][field] for field in fields)
-                        for item in connections
-                        if item["metadata"]["inboundName"] == "ws-server"
-                    })
+                    results["trojan-inbound-wss-metadata"] = [
+                        list(entry)
+                        for entry in sorted({
+                            tuple(item["metadata"][field] for field in fields)
+                            for item in connections
+                            if item["metadata"]["inboundName"] == "ws-server"
+                        })
+                    ]
 
         # 3. TLS gRPC (default GunService, named + shared ws-path, custom path).
         for name, service, grpc_options, shared_ws in (
