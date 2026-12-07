@@ -220,7 +220,7 @@ pub(crate) async fn dial_policy(
                 Either::Right(Either::Left(Box::new(proxy.connect(stream, target).await?)))
             }
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
-                proxy.connect(stream, target).await?,
+                proxy.connect(stream, target, config, resolver).await?,
             )))),
             Entry::AnyTls(_)
             | Entry::Hysteria2(_)

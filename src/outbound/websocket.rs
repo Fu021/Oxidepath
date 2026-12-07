@@ -1,9 +1,15 @@
-use std::{collections::BTreeMap, io, net::Ipv6Addr};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::Ipv6Addr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio_tungstenite::tungstenite::{
     handshake::{client::generate_key, derive_accept_key},
     protocol::Role,
@@ -20,12 +26,12 @@ const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
-    path: String,
-    headers: BTreeMap<String, String>,
-    max_early_data: i64,
-    early_data_header_name: String,
-    v2ray_http_upgrade: bool,
-    v2ray_http_upgrade_fast_open: bool,
+    pub(super) path: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) max_early_data: i64,
+    pub(super) early_data_header_name: String,
+    pub(super) v2ray_http_upgrade: bool,
+    pub(super) v2ray_http_upgrade_fast_open: bool,
 }
 
 pub(super) struct Client {
@@ -115,8 +121,14 @@ impl Client {
             .filter(|value| !value.is_empty())
     }
 
-    pub async fn connect(&self, stream: Stream, initial: &[u8]) -> io::Result<Transport> {
-        let mut stream = BufReader::new(stream);
+    pub fn is_fast_open(&self) -> bool {
+        self.fast_open
+    }
+
+    fn build_request<'a>(
+        &self,
+        initial: &'a [u8],
+    ) -> io::Result<(Vec<u8>, Option<String>, &'a [u8])> {
         let mut headers = self.headers.clone();
         if self.host_override().is_none() {
             let host = if self.disguise {
@@ -178,6 +190,12 @@ impl Client {
             request.extend_from_slice(b"\r\n");
         }
         request.extend_from_slice(b"\r\n");
+        Ok((request, key, initial))
+    }
+
+    pub async fn connect(&self, stream: Stream, initial: &[u8]) -> io::Result<Transport> {
+        let mut stream = BufReader::new(stream);
+        let (mut request, key, initial) = self.build_request(initial)?;
         if self.fast_open {
             request.extend_from_slice(initial);
         }
@@ -197,6 +215,79 @@ impl Client {
             transport.flush().await?;
         }
         Ok(transport)
+    }
+
+    /// Sends the HTTP Upgrade request without waiting for `101 Switching Protocols` so the caller
+    /// can write early protocol data immediately; the response is verified on the first read.
+    pub async fn connect_fast_open(&self, stream: Stream) -> io::Result<FastOpenUpgrade> {
+        let mut stream = BufReader::new(stream);
+        let (request, _, _) = self.build_request(&[])?;
+        stream.write_all(&request).await?;
+        stream.flush().await?;
+        Ok(FastOpenUpgrade {
+            stream,
+            response_header: Vec::new(),
+            confirmed: false,
+        })
+    }
+}
+
+pub(super) struct FastOpenUpgrade {
+    stream: BufReader<Stream>,
+    response_header: Vec<u8>,
+    confirmed: bool,
+}
+
+impl AsyncRead for FastOpenUpgrade {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        while !this.confirmed {
+            let available = ready!(Pin::new(&mut this.stream).poll_fill_buf(cx))?;
+            if available.is_empty() {
+                return Poll::Ready(Err(invalid("incomplete WebSocket upgrade response")));
+            }
+            let mut consumed = 0;
+            for &byte in available {
+                this.response_header.push(byte);
+                consumed += 1;
+                if this.response_header.len() as u64 > MAX_RESPONSE_HEADER {
+                    return Poll::Ready(Err(invalid("WebSocket upgrade response too large")));
+                }
+                if this.response_header.ends_with(b"\r\n\r\n") {
+                    this.confirmed = true;
+                    break;
+                }
+            }
+            Pin::new(&mut this.stream).consume(consumed);
+            if this.confirmed {
+                check_response(&this.response_header, None)?;
+                this.response_header.clear();
+                this.response_header.shrink_to_fit();
+            }
+        }
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FastOpenUpgrade {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.stream.get_mut()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.stream.get_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.stream.get_mut()).poll_shutdown(cx)
     }
 }
 

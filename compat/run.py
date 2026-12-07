@@ -107,6 +107,7 @@ from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
 from shadowsocks_plugin_cases import exercise_shadowsocks_plugins
+from shadowsocks_v2ray_plugin_cases import exercise_shadowsocks_v2ray_plugin
 from snell_cases import exercise_snell
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
@@ -983,6 +984,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_plugins(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowsocks_v2ray_plugin(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_snell_obfs(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_snell_profiles(binary, reference, running_service, socks_address))

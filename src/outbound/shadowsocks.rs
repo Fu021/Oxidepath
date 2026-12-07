@@ -24,9 +24,13 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, snell::obfs, statistics::make_id, uot};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{Target, snell::obfs, statistics::make_id, uot},
+};
 
-use super::{encode_socks_address, group::invalid, shadowsocks2022, shadowtls, tls};
+use super::{encode_socks_address, group::invalid, shadowsocks2022, shadowtls, tls, v2ray_plugin};
 
 const MAX_KEY: usize = 32;
 const MAX_CHUNK: usize = 0x3fff;
@@ -80,6 +84,7 @@ enum Plugin {
     None,
     Obfs(obfs::Mode),
     ShadowTls(Box<shadowtls::Client>),
+    V2ray(Box<v2ray_plugin::Client>),
 }
 
 impl Plugin {
@@ -128,27 +133,45 @@ impl Plugin {
                 )?;
                 Ok(Self::ShadowTls(Box::new(client)))
             }
+            "v2ray-plugin" => {
+                let parsed: v2ray_plugin::Options =
+                    serde_json::from_value(raw).map_err(|error| {
+                        invalid(format!("invalid Shadowsocks v2ray-plugin options: {error}"))
+                    })?;
+                Ok(Self::V2ray(Box::new(v2ray_plugin::Client::new(
+                    parsed, directory,
+                )?)))
+            }
             plugin => Err(invalid(format!(
                 "unsupported Shadowsocks plugin {plugin:?}"
             ))),
         }
     }
 
-    async fn wrap(&self, socket: TcpStream) -> io::Result<TransportStream> {
+    async fn wrap(
+        &self,
+        socket: TcpStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<TransportStream> {
         match self {
             Self::None => Ok(Either::Left(socket)),
             Self::Obfs(mode) => Ok(Either::Right(Box::new(Either::Left(obfs::Socket::new(
                 socket,
                 mode.clone(),
             ))))),
-            Self::ShadowTls(client) => Ok(Either::Right(Box::new(Either::Right(
+            Self::ShadowTls(client) => Ok(Either::Right(Box::new(Either::Right(Either::Left(
                 client.connect(socket).await?,
-            )))),
+            ))))),
+            Self::V2ray(client) => Ok(Either::Right(Box::new(Either::Right(Either::Right(
+                client.connect(socket, config, resolver).await?,
+            ))))),
         }
     }
 }
 
-pub(super) type TransportStream = Either<TcpStream, Box<Either<obfs::Socket, shadowtls::Stream>>>;
+pub(super) type TransportStream =
+    Either<TcpStream, Box<Either<obfs::Socket, Either<shadowtls::Stream, v2ray_plugin::Stream>>>>;
 
 pub(crate) struct Shadowsocks {
     pub name: String,
@@ -305,8 +328,10 @@ impl Shadowsocks {
         &self,
         socket: TcpStream,
         target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<ShadowsocksStream> {
-        let socket = self.plugin.wrap(socket).await?;
+        let socket = self.plugin.wrap(socket, config, resolver).await?;
         let credentials = match &self.credentials {
             CipherCredentials::Legacy(credentials) => credentials,
             CipherCredentials::Aead2022(credentials) => {
@@ -358,8 +383,12 @@ impl Shadowsocks {
         socket: TcpStream,
         version: uot::Version,
         address: SocketAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<ShadowsocksAssociation> {
-        let stream = self.connect(socket, &version.target()).await?;
+        let stream = self
+            .connect(socket, &version.target(), config, resolver)
+            .await?;
         Ok(ShadowsocksAssociation::Uot(Box::new(
             uot::Association::new(stream, version, address),
         )))

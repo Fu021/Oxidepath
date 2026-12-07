@@ -594,7 +594,9 @@ pub(super) async fn run_session(
                     let open = async {
                         if let Some(version) = proxy.uot {
                             let stream = dial_endpoint(&proxy.server, config, resolver).await?;
-                            return proxy.associate_uot(stream, version, address).await;
+                            return proxy
+                                .associate_uot(stream, version, address, config, resolver)
+                                .await;
                         }
                         let address = config.lookup_proxy(&proxy.server.host, proxy.server.port, resolver).await?
                             .into_iter()
