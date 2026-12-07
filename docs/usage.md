@@ -316,7 +316,7 @@ rules:
 
 AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密钥为 16 字节，其余三种为 32 字节。连接启用了多用户身份头的 AES-GCM 上游时，按 `身份密钥:用户密钥` 填写，两段分别编码。
 
-`udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。AEAD-2022 的 AES-CCM 和插件待实现。
+`udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。AEAD-2022 的 AES-CCM 及其他插件待实现。
 
 ## 配置 Snell 出站
 

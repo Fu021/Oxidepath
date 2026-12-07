@@ -11,6 +11,7 @@ mod reality;
 mod scalar;
 mod shadowsocks;
 mod shadowsocks2022;
+mod shadowtls;
 mod snell;
 mod socks5;
 mod subscription;
@@ -248,7 +249,9 @@ impl Entry {
             }
             RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawOutbound::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
-            RawOutbound::Shadowsocks(options) => Self::Shadowsocks(Shadowsocks::new(options)?),
+            RawOutbound::Shadowsocks(options) => {
+                Self::Shadowsocks(Shadowsocks::new(options, directory)?)
+            }
             RawOutbound::Snell(options) => Self::Snell(Snell::new(options)?),
             RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawOutbound::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),

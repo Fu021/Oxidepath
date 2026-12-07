@@ -33,12 +33,16 @@ use shadowsocks::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
 };
 
 use crate::tunnel::Target;
 
-use super::{encode_socks_address, group::invalid, shadowsocks::decode_datagram};
+use super::{
+    encode_socks_address,
+    group::invalid,
+    shadowsocks::{TransportStream, decode_datagram},
+};
 
 const KEY_ENCODING: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -92,7 +96,7 @@ impl Credentials {
         })
     }
 
-    pub async fn connect(&self, socket: TcpStream, target: &Target) -> io::Result<Stream> {
+    pub async fn connect(&self, socket: TransportStream, target: &Target) -> io::Result<Stream> {
         let mut request = Vec::new();
         encode_socks_address(target, &mut request)?;
         let padding = rand::random_range(1..=MAX_REQUEST_PADDING);
@@ -197,7 +201,7 @@ impl AsyncWrite for Stream {
 }
 
 struct ResponseHeaderStream {
-    socket: TcpStream,
+    socket: TransportStream,
     header: [u8; MAX_RESPONSE_HEADER],
     length: usize,
     filled: usize,

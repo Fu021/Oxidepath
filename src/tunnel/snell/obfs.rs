@@ -43,7 +43,22 @@ impl Options {
     }
 }
 
-pub(super) struct Socket {
+impl Mode {
+    pub(crate) fn from_shadowsocks(
+        mode: &str,
+        host: Option<String>,
+        port: u16,
+    ) -> io::Result<Self> {
+        let host = host.unwrap_or_else(|| "bing.com".into());
+        match mode {
+            "http" => Ok(Self::Http { host, port }),
+            "tls" => Ok(Self::Tls { host }),
+            _ => Err(invalid("unsupported Shadowsocks obfs mode")),
+        }
+    }
+}
+
+pub(crate) struct Socket {
     socket: TcpStream,
     mode: Mode,
     first_write: bool,

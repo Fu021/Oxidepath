@@ -173,7 +173,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
                 if key == "uot" && value == "1" || key == "udp-over-tcp" && value == "true" {
                     node.insert("udp-over-tcp".into(), true.into());
                 } else if key == "plugin" && value.contains(';') {
-                    node.insert("plugin".into(), value.into_owned().into());
+                    parse_shadowsocks_plugin(&value, &mut node);
                 }
             }
         }
@@ -219,6 +219,48 @@ fn query_value<'url>(url: &'url Url, name: &str) -> Cow<'url, str> {
 
 fn query_bool(value: &str) -> bool {
     matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn parse_shadowsocks_plugin(plugin: &str, node: &mut Map<String, Value>) {
+    let encoded = format!("pluginName={}", plugin.replace(';', "&"));
+    let pairs: Vec<_> = url::form_urlencoded::parse(encoded.as_bytes()).collect();
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_ref())
+            .unwrap_or_default()
+    };
+    let name = get("pluginName");
+    if name.contains("obfs") {
+        node.insert("plugin".into(), "obfs".into());
+        node.insert(
+            "plugin-opts".into(),
+            json!({
+                "mode": get("obfs"),
+                "host": get("obfs-host"),
+            }),
+        );
+    } else if name.contains("v2ray-plugin") {
+        let mode = match get("mode") {
+            "" => get("obfs"),
+            value => value,
+        };
+        let host = match get("host") {
+            "" => get("obfs-host"),
+            value => value,
+        };
+        node.insert("plugin".into(), "v2ray-plugin".into());
+        node.insert(
+            "plugin-opts".into(),
+            json!({
+                "mode": mode,
+                "host": host,
+                "path": get("path"),
+                "tls": plugin.contains("tls"),
+            }),
+        );
+    }
 }
 
 fn split_hysteria2_ports(body: &str) -> (Cow<'_, str>, Option<&str>) {

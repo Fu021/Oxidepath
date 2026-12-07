@@ -1,6 +1,7 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    path::Path,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -23,9 +24,9 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, statistics::make_id, uot};
+use crate::tunnel::{Target, snell::obfs, statistics::make_id, uot};
 
-use super::{encode_socks_address, group::invalid, shadowsocks2022};
+use super::{encode_socks_address, group::invalid, shadowsocks2022, shadowtls, tls};
 
 const MAX_KEY: usize = 32;
 const MAX_CHUNK: usize = 0x3fff;
@@ -46,7 +47,108 @@ pub(crate) struct ShadowsocksOptions {
     udp_over_tcp: bool,
     #[serde(default)]
     udp_over_tcp_version: i64,
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    plugin_opts: serde_json::Value,
+    #[serde(default)]
+    client_fingerprint: String,
 }
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct ObfsPluginOptions {
+    mode: String,
+    host: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct ShadowTlsPluginOptions {
+    version: Option<i32>,
+    password: String,
+    host: String,
+    alpn: Option<Vec<String>>,
+    fingerprint: String,
+    certificate: String,
+    private_key: String,
+    skip_cert_verify: bool,
+    name_cert_verify: String,
+}
+
+enum Plugin {
+    None,
+    Obfs(obfs::Mode),
+    ShadowTls(Box<shadowtls::Client>),
+}
+
+impl Plugin {
+    fn parse(options: &ShadowsocksOptions, directory: &Path) -> io::Result<Self> {
+        let raw = if options.plugin_opts.is_null() {
+            serde_json::json!({})
+        } else {
+            options.plugin_opts.clone()
+        };
+        match options.plugin.as_str() {
+            "" => Ok(Self::None),
+            "obfs" => {
+                let parsed: ObfsPluginOptions = serde_json::from_value(raw).map_err(|error| {
+                    invalid(format!("invalid Shadowsocks obfs options: {error}"))
+                })?;
+                Ok(Self::Obfs(obfs::Mode::from_shadowsocks(
+                    &parsed.mode,
+                    parsed.host,
+                    options.port,
+                )?))
+            }
+            "shadow-tls" => {
+                let parsed: ShadowTlsPluginOptions =
+                    serde_json::from_value(raw).map_err(|error| {
+                        invalid(format!("invalid Shadowsocks shadow-tls options: {error}"))
+                    })?;
+                if parsed.host.is_empty() {
+                    return Err(invalid("Shadowsocks shadow-tls plugin requires host"));
+                }
+                let client = shadowtls::Client::new(
+                    shadowtls::Options {
+                        version: parsed.version.unwrap_or(2),
+                        password: &parsed.password,
+                        server: &parsed.host,
+                        client_fingerprint: &options.client_fingerprint,
+                        tls: tls::Options {
+                            skip_cert_verify: parsed.skip_cert_verify,
+                            name_cert_verify: &parsed.name_cert_verify,
+                            fingerprint: &parsed.fingerprint,
+                            certificate: &parsed.certificate,
+                            private_key: &parsed.private_key,
+                            alpn: parsed.alpn.as_deref(),
+                        },
+                    },
+                    directory,
+                )?;
+                Ok(Self::ShadowTls(Box::new(client)))
+            }
+            plugin => Err(invalid(format!(
+                "unsupported Shadowsocks plugin {plugin:?}"
+            ))),
+        }
+    }
+
+    async fn wrap(&self, socket: TcpStream) -> io::Result<TransportStream> {
+        match self {
+            Self::None => Ok(Either::Left(socket)),
+            Self::Obfs(mode) => Ok(Either::Right(Box::new(Either::Left(obfs::Socket::new(
+                socket,
+                mode.clone(),
+            ))))),
+            Self::ShadowTls(client) => Ok(Either::Right(Box::new(Either::Right(
+                client.connect(socket).await?,
+            )))),
+        }
+    }
+}
+
+pub(super) type TransportStream = Either<TcpStream, Box<Either<obfs::Socket, shadowtls::Stream>>>;
 
 pub(crate) struct Shadowsocks {
     pub name: String,
@@ -56,6 +158,7 @@ pub(crate) struct Shadowsocks {
     pub udp: bool,
     pub uot: Option<uot::Version>,
     credentials: CipherCredentials,
+    plugin: Plugin,
 }
 
 enum CipherCredentials {
@@ -132,7 +235,7 @@ impl Credentials {
 }
 
 impl Shadowsocks {
-    pub fn new(options: ShadowsocksOptions) -> io::Result<Self> {
+    pub fn new(options: ShadowsocksOptions, directory: &Path) -> io::Result<Self> {
         if options.name.is_empty()
             || options.server.is_empty()
             || options.port == 0
@@ -142,6 +245,7 @@ impl Shadowsocks {
                 "Shadowsocks outbounds require a name, server, nonzero port and password",
             ));
         }
+        let plugin = Plugin::parse(&options, directory)?;
         let uot_version = match options.udp_over_tcp_version {
             0 | 1 => uot::Version::V1,
             2 => uot::Version::V2,
@@ -193,6 +297,7 @@ impl Shadowsocks {
             udp: options.udp,
             uot: options.udp_over_tcp.then_some(uot_version),
             credentials,
+            plugin,
         })
     }
 
@@ -201,6 +306,7 @@ impl Shadowsocks {
         socket: TcpStream,
         target: &Target,
     ) -> io::Result<ShadowsocksStream> {
+        let socket = self.plugin.wrap(socket).await?;
         let credentials = match &self.credentials {
             CipherCredentials::Legacy(credentials) => credentials,
             CipherCredentials::Aead2022(credentials) => {
@@ -370,7 +476,7 @@ fn crypto_error() -> io::Error {
 }
 
 pub(crate) struct LegacyStream {
-    socket: TcpStream,
+    socket: TransportStream,
     credentials: Credentials,
     reader: StreamReader,
     writer: StreamWriter,
@@ -393,7 +499,7 @@ struct StreamReader {
 impl StreamReader {
     fn poll_read(
         &mut self,
-        socket: &mut TcpStream,
+        socket: &mut TransportStream,
         credentials: &Credentials,
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
@@ -499,7 +605,7 @@ impl StreamWriter {
 
     fn poll_drain(
         &mut self,
-        socket: &mut TcpStream,
+        socket: &mut TransportStream,
         context: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         while self.offset < self.frame.len() {

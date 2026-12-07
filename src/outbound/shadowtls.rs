@@ -1,0 +1,142 @@
+use std::{io, path::Path};
+
+use aws_lc_rs::hmac;
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
+use tokio_util::either::Either;
+
+use crate::tunnel::{shadowtls, shaped_tls};
+
+use super::{tls, tls_fingerprint};
+
+pub(super) type Stream =
+    Either<TcpStream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
+
+pub(super) struct Options<'a> {
+    pub version: i32,
+    pub password: &'a str,
+    pub server: &'a str,
+    pub client_fingerprint: &'a str,
+    pub tls: tls::Options<'a>,
+}
+
+pub(super) enum Client {
+    V1(tls::Client),
+    V2(tls::Client, Box<hmac::Key>),
+    V2Fingerprint(tls_fingerprint::ShadowV2Client, Box<hmac::Key>),
+    V3(shadowtls::v3::Client),
+}
+
+impl Client {
+    pub(super) fn new(options: Options<'_>, directory: &Path) -> io::Result<Self> {
+        if !matches!(options.version, 1..=3) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported ShadowTLS version",
+            ));
+        }
+        let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+        let alpn = options.tls.alpn.unwrap_or(&default_alpn);
+        let profile = if options.version == 1 {
+            None
+        } else {
+            tls_fingerprint::Profile::parse(options.client_fingerprint)?
+        };
+        if options.version == 3 {
+            let mut config = shaped_tls::ClientSettings::new(
+                tls::CertificateCheck::new(
+                    options.tls.skip_cert_verify,
+                    options.tls.name_cert_verify,
+                    options.tls.fingerprint,
+                )?,
+                tls::client_credentials(
+                    directory,
+                    options.tls.certificate,
+                    options.tls.private_key,
+                )?,
+            )
+            .config(None)?;
+            config.cert_decompressors.clear();
+            config.cert_compressors.clear();
+            if let Some(profile) = profile {
+                tls_fingerprint::configure(
+                    &mut config,
+                    profile,
+                    tls_fingerprint::Mode::ShadowTlsV3,
+                );
+            }
+            if profile.is_none() || matches!(alpn, [protocol] if protocol == "http/1.1") {
+                config.alpn_protocols = alpn
+                    .iter()
+                    .map(|protocol| protocol.as_bytes().to_vec())
+                    .collect();
+            }
+            return Ok(Self::V3(shadowtls::v3::Client::new(
+                shadowtls::v3::Options {
+                    name: options.server,
+                    config,
+                    password: options.password,
+                },
+            )?));
+        }
+        let tls_options = tls::Options {
+            alpn: Some(alpn),
+            ..options.tls
+        };
+        if let Some(profile) = profile {
+            let client = tls_fingerprint::ShadowV2Client::new(
+                options.server,
+                directory,
+                tls_options,
+                profile,
+            )?;
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                options.password.as_bytes(),
+            );
+            return Ok(Self::V2Fingerprint(client, Box::new(key)));
+        }
+        let versions = if options.version == 1 {
+            &[&TLS12]
+        } else {
+            DEFAULT_VERSIONS
+        };
+        let mut config = tls::client_config(directory, tls_options, versions)?;
+        config.resumption = Resumption::disabled();
+        let client = tls::Client::with_config(options.server, config)?;
+        if options.version == 1 {
+            Ok(Self::V1(client))
+        } else {
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                options.password.as_bytes(),
+            );
+            Ok(Self::V2(client, Box::new(key)))
+        }
+    }
+
+    pub(super) async fn connect(&self, socket: TcpStream) -> io::Result<Stream> {
+        match self {
+            Self::V1(client) => {
+                let (socket, _) = client.connect_stream(socket).await?.into_inner();
+                Ok(Either::Left(socket))
+            }
+            Self::V2(client, key) => {
+                let handshake = shadowtls::V2Handshake::new(socket, key);
+                let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
+                Ok(Either::Right(Either::Left(Box::new(
+                    handshake.into_stream(tls)?,
+                ))))
+            }
+            Self::V2Fingerprint(client, key) => {
+                let handshake = shadowtls::V2Handshake::new(socket, key);
+                Ok(Either::Right(Either::Left(Box::new(
+                    client.connect(handshake).await?,
+                ))))
+            }
+            Self::V3(client) => Ok(Either::Right(Either::Right(Box::new(
+                client.connect(socket).await?,
+            )))),
+        }
+    }
+}
