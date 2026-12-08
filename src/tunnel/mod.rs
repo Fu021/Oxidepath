@@ -163,6 +163,12 @@ pub(crate) async fn dial_policy(
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     if let Policy::Proxy(proxy) = policy
+        && let Entry::Mux(proxy) = proxy.as_ref()
+    {
+        let (stream, remote) = proxy.connect(target, config, resolver).await?;
+        return Ok((chained_stream(stream), remote));
+    }
+    if let Policy::Proxy(proxy) = policy
         && proxy.wraps_dialer_stream()
     {
         return Box::pin(dial_chain(proxy, target, config, resolver)).await;
@@ -405,6 +411,7 @@ async fn dial_policy_endpoint(
             | Entry::Tuic(_)
             | Entry::Vless(_)
             | Entry::Vmess(_)
+            | Entry::Mux(_)
             | Entry::Rematch(_) => unreachable!(),
         },
         _ => Either::Left(Either::Left(stream)),

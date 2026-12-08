@@ -7,6 +7,7 @@ mod health;
 mod http;
 mod hysteria2;
 mod load_balance;
+mod mux;
 mod provider;
 mod reality;
 mod scalar;
@@ -58,6 +59,7 @@ pub(crate) use group::{Group, GroupOptions, GroupType};
 pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
 use http::{Http, HttpOptions};
 use hysteria2::{Hysteria2, Hysteria2Options};
+pub(crate) use mux::Association as MuxAssociation;
 pub(crate) use provider::{ProxyProvider, RawProvider};
 use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
@@ -92,8 +94,16 @@ const RESERVED: &[&str] = &[
 ];
 
 #[derive(Deserialize)]
+pub(crate) struct RawOutbound {
+    #[serde(flatten)]
+    adapter: RawAdapter,
+    #[serde(default)]
+    smux: serde_json::Value,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub(crate) enum RawOutbound {
+enum RawAdapter {
     #[serde(rename = "anytls")]
     AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
@@ -148,6 +158,7 @@ pub(crate) enum Entry {
     Vless(Vless),
     Vmess(Box<Vmess>),
     Rematch(Rematch),
+    Mux(Box<mux::Mux>),
 }
 
 impl Entry {
@@ -164,6 +175,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
             Self::Rematch(proxy) => &proxy.name,
+            Self::Mux(proxy) => proxy.inner.name(),
         }
     }
 
@@ -180,6 +192,7 @@ impl Entry {
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
             Self::Rematch(_) => "Rematch",
+            Self::Mux(proxy) => proxy.inner.kind(),
         }
     }
 
@@ -195,6 +208,7 @@ impl Entry {
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
             Self::Rematch(_) => true,
+            Self::Mux(proxy) => !proxy.only_tcp || proxy.inner.supports_udp(),
         }
     }
 
@@ -211,6 +225,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
             Self::Rematch(_) => return None,
+            Self::Mux(proxy) => return proxy.inner.server(),
         })
     }
 
@@ -226,6 +241,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.dialer_proxy,
             Self::Hysteria2(proxy) => proxy.dialer_proxy(),
             Self::Tuic(proxy) => &proxy.dialer_proxy,
+            Self::Mux(proxy) => proxy.inner.dialer_proxy(),
             _ => "",
         }
     }
@@ -248,6 +264,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
             Self::Rematch(proxy) => &proxy.id,
+            Self::Mux(proxy) => proxy.inner.id(),
         }
     }
 
@@ -264,26 +281,34 @@ impl Entry {
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
             Self::Rematch(proxy) => &proxy.health,
+            Self::Mux(proxy) => proxy.inner.health(),
+        }
+    }
+
+    pub(crate) fn udp_adapter(&self) -> &Self {
+        match self {
+            Self::Mux(proxy) if proxy.only_tcp => &proxy.inner,
+            _ => self,
         }
     }
 
     fn parse(raw: RawOutbound, directory: &Path) -> io::Result<Self> {
-        Ok(match raw {
-            RawOutbound::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
-            RawOutbound::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
-            RawOutbound::Http(options) => Self::Http(Http::new(options, directory)?),
-            RawOutbound::Hysteria2(options) => {
+        let entry = match raw.adapter {
+            RawAdapter::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
+            RawAdapter::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
+            RawAdapter::Http(options) => Self::Http(Http::new(options, directory)?),
+            RawAdapter::Hysteria2(options) => {
                 Self::Hysteria2(Box::new(Hysteria2::new(options, directory)?))
             }
-            RawOutbound::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
-            RawOutbound::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
-            RawOutbound::Shadowsocks(options) => {
+            RawAdapter::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
+            RawAdapter::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
+            RawAdapter::Shadowsocks(options) => {
                 Self::Shadowsocks(Shadowsocks::new(options, directory)?)
             }
-            RawOutbound::Snell(options) => Self::Snell(Snell::new(options, directory)?),
-            RawOutbound::Vless(options) => Self::Vless(Vless::new(options, directory)?),
-            RawOutbound::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
-            RawOutbound::Rematch(options) => {
+            RawAdapter::Snell(options) => Self::Snell(Snell::new(options, directory)?),
+            RawAdapter::Vless(options) => Self::Vless(Vless::new(options, directory)?),
+            RawAdapter::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
+            RawAdapter::Rematch(options) => {
                 if options.name.is_empty()
                     || (options.target_rematch_name.is_none() && options.target_sub_rule.is_none())
                 {
@@ -297,7 +322,13 @@ impl Entry {
                     target_sub_rule: options.target_sub_rule,
                 })
             }
-        })
+        };
+        if raw.smux.is_object() {
+            let options = serde_json::from_value(raw.smux).map_err(invalid)?;
+            mux::Mux::wrap(entry, options)
+        } else {
+            Ok(entry)
+        }
     }
 }
 

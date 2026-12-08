@@ -18,9 +18,9 @@ use crate::{
     config::Config,
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association,
-        Socks5Controls, Socks5Datagrams, TrojanAssociation, TuicAssociation, VlessAssociation,
-        VmessAssociation,
+        AnyTlsAssociation, Entry, MuxAssociation, Policy, ShadowsocksAssociation,
+        Socks5Association, Socks5Controls, Socks5Datagrams, TrojanAssociation, TuicAssociation,
+        VlessAssociation, VmessAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -134,6 +134,7 @@ enum Destination {
 }
 
 enum FramedAssociation {
+    Mux(Box<MuxAssociation>),
     Snell(Box<crate::tunnel::snell::Association>),
     Vless(VlessAssociation),
     Vmess(Box<VmessAssociation>),
@@ -142,6 +143,7 @@ enum FramedAssociation {
 impl FramedAssociation {
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
+            Self::Mux(association) => association.send(address, payload).await,
             Self::Snell(association) => association.send(address, payload).await,
             Self::Vless(association) => association.send(address, payload).await,
             Self::Vmess(association) => association.send(address, payload).await,
@@ -150,6 +152,7 @@ impl FramedAssociation {
 
     async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         match self {
+            Self::Mux(association) => association.receive().await,
             Self::Snell(association) => association.receive().await,
             Self::Vless(association) => association.receive().await,
             Self::Vmess(association) => association.receive().await,
@@ -549,13 +552,13 @@ pub(super) async fn run_session(
                         break;
                     }
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
-                        matches!(proxy.as_ref(), Entry::Http(_))
-                            || matches!(proxy.as_ref(), Entry::Trojan(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::Shadowsocks(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::Snell(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::Vless(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::Vmess(proxy) if !proxy.udp)
-                            || matches!(proxy.as_ref(), Entry::AnyTls(proxy) if !proxy.udp)) {
+                        matches!(proxy.udp_adapter(), Entry::Http(_))
+                            || matches!(proxy.udp_adapter(), Entry::Trojan(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::Shadowsocks(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::Snell(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::Vless(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::Vmess(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::AnyTls(proxy) if !proxy.udp)) {
                         break;
                     }
                     target = routed;
@@ -620,7 +623,7 @@ pub(super) async fn run_session(
                 };
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Socks5(proxy) = entry.as_ref()
+                    && let Entry::Socks5(proxy) = entry.udp_adapter()
                 {
                     let open = proxy.associate(config, snapshot.resolver.as_ref());
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
@@ -631,7 +634,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Trojan(proxy) = entry.as_ref()
+                    && let Entry::Trojan(proxy) = entry.udp_adapter()
                 {
                     let open = proxy.associate(address, config, snapshot.resolver.as_ref());
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
@@ -641,7 +644,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Shadowsocks(proxy) = entry.as_ref()
+                    && let Entry::Shadowsocks(proxy) = entry.udp_adapter()
                 {
                     let open = async {
                         if let Some(version) = proxy.uot {
@@ -662,10 +665,11 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.as_ref(), Entry::Snell(_) | Entry::Vless(_) | Entry::Vmess(_))
+                    && matches!(entry.udp_adapter(), Entry::Mux(_) | Entry::Snell(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
-                        match entry.as_ref() {
+                        match entry.udp_adapter() {
+                            Entry::Mux(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mux),
                             Entry::Snell(proxy) => {
                                 Box::pin(proxy.associate(config, snapshot.resolver.as_ref()))
                                     .await.map(Box::new).map(FramedAssociation::Snell)
@@ -682,7 +686,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::AnyTls(proxy) = entry.as_ref()
+                    && let Entry::AnyTls(proxy) = entry.udp_adapter()
                 {
                     let open = proxy.associate(address, config, snapshot.resolver.as_ref());
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
@@ -692,10 +696,10 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.as_ref(), Entry::Hysteria2(_) | Entry::Tuic(_))
+                    && matches!(entry.udp_adapter(), Entry::Hysteria2(_) | Entry::Tuic(_))
                 {
                     let open = async {
-                        match entry.as_ref() {
+                        match entry.udp_adapter() {
                             Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
                                 proxy.associate(config, snapshot.resolver.as_ref())
                             }).await.map(QuicAssociation::Hysteria2),

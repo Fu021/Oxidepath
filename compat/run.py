@@ -122,6 +122,7 @@ from shadowsocks_inbound_cases import exercise_shadowsocks_inbound
 from vmess_inbound_cases import exercise_vmess_inbound
 from shadowsocks_plugin_cases import exercise_shadowsocks_plugins
 from shadowsocks_v2ray_plugin_cases import exercise_shadowsocks_v2ray_plugin
+from smux_cases import exercise_smux
 from snell_cases import exercise_snell
 from snell_dialer_cases import exercise_dialer_proxy_snell
 from snell_obfs_cases import exercise_snell_obfs
@@ -931,6 +932,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sniffer(binary, running_service, check_config))
     results.update(exercise_sniffer_named(binary, reference, running_service))
     results.update(exercise_sniffer_quic(binary, reference, running_service, socks_address))
+    results.update(exercise_smux(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

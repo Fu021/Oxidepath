@@ -1,0 +1,88 @@
+from contextlib import ExitStack, contextmanager
+import json
+import socket
+
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from http_inbound_cases import forward_relay
+from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import PASSWORD, stream_origin, stream_probe, wait_for_stream
+from udp_cases import round_trip, udp_socket
+from vless_xhttp_reuse_cases import ConnectionTap
+
+
+TARGET = "sing-mux-target.invalid"
+
+
+@contextmanager
+def held_stream(proxy, target):
+    endpoint = f"{TARGET}:{target}"
+    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
+        client.sendall(f"CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\nhello".encode())
+        assert stream.readline().split()[1:2] == [b"200"]
+        while stream.readline() not in (b"\r\n", b""):
+            pass
+        assert stream.read(5) == b"hello"
+        yield
+
+
+def exercise_smux(binary, reference, running_service, check_config, socks_address):
+    results = {}
+    base = {
+        "name": "Relay", "type": "ss", "server": LOOPBACK, "port": 1234,
+        "cipher": "aes-128-gcm", "password": PASSWORD,
+    }
+    for label, options in (
+        ("disabled-unknown", {"enabled": False, "protocol": "other"}),
+        ("unknown", {"enabled": True, "protocol": "other"}),
+        ("h2mux", {"enabled": True, "protocol": "h2mux", "min-streams": 2}),
+        ("brutal", {"enabled": True, "brutal-opts": {"enabled": True, "up": "10", "down": "5"}}),
+        ("non-object", True),
+    ):
+        results[f"smux-config-{label}"] = check_config(binary, json.dumps({"proxies": [base | {"smux": options}]}))
+    with stream_origin() as origin, stream_origin() as ready:
+        for label, protocol, mode in (
+            ("default", "", {"max-connections": 1}),
+            ("h2mux", "h2mux", {"max-connections": 1}),
+            ("h2mux-parallel", "h2mux", {"max-streams": 1}),
+            ("h2mux-padding", "h2mux", {"max-connections": 1, "padding": True}),
+            ("h2mux-only-tcp", "h2mux", {"max-connections": 1, "only-tcp": True}),
+        ):
+            with forward_relay(ConnectionTap) as tap, udp_socket(timeout=3) as first, udp_socket("::1", timeout=3) as second:
+                upstream, proxy, controller = available_ports(3, udp=True)
+                tap.upstream = upstream
+                server = {
+                    "listeners": [{
+                        "name": "Upstream", "type": "shadowsocks", "listen": LOOPBACK, "port": upstream,
+                        "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
+                        "mux-option": {"padding": mode.get("padding", False)},
+                    }],
+                    "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                }
+                options = {"enabled": True, "protocol": protocol} | mode
+                node = base | {"port": tap.server_address[1], "smux": options, "udp": False}
+                config = {
+                    "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
+                    "secret": SECRET, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay", "MATCH,REJECT"],
+                }
+                with (
+                    running_service(reference, json.dumps(server), upstream),
+                    running_service(binary, json.dumps(config), proxy),
+                    ExitStack() as flows,
+                ):
+                    wait_for_controller(controller)
+                    wait_for_stream(proxy, ready)
+                    view = request(controller, "/proxies/Relay")["body"]
+                    result = {"inventory": {field: view[field] for field in ("smux", "udp", "uot")}}
+                    for _ in range(2):
+                        flows.enter_context(held_stream(proxy, origin))
+                    result["outer-connections"] = tap.requests.qsize()
+                    result["third-stream"] = stream_probe(proxy, TARGET, origin, b"multiplex" * 512)
+                    if view["udp"]:
+                        with udp_socket(timeout=3) as sender:
+                            addr4 = socks_address(*first.getsockname())
+                            addr6 = socks_address(*second.getsockname()[:2])
+                            peer = round_trip(sender, proxy, first, addr4, addr4)
+                            result["udp-ipv6"] = round_trip(sender, proxy, second, addr6, addr6)[0] == "::1"
+                            result["udp-empty"] = round_trip(sender, proxy, first, addr4, addr4, b"") == peer
+                    results[f"smux-{label}"] = result
+    return results

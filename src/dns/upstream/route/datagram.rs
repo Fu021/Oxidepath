@@ -6,8 +6,9 @@ use super::Dialer;
 use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
     outbound::{
-        AnyTlsAssociation, Entry, ShadowsocksAssociation, Socks5Association, TrojanAssociation,
-        TuicAssociation, VlessAssociation, VmessAssociation, encode_socks_address,
+        AnyTlsAssociation, Entry, MuxAssociation, ShadowsocksAssociation, Socks5Association,
+        TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
+        encode_socks_address,
     },
     tunnel::{Target, hysteria2, quic, snell},
 };
@@ -30,6 +31,7 @@ impl quic::Datagram for Datagram {
 enum Transport {
     AnyTls(Box<AnyTlsAssociation>),
     Hysteria2(Box<hysteria2::Association>),
+    Mux(Box<MuxAssociation>),
     Shadowsocks(Box<ShadowsocksAssociation>),
     Snell(Box<snell::Association>),
     Socks5(Box<Socks>),
@@ -53,7 +55,7 @@ impl Datagram {
     ) -> io::Result<Self> {
         let config = &dialer.resolver.config;
         let resolver = Some(dialer.resolver.as_ref());
-        let transport = match entry {
+        let transport = match entry.udp_adapter() {
             Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
                 proxy
                     .associate(address, config, Some(dialer.resolver))
@@ -61,6 +63,11 @@ impl Datagram {
             )),
             Entry::Hysteria2(proxy) => Transport::Hysteria2(Box::new(
                 hysteria2::retry_handshake(|| proxy.associate(config, Some(dialer.resolver)))
+                    .await?,
+            )),
+            Entry::Mux(proxy) => Transport::Mux(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
             Entry::Shadowsocks(proxy) => {
@@ -130,6 +137,7 @@ impl Datagram {
         match &mut self.transport {
             Transport::AnyTls(proxy) => proxy.send(address, packet).await,
             Transport::Hysteria2(proxy) => proxy.send(address, packet).await,
+            Transport::Mux(proxy) => proxy.send(address, packet).await,
             Transport::Shadowsocks(proxy) => proxy.send(address, packet).await,
             Transport::Snell(proxy) => proxy.send(address, packet).await,
             Transport::Socks5(proxy) => proxy.send(packet).await,
@@ -145,6 +153,7 @@ impl Datagram {
             let (source, data) = match &mut self.transport {
                 Transport::AnyTls(proxy) => proxy.receive().await?,
                 Transport::Hysteria2(proxy) => proxy.receive().await?,
+                Transport::Mux(proxy) => proxy.receive().await?,
                 Transport::Shadowsocks(proxy) => proxy.receive().await?,
                 Transport::Snell(proxy) => proxy.receive().await?,
                 Transport::Socks5(proxy) => return proxy.receive().await,

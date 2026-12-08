@@ -208,7 +208,10 @@ impl Proxies {
         if let Policy::Proxy(proxy) = policy {
             use crate::outbound::Entry;
             view["dialer-proxy"] = json!(proxy.dialer_proxy());
-            match proxy.as_ref() {
+            let mux = matches!(proxy.as_ref(), Entry::Mux(_));
+            view["smux"] = mux.into();
+            match proxy.udp_adapter() {
+                Entry::Mux(_) => view["uot"] = true.into(),
                 Entry::Vless(proxy) => {
                     view["uot"] = true.into();
                     view["xudp"] = proxy.xudp.into();

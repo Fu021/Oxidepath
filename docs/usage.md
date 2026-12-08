@@ -106,6 +106,25 @@ rules:
 
 Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
+## 出站流量复用
+
+节点可通过 `smux.enabled: true` 使用默认的 `h2mux`，把多个 TCP 连接和 UDP 会话放在同一条出站连接上。对端需要支持 sing-mux 入站。
+
+```yaml
+proxies:
+  - name: Relay
+    type: ss
+    server: 192.0.2.20
+    port: 1080
+    cipher: aes-128-gcm
+    password: example-password
+    smux:
+      enabled: true
+      max-connections: 1
+```
+
+`padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。
+
 ## 流量域名探测
 
 设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名、HTTP/2 的 `:authority` 或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。配置 QUIC 后，也可从 UDP Initial 数据报提取 SNI，回包保留原目标地址。

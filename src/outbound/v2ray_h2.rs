@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use axum::http::{Method, Request, Uri, header};
+use axum::http::{Method, Request, StatusCode, Uri, header};
 use h2::{RecvStream, SendStream, client};
 use hyper::body::{Buf, Bytes};
 use rand::seq::IndexedRandom;
@@ -69,7 +69,7 @@ impl Client {
             .send_request(request, false)
             .map_err(io::Error::other)?;
         Ok(Stream {
-            receive: response.await.map_err(io::Error::other)?.into_body(),
+            receive: Receive::Ready(response.await.map_err(io::Error::other)?.into_body()),
             send,
             pending: Bytes::new(),
             send_closed: false,
@@ -78,10 +78,26 @@ impl Client {
 }
 
 pub(crate) struct Stream {
-    receive: RecvStream,
+    receive: Receive,
     send: SendStream<Bytes>,
     pending: Bytes,
     send_closed: bool,
+}
+
+enum Receive {
+    Waiting(client::ResponseFuture),
+    Ready(RecvStream),
+}
+
+impl Stream {
+    pub(crate) fn connect(response: client::ResponseFuture, send: SendStream<Bytes>) -> Self {
+        Self {
+            receive: Receive::Waiting(response),
+            send,
+            pending: Bytes::new(),
+            send_closed: false,
+        }
+    }
 }
 
 impl AsyncRead for Stream {
@@ -94,15 +110,27 @@ impl AsyncRead for Stream {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if let Receive::Waiting(response) = &mut stream.receive {
+            let response = ready!(Pin::new(response).poll(context)).map_err(io::Error::other)?;
+            if response.status() != StatusCode::OK {
+                return Poll::Ready(Err(io::Error::other(format!(
+                    "HTTP/2 CONNECT returned {}",
+                    response.status()
+                ))));
+            }
+            stream.receive = Receive::Ready(response.into_body());
+        }
+        let Receive::Ready(receive) = &mut stream.receive else {
+            unreachable!()
+        };
         while stream.pending.is_empty() {
-            let Some(data) = ready!(stream.receive.poll_data(context)) else {
+            let Some(data) = ready!(receive.poll_data(context)) else {
                 return Poll::Ready(Ok(()));
             };
             stream.pending = data.map_err(io::Error::other)?;
         }
         let size = output.remaining().min(stream.pending.len());
-        stream
-            .receive
+        receive
             .flow_control()
             .release_capacity(size)
             .map_err(io::Error::other)?;

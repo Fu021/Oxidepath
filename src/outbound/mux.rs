@@ -1,0 +1,398 @@
+mod padding;
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, ready},
+};
+
+use axum::http::{Method, Request};
+use futures_util::future::BoxFuture;
+use hyper::body::Bytes;
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::Mutex,
+    task::JoinHandle,
+};
+
+use super::{Entry, Policy, Selection, encode_socks_address, group::invalid, v2ray_h2};
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{BoxedProxyStream, Target, dial_policy, inner},
+};
+
+pub(crate) const DESTINATION: &str = "sp.mux.sing-box.arpa";
+const PORT: u16 = 444;
+const UDP_WITH_ADDRESS: u16 = 3;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(super) struct Options {
+    enabled: bool,
+    protocol: String,
+    max_connections: i64,
+    min_streams: i64,
+    max_streams: i64,
+    padding: bool,
+    statistic: bool,
+    only_tcp: bool,
+    brutal_opts: Brutal,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Brutal {
+    enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Smux,
+    Yamux,
+    H2,
+}
+
+pub(crate) struct Mux {
+    pub inner: Arc<Entry>,
+    pub only_tcp: bool,
+    options: Options,
+    protocol: Protocol,
+    sessions: Mutex<Vec<Arc<Session>>>,
+}
+
+struct Session {
+    sender: h2::client::SendRequest<Bytes>,
+    active: AtomicUsize,
+    reader: JoinHandle<()>,
+    remote: IpAddr,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+struct Lease(Arc<Session>);
+
+impl Lease {
+    fn new(session: &Arc<Session>) -> Self {
+        session.active.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(session))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Mux {
+    pub(super) fn wrap(entry: Entry, options: Options) -> io::Result<Entry> {
+        if !options.enabled {
+            return Ok(entry);
+        }
+        let protocol = match options.protocol.as_str() {
+            "" | "h2mux" => Protocol::H2,
+            "smux" => Protocol::Smux,
+            "yamux" => Protocol::Yamux,
+            _ => {
+                return Err(invalid(format!(
+                    "unknown mux protocol {:?}",
+                    options.protocol
+                )));
+            }
+        };
+        Ok(Entry::Mux(Box::new(Self {
+            inner: Arc::new(entry),
+            only_tcp: options.only_tcp,
+            options,
+            protocol,
+            sessions: Mutex::new(Vec::new()),
+        })))
+    }
+
+    pub fn connect<'a>(
+        &'a self,
+        target: &'a Target,
+        config: &'a Arc<Config>,
+        resolver: Option<&'a Arc<Resolver>>,
+    ) -> BoxFuture<'a, io::Result<(BoxedProxyStream, IpAddr)>> {
+        Box::pin(async move {
+            let stream = self.open(target, 0, config, resolver).await?;
+            let remote = stream.lease.0.remote;
+            Ok((Box::new(stream) as BoxedProxyStream, remote))
+        })
+    }
+
+    pub async fn associate(
+        &self,
+        address: SocketAddr,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Association> {
+        let target = Target {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        let stream = self
+            .open(&target, UDP_WITH_ADDRESS, config, resolver)
+            .await?;
+        Ok(Association {
+            stream,
+            first: true,
+            received: Vec::new(),
+        })
+    }
+
+    async fn open(
+        &self,
+        target: &Target,
+        flags: u16,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Stream> {
+        let mut error = io::ErrorKind::BrokenPipe.into();
+        for _ in 0..2 {
+            match self.open_once(target, flags, config, resolver).await {
+                Ok(stream) => return Ok(stream),
+                Err(failure) => error = failure,
+            }
+        }
+        Err(error)
+    }
+
+    async fn open_once(
+        &self,
+        target: &Target,
+        flags: u16,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Stream> {
+        let lease = self.offer(config, resolver).await?;
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .uri("localhost")
+            .body(())
+            .map_err(io::Error::other)?;
+        let (response, send) = lease
+            .0
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(io::Error::other)?
+            .send_request(request, false)
+            .map_err(io::Error::other)?;
+        let mut stream = v2ray_h2::Stream::connect(response, send);
+        let mut header = flags.to_be_bytes().to_vec();
+        encode_socks_address(target, &mut header)?;
+        stream.write_all(&header).await?;
+        Ok(Stream {
+            stream,
+            lease,
+            response_pending: true,
+        })
+    }
+
+    async fn offer(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Lease> {
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|session| !session.reader.is_finished());
+        let preferred = sessions
+            .iter()
+            .map(|session| (session.active.load(Ordering::Relaxed), session))
+            .min_by_key(|(active, _)| *active);
+        if let Some((active, session)) = preferred
+            && self.reuse(active, sessions.len())
+        {
+            return Ok(Lease::new(session));
+        }
+
+        let session = Arc::new(self.open_session(config, resolver).await?);
+        let lease = Lease::new(&session);
+        sessions.push(session);
+        Ok(lease)
+    }
+
+    fn reuse(&self, active: usize, connections: usize) -> bool {
+        let options = &self.options;
+        active == 0
+            || if options.max_connections > 0 {
+                connections as i64 >= options.max_connections
+                    || (active as i64) < options.min_streams
+            } else {
+                (active as i64) < options.max_streams
+            }
+    }
+
+    async fn open_session(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Session> {
+        if !matches!(self.protocol, Protocol::H2) || self.options.brutal_opts.enabled {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let target = Target {
+            host: DESTINATION.to_owned(),
+            port: PORT,
+        };
+        let policy = Policy::Proxy(Arc::clone(&self.inner));
+        let (stream, remote) = dial_policy(&policy, &target, config, resolver).await?;
+        let mut stream: BoxedProxyStream = Box::new(stream);
+        if self.options.statistic {
+            let selection = Selection {
+                policy,
+                groups: Vec::new(),
+                provider: String::new(),
+                udp: false,
+            };
+            stream = inner::track_tcp(config, selection, &target, remote, stream);
+        }
+        let stream: BoxedProxyStream = if self.options.padding {
+            Box::new(padding::client(stream, 2).await?)
+        } else {
+            stream.write_all(&[0, 2]).await?;
+            stream
+        };
+        let (sender, connection) = h2::client::handshake(stream)
+            .await
+            .map_err(io::Error::other)?;
+        let reader = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(Session {
+            sender,
+            active: AtomicUsize::new(0),
+            reader,
+            remote,
+        })
+    }
+}
+
+struct Stream {
+    stream: v2ray_h2::Stream,
+    lease: Lease,
+    response_pending: bool,
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.response_pending {
+            let mut status = [0];
+            let mut input = ReadBuf::new(&mut status);
+            ready!(Pin::new(&mut self.stream).poll_read(context, &mut input))?;
+            match input.filled() {
+                [0] => self.response_pending = false,
+                [] => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                _ => return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
+            }
+        }
+        Pin::new(&mut self.stream).poll_read(context, output)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
+pub(crate) struct Association {
+    stream: Stream,
+    first: bool,
+    received: Vec<u8>,
+}
+
+impl Association {
+    pub async fn send(&mut self, address: SocketAddr, packet: &[u8]) -> io::Result<()> {
+        let first = std::mem::take(&mut self.first);
+        if first && packet.is_empty() {
+            return Ok(());
+        }
+        let length = u16::try_from(packet.len()).map_err(invalid)?;
+        let mut frame = Vec::with_capacity(packet.len() + 21);
+        encode_socks_address(
+            &Target {
+                host: address.ip().to_string(),
+                port: address.port(),
+            },
+            &mut frame,
+        )?;
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(packet);
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        loop {
+            if let Some((address, body, end)) = datagram(&self.received)? {
+                let packet = self.received[body..end].to_vec();
+                self.received.drain(..end);
+                return Ok((address, packet));
+            }
+            if self.stream.read_buf(&mut self.received).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+}
+
+fn datagram(data: &[u8]) -> io::Result<Option<(SocketAddr, usize, usize)>> {
+    let (family, bytes) = match data.first() {
+        None => return Ok(None),
+        Some(1) => (4, 4),
+        Some(4) => (6, 16),
+        _ => return Err(invalid("invalid sing-mux UDP source")),
+    };
+    let port_at = 1 + bytes;
+    let body = port_at + 4;
+    let Some(header) = data.get(..body) else {
+        return Ok(None);
+    };
+    let ip = if family == 4 {
+        IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(&header[1..port_at]).unwrap(),
+        ))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(&header[1..port_at]).unwrap(),
+        ))
+    };
+    let port = u16::from_be_bytes([header[port_at], header[port_at + 1]]);
+    let length = u16::from_be_bytes([header[port_at + 2], header[port_at + 3]]);
+    let end = body + usize::from(length);
+    Ok((data.len() >= end).then_some((SocketAddr::new(ip.to_canonical(), port), body, end)))
+}
