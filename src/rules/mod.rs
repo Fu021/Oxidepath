@@ -482,7 +482,7 @@ impl Condition {
             | Self::DomainKeyword(_)
             | Self::DomainRegex(_)
             | Self::DomainWildcard(_)
-            | Self::GeoSite(_) => self.matches_domain(flow.host),
+            | Self::GeoSite(_) => self.matches_domain(flow.rule_host()),
             Self::Inbound { kind, values, .. } => {
                 values.iter().any(|value| kind.matches(value, flow))
             }
@@ -555,6 +555,29 @@ impl Condition {
             Self::DomainRegex(pattern) => pattern.is_match(host).unwrap_or(false),
             Self::DomainWildcard(pattern) => wildcard_matches(pattern, host),
             Self::GeoSite(site) => site.matches(host),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matches_ip(&self, address: IpAddr) -> bool {
+        match self {
+            Self::Ip {
+                matcher,
+                source: false,
+                ..
+            } => matcher.matches(address),
+            Self::GeoIp {
+                region,
+                source: false,
+                ..
+            } => region.matches(address),
+            Self::Asn {
+                matcher,
+                source: false,
+                ..
+            } => matcher
+                .lookup(address)
+                .is_some_and(|(number, _)| matcher.number == number),
             _ => false,
         }
     }
@@ -963,6 +986,14 @@ struct RuleContext<'a> {
 }
 
 impl RuleContext<'_> {
+    fn rule_host(&self) -> &str {
+        if self.source.sniff_host.is_empty() {
+            self.host
+        } else {
+            self.source.sniff_host
+        }
+    }
+
     /// Looks up the client process once, the first time a rule needs it.
     async fn process(&mut self) -> Option<Arc<Owner>> {
         if self.process.is_none() {
@@ -1029,8 +1060,12 @@ impl RuleContext<'_> {
 
     async fn matches_set(&mut self, rules: &Rules, swap: bool, allow_resolve: bool) -> bool {
         match rules {
-            Rules::Domain(domains) => !self.host.is_empty() && domains.contains(self.host),
-            Rules::MrsDomain(domains) => !self.host.is_empty() && domains.contains(self.host),
+            Rules::Domain(domains) => {
+                !self.rule_host().is_empty() && domains.contains(self.rule_host())
+            }
+            Rules::MrsDomain(domains) => {
+                !self.rule_host().is_empty() && domains.contains(self.rule_host())
+            }
             Rules::Ipcidr(networks) => {
                 if allow_resolve {
                     self.resolve().await;

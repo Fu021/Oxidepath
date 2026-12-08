@@ -158,6 +158,7 @@ impl Listener {
                 proxy: "",
                 rule: "",
                 user,
+                sniff_host: "",
             },
             Self::Named(listener) => RouteSource {
                 address,
@@ -168,6 +169,7 @@ impl Listener {
                 proxy: &listener.proxy,
                 rule: &listener.rule,
                 user,
+                sniff_host: "",
             },
             Self::Tunnel(tunnel) => RouteSource {
                 address,
@@ -178,6 +180,7 @@ impl Listener {
                 proxy: &tunnel.proxy,
                 rule: &tunnel.rule,
                 user,
+                sniff_host: "",
             },
         }
     }
@@ -220,6 +223,52 @@ struct Peer {
 }
 
 impl Peer {
+    async fn relay<Stream: RelayStream>(
+        &self,
+        mut client: BufReader<Stream>,
+        mut target: Target,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+        (inbound_type, user): (&'static str, &str),
+        mut prefix: Vec<u8>,
+    ) -> io::Result<()> {
+        let sniff_host = self
+            .sniff(&mut client, &mut prefix, &mut target, snapshot)
+            .await;
+        let origin = self
+            .open_with_host(target, snapshot, manager, inbound_type, user, &sniff_host)
+            .await?;
+        relay(client, origin, &prefix).await
+    }
+
+    async fn sniff(
+        &self,
+        client: &mut (impl AsyncRead + Unpin),
+        prefix: &mut Vec<u8>,
+        target: &mut Target,
+        snapshot: &Snapshot,
+    ) -> String {
+        let config = &snapshot.config;
+        let Some(detected) = config
+            .sniffer
+            .sniff_tcp(
+                client,
+                prefix,
+                target,
+                self.source.ip(),
+                config,
+                snapshot.resolver.as_deref(),
+            )
+            .await
+        else {
+            return String::new();
+        };
+        if detected.override_destination {
+            target.host.clone_from(&detected.host);
+        }
+        detected.host
+    }
+
     async fn open(
         &self,
         target: Target,
@@ -228,10 +277,23 @@ impl Peer {
         inbound_type: &'static str,
         user: &str,
     ) -> io::Result<Metered<TcpTunnel>> {
+        self.open_with_host(target, snapshot, manager, inbound_type, user, "")
+            .await
+    }
+
+    async fn open_with_host(
+        &self,
+        target: Target,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+        inbound_type: &'static str,
+        user: &str,
+        sniff_host: &str,
+    ) -> io::Result<Metered<TcpTunnel>> {
         let config = &snapshot.config;
         let mode = config.settings().mode;
         let resolver = snapshot.resolver.as_deref();
-        let source = self.listener.route_source(
+        let mut source = self.listener.route_source(
             self.source,
             self.inbound.port(),
             Network::Tcp,
@@ -239,6 +301,7 @@ impl Peer {
             self.dscp,
             user,
         );
+        source.sniff_host = sniff_host;
         let route = route_target(target, source, config, resolver, Network::Tcp)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
@@ -281,6 +344,7 @@ impl Peer {
                 special_proxy: source.proxy.to_owned(),
                 special_rules: route.special_rules,
                 host: route.host,
+                sniff_host: sniff_host.to_owned(),
                 dns_mode: route.dns_mode,
                 rule: route.rule,
                 process: route.process,

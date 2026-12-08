@@ -106,6 +106,24 @@ rules:
 
 Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
+## 流量域名探测
+
+设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。
+
+```yaml
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080]
+      override-destination: false
+    TLS:
+      ports: [443]
+  skip-domain: ['+.example.invalid']
+```
+
+`force-domain` 可让指定域名即使已有目标域名也参加探测。`skip-src-address` 和 `skip-dst-address` 可排除匹配的地址。`PATCH /configs` 的 `sniffing` 可切换运行中的探测，连接 API 通过 `sniffHost` 回显探测结果。
+
 ## 配置命名监听器
 
 ```yaml

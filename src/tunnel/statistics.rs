@@ -57,6 +57,7 @@ pub struct Metadata {
     pub special_proxy: String,
     pub special_rules: String,
     pub host: String,
+    pub sniff_host: String,
     pub destination: Option<IpAddr>,
     pub source_asn: String,
     pub destination_asn: String,
@@ -147,7 +148,7 @@ impl Serialize for Metadata {
         object.serialize_field("specialRules", &self.special_rules)?;
         object.serialize_field("remoteDestination", &self.remote)?;
         object.serialize_field("dscp", &self.dscp)?;
-        object.serialize_field("sniffHost", "")?;
+        object.serialize_field("sniffHost", &self.sniff_host)?;
         object.end()
     }
 }

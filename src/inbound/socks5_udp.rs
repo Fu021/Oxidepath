@@ -746,7 +746,7 @@ pub(super) async fn run_session(
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
                         network: "udp", inbound_type, dscp: inbound.dscp, inbound_name: inbound.listener.metadata_name(Network::Udp),
                         inbound_user: user.to_owned(), rematch_name, special_proxy: source.proxy.to_owned(), special_rules,
-                        host, dns_mode, rule, source_asn, destination_asn, process,
+                        host, sniff_host: String::new(), dns_mode, rule, source_asn, destination_asn, process,
                     }, config.settings().mode));
                 }
                 if let Some(guard) = &guard {

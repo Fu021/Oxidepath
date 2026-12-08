@@ -42,6 +42,7 @@ pub(crate) fn register(
             target.host.clone()
         },
         destination,
+        sniff_host: String::new(),
         source_asn: String::new(),
         destination_asn: String::new(),
         destination_port: target.port,

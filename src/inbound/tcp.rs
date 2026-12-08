@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, access::Credentials, http,
-    named::Server, relay, transparent,
+    named::Server, transparent,
 };
 
 const MAX_SOCKS4_FIELD: u64 = 256;
@@ -227,8 +227,16 @@ async fn handle(
     };
     if protocol == Protocol::Tproxy {
         let target = transparent::target(stream.local_addr()?);
-        let origin = peer.open(target, &snapshot, &manager, "TProxy", "").await?;
-        return relay(BufReader::new(stream), origin, &[]).await;
+        return peer
+            .relay(
+                BufReader::new(stream),
+                target,
+                &snapshot,
+                &manager,
+                ("TProxy", ""),
+                Vec::new(),
+            )
+            .await;
     }
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
@@ -263,8 +271,15 @@ pub(super) async fn serve_redirected(
         inbound: stream.local_addr()?,
         listener,
     };
-    let origin = peer.open(target, snapshot, manager, "Redir", "").await?;
-    relay(BufReader::new(stream), origin, &[]).await
+    peer.relay(
+        BufReader::new(stream),
+        target,
+        snapshot,
+        manager,
+        ("Redir", ""),
+        Vec::new(),
+    )
+    .await
 }
 
 async fn serve(
@@ -307,10 +322,15 @@ async fn serve(
         copy(&mut client, &mut sink()).await?;
         return Ok(());
     };
-    let origin = peer
-        .open(target, &snapshot, &manager, inbound_type, &user)
-        .await?;
-    relay(client, origin, &[]).await
+    peer.relay(
+        client,
+        target,
+        &snapshot,
+        &manager,
+        (inbound_type, &user),
+        Vec::new(),
+    )
+    .await
 }
 
 pub async fn listen(

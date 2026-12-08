@@ -9,6 +9,7 @@ pub(crate) mod shadowaead;
 pub(crate) mod shadowtls;
 pub(crate) mod shaped_tls;
 pub(crate) mod snell;
+pub(crate) mod sniffer;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod tuic;
@@ -62,6 +63,7 @@ pub(crate) struct RouteSource<'a> {
     pub proxy: &'a str,
     pub rule: &'a str,
     pub user: &'a str,
+    pub sniff_host: &'a str,
 }
 
 impl<'a> RouteSource<'a> {

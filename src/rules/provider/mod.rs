@@ -299,6 +299,20 @@ impl RuleProvider {
         !matches!(self.behavior, Behavior::Ipcidr)
     }
 
+    pub(crate) fn supports_ip_matching(&self) -> bool {
+        !matches!(self.behavior, Behavior::Domain)
+    }
+
+    pub(crate) fn matches_ip(&self, address: std::net::IpAddr) -> bool {
+        match &*self.rules() {
+            Rules::Ipcidr(networks) => networks.contains(address),
+            Rules::Classical(conditions) => conditions
+                .iter()
+                .any(|condition| condition.matches_ip(address)),
+            Rules::Domain(_) | Rules::MrsDomain(_) => false,
+        }
+    }
+
     pub(crate) fn matches_domain(&self, host: &str) -> bool {
         match &*self.rules() {
             Rules::Domain(domains) => domains.contains(host),

@@ -98,6 +98,7 @@ struct RawConfig {
     disable_keep_alive: bool,
     interface_name: String,
     routing_mark: i64,
+    sniffer: crate::tunnel::sniffer::RawSniffer,
     hosts: HashMap<String, RawHost>,
     dns: RawDnsConfig,
     ipv6: Option<bool>,
@@ -169,6 +170,7 @@ pub struct Config {
     pub inbound: Access,
     pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
+    pub(crate) sniffer: crate::tunnel::sniffer::Sniffer,
     pub controller: Option<SocketAddr>,
     pub(crate) controller_cors: CorsSettings,
     pub secret: String,
@@ -194,6 +196,7 @@ pub struct Settings {
     pub(crate) find_process_mode: FindMode,
     log_level: LogLevel,
     ipv6: bool,
+    pub(crate) sniffing: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +206,7 @@ pub struct SettingsPatch {
     find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
     ipv6: Option<bool>,
+    sniffing: Option<bool>,
     tcp_concurrent: Option<bool>,
     interface_name: Option<String>,
 }
@@ -298,6 +302,8 @@ impl Config {
         };
         let (rules, sub_rules) =
             RuleTable::parse_tables(&raw.rules, raw.sub_rules, sources, &outbounds)?;
+        let sniffer = raw.sniffer.parse(sources)?;
+        let sniffing = sniffer.enabled;
         let ipv6 = raw.ipv6.unwrap_or(true);
         let controller = if raw.external_controller.is_empty() {
             None
@@ -333,6 +339,7 @@ impl Config {
             #[cfg(target_os = "linux")]
             tun,
             inbound,
+            sniffer,
             hosts: Arc::clone(&hosts),
             dns: raw.dns.parse(
                 ipv6,
@@ -370,6 +377,7 @@ impl Config {
                 find_process_mode: raw.find_process_mode,
                 log_level: raw.log_level,
                 ipv6,
+                sniffing,
             }),
         })
     }
@@ -433,6 +441,9 @@ impl Config {
         }
         if let Some(ipv6) = patch.ipv6 {
             settings.ipv6 = ipv6;
+        }
+        if let Some(sniffing) = patch.sniffing {
+            settings.sniffing = sniffing;
         }
         drop(settings);
         let mut dialing = self.dialing.write().unwrap();

@@ -35,6 +35,7 @@ async fn connect(
         proxy,
         rule: "",
         user: "",
+        sniff_host: "",
     };
     let route = route_target(
         target,

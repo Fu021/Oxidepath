@@ -28,7 +28,7 @@ use crate::{
     tunnel::{Target, statistics::Manager},
 };
 
-use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream, relay};
+use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream};
 
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const MAX_IDLE_ORIGINS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -221,9 +221,17 @@ impl Proxy {
         tokio::spawn(async move {
             if let Ok(client) = upgraded.await
                 && let Ok(parts) = client.downcast::<TokioIo<BufReader<Stream>>>()
-                && let Ok(origin) = peer.open(target, &snapshot, &manager, "HTTPS", &user).await
             {
-                let _ = relay(parts.io.into_inner(), origin, &parts.read_buf).await;
+                let _ = peer
+                    .relay(
+                        parts.io.into_inner(),
+                        target,
+                        &snapshot,
+                        &manager,
+                        ("HTTPS", &user),
+                        parts.read_buf.to_vec(),
+                    )
+                    .await;
             }
         });
         let mut response = status(StatusCode::OK);

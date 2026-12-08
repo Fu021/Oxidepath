@@ -94,6 +94,7 @@ impl Dialer<'_> {
                     proxy: "",
                     rule: "",
                     user: "",
+                    sniff_host: "",
                 };
                 let decision = RuleTable::policy(
                     config,
