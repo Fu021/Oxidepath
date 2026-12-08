@@ -261,9 +261,9 @@ def exercise_custom_layout(binary, reference, running_service, check_config, soc
                     trust = {"SSL_CERT_FILE": str(authority)}
                     with running_service(binary, configuration, proxy_port, environment=trust):
                         wait_for_stream(proxy_port, ready)
-                        results[f"{prefix}-tcp"] = stream_probe(
-                            proxy_port, TARGET, origin, b"xhttp custom layout" * 256,
-                        )
+                        if not stream_probe(proxy_port, TARGET, origin, b"xhttp custom layout" * 256):
+                            raise AssertionError(f"{prefix}-tcp did not echo the complete payload")
+                        results[f"{prefix}-tcp"] = True
                     with running_service(binary, configuration, proxy_port, environment=trust):
                         wait_for_stream(proxy_port, ready)
                         with udp_socket() as sender:
