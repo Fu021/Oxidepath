@@ -130,6 +130,7 @@ from system_hosts_cases import exercise_system_hosts
 from tunnel_cases import exercise_tunnels
 from udp_cases import exercise_udp
 from unified_delay_cases import exercise_unified_delay
+from v2ray_dialer_cases import exercise_v2ray_dialer
 from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
@@ -918,6 +919,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_trojan(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
+    results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

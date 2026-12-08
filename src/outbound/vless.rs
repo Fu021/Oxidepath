@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, dial_endpoint,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
         statistics::make_id,
         vision,
         vless::{
@@ -65,6 +65,7 @@ pub(crate) struct VlessOptions {
     packet_addr: bool,
     xudp: bool,
     packet_encoding: String,
+    dialer_proxy: String,
 }
 
 enum Transport {
@@ -83,6 +84,7 @@ pub(crate) struct Vless {
     pub server: Target,
     pub udp: bool,
     pub xudp: bool,
+    pub dialer_proxy: String,
     uuid: [u8; 16],
     vision: bool,
     tls: Option<Arc<tls::TransportClient>>,
@@ -91,8 +93,11 @@ pub(crate) struct Vless {
 
 pub(crate) type VlessStream = Either<UnpaddedStream, Box<vision::Stream>>;
 
+type XhttpTransport = Box<Either<xhttp::Stream, xhttp::h3::Stream>>;
+type UnpaddedTransport = Either<V2rayTransport, Either<XhttpTransport, BoxedProxyStream>>;
+
 pub(crate) struct UnpaddedStream {
-    stream: Either<V2rayTransport, Box<Either<xhttp::Stream, xhttp::h3::Stream>>>,
+    stream: UnpaddedTransport,
     response: ResponseHeader,
 }
 
@@ -236,6 +241,7 @@ impl Vless {
                 port: options.port,
             },
             udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
             xudp,
             uuid: parse_uuid(&options.uuid),
             vision,
@@ -304,7 +310,7 @@ impl Vless {
         stream.write_all(&self.header(command, target)?).await?;
         Ok((
             Either::Left(UnpaddedStream {
-                stream: Either::Right(Box::new(stream)),
+                stream: Either::Right(Either::Left(Box::new(stream))),
                 response: ResponseHeader::default(),
             }),
             remote,
@@ -336,6 +342,9 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
+        if !self.dialer_proxy.is_empty() {
+            return self.open_chained(command, target, config, resolver).await;
+        }
         if matches!(&self.transport, Transport::Xhttp(client) if client.is_http3() || client.is_pooled())
         {
             return self.open_xhttp(command, target, config, resolver).await;
@@ -392,56 +401,114 @@ impl Vless {
                 remote,
             ));
         }
-        let mut stream = match &self.tls {
+        let stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
-        let stream = match &self.transport {
-            Transport::Tcp => {
-                stream.write_all(&header).await?;
-                stream.flush().await?;
-                Either::Left(stream)
-            }
-            Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
-                websocket.connect(stream, &header).await?,
-            ))),
-            Transport::Grpc(_) => unreachable!(),
-            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Box::new(client.connect(stream, &header).await?),
-            )))),
-            Transport::H2(client) => {
-                let mut h2 = client.connect(stream).await?;
-                h2.write_all(&header).await?;
-                Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
-            }
-            Transport::Xhttp(client) => {
-                let upload = if client.requires_upload_socket() {
-                    let socket = dial_endpoint(&self.server, config, resolver).await?;
-                    Some(match &self.tls {
-                        Some(tls) => tls.connect(socket, config, resolver).await?,
-                        None => Stream::Left(socket),
-                    })
-                } else {
-                    None
-                };
-                let mut stream = client.connect(stream, upload, config, resolver).await?;
-                stream.write_all(&header).await?;
-                return Ok((
-                    Either::Left(UnpaddedStream {
-                        stream: Either::Right(Box::new(stream)),
-                        response: ResponseHeader::default(),
-                    }),
-                    remote,
-                ));
-            }
-        };
+        if let Transport::Xhttp(client) = &self.transport {
+            let upload = if client.requires_upload_socket() {
+                let socket = dial_endpoint(&self.server, config, resolver).await?;
+                Some(match &self.tls {
+                    Some(tls) => tls.connect(socket, config, resolver).await?,
+                    None => Stream::Left(socket),
+                })
+            } else {
+                None
+            };
+            let mut stream = client.connect(stream, upload, config, resolver).await?;
+            stream.write_all(&header).await?;
+            return Ok((
+                Either::Left(UnpaddedStream {
+                    stream: Either::Right(Either::Left(Box::new(stream))),
+                    response: ResponseHeader::default(),
+                }),
+                remote,
+            ));
+        }
         Ok((
             Either::Left(UnpaddedStream {
-                stream: Either::Left(stream),
+                stream: Either::Left(self.open_transport(stream, &header).await?),
                 response: ResponseHeader::default(),
             }),
             remote,
         ))
+    }
+
+    async fn open_chained(
+        &self,
+        command: u8,
+        target: Option<&Target>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(VlessStream, IpAddr)> {
+        if self.vision || matches!(self.transport, Transport::Xhttp(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "VLESS Vision and XHTTP dialer-proxy transports are unsupported",
+            ));
+        }
+        check_dialer_cycle(&self.id)?;
+        let header = self.header(command, target)?;
+        let dns = resolver.map(Arc::as_ref);
+        let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
+        let (stream, remote): (BoxedProxyStream, IpAddr) =
+            if let Transport::Grpc(client) = &self.transport {
+                let (mut stream, remote) = client
+                    .connect_with(|| async {
+                        let (socket, remote) = dial().await?;
+                        Ok((
+                            grpc::secure_stream(socket, self.tls.as_deref(), config, dns).await?,
+                            remote,
+                        ))
+                    })
+                    .await?;
+                stream.write_all(&header).await?;
+                stream.flush().await?;
+                (Box::new(stream), remote)
+            } else {
+                let (socket, remote) = dial().await?;
+                let stream = match &self.tls {
+                    Some(tls) => tls.connect(socket, config, dns).await?,
+                    None => Stream::Left(socket),
+                };
+                (
+                    Box::new(self.open_transport(stream, &header).await?),
+                    remote,
+                )
+            };
+        Ok((
+            Either::Left(UnpaddedStream {
+                stream: Either::Right(Either::Right(stream)),
+                response: ResponseHeader::default(),
+            }),
+            remote,
+        ))
+    }
+
+    async fn open_transport<Io: ProxyIo + 'static>(
+        &self,
+        mut stream: Stream<Io>,
+        header: &[u8],
+    ) -> io::Result<V2rayTransport<Io>> {
+        Ok(match &self.transport {
+            Transport::Tcp => {
+                stream.write_all(header).await?;
+                stream.flush().await?;
+                Either::Left(stream)
+            }
+            Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
+                websocket.connect(stream, header).await?,
+            ))),
+            Transport::Grpc(_) | Transport::Xhttp(_) => unreachable!(),
+            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
+                Box::new(client.connect(stream, header).await?),
+            )))),
+            Transport::H2(client) => {
+                let mut h2 = client.connect(stream).await?;
+                h2.write_all(header).await?;
+                Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
+            }
+        })
     }
 }
 

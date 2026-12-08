@@ -2,6 +2,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Arc,
 };
 
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, dial_endpoint,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
         statistics::make_id,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
         vmess::{self, Cipher, Command},
@@ -60,6 +61,7 @@ pub(crate) struct VmessOptions {
     packet_encoding: String,
     global_padding: bool,
     authenticated_length: bool,
+    dialer_proxy: String,
 }
 
 enum Transport {
@@ -83,13 +85,14 @@ pub(crate) struct Vmess {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
+    pub dialer_proxy: String,
     client: vmess::Client,
     tls: Option<tls::TransportClient>,
     transport: Transport,
     encoding: PacketEncoding,
 }
 
-pub(crate) type VmessStream = vmess::Stream<V2rayTransport>;
+pub(crate) type VmessStream = vmess::Stream<Either<V2rayTransport, BoxedProxyStream>>;
 
 pub(crate) struct VmessAssociation {
     stream: VmessStream,
@@ -220,6 +223,7 @@ impl Vmess {
                 port: options.port,
             },
             udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
             client: vmess::Client::new(
                 parse_uuid(&options.uuid),
                 cipher,
@@ -240,8 +244,8 @@ impl Vmess {
     pub async fn connect(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VmessStream, IpAddr)> {
         self.open(Command::Connect(target), config, resolver).await
     }
@@ -249,8 +253,8 @@ impl Vmess {
     pub async fn associate(
         &self,
         destination: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<VmessAssociation> {
         let target = match self.encoding {
             PacketEncoding::Fixed => Target {
@@ -285,45 +289,80 @@ impl Vmess {
     async fn open(
         &self,
         command: Command<'_>,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VmessStream, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
         let handshake = self.client.handshake(command)?;
+        let dns = resolver.map(Arc::as_ref);
+        let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
         if let Transport::Grpc(client) = &self.transport {
-            let (mut stream, remote) = client
-                .connect(&self.server, self.tls.as_ref(), config, resolver)
-                .await?;
+            let (mut stream, remote) = if self.dialer_proxy.is_empty() {
+                client
+                    .connect(&self.server, self.tls.as_ref(), config, dns)
+                    .await?
+            } else {
+                client
+                    .connect_with(|| async {
+                        let (socket, remote) = dial().await?;
+                        Ok((
+                            grpc::secure_stream(socket, self.tls.as_ref(), config, dns).await?,
+                            remote,
+                        ))
+                    })
+                    .await?
+            };
             stream.write_all(&handshake.request).await?;
             stream.flush().await?;
             let stream = Either::Right(Either::Right(Either::Left(Box::new(stream))));
-            return Ok((handshake.bind(stream), remote));
+            return Ok((handshake.bind(Either::Left(stream)), remote));
         }
-        let socket = dial_endpoint(&self.server, config, resolver).await?;
-        let remote = socket.peer_addr()?.ip().to_canonical();
+        if self.dialer_proxy.is_empty() {
+            let socket = dial_endpoint(&self.server, config, dns).await?;
+            let remote = socket.peer_addr()?.ip().to_canonical();
+            let stream = self
+                .open_transport(socket, &handshake.request, config, dns)
+                .await?;
+            Ok((handshake.bind(Either::Left(stream)), remote))
+        } else {
+            let (socket, remote) = dial().await?;
+            let stream = self
+                .open_transport(socket, &handshake.request, config, dns)
+                .await?;
+            Ok((handshake.bind(Either::Right(Box::new(stream))), remote))
+        }
+    }
+
+    async fn open_transport<Io: ProxyIo + 'static>(
+        &self,
+        socket: Io,
+        request: &[u8],
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<V2rayTransport<Io>> {
         let mut stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
-        let stream = match &self.transport {
+        Ok(match &self.transport {
             Transport::Tcp => {
-                stream.write_all(&handshake.request).await?;
+                stream.write_all(request).await?;
                 stream.flush().await?;
                 Either::Left(stream)
             }
             Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
-                client.connect(stream, &handshake.request).await?,
+                client.connect(stream, request).await?,
             ))),
             Transport::Grpc(_) => unreachable!(),
             Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Box::new(client.connect(stream, &handshake.request).await?),
+                Box::new(client.connect(stream, request).await?),
             )))),
             Transport::H2(client) => {
                 let mut h2 = client.connect(stream).await?;
-                h2.write_all(&handshake.request).await?;
+                h2.write_all(request).await?;
                 Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
             }
-        };
-        Ok((handshake.bind(stream), remote))
+        })
     }
 }
 

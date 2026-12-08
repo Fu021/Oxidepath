@@ -103,9 +103,11 @@ impl Datagram {
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
-            Entry::Vmess(proxy) => {
-                Transport::Vmess(Box::new(proxy.associate(address, config, resolver).await?))
-            }
+            Entry::Vmess(proxy) => Transport::Vmess(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
+                    .await?,
+            )),
             Entry::Http(_) | Entry::Rematch(_) => return Err(io::ErrorKind::Unsupported.into()),
         };
         Ok(Self { address, transport })

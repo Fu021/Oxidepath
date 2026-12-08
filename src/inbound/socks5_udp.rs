@@ -622,7 +622,7 @@ pub(super) async fn run_session(
                                     .await.map(Box::new).map(FramedAssociation::Snell)
                             }
                             Entry::Vless(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless),
-                            Entry::Vmess(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),
+                            Entry::Vmess(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Vmess),
                             _ => unreachable!(),
                         }
                     };

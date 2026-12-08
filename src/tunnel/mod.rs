@@ -318,7 +318,7 @@ async fn dial_policy_endpoint(
                 ));
             }
             if let Entry::Vmess(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
                         Either::Left(Box::new(stream)),

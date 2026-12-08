@@ -11,7 +11,9 @@ use rand::seq::IndexedRandom;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{tls, v2ray_http::escape_path};
+use crate::tunnel::ProxyIo;
+
+use super::v2ray_http::escape_path;
 
 const MAX_WRITE: usize = 16_384;
 
@@ -48,7 +50,7 @@ impl Client {
         Ok(Self { uris })
     }
 
-    pub async fn connect(&self, stream: tls::Stream) -> io::Result<Stream> {
+    pub async fn connect(&self, stream: impl ProxyIo + 'static) -> io::Result<Stream> {
         let (client, connection) = client::handshake(stream).await.map_err(io::Error::other)?;
         tokio::spawn(async move {
             let _ = connection.await;

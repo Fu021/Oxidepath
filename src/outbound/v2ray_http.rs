@@ -74,7 +74,11 @@ impl Client {
         })
     }
 
-    pub async fn connect(&self, mut stream: tls::Stream, initial: &[u8]) -> io::Result<Stream> {
+    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: Io,
+        initial: &[u8],
+    ) -> io::Result<Stream<Io>> {
         let request = {
             let mut rng = rand::rng();
             let path = self.paths.choose(&mut rng).map_or("/", String::as_str);
@@ -129,14 +133,14 @@ pub(super) fn escape_path(path: &str) -> String {
     escaped
 }
 
-pub(crate) struct Stream {
-    inner: BufReader<tls::Stream>,
+pub(crate) struct Stream<Io = tls::Stream> {
+    inner: BufReader<Io>,
     header_remaining: usize,
     line_break: bool,
     body_started: bool,
 }
 
-impl AsyncRead for Stream {
+impl<Io: AsyncRead + Unpin> AsyncRead for Stream<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -174,7 +178,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,

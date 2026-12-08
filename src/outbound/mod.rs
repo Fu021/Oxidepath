@@ -38,13 +38,18 @@ use std::{
 };
 
 use serde::Deserialize;
+use tokio::net::TcpStream;
 use tokio_util::either::Either;
 
-type V2rayTransport = Either<
-    tls::Stream,
-    Either<Box<websocket::Transport>, Either<Box<crate::tunnel::grpc::Stream>, V2rayHttpTransport>>,
+type V2rayTransport<Io = TcpStream> = Either<
+    tls::Stream<Io>,
+    Either<
+        Box<websocket::Transport<tls::Stream<Io>>>,
+        Either<Box<crate::tunnel::grpc::Stream>, V2rayHttpTransport<Io>>,
+    >,
 >;
-type V2rayHttpTransport = Either<Box<v2ray_http::Stream>, Box<v2ray_h2::Stream>>;
+type V2rayHttpTransport<Io> =
+    Either<Box<v2ray_http::Stream<tls::Stream<Io>>>, Box<v2ray_h2::Stream>>;
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};
@@ -217,6 +222,8 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.dialer_proxy,
             Self::AnyTls(proxy) => &proxy.dialer_proxy,
             Self::Snell(proxy) => &proxy.dialer_proxy,
+            Self::Vmess(proxy) => &proxy.dialer_proxy,
+            Self::Vless(proxy) => &proxy.dialer_proxy,
             _ => "",
         }
     }
