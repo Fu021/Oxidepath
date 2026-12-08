@@ -39,7 +39,7 @@ def exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_
                     node |= {"plugin": "obfs", "plugin-opts": {"mode": plugin}}
                 config = {
                     "mixed-port": proxy, "secret": SECRET, "external-controller": f"{LOOPBACK}:{controller}",
-                    "proxies": [definition(relay, "First"), node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,SS"],
+                    "proxies": [definition(relay, "First"), node], "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,SS"],
                 }
                 server = {
                     "listeners": [listener], "hosts": {"remote.dialer.test": LOOPBACK},
@@ -141,7 +141,7 @@ def exercise_plugin(binary, running_service, socks_address, node, origin, ready,
         proxy, = available_ports(1, udp=True)
         config = {
             "mixed-port": proxy, "proxies": [definition(relay, "First"), node],
-            "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,SS"],
+            "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,SS"],
         }
         with running_service(binary, json.dumps(config), proxy, environment=trust):
             wait_for_stream(proxy, ready)
@@ -180,7 +180,7 @@ def exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_addre
                         "server": LOOPBACK, "cipher": cipher, "password": key, "udp-over-tcp": False,
                     },
                 ],
-                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,SS"],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,SS"],
             }
             with (
                 running_service(reference, json.dumps(server), upstream),
