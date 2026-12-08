@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use axum::http::{Request, header::ACCEPT};
 use hyper::body::{Buf, Bytes};
@@ -69,6 +69,23 @@ impl Client {
     ) -> io::Result<Vec<u8>> {
         self.exchange(url, || dialer.quic(&self.config, &target))
             .await
+    }
+
+    pub(super) async fn exchange_over<D, SocketFuture>(
+        &self,
+        address: SocketAddr,
+        server_name: &str,
+        url: Url,
+        socket: impl Fn() -> SocketFuture + Sync,
+    ) -> io::Result<Vec<u8>>
+    where
+        D: quic::Datagram,
+        SocketFuture: Future<Output = io::Result<D>> + Send,
+    {
+        self.exchange(url, || async {
+            quic::connect_over(&self.config, address, server_name, socket().await?).await
+        })
+        .await
     }
 
     async fn exchange<Fut>(&self, url: Url, open: impl Fn() -> Fut) -> io::Result<Vec<u8>>

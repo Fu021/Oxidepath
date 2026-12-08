@@ -10,13 +10,13 @@ use url::Url;
 use crate::{
     config::Config,
     dns::{
-        DohServer, DotServer, Resolver, exchange_frame, first_response, lookup_addresses,
-        parse_response,
+        DohServer, DoqServer, DotServer, Resolver, exchange_frame, first_response,
+        lookup_addresses, parse_response,
     },
-    tunnel::Target,
+    tunnel::{Target, quic},
 };
 
-use super::{MAX_PACKET, Session, invalid};
+use super::{MAX_PACKET, Session, Stack, invalid};
 
 pub(super) struct RemoteDns(Vec<NameServer>);
 
@@ -31,6 +31,7 @@ enum Transport {
     Tcp,
     Tls(Arc<DotServer>),
     Http(Arc<DohServer>),
+    Quic(Arc<DoqServer>),
 }
 
 impl RemoteDns {
@@ -118,7 +119,14 @@ impl NameServer {
                     transport: Transport::Http(Arc::new(upstream)),
                 }));
             }
-            "quic" | "dhcp" | "rcode" | "system" => {
+            "quic" => {
+                let upstream = DoqServer::parse(server)?;
+                return Ok(Some(Self {
+                    target: upstream.target(),
+                    transport: Transport::Quic(Arc::new(upstream)),
+                }));
+            }
+            "dhcp" | "rcode" | "system" => {
                 Url::parse(server).map_err(invalid)?;
                 return Ok(None);
             }
@@ -171,6 +179,23 @@ impl Endpoint {
             .stacks
             .for_ip(address.ip())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        match &self.transport {
+            Transport::Quic(server) => {
+                return server
+                    .exchange_over(address, request, async || {
+                        VirtualDatagram::open(stack, address).await
+                    })
+                    .await;
+            }
+            Transport::Http(server) if server.uses_http3() => {
+                return server
+                    .exchange_over(address, request, async || {
+                        VirtualDatagram::open(stack, address).await
+                    })
+                    .await;
+            }
+            _ => {}
+        }
         if matches!(self.transport, Transport::Udp) {
             let local = SocketAddr::new(stack.address, 0);
             let socket = stack.net.udp_bind(local).await?;
@@ -193,6 +218,43 @@ impl Endpoint {
             Transport::Udp | Transport::Tcp => exchange_frame(stream, packet, request).await,
             Transport::Tls(server) => server.exchange_on(stream, packet, request).await,
             Transport::Http(server) => server.exchange_on(stream, request).await,
+            Transport::Quic(_) => unreachable!(),
+        }
+    }
+}
+
+struct VirtualDatagram {
+    socket: tokio_smoltcp::UdpSocket,
+    address: SocketAddr,
+    buffer: Vec<u8>,
+}
+
+impl VirtualDatagram {
+    async fn open(stack: &Stack, address: SocketAddr) -> io::Result<Self> {
+        let socket = stack
+            .net
+            .udp_bind(SocketAddr::new(stack.address, 0))
+            .await?;
+        Ok(Self {
+            socket,
+            address,
+            buffer: vec![0; MAX_PACKET],
+        })
+    }
+}
+
+impl quic::Datagram for VirtualDatagram {
+    async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.socket.send_to(data, self.address).await?;
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let (len, source) = self.socket.recv_from(&mut self.buffer).await?;
+            if source == self.address {
+                return Ok(self.buffer[..len].to_vec());
+            }
         }
     }
 }

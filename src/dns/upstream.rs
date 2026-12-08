@@ -35,7 +35,7 @@ pub(super) use fallback::RawFallbackFilter;
 pub(crate) use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
-use quic::QuicServer;
+pub(crate) use quic::QuicServer;
 use route::{Dialer, Selector, Udp, datagram::Datagram};
 pub(crate) use tls::TlsServer;
 

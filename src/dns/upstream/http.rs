@@ -14,7 +14,11 @@ use reqwest::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Url};
 
-use crate::{egress, outbound::https_dns_config, tunnel::Target};
+use crate::{
+    egress,
+    outbound::https_dns_config,
+    tunnel::{Target, quic},
+};
 
 use super::{
     Bootstrap, DNS_TIMEOUT, MAX_DNS_PACKET, encrypted::UpstreamOptions, parse_response,
@@ -104,12 +108,36 @@ impl HttpServer {
         }
     }
 
+    pub(crate) fn uses_http3(&self) -> bool {
+        matches!(self.transport, Transport::Http3(_))
+    }
+
+    pub(crate) async fn exchange_over<D, SocketFuture>(
+        &self,
+        address: SocketAddr,
+        request: &Message,
+        socket: impl Fn() -> SocketFuture + Sync,
+    ) -> io::Result<Message>
+    where
+        D: quic::Datagram,
+        SocketFuture: Future<Output = io::Result<D>> + Send,
+    {
+        let Transport::Http3(client) = &self.transport else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let target = self.target()?;
+        self.exchange_with(request, |url| {
+            client.exchange_over(address, &target.host, url, socket)
+        })
+        .await
+    }
+
     pub(crate) async fn exchange_on(
         &self,
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         request: &Message,
     ) -> io::Result<Message> {
-        if matches!(self.transport, Transport::Http3(_)) {
+        if self.uses_http3() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let target = self.target()?;

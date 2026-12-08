@@ -5,7 +5,7 @@ from hysteria2_cases import rejects
 from reload_cases import available_ports
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from udp_cases import udp_socket
-from wireguard_cases import DNS_PORT, IPV4, IPV6, PRIVATE, PUBLIC, b64, wireguard_echo
+from wireguard_cases import DNS_PORT, IPV4, IPV6, PRIVATE, PUBLIC, b64, wait_for_wireguard, wireguard_echo
 
 
 DNS4 = "wireguard-dns4.invalid"
@@ -52,7 +52,7 @@ def exercise_wireguard_dns(binary, fixture, running_service, check_config, socks
                 prefix = f"wireguard-remote-dns-{label}"
                 with running_service(binary, json.dumps(config), proxy):
                     wait_for_stream(proxy, ready)
-                    assert stream_probe(proxy, IPV4, echo, b"wireguard-ready")
+                    wait_for_wireguard(proxy, echo)
                     for family, name, ip in ((4, DNS4, IPV4), (6, DNS6, IPV6)):
                         results[f"{prefix}-tcp-ipv{family}"] = stream_probe(proxy, name, echo, b"wireguard-resolved-tcp")
                         results[f"{prefix}-udp-ipv{family}"] = probe_udp(

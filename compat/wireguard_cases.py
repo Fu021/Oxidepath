@@ -26,6 +26,8 @@ RESERVED = bytes((1, 2, 17))
 DNS_PORT = 15353
 DOT_PORT = 15443
 DOH_PORT = 18443
+DOQ_PORT = 17443
+DOH3_PORT = 19443
 
 
 def b64(data):
@@ -35,7 +37,7 @@ def b64(data):
 @contextmanager
 def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=()):
     echo, = available_ports(1)
-    while echo in (DNS_PORT, DOT_PORT, DOH_PORT):
+    while echo in (DNS_PORT, DOT_PORT, DOH_PORT, DOQ_PORT, DOH3_PORT):
         echo, = available_ports(1)
     with TemporaryDirectory() as temp:
         log = Path(temp) / "wireguard.log"
@@ -66,6 +68,17 @@ def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+
+def wait_for_wireguard(proxy, port):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            if stream_probe(proxy, IPV4, port, b"wireguard-ready", timeout=0.5):
+                return
+        except (ConnectionError, TimeoutError):
+            pass
+    raise RuntimeError("WireGuard tunnel did not become ready")
 
 
 def echo_udp(sender, proxy, address, payload):

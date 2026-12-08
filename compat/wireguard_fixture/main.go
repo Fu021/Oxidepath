@@ -174,6 +174,18 @@ func main() {
 			}
 			go answerTCP(tls.NewListener(dot, &tls.Config{Certificates: []tls.Certificate{*dnsCertificate}}))
 			go answerHTTPS(doh, *dnsCertificate)
+			doq, err := network.ListenUDPAddrPort(netip.AddrPortFrom(ip, 17443))
+			if err != nil {
+				log.Fatal(err)
+			}
+			doh3, err := network.ListenUDPAddrPort(netip.AddrPortFrom(ip, 19443))
+			if err != nil {
+				log.Fatal(err)
+			}
+			if err := startDNSQUIC(doq, doh3, os.Args[5], os.Args[6]); err != nil {
+				log.Fatal(err)
+			}
+
 		}
 
 	}

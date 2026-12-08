@@ -8,7 +8,7 @@ from reload_cases import available_ports
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import udp_socket
-from wireguard_cases import DOH_PORT, DOT_PORT, IPV4, IPV6, PRIVATE, PUBLIC, b64, wireguard_echo
+from wireguard_cases import DOH3_PORT, DOH_PORT, DOQ_PORT, DOT_PORT, IPV4, IPV6, PRIVATE, PUBLIC, b64, wait_for_wireguard, wireguard_echo
 from wireguard_dns_cases import DNS4, DNS6, probe_udp
 
 
@@ -26,6 +26,10 @@ def exercise_wireguard_encrypted_dns(binary, fixture, running_service, socks_add
             ("doh", f"https://[{IPV6}]:{DOH_PORT}/query", True, True),
             ("dot-untrusted", f"tls://{IPV4}:{DOT_PORT}", False, False),
             ("doh-untrusted", f"https://{IPV4}:{DOH_PORT}/query", False, False),
+            ("doq", f"quic://{IPV4}:{DOQ_PORT}", True, True),
+            ("doh3", f"https://[{IPV6}]:{DOH3_PORT}/query#h3=true", True, True),
+            ("doq-untrusted", f"quic://{IPV4}:{DOQ_PORT}", False, False),
+            ("doh3-untrusted", f"https://{IPV4}:{DOH3_PORT}/query#h3=true", False, False),
         )
         for label, nameserver, trusted, passes in cases:
             with wireguard_echo(fixture, dns_tls=(certificate, key)) as (endpoint, echo), udp_socket(timeout=3) as sender:
@@ -43,7 +47,7 @@ def exercise_wireguard_encrypted_dns(binary, fixture, running_service, socks_add
                 prefix = f"wireguard-remote-dns-{label}"
                 with running_service(binary, json.dumps(config), proxy, environment=environment):
                     wait_for_stream(proxy, ready)
-                    assert stream_probe(proxy, IPV4, echo, b"wireguard-ready")
+                    wait_for_wireguard(proxy, echo)
                     if not passes:
                         results[f"{prefix}-rejected"] = rejects(proxy, DNS4, echo)
                         continue

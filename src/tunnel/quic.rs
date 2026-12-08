@@ -38,6 +38,16 @@ pub(crate) fn relayed_socket(
     Arc::new(relay::Socket::new(address, datagram))
 }
 
+pub(crate) async fn connect_over(
+    config: &ClientConfig,
+    address: SocketAddr,
+    server_name: &str,
+    datagram: impl Datagram,
+) -> io::Result<(Endpoint, Connection)> {
+    let endpoint = relayed_endpoint(relayed_socket(address, datagram))?;
+    connect_endpoint(endpoint, config, address, server_name).await
+}
+
 pub(crate) fn relayed_endpoint(socket: Arc<dyn AsyncUdpSocket>) -> io::Result<Endpoint> {
     Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),

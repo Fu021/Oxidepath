@@ -17,7 +17,7 @@ struct ActiveConnection {
     connection: Connection,
 }
 
-pub(super) struct QuicServer {
+pub(crate) struct QuicServer {
     target: EncryptedTarget,
     client_config: quinn::ClientConfig,
     active: Mutex<Option<ActiveConnection>>,
@@ -40,7 +40,7 @@ impl Drop for QuicServer {
 }
 
 impl QuicServer {
-    pub(super) fn parse(value: &str) -> io::Result<Self> {
+    pub(crate) fn parse(value: &str) -> io::Result<Self> {
         let target = EncryptedTarget::parse(value)?;
         let tls = quic_dns_config(
             "doq",
@@ -71,6 +71,32 @@ impl QuicServer {
         let target = self.target.target();
         self.exchange_with(request, || dialer.quic(&self.client_config, &target))
             .await
+    }
+
+    pub(crate) fn target(&self) -> crate::tunnel::Target {
+        self.target.target()
+    }
+
+    pub(crate) async fn exchange_over<D, SocketFuture>(
+        &self,
+        address: SocketAddr,
+        request: &Message,
+        socket: impl Fn() -> SocketFuture + Sync,
+    ) -> io::Result<Message>
+    where
+        D: quic::Datagram,
+        SocketFuture: Future<Output = io::Result<D>> + Send,
+    {
+        self.exchange_with(request, || async {
+            quic::connect_over(
+                &self.client_config,
+                address,
+                &self.target.host,
+                socket().await?,
+            )
+            .await
+        })
+        .await
     }
 
     pub(super) async fn exchange_numeric(&self, request: &Message) -> io::Result<Message> {
