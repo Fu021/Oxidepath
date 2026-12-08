@@ -253,9 +253,15 @@ def exercise_dialer_proxy_metadata(binary, running_service):
                 metadata = []
                 for entry in entries:
                     fields = entry["metadata"]
+                    upload = entry["upload"]
+                    if fields["host"] == "middle.dialer.test":
+                        # The inner HTTP CONNECT request includes Last's port in
+                        # both its request line and Host header. Compare as a
+                        # five-digit port while preserving all other wire bytes.
+                        upload += 2 * (5 - len(str(last.server_address[1])))
                     metadata.append({
                         "chains": entry["chains"], "providerChains": entry["providerChains"], "rule": entry["rule"],
-                        "upload": entry["upload"], "download": entry["download"],
+                        "upload": upload, "download": entry["download"],
                         "metadata": {
                             key: value for key, value in fields.items()
                             if key not in ("destinationPort", "uid", "process", "processPath")
