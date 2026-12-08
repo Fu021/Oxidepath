@@ -6,7 +6,7 @@ use base64::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use serde_json::{Map, Value, json};
-use url::Url;
+use url::{Position, Url};
 
 use super::disguise;
 
@@ -55,10 +55,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
             continue;
         };
         let scheme = scheme.to_ascii_lowercase();
-        if matches!(
-            scheme.as_str(),
-            "hysteria2+realm" | "hy2+realm" | "ssr" | "mierus"
-        ) {
+        if matches!(scheme.as_str(), "ssr" | "mierus") {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported subscription link scheme {scheme:?}"),
@@ -98,7 +95,8 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     }
     let (authority, fragment) = body.split_once('#').unwrap_or((body, ""));
     let name = unescape(fragment);
-    let hysteria2 = matches!(scheme, "hysteria2" | "hy2");
+    let realm = matches!(scheme, "hysteria2+realm" | "hy2+realm");
+    let hysteria2 = realm || matches!(scheme, "hysteria2" | "hy2");
     let (link, ports) = if hysteria2 {
         split_hysteria2_ports(body)
     } else {
@@ -201,7 +199,9 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
             }
         }
         "hysteria" => parse_hysteria(&parsed, &mut node),
-        "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
+        "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
+            parse_hysteria2(&parsed, body, ports, realm, &mut node);
+        }
         "trojan" => parse_trojan(&parsed, &mut node),
         "tuic" => parse_tuic(&parsed, body, &mut node)?,
         "vless" | "vmess" => parse_xray_share(scheme, &parsed, &mut node)?,
@@ -306,11 +306,40 @@ fn parse_hysteria(url: &Url, node: &mut Map<String, Value>) {
     );
 }
 
-fn parse_hysteria2(url: &Url, body: &str, ports: Option<&str>, node: &mut Map<String, Value>) {
+fn parse_hysteria2(
+    url: &Url,
+    body: &str,
+    ports: Option<&str>,
+    realm: bool,
+    node: &mut Map<String, Value>,
+) {
     let query = |name| query_value(url, name);
     node.insert("type".into(), "hysteria2".into());
     let authority = body.split(['/', '?', '#']).next().unwrap_or_default();
-    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+    let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
+    if realm {
+        let token = userinfo.map(unescape).unwrap_or_default();
+        let path = url.path().strip_prefix('/').unwrap_or(url.path());
+        let authority = &url[Position::BeforeHost..Position::AfterPort];
+        let stun_servers: Vec<_> = url
+            .query_pairs()
+            .filter_map(|(key, value)| (key == "stun").then_some(value))
+            .collect();
+        node.insert(
+            "realm-opts".into(),
+            json!({
+                "enable": true,
+                "server-url": format!("https://{authority}"),
+                "token": token,
+                "realm-id": unescape(path),
+                "stun-servers": stun_servers,
+            }),
+        );
+        let password = query("auth");
+        if !password.is_empty() {
+            node.insert("password".into(), password.into_owned().into());
+        }
+    } else if let Some(userinfo) = userinfo {
         let escape = |part: &str| {
             let decoded = percent_decode_str(part).collect::<Vec<_>>();
             percent_encode(&decoded, USERINFO_ESCAPE).to_string()

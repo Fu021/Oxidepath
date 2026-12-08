@@ -638,6 +638,8 @@ rules:
 
 `realm-opts.sni` 和证书验证设置用于 HTTPS 信令服务，节点自身的 `sni` 和证书验证设置用于 QUIC 数据端。
 
+文件和远程订阅可导入 `hysteria2+realm://` 与 `hy2+realm://` 分享链接。链接的用户信息是信令令牌，主机与端口组成 HTTPS 信令地址，路径是 Realm 名称。用 `auth` 指定数据端密码，用多个 `stun` 参数指定不同的 STUN 服务器。
+
 `cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。
 
 `bbr-profile` 可选 `standard`、`conservative` 或 `aggressive`。省略、留空或传入未知值时使用 `standard`。BBR 模式下，档位调整启动和带宽探测的参数，包括发送节奏、窗口增益及启动阶段退出条件。Quinn 的带宽采样和丢包恢复与 mihomo 使用的实现存在差异，逐包行为仍待验证。
