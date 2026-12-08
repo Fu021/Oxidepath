@@ -247,6 +247,32 @@ rules:
 
 Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。AEAD-2022 AES-GCM 可配置 `users` 映射识别用户（客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
+## 配置 VMess 入站
+
+```yaml
+listeners:
+  - name: vmess-server
+    type: vmess
+    listen: 127.0.0.1
+    port: 10820
+    users:
+      - username: example
+        uuid: 20c69ac0-c42a-405d-b78e-4733c4341950
+      - username: legacy-client
+        uuid: 6b0f3c38-8a3c-4d5c-9f0e-3a8c0f1e2d4b
+        alterId: 4
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-USER,legacy-client,REJECT
+  - IN-NAME,vmess-server,DIRECT
+  - MATCH,REJECT
+```
+
+`users` 为必填列表，每项包含 `uuid`，`username` 用于 `IN-USER` 和连接元数据。用户按 `username` 区分，同名条目以最后一项为准。非 UUID 字符串按 UUID v5 映射。所有用户都接受 AEAD 认证，请求时间须在服务器时间前后 120 秒内，重放的 AEAD 请求会被拒绝。`alterId` 大于 0 时还接受老式认证，老式请求不做重放检查。
+
+客户端可使用 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none` 和 `zero`，以及 `global-padding` 和 `authenticated-length`。VMess 监听器无需证书即可接受明文连接。证书、客户端证书验证、`ws-path`（WebSocket、HTTP Upgrade 和 early data）及 `grpc-service-name` 的配置与 VLESS 监听器相同。UDP 通过 VMess 连接传输，支持固定目标、packetaddr 和 XUDP，客户端需在节点上启用 `udp: true`。固定目标和 XUDP 会丢弃空数据报。Mux、ShadowTLS、Reality 等入站包装尚未实现。
+
 ## 配置 SOCKS5 出站
 
 ```yaml

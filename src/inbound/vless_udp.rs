@@ -38,7 +38,7 @@ pub(super) async fn relay(
     peer: &Peer,
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
-    user: &str,
+    (inbound_type, user): (&'static str, &str),
 ) -> io::Result<()> {
     let (mut reader, writer) = split(stream);
     let (sender, receiver) = mpsc::channel(16);
@@ -74,7 +74,7 @@ pub(super) async fn relay(
     };
     tokio::select! {
         result = receive => result,
-        _ = run_session(receiver, reply, snapshot, peer, manager, ("Vless", user)) => Ok(()),
+        _ = run_session(receiver, reply, snapshot, peer, manager, (inbound_type, user)) => Ok(()),
     }
 }
 

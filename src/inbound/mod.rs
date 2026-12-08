@@ -37,6 +37,7 @@ pub(crate) mod tun;
 pub(crate) mod tunnel;
 mod vless;
 mod vless_udp;
+mod vmess;
 mod websocket;
 
 use self::{
@@ -56,6 +57,7 @@ pub enum Protocol {
     Shadowsocks,
     Trojan,
     Vless,
+    Vmess,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -78,6 +80,7 @@ impl Protocol {
             Self::Shadowsocks => "DEFAULT-SHADOWSOCKS",
             Self::Trojan => "DEFAULT-TROJAN",
             Self::Vless => "DEFAULT-VLESS",
+            Self::Vmess => "DEFAULT-VMESS",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]

@@ -1,29 +1,37 @@
 use std::{
+    collections::HashMap,
     io,
     pin::Pin,
+    sync::Mutex,
     task::{Context, Poll, ready},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
     cipher::{
-        AES_128, DecryptionContext, EncryptingKey, EncryptionContext, StreamingDecryptingKey,
-        StreamingEncryptingKey, UnboundCipherKey,
+        AES_128, DecryptingKey, DecryptionContext, EncryptingKey, EncryptionContext,
+        StreamingDecryptingKey, StreamingEncryptingKey, UnboundCipherKey,
     },
     digest::{self, SHA256},
     error::Unspecified,
     hmac, rand,
 };
-use futures_util::{Sink, SinkExt, Stream as _, StreamExt};
+use futures_util::{
+    Sink, SinkExt, Stream as _, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder, Framed},
 };
 
-use super::{Target, vless::encode_target};
+use super::{
+    Target,
+    vless::{encode_target, read_target},
+};
 
 const TAG_SIZE: usize = 16;
 const MAX_FRAME: usize = 16_384;
@@ -33,6 +41,12 @@ const MASK_LENGTH: u8 = 4;
 const GLOBAL_PADDING: u8 = 8;
 const AUTHENTICATED_LENGTH: u8 = 16;
 const CFB_BUFFER_OVERHEAD: usize = 15;
+/// Smallest AEAD request: auth ID, sealed length, nonce and a sealed 42-byte header.
+const AEAD_MINIMUM: usize = 16 + 2 + TAG_SIZE + 8 + TAG_SIZE + 42;
+/// Smallest legacy request: auth ID and the fixed 38-byte header.
+const LEGACY_MINIMUM: usize = 16 + 38;
+const TIMESTAMP_WINDOW: u64 = 120;
+const LEGACY_REFRESH: u64 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -75,10 +89,7 @@ impl Client {
         global_padding: bool,
         authenticated_length: bool,
     ) -> io::Result<Self> {
-        let mut key = md5::Context::new();
-        key.consume(uuid);
-        key.consume(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
-        let command_key = key.finalize().0;
+        let command_key = command_key(uuid);
         let authentication = if legacy {
             Authentication::Legacy(alter_id(uuid))
         } else {
@@ -148,15 +159,11 @@ impl Client {
                 ResponseCipher::Aead,
             ),
             Authentication::Legacy(alter_id) => {
-                let mut time_hash = md5::Context::new();
-                for _ in 0..4 {
-                    time_hash.consume(timestamp);
-                }
                 let key =
                     EncryptingKey::cfb128(aes_key(&self.command_key)?).map_err(crypto_error)?;
                 key.less_safe_encrypt(
                     &mut header,
-                    EncryptionContext::Iv128(time_hash.finalize().0.into()),
+                    EncryptionContext::Iv128(time_iv(timestamp).into()),
                 )
                 .map_err(crypto_error)?;
                 let mut request = Vec::with_capacity(16 + header.len());
@@ -198,6 +205,7 @@ impl Client {
             writer = Some(outgoing);
         }
         let codec = Codec {
+            prefix: None,
             response: Some(Response {
                 cipher: response_cipher,
                 key: response_key,
@@ -285,6 +293,13 @@ impl Handshake {
     }
 }
 
+fn command_key(uuid: [u8; 16]) -> [u8; 16] {
+    let mut key = md5::Context::new();
+    key.consume(uuid);
+    key.consume(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+    key.finalize().0
+}
+
 fn random<const SIZE: usize>() -> io::Result<[u8; SIZE]> {
     let mut bytes = [0; SIZE];
     rand::fill(&mut bytes).map_err(crypto_error)?;
@@ -314,6 +329,14 @@ fn alter_id(uuid: [u8; 16]) -> [u8; 16] {
         }
         hash.consume(b"533eff8a-4113-4b10-b5ce-0f5d76b98cd2");
     }
+}
+
+fn time_iv(timestamp: [u8; 8]) -> [u8; 16] {
+    let mut time_hash = md5::Context::new();
+    for _ in 0..4 {
+        time_hash.consume(timestamp);
+    }
+    time_hash.finalize().0
 }
 
 fn legacy_auth(key: &[u8; 16], timestamp: [u8; 8]) -> [u8; 16] {
@@ -647,7 +670,9 @@ impl Frames {
     }
 }
 
-struct Codec {
+pub(crate) struct Codec {
+    /// Bytes sent ahead of the first frame, such as a server response header.
+    prefix: Option<Vec<u8>>,
     response: Option<Response>,
     reader: Option<Frames>,
     writer: Option<Frames>,
@@ -711,6 +736,9 @@ impl Encoder<&[u8]> for Codec {
     type Error = io::Error;
 
     fn encode(&mut self, data: &[u8], output: &mut BytesMut) -> io::Result<()> {
+        if let Some(prefix) = self.prefix.take() {
+            output.extend_from_slice(&prefix);
+        }
         match &mut self.writer {
             Some(writer) => writer.seal(data, output),
             None => {
@@ -720,6 +748,17 @@ impl Encoder<&[u8]> for Codec {
         }
     }
 }
+
+impl Encoder<Bytes> for Codec {
+    type Error = io::Error;
+
+    fn encode(&mut self, data: Bytes, output: &mut BytesMut) -> io::Result<()> {
+        Encoder::<&[u8]>::encode(self, &data, output)
+    }
+}
+
+pub(crate) type PacketSink<Transport> = SplitSink<Framed<Transport, Codec>, Bytes>;
+pub(crate) type PacketSource<Transport> = SplitStream<Framed<Transport, Codec>>;
 
 pub(crate) struct Stream<Transport> {
     framed: Framed<Transport, Codec>,
@@ -742,6 +781,11 @@ impl<Transport: AsyncRead + AsyncWrite + Unpin> Stream<Transport> {
             .next()
             .await
             .ok_or(io::ErrorKind::UnexpectedEof)?
+    }
+
+    /// Splits a datagram session into independent frame writer and reader halves.
+    pub fn into_packets(self) -> (PacketSink<Transport>, PacketSource<Transport>) {
+        self.framed.split()
     }
 }
 
@@ -779,24 +823,520 @@ impl<Transport: AsyncWrite + Unpin> AsyncWrite for Stream<Transport> {
             return Poll::Ready(Ok(0));
         }
         let mut framed = Pin::new(&mut self.get_mut().framed);
-        ready!(framed.as_mut().poll_ready(context))?;
+        ready!(Sink::<&[u8]>::poll_ready(framed.as_mut(), context))?;
         let count = input.len().min(MAX_PAYLOAD);
         framed.start_send(&input[..count])?;
         Poll::Ready(Ok(count))
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().framed).poll_flush(context)
+        Sink::<&[u8]>::poll_flush(Pin::new(&mut self.get_mut().framed), context)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().framed).poll_close(context)
+        Sink::<&[u8]>::poll_close(Pin::new(&mut self.get_mut().framed), context)
     }
+}
+
+/// The request a VMess client makes after authenticating.
+pub(crate) enum Request {
+    Connect(Target),
+    Datagram(Target),
+    Multiplex,
+}
+
+pub(crate) struct ServerUser {
+    pub name: String,
+    pub uuid: [u8; 16],
+    pub alter_id: i64,
+}
+
+struct Identity {
+    name: String,
+    command_key: [u8; 16],
+    auth: DecryptingKey,
+    alter_ids: Vec<[u8; 16]>,
+}
+
+/// Accepts AEAD and legacy `alterId` VMess requests like sing-vmess.
+pub(crate) struct Server {
+    identities: Vec<Identity>,
+    legacy: bool,
+    replay: Mutex<ReplayFilter>,
+    legacy_ids: Mutex<LegacyIds>,
+}
+
+#[derive(Default)]
+struct ReplayFilter {
+    seen: HashMap<[u8; 16], Instant>,
+    cleaned: Option<Instant>,
+}
+
+impl ReplayFilter {
+    const WINDOW: Duration = Duration::from_secs(TIMESTAMP_WINDOW);
+
+    fn check(&mut self, id: [u8; 16]) -> bool {
+        let now = Instant::now();
+        if self
+            .cleaned
+            .is_none_or(|cleaned| now.duration_since(cleaned) >= Self::WINDOW)
+        {
+            self.seen
+                .retain(|_, seen| now.duration_since(*seen) < Self::WINDOW);
+            self.cleaned = Some(now);
+        }
+        match self.seen.get(&id) {
+            Some(seen) if now.duration_since(*seen) < Self::WINDOW => false,
+            _ => {
+                self.seen.insert(id, now);
+                true
+            }
+        }
+    }
+}
+
+/// Legacy auth IDs for every alter ID and accepted timestamp.
+#[derive(Default)]
+struct LegacyIds {
+    refreshed: Option<u64>,
+    ids: HashMap<[u8; 16], (usize, u64)>,
+}
+
+impl Server {
+    pub fn new(users: impl IntoIterator<Item = ServerUser>) -> io::Result<Self> {
+        let mut identities: Vec<Identity> = Vec::new();
+        for user in users {
+            let command_key = command_key(user.uuid);
+            let key = derive::<16>(&command_key, &[b"AES Auth ID Encryption"]);
+            let auth = DecryptingKey::ecb(aes_key(&key)?).map_err(crypto_error)?;
+            let mut alter_ids = Vec::new();
+            let mut current = user.uuid;
+            for _ in 0..user.alter_id.max(0) {
+                current = alter_id(current);
+                alter_ids.push(current);
+            }
+            let identity = Identity {
+                name: user.name,
+                command_key,
+                auth,
+                alter_ids,
+            };
+            // Users are keyed by name, so a later entry replaces an earlier one.
+            match identities
+                .iter_mut()
+                .find(|existing| existing.name == identity.name)
+            {
+                Some(existing) => *existing = identity,
+                None => identities.push(identity),
+            }
+        }
+        Ok(Self {
+            legacy: identities
+                .iter()
+                .any(|identity| !identity.alter_ids.is_empty()),
+            identities,
+            replay: Mutex::default(),
+            legacy_ids: Mutex::default(),
+        })
+    }
+
+    /// Reads and authenticates a request, returning the user name, the
+    /// request and a stream for the request body.
+    pub async fn accept<Transport: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut transport: Transport,
+    ) -> io::Result<(&str, Request, Stream<Transport>)> {
+        let minimum = if self.legacy {
+            LEGACY_MINIMUM
+        } else {
+            AEAD_MINIMUM
+        };
+        let mut request = vec![0; minimum];
+        transport.read_exact(&mut request).await?;
+        let auth: [u8; 16] = request[..16].try_into().unwrap();
+        let now = unix_time()?;
+        let (index, header, legacy) = match self.aead_user(&auth, now)? {
+            Some(index) => {
+                let identity = &self.identities[index];
+                let header =
+                    read_aead_header(&mut transport, &mut request, &identity.command_key).await?;
+                (index, header, false)
+            }
+            None => {
+                let (index, timestamp) = self
+                    .legacy_user(&auth, now)
+                    .ok_or_else(|| denied("unknown VMess user"))?;
+                let identity = &self.identities[index];
+                let header = read_legacy_header(
+                    &mut transport,
+                    &request[16..],
+                    &identity.command_key,
+                    timestamp,
+                )
+                .await?;
+                (index, header, true)
+            }
+        };
+        if header[0] != 1 {
+            return Err(invalid("unsupported VMess version"));
+        }
+        let request_iv: [u8; 16] = header[1..17].try_into().unwrap();
+        let request_key: [u8; 16] = header[17..33].try_into().unwrap();
+        let token = header[33];
+        let options = header[34];
+        let cipher = match header[35] & 15 {
+            1 => Cipher::AesCfb,
+            3 => Cipher::AesGcm,
+            4 => Cipher::ChaCha20,
+            5 => Cipher::None,
+            _ => return Err(invalid("unsupported VMess security")),
+        };
+        let mut fields = &header[38..];
+        let command = match header[37] {
+            1 => Request::Connect(read_target(&mut fields).await?),
+            2 if options == 0 => return Err(invalid("VMess datagrams require chunk streams")),
+            2 => Request::Datagram(read_target(&mut fields).await?),
+            3 => Request::Multiplex,
+            _ => return Err(invalid("unsupported VMess command")),
+        };
+        if fields.len() < usize::from(header[35] >> 4) + 4 {
+            return Err(invalid("truncated VMess request header"));
+        }
+        let chunked =
+            options & CHUNK_STREAM != 0 || matches!(cipher, Cipher::AesGcm | Cipher::ChaCha20);
+        if cipher == Cipher::AesCfb && !chunked {
+            return Err(invalid("unsupported VMess CFB stream"));
+        }
+        let (response_key, response_iv) = if legacy {
+            (md5::compute(request_key).0, md5::compute(request_iv).0)
+        } else {
+            (response_secret(&request_key), response_secret(&request_iv))
+        };
+        let length_key = (options & AUTHENTICATED_LENGTH != 0)
+            .then(|| (derive::<16>(&request_key, &[b"auth_len"]), request_iv));
+        let (mut reader, mut writer) = if chunked {
+            (
+                Some(Frames::new(
+                    cipher,
+                    &request_key,
+                    request_iv,
+                    options,
+                    length_key,
+                )?),
+                Some(Frames::new(
+                    cipher,
+                    &response_key,
+                    response_iv,
+                    options,
+                    length_key,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+        let response = [token, options, 0, 0];
+        let prefix = if legacy {
+            let mut encryptor = cfb_encrypt(&response_key, response_iv)?;
+            let mut prefix = vec![0; response.len() + CFB_BUFFER_OVERHEAD];
+            encryptor
+                .less_safe_update(&response, &mut prefix)
+                .map_err(crypto_error)?;
+            prefix.truncate(response.len());
+            // The legacy response header and a CFB body share one cipher stream.
+            if let Some(writer) = writer.as_mut().filter(|_| cipher == Cipher::AesCfb) {
+                writer.cfb = Some(Cfb::Encrypt(encryptor));
+            }
+            prefix
+        } else {
+            if let Some(writer) = writer.as_mut().filter(|_| cipher == Cipher::AesCfb) {
+                writer.cfb = Some(Cfb::Encrypt(cfb_encrypt(&response_key, response_iv)?));
+            }
+            aead_response(&response_key, &response_iv, response)?
+        };
+        if let Some(reader) = reader.as_mut().filter(|_| cipher == Cipher::AesCfb) {
+            reader.cfb = Some(Cfb::Decrypt(cfb_decrypt(&request_key, request_iv)?));
+        }
+        let codec = Codec {
+            prefix: Some(prefix),
+            response: None,
+            reader,
+            writer,
+            response_cfb_body: false,
+            frame: None,
+        };
+        let stream = Stream {
+            framed: Framed::new(transport, codec),
+            data: Bytes::new(),
+        };
+        Ok((&self.identities[index].name, command, stream))
+    }
+
+    fn aead_user(&self, auth: &[u8; 16], now: u64) -> io::Result<Option<usize>> {
+        for (index, identity) in self.identities.iter().enumerate() {
+            let mut decoded = *auth;
+            identity
+                .auth
+                .decrypt(&mut decoded, DecryptionContext::None)
+                .map_err(crypto_error)?;
+            let checksum = u32::from_be_bytes(decoded[12..].try_into().unwrap());
+            if crc32fast::hash(&decoded[..12]) != checksum {
+                continue;
+            }
+            let timestamp = i64::from_be_bytes(decoded[..8].try_into().unwrap());
+            if timestamp.unsigned_abs().abs_diff(now) > TIMESTAMP_WINDOW {
+                return Err(denied("VMess request timestamp is out of range"));
+            }
+            if !self.replay.lock().unwrap().check(decoded) {
+                return Err(denied("replayed VMess request"));
+            }
+            return Ok(Some(index));
+        }
+        Ok(None)
+    }
+
+    fn legacy_user(&self, auth: &[u8; 16], now: u64) -> Option<(usize, u64)> {
+        if !self.legacy {
+            return None;
+        }
+        let mut legacy = self.legacy_ids.lock().unwrap();
+        if legacy
+            .refreshed
+            .is_none_or(|refreshed| now < refreshed || now - refreshed >= LEGACY_REFRESH)
+        {
+            // Like sing-vmess, a refresh keeps timestamps from the previous
+            // refresh onwards instead of the full past window.
+            let begin = legacy
+                .refreshed
+                .unwrap_or(0)
+                .max(now.saturating_sub(TIMESTAMP_WINDOW));
+            let mut ids = HashMap::new();
+            for (index, identity) in self.identities.iter().enumerate() {
+                for alter_id in &identity.alter_ids {
+                    for timestamp in begin..=now + TIMESTAMP_WINDOW {
+                        ids.insert(
+                            legacy_auth(alter_id, timestamp.to_be_bytes()),
+                            (index, timestamp),
+                        );
+                    }
+                }
+            }
+            *legacy = LegacyIds {
+                refreshed: Some(now),
+                ids,
+            };
+        }
+        legacy.ids.get(auth).copied()
+    }
+}
+
+async fn read_aead_header(
+    transport: &mut (impl AsyncRead + Unpin),
+    request: &mut Vec<u8>,
+    command_key: &[u8; 16],
+) -> io::Result<Vec<u8>> {
+    if request.len() < AEAD_MINIMUM {
+        let start = request.len();
+        request.resize(AEAD_MINIMUM, 0);
+        transport.read_exact(&mut request[start..]).await?;
+    }
+    let auth: [u8; 16] = request[..16].try_into().unwrap();
+    let nonce: [u8; 8] = request[34..42].try_into().unwrap();
+    let mut length = request[16..34].to_vec();
+    let length = open_request(
+        command_key,
+        &auth,
+        &nonce,
+        &mut length,
+        b"VMess Header AEAD Key_Length",
+        b"VMess Header AEAD Nonce_Length",
+    )?;
+    let length = usize::from(u16::from_be_bytes(length.try_into().unwrap()));
+    let end = 42 + length + TAG_SIZE;
+    if request.len() < end {
+        let start = request.len();
+        request.resize(end, 0);
+        transport.read_exact(&mut request[start..]).await?;
+    }
+    let header = open_request(
+        command_key,
+        &auth,
+        &nonce,
+        &mut request[42..end],
+        b"VMess Header AEAD Key",
+        b"VMess Header AEAD Nonce",
+    )?;
+    if header.len() <= 38 {
+        return Err(invalid("truncated VMess request header"));
+    }
+    Ok(header.to_vec())
+}
+
+fn open_request<'a>(
+    command_key: &[u8; 16],
+    auth: &[u8; 16],
+    nonce: &[u8; 8],
+    sealed: &'a mut [u8],
+    key_label: &[u8],
+    nonce_label: &[u8],
+) -> io::Result<&'a [u8]> {
+    let key = derive::<16>(command_key, &[key_label, auth, nonce]);
+    let iv = derive(command_key, &[nonce_label, auth, nonce]);
+    aead_key(&aead::AES_128_GCM, &key)?
+        .open_in_place(Nonce::assume_unique_for_key(iv), Aad::from(auth), sealed)
+        .map(|opened| &*opened)
+        .map_err(crypto_error)
+}
+
+/// Decrypts the legacy header; only its address, padding and checksum
+/// lengths are known after the fixed part, so the rest is read in steps.
+async fn read_legacy_header(
+    transport: &mut (impl AsyncRead + Unpin),
+    fixed: &[u8],
+    command_key: &[u8; 16],
+    timestamp: u64,
+) -> io::Result<Vec<u8>> {
+    let mut cipher = cfb_decrypt(command_key, time_iv(timestamp.to_be_bytes()))?;
+    let mut header = Vec::with_capacity(64);
+    cfb_append(&mut cipher, fixed, &mut header)?;
+    if header[37] != 3 {
+        legacy_read(transport, &mut cipher, &mut header, 3).await?;
+        let address = match header[40] {
+            1 => 4,
+            3 => 16,
+            2 => {
+                legacy_read(transport, &mut cipher, &mut header, 1).await?;
+                usize::from(header[41])
+            }
+            _ => return Err(invalid("invalid VMess address type")),
+        };
+        legacy_read(transport, &mut cipher, &mut header, address).await?;
+    }
+    let trailer = usize::from(header[35] >> 4) + 4;
+    legacy_read(transport, &mut cipher, &mut header, trailer).await?;
+    Ok(header)
+}
+
+async fn legacy_read(
+    transport: &mut (impl AsyncRead + Unpin),
+    cipher: &mut StreamingDecryptingKey,
+    header: &mut Vec<u8>,
+    length: usize,
+) -> io::Result<()> {
+    let mut encrypted = vec![0; length];
+    transport.read_exact(&mut encrypted).await?;
+    cfb_append(cipher, &encrypted, header)
+}
+
+fn cfb_append(
+    cipher: &mut StreamingDecryptingKey,
+    encrypted: &[u8],
+    output: &mut Vec<u8>,
+) -> io::Result<()> {
+    let start = output.len();
+    output.resize(start + encrypted.len() + CFB_BUFFER_OVERHEAD, 0);
+    cipher
+        .less_safe_update(encrypted, &mut output[start..])
+        .map_err(crypto_error)?;
+    output.truncate(start + encrypted.len());
+    Ok(())
+}
+
+fn cfb_encrypt(key: &[u8; 16], iv: [u8; 16]) -> io::Result<StreamingEncryptingKey> {
+    StreamingEncryptingKey::less_safe_cfb128(aes_key(key)?, EncryptionContext::Iv128(iv.into()))
+        .map_err(crypto_error)
+}
+
+fn aead_response(key: &[u8; 16], iv: &[u8; 16], header: [u8; 4]) -> io::Result<Vec<u8>> {
+    let mut response = Vec::with_capacity(2 + TAG_SIZE + header.len() + TAG_SIZE);
+    for (plain, key_label, nonce_label) in [
+        (
+            &(header.len() as u16).to_be_bytes()[..],
+            &b"AEAD Resp Header Len Key"[..],
+            &b"AEAD Resp Header Len IV"[..],
+        ),
+        (
+            &header[..],
+            &b"AEAD Resp Header Key"[..],
+            &b"AEAD Resp Header IV"[..],
+        ),
+    ] {
+        let start = response.len();
+        response.extend_from_slice(plain);
+        let tag = aead_key(&aead::AES_128_GCM, &derive::<16>(key, &[key_label]))?
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(derive(iv, &[nonce_label])),
+                Aad::empty(),
+                &mut response[start..],
+            )
+            .map_err(crypto_error)?;
+        response.extend_from_slice(tag.as_ref());
+    }
+    Ok(response)
+}
+
+fn unix_time() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+
+fn denied(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncWriteExt, duplex};
+
     use super::*;
+
+    #[tokio::test]
+    async fn server_accepts_client_requests_and_rejects_aead_replays() {
+        let uuid = [7; 16];
+        let target = Target {
+            host: "example.test".into(),
+            port: 443,
+        };
+        let server = Server::new([ServerUser {
+            name: "user".into(),
+            uuid,
+            alter_id: 2,
+        }])
+        .unwrap();
+        for legacy in [false, true] {
+            for cipher in [
+                Cipher::AesGcm,
+                Cipher::ChaCha20,
+                Cipher::None,
+                Cipher::AesCfb,
+            ] {
+                let client = Client::new(uuid, cipher, legacy, !legacy, !legacy).unwrap();
+                let handshake = client.handshake(Command::Connect(&target)).unwrap();
+                let request = handshake.request.clone();
+                let (mut near, far) = duplex(1 << 16);
+                near.write_all(&request).await.unwrap();
+                let mut near = handshake.bind(near);
+                near.write_all(b"ping").await.unwrap();
+                near.flush().await.unwrap();
+                let (user, accepted, mut far) = server.accept(far).await.unwrap();
+                assert_eq!(user, "user");
+                assert!(matches!(accepted, Request::Connect(ref host) if host.host == target.host));
+                let mut received = [0; 4];
+                far.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"ping");
+                far.write_all(b"pong").await.unwrap();
+                far.flush().await.unwrap();
+                near.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"pong");
+
+                let (mut replay, far) = duplex(1 << 16);
+                replay.write_all(&request).await.unwrap();
+                let replayed = server.accept(far).await;
+                assert_eq!(replayed.is_ok(), legacy, "legacy={legacy}");
+            }
+        }
+    }
 
     #[test]
     fn aead_frame_limit_allows_the_last_nonce_and_rejects_the_next_frame() {

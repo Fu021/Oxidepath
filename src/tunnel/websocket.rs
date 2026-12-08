@@ -9,7 +9,17 @@ use futures_util::{Sink, Stream as FuturesStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Error, Message, error::ProtocolError, protocol::Role},
+    tungstenite::{
+        Error, Message,
+        error::ProtocolError,
+        protocol::{
+            Role,
+            frame::{
+                Frame,
+                coding::{Data, OpCode},
+            },
+        },
+    },
 };
 
 const MAX_WRITE: usize = 64 * 1024;
@@ -17,6 +27,11 @@ const MAX_WRITE: usize = 64 * 1024;
 pub(crate) struct Websocket<Stream> {
     socket: WebSocketStream<Stream>,
     received: Bytes,
+    role: Role,
+    /// Frames still to be written after the peer ended its stream without a
+    /// closing handshake. tungstenite refuses further writes at that point,
+    /// but the peer may only have half-closed, so frames go out directly.
+    detached: Option<Vec<u8>>,
 }
 
 impl<Stream: AsyncRead + AsyncWrite + Unpin> Websocket<Stream> {
@@ -24,7 +39,26 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Websocket<Stream> {
         Self {
             socket: WebSocketStream::from_raw_socket(stream, role, None).await,
             received: Bytes::new(),
+            role,
+            detached: None,
         }
+    }
+
+    fn poll_drain(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Self {
+            socket, detached, ..
+        } = self;
+        let Some(pending) = detached else {
+            return Poll::Ready(Ok(()));
+        };
+        while !pending.is_empty() {
+            let written = ready!(Pin::new(socket.get_mut()).poll_write(context, pending))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            pending.drain(..written);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -48,6 +82,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> AsyncRead for Websocket<Stream> {
                 }
                 Some(Ok(_)) => {}
                 Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) | None => {
+                    self.detached.get_or_insert_with(Vec::new);
                     return Poll::Ready(Ok(()));
                 }
                 Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
@@ -69,6 +104,23 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Websocket<Stream> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
+        if self.detached.is_some() {
+            ready!(self.poll_drain(context))?;
+            let mut frame = Frame::message(
+                Bytes::copy_from_slice(&input[..count]),
+                OpCode::Data(Data::Binary),
+                true,
+            );
+            if self.role == Role::Client {
+                let mut mask = [0; 4];
+                aws_lc_rs::rand::fill(&mut mask).map_err(io::Error::other)?;
+                frame.header_mut().mask = Some(mask);
+            }
+            let pending = self.detached.as_mut().unwrap();
+            frame.format(pending).map_err(io::Error::other)?;
+            let _ = self.poll_drain(context)?;
+            return Poll::Ready(Ok(count));
+        }
         let mut socket = Pin::new(&mut self.socket);
         ready!(socket.as_mut().poll_ready(context)).map_err(io::Error::other)?;
         socket
@@ -78,12 +130,20 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Websocket<Stream> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.detached.is_some() {
+            ready!(self.poll_drain(context))?;
+            return Pin::new(self.socket.get_mut()).poll_flush(context);
+        }
         Pin::new(&mut self.socket)
             .poll_flush(context)
             .map_err(io::Error::other)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.detached.is_some() {
+            ready!(self.poll_drain(context))?;
+            return Pin::new(self.socket.get_mut()).poll_shutdown(context);
+        }
         Pin::new(&mut self.socket)
             .poll_close(context)
             .map_err(io::Error::other)

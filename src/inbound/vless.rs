@@ -224,7 +224,8 @@ async fn relay_request(
     let target = match request {
         Request::Tcp(target) => target,
         Request::Udp(request) => {
-            return vless_udp::relay(client, request, peer, snapshot, manager, user).await;
+            return vless_udp::relay(client, request, peer, snapshot, manager, ("Vless", user))
+                .await;
         }
     };
     let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;

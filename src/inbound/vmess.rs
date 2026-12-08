@@ -1,0 +1,258 @@
+use std::{io, net::SocketAddr, path::Path, sync::Arc};
+
+use axum::body::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, copy_bidirectional},
+    net::TcpStream,
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::either::Either;
+
+use crate::{
+    runtime::Snapshot,
+    tunnel::{
+        Target, grpc,
+        statistics::Manager,
+        vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address},
+        vmess::{self, MAX_PAYLOAD, PacketSink, Request, ServerUser},
+    },
+};
+
+use super::{
+    HANDSHAKE_TIMEOUT, Peer,
+    socks5_udp::{DatagramReply, Packet, run_session},
+    tls, vless_udp,
+    websocket::{self, Replay},
+};
+
+const INBOUND_TYPE: &str = "Vmess";
+
+pub(super) struct Server {
+    vmess: Arc<vmess::Server>,
+    tls: Option<TlsAcceptor>,
+    websocket_path: String,
+    grpc_path: Option<Arc<str>>,
+}
+
+impl Server {
+    pub fn new(
+        users: Vec<ServerUser>,
+        directory: &Path,
+        tls_options: tls::Options<'_>,
+        websocket_path: String,
+        grpc_service: String,
+    ) -> io::Result<Self> {
+        if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VMess ws-path must start with a slash",
+            ));
+        }
+        let mut alpn = Vec::new();
+        if !websocket_path.is_empty() {
+            alpn.push(b"http/1.1".to_vec());
+        }
+        let grpc_path =
+            (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
+        if grpc_path.is_some() {
+            alpn.insert(0, b"h2".to_vec());
+        }
+        Ok(Self {
+            vmess: Arc::new(vmess::Server::new(users)?),
+            tls: tls_options.acceptor(directory, alpn)?,
+            websocket_path,
+            grpc_path,
+        })
+    }
+
+    pub async fn serve(
+        &self,
+        stream: TcpStream,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let mut stream = match &self.tls {
+            Some(tls) => Either::Right(Box::new(
+                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
+            )),
+            None => Either::Left(stream),
+        };
+        let mut prefix = Bytes::new();
+        if let Some(path) = &self.grpc_path {
+            if self.websocket_path.is_empty() {
+                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
+            }
+            let mut first = [0; 4];
+            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
+            prefix = Bytes::copy_from_slice(&first);
+            if &first == b"PRI " {
+                return self
+                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
+                    .await;
+            }
+        }
+        let stream = Replay { prefix, stream };
+        if self.websocket_path.is_empty() {
+            return serve_request(stream, &self.vmess, peer, snapshot, manager).await;
+        }
+        let (transport, early_data) = timeout(
+            HANDSHAKE_TIMEOUT,
+            websocket::accept(BufReader::new(stream), &self.websocket_path),
+        )
+        .await??;
+        let transport = Replay {
+            prefix: early_data,
+            stream: transport,
+        };
+        serve_request(transport, &self.vmess, peer, snapshot, manager).await
+    }
+
+    async fn serve_grpc(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        path: &Arc<str>,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let mut connection = timeout(HANDSHAKE_TIMEOUT, h2::server::handshake(stream))
+            .await?
+            .map_err(io::Error::other)?;
+        while let Some(accepted) = connection.accept().await {
+            let (request, response) = accepted.map_err(io::Error::other)?;
+            let path = Arc::clone(path);
+            let peer = peer.clone();
+            let manager = Arc::clone(manager);
+            let vmess = Arc::clone(&self.vmess);
+            let snapshot = Arc::clone(snapshot);
+            tokio::spawn(async move {
+                let result = async {
+                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                        return Ok(());
+                    };
+                    serve_request(stream, &vmess, &peer, &snapshot, &manager).await
+                }
+                .await;
+                if let Err(error) = result
+                    && snapshot.config.log_level() == crate::config::LogLevel::Debug
+                {
+                    eprintln!("oxidepath: VMess gRPC stream {error}");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn serve_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    server: &vmess::Server,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+) -> io::Result<()> {
+    let (user, request, mut client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
+    match request {
+        Request::Connect(target) => {
+            let mut origin = peer
+                .open(target, snapshot, manager, INBOUND_TYPE, user)
+                .await?;
+            let mut cancelled = origin.guard.cancelled.clone();
+            tokio::select! {
+                result = copy_bidirectional(&mut client, &mut origin) => {
+                    result?;
+                }
+                _ = cancelled.changed() => {}
+            }
+            Ok(())
+        }
+        Request::Datagram(target) => {
+            relay_datagrams(client, target, peer, snapshot, manager, user).await
+        }
+        Request::Multiplex => {
+            vless_udp::relay(
+                client,
+                vless_udp::Request::Xudp,
+                peer,
+                snapshot,
+                manager,
+                (INBOUND_TYPE, user),
+            )
+            .await
+        }
+    }
+}
+
+/// Relays a datagram session where each VMess frame carries one packet,
+/// either to the request target or, for packetaddr, to an inline address.
+async fn relay_datagrams<Transport: AsyncRead + AsyncWrite + Unpin + Send>(
+    client: vmess::Stream<Transport>,
+    target: Target,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+    user: &str,
+) -> io::Result<()> {
+    let packet_address = target.host == PACKET_ADDR_HOST;
+    let (sink, mut source) = client.into_packets();
+    let (sender, receiver) = mpsc::channel(16);
+    let receive = async {
+        while let Some(frame) = source.next().await {
+            let frame = frame?;
+            let packet = if packet_address {
+                let (address, offset) = decode_packet_address(&frame)?;
+                Packet {
+                    target: Target {
+                        host: address.ip().to_string(),
+                        port: address.port(),
+                    },
+                    payload: frame[offset..].to_vec(),
+                }
+            } else if frame.is_empty() {
+                continue;
+            } else {
+                Packet {
+                    target: target.clone(),
+                    payload: frame.to_vec(),
+                }
+            };
+            if sender.send(packet).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let reply = Reply {
+        sink,
+        packet_address,
+    };
+    tokio::select! {
+        result = receive => result,
+        _ = run_session(receiver, reply, snapshot, peer, manager, (INBOUND_TYPE, user)) => Ok(()),
+    }
+}
+
+struct Reply<Transport> {
+    sink: PacketSink<Transport>,
+    packet_address: bool,
+}
+
+impl<Transport: AsyncRead + AsyncWrite + Unpin + Send> DatagramReply for Reply<Transport> {
+    async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+        buffer.clear();
+        if self.packet_address {
+            encode_packet_address(source, buffer);
+        } else if payload.is_empty() {
+            // An empty frame would end the client's stream.
+            return;
+        }
+        buffer.extend_from_slice(payload);
+        if buffer.len() <= MAX_PAYLOAD {
+            let _ = self.sink.send(Bytes::copy_from_slice(buffer)).await;
+        }
+    }
+}

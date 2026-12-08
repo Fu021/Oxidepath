@@ -13,8 +13,9 @@ use super::{
     access::Credentials,
     shadowsocks, tls, trojan,
     tunnel::{self, Tunnel},
-    vless,
+    vless, vmess,
 };
+use crate::tunnel::{vless::parse_uuid, vmess::ServerUser};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +26,7 @@ enum Kind {
     Shadowsocks,
     Trojan,
     Vless,
+    Vmess,
     Tunnel,
     Redir,
     Tproxy,
@@ -50,6 +52,13 @@ enum User {
         uuid: String,
         #[serde(default)]
         flow: String,
+    },
+    Vmess {
+        #[serde(default)]
+        username: String,
+        uuid: String,
+        #[serde(default, rename = "alterId")]
+        alter_id: i64,
     },
 }
 
@@ -94,6 +103,7 @@ pub(super) enum Server {
     Shadowsocks(shadowsocks::Server),
     Trojan(trojan::Server),
     Vless(vless::Server),
+    Vmess(vmess::Server),
 }
 
 pub(crate) struct NamedListener {
@@ -145,6 +155,7 @@ impl NamedListener {
             Kind::Shadowsocks => Protocol::Shadowsocks,
             Kind::Trojan => Protocol::Trojan,
             Kind::Vless => Protocol::Vless,
+            Kind::Vmess => Protocol::Vmess,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -210,6 +221,7 @@ impl NamedListener {
                         flow,
                     } if flow.is_empty() => Ok((uuid, username)),
                     User::Vless { .. } => Err("VLESS inbound flow is not yet supported"),
+                    User::Vmess { username, uuid, .. } => Ok((uuid, username)),
                     User::Password { .. } => Err("VLESS listener users require a UUID"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -235,7 +247,9 @@ impl NamedListener {
                     User::Password { username, password } => {
                         Ok((username.unwrap_or_default(), password))
                     }
-                    User::Vless { .. } => Err("Trojan listener users require a password"),
+                    User::Vless { .. } | User::Vmess { .. } => {
+                        Err("Trojan listener users require a password")
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let ss_cipher = raw
@@ -256,13 +270,48 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Trojan(server)), None)
+        } else if protocol == Protocol::Vmess {
+            let raw_users = match raw.users {
+                Some(Users::List(list)) => list,
+                Some(Users::Map(_)) => return Err("VMess listener users must be a list".into()),
+                None => return Err("VMess listener requires users".into()),
+            };
+            let users = raw_users
+                .into_iter()
+                .map(|user| match user {
+                    User::Vless { username, uuid, .. } => Ok(ServerUser {
+                        name: username,
+                        uuid: parse_uuid(&uuid),
+                        alter_id: 0,
+                    }),
+                    User::Vmess {
+                        username,
+                        uuid,
+                        alter_id,
+                    } => Ok(ServerUser {
+                        name: username,
+                        uuid: parse_uuid(&uuid),
+                        alter_id,
+                    }),
+                    User::Password { .. } => Err("VMess listener users require a UUID"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let server = vmess::Server::new(
+                users,
+                directory,
+                tls_options,
+                raw.ws_path.unwrap_or_default(),
+                raw.grpc_service_name.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Vmess(server)), None)
         } else {
             if raw.allow_insecure.is_some()
                 || raw.ws_path.is_some()
                 || raw.grpc_service_name.is_some()
             {
                 return Err(
-                    "allow-insecure, ws-path and grpc-service-name require a Trojan or VLESS listener"
+                    "allow-insecure, ws-path and grpc-service-name require a Trojan, VLESS or VMess listener"
                         .into(),
                 );
             }
@@ -275,7 +324,7 @@ impl NamedListener {
                                 username.ok_or("listener users require a username")?,
                                 password,
                             )),
-                            User::Vless { .. } => {
+                            User::Vless { .. } | User::Vmess { .. } => {
                                 Err("HTTP and SOCKS listener users require a password")
                             }
                         })
