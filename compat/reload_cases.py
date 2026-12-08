@@ -1,6 +1,8 @@
 from contextlib import ExitStack
 import errno
 import json
+from pathlib import Path
+from random import randrange
 import socket
 import time
 
@@ -13,28 +15,65 @@ def update(port, **kwargs):
     return request(port, "/configs", "PUT", value=kwargs)
 
 
-def available_ports(count, *, udp=False, dualstack=False):
+def local_port_ranges():
+    # Between releasing a reservation and starting a listener, outbound traffic
+    # can claim its port if the kernel uses the same range for temporary ports.
+    try:
+        first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    except (OSError, ValueError):
+        return ()
+    return tuple(ports for ports in (range(1024, first), range(last + 1, 65536)) if ports)
+
+
+LISTENER_PORT_RANGES = local_port_ranges()
+ALLOCATED_PORTS = set()
+
+
+def listener_port():
+    if not LISTENER_PORT_RANGES:
+        return 0
+    offset = randrange(sum(map(len, LISTENER_PORT_RANGES)))
+    for ports in LISTENER_PORT_RANGES:
+        if offset < len(ports):
+            return ports[offset]
+        offset -= len(ports)
+    raise AssertionError("invalid listener port range")
+
+
+def available_ports(count, *, udp=True, dualstack=False):
     family, host = (socket.AF_INET6, "::") if dualstack else (socket.AF_INET, LOOPBACK)
     with ExitStack() as stack:
         ports = []
-        while len(ports) < count:
-            reservation = stack.enter_context(socket.socket(family))
-            if dualstack:
-                reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            reservation.bind((host, 0))
-            port = reservation.getsockname()[1]
-            if udp:
-                datagram = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
-                if dualstack:
-                    datagram.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        if count == 0:
+            return ports
+        for _ in range(1000):
+            port = listener_port()
+            if port and port in ALLOCATED_PORTS:
+                continue
+            with ExitStack() as pair:
                 try:
-                    datagram.bind((host, port))
+                    reservation = pair.enter_context(socket.socket(family))
+                    if dualstack:
+                        reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    reservation.bind((host, port))
+                    port = reservation.getsockname()[1]
+                    if port in ALLOCATED_PORTS:
+                        continue
+                    if udp:
+                        datagram = pair.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                        if dualstack:
+                            datagram.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                        datagram.bind((host, port))
                 except OSError as error:
                     if error.errno != errno.EADDRINUSE:
                         raise
                     continue
-            ports.append(port)
-        return ports
+                stack.enter_context(pair.pop_all())
+                ALLOCATED_PORTS.add(port)
+                ports.append(port)
+                if len(ports) == count:
+                    return ports
+        raise RuntimeError(f"could not reserve {count} listener ports on {host}")
 
 
 def payload(proxy, ready, policy):
