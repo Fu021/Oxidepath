@@ -214,8 +214,14 @@ impl Entry {
             Self::Http(proxy) => &proxy.dialer_proxy,
             Self::Socks5(proxy) => &proxy.dialer_proxy,
             Self::Shadowsocks(proxy) => &proxy.dialer_proxy,
+            Self::Trojan(proxy) => &proxy.dialer_proxy,
             _ => "",
         }
+    }
+
+    pub(crate) fn wraps_dialer_stream(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Socks5(_) | Self::Shadowsocks(_))
+            && !self.dialer_proxy().is_empty()
     }
 
     pub fn id(&self) -> &str {

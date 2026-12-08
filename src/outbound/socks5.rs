@@ -270,7 +270,9 @@ impl Socks5 {
             relay_peer = Some(stream.peer_addr()?.ip().to_canonical());
             Box::new(stream)
         } else {
-            dial_via_proxy(&self.dialer_proxy, &self.server, config, resolver).await?
+            dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
+                .await?
+                .0
         };
         let mut control = match &self.tls {
             Some(tls) => Either::Right(tls.connect_stream(stream).await?),

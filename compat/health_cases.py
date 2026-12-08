@@ -299,7 +299,10 @@ class HealthRelay(socketserver.StreamRequestHandler):
                             if error.errno != errno.ENOTCONN:
                                 raise
                     else:
-                        destination.sendall(data)
+                        try:
+                            destination.sendall(data)
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
 
 
 @contextmanager

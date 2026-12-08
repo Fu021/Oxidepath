@@ -330,7 +330,9 @@ impl Shadowsocks {
             let socket = dial_endpoint(&self.server, config, resolver).await?;
             self.connect(socket, &target, config, resolver).await?
         } else {
-            let stream = dial_via_proxy(&self.dialer_proxy, &self.server, config, resolver).await?;
+            let (stream, _) =
+                dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
+                    .await?;
             self.connect_chained(stream, &target, config, resolver.map(Arc::as_ref))
                 .await?
         };

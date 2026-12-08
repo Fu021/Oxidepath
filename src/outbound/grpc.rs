@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     io,
     net::{IpAddr, Ipv6Addr},
     sync::{
@@ -17,7 +18,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, dial_endpoint,
+        ProxyIo, Target, dial_endpoint,
         grpc::{
             self,
             client::{Connection, Lease},
@@ -133,14 +134,26 @@ impl Client {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<(grpc::Stream, IpAddr)> {
+        self.connect_with(|| async {
+            let socket = dial_endpoint(endpoint, config, resolver).await?;
+            let remote = socket.peer_addr()?.ip().to_canonical();
+            Ok((secure_stream(socket, tls, config, resolver).await?, remote))
+        })
+        .await
+    }
+
+    pub(super) async fn connect_with<Io, Dial>(
+        &self,
+        dial: impl Fn() -> Dial,
+    ) -> io::Result<(grpc::Stream, IpAddr)>
+    where
+        Io: ProxyIo + 'static,
+        Dial: Future<Output = io::Result<(Io, IpAddr)>>,
+    {
         let (slot, slot_lease) = self.acquire();
-        let (connection, lease) = match self
-            .connection(&slot, endpoint, tls, config, resolver)
-            .await
-        {
+        let (connection, lease) = match self.connection(&slot, &dial).await {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                self.connection(&slot, endpoint, tls, config, resolver)
-                    .await?
+                self.connection(&slot, &dial).await?
             }
             result => result?,
         };
@@ -148,9 +161,7 @@ impl Client {
             Ok(stream) => Ok((stream.with_leases(slot_lease, lease), connection.remote)),
             Err(error) if error.is_go_away() || error.is_io() || connection.is_closed() => {
                 connection.retire();
-                let (fresh, lease) = self
-                    .connection(&slot, endpoint, tls, config, resolver)
-                    .await?;
+                let (fresh, lease) = self.connection(&slot, &dial).await?;
                 let stream = fresh
                     .open(self.request.clone())
                     .await
@@ -183,14 +194,15 @@ impl Client {
         (slot, lease)
     }
 
-    async fn connection(
+    async fn connection<Io, Dial>(
         &self,
         slot: &Slot,
-        endpoint: &Target,
-        tls: Option<&tls::TransportClient>,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<(Connection, Lease)> {
+        dial: &impl Fn() -> Dial,
+    ) -> io::Result<(Connection, Lease)>
+    where
+        Io: ProxyIo + 'static,
+        Dial: Future<Output = io::Result<(Io, IpAddr)>>,
+    {
         let mut connections = slot.connections.lock().await;
         connections.retain(|connection| !connection.is_closed());
         if let Some(connection) = connections
@@ -199,24 +211,32 @@ impl Client {
         {
             return Ok((connection.clone(), connection.reserve()));
         }
-        let socket = dial_endpoint(endpoint, config, resolver).await?;
-        let remote = socket.peer_addr()?.ip().to_canonical();
-        let stream = match tls {
-            Some(tls) => tls.connect(socket, config, resolver).await?,
-            None => Stream::Left(socket),
-        };
-        if let Either::Right(tls) = &stream
-            && let Either::Left(Either::Left(tls)) = tls.as_ref()
-            && tls.get_ref().1.alpn_protocol() != Some(b"h2")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "gRPC upstream did not negotiate HTTP/2",
-            ));
-        }
+        let (stream, remote) = dial().await?;
         let connection = Connection::start(stream, remote, self.ping_interval).await?;
         let lease = connection.reserve();
         connections.push(connection.clone());
         Ok((connection, lease))
     }
+}
+
+pub(super) async fn secure_stream<Io: ProxyIo>(
+    socket: Io,
+    tls: Option<&tls::TransportClient>,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) -> io::Result<Stream<Io>> {
+    let stream = match tls {
+        Some(tls) => tls.connect(socket, config, resolver).await?,
+        None => Stream::Left(socket),
+    };
+    if let Either::Right(tls) = &stream
+        && let Either::Left(Either::Left(tls)) = tls.as_ref()
+        && tls.get_ref().1.alpn_protocol() != Some(b"h2")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gRPC upstream did not negotiate HTTP/2",
+        ));
+    }
+    Ok(stream)
 }

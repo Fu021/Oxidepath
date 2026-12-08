@@ -46,8 +46,8 @@ use crate::{
 use super::{reality, shadowtls, tls_fingerprint};
 
 pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
-pub(crate) type Stream =
-    Either<TcpStream, Box<Either<SecuredStream<TcpStream>, shadowtls::Stream>>>;
+pub(crate) type Stream<Io = TcpStream> =
+    Either<Io, Box<Either<SecuredStream<Io>, shadowtls::Stream<Io>>>>;
 
 static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
@@ -198,12 +198,12 @@ impl TransportClient {
         }
     }
 
-    pub async fn connect(
+    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: TcpStream,
+        stream: Io,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<Stream> {
+    ) -> io::Result<Stream<Io>> {
         if let Self::ShadowTls(client) = self {
             return Ok(Either::Right(Box::new(Either::Right(
                 client.connect(stream).await?,

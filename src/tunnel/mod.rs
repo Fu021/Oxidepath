@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
 };
 
+use futures_util::future::BoxFuture;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     net::TcpStream,
@@ -106,6 +107,10 @@ impl<Io: AsyncRead + AsyncWrite + Unpin + Send> ProxyIo for Io {}
 
 pub(crate) type BoxedProxyStream = Box<dyn ProxyIo>;
 
+tokio::task_local! {
+    static DIALER_PATH: Vec<String>;
+}
+
 type MultiplexedStream = Either<
     Box<anytls::ClientStream>,
     Either<Box<quic::Stream>, Either<reject::Rejected, BoxedProxyStream>>,
@@ -126,6 +131,12 @@ pub(crate) type TcpTunnel = Either<
 pub(crate) fn rejected(drop: bool) -> TcpTunnel {
     Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
         Either::Right(Either::Left(reject::Rejected::new(drop))),
+    )))))
+}
+
+fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
+    Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
+        Either::Right(Either::Right(stream)),
     )))))
 }
 
@@ -150,7 +161,7 @@ pub(crate) async fn dial_policy(
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     if let Policy::Proxy(proxy) = policy
-        && !proxy.dialer_proxy().is_empty()
+        && proxy.wraps_dialer_stream()
     {
         return Box::pin(dial_chain(proxy, target, config, resolver)).await;
     }
@@ -174,7 +185,7 @@ async fn dial_chain(
     let mut visited = HashSet::new();
     while let Policy::Proxy(proxy) = &selection.policy {
         let dialer = proxy.dialer_proxy();
-        if dialer.is_empty() {
+        if !proxy.wraps_dialer_stream() {
             break;
         }
         if !visited.insert(proxy.id().to_owned()) {
@@ -216,35 +227,49 @@ async fn dial_chain(
             stream = inner::track_tcp(config, selection, &target, remote, stream);
         }
     }
-    Ok((
-        Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
-            Either::Right(Either::Right(stream)),
-        ))))),
-        remote,
-    ))
+    Ok((chained_stream(stream), remote))
 }
 
-pub(crate) async fn dial_via_proxy(
-    name: &str,
-    target: &Target,
-    config: &Arc<Config>,
-    resolver: Option<&Arc<Resolver>>,
-) -> io::Result<BoxedProxyStream> {
-    let selected = select_dialer(config, name, target, Network::Tcp)?;
-    let mut target = target.clone();
-    if matches!(selected.policy, Policy::Direct | Policy::Compatible)
-        && let Some(ip) = config.hosts.resolve(&target.host).1
+pub(crate) fn dial_via_proxy<'a>(
+    owner: &'a str,
+    name: &'a str,
+    target: &'a Target,
+    config: &'a Arc<Config>,
+    resolver: Option<&'a Arc<Resolver>>,
+) -> BoxFuture<'a, io::Result<(BoxedProxyStream, IpAddr)>> {
+    Box::pin(async move {
+        check_dialer_cycle(owner)?;
+        let mut path = DIALER_PATH.try_with(Clone::clone).unwrap_or_default();
+        path.push(owner.to_owned());
+        DIALER_PATH
+            .scope(path, async {
+                let selected = select_dialer(config, name, target, Network::Tcp)?;
+                let mut target = target.clone();
+                if matches!(selected.policy, Policy::Direct | Policy::Compatible)
+                    && let Some(ip) = config.hosts.resolve(&target.host).1
+                {
+                    target.host = ip.to_string();
+                }
+                let (stream, remote) =
+                    dial_policy(&selected.policy, &target, config, resolver).await?;
+                let stream = inner::track_tcp(config, selected, &target, remote, Box::new(stream));
+                Ok((stream, remote))
+            })
+            .await
+    })
+}
+
+pub(crate) fn check_dialer_cycle(owner: &str) -> io::Result<()> {
+    if DIALER_PATH
+        .try_with(|path| path.iter().any(|id| id == owner))
+        .unwrap_or_default()
     {
-        target.host = ip.to_string();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dialer-proxy cycle",
+        ));
     }
-    let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
-    Ok(inner::track_tcp(
-        config,
-        selected,
-        &target,
-        remote,
-        Box::new(stream),
-    ))
+    Ok(())
 }
 
 pub(crate) fn select_dialer(
@@ -302,6 +327,12 @@ async fn dial_policy_endpoint(
                 ));
             }
             if let Entry::Trojan(proxy) = proxy.as_ref() {
+                if !proxy.dialer_proxy.is_empty() {
+                    let (stream, remote) = proxy
+                        .connect_chained(1, target, config, shared_resolver)
+                        .await?;
+                    return Ok((chained_stream(stream), remote));
+                }
                 let (stream, remote) = proxy.connect(target, config, resolver).await?;
                 let stream = match stream {
                     Either::Left(stream) => Either::Left(stream),

@@ -89,9 +89,11 @@ impl Datagram {
                     buffer: vec![0; MAX_DNS_PACKET],
                 }))
             }
-            Entry::Trojan(proxy) => {
-                Transport::Trojan(Box::new(proxy.associate(address, config, resolver).await?))
-            }
+            Entry::Trojan(proxy) => Transport::Trojan(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
+                    .await?,
+            )),
             Entry::Tuic(proxy) => {
                 Transport::Tuic(Box::new(proxy.associate(address, config, resolver).await?))
             }

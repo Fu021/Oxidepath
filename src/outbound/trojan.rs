@@ -2,17 +2,24 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
+    sync::Arc,
 };
 
 use aws_lc_rs::digest::{SHA224, digest};
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
+    net::TcpStream,
+};
 use tokio_util::either::Either;
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, dial_endpoint, shadowaead, statistics::make_id},
+    tunnel::{
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
+        shadowaead, statistics::make_id,
+    },
 };
 
 use super::{
@@ -61,6 +68,7 @@ pub(crate) struct TrojanOptions {
     shadow_tls_opts: shadowtls::ConfigOptions,
     ss_opts: shadowaead::TrojanOptions,
     udp: bool,
+    dialer_proxy: String,
 }
 
 pub(crate) struct Trojan {
@@ -69,6 +77,7 @@ pub(crate) struct Trojan {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
+    pub dialer_proxy: String,
     password: [u8; 56],
     tls: tls::TransportClient,
     transport: Transport,
@@ -81,22 +90,23 @@ enum Transport {
     Grpc(Box<grpc::Client>),
 }
 
-type TrojanBase = Either<
-    Stream,
+type TrojanBase<Io> = Either<
+    Stream<Io>,
     Either<
-        Box<websocket::Transport>,
-        Either<Box<websocket::FastOpenUpgrade>, Box<crate::tunnel::grpc::Stream>>,
+        Box<websocket::Transport<Stream<Io>>>,
+        Either<Box<websocket::FastOpenUpgrade<Stream<Io>>>, Box<crate::tunnel::grpc::Stream>>,
     >,
 >;
-pub(crate) type TrojanTransport = Either<
-    Either<Box<websocket::Transport>, Box<crate::tunnel::grpc::Stream>>,
-    Box<shadowaead::Stream<TrojanBase>>,
+pub(crate) type TrojanTransport<Io = TcpStream> = Either<
+    Either<Box<websocket::Transport<Stream<Io>>>, Box<crate::tunnel::grpc::Stream>>,
+    Box<shadowaead::Stream<TrojanBase<Io>>>,
 >;
-type TrojanStream = Either<Stream, TrojanTransport>;
+type TrojanStream<Io = TcpStream> = Either<Stream<Io>, TrojanTransport<Io>>;
+type AssociatedStream = Either<TrojanStream, BoxedProxyStream>;
 
 pub(crate) struct TrojanAssociation {
-    reader: ReadHalf<TrojanStream>,
-    writer: WriteHalf<TrojanStream>,
+    reader: ReadHalf<AssociatedStream>,
+    writer: WriteHalf<AssociatedStream>,
     received: Vec<u8>,
 }
 
@@ -185,6 +195,7 @@ impl Trojan {
                 port: options.port,
             },
             udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
             password: password_key(&options.password),
             tls,
             transport,
@@ -204,20 +215,56 @@ impl Trojan {
     pub async fn associate(
         &self,
         address: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<TrojanAssociation> {
         let target = Target {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        let (stream, _) = self.open(3, &target, config, resolver).await?;
+        let stream = if self.dialer_proxy.is_empty() {
+            Either::Left(
+                self.open(3, &target, config, resolver.map(Arc::as_ref))
+                    .await?
+                    .0,
+            )
+        } else {
+            Either::Right(self.connect_chained(3, &target, config, resolver).await?.0)
+        };
         let (reader, writer) = tokio::io::split(stream);
         Ok(TrojanAssociation {
             reader,
             writer,
             received: Vec::with_capacity(UDP_FRAME_LIMIT + MAX_UDP_HEADER),
         })
+    }
+
+    pub async fn connect_chained(
+        &self,
+        command: u8,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
+        let header = self.request_header(command, target)?;
+        let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
+        let resolver = resolver.map(Arc::as_ref);
+        if let Transport::Grpc(client) = &self.transport {
+            let (stream, remote) = client
+                .connect_with(|| async {
+                    let (socket, remote) = dial().await?;
+                    Ok((
+                        grpc::secure_stream(socket, Some(&self.tls), config, resolver).await?,
+                        remote,
+                    ))
+                })
+                .await?;
+            return Ok((Box::new(self.open_grpc(stream, &header).await?), remote));
+        }
+        let (socket, remote) = dial().await?;
+        let stream = self.tls.connect(socket, config, resolver).await?;
+        Ok((Box::new(self.open_stream(stream, &header).await?), remote))
     }
 
     async fn open(
@@ -227,36 +274,54 @@ impl Trojan {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<(TrojanStream, IpAddr)> {
+        let header = self.request_header(command, target)?;
+        if let Transport::Grpc(client) = &self.transport {
+            let (stream, remote) = client
+                .connect(&self.server, Some(&self.tls), config, resolver)
+                .await?;
+            return Ok((self.open_grpc(stream, &header).await?, remote));
+        }
+        let socket = dial_endpoint(&self.server, config, resolver).await?;
+        let remote = socket.peer_addr()?.ip().to_canonical();
+        let stream = self.tls.connect(socket, config, resolver).await?;
+        Ok((self.open_stream(stream, &header).await?, remote))
+    }
+
+    fn request_header(&self, command: u8, target: &Target) -> io::Result<Vec<u8>> {
         let mut header = Vec::with_capacity(96);
         header.extend_from_slice(&self.password);
         header.extend_from_slice(b"\r\n");
         header.push(command);
         encode_socks_address(target, &mut header)?;
         header.extend_from_slice(b"\r\n");
-        if let Transport::Grpc(client) = &self.transport {
-            let (mut stream, remote) = client
-                .connect(&self.server, Some(&self.tls), config, resolver)
-                .await?;
-            if let Some(cipher) = &self.ss_cipher {
-                let mut wrapped = cipher.stream(Either::Right(Either::Right(Either::Right(
-                    Box::new(stream),
-                ))));
-                wrapped.write_all(&header).await?;
-                wrapped.flush().await?;
-                return Ok((Either::Right(Either::Right(Box::new(wrapped))), remote));
-            }
-            stream.write_all(&header).await?;
-            stream.flush().await?;
-            return Ok((
-                Either::Right(Either::Left(Either::Right(Box::new(stream)))),
-                remote,
-            ));
-        }
-        let socket = dial_endpoint(&self.server, config, resolver).await?;
-        let remote = socket.peer_addr()?.ip().to_canonical();
-        let stream = self.tls.connect(socket, config, resolver).await?;
+        Ok(header)
+    }
+
+    async fn open_grpc(
+        &self,
+        mut stream: crate::tunnel::grpc::Stream,
+        header: &[u8],
+    ) -> io::Result<TrojanStream> {
         if let Some(cipher) = &self.ss_cipher {
-            let base: TrojanBase = match &self.transport {
+            let mut wrapped = cipher.stream(Either::Right(Either::Right(Either::Right(Box::new(
+                stream,
+            )))));
+            wrapped.write_all(header).await?;
+            wrapped.flush().await?;
+            return Ok(Either::Right(Either::Right(Box::new(wrapped))));
+        }
+        stream.write_all(header).await?;
+        stream.flush().await?;
+        Ok(Either::Right(Either::Left(Either::Right(Box::new(stream)))))
+    }
+
+    async fn open_stream<Io: ProxyIo>(
+        &self,
+        stream: Stream<Io>,
+        header: &[u8],
+    ) -> io::Result<TrojanStream<Io>> {
+        if let Some(cipher) = &self.ss_cipher {
+            let base = match &self.transport {
                 Transport::Tcp => Either::Left(stream),
                 Transport::Websocket(client) if client.is_fast_open() => {
                     Either::Right(Either::Right(Either::Left(Box::new(
@@ -269,23 +334,22 @@ impl Trojan {
                 Transport::Grpc(_) => unreachable!(),
             };
             let mut wrapped = cipher.stream(base);
-            wrapped.write_all(&header).await?;
+            wrapped.write_all(header).await?;
             wrapped.flush().await?;
-            return Ok((Either::Right(Either::Right(Box::new(wrapped))), remote));
+            return Ok(Either::Right(Either::Right(Box::new(wrapped))));
         }
-        let stream = match &self.transport {
+        Ok(match &self.transport {
             Transport::Tcp => {
                 let mut stream = stream;
-                stream.write_all(&header).await?;
+                stream.write_all(header).await?;
                 stream.flush().await?;
                 Either::Left(stream)
             }
             Transport::Websocket(client) => Either::Right(Either::Left(Either::Left(Box::new(
-                client.connect(stream, &header).await?,
+                client.connect(stream, header).await?,
             )))),
             Transport::Grpc(_) => unreachable!(),
-        };
-        Ok((stream, remote))
+        })
     }
 }
 

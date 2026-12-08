@@ -84,6 +84,7 @@ from quic_ech_cases import exercise_quic_ech
 from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
 from transport_shadowtls_cases import exercise_transport_shadowtls
 from trojan_cases import exercise_trojan
+from trojan_dialer_cases import exercise_dialer_proxy_trojan
 from trojan_ech_cases import exercise_trojan_ech
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
@@ -912,6 +913,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_address))
+    results.update(exercise_dialer_proxy_trojan(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
