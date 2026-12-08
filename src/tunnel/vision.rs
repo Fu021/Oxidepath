@@ -8,6 +8,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
+use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_util::either::Either;
 
 use crate::outbound::SecuredStream;
@@ -41,6 +42,10 @@ impl<Io> RecordStream<Io> {
             header_read: 0,
             remaining: 0,
         }
+    }
+
+    pub(crate) fn allow_buffering(&mut self) {
+        self.preserve_record_boundaries = false;
     }
 }
 
@@ -105,11 +110,14 @@ enum Mode {
     Direct,
 }
 
+type OuterTls<Io> = Either<SecuredStream<RecordStream<Io>>, Box<ServerTlsStream<RecordStream<Io>>>>;
+
 pub(crate) struct Stream<Io = TcpStream> {
-    tls: SecuredStream<RecordStream<Io>>,
+    tls: OuterTls<Io>,
     uuid: [u8; 16],
     filter: TlsFilter,
-    response: ResponseHeader,
+    response: Option<ResponseHeader>,
+    send_uuid: bool,
     first_frame: bool,
     drain_tls: bool,
     read_mode: Mode,
@@ -124,11 +132,20 @@ pub(crate) struct Stream<Io = TcpStream> {
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
     pub fn new(tls: SecuredStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
+        Self::with_role(Either::Left(tls), uuid, false)
+    }
+
+    pub(crate) fn server(tls: ServerTlsStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
+        Self::with_role(Either::Right(Box::new(tls)), uuid, true)
+    }
+
+    fn with_role(tls: OuterTls<Io>, uuid: [u8; 16], server: bool) -> Self {
         Self {
             tls,
             uuid,
-            filter: TlsFilter::new(),
-            response: ResponseHeader::default(),
+            filter: TlsFilter::new(server),
+            response: (!server).then(ResponseHeader::default),
+            send_uuid: server,
             first_frame: true,
             drain_tls: false,
             read_mode: Mode::Padded,
@@ -149,7 +166,8 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         }
         let socket = self.direct_read_socket()?;
         let wants_write = match &self.tls {
-            Either::Left(tls) => tls.get_ref().1.wants_write(),
+            Either::Left(Either::Left(tls)) => tls.get_ref().1.wants_write(),
+            Either::Left(Either::Right(tls)) => tls.get_ref().1.wants_write(),
             Either::Right(tls) => tls.get_ref().1.wants_write(),
         };
         (!wants_write).then_some(socket)
@@ -158,7 +176,8 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
     #[cfg(target_os = "linux")]
     pub(super) fn direct_read_socket(&self) -> Option<&Io> {
         let record = match &self.tls {
-            Either::Left(tls) => tls.get_ref().0,
+            Either::Left(Either::Left(tls)) => tls.get_ref().0,
+            Either::Left(Either::Right(tls)) => tls.get_ref().0,
             Either::Right(tls) => tls.get_ref().0,
         };
         (self.read_mode == Mode::Direct
@@ -176,7 +195,8 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
 
     fn record_mut(&mut self) -> &mut RecordStream<Io> {
         match &mut self.tls {
-            Either::Left(tls) => tls.get_mut().0,
+            Either::Left(Either::Left(tls)) => tls.get_mut().0,
+            Either::Left(Either::Right(tls)) => tls.get_mut().0,
             Either::Right(tls) => tls.get_mut().0,
         }
     }
@@ -252,7 +272,9 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        ready!(stream.response.poll_read(&mut stream.tls, context))?;
+        if let Some(response) = &mut stream.response {
+            ready!(response.poll_read(&mut stream.tls, context))?;
+        }
         loop {
             if stream.content_read < stream.content.len() {
                 let end = stream
@@ -269,7 +291,12 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
                     if stream.drain_tls {
                         let buffer = output.initialize_unfilled();
                         let pending = match &mut stream.tls {
-                            Either::Left(tls) => tls.get_mut().1.reader().read(buffer),
+                            Either::Left(Either::Left(tls)) => {
+                                tls.get_mut().1.reader().read(buffer)
+                            }
+                            Either::Left(Either::Right(tls)) => {
+                                tls.get_mut().1.reader().read(buffer)
+                            }
                             Either::Right(tls) => tls.get_mut().1.reader().read(buffer),
                         };
                         match pending {
@@ -332,9 +359,15 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
                 };
                 let content = &input[..length];
                 let command = stream.filter.sent(content);
+                let uuid = if std::mem::take(&mut stream.send_uuid) {
+                    stream.outgoing.extend_from_slice(&[0, 0]);
+                    Some(&stream.uuid)
+                } else {
+                    None
+                };
                 append_frame(
                     &mut stream.outgoing,
-                    None,
+                    uuid,
                     command,
                     content,
                     stream.filter.tls,
@@ -400,6 +433,7 @@ fn append_frame(
 }
 
 struct TlsFilter {
+    server: bool,
     budget: u8,
     tls: bool,
     server_hello: Vec<u8>,
@@ -408,8 +442,9 @@ struct TlsFilter {
 }
 
 impl TlsFilter {
-    fn new() -> Self {
+    fn new(server: bool) -> Self {
         Self {
+            server,
             budget: 8,
             tls: false,
             server_hello: Vec::new(),
@@ -419,6 +454,14 @@ impl TlsFilter {
     }
 
     fn received(&mut self, content: &[u8]) {
+        if self.server {
+            self.client_hello(content);
+        } else {
+            self.server_hello(content);
+        }
+    }
+
+    fn server_hello(&mut self, content: &[u8]) {
         if content.is_empty() || self.budget == 0 && self.server_hello.is_empty() {
             return;
         }
@@ -456,8 +499,8 @@ impl TlsFilter {
         }
     }
 
-    fn sent(&mut self, content: &[u8]) -> u8 {
-        if self.budget != 0 {
+    fn client_hello(&mut self, content: &[u8]) {
+        if self.budget != 0 && !content.is_empty() {
             self.budget -= 1;
             if content
                 .windows(6)
@@ -465,6 +508,14 @@ impl TlsFilter {
             {
                 self.tls = true;
             }
+        }
+    }
+
+    fn sent(&mut self, content: &[u8]) -> u8 {
+        if self.server {
+            self.server_hello(content);
+        } else {
+            self.client_hello(content);
         }
         if self.tls && content.len() > 6 && content.starts_with(TLS_APPLICATION_DATA) {
             if self.direct { DIRECT } else { END }

@@ -417,9 +417,8 @@ impl NamedListener {
                         username,
                         uuid,
                         flow,
-                    } if flow.is_empty() => Ok((uuid, username)),
-                    User::Vless { .. } => Err("VLESS inbound flow is not yet supported"),
-                    User::Vmess { username, uuid, .. } => Ok((uuid, username)),
+                    } => Ok((uuid, username, flow)),
+                    User::Vmess { username, uuid, .. } => Ok((uuid, username, String::new())),
                     User::Password { .. } => Err("VLESS listener users require a UUID"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;

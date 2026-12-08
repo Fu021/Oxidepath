@@ -21,6 +21,7 @@ use crate::{
     tunnel::{
         Target, grpc,
         statistics::Manager,
+        vision,
         vless::{PACKET_ADDR_HOST, parse_uuid, read_target},
     },
 };
@@ -31,15 +32,21 @@ use super::{
 };
 
 pub(super) struct Server {
-    users: Arc<HashMap<[u8; 16], String>>,
+    users: Arc<HashMap<[u8; 16], User>>,
+    has_vision: bool,
     tls: Option<TlsAcceptor>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
 }
 
+struct User {
+    name: String,
+    vision: bool,
+}
+
 impl Server {
     pub fn new(
-        users: Vec<(String, String)>,
+        users: Vec<(String, String, String)>,
         directory: &Path,
         tls_options: tls::Options<'_>,
         allow_insecure: bool,
@@ -62,12 +69,26 @@ impl Server {
         if tls.is_none() && !allow_insecure {
             return Err(invalid("VLESS listener requires TLS or allow-insecure"));
         }
-        let users = users
-            .into_iter()
-            .map(|(uuid, name)| (parse_uuid(&uuid), name))
+        let flows: HashMap<_, _> = users
+            .iter()
+            .map(|(_, name, flow)| (name.as_str(), flow.as_bytes() == vision::FLOW))
             .collect();
+        let users: HashMap<_, _> = users
+            .iter()
+            .map(|(uuid, name, _)| {
+                (
+                    parse_uuid(uuid),
+                    User {
+                        name: name.clone(),
+                        vision: flows[name.as_str()],
+                    },
+                )
+            })
+            .collect();
+        let has_vision = users.values().any(|user| user.vision);
         Ok(Self {
             users: Arc::new(users),
+            has_vision,
             tls,
             websocket_path,
             grpc_path,
@@ -81,6 +102,18 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
+        if self.has_vision
+            && self.grpc_path.is_none()
+            && self.websocket_path.is_empty()
+            && let Some(tls) = &self.tls
+        {
+            let stream = timeout(
+                HANDSHAKE_TIMEOUT,
+                tls.accept(vision::RecordStream::new(stream)),
+            )
+            .await??;
+            return self.serve_vision(stream, peer, snapshot, manager).await;
+        }
         let mut stream = match &self.tls {
             Some(tls) => Either::Right(Box::new(
                 timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
@@ -113,6 +146,35 @@ impl Server {
             (Either::Right(transport), early_data)
         };
         serve_request(stream, early_data, &self.users, peer, snapshot, manager).await
+    }
+
+    async fn serve_vision(
+        &self,
+        mut stream: tokio_rustls::server::TlsStream<vision::RecordStream>,
+        peer: &Peer,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, &self.users)).await??;
+        let stream = if header.vision {
+            Either::Right(Box::new(vision::Stream::server(stream, header.uuid)))
+        } else {
+            stream.get_mut().0.allow_buffering();
+            Either::Left(Response {
+                stream,
+                early_data: Bytes::new(),
+                header_written: 0,
+            })
+        };
+        relay_request(
+            BufReader::new(stream),
+            header.request,
+            peer,
+            snapshot,
+            manager,
+            &header.user.name,
+        )
+        .await
     }
 
     async fn serve_grpc(
@@ -155,25 +217,42 @@ impl Server {
 async fn serve_request(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     early_data: Bytes,
-    users: &HashMap<[u8; 16], String>,
+    users: &HashMap<[u8; 16], User>,
     peer: &Peer,
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
-    let stream = Response {
+    let mut stream = BufReader::new(Response {
         stream,
         early_data,
         header_written: 0,
-    };
-    let (client, user, request) = timeout(HANDSHAKE_TIMEOUT, read_request(stream, users)).await??;
-    relay_request(client, request, peer, snapshot, manager, user).await
+    });
+    let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, users)).await??;
+    if header.vision {
+        return Err(invalid("VLESS Vision requires a raw TLS connection"));
+    }
+    relay_request(
+        stream,
+        header.request,
+        peer,
+        snapshot,
+        manager,
+        &header.user.name,
+    )
+    .await
 }
 
-async fn read_request<Stream: AsyncRead + AsyncWrite + Unpin + Send>(
-    stream: Stream,
-    users: &HashMap<[u8; 16], String>,
-) -> io::Result<(BufReader<Stream>, &String, Request)> {
-    let mut stream = BufReader::new(stream);
+struct Header<'a> {
+    uuid: [u8; 16],
+    user: &'a User,
+    vision: bool,
+    request: Request,
+}
+
+async fn read_request<'a>(
+    stream: &mut (impl AsyncRead + Unpin),
+    users: &'a HashMap<[u8; 16], User>,
+) -> io::Result<Header<'a>> {
     let mut header = [0; 19];
     stream.read_exact(&mut header).await?;
     if header[0] != 0 {
@@ -183,20 +262,24 @@ async fn read_request<Stream: AsyncRead + AsyncWrite + Unpin + Send>(
     let user = users
         .get(&uuid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user"))?;
-    let command = if header[17] == 0 {
-        header[18]
+    let (command, vision) = if header[17] == 0 {
+        (header[18], false)
     } else {
         let mut buffer = [0; 255];
         let addons = &mut buffer[..usize::from(header[17])];
         addons[0] = header[18];
         stream.read_exact(&mut addons[1..]).await?;
-        validate_addons(addons)?;
-        stream.read_u8().await?
+        let flow = read_addon_flow(addons)?;
+        let vision = flow.as_bytes() == vision::FLOW;
+        if !(flow.is_empty() || vision && user.vision) {
+            return Err(invalid("VLESS flow mismatch"));
+        }
+        (stream.read_u8().await?, vision)
     };
     let request = match command {
-        1 => Request::Tcp(read_target(&mut stream).await?),
-        2 => {
-            let target = read_target(&mut stream).await?;
+        1 => Request::Tcp(read_target(stream).await?),
+        2 if !vision => {
+            let target = read_target(stream).await?;
             Request::Udp(if target.host == PACKET_ADDR_HOST {
                 vless_udp::Request::PacketAddr
             } else {
@@ -206,7 +289,12 @@ async fn read_request<Stream: AsyncRead + AsyncWrite + Unpin + Send>(
         3 => Request::Udp(vless_udp::Request::Xudp),
         _ => return Err(invalid("unsupported VLESS command")),
     };
-    Ok((stream, user, request))
+    Ok(Header {
+        uuid,
+        user,
+        vision,
+        request,
+    })
 }
 
 async fn relay_request(
@@ -228,14 +316,10 @@ async fn relay_request(
         .await
 }
 
-fn validate_addons(mut input: &[u8]) -> io::Result<()> {
+fn read_addon_flow(mut input: &[u8]) -> io::Result<&str> {
     let mut flow = "";
     skip_fields(&mut input, None, &mut flow)?;
-    if flow.is_empty() {
-        Ok(())
-    } else {
-        Err(invalid("VLESS flow is not yet supported"))
-    }
+    Ok(flow)
 }
 
 fn skip_fields<'a>(input: &mut &'a [u8], group: Option<u64>, flow: &mut &'a str) -> io::Result<()> {

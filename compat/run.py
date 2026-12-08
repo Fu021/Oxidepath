@@ -157,6 +157,7 @@ from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_vision_cases import exercise_vless_vision
+from vless_vision_inbound_cases import exercise_vless_vision_inbound
 from vless_vision_dialer_cases import exercise_vision_dialer
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
@@ -1106,6 +1107,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         grpc = exercise_vless_grpc(client, server, running_service, socks_address)
         results.update({f"vless-grpc-{direction}-{name}": value for name, value in grpc.items()})
     results.update(exercise_vless_inbound(binary, reference, running_service, echo_origin, PAYLOAD))
+    results.update(exercise_vless_vision_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_addons_inbound(binary, running_service))
     results.update(exercise_vless_websocket_inbound(binary, reference, running_service))
     results.update(exercise_vless_udp_inbound(binary, reference, running_service, socks_address))
