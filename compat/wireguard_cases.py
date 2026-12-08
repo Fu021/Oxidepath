@@ -24,6 +24,8 @@ SECOND_PRIVATE = bytes(range(32, 64))
 SECOND_PUBLIC = bytes.fromhex("358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254")
 RESERVED = bytes((1, 2, 17))
 DNS_PORT = 15353
+DOT_PORT = 15443
+DOH_PORT = 18443
 
 
 def b64(data):
@@ -31,15 +33,15 @@ def b64(data):
 
 
 @contextmanager
-def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3)):
+def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=()):
     echo, = available_ports(1)
-    while echo == DNS_PORT:
+    while echo in (DNS_PORT, DOT_PORT, DOH_PORT):
         echo, = available_ports(1)
     with TemporaryDirectory() as temp:
         log = Path(temp) / "wireguard.log"
         with log.open("w") as output:
             process = subprocess.Popen(
-                [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex()],
+                [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls],
                 stdout=output, stderr=output, stdin=subprocess.DEVNULL,
             )
             try:

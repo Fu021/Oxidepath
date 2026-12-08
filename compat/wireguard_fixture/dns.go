@@ -1,12 +1,17 @@
 package main
 
 import (
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/http2"
 )
 
 func answerDNS(packet []byte) ([]byte, error) {
@@ -82,4 +87,44 @@ func answerTCP(listener net.Listener) {
 			}
 		}()
 	}
+}
+
+func answerHTTPS(listener net.Listener, certificate tls.Certificate) {
+	server := &http.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/query" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var packet []byte
+			var err error
+			switch r.Method {
+			case http.MethodPost:
+				if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/dns-message") {
+					w.WriteHeader(http.StatusUnsupportedMediaType)
+					return
+				}
+				packet, err = io.ReadAll(io.LimitReader(r.Body, 65535))
+			case http.MethodGet:
+				packet, err = base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			answer, err := answerDNS(packet)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			_, _ = w.Write(answer)
+		}),
+	}
+	_ = http2.ConfigureServer(server, &http2.Server{})
+	_ = server.Serve(tls.NewListener(listener, server.TLSConfig))
 }

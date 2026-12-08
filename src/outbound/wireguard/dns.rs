@@ -9,7 +9,10 @@ use url::Url;
 
 use crate::{
     config::Config,
-    dns::{Resolver, exchange_frame, first_response, lookup_addresses, parse_response},
+    dns::{
+        DohServer, DotServer, Resolver, exchange_frame, first_response, lookup_addresses,
+        parse_response,
+    },
     tunnel::Target,
 };
 
@@ -17,11 +20,17 @@ use super::{MAX_PACKET, Session, invalid};
 
 pub(super) struct RemoteDns(Vec<NameServer>);
 
+struct NameServer {
+    target: Target,
+    transport: Transport,
+}
+
 #[derive(Clone)]
-enum NameServer {
-    Udp(Target),
-    Tcp(Target),
-    Other,
+enum Transport {
+    Udp,
+    Tcp,
+    Tls(Arc<DotServer>),
+    Http(Arc<DohServer>),
 }
 
 impl RemoteDns {
@@ -29,8 +38,8 @@ impl RemoteDns {
         servers
             .iter()
             .map(|server| NameServer::parse(server))
-            .collect::<io::Result<_>>()
-            .map(Self)
+            .collect::<io::Result<Vec<_>>>()
+            .map(|servers| Self(servers.into_iter().flatten().collect()))
     }
 
     pub(super) async fn resolve(
@@ -51,11 +60,7 @@ impl RemoteDns {
         }
         let mut servers = Vec::new();
         for server in &self.0 {
-            let (target, udp) = match server {
-                NameServer::Udp(target) => (target, true),
-                NameServer::Tcp(target) => (target, false),
-                NameServer::Other => continue,
-            };
+            let target = &server.target;
             if let Ok(addresses) = config
                 .lookup_proxy(&target.host, target.port, resolver.map(Arc::as_ref))
                 .await
@@ -64,7 +69,10 @@ impl RemoteDns {
                     session.routes.peer(address.ip()).is_some()
                         && session.stacks.for_ip(address.ip()).is_some()
                 });
-                servers.extend(usable.map(|address| Endpoint { address, udp }));
+                servers.extend(usable.map(|address| Endpoint {
+                    address,
+                    transport: server.transport.clone(),
+                }));
             }
         }
         let servers = &servers;
@@ -88,20 +96,36 @@ impl RemoteDns {
 }
 
 impl NameServer {
-    fn parse(server: &str) -> io::Result<Self> {
-        let server = server.split_once('#').map_or(server, |(server, _)| server);
-        let (scheme, input) = server.split_once("://").unwrap_or(("udp", server));
-        let tcp = match scheme {
-            "udp" => false,
-            "tcp" => true,
-            "http" | "https" | "tls" | "quic" | "dhcp" | "rcode" | "system" => {
+    fn parse(server: &str) -> io::Result<Option<Self>> {
+        let address = server
+            .split_once('#')
+            .map_or(server, |(address, _)| address);
+        let (scheme, input) = address.split_once("://").unwrap_or(("udp", address));
+        let transport = match scheme {
+            "udp" => Transport::Udp,
+            "tcp" => Transport::Tcp,
+            "tls" => {
+                let upstream = DotServer::parse(server)?;
+                return Ok(Some(Self {
+                    target: upstream.target(),
+                    transport: Transport::Tls(Arc::new(upstream)),
+                }));
+            }
+            "http" | "https" => {
+                let upstream = DohServer::parse(server)?;
+                return Ok(Some(Self {
+                    target: upstream.target()?,
+                    transport: Transport::Http(Arc::new(upstream)),
+                }));
+            }
+            "quic" | "dhcp" | "rcode" | "system" => {
                 Url::parse(server).map_err(invalid)?;
-                return Ok(Self::Other);
+                return Ok(None);
             }
             _ => return Err(invalid("unsupported WireGuard DNS nameserver scheme")),
         };
         if input == "system" && scheme == "udp" {
-            return Ok(Self::Other);
+            return Ok(None);
         }
         let endpoint = if let Ok(address) = input.parse::<IpAddr>() {
             Target {
@@ -122,18 +146,17 @@ impl NameServer {
                 port: url.port().unwrap_or(53),
             }
         };
-        Ok(if tcp {
-            Self::Tcp(endpoint)
-        } else {
-            Self::Udp(endpoint)
-        })
+        Ok(Some(Self {
+            target: endpoint,
+            transport,
+        }))
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Endpoint {
     address: SocketAddr,
-    udp: bool,
+    transport: Transport,
 }
 
 impl Endpoint {
@@ -148,7 +171,7 @@ impl Endpoint {
             .stacks
             .for_ip(address.ip())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        if self.udp {
+        if matches!(self.transport, Transport::Udp) {
             let local = SocketAddr::new(stack.address, 0);
             let socket = stack.net.udp_bind(local).await?;
             socket.send_to(packet, address).await?;
@@ -165,6 +188,11 @@ impl Endpoint {
                 }
             }
         }
-        exchange_frame(stack.net.tcp_connect(address).await?, packet, request).await
+        let stream = stack.net.tcp_connect(address).await?;
+        match self.transport {
+            Transport::Udp | Transport::Tcp => exchange_frame(stream, packet, request).await,
+            Transport::Tls(server) => server.exchange_on(stream, packet, request).await,
+            Transport::Http(server) => server.exchange_on(stream, request).await,
+        }
     }
 }

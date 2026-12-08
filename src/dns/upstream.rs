@@ -32,12 +32,12 @@ mod tls;
 
 use fallback::Fallback;
 pub(super) use fallback::RawFallbackFilter;
-use http::HttpServer;
+pub(crate) use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
 use quic::QuicServer;
 use route::{Dialer, Selector, Udp, datagram::Datagram};
-use tls::TlsServer;
+pub(crate) use tls::TlsServer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {

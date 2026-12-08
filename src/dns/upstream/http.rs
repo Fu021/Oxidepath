@@ -11,6 +11,7 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Url};
 
 use crate::{egress, outbound::https_dns_config, tunnel::Target};
@@ -33,7 +34,7 @@ struct CachedHttp {
     client: Result<Client, String>,
 }
 
-pub(super) struct HttpServer {
+pub(crate) struct HttpServer {
     endpoint: Url,
     port: u16,
     options: UpstreamOptions,
@@ -50,7 +51,7 @@ impl PartialEq for HttpServer {
 impl Eq for HttpServer {}
 
 impl HttpServer {
-    pub(super) fn parse(value: &str) -> io::Result<Self> {
+    pub(crate) fn parse(value: &str) -> io::Result<Self> {
         let mut endpoint = Url::parse(value).map_err(io::Error::other)?;
         let options = UpstreamOptions::parse(&endpoint)?;
         endpoint.set_fragment(None);
@@ -103,6 +104,22 @@ impl HttpServer {
         }
     }
 
+    pub(crate) async fn exchange_on(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        request: &Message,
+    ) -> io::Result<Message> {
+        if matches!(self.transport, Transport::Http3(_)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let target = self.target()?;
+        self.exchange_with(request, |url| {
+            self.routed
+                .exchange_on(&self.options, stream, &target.host, url)
+        })
+        .await
+    }
+
     pub(super) async fn exchange_direct(
         &self,
         bootstrap: Option<&Arc<Bootstrap>>,
@@ -137,7 +154,7 @@ impl HttpServer {
         Ok(response)
     }
 
-    fn target(&self) -> io::Result<Target> {
+    pub(crate) fn target(&self) -> io::Result<Target> {
         let host = match self.endpoint.host().ok_or(io::ErrorKind::InvalidInput)? {
             Host::Domain(host) => host.to_owned(),
             Host::Ipv4(ip) => ip.to_string(),

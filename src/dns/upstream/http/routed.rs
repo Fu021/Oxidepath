@@ -8,6 +8,7 @@ use hyper::{
     header::{ACCEPT, HOST},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::either::Either;
 use url::{Position, Url};
 
@@ -28,12 +29,22 @@ impl Client {
         url: Url,
     ) -> io::Result<Vec<u8>> {
         let stream = dialer.tcp(&target).await?;
+        self.exchange_on(options, stream, &target.host, url).await
+    }
+
+    pub(super) async fn exchange_on(
+        &self,
+        options: &UpstreamOptions,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        server: &str,
+        url: Url,
+    ) -> io::Result<Vec<u8>> {
         let (stream, http2) = if url.scheme() == "https" {
             let client = self
                 .tls
                 .get_or_init(|| {
                     https_dns_config(options.skip_cert_verify, &options.name_cert_verify)
-                        .and_then(|config| TlsClient::with_config(&target.host, config))
+                        .and_then(|config| TlsClient::with_config(server, config))
                         .map_err(|error| error.to_string())
                 })
                 .as_ref()

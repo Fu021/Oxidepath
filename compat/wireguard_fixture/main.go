@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -101,8 +102,8 @@ func (b *loopbackBind) Send(buffers [][]byte, target conn.Endpoint) error {
 }
 
 func main() {
-	if len(os.Args) != 5 {
-		log.Fatal("usage: wireguard_fixture echo-port private-key-hex pre-shared-key-hex reserved-hex")
+	if len(os.Args) != 5 && len(os.Args) != 7 {
+		log.Fatal("usage: wireguard_fixture echo-port private-key-hex pre-shared-key-hex reserved-hex [dns-cert dns-key]")
 	}
 	port, err := strconv.ParseUint(os.Args[1], 10, 16)
 	if err != nil {
@@ -131,6 +132,14 @@ func main() {
 	if err := dev.Up(); err != nil {
 		log.Fatal(err)
 	}
+	var dnsCertificate *tls.Certificate
+	if len(os.Args) == 7 {
+		certificate, err := tls.LoadX509KeyPair(os.Args[5], os.Args[6])
+		if err != nil {
+			log.Fatal(err)
+		}
+		dnsCertificate = &certificate
+	}
 	for _, ip := range local {
 		address := netip.AddrPortFrom(ip, uint16(port))
 		tcp, err := network.ListenTCPAddrPort(address)
@@ -154,6 +163,18 @@ func main() {
 		}
 		go answerUDP(dnsUDP)
 		go answerTCP(dnsTCP)
+		if dnsCertificate != nil {
+			dot, err := network.ListenTCPAddrPort(netip.AddrPortFrom(ip, 15443))
+			if err != nil {
+				log.Fatal(err)
+			}
+			doh, err := network.ListenTCPAddrPort(netip.AddrPortFrom(ip, 18443))
+			if err != nil {
+				log.Fatal(err)
+			}
+			go answerTCP(tls.NewListener(dot, &tls.Config{Certificates: []tls.Certificate{*dnsCertificate}}))
+			go answerHTTPS(doh, *dnsCertificate)
+		}
 
 	}
 	fmt.Println("ready", bind.socket.LocalAddr().(*net.UDPAddr).Port)

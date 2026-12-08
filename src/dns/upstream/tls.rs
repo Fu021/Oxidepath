@@ -1,7 +1,10 @@
 use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex};
 
 use hickory_proto::op::Message;
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_rustls::client::TlsStream;
 
 use crate::{
@@ -13,7 +16,7 @@ use super::{encrypted::EncryptedTarget, exchange_frame, route::Dialer};
 
 const MAX_IDLE_CONNECTIONS: usize = 8;
 
-pub(super) struct TlsServer {
+pub(crate) struct TlsServer {
     target: EncryptedTarget,
     client: TlsClient,
     idle: Mutex<VecDeque<TlsStream<TcpStream>>>,
@@ -28,7 +31,7 @@ impl PartialEq for TlsServer {
 impl Eq for TlsServer {}
 
 impl TlsServer {
-    pub(super) fn parse(value: &str) -> io::Result<Self> {
+    pub(crate) fn parse(value: &str) -> io::Result<Self> {
         let target = EncryptedTarget::parse(value)?;
         let client = tls_dns_client(
             &target.host,
@@ -60,9 +63,21 @@ impl TlsServer {
                 })
                 .await;
         }
-        let target = self.target.target();
-        let tunnel = dialer.tcp(&target).await?;
-        exchange_frame(self.client.connect_stream(tunnel).await?, packet, request).await
+        let tunnel = dialer.tcp(&self.target()).await?;
+        self.exchange_on(tunnel, packet, request).await
+    }
+
+    pub(crate) fn target(&self) -> crate::tunnel::Target {
+        self.target.target()
+    }
+
+    pub(crate) async fn exchange_on(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        exchange_frame(self.client.connect_stream(stream).await?, packet, request).await
     }
 
     pub(super) async fn exchange_numeric(

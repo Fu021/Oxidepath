@@ -39,8 +39,10 @@ use crate::{
 };
 use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
+pub(crate) use upstream::{
+    HttpServer as DohServer, TlsServer as DotServer, exchange_frame, first_response, parse_response,
+};
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
-pub(crate) use upstream::{exchange_frame, first_response, parse_response};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
