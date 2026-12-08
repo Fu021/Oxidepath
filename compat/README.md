@@ -35,6 +35,7 @@
 | 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
 | AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商和子流关闭，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ShadowTLS/ResTLS/JLS 入站包装、ECH、证书更新及配置诊断边界 |
 | Hysteria2 入站 | `type: hysteria2` 命名 QUIC/UDP 监听器，HTTP/3 密码认证、TLS 和客户端证书、TCP 域名及 IPv4/IPv6、并发流、UDP 多目标与会话隔离、分片和空数据报、Salamander 与 Gecko 混淆、`IN-USER`/`IN-NAME`/`IN-TYPE` 及连接元数据，`masquerade` 支持文件索引、列表、条件请求、单范围与多范围响应、HTTP(S) 反代和认证失败回退，认证后同一连接可处理 HTTP/3 页面、重复认证和 TCP 代理流 | ECH、Realm、更多文件类型和反代传输边界、复用包装、带宽节奏和窗口边界 |
+| Hysteria2 Realm 信令 | `type: hysteria2-realm` 的 HTTP/TLS 监听、Bearer 鉴权、注册、注销、限额、心跳、SSE 和连接请求应答。相同配置热重载保留会话，设定新令牌后使用新的会话状态。固定版的客户端和服务端通过 Rust 信令监听器及回环 STUN 成功转发 TCP/UDP。 | Hysteria2 本身的 Realm 拨号与入站注册、跨网络 NAT、TLS ECH 和更多超时、重载边界 |
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、0-RTT、拥塞与窗口的细节、其他配置和重连边界 |
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识及 `IN-USER`/`IN-NAME`/`IN-TYPE` | ShadowTLS/ResTLS/JLS 入站包装、超时与负载边界、配置诊断文案 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持传统 AEAD（AES-128/192/256-GCM、ChaCha20-IETF-Poly1305）和 AEAD-2022（AES-128/256-GCM、ChaCha20-Poly1305），AEAD-2022 AES-GCM `users` 多用户识别与 `IN-USER` 路由，原生 UDP（`udp: true`）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据 | 传统 AEAD 多用户、ShadowTLS/ResTLS/JLS/KcpTun 入站包装与更多重载边界 |
@@ -228,6 +229,8 @@ Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、�
 Hysteria v1 用例让固定 mihomo 连接 Hysteria v1.3.5 的回环服务端。可用 `--hysteria-v1-server` 指定已下载的官方资产。用例覆盖普通 UDP、XPlus、WeChat、TLS 和密码校验、TCP Fast Open 与并发，以及 UDP 分片上行、IPv6 和空载荷。端口跳跃用例检查普通 UDP 与 XPlus 的一秒本地及服务端端口轮换、同一 TCP 流和 UDP 关联持续可用，以及 WeChat 封装仍使用单端口。明文与 Base64 分享链接用例覆盖 `peer`、`auth`、带宽字段别名、XPlus 和 WeChat，以及密码和证书名称拒绝。[官方发行版](https://github.com/HyNetworks/hysteria/releases/tag/v1.3.5) · [资产和 SHA-256](hysteria_v1_reference.json)
 
 WireGuard 用例以 [`go.mod`](wireguard_fixture/go.mod) 和 [`go.sum`](wireguard_fixture/go.sum) 锁定独立 WireGuard-Go 夹具。夹具在回环提供 UDP 外层和双栈 TCP/UDP 回显，Rust 运行时只使用用户态 Rust 协议栈。对端刷新用例修改回环 DNS 的 A 记录，检查首次命中过期缓存时继续使用旧地址、后台更新后迁移到新地址，以及禁用刷新和 DNS 返回 NXDOMAIN 时的行为。用例在迁移前后通过同一 TCP 流及 UDP 关联回显。
+
+Hysteria2 Realm 信令用例使用回环 HTTP/TLS 请求验证注册、心跳、SSE、连接请求应答、限额和热重载。互通用例让两个固定版 mihomo 进程经同一信令服务及回环 STUN 发现对端，再验证内层 TCP 和 UDP。
 
 Hysteria2 握手用例丢弃首条 QUIC 连接，验证 TCP 和 UDP 等待同一握手并在超时后重试。控制器测速提前超时后，后续连接仍可使用正在进行的握手。HTTP/3 夹具延迟认证响应，验证认证也受握手期限约束，并观测 `down` 的速率单位转换及认证请求头。
 

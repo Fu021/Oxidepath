@@ -587,6 +587,21 @@ Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码。
 
 可设置 `masquerade` 为 `file:///srv/hysteria2-site` 或 `https://origin.example.com/site`。普通 HTTP/3 请求和未通过认证的请求会交给文件站点或反向代理。认证后可以在同一条 QUIC 连接访问站点和打开代理流。文件站点支持 HTTP 条件请求及一个或多个字节范围。反向代理使用入站请求的 `Host`，合并配置 URL 的路径和查询参数，并按现有路由选择上游出站。
 
+## 配置 Hysteria2 Realm 信令监听器
+
+```yaml
+listeners:
+  - name: realm-signaling
+    type: hysteria2-realm
+    listen: 127.0.0.1
+    port: 10445
+    token: replace-with-a-token
+    certificate: realm.pem
+    private-key: realm-key.pem
+```
+
+Realm 客户端和服务端使用同一个信令 URL、令牌及 Realm 名称进行注册和连接协商。填写证书和私钥可启用 TLS，省略两者时使用 HTTP。`max-realms` 默认 65536，`max-realms-per-ip` 默认 4，填 `0` 可关闭对应限额。设置 `trusted-proxy-header` 后，监听器在该请求头的首项能解析为 IP 时，使用该地址计算每 IP 限额。`realm-name-pattern` 可自定义 Realm 名称匹配式。保持监听器配置相同的热重载会保留注册和会话。
+
 ## 配置 Hysteria2 出站
 
 ```yaml

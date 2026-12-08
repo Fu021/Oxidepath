@@ -249,6 +249,7 @@ async fn handle(
                 Server::Vmess(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::AnyTls(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Snell(server) => server.serve(stream, &peer, &snapshot, &manager).await,
+                Server::Hysteria2Realm(server) => server.serve(stream, peer.source.ip()).await,
                 Server::Hysteria2(_) | Server::Tuic(_) => Err(io::ErrorKind::Unsupported.into()),
             };
         }

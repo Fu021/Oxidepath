@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, shadowsocks, snell, tls, trojan, tuic,
+    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, tls, trojan, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -31,6 +31,8 @@ enum Kind {
     AnyTls,
     Snell,
     Hysteria2,
+    #[serde(rename = "hysteria2-realm")]
+    Hysteria2Realm,
     Tuic,
     Tunnel,
     Redir,
@@ -75,6 +77,13 @@ enum Users {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Token {
+    Text(String),
+    List(Vec<String>),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct RawListener {
     #[serde(default)]
@@ -107,7 +116,11 @@ pub(crate) struct RawListener {
     masquerade: Option<String>,
     udp_mtu: Option<usize>,
     max_idle_time: Option<u64>,
-    token: Option<Vec<String>>,
+    token: Option<Token>,
+    max_realms: Option<i64>,
+    max_realms_per_ip: Option<i64>,
+    trusted_proxy_header: Option<String>,
+    realm_name_pattern: Option<String>,
     authentication_timeout: Option<u64>,
     congestion_controller: Option<String>,
     max_udp_relay_packet_size: Option<usize>,
@@ -142,6 +155,7 @@ pub(super) enum Server {
     AnyTls(anytls::Server),
     Snell(snell::Server),
     Hysteria2(Box<hysteria2::Server>),
+    Hysteria2Realm(Box<hysteria2_realm::Server>),
     Tuic(Box<tuic::Server>),
 }
 
@@ -183,7 +197,7 @@ impl NamedListener {
                 .map_err(|_| format!("invalid listen address {listen:?}"))?,
             None => Ipv4Addr::UNSPECIFIED.into(),
         };
-        let ports = match &raw.port {
+        let mut ports = match &raw.port {
             Some(Ports::Number(port)) => vec![*port as u16],
             Some(Ports::Text(text)) => parse_ports(text)?,
             None => vec![0],
@@ -199,6 +213,7 @@ impl NamedListener {
             Kind::AnyTls => Protocol::AnyTls,
             Kind::Snell => Protocol::Snell,
             Kind::Hysteria2 => Protocol::Hysteria2,
+            Kind::Hysteria2Realm => Protocol::Hysteria2Realm,
             Kind::Tuic => Protocol::Tuic,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
@@ -261,6 +276,29 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::Hysteria2Realm {
+            let token = match raw.token {
+                Some(Token::Text(token)) => token,
+                Some(Token::List(_)) => return Err("Hysteria2 Realm token must be a string".into()),
+                None => String::new(),
+            };
+            let server = hysteria2_realm::Server::new(
+                hysteria2_realm::Options {
+                    token,
+                    max_realms: raw.max_realms,
+                    max_realms_per_ip: raw.max_realms_per_ip,
+                    trusted_proxy_header: raw.trusted_proxy_header.unwrap_or_default(),
+                    realm_name_pattern: raw.realm_name_pattern,
+                    alpn: raw.alpn,
+                },
+                directory,
+                tls_options,
+            )
+            .map_err(|error| error.to_string())?;
+            if !server.enabled() {
+                ports.clear();
+            }
+            (None, Some(Server::Hysteria2Realm(Box::new(server))), None)
         } else if protocol == Protocol::Tuic {
             let users = match raw.users {
                 Some(Users::Map(users)) => users,
@@ -269,9 +307,14 @@ impl NamedListener {
                 }
                 None => BTreeMap::new(),
             };
+            let tokens = match raw.token {
+                Some(Token::List(tokens)) => tokens,
+                Some(Token::Text(_)) => return Err("TUIC listener token must be a list".into()),
+                None => Vec::new(),
+            };
             let server = tuic::Server::new(
                 crate::tunnel::tuic::server::Options {
-                    tokens: raw.token.unwrap_or_default(),
+                    tokens,
                     users,
                     congestion: raw.congestion_controller.unwrap_or_default(),
                     profile: raw.bbr_profile.unwrap_or_default(),
@@ -569,6 +612,15 @@ impl NamedListener {
 
     pub fn binds(&self, address: SocketAddr, udp: bool) -> bool {
         (!udp || self.udp) && self.addresses.contains(&address)
+    }
+
+    pub(crate) fn same_realm(&self, previous: &Self) -> bool {
+        self.addresses == previous.addresses
+            && matches!(
+                (&self.server, &previous.server),
+                (Some(Server::Hysteria2Realm(current)), Some(Server::Hysteria2Realm(previous)))
+                    if current.revision == previous.revision
+            )
     }
 }
 

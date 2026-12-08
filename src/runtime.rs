@@ -336,6 +336,13 @@ impl Runtime {
             .map_err(|error| error.to_string())?;
         let mut services = Arc::clone(&self.services).lock_owned().await;
         let previous = self.snapshot();
+        for (name, listener) in &mut config.named_listeners {
+            if let Some(existing) = previous.config.named_listeners.get(name)
+                && listener.same_realm(existing)
+            {
+                listener.clone_from(existing);
+            }
+        }
         if !force {
             config.listeners.clone_from(&previous.config.listeners);
             config.inbound.lan.clone_from(&previous.config.inbound.lan);

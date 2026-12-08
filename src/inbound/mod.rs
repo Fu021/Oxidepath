@@ -27,6 +27,7 @@ pub(crate) mod access;
 mod anytls;
 mod http;
 mod hysteria2;
+mod hysteria2_realm;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod quic;
@@ -68,6 +69,7 @@ pub enum Protocol {
     AnyTls,
     Snell,
     Hysteria2,
+    Hysteria2Realm,
     Tuic,
     Redir,
     Tproxy,
@@ -99,6 +101,7 @@ impl Protocol {
             Self::AnyTls => "DEFAULT-ANYTLS",
             Self::Snell => "DEFAULT-SNELL",
             Self::Hysteria2 => "DEFAULT-HYSTERIA2",
+            Self::Hysteria2Realm => "DEFAULT-HYSTERIA2-REALM",
             Self::Tuic => "DEFAULT-TUIC",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
