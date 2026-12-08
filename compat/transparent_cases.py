@@ -425,7 +425,7 @@ def run_cases(binary):
 
         ready_port = ready.server_address[1]
         dual_stack = "ipv6: true\nallow-lan: true\n"
-        dscp_rules = ["DSCP,46,DIRECT", f"DST-PORT,{ready_port},DIRECT", "MATCH,REJECT"]
+        dscp_rules = ["DSCP,46,DIRECT", f"AND,((NETWORK,TCP),(DST-PORT,{ready_port})),DIRECT", "MATCH,REJECT"]
         with run.running_service(binary, config(dual_stack, rules=dscp_rules), mixed):
             wait_for_controller(controller)
             run.wait_for_forwarding(mixed, "socks5", LOOPBACK, ready_port)
