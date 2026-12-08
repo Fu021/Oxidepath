@@ -4,6 +4,7 @@ import ssl
 from tempfile import TemporaryDirectory
 
 from anytls_shadowtls_cases import OUTER_PASSWORD, SERVER_NAME, handshake_origin
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, request
 from health_cases import health_relay
 from http_outbound_cases import definition
@@ -155,3 +156,57 @@ def exercise_plugin(binary, running_service, socks_address, node, origin, ready,
                 "tcp": tcp, "tcp-via-dialer": request_tcp == connect,
                 "uot-same-session": peer == empty_peer, "uot-via-dialer": request_udp == connect,
             }
+
+
+def exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_address):
+    results = {}
+    with stream_origin() as ready:
+        for cipher, key in (
+            ("aes-128-gcm", PASSWORD),
+            ("2022-blake3-aes-128-gcm", password(16, 1)),
+            ("2022-blake3-chacha8-poly1305", password(32, 1)),
+        ):
+            upstream, first, controller, proxy = available_ports(4, udp=True)
+            server = server_config(upstream, {"cipher": cipher, "password": key, "udp": True})
+            first_config = {
+                "mixed-port": first, "external-controller": f"{LOOPBACK}:{controller}",
+                "secret": SECRET, "rules": ["MATCH,DIRECT"],
+            }
+            config = {
+                "mixed-port": proxy,
+                "proxies": [
+                    {"name": "First", "type": "socks5", "server": LOOPBACK, "port": first, "udp": True},
+                    base_node(upstream) | {
+                        "server": LOOPBACK, "cipher": cipher, "password": key, "udp-over-tcp": False,
+                    },
+                ],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,SS"],
+            }
+            with (
+                running_service(reference, json.dumps(server), upstream),
+                running_service(reference, json.dumps(first_config), first),
+                running_service(binary, json.dumps(config), proxy),
+                udp_socket(timeout=3) as client, udp_socket(timeout=3) as target,
+                udp_socket("::1", timeout=3) as target6,
+            ):
+                wait_for_controller(controller)
+                wait_for_stream(first, ready)
+                wait_for_stream(proxy, ready)
+                address = socks_address(*target.getsockname())
+                address6 = socks_address(*target6.getsockname()[:2])
+                peer = round_trip(client, proxy, target, address, address)
+                same = round_trip(client, proxy, target, address, address, payload=b"") == peer
+                ipv6 = round_trip(client, proxy, target6, address6, address6)[0] == "::1"
+
+                def relayed(state):
+                    return any(
+                        entry["metadata"]["network"] == "udp"
+                        and entry["metadata"]["destinationPort"] == str(upstream)
+                        for entry in state["connections"] or []
+                    )
+
+                wait_snapshot(controller, relayed)
+                results[f"dialer-proxy-ss-native-udp-{cipher}"] = {
+                    "ipv6": ipv6, "empty-reuses-association": same, "uses-dialer": True,
+                }
+    return results

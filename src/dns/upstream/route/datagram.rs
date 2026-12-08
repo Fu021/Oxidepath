@@ -63,7 +63,9 @@ impl Datagram {
                         .into_iter()
                         .find(|relay| !config.listens_on(*relay, true))
                         .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                    proxy.associate(relay).await?
+                    proxy
+                        .associate(relay, config, Some(dialer.resolver))
+                        .await?
                 };
                 Transport::Shadowsocks(Box::new(association))
             }

@@ -604,7 +604,7 @@ pub(super) async fn run_session(
                             .into_iter()
                             .find(|address| !config.listens_on(*address, true))
                             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                        proxy.associate(address).await
+                        proxy.associate(address, config, snapshot.resolver.as_ref()).await
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;

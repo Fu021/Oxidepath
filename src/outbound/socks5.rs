@@ -137,11 +137,14 @@ impl Socks5Controls {
                     controls.iter_mut().map(wait_for_close).collect();
                 let mut trackers: FuturesUnordered<_> = cancelled
                     .iter_mut()
-                    .map(|receiver| receiver.wait_for(|cancelled| *cancelled))
+                    .map(|receiver| async {
+                        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+                    })
                     .collect();
                 tokio::select! {
-                    _ = pending.next() => {},
+                    _ = pending.next(), if !pending.is_empty() => {},
                     _ = trackers.next(), if !trackers.is_empty() => {},
+                    else => std::future::pending().await,
                 }
             }
         }
@@ -245,71 +248,13 @@ impl Socks5 {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Socks5Association> {
-        let (control, mut relay) = self.chained_control(config, resolver).await?;
-        let mut controls = vec![control];
-        let mut relays = Vec::new();
-        let mut visited = HashSet::from([self.id.clone()]);
-        let mut dialer = self.dialer_proxy.clone();
-        loop {
-            if dialer.is_empty() {
-                break;
-            }
-            let target = Target {
-                host: relay.ip().to_string(),
-                port: relay.port(),
-            };
-            let selected = select_dialer(config, &dialer, &target, Network::Udp)?;
-            if matches!(selected.policy, Policy::Direct | Policy::Compatible) && selected.udp {
-                break;
-            }
-            let Policy::Proxy(entry) = &selected.policy else {
-                return Err(io::ErrorKind::Unsupported.into());
-            };
-            let Entry::Socks5(proxy) = entry.as_ref() else {
-                return Err(io::ErrorKind::Unsupported.into());
-            };
-            if !selected.udp || !proxy.udp {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            if !visited.insert(proxy.id.clone()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "dialer-proxy cycle",
-                ));
-            }
-            let (control, next_relay) = proxy.chained_control(config, resolver).await?;
-            controls.push(control);
-            relay = next_relay;
-            dialer.clone_from(&proxy.dialer_proxy);
-            let remote = proxy.server.host.clone();
-            relays.push((target, selected, remote));
-        }
-
-        let mut headers = Vec::new();
-        let mut accounting = Vec::new();
-        // The proxy closest to the socket reads the outermost SOCKS5 header.
-        for (target, selection, remote) in relays.into_iter().rev() {
-            headers.extend_from_slice(&[0; 3]);
-            encode_socks_address(&target, &mut headers)?;
-            if let Some(guard) = inner::register(config, selection, &target, remote, "udp") {
-                accounting.push(RelayAccounting {
-                    header_size: headers.len(),
-                    guard,
-                });
-            }
-        }
-        let cancelled = accounting
-            .iter()
-            .map(|relay| relay.guard.cancelled.clone())
-            .collect();
-        open_datagrams(
+        let (control, relay) = self.chained_control(config, resolver).await?;
+        chained_datagrams(
+            config,
+            resolver,
             relay,
-            headers,
-            accounting,
-            Socks5Controls::Chained {
-                controls,
-                cancelled,
-            },
+            &self.dialer_proxy,
+            Some((&self.id, control)),
         )
         .await
     }
@@ -458,6 +403,85 @@ impl Socks5 {
         let port = stream.read_u16().await?;
         Ok(address.map(|address| SocketAddr::new(address, port)))
     }
+}
+
+pub(super) async fn chained_datagrams(
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+    mut relay: SocketAddr,
+    dialer_name: &str,
+    initial: Option<(&str, BoxedProxyStream)>,
+) -> io::Result<Socks5Association> {
+    let mut controls = Vec::new();
+    let mut visited = HashSet::new();
+    if let Some((id, control)) = initial {
+        visited.insert(id.to_owned());
+        controls.push(control);
+    }
+    let mut relays = Vec::new();
+    let mut dialer = dialer_name.to_owned();
+    loop {
+        if dialer.is_empty() {
+            break;
+        }
+        let target = Target {
+            host: relay.ip().to_string(),
+            port: relay.port(),
+        };
+        let selected = select_dialer(config, &dialer, &target, Network::Udp)?;
+        if matches!(selected.policy, Policy::Direct | Policy::Compatible) && selected.udp {
+            break;
+        }
+        let Policy::Proxy(entry) = &selected.policy else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let Entry::Socks5(proxy) = entry.as_ref() else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        if !selected.udp || !proxy.udp {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if !visited.insert(proxy.id.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dialer-proxy cycle",
+            ));
+        }
+        let (control, next_relay) = proxy.chained_control(config, resolver).await?;
+        controls.push(control);
+        relay = next_relay;
+        dialer.clone_from(&proxy.dialer_proxy);
+        let remote = proxy.server.host.clone();
+        relays.push((target, selected, remote));
+    }
+
+    let mut headers = Vec::new();
+    let mut accounting = Vec::new();
+    // The proxy closest to the socket reads the outermost SOCKS5 header.
+    for (target, selection, remote) in relays.into_iter().rev() {
+        headers.extend_from_slice(&[0; 3]);
+        encode_socks_address(&target, &mut headers)?;
+        if let Some(guard) = inner::register(config, selection, &target, remote, "udp") {
+            accounting.push(RelayAccounting {
+                header_size: headers.len(),
+                guard,
+            });
+        }
+    }
+    let cancelled = accounting
+        .iter()
+        .map(|relay| relay.guard.cancelled.clone())
+        .collect();
+    open_datagrams(
+        relay,
+        headers,
+        accounting,
+        Socks5Controls::Chained {
+            controls,
+            cancelled,
+        },
+    )
+    .await
 }
 
 async fn open_datagrams(

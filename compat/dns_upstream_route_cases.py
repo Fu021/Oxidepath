@@ -11,6 +11,7 @@ from dot_cases import tls_upstream
 from http_inbound_cases import forward_relay, relay
 from reload_cases import available_ports
 from tls_fixtures import certificate_authority, issue_certificate
+from udp_cases import udp_socket, wait_for_udp
 
 
 class DnsConnectRelay(socketserver.StreamRequestHandler):
@@ -29,7 +30,7 @@ class DnsConnectRelay(socketserver.StreamRequestHandler):
             relay(self.connection, target)
 
 
-def exercise_dns_upstream_routes(binary, reference, h2_fixture, running_service, check_config):
+def exercise_dns_upstream_routes(binary, reference, h2_fixture, running_service, check_config, socks_address):
     results = {}
     for label, extra in (
         ("missing-proxy-dns", {}),
@@ -138,11 +139,13 @@ def exercise_dns_upstream_routes(binary, reference, h2_fixture, running_service,
                     "bootstrap": sorted({name for _, name, _ in bootstrap.queries}),
                     "proxy-dns": sorted({name for _, name, _ in node_dns.queries}),
                 }
-        results.update(exercise_udp_routes(binary, reference, running_service, plain, cert, key, authority))
+        results.update(exercise_udp_routes(
+            binary, reference, running_service, plain, cert, key, authority, socks_address,
+        ))
     return results
 
 
-def exercise_udp_routes(binary, reference, running_service, upstream, cert, key, authority):
+def exercise_udp_routes(binary, reference, running_service, upstream, cert, key, authority, socks_address):
     anytls, socks = available_ports(2, udp=True)
     relay_config = {
         "socks-port": socks,
@@ -158,7 +161,12 @@ def exercise_udp_routes(binary, reference, running_service, upstream, cert, key,
          "password": PASSWORD, "udp": True, "sni": "only-relay.test"},
     ]
     results = {}
-    with running_service(reference, json.dumps(relay_config), socks):
+    with (
+        running_service(reference, json.dumps(relay_config), socks),
+        udp_socket() as ready_origin, udp_socket() as relay_probe,
+    ):
+        ready = socks_address(*ready_origin.getsockname())
+        wait_for_udp(relay_probe, socks, ready_origin, ready)
         for label, route, node, name in (
             ("socks5", "Socks", None, "forward.test."),
             ("socks5-truncated", "Socks", None, "truncated.test."),
@@ -169,7 +177,7 @@ def exercise_udp_routes(binary, reference, running_service, upstream, cert, key,
             config = {
                 "mixed-port": mixed,
                 "proxies": nodes if node is None else [nodes[0], node],
-                "rules": ["MATCH,AnyTLS"],
+                "rules": [f"DST-PORT,{ready_origin.getsockname()[1]},DIRECT", "MATCH,AnyTLS"],
                 "dns": {
                     "enable": True,
                     "listen": f"{LOOPBACK}:{listen}",
@@ -177,9 +185,13 @@ def exercise_udp_routes(binary, reference, running_service, upstream, cert, key,
                 },
             }
             upstream.queries.clear()
-            with running_service(
-                binary, json.dumps(config), mixed, environment={"SSL_CERT_FILE": str(authority[0])},
+            with (
+                running_service(
+                    binary, json.dumps(config), listen, environment={"SSL_CERT_FILE": str(authority[0])},
+                ),
+                udp_socket() as client_probe,
             ):
+                wait_for_udp(client_probe, mixed, ready_origin, ready)
                 response = dns_query(listen, name, "A", timeout=TIMEOUT + 3)
             results[f"dns-upstream-route-udp-{label}"] = {
                 "answer": response,

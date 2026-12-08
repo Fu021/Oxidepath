@@ -26,7 +26,7 @@ from dialer_proxy_cases import (
     exercise_dialer_proxy_udp,
 )
 from dialer_proxy_shadowsocks_cases import (
-    exercise_dialer_proxy_shadowsocks, exercise_dialer_proxy_ss_plugins,
+    exercise_dialer_proxy_shadowsocks, exercise_dialer_proxy_ss_plugins, exercise_dialer_proxy_ss_udp,
 )
 from dns_cases import (
     dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
@@ -827,7 +827,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         socks_address, REPLY,
     ))
     results.update(exercise_dns_upstream_routes(
-        binary, reference, doh_h2_fixture, running_service, check_config
+        binary, reference, doh_h2_fixture, running_service, check_config, socks_address,
     ))
     results.update(exercise_dns_quic_routes(
         binary, reference, doq_fixture, xhttp_h3_fixture, running_service
@@ -911,6 +911,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_provider(binary, running_service))
     results.update(exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_address))
+    results.update(exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

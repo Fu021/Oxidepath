@@ -2,6 +2,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context as TaskContext, Poll, ready},
     time::{Duration, Instant, SystemTime},
 };
@@ -17,28 +18,26 @@ use chacha20poly1305::{
 };
 use hyper::body::Buf;
 use shadowsocks::{
-    ProxySocket, ServerAddr, ServerConfig,
+    ServerAddr, ServerConfig,
     config::ServerType,
     context::{Context, SharedContext},
     crypto::CipherKind,
-    net::UdpSocket as ProxyUdpSocket,
     relay::{
         socks5::Address,
         tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
         udprelay::{
+            crypto_io::{decrypt_server_payload, encrypt_client_payload},
             options::UdpSocketControlData,
-            proxy_socket::{ProxySocketError, UdpSocketType},
         },
     },
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::UdpSocket,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::bytes::BytesMut;
 
 use crate::tunnel::Target;
 
 use super::{
+    datagram::DatagramTransport,
     encode_socks_address,
     group::invalid,
     shadowsocks::{TransportStream, decode_datagram},
@@ -128,25 +127,23 @@ impl Credentials {
         Ok(stream)
     }
 
-    pub fn associate(&self, socket: UdpSocket) -> Association {
-        let socket = if self.config.method() == CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 {
-            Datagram::ChaCha8 {
-                socket,
+    pub fn associate(self: &Arc<Self>, socket: DatagramTransport) -> Association {
+        let codec = if self.config.method() == CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 {
+            DatagramCodec::ChaCha8 {
                 key: self.config.key().try_into().unwrap(),
                 outgoing: Vec::new(),
             }
         } else {
-            Datagram::Standard(ProxySocket::from_socket(
-                UdpSocketType::Client,
-                self.context.clone(),
-                &self.config,
-                ProxyUdpSocket::from(socket),
-            ))
+            DatagramCodec::Standard {
+                credentials: Arc::clone(self),
+                outgoing: BytesMut::new(),
+            }
         };
         let mut control = UdpSocketControlData::default();
         control.client_session_id = rand::random();
         Association {
             socket,
+            codec,
             control,
             received: vec![0; usize::from(u16::MAX) + 1],
             sessions: ServerSessions::default(),
@@ -261,16 +258,19 @@ impl AsyncWrite for ResponseHeaderStream {
 }
 
 pub(crate) struct Association {
-    socket: Datagram,
+    socket: DatagramTransport,
+    codec: DatagramCodec,
     control: UdpSocketControlData,
     received: Vec<u8>,
     sessions: ServerSessions,
 }
 
-enum Datagram {
-    Standard(ProxySocket<ProxyUdpSocket>),
+enum DatagramCodec {
+    Standard {
+        credentials: Arc<Credentials>,
+        outgoing: BytesMut,
+    },
     ChaCha8 {
-        socket: UdpSocket,
         key: [u8; 32],
         outgoing: Vec<u8>,
     },
@@ -283,39 +283,51 @@ impl Association {
             .packet_id
             .checked_add(1)
             .ok_or_else(|| invalid("Shadowsocks 2022 packet counter exhausted"))?;
-        match &mut self.socket {
-            Datagram::Standard(socket) => {
-                socket
-                    .send_with_ctrl(&Address::SocketAddress(address), &self.control, payload)
-                    .await?;
-            }
-            Datagram::ChaCha8 {
-                socket,
-                key,
+        let packet: &[u8] = match &mut self.codec {
+            DatagramCodec::Standard {
+                credentials,
                 outgoing,
             } => {
-                encode_chacha8(key, outgoing, &self.control, address, payload)?;
-                socket.send(outgoing).await?;
+                outgoing.clear();
+                encrypt_client_payload(
+                    &credentials.context,
+                    credentials.config.method(),
+                    credentials.config.key(),
+                    &Address::SocketAddress(address),
+                    &self.control,
+                    credentials.config.identity_keys(),
+                    payload,
+                    outgoing,
+                );
+                outgoing
             }
-        }
-        Ok(())
+            DatagramCodec::ChaCha8 { key, outgoing } => {
+                encode_chacha8(key, outgoing, &self.control, address, payload)?;
+                outgoing
+            }
+        };
+        self.socket.send(packet).await
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
-            let (address, control, payload) = match &self.socket {
-                Datagram::Standard(socket) => {
-                    match socket.recv_with_ctrl(&mut self.received).await {
-                        Ok((size, Address::SocketAddress(address), _, Some(control))) => {
+            let count = self.socket.recv(&mut self.received).await?;
+            let (address, control, payload) = match &self.codec {
+                DatagramCodec::Standard { credentials, .. } => {
+                    match decrypt_server_payload(
+                        &credentials.context,
+                        credentials.config.method(),
+                        credentials.config.key(),
+                        &mut self.received[..count],
+                    ) {
+                        Ok((size, Address::SocketAddress(address), Some(control))) => {
                             (address, control, &self.received[..size])
                         }
-                        Ok(_) | Err(ProxySocketError::ProtocolError(_)) => continue,
-                        Err(error) => return Err(error.into()),
+                        _ => continue,
                     }
                 }
-                Datagram::ChaCha8 { socket, key, .. } => {
-                    let size = socket.recv(&mut self.received).await?;
-                    let Some(packet) = decode_chacha8(key, &mut self.received[..size]) else {
+                DatagramCodec::ChaCha8 { key, .. } => {
+                    let Some(packet) = decode_chacha8(key, &mut self.received[..count]) else {
                         continue;
                     };
                     packet

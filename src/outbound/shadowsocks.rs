@@ -8,10 +8,7 @@ use std::{
 use aws_lc_rs::aead::{Aad, LessSafeKey, MAX_TAG_LEN};
 use serde::Deserialize;
 use shadowsocks::crypto::CipherKind;
-use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpStream, UdpSocket},
-};
+use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tokio_util::either::Either;
 
 use crate::{
@@ -26,7 +23,10 @@ use crate::{
     },
 };
 
-use super::{encode_socks_address, group::invalid, shadowsocks2022, shadowtls, tls, v2ray_plugin};
+use super::{
+    datagram::DatagramTransport, encode_socks_address, group::invalid, shadowsocks2022, shadowtls,
+    tls, v2ray_plugin,
+};
 
 const MAX_DATAGRAM: usize = 65507;
 
@@ -179,7 +179,7 @@ pub(crate) struct Shadowsocks {
 
 enum CipherCredentials {
     Legacy(Cipher),
-    Aead2022(Box<shadowsocks2022::Credentials>),
+    Aead2022(Arc<shadowsocks2022::Credentials>),
 }
 
 pub(crate) type ShadowsocksStream =
@@ -224,7 +224,7 @@ impl Shadowsocks {
                             options.cipher
                         ))
                     })?;
-                CipherCredentials::Aead2022(Box::new(shadowsocks2022::Credentials::new(
+                CipherCredentials::Aead2022(Arc::new(shadowsocks2022::Credentials::new(
                     &server,
                     method,
                     &options.password,
@@ -295,12 +295,13 @@ impl Shadowsocks {
         Ok(Either::Left(stream))
     }
 
-    pub async fn associate(&self, address: SocketAddr) -> io::Result<ShadowsocksAssociation> {
-        if !matches!(self.dialer_proxy.as_str(), "" | "DIRECT" | "COMPATIBLE") {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let socket = crate::egress::udp(address, None).await?;
-        socket.connect(address).await?;
+    pub async fn associate(
+        &self,
+        address: SocketAddr,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<ShadowsocksAssociation> {
+        let socket = DatagramTransport::open(address, &self.dialer_proxy, config, resolver).await?;
         Ok(match &self.credentials {
             CipherCredentials::Legacy(credentials) => {
                 ShadowsocksAssociation::Legacy(LegacyAssociation {
@@ -364,7 +365,7 @@ impl ShadowsocksAssociation {
 }
 
 pub(crate) struct LegacyAssociation {
-    socket: UdpSocket,
+    socket: DatagramTransport,
     credentials: Cipher,
     received: Vec<u8>,
     outgoing: Vec<u8>,
