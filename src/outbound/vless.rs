@@ -91,7 +91,9 @@ pub(crate) struct Vless {
     transport: Transport,
 }
 
-pub(crate) type VlessStream = Either<UnpaddedStream, Box<vision::Stream>>;
+pub(crate) type VlessStream = Either<UnpaddedStream, VisionTransport>;
+
+type VisionTransport = Either<Box<vision::Stream>, Box<vision::Stream<BoxedProxyStream>>>;
 
 type XhttpTransport = Box<Either<xhttp::Stream, xhttp::h3::Stream>>;
 type UnpaddedTransport = Either<V2rayTransport, Either<XhttpTransport, BoxedProxyStream>>;
@@ -350,7 +352,7 @@ impl Vless {
             return self.open_xhttp(command, target, config, resolver).await;
         }
         let resolver = resolver.map(Arc::as_ref);
-        let mut header = self.header(command, target)?;
+        let header = self.header(command, target)?;
         if let Transport::Grpc(client) = &self.transport {
             if self.vision {
                 return Err(invalid("VLESS Vision requires TLS over TCP"));
@@ -373,33 +375,8 @@ impl Vless {
         let socket = dial_endpoint(&self.server, config, resolver).await?;
         let remote = socket.peer_addr()?.ip().to_canonical();
         if self.vision {
-            let tls = self
-                .tls
-                .as_ref()
-                .filter(|_| matches!(self.transport, Transport::Tcp));
-            let tls = tls.ok_or_else(|| invalid("VLESS Vision requires TLS over TCP"))?;
-            let mut stream = tls
-                .connect_stream(vision::RecordStream::new(socket), config, resolver)
-                .await?;
-            let version = match &stream {
-                Either::Left(tls) => {
-                    tls.get_ref().1.protocol_version() == Some(ProtocolVersion::TLSv1_3)
-                }
-                Either::Right(tls) => {
-                    tls.get_ref().1.protocol_version()
-                        == Some(rustls_shaped::ProtocolVersion::TLSv1_3)
-                }
-            };
-            if !version {
-                return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
-            }
-            vision::append_initial(&mut header, &self.uuid);
-            stream.write_all(&header).await?;
-            stream.flush().await?;
-            return Ok((
-                Either::Right(Box::new(vision::Stream::new(stream, self.uuid))),
-                remote,
-            ));
+            let stream = self.open_vision(socket, header, config, resolver).await?;
+            return Ok((Either::Right(Either::Left(Box::new(stream))), remote));
         }
         let stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
@@ -441,16 +418,21 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
-        if self.vision || matches!(self.transport, Transport::Xhttp(_)) {
+        if matches!(self.transport, Transport::Xhttp(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "VLESS Vision and XHTTP dialer-proxy transports are unsupported",
+                "VLESS XHTTP dialer-proxy transport is unsupported",
             ));
         }
         check_dialer_cycle(&self.id)?;
         let header = self.header(command, target)?;
         let dns = resolver.map(Arc::as_ref);
         let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
+        if self.vision {
+            let (socket, remote) = dial().await?;
+            let stream = self.open_vision(socket, header, config, dns).await?;
+            return Ok((Either::Right(Either::Right(Box::new(stream))), remote));
+        }
         let (stream, remote): (BoxedProxyStream, IpAddr) =
             if let Transport::Grpc(client) = &self.transport {
                 let (mut stream, remote) = client
@@ -483,6 +465,38 @@ impl Vless {
             }),
             remote,
         ))
+    }
+
+    async fn open_vision<Io: ProxyIo>(
+        &self,
+        socket: Io,
+        mut header: Vec<u8>,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<vision::Stream<Io>> {
+        let tls = self
+            .tls
+            .as_ref()
+            .filter(|_| matches!(self.transport, Transport::Tcp))
+            .ok_or_else(|| invalid("VLESS Vision requires TLS over TCP"))?;
+        let mut stream = tls
+            .connect_stream(vision::RecordStream::new(socket), config, resolver)
+            .await?;
+        let version = match &stream {
+            Either::Left(tls) => {
+                tls.get_ref().1.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+            }
+            Either::Right(tls) => {
+                tls.get_ref().1.protocol_version() == Some(rustls_shaped::ProtocolVersion::TLSv1_3)
+            }
+        };
+        if !version {
+            return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
+        }
+        vision::append_initial(&mut header, &self.uuid);
+        stream.write_all(&header).await?;
+        stream.flush().await?;
+        Ok(vision::Stream::new(stream, self.uuid))
     }
 
     async fn open_transport<Io: ProxyIo + 'static>(

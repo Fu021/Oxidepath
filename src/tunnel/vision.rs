@@ -24,16 +24,16 @@ const CONTINUE: u8 = 0;
 const END: u8 = 1;
 const DIRECT: u8 = 2;
 
-pub(crate) struct RecordStream {
-    socket: TcpStream,
+pub(crate) struct RecordStream<Io = TcpStream> {
+    socket: Io,
     preserve_record_boundaries: bool,
     header: [u8; TLS_HEADER],
     header_read: usize,
     remaining: usize,
 }
 
-impl RecordStream {
-    pub fn new(socket: TcpStream) -> Self {
+impl<Io> RecordStream<Io> {
+    pub fn new(socket: Io) -> Self {
         Self {
             socket,
             preserve_record_boundaries: true,
@@ -44,7 +44,7 @@ impl RecordStream {
     }
 }
 
-impl AsyncRead for RecordStream {
+impl<Io: AsyncRead + Unpin> AsyncRead for RecordStream<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -80,7 +80,7 @@ impl AsyncRead for RecordStream {
     }
 }
 
-impl AsyncWrite for RecordStream {
+impl<Io: AsyncWrite + Unpin> AsyncWrite for RecordStream<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -105,8 +105,8 @@ enum Mode {
     Direct,
 }
 
-pub(crate) struct Stream {
-    tls: SecuredStream<RecordStream>,
+pub(crate) struct Stream<Io = TcpStream> {
+    tls: SecuredStream<RecordStream<Io>>,
     uuid: [u8; 16],
     filter: TlsFilter,
     response: ResponseHeader,
@@ -122,8 +122,8 @@ pub(crate) struct Stream {
     switch_after_flush: bool,
 }
 
-impl Stream {
-    pub fn new(tls: SecuredStream<RecordStream>, uuid: [u8; 16]) -> Self {
+impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
+    pub fn new(tls: SecuredStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
         Self {
             tls,
             uuid,
@@ -143,7 +143,7 @@ impl Stream {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn direct_socket(&self) -> Option<&TcpStream> {
+    pub(super) fn direct_socket(&self) -> Option<&Io> {
         if self.write_mode != Mode::Direct || !self.outgoing.is_empty() || self.switch_after_flush {
             return None;
         }
@@ -156,7 +156,7 @@ impl Stream {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn direct_read_socket(&self) -> Option<&TcpStream> {
+    pub(super) fn direct_read_socket(&self) -> Option<&Io> {
         let record = match &self.tls {
             Either::Left(tls) => tls.get_ref().0,
             Either::Right(tls) => tls.get_ref().0,
@@ -174,14 +174,14 @@ impl Stream {
         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
     }
 
-    fn record_mut(&mut self) -> &mut RecordStream {
+    fn record_mut(&mut self) -> &mut RecordStream<Io> {
         match &mut self.tls {
             Either::Left(tls) => tls.get_mut().0,
             Either::Right(tls) => tls.get_mut().0,
         }
     }
 
-    fn direct_socket_mut(&mut self) -> &mut TcpStream {
+    fn direct_socket_mut(&mut self) -> &mut Io {
         &mut self.record_mut().socket
     }
 
@@ -242,7 +242,7 @@ impl Stream {
     }
 }
 
-impl AsyncRead for Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -306,7 +306,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,

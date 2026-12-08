@@ -142,6 +142,7 @@ from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_vision_cases import exercise_vless_vision
+from vless_vision_dialer_cases import exercise_vision_dialer
 from vless_websocket_cases import exercise_vless_websocket
 from vless_websocket_inbound_cases import exercise_vless_websocket_inbound
 from vless_xhttp_cases import exercise_vless_xhttp
@@ -921,6 +922,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
+    results.update(exercise_vision_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,

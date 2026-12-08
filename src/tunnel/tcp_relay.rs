@@ -26,7 +26,8 @@ pub(crate) async fn relay(
     #[cfg(target_os = "linux")]
     if let Right(Right(Right(Left(Left(origin))))) = &mut origin {
         match origin.as_mut() {
-            Right(vision) => return linux::relay_vision(&mut client, vision, &guard).await,
+            Right(Left(vision)) => return linux::relay_vision(&mut client, vision, &guard).await,
+            Right(Right(_)) => {}
             Left(origin) => {
                 if let Some((reality, response)) = origin.reality_tcp() {
                     return linux::relay_reality(&mut client, reality, response, &guard).await;
