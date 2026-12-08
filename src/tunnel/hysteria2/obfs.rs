@@ -73,7 +73,7 @@ impl Obfuscation {
     pub(super) fn wrap(
         &self,
         socket: Arc<dyn AsyncUdpSocket>,
-        remote: SocketAddr,
+        remote: Option<SocketAddr>,
     ) -> Arc<dyn AsyncUdpSocket> {
         let wire = vec![0; MAX_WIRE_SIZE * socket.max_receive_segments()];
         Arc::new(ObfuscatedSocket {
@@ -140,7 +140,7 @@ impl Obfuscation {
 
 struct ObfuscatedSocket {
     socket: Arc<dyn AsyncUdpSocket>,
-    remote: SocketAddr,
+    remote: Option<SocketAddr>,
     codec: Obfuscation,
     next_message: AtomicU8,
     sending: Mutex<Option<PendingWrite>>,
@@ -148,6 +148,7 @@ struct ObfuscatedSocket {
 }
 
 struct PendingWrite {
+    destination: SocketAddr,
     packet: Vec<u8>,
     frames: VecDeque<Vec<u8>>,
 }
@@ -155,7 +156,7 @@ struct PendingWrite {
 #[derive(Default)]
 struct ReceiveState {
     wire: Vec<u8>,
-    fragments: HashMap<u8, PartialPacket>,
+    fragments: HashMap<(SocketAddr, u8), PartialPacket>,
     queued: VecDeque<(RecvMeta, Vec<u8>)>,
 }
 
@@ -206,12 +207,12 @@ impl AsyncUdpSocket for ObfuscatedSocket {
             return self.send_wire(transmit, &self.codec.encode(packet));
         };
         let mut sending = self.sending.lock().unwrap();
-        if sending
-            .as_ref()
-            .is_none_or(|pending| pending.packet != packet)
-        {
+        if sending.as_ref().is_none_or(|pending| {
+            pending.destination != transmit.destination || pending.packet != packet
+        }) {
             let id = self.next_message.fetch_add(1, Ordering::Relaxed);
             *sending = Some(PendingWrite {
+                destination: transmit.destination,
                 packet: packet.to_vec(),
                 frames: self.codec.encode_gecko(id, packet, sizes),
             });
@@ -257,7 +258,10 @@ impl AsyncUdpSocket for ObfuscatedSocket {
                     .poll_recv(context, &mut raw_buffer, &mut raw_meta)
             )?;
             let meta = raw_meta[0];
-            if received == 0 || meta.addr != self.remote || meta.stride == 0 {
+            if received == 0
+                || self.remote.is_some_and(|remote| remote != meta.addr)
+                || meta.stride == 0
+            {
                 continue;
             }
             let Some(received) = wire.get_mut(..meta.len) else {
@@ -272,7 +276,7 @@ impl AsyncUdpSocket for ObfuscatedSocket {
                 }
                 self.codec.xor(salt, packet);
                 let plaintext = if self.codec.gecko.is_some() && packet[0] & GECKO_FLAG != 0 {
-                    accept_fragment(fragments, packet)
+                    accept_fragment(fragments, meta.addr, packet)
                 } else {
                     Some(packet.to_vec())
                 };
@@ -308,7 +312,11 @@ impl AsyncUdpSocket for ObfuscatedSocket {
     }
 }
 
-fn accept_fragment(fragments: &mut HashMap<u8, PartialPacket>, frame: &[u8]) -> Option<Vec<u8>> {
+fn accept_fragment(
+    fragments: &mut HashMap<(SocketAddr, u8), PartialPacket>,
+    source: SocketAddr,
+    frame: &[u8],
+) -> Option<Vec<u8>> {
     let header: [u8; GECKO_HEADER_SIZE] = frame.get(..GECKO_HEADER_SIZE)?.try_into().ok()?;
     let [_, id, counts, high, low] = header;
     let count = counts & 0x0f;
@@ -320,7 +328,7 @@ fn accept_fragment(fragments: &mut HashMap<u8, PartialPacket>, frame: &[u8]) -> 
     let now = Instant::now();
     fragments.retain(|_, partial| partial.expires > now);
     let full = fragments.len() >= MAX_PENDING_RECEIVE;
-    let partial = match fragments.entry(id) {
+    let partial = match fragments.entry((source, id)) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) if !full => entry.insert(PartialPacket {
             expires: now + FRAGMENT_TIMEOUT,
@@ -337,7 +345,7 @@ fn accept_fragment(fragments: &mut HashMap<u8, PartialPacket>, frame: &[u8]) -> 
         return None;
     }
     let packet = fragments
-        .remove(&id)?
+        .remove(&(source, id))?
         .chunks
         .into_iter()
         .flatten()

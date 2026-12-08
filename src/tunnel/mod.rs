@@ -13,7 +13,7 @@ pub(crate) mod sniffer;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
 pub(crate) mod tuic;
-mod udp_fragments;
+pub(crate) mod udp_fragments;
 pub(crate) mod uot;
 pub(crate) mod vision;
 pub(crate) mod vless;

@@ -23,7 +23,7 @@ def rejects(proxy, host, port):
         return True
 
 
-def exercise_hysteria2(client, reference, running_service, socks_address):
+def exercise_hysteria2(client, reference, running_service, socks_address, *, server_binary=None):
     results = {}
     with (
         tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
@@ -83,7 +83,7 @@ def exercise_hysteria2(client, reference, running_service, socks_address):
             "rules": [f"DOMAIN,{name.lower()}.invalid,{name}" for name in variants] + ["MATCH,Relay"],
         }
         with (
-            running_service(reference, json.dumps(server_config), ready),
+            running_service(server_binary or reference, json.dumps(server_config), ready),
             running_service(
                 client, json.dumps(client_config), proxy,
                 environment={"SSL_CERT_FILE": str(authority[0])},

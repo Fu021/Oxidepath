@@ -13,7 +13,7 @@ from udp_cases import round_trip, udp_socket, wait_for_udp
 OBFS_PASSWORD = "hysteria2-fixture"
 
 
-def exercise_hysteria2_obfs(client, reference, running_service, socks_address, check_config):
+def exercise_hysteria2_obfs(client, reference, running_service, socks_address, check_config, *, server_binary=None):
     results = {}
     node = {
         "name": "Relay", "type": "hysteria2", "server": LOOPBACK,
@@ -68,7 +68,7 @@ def exercise_hysteria2_obfs(client, reference, running_service, socks_address, c
                 "rules": ["DOMAIN,wrong-obfs.invalid,Wrong", "MATCH,Relay"],
             }
             with (
-                running_service(reference, json.dumps(server), ready),
+                running_service(server_binary or reference, json.dumps(server), ready),
                 running_service(
                     client, json.dumps(config), proxy, environment={"SSL_CERT_FILE": str(authority[0])},
                 ),

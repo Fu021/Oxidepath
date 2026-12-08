@@ -78,6 +78,25 @@ impl Bandwidth {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct ServerFactory(pub i64, pub BbrProfile);
+
+impl ControllerFactory for ServerFactory {
+    fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        Arc::new(Bandwidth::new(self.0, self.1)).build(now, mtu)
+    }
+}
+
+pub(super) fn authorize(connection: &quinn::Connection, rate: u64) {
+    if let Ok(state) = connection
+        .congestion_state()
+        .into_any()
+        .downcast::<Brutal>()
+    {
+        state.bandwidth.finish_authentication(rate);
+    }
+}
+
 impl ControllerFactory for Bandwidth {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
         self.mtu.store(mtu, Ordering::Relaxed);

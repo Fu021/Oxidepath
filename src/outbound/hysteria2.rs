@@ -344,7 +344,7 @@ fn bbr_profile<'de, Input: Deserializer<'de>>(input: Input) -> Result<BbrProfile
     })
 }
 
-fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {
+pub(crate) fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, Input::Error> {
     Option::<Scalar>::deserialize(input)?
         .map(|value| value.text().map(|text| bytes_per_second(&text)))
         .transpose()

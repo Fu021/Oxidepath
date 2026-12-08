@@ -26,6 +26,7 @@ use crate::{
 pub(crate) mod access;
 mod anytls;
 mod http;
+pub(crate) mod hysteria2;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod shadowsocks;
@@ -64,6 +65,7 @@ pub enum Protocol {
     Vmess,
     AnyTls,
     Snell,
+    Hysteria2,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -74,8 +76,12 @@ impl Protocol {
     pub fn supports_udp(self) -> bool {
         matches!(
             self,
-            Self::Socks5 | Self::Mixed | Self::Shadowsocks | Self::Tproxy
+            Self::Socks5 | Self::Mixed | Self::Shadowsocks | Self::Tproxy | Self::Hysteria2
         )
+    }
+
+    pub(crate) fn is_quic(self) -> bool {
+        self == Self::Hysteria2
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -89,6 +95,7 @@ impl Protocol {
             Self::Vmess => "DEFAULT-VMESS",
             Self::AnyTls => "DEFAULT-ANYTLS",
             Self::Snell => "DEFAULT-SNELL",
+            Self::Hysteria2 => "DEFAULT-HYSTERIA2",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]
@@ -114,6 +121,7 @@ pub(crate) struct Binding {
     pub protocol: Protocol,
     pub udp: bool,
     pub name: Option<Arc<str>>,
+    revision: Option<u64>,
 }
 
 impl Binding {
@@ -123,6 +131,7 @@ impl Binding {
             protocol,
             udp: protocol.supports_udp(),
             name: None,
+            revision: None,
         }
     }
 

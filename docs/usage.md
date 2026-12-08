@@ -528,6 +528,25 @@ ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS
 
 验证实际节点时，可用[独立节点探测](../compat/README.md#linux-日用验证)检查 HTTP、SOCKS5 和 UDP。
 
+## 配置 Hysteria2 入站
+
+```yaml
+listeners:
+  - name: hy2-server
+    type: hysteria2
+    listen: 127.0.0.1
+    port: 10444
+    users:
+      example: replace-with-a-password
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-NAME,hy2-server,DIRECT
+  - MATCH,REJECT
+```
+
+Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码。会话可并发转发 TCP 和 UDP。用户名可用于 `IN-USER` 和连接元数据，`IN-TYPE` 使用 `Hysteria2`。可设置 `client-auth-type` 和 `client-auth-cert` 验证客户端证书。使用混淆时，客户端和监听器分别配置相同的 `obfs`（`salamander` 或 `gecko`）与 `obfs-password`。
+
 ## 配置 Hysteria2 出站
 
 ```yaml

@@ -68,6 +68,7 @@ from hysteria2_cases import exercise_hysteria2
 from hysteria2_congestion_cases import exercise_hysteria2_congestion
 from hysteria2_handshake_cases import exercise_hysteria2_handshake
 from hysteria2_hop_cases import exercise_hysteria2_hop
+from hysteria2_inbound_cases import exercise_hysteria2_inbound
 from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
@@ -993,6 +994,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
+    results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
     results.update(exercise_hysteria2_handshake(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,

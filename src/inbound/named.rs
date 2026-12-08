@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, shadowsocks, snell, tls, trojan,
+    anytls, hysteria2, shadowsocks, snell, tls, trojan,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -30,6 +30,7 @@ enum Kind {
     #[serde(rename = "anytls")]
     AnyTls,
     Snell,
+    Hysteria2,
     Tunnel,
     Redir,
     Tproxy,
@@ -92,6 +93,25 @@ pub(crate) struct RawListener {
     version: Option<i64>,
     mode: Option<String>,
     obfs_opts: Option<snell::ObfsOptions>,
+    obfs: Option<String>,
+    obfs_password: Option<String>,
+    obfs_min_packet_size: Option<i64>,
+    obfs_max_packet_size: Option<i64>,
+    alpn: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::outbound::hysteria2::bandwidth")]
+    up: u64,
+    #[serde(default, deserialize_with = "crate::outbound::hysteria2::bandwidth")]
+    down: u64,
+    ignore_client_bandwidth: Option<bool>,
+    udp_mtu: Option<usize>,
+    max_idle_time: Option<u64>,
+    cwnd: Option<i64>,
+    bbr_profile: Option<String>,
+    initial_stream_receive_window: Option<u64>,
+    initial_connection_receive_window: Option<u64>,
+    max_stream_receive_window: Option<u64>,
+    max_connection_receive_window: Option<u64>,
+
     certificate: Option<String>,
     private_key: Option<String>,
     client_auth_type: Option<String>,
@@ -115,6 +135,7 @@ pub(super) enum Server {
     Vmess(vmess::Server),
     AnyTls(anytls::Server),
     Snell(snell::Server),
+    Hysteria2(Box<hysteria2::Server>),
 }
 
 pub(crate) struct NamedListener {
@@ -170,6 +191,7 @@ impl NamedListener {
             Kind::Vmess => Protocol::Vmess,
             Kind::AnyTls => Protocol::AnyTls,
             Kind::Snell => Protocol::Snell,
+            Kind::Hysteria2 => Protocol::Hysteria2,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -231,6 +253,41 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::Hysteria2 {
+            let users = match raw.users {
+                Some(Users::Map(users)) => users,
+                Some(Users::List(_)) => {
+                    return Err(
+                        "Hysteria2 listener users must be a username-to-password mapping".into(),
+                    );
+                }
+                None => BTreeMap::new(),
+            };
+            let server = hysteria2::Server::new(
+                hysteria2::Options {
+                    users,
+                    obfs: raw.obfs.unwrap_or_default(),
+                    obfs_password: raw.obfs_password.unwrap_or_default(),
+                    obfs_min_packet_size: raw.obfs_min_packet_size.unwrap_or_default(),
+                    obfs_max_packet_size: raw.obfs_max_packet_size.unwrap_or_default(),
+                    alpn: raw.alpn.unwrap_or_default(),
+                    upload: raw.up,
+                    download: raw.down,
+                    ignore_client_bandwidth: raw.ignore_client_bandwidth.unwrap_or_default(),
+                    udp_mtu: raw.udp_mtu.unwrap_or_default(),
+                    idle: raw.max_idle_time.unwrap_or_default(),
+                    cwnd: raw.cwnd.unwrap_or_default(),
+                    bbr_profile: raw.bbr_profile.unwrap_or_default(),
+                    stream_window: raw.initial_stream_receive_window.unwrap_or_default(),
+                    connection_window: raw.initial_connection_receive_window.unwrap_or_default(),
+                    max_stream_window: raw.max_stream_receive_window.unwrap_or_default(),
+                    max_connection_window: raw.max_connection_receive_window.unwrap_or_default(),
+                },
+                directory,
+                tls_options,
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Hysteria2(Box::new(server))), None)
         } else if protocol == Protocol::Snell {
             let server = snell::Server::new(
                 raw.psk.unwrap_or_default(),
@@ -414,7 +471,7 @@ impl NamedListener {
                 .map(|port| SocketAddr::new(address, port))
                 .collect(),
             protocol,
-            udp: protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
+            udp: protocol.is_quic() || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
         })
     }
@@ -468,6 +525,10 @@ impl NamedListener {
             protocol: self.protocol,
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
+            revision: match &self.server {
+                Some(Server::Hysteria2(server)) => Some(server.revision),
+                _ => None,
+            },
         })
     }
 

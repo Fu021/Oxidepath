@@ -1,6 +1,7 @@
 mod brutal;
 mod hop;
 mod obfs;
+pub(crate) mod server;
 
 use std::{
     collections::HashMap,
@@ -432,7 +433,7 @@ impl Dialer {
             socket = Arc::clone(hopping) as Arc<dyn AsyncUdpSocket>;
         }
         if let Some(obfuscation) = &self.obfuscation {
-            socket = obfuscation.wrap(socket, address);
+            socket = obfuscation.wrap(socket, Some(address));
         }
         if let Some(bandwidth) = bandwidth {
             socket = brutal::Socket::wrap(socket, bandwidth);
@@ -542,44 +543,24 @@ impl AsyncRead for ReceiveStream {
 
 impl Association {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_DATAGRAM {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut header = Vec::with_capacity(64);
-        header.extend_from_slice(&self.id.to_be_bytes());
         self.next_packet = self.next_packet.wrapping_add(1);
-        header.extend_from_slice(&self.next_packet.to_be_bytes());
-        header.extend_from_slice(&[0, 1]);
-        write_string(&mut header, address.to_string().as_bytes());
-        let connection = &self.session.connection;
-        let maximum = connection
-            .max_datagram_size()
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        let capacity = maximum
-            .min(self.session.udp_mtu)
-            .checked_sub(header.len())
-            .filter(|size| *size != 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let count = payload.len().div_ceil(capacity).max(1);
-        header[7] = u8::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
-        for index in 0..count {
-            header[6] = index as u8;
-            let start = index * capacity;
-            let part = &payload[start..(start + capacity).min(payload.len())];
-            let mut packet = Vec::with_capacity(header.len() + part.len());
-            packet.extend_from_slice(&header);
-            packet.extend_from_slice(part);
-            connection
-                .send_datagram_wait(packet.into())
-                .await
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
+        send_datagram(
+            &self.session.connection,
+            self.id,
+            self.next_packet,
+            self.session.udp_mtu,
+            &address.to_string(),
+            payload,
+        )
+        .await
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         while let Some(frame) = self.receiver.recv().await {
-            let Some(fragment) = parse_datagram(frame) else {
+            let Some(fragment) = parse_datagram(frame, |address| {
+                let address = address.parse::<SocketAddr>().ok()?;
+                Some(SocketAddr::new(address.ip().to_canonical(), address.port()))
+            }) else {
                 continue;
             };
             if let Some(packet) = self.fragments.receive(fragment) {
@@ -610,7 +591,51 @@ async fn dispatch(connection: &Connection, receivers: &Receivers) {
     }
 }
 
-fn parse_datagram(frame: Bytes) -> Option<Fragment> {
+async fn send_datagram(
+    connection: &Connection,
+    session: u32,
+    id: u16,
+    mtu: usize,
+    address: &str,
+    payload: &[u8],
+) -> io::Result<()> {
+    if payload.len() > MAX_DATAGRAM || address.len() > MAX_ADDRESS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(&session.to_be_bytes());
+    header.extend_from_slice(&id.to_be_bytes());
+    header.extend_from_slice(&[0, 1]);
+    write_string(&mut header, address.as_bytes());
+    let maximum = connection
+        .max_datagram_size()
+        .ok_or(io::ErrorKind::BrokenPipe)?;
+    let capacity = maximum
+        .min(mtu)
+        .checked_sub(header.len())
+        .filter(|size| *size != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let count = payload.len().div_ceil(capacity).max(1);
+    header[7] = u8::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
+    for index in 0..count {
+        header[6] = index as u8;
+        let start = index * capacity;
+        let part = &payload[start..(start + capacity).min(payload.len())];
+        let mut packet = Vec::with_capacity(header.len() + part.len());
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(part);
+        connection
+            .send_datagram_wait(packet.into())
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+fn parse_datagram<Address>(
+    frame: Bytes,
+    parse_address: impl FnOnce(&str) -> Option<Address>,
+) -> Option<Fragment<Address>> {
     let id = u16::from_be_bytes(frame.get(4..6)?.try_into().ok()?);
     let index = usize::from(*frame.get(6)?);
     let count = usize::from(*frame.get(7)?);
@@ -620,15 +645,12 @@ fn parse_datagram(frame: Bytes) -> Option<Fragment> {
         return None;
     }
     let end = start + length;
-    let address: SocketAddr = std::str::from_utf8(frame.get(start..end)?)
-        .ok()?
-        .parse()
-        .ok()?;
+    let address = parse_address(std::str::from_utf8(frame.get(start..end)?).ok()?)?;
     Some(Fragment {
         packet: id,
         index,
         count,
-        source: Some(SocketAddr::new(address.ip().to_canonical(), address.port())),
+        source: Some(address),
         payload: frame.slice(end..),
     })
 }
@@ -668,12 +690,16 @@ async fn read_response(mut receive: RecvStream) -> io::Result<RecvStream> {
     Ok(receive)
 }
 
-async fn read_string(stream: &mut RecvStream, limit: usize) -> io::Result<Vec<u8>> {
+async fn read_varint(stream: &mut RecvStream) -> io::Result<u64> {
     let mut prefix = [0; 8];
     prefix[0] = stream.read_u8().await?;
     let length = varint_width(prefix[0]);
     AsyncReadExt::read_exact(stream, &mut prefix[1..length]).await?;
-    let size = decode_varint(&prefix[..length]);
+    Ok(decode_varint(&prefix[..length]))
+}
+
+async fn read_string(stream: &mut RecvStream, limit: usize) -> io::Result<Vec<u8>> {
+    let size = read_varint(stream).await?;
     if size > limit as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }

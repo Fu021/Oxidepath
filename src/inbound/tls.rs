@@ -20,6 +20,7 @@ use tokio_rustls::{
 
 use crate::outbound::tls_material;
 
+#[derive(Hash)]
 pub(super) struct Options<'a> {
     pub certificate: &'a str,
     pub private_key: &'a str,
@@ -29,6 +30,12 @@ pub(super) struct Options<'a> {
 
 impl Options<'_> {
     pub fn acceptor(self, directory: &Path, alpn: Vec<Vec<u8>>) -> io::Result<Option<TlsAcceptor>> {
+        Ok(self
+            .config(directory, alpn)?
+            .map(|config| TlsAcceptor::from(Arc::new(config))))
+    }
+
+    pub fn config(&self, directory: &Path, alpn: Vec<Vec<u8>>) -> io::Result<Option<ServerConfig>> {
         if self.certificate.is_empty()
             && self.private_key.is_empty()
             && self.client_auth_type.is_empty()
@@ -59,7 +66,7 @@ impl Options<'_> {
             .with_single_cert(chain, key)
             .map_err(io::Error::other)?;
         config.alpn_protocols = alpn;
-        Ok(Some(TlsAcceptor::from(Arc::new(config))))
+        Ok(Some(config))
     }
 
     fn verifier(

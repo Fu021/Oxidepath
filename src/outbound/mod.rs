@@ -5,7 +5,7 @@ mod group;
 mod grpc;
 mod health;
 mod http;
-mod hysteria2;
+pub(crate) mod hysteria2;
 mod load_balance;
 pub(crate) mod mux;
 mod provider;
