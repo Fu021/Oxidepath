@@ -223,6 +223,54 @@ def running_dns(binary, upstream, running_service, ipv6, hosts="", settings="", 
             yield port
 
 
+def exercise_dns_stale(binary, running_service):
+    name = "stale-cache.invalid."
+    key = (name, 1)
+    records = {key: ("203.0.113.31", 1)}
+    refreshing = threading.Event()
+    released = threading.Event()
+
+    def respond(packet, queries, protocol):
+        reply = upstream_response(packet, queries, protocol, records)
+        if records[key][0] == "203.0.113.32":
+            refreshing.set()
+            released.wait(TIMEOUT)
+        return reply
+
+    with dns_upstream(respond) as upstream:
+        with running_dns(binary, upstream, running_service, False) as port:
+            first = dns_query(port, name, "A")
+            time.sleep(1.2)
+            try:
+                records[key] = ("203.0.113.32", 30)
+                stale = dns_query(port, name, "A", timeout=2)
+                assert refreshing.wait(TIMEOUT), "stale response did not refresh upstream"
+                stale_tcp = dns_query(port, name, "A", "tcp", identifier=0x2345, timeout=2)
+                stale_udp = dns_query(port, name, "A", identifier=0x3456, timeout=2)
+                while_blocked = upstream.queries[("udp", *key)]
+            finally:
+                released.set()
+            time.sleep(0.15)
+            deadline = time.monotonic() + TIMEOUT
+            while True:
+                updated = dns_query(port, name, "A")
+                if updated["answers"] and updated["answers"][0][-1] == "203.0.113.32":
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"refresh did not update cache: {updated}")
+                time.sleep(0.02)
+            return {
+                "dns-stale-original": first,
+                "dns-stale-expired-udp": stale,
+                "dns-stale-expired-tcp": stale_tcp,
+                "dns-stale-expired-concurrent": stale_udp,
+                "dns-stale-queries-during-refresh": while_blocked,
+                "dns-stale-updated-address": updated["answers"][0][-1],
+                "dns-stale-updated-ttl": 1 < updated["answers"][0][-2] <= 30,
+                "dns-stale-total-upstream-queries": upstream.queries[("udp", *key)],
+            }
+
+
 def exercise_dns_rcode(binary, upstream, running_service, check_config):
     address = f"udp://{LOOPBACK}:{upstream.server_address[1]}"
     codes = ("success", "format_error", "server_failure", "name_error", "not_implemented", "refused")

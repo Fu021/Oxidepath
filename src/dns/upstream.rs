@@ -167,7 +167,7 @@ pub(super) struct Upstreams {
 }
 
 struct Bootstrap {
-    servers: Vec<BootstrapServer>,
+    servers: Arc<[BootstrapServer]>,
     hosts: Arc<Hosts>,
     listen: Option<SocketAddr>,
     ipv6: bool,
@@ -274,7 +274,7 @@ impl Upstreams {
                 .compile(listen, sources, config.respect_rules)?,
             fallback: Fallback::parse(config, listen, sources.geodata)?,
             bootstrap: Arc::new(Bootstrap {
-                servers: bootstrap_servers,
+                servers: bootstrap_servers.into(),
                 hosts,
                 listen,
                 ipv6,
@@ -474,12 +474,17 @@ impl Bootstrap {
         }
         let cache = self.cache.get_or_init(|| QueryCache::new(self.cache_size));
         lookup_addresses(host, self.ipv6, |request| async move {
-            let upstream = first_response(
-                &self.servers,
-                &request,
-                |server, packet, request| async move { server.exchange(&packet, &request).await },
-            );
-            cache.query(&request, upstream).await
+            cache
+                .query(&request, |request| {
+                    let servers = Arc::clone(&self.servers);
+                    async move {
+                        first_response(&servers, &request, |server, packet, request| async move {
+                            server.exchange(&packet, &request).await
+                        })
+                        .await
+                    }
+                })
+                .await
         })
         .await
         .into_iter()

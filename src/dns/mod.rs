@@ -520,22 +520,25 @@ struct CacheKey {
     dnssec_ok: bool,
 }
 
-struct QueryCache(Mutex<LruCache<CacheKey, Cached>>);
+struct QueryCache(Arc<Mutex<LruCache<CacheKey, Cached>>>);
 
 impl QueryCache {
     fn new(capacity: NonZeroUsize) -> Self {
-        Self(Mutex::new(LruCache::new(capacity)))
+        Self(Arc::new(Mutex::new(LruCache::new(capacity))))
     }
 
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
 
-    async fn query(
+    async fn query<Exchange>(
         &self,
         request: &Message,
-        exchange: impl Future<Output = Option<Message>>,
-    ) -> Option<Message> {
+        exchange: impl FnOnce(Message) -> Exchange,
+    ) -> Option<Message>
+    where
+        Exchange: Future<Output = Option<Message>> + Send + 'static,
+    {
         let question = &request.queries[0];
         let key = CacheKey {
             name: question.name.to_ascii(),
@@ -552,28 +555,52 @@ impl QueryCache {
             .as_ref()
             .is_none_or(|edns| edns.options().as_ref().is_empty())
             && !(key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge."));
-        if cacheable
-            && let Some(cached) = self.0.lock().unwrap().get(&key).and_then(Cached::response)
-        {
-            return Some(cached);
+        if !cacheable {
+            return exchange(request.clone()).await;
         }
 
-        let response = exchange.await?;
-        if cacheable
-            && !response.metadata.truncation
-            && let Some(ttl) = response.all_sections().map(|record| record.ttl).min()
-            && ttl > 0
-        {
-            self.0.lock().unwrap().put(
-                key,
-                Cached {
-                    response: response.clone(),
-                    stored: Instant::now(),
-                    lifetime: Duration::from_secs(u64::from(ttl)),
-                },
-            );
+        let cached = self.0.lock().unwrap().get_mut(&key).map(|entry| {
+            let elapsed = entry.stored.elapsed();
+            let expired = elapsed >= entry.lifetime;
+            let refresh = (expired && !entry.refreshing).then_some(entry.stored);
+            entry.refreshing |= expired;
+            (entry.response(elapsed), refresh)
+        });
+        if let Some((response, refresh)) = cached {
+            if let Some(stored) = refresh {
+                self.refresh(key, stored, exchange(request.clone()));
+            }
+            return Some(response);
+        }
+
+        let response = exchange(request.clone()).await?;
+        if let Some(entry) = Cached::new(&response) {
+            self.0.lock().unwrap().put(key, entry);
         }
         Some(response)
+    }
+
+    fn refresh(
+        &self,
+        key: CacheKey,
+        stored: Instant,
+        exchange: impl Future<Output = Option<Message>> + Send + 'static,
+    ) {
+        let entries = Arc::clone(&self.0);
+        let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
+        tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
+            let response = timeout(DNS_TIMEOUT, exchange).await.ok().flatten();
+            let mut entries = entries.lock().unwrap();
+            if let Some(entry) = entries.get_mut(&key)
+                && entry.stored == stored
+            {
+                if let Some(updated) = response.as_ref().and_then(Cached::new) {
+                    *entry = updated;
+                } else {
+                    entry.refreshing = false;
+                }
+            }
+        }));
     }
 }
 
@@ -581,15 +608,25 @@ struct Cached {
     response: Message,
     stored: Instant,
     lifetime: Duration,
+    refreshing: bool,
 }
 
 impl Cached {
-    fn response(&self) -> Option<Message> {
-        let elapsed = self.stored.elapsed();
-        if elapsed >= self.lifetime {
-            return None;
-        }
-        let elapsed = (self.lifetime.as_secs() - (self.lifetime - elapsed).as_secs()) as u32;
+    fn new(response: &Message) -> Option<Self> {
+        let ttl = response.all_sections().map(|record| record.ttl).min()?;
+        (!response.metadata.truncation && ttl > 0).then(|| Self {
+            response: response.clone(),
+            stored: Instant::now(),
+            lifetime: Duration::from_secs(u64::from(ttl)),
+            refreshing: false,
+        })
+    }
+
+    fn response(&self, elapsed: Duration) -> Message {
+        let remaining = self
+            .lifetime
+            .checked_sub(elapsed)
+            .filter(|ttl| !ttl.is_zero());
         let mut response = self.response.clone();
         for record in response
             .answers
@@ -597,9 +634,12 @@ impl Cached {
             .chain(&mut response.authorities)
             .chain(&mut response.additionals)
         {
-            record.ttl = record.ttl.saturating_sub(elapsed).max(1);
+            record.ttl = remaining.map_or(1, |ttl| {
+                let elapsed = (self.lifetime.as_secs() - ttl.as_secs()) as u32;
+                record.ttl.saturating_sub(elapsed).max(1)
+            });
         }
-        Some(response)
+        response
     }
 }
 
@@ -792,25 +832,22 @@ impl Resolver {
     }
 
     async fn forward_query(&self, request: &Message, lookup: Lookup) -> Option<Message> {
-        let upstreams = &self.config.dns.as_ref()?.upstreams;
         let resolver = self.weak.upgrade()?;
-        match (lookup, &self.direct_cache, &self.proxy_cache) {
-            (Lookup::Direct, Some(cache), _) => {
-                cache
-                    .query(request, upstreams.query_direct(request, &resolver))
-                    .await
-            }
-            (Lookup::Proxy, _, Some(cache)) => {
-                cache
-                    .query(request, upstreams.query_proxy(request, &resolver))
-                    .await
-            }
-            _ => {
-                self.cache
-                    .query(request, upstreams.query(request, &resolver))
-                    .await
-            }
-        }
+        let (cache, lookup) = match (lookup, &self.direct_cache, &self.proxy_cache) {
+            (Lookup::Direct, Some(cache), _) => (cache, Lookup::Direct),
+            (Lookup::Proxy, _, Some(cache)) => (cache, Lookup::Proxy),
+            _ => (&self.cache, Lookup::Default),
+        };
+        cache
+            .query(request, move |request| async move {
+                let upstreams = &resolver.config.dns.as_ref()?.upstreams;
+                match lookup {
+                    Lookup::Direct => upstreams.query_direct(&request, &resolver).await,
+                    Lookup::Proxy => upstreams.query_proxy(&request, &resolver).await,
+                    Lookup::Default => upstreams.query(&request, &resolver).await,
+                }
+            })
+            .await
     }
 
     async fn respond(

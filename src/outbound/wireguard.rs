@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -19,14 +19,14 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
 use tokio_smoltcp::{Net, TcpStream, UdpSocket};
 
 use crate::{
-    config::Config,
+    config::{Config, LogLevel},
     dns::Resolver,
     tunnel::{Target, check_dialer_cycle, statistics::make_id},
 };
@@ -72,6 +72,8 @@ pub(super) struct WireGuardOptions {
     #[serde(default)]
     persistent_keepalive: i64,
     #[serde(default)]
+    refresh_server_ip_interval: i64,
+    #[serde(default)]
     dialer_proxy: String,
     #[serde(default)]
     ip_stack: StackOptions,
@@ -93,6 +95,25 @@ struct Peer {
     allowed_ips: Vec<String>,
 }
 
+impl Peer {
+    async fn resolve(
+        &self,
+        config: &Config,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<SocketAddr> {
+        config
+            .lookup_proxy(
+                &self.endpoint.host,
+                self.endpoint.port,
+                resolver.map(Arc::as_ref),
+            )
+            .await?
+            .into_iter()
+            .find(|address| !config.listens_on(*address, true))
+            .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+    }
+}
+
 pub(crate) struct WireGuard {
     pub name: String,
     pub id: String,
@@ -105,6 +126,7 @@ pub(crate) struct WireGuard {
     peers: Vec<Peer>,
     mtu: i64,
     persistent_keepalive: i64,
+    refresh_server_ip_interval: i64,
     remote_dns: Option<Arc<dns::RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
 }
@@ -189,6 +211,7 @@ impl WireGuard {
             private_key,
             mtu: options.mtu,
             persistent_keepalive: options.persistent_keepalive,
+            refresh_server_ip_interval: options.refresh_server_ip_interval,
             remote_dns,
             session: Mutex::new(None),
         })
@@ -219,7 +242,7 @@ impl WireGuard {
             };
             match stack.net.tcp_connect(address).await {
                 Ok(stream) => {
-                    let endpoint = session.endpoints[index];
+                    let endpoint = *session.peers[index].endpoint.borrow();
                     return Ok((
                         Stream {
                             stream,
@@ -256,15 +279,70 @@ impl WireGuard {
         if !self.dialer_proxy.is_empty() {
             check_dialer_cycle(&self.name)?;
         }
-        let mut session = self.session.lock().await;
-        if let Some(session) = session
-            .as_ref()
-            .filter(|session| session.tasks.iter().all(|task| !task.is_finished()))
+        let session = {
+            let mut current = self.session.lock().await;
+            if let Some(session) = current
+                .as_ref()
+                .filter(|session| session.tasks.iter().all(|task| !task.is_finished()))
+            {
+                Arc::clone(session)
+            } else {
+                Arc::clone(current.insert(Arc::new(self.open(config, resolver).await?)))
+            }
+        };
+        if self.refresh_server_ip_interval != 0
+            && let Ok(mut refreshed) = session.refreshed.try_lock()
+            && refreshed.elapsed()
+                > Duration::from_secs(self.refresh_server_ip_interval.max(0) as u64)
         {
-            return Ok(Arc::clone(session));
+            match self.refresh(&session, config, resolver).await {
+                Ok(()) => *refreshed = Instant::now(),
+                Err(error) if config.log_level() >= LogLevel::Warning => {
+                    eprintln!(
+                        "oxidepath: WireGuard {:?} refresh endpoint: {error}",
+                        self.name
+                    );
+                }
+                Err(_) => {}
+            }
         }
-        let open = self.open(config, resolver).await?;
-        Ok(Arc::clone(session.insert(Arc::new(open))))
+        Ok(session)
+    }
+
+    async fn refresh(
+        &self,
+        session: &Session,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<()> {
+        let mut updates = Vec::new();
+        for (peer, current) in self.peers.iter().zip(&session.peers) {
+            let endpoint = peer.resolve(config, resolver).await?;
+            if *current.endpoint.borrow() != endpoint {
+                let transport =
+                    DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
+                updates.push((
+                    current,
+                    PeerUpdate {
+                        endpoint,
+                        transport,
+                    },
+                ));
+            }
+        }
+        for (peer, update) in updates {
+            let endpoint = update.endpoint;
+            peer.updates
+                .send(update)
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            peer.endpoint
+                .clone()
+                .wait_for(|current| *current == endpoint)
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(())
     }
 
     async fn open(
@@ -297,7 +375,6 @@ impl WireGuard {
             return Err(invalid("invalid WireGuard IPv6 MTU"));
         }
         let keepalive = u16::try_from(self.persistent_keepalive).map_err(invalid)?;
-        let mut endpoints = Vec::with_capacity(self.peers.len());
         let mut transports = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
@@ -310,17 +387,7 @@ impl WireGuard {
             for prefix in &peer.allowed_ips {
                 routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
             }
-            let mut addresses = config
-                .lookup_proxy(
-                    &peer.endpoint.host,
-                    peer.endpoint.port,
-                    resolver.map(Arc::as_ref),
-                )
-                .await?;
-            let endpoint = addresses
-                .drain(..)
-                .find(|address| !config.listens_on(*address, true))
-                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            let endpoint = peer.resolve(config, resolver).await?;
             let transport =
                 DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
             let tunnel = Tunn::new(
@@ -331,8 +398,7 @@ impl WireGuard {
                 index as u32,
                 None,
             );
-            endpoints.push(endpoint);
-            transports.push((transport, tunnel, peer.reserved));
+            transports.push((endpoint, transport, tunnel, peer.reserved));
         }
         routes.sort_by_key(|(prefix, _)| prefix.prefix_len());
         let routes = Arc::new(Routes(routes));
@@ -348,21 +414,25 @@ impl WireGuard {
             *incoming.for_ip_mut(local.addr()) = Some(input);
             *outgoing.for_ip_mut(local.addr()) = Some(output);
         }
-        let mut tasks = Vec::with_capacity(endpoints.len() + 1);
-        let mut senders = Vec::with_capacity(endpoints.len());
-        for (index, (transport, tunnel, reserved)) in transports.into_iter().enumerate() {
+        let mut tasks = Vec::with_capacity(self.peers.len() + 1);
+        let mut senders = Vec::with_capacity(self.peers.len());
+        let mut peers = Vec::with_capacity(self.peers.len());
+        for (index, (endpoint, transport, tunnel, reserved)) in transports.into_iter().enumerate() {
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             senders.push(sender);
+            let (updates, changes) = mpsc::channel(1);
+            let (bound, endpoint) = watch::channel(endpoint);
+            peers.push(PeerHandle { updates, endpoint });
             let peer = PeerSession {
                 transport,
                 tunnel,
                 reserved,
                 index,
-                endpoint: endpoints[index],
+                endpoint: bound,
                 incoming: incoming.clone(),
                 routes: Arc::clone(&routes),
             };
-            tasks.push(tokio::spawn(peer.run(packets)));
+            tasks.push(tokio::spawn(peer.run(packets, changes)));
         }
         tasks.push(tokio::spawn(forward(
             outgoing,
@@ -371,7 +441,8 @@ impl WireGuard {
         )));
         Ok(Session {
             stacks,
-            endpoints,
+            peers,
+            refreshed: Mutex::new(Instant::now()),
             routes,
             tasks,
         })
@@ -465,9 +536,20 @@ struct Stack {
 
 struct Session {
     stacks: Families<Stack>,
-    endpoints: Vec<SocketAddr>,
+    peers: Vec<PeerHandle>,
+    refreshed: Mutex<Instant>,
     routes: Arc<Routes>,
     tasks: Vec<JoinHandle<io::Result<()>>>,
+}
+
+struct PeerHandle {
+    updates: mpsc::Sender<PeerUpdate>,
+    endpoint: watch::Receiver<SocketAddr>,
+}
+
+struct PeerUpdate {
+    endpoint: SocketAddr,
+    transport: DatagramTransport,
 }
 
 impl Drop for Session {
@@ -524,13 +606,17 @@ struct PeerSession {
     tunnel: Tunn,
     reserved: [u8; 3],
     index: usize,
-    endpoint: SocketAddr,
+    endpoint: watch::Sender<SocketAddr>,
     incoming: Families<mpsc::Sender<Vec<u8>>>,
     routes: Arc<Routes>,
 }
 
 impl PeerSession {
-    async fn run(mut self, mut outgoing: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+    async fn run(
+        mut self,
+        mut outgoing: mpsc::Receiver<Vec<u8>>,
+        mut updates: mpsc::Receiver<PeerUpdate>,
+    ) -> io::Result<()> {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
         let mut timer = interval(Duration::from_millis(250));
@@ -538,6 +624,12 @@ impl PeerSession {
         loop {
             let mut flush = false;
             let result = tokio::select! {
+                update = updates.recv() => {
+                    let Some(update) = update else { return Ok(()); };
+                    self.transport = update.transport;
+                    self.endpoint.send_replace(update.endpoint);
+                    continue;
+                },
                 packet = outgoing.recv() => match packet {
                     Some(packet) => self.tunnel.encapsulate(&packet, &mut send_buffer),
                     None => return Ok(()),
@@ -550,7 +642,8 @@ impl PeerSession {
                         Err(error) => return Err(error),
                     };
                     receive_buffer[1..4].fill(0);
-                    let result = self.tunnel.decapsulate(Some(self.endpoint.ip()), &receive_buffer[..size], &mut send_buffer);
+                    let source = self.endpoint.borrow().ip();
+                    let result = self.tunnel.decapsulate(Some(source), &receive_buffer[..size], &mut send_buffer);
                     flush = matches!(result, TunnResult::WriteToNetwork(_));
                     result
                 },
