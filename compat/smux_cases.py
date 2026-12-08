@@ -1,16 +1,31 @@
 from contextlib import ExitStack, contextmanager
 import json
 import socket
+import socketserver
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from http_inbound_cases import forward_relay
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import PASSWORD, stream_origin, stream_probe, wait_for_stream
+from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
 from vless_xhttp_reuse_cases import ConnectionTap
+from vmess_cases import UUID
 
 
 TARGET = "sing-mux-target.invalid"
+
+
+class HalfCloseOrigin(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(TIMEOUT)
+        with self.request.makefile("rb") as data:
+            try:
+                self.request.sendall(data.read())
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -39,18 +54,32 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
         ("non-object", True),
     ):
         results[f"smux-config-{label}"] = check_config(binary, json.dumps({"proxies": [base | {"smux": options}]}))
-    with stream_origin() as origin, stream_origin() as ready:
+    results.update(exercise_wire(binary, reference, running_service, socks_address, "smux"))
+    results.update(exercise_wire(reference, binary, running_service, socks_address, "smux-inbound"))
+    results.update(exercise_smux_carriers(binary, reference, running_service, socks_address))
+    return results
+
+
+def exercise_wire(client, server, running_service, socks_address, prefix):
+    results = {}
+    base = {
+        "name": "Relay", "type": "ss", "server": LOOPBACK,
+        "cipher": "aes-128-gcm", "password": PASSWORD,
+    }
+    with stream_origin() as origin, stream_origin() as ready, stream_origin(handler=HalfCloseOrigin) as half:
         for label, protocol, mode in (
             ("default", "", {"max-connections": 1}),
             ("h2mux", "h2mux", {"max-connections": 1}),
             ("h2mux-parallel", "h2mux", {"max-streams": 1}),
             ("h2mux-padding", "h2mux", {"max-connections": 1, "padding": True}),
             ("h2mux-only-tcp", "h2mux", {"max-connections": 1, "only-tcp": True}),
+            ("smux", "smux", {"max-connections": 1}),
+            ("yamux", "yamux", {"max-connections": 1}),
         ):
             with forward_relay(ConnectionTap) as tap, udp_socket(timeout=3) as first, udp_socket("::1", timeout=3) as second:
                 upstream, proxy, controller = available_ports(3, udp=True)
                 tap.upstream = upstream
-                server = {
+                server_config = {
                     "listeners": [{
                         "name": "Upstream", "type": "shadowsocks", "listen": LOOPBACK, "port": upstream,
                         "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
@@ -65,8 +94,8 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
                     "secret": SECRET, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay", "MATCH,REJECT"],
                 }
                 with (
-                    running_service(reference, json.dumps(server), upstream),
-                    running_service(binary, json.dumps(config), proxy),
+                    running_service(server, json.dumps(server_config), upstream),
+                    running_service(client, json.dumps(config), proxy),
                     ExitStack() as flows,
                 ):
                     wait_for_controller(controller)
@@ -77,6 +106,10 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
                         flows.enter_context(held_stream(proxy, origin))
                     result["outer-connections"] = tap.requests.qsize()
                     result["third-stream"] = stream_probe(proxy, TARGET, origin, b"multiplex" * 512)
+                    try:
+                        result["half-close"] = stream_probe(proxy, TARGET, half, b"half-close", half_close=True)
+                    except (ConnectionError, TimeoutError):
+                        result["half-close"] = False
                     if view["udp"]:
                         with udp_socket(timeout=3) as sender:
                             addr4 = socks_address(*first.getsockname())
@@ -84,5 +117,52 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
                             peer = round_trip(sender, proxy, first, addr4, addr4)
                             result["udp-ipv6"] = round_trip(sender, proxy, second, addr6, addr6)[0] == "::1"
                             result["udp-empty"] = round_trip(sender, proxy, first, addr4, addr4, b"") == peer
-                    results[f"smux-{label}"] = result
+                    results[f"{prefix}-{label}"] = result
+    return results
+
+
+def exercise_smux_carriers(binary, reference, running_service, socks_address):
+    results = {}
+    password = "fixture-trojan-mux"
+    with TemporaryDirectory() as temporary, stream_origin() as origin, stream_origin() as ready:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "trojan-mux",
+            "subjectAltName=DNS:trojan-mux.test\nextendedKeyUsage=serverAuth\n",
+        )
+        for carrier, client_opts, listener_opts in (
+            ("vmess", {"uuid": UUID, "alterId": 0, "cipher": "aes-128-gcm"}, {"users": [{"uuid": UUID}]}),
+            ("vless", {"uuid": UUID}, {"users": [{"uuid": UUID}], "allow-insecure": True}),
+            ("trojan", {"password": password, "sni": "trojan-mux.test"}, {
+                "users": [{"password": password}], "certificate": certificate.read_text(), "private-key": key.read_text(),
+            }),
+        ):
+            for label, client, server in (("outbound", binary, reference), ("inbound", reference, binary)):
+                upstream, proxy = available_ports(2)
+                target = "mux-carrier.invalid"
+                listener = {
+                    "type": carrier, "name": "Upstream", "listen": LOOPBACK, "port": upstream,
+                } | listener_opts
+                node = {
+                    "name": "Relay", "type": carrier, "server": LOOPBACK, "port": upstream,
+                    "smux": {"enabled": True, "max-connections": 1},
+                } | client_opts
+                client_config = {
+                    "mixed-port": proxy, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
+                server_config = {
+                    "listeners": [listener], "hosts": {target: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                }
+                with (
+                    running_service(server, json.dumps(server_config), upstream),
+                    running_service(client, json.dumps(client_config), proxy, environment={"SSL_CERT_FILE": str(authority[0])}),
+                    udp_socket(timeout=3) as echo, udp_socket(timeout=3) as sender,
+                ):
+                    wait_for_stream(proxy, ready)
+                    tcp = stream_probe(proxy, target, origin, b"carrier" * 9)
+                    address = socks_address(*echo.getsockname())
+                    peer = round_trip(sender, proxy, echo, address, address)
+                    udp = round_trip(sender, proxy, echo, address, address, b"mux-carrier") == peer
+                    results[f"smux-{carrier}-{label}"] = {"tcp": tcp, "udp": udp}
     return results

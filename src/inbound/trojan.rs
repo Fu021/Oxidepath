@@ -207,7 +207,7 @@ impl Server {
 }
 
 async fn forward_transport(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     users: &HashMap<[u8; 56], String>,
     peer: &Peer,
     snapshot: &Snapshot,

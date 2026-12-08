@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) mod access;
 mod http;
+mod mux;
 pub(crate) mod named;
 pub(crate) mod shadowsocks;
 pub(crate) mod socks5_udp;
@@ -223,6 +224,17 @@ struct Peer {
 }
 
 impl Peer {
+    fn mux_padding(&self, target: &Target) -> Option<bool> {
+        if target.host == crate::outbound::mux::DESTINATION
+            && target.port == crate::outbound::mux::PORT
+            && let Listener::Named(listener) = &self.listener
+            && listener.server.is_some()
+        {
+            return Some(listener.mux_padding);
+        }
+        None
+    }
+
     async fn relay<Stream: RelayStream>(
         &self,
         mut client: BufReader<Stream>,
@@ -232,6 +244,9 @@ impl Peer {
         identity: (&'static str, &str),
         mut prefix: Vec<u8>,
     ) -> io::Result<()> {
+        if let Some(padding) = self.mux_padding(&target) {
+            return mux::serve(Box::new(client), padding, self, snapshot, manager, identity).await;
+        }
         let origin = self
             .sniff_and_open(
                 &mut client,
@@ -246,6 +261,21 @@ impl Peer {
     }
 
     async fn relay_framed(
+        &self,
+        client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        target: Target,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+        identity: (&'static str, &str),
+    ) -> io::Result<()> {
+        if let Some(padding) = self.mux_padding(&target) {
+            return mux::serve(Box::new(client), padding, self, snapshot, manager, identity).await;
+        }
+        self.forward_framed(client, target, snapshot, manager, identity)
+            .await
+    }
+
+    async fn forward_framed(
         &self,
         mut client: impl AsyncRead + AsyncWrite + Unpin + Send,
         target: Target,

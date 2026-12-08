@@ -24,7 +24,7 @@ fn random_length() -> u16 {
     rand::rng().random_range(256..768)
 }
 
-pub(super) struct Padding {
+pub(crate) struct Padding {
     stream: BoxedProxyStream,
     header: [u8; 4],
     header_read: usize,
@@ -37,7 +37,7 @@ pub(super) struct Padding {
 }
 
 impl Padding {
-    pub(super) fn new(stream: BoxedProxyStream) -> Self {
+    pub(crate) fn new(stream: BoxedProxyStream) -> Self {
         Self {
             stream,
             header: [0; 4],

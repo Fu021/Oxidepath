@@ -7,7 +7,7 @@ mod health;
 mod http;
 mod hysteria2;
 mod load_balance;
-mod mux;
+pub(crate) mod mux;
 mod provider;
 mod reality;
 mod scalar;
@@ -77,6 +77,7 @@ pub(crate) use trojan::{
 };
 pub(crate) use tuic::TuicAssociation;
 use tuic::{Tuic, TuicOptions};
+pub(crate) use v2ray_h2::Stream as H2Stream;
 use vless::{Vless, VlessOptions};
 pub(crate) use vless::{VlessAssociation, VlessStream};
 use vmess::{Vmess, VmessOptions};

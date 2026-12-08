@@ -149,7 +149,7 @@ impl Server {
 }
 
 async fn serve_request(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     server: &vmess::Server,
     peer: &Peer,
     snapshot: &Snapshot,

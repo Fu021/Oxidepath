@@ -153,7 +153,7 @@ impl Server {
 }
 
 async fn serve_request(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     early_data: Bytes,
     users: &HashMap<[u8; 16], String>,
     peer: &Peer,
@@ -169,14 +169,10 @@ async fn serve_request(
     relay_request(client, request, peer, snapshot, manager, user).await
 }
 
-async fn read_request(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+async fn read_request<Stream: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: Stream,
     users: &HashMap<[u8; 16], String>,
-) -> io::Result<(
-    BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
-    &String,
-    Request,
-)> {
+) -> io::Result<(BufReader<Stream>, &String, Request)> {
     let mut stream = BufReader::new(stream);
     let mut header = [0; 19];
     stream.read_exact(&mut header).await?;
@@ -214,7 +210,7 @@ async fn read_request(
 }
 
 async fn relay_request(
-    client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
+    client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
     request: Request,
     peer: &Peer,
     snapshot: &Snapshot,

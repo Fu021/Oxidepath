@@ -91,6 +91,7 @@ pub(crate) struct RawListener {
     ws_path: Option<String>,
     grpc_service_name: Option<String>,
     ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
+    mux_option: Option<super::mux::RawOptions>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -111,6 +112,7 @@ pub(crate) struct NamedListener {
     pub users: Option<Credentials>,
     pub(super) server: Option<Server>,
     pub(super) tls: Option<TlsAcceptor>,
+    pub(super) mux_padding: bool,
     pub proxy: String,
     pub rule: String,
     addresses: Vec<SocketAddr>,
@@ -347,6 +349,7 @@ impl NamedListener {
             users,
             server,
             tls,
+            mux_padding: raw.mux_option.is_some_and(|options| options.padding),
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: ports
@@ -392,6 +395,7 @@ impl NamedListener {
             users: None,
             server: None,
             tls: None,
+            mux_padding: false,
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: Vec::new(),

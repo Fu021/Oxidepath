@@ -68,12 +68,8 @@ impl Client {
             .map_err(io::Error::other)?
             .send_request(request, false)
             .map_err(io::Error::other)?;
-        Ok(Stream {
-            receive: Receive::Ready(response.await.map_err(io::Error::other)?.into_body()),
-            send,
-            pending: Bytes::new(),
-            send_closed: false,
-        })
+        let receive = response.await.map_err(io::Error::other)?.into_body();
+        Ok(Stream::from_streams(receive, send))
     }
 }
 
@@ -90,9 +86,17 @@ enum Receive {
 }
 
 impl Stream {
+    pub(crate) fn from_streams(receive: RecvStream, send: SendStream<Bytes>) -> Self {
+        Self::new(Receive::Ready(receive), send)
+    }
+
     pub(crate) fn connect(response: client::ResponseFuture, send: SendStream<Bytes>) -> Self {
+        Self::new(Receive::Waiting(response), send)
+    }
+
+    fn new(receive: Receive, send: SendStream<Bytes>) -> Self {
         Self {
-            receive: Receive::Waiting(response),
+            receive,
             send,
             pending: Bytes::new(),
             send_closed: false,

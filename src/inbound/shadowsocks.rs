@@ -231,7 +231,7 @@ impl Server {
     }
 }
 
-async fn dispatch_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
+async fn dispatch_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     client: BufReader<S>,
     target: Target,
     peer: &Peer,

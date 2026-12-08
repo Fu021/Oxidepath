@@ -1,4 +1,6 @@
-mod padding;
+pub(crate) mod padding;
+pub(crate) mod smux;
+mod yamux;
 
 use std::{
     io,
@@ -6,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
 };
@@ -29,7 +31,7 @@ use crate::{
 };
 
 pub(crate) const DESTINATION: &str = "sp.mux.sing-box.arpa";
-const PORT: u16 = 444;
+pub(crate) const PORT: u16 = 444;
 const UDP_WITH_ADDRESS: u16 = 3;
 
 #[derive(Default, Deserialize)]
@@ -68,13 +70,79 @@ pub(crate) struct Mux {
 }
 
 struct Session {
-    sender: h2::client::SendRequest<Bytes>,
+    transport: Transport,
     active: AtomicUsize,
-    reader: JoinHandle<()>,
+    failed: AtomicBool,
     remote: IpAddr,
 }
 
-impl Drop for Session {
+enum Transport {
+    H2(H2Client),
+    Smux(Box<Mutex<tokio_smux::Session>>),
+    Yamux(yamux::Client),
+}
+
+struct H2Client {
+    sender: h2::client::SendRequest<Bytes>,
+    reader: JoinHandle<()>,
+}
+
+impl Transport {
+    async fn open(&self) -> io::Result<BoxedProxyStream> {
+        match self {
+            Self::H2(client) => client.open().await,
+            Self::Smux(session) => {
+                let stream = session
+                    .lock()
+                    .await
+                    .open_stream()
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok(Box::new(smux::bridge(stream)))
+            }
+            Self::Yamux(session) => session.open().await,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H2(client) => client.reader.is_finished(),
+            Self::Smux(_) => false,
+            Self::Yamux(session) => session.is_closed(),
+        }
+    }
+}
+
+impl H2Client {
+    async fn open(&self) -> io::Result<BoxedProxyStream> {
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .uri("localhost")
+            .body(())
+            .map_err(io::Error::other)?;
+        let (response, send) = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(io::Error::other)?
+            .send_request(request, false)
+            .map_err(io::Error::other)?;
+        Ok(Box::new(v2ray_h2::Stream::connect(response, send)))
+    }
+}
+
+impl Protocol {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Smux => 0,
+            Self::Yamux => 1,
+            Self::H2 => 2,
+        }
+    }
+}
+
+impl Drop for H2Client {
     fn drop(&mut self) {
         self.reader.abort();
     }
@@ -178,21 +246,13 @@ impl Mux {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Stream> {
         let lease = self.offer(config, resolver).await?;
-        let request = Request::builder()
-            .method(Method::CONNECT)
-            .uri("localhost")
-            .body(())
-            .map_err(io::Error::other)?;
-        let (response, send) = lease
-            .0
-            .sender
-            .clone()
-            .ready()
-            .await
-            .map_err(io::Error::other)?
-            .send_request(request, false)
-            .map_err(io::Error::other)?;
-        let mut stream = v2ray_h2::Stream::connect(response, send);
+        let mut stream = match lease.0.transport.open().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                lease.0.failed.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
         let mut header = flags.to_be_bytes().to_vec();
         encode_socks_address(target, &mut header)?;
         stream.write_all(&header).await?;
@@ -209,7 +269,9 @@ impl Mux {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Lease> {
         let mut sessions = self.sessions.lock().await;
-        sessions.retain(|session| !session.reader.is_finished());
+        sessions.retain(|session| {
+            !session.failed.load(Ordering::Relaxed) && !session.transport.is_closed()
+        });
         let preferred = sessions
             .iter()
             .map(|session| (session.active.load(Ordering::Relaxed), session))
@@ -242,7 +304,7 @@ impl Mux {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Session> {
-        if !matches!(self.protocol, Protocol::H2) || self.options.brutal_opts.enabled {
+        if self.options.brutal_opts.enabled {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let target = Target {
@@ -262,28 +324,43 @@ impl Mux {
             stream = inner::track_tcp(config, selection, &target, remote, stream);
         }
         let stream: BoxedProxyStream = if self.options.padding {
-            Box::new(padding::client(stream, 2).await?)
+            Box::new(padding::client(stream, self.protocol.wire()).await?)
         } else {
-            stream.write_all(&[0, 2]).await?;
+            stream.write_all(&[0, self.protocol.wire()]).await?;
             stream
         };
-        let (sender, connection) = h2::client::handshake(stream)
-            .await
-            .map_err(io::Error::other)?;
-        let reader = tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let transport = match self.protocol {
+            Protocol::H2 => {
+                let (sender, connection) = h2::client::handshake(stream)
+                    .await
+                    .map_err(io::Error::other)?;
+                let reader = tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                Transport::H2(H2Client { sender, reader })
+            }
+            Protocol::Smux => {
+                let config = tokio_smux::SmuxConfig {
+                    keep_alive_disable: true,
+                    ..Default::default()
+                };
+                let session =
+                    tokio_smux::Session::client(stream, config).map_err(io::Error::other)?;
+                Transport::Smux(Box::new(Mutex::new(session)))
+            }
+            Protocol::Yamux => Transport::Yamux(yamux::Client::new(stream)),
+        };
         Ok(Session {
-            sender,
+            transport,
             active: AtomicUsize::new(0),
-            reader,
+            failed: AtomicBool::new(false),
             remote,
         })
     }
 }
 
 struct Stream {
-    stream: v2ray_h2::Stream,
+    stream: BoxedProxyStream,
     lease: Lease,
     response_pending: bool,
 }
