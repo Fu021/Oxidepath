@@ -1,8 +1,9 @@
+mod hop;
 mod obfs;
 
 use std::{
     collections::HashMap,
-    future::{Future, pending},
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
@@ -25,10 +26,11 @@ use tokio::{
 
 use crate::tunnel::{
     Target,
-    hysteria2::{PortHopping, brutal, hop},
+    hysteria2::brutal,
     quic,
     udp_fragments::{Fragment, Reassembly},
 };
+pub(crate) use hop::PortHopping;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_WINDOW: u32 = 15 * 1024 * 1024;
@@ -121,7 +123,6 @@ impl Dialer {
     pub(crate) async fn connect(
         &self,
         address: SocketAddr,
-        hopping: Option<PortHopping>,
         mut config: ClientConfig,
         server_name: &str,
         auth: &[u8],
@@ -165,11 +166,6 @@ impl Dialer {
                 TokioRuntime.wrap_udp_socket(socket)?
             }
         };
-        let hopping =
-            hopping.map(|hopping| Arc::new(hop::Socket::new(socket.clone(), address, hopping)));
-        if let Some(hopping) = &hopping {
-            socket = hopping.clone();
-        }
         if let Some(obfuscation) = &self.obfuscation {
             socket = obfuscation.wrap(socket);
         }
@@ -201,16 +197,7 @@ impl Dialer {
             let connection = connection.clone();
             let receivers = receivers.clone();
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = dispatch(&connection, &receivers) => {}
-                    _ = async {
-                        if let Some(hopping) = hopping {
-                            hopping.hop().await;
-                        } else {
-                            pending::<()>().await;
-                        }
-                    } => {}
-                }
+                dispatch(&connection, &receivers).await;
                 receivers.lock().unwrap().clear();
                 connection.close(0u32.into(), b"");
             })

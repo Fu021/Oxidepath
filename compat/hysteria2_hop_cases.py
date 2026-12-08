@@ -17,7 +17,7 @@ from udp_cases import round_trip, udp_socket
 
 
 @contextmanager
-def port_relay(host):
+def port_relay(host, *, preserve_client_port=True):
     with ExitStack() as resources:
         backend = resources.enter_context(udp_socket(host))
         aliases = [resources.enter_context(udp_socket(host)) for _ in range(20)]
@@ -29,6 +29,8 @@ def port_relay(host):
         first_peer = None
         route = None
         changed = Event()
+        source_changed = Event()
+        received = Event()
         stopped = Event()
 
         def forward():
@@ -44,15 +46,20 @@ def port_relay(host):
                         continue
                     if first_peer is None:
                         first_peer = endpoint, peer
+                    received.set()
                     route = endpoint, peer
-                    if route[0] is not first_peer[0] and route[1] == first_peer[1]:
+                    same_client = route[1] == first_peer[1]
+                    if not same_client:
+                        source_changed.set()
+                    if route[0] is not first_peer[0] and (same_client or not preserve_client_port):
                         changed.set()
                     backend.sendto(payload, upstream_address)
 
         worker = Thread(target=forward, daemon=True)
         worker.start()
         try:
-            yield upstream, ready, proxy, [alias.getsockname()[1] for alias in aliases], changed
+            ports = [alias.getsockname()[1] for alias in aliases]
+            yield upstream, ready, proxy, ports, changed, source_changed, received
         finally:
             stopped.set()
             worker.join()
@@ -90,7 +97,7 @@ def exercise_hysteria2_hop(binary, reference, running_service, check_config, soc
         )
         for mode, host in (("plain", LOOPBACK), ("salamander", LOOPBACK), ("gecko", "::1")):
             obfs = {"obfs": mode, "obfs-password": OBFS_PASSWORD} if mode != "plain" else {}
-            with port_relay(host) as (upstream, ready, proxy, ports, changed):
+            with port_relay(host) as (upstream, ready, proxy, ports, changed, _, _):
                 server = {
                     "mixed-port": ready,
                     "listeners": [{
@@ -129,14 +136,14 @@ def exercise_hysteria2_hop(binary, reference, running_service, check_config, soc
     return results
 
 
-def probe_hop(client, origin, changed, prefix):
+def probe_hop(client, origin, changed, prefix, *, wait=32):
     target = f"{LOOPBACK}:{origin}"
     with client.makefile("rb") as stream:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         status = stream.readline().split()[1:2]
         while stream.readline() not in (b"", b"\r\n"):
             pass
-        deadline = time.monotonic() + 32
+        deadline = time.monotonic() + wait
         payload = b"same TCP stream"
         stable = status == [b"200"]
         while stable:

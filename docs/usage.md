@@ -544,6 +544,8 @@ proxies:
 
 `up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
 
+普通 UDP 和 XPlus 可通过 `ports` 指定逗号分隔的端口和区间，例如 `8443,9000-9010`。客户端以 `hop-interval` 指定的秒数更换本地 UDP 端口并从列表中选取服务端端口，默认每十秒跳跃一次。WeChat 封装使用 `port`。
+
 ## 配置 WireGuard 出站
 
 ```yaml

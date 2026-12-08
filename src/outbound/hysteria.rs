@@ -15,14 +15,19 @@ use crate::{
     dns::Resolver,
     tunnel::{
         Target,
-        hysteria::{self, Association, Client, Dialer, Session},
-        hysteria2::PortHopping,
+        hysteria::{self, Association, Client, Dialer, PortHopping, Session},
         quic,
         statistics::make_id,
     },
 };
 
-use super::{HealthHistory, datagram::quic_socket, group::invalid, hysteria2::bandwidth, tls};
+use super::{
+    HealthHistory,
+    datagram::{quic_datagram, quic_socket},
+    group::invalid,
+    hysteria2::{bandwidth, range_argument},
+    tls,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -30,6 +35,7 @@ pub(crate) struct HysteriaOptions {
     name: String,
     server: String,
     port: u16,
+    #[serde(deserialize_with = "range_argument")]
     ports: String,
     hop_interval: i64,
     protocol: String,
@@ -69,7 +75,8 @@ pub(crate) struct Hysteria {
     server_name: String,
     auth: Vec<u8>,
     tls: Tls,
-    hopping: Option<PortHopping>,
+    ports: String,
+    hop_interval: i64,
     dialer: Dialer,
     client: Client,
 }
@@ -81,19 +88,8 @@ enum Tls {
 
 impl Hysteria {
     pub(crate) fn new(options: HysteriaOptions, directory: &Path) -> io::Result<Self> {
-        let hop_interval = if options.hop_interval == 0 {
-            10
-        } else {
-            options.hop_interval
-        };
-        let hopping = PortHopping::parse(&options.ports, &hop_interval.to_string())?;
-        if options.name.is_empty()
-            || options.server.is_empty()
-            || (options.port == 0 && hopping.is_none())
-        {
-            return Err(invalid(
-                "Hysteria nodes require a name, server and port or ports",
-            ));
+        if options.name.is_empty() || options.server.is_empty() {
+            return Err(invalid("Hysteria nodes require a name and server"));
         }
         if options.up == 0 || options.down == 0 {
             return Err(invalid(
@@ -114,6 +110,11 @@ impl Hysteria {
             "udp".to_owned()
         } else {
             options.protocol
+        };
+        let ports = if protocol == "udp" {
+            options.ports
+        } else {
+            String::new()
         };
         let server_name = if options.sni.is_empty() {
             options.server.clone()
@@ -155,7 +156,8 @@ impl Hysteria {
             server_name,
             auth,
             tls,
-            hopping,
+            ports,
+            hop_interval: options.hop_interval,
             dialer: Dialer::new(hysteria::Options {
                 obfs: options.obfs,
                 protocol,
@@ -212,32 +214,43 @@ impl Hysteria {
                     io::ErrorKind::AddrNotAvailable,
                     "no Hysteria server address",
                 );
-                for mut address in addresses {
-                    let hopping = if let Some(hopping) = &self.hopping {
-                        let Some(hopping) = hopping.allowed(|port| {
-                            !config.listens_on(SocketAddr::new(address.ip(), port), true)
-                        }) else {
-                            continue;
-                        };
-                        address.set_port(hopping.choose_port());
-                        Some(hopping)
-                    } else {
+                for address in addresses {
+                    let (address, relay) = if self.ports.is_empty() {
                         if config.listens_on(address, true) {
                             continue;
                         }
-                        None
+                        let relay =
+                            quic_socket(address, &self.dialer_proxy, config, resolver).await?;
+                        (address, relay)
+                    } else {
+                        let hopping =
+                            match PortHopping::parse(&self.ports, self.hop_interval, |port| {
+                                !config.listens_on(SocketAddr::new(address.ip(), port), true)
+                            }) {
+                                Ok(hopping) => hopping,
+                                Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            };
+                        let config = Arc::clone(config);
+                        let resolver = resolver.cloned();
+                        let dialer = self.dialer_proxy.clone();
+                        let (address, relay) = hopping
+                            .socket(address, move |remote| {
+                                let config = Arc::clone(&config);
+                                let resolver = resolver.clone();
+                                let dialer = dialer.clone();
+                                async move {
+                                    quic_datagram(remote, &dialer, &config, resolver.as_ref()).await
+                                }
+                            })
+                            .await?;
+                        (address, Some(relay))
                     };
-                    let relay = quic_socket(address, &self.dialer_proxy, config, resolver).await?;
                     match self
                         .dialer
-                        .connect(
-                            address,
-                            hopping,
-                            tls.clone(),
-                            &self.server_name,
-                            &self.auth,
-                            relay,
-                        )
+                        .connect(address, tls.clone(), &self.server_name, &self.auth, relay)
                         .await
                     {
                         Ok(session) => return Ok(session),

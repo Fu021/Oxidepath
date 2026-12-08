@@ -57,6 +57,19 @@ struct QuicDatagram {
     buffer: Vec<u8>,
 }
 
+pub(super) async fn quic_datagram(
+    address: SocketAddr,
+    dialer: &str,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<impl quic::Datagram + use<>> {
+    let transport = DatagramTransport::open(address, dialer, config, resolver).await?;
+    Ok(QuicDatagram {
+        transport,
+        buffer: vec![0; usize::from(u16::MAX)],
+    })
+}
+
 impl quic::Datagram for QuicDatagram {
     async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         self.transport.send(packet).await
@@ -77,10 +90,6 @@ pub(super) async fn quic_socket(
     if dialer.is_empty() {
         return Ok(None);
     }
-    let transport = DatagramTransport::open(address, dialer, config, resolver).await?;
-    let datagram = QuicDatagram {
-        transport,
-        buffer: vec![0; usize::from(u16::MAX)],
-    };
+    let datagram = quic_datagram(address, dialer, config, resolver).await?;
     Ok(Some(quic::relayed_socket(address, datagram)))
 }

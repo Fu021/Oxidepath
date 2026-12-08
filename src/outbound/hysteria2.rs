@@ -285,7 +285,9 @@ fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
     Ok(quinn::ClientConfig::new(Arc::new(tls)))
 }
 
-fn range_argument<'de, Input: Deserializer<'de>>(input: Input) -> Result<String, Input::Error> {
+pub(super) fn range_argument<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<String, Input::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Value {
