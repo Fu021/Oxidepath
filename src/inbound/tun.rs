@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use super::{
-    Listener, Peer, Protocol, RelayStream, relay,
+    Listener, Peer, Protocol, RelayStream,
     socks5_udp::{DatagramReply, Packet, run_session},
     transparent,
 };
@@ -544,12 +544,16 @@ async fn serve_tcp(
         tasks.spawn(async move {
             let _permit = permit;
             let inbound = peer(source);
-            if let Ok(origin) = inbound
-                .open(transparent::target(target), &snapshot, &manager, "Tun", "")
-                .await
-            {
-                let _ = relay(BufReader::new(stream), origin, &[]).await;
-            }
+            let _ = inbound
+                .relay(
+                    BufReader::new(stream),
+                    transparent::target(target),
+                    &snapshot,
+                    &manager,
+                    ("Tun", ""),
+                    Vec::new(),
+                )
+                .await;
         });
     }
     Err(io::ErrorKind::BrokenPipe.into())

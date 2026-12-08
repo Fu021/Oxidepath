@@ -1,13 +1,19 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import errno
 import json
+from pathlib import Path
 import socket
 import socketserver
 import ssl
+from tempfile import TemporaryDirectory
 from threading import Thread
 
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import stream_origin, wait_for_stream
+from tls_fixtures import certificate_authority, issue_certificate
+from vmess_cases import UUID
 
 
 SNIFF_HOST = "sniff-match.invalid"
@@ -30,8 +36,11 @@ class Origin(socketserver.BaseRequestHandler):
 
 @contextmanager
 def server_at(host, port, marker, payload_length):
-    with socketserver.ThreadingTCPServer((host, port), Origin) as server:
-        server.daemon_threads = True
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with Server((host, port), Origin) as server:
         server.address_marker = marker
         server.payload_length = payload_length
         thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -41,6 +50,22 @@ def server_at(host, port, marker, payload_length):
         finally:
             server.shutdown()
             thread.join()
+
+
+@contextmanager
+def origins(payload_length):
+    for _ in range(30):
+        with ExitStack() as stack:
+            port = stack.enter_context(server_at(LOOPBACK, 0, b"1", payload_length))
+            try:
+                stack.enter_context(server_at(IP_OVERRIDE, port, b"2", payload_length))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            yield port
+            return
+    raise RuntimeError("could not bind the same unused port on both loopback addresses")
 
 
 def tls_hello(hostname):
@@ -57,7 +82,7 @@ def tls_hello(hostname):
     raise AssertionError("expected a TLS ClientHello")
 
 
-def exchange(proxy, controller, host, port, request_bytes, fragmented=False):
+def exchange(proxy, controller, host, port, request_bytes, fragmented=False, *, inbound_name=None):
     target = f"{host}:{port}"
     with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as stream:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
@@ -71,12 +96,15 @@ def exchange(proxy, controller, host, port, request_bytes, fragmented=False):
             client.sendall(request_bytes)
         result = stream.read(1 + len(request_bytes))
         assert result[1:] == request_bytes, result[:20]
-        source_port = str(client.getsockname()[1])
+        field, value = (
+            ("sourcePort", str(client.getsockname()[1])) if inbound_name is None
+            else ("inboundName", inbound_name)
+        )
 
         def matching(view):
             return next((
                 entry for entry in view["connections"] or []
-                if entry["metadata"]["sourcePort"] == source_port
+                if entry["metadata"][field] == value
             ), None)
 
         observed = matching(wait_snapshot(controller, matching))
@@ -87,6 +115,14 @@ def exchange(proxy, controller, host, port, request_bytes, fragmented=False):
             "host": metadata["host"], "sniff-host": metadata.get("sniffHost"),
             "destination-ip": metadata["destinationIP"], "dns-mode": metadata["dnsMode"],
         }
+
+
+def http2_request(host):
+    host = host.encode("ascii")
+    settings = b"\0\0\0\x04\0\0\0\0\0"
+    hpack = b"\x82\x86\x84\x01" + bytes([len(host)]) + host
+    headers = len(hpack).to_bytes(3, "big") + b"\x01\x05\0\0\0\x01" + hpack
+    return b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + settings + headers
 
 
 def exercise_sniffer(binary, running_service, check_config):
@@ -116,6 +152,8 @@ def exercise_sniffer(binary, running_service, check_config):
         ("http-port-excluded", "HTTP", LOOPBACK, True, {"sniff": {"HTTP": {"ports": [1]}}}),
         ("http-default-port", "HTTP", LOOPBACK, True, {"sniff": {"HTTP": {}}}),
         ("http-patch", "HTTP", LOOPBACK, True, {}),
+        ("http2-authority", "HTTP", LOOPBACK, True, {}),
+        ("http2-rule-only", "HTTP", LOOPBACK, False, {}),
         ("http-skip-host", "HTTP", LOOPBACK, True, {"skip-domain": [SNIFF_HOST]}),
         ("http-skip-source", "HTTP", LOOPBACK, True, {"skip-src-address": [f"{LOOPBACK}/32"]}),
         ("http-skip-destination", "HTTP", LOOPBACK, True, {"skip-dst-address": [f"{LOOPBACK}/32"]}),
@@ -124,8 +162,8 @@ def exercise_sniffer(binary, running_service, check_config):
         ("tls", "TLS", LOOPBACK, True, {}),
         ("tls-rule-only", "TLS", LOOPBACK, False, {}),
     ):
-        payload = hello if kind == "TLS" else http
-        with server_at(LOOPBACK, 0, b"1", len(payload)) as origin, server_at(IP_OVERRIDE, origin, b"2", len(payload)):
+        payload = hello if kind == "TLS" else http2_request(f"{SNIFF_HOST}:81") if label.startswith("http2") else http
+        with origins(len(payload)) as origin:
             proxy, controller = available_ports(2, udp=True)
             if "sniffing" in filters:
                 settings = {"enable": True, "port-whitelist": [origin]}
@@ -142,7 +180,11 @@ def exercise_sniffer(binary, running_service, check_config):
             }
             with running_service(binary, json.dumps(config), proxy):
                 wait_for_controller(controller)
-                observed = exchange(proxy, controller, host, origin, payload, label == "http")
+                try:
+                    observed = exchange(proxy, controller, host, origin, payload, label == "http")
+                except Exception as error:
+                    error.add_note(f"sniffer case {label}")
+                    raise
                 observed["config-sniffing"] = request(controller, "/configs")["body"].get("sniffing")
                 results[f"sniffer-{label}"] = observed
                 if label == "http-patch":
@@ -154,4 +196,50 @@ def exercise_sniffer(binary, running_service, check_config):
                     results["sniffer-patch-restored"] = exchange(proxy, controller, host, origin, payload) | {
                         "config-sniffing": request(controller, "/configs")["body"].get("sniffing"),
                     }
+    return results
+
+
+def exercise_sniffer_named(binary, reference, running_service):
+    results = {}
+    http = f"GET / HTTP/1.1\r\nHost: {SNIFF_HOST}\r\n\r\n".encode()
+    password = "fixture-sniff-trojan"
+    with TemporaryDirectory() as temporary, stream_origin() as ready, origins(len(http)) as origin:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        cert, key = issue_certificate(
+            directory, authority, "named-sniffer",
+            "subjectAltName=DNS:inbound-sniffer.test\nextendedKeyUsage=serverAuth\n",
+        )
+        for label, node, listener in (
+            ("vmess", {"uuid": UUID, "alterId": 0, "cipher": "aes-128-gcm"}, {"users": [{"uuid": UUID}]}),
+            ("vless", {"uuid": UUID}, {"users": [{"uuid": UUID}], "allow-insecure": True}),
+            ("trojan", {"password": password, "sni": "inbound-sniffer.test"}, {
+                "users": [{"password": password}], "certificate": cert.read_text(), "private-key": key.read_text(),
+            }),
+            ("shadowsocks", {"type": "ss", "cipher": "aes-128-gcm", "password": password}, {
+                "cipher": "aes-128-gcm", "password": password,
+            }),
+        ):
+            upstream, controller, proxy = available_ports(3, udp=True)
+            server = {
+                "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "listeners": [{
+                    "name": "Sniff", "type": label, "listen": LOOPBACK, "port": upstream,
+                } | listener],
+                "hosts": {SNIFF_HOST: IP_OVERRIDE},
+                "rules": [f"DOMAIN,{SNIFF_HOST},DIRECT", "MATCH,DIRECT"],
+                "sniffer": {"enable": True, "sniff": {"HTTP": {"ports": [origin]}}},
+            }
+            client = {
+                "mixed-port": proxy,
+                "proxies": [{"name": "Relay", "type": label, "server": LOOPBACK, "port": upstream} | node],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+            }
+            with (
+                running_service(binary, json.dumps(server), upstream),
+                running_service(reference, json.dumps(client), proxy, environment={"SSL_CERT_FILE": str(authority[0])}),
+            ):
+                wait_for_controller(controller)
+                wait_for_stream(proxy, ready)
+                results[f"sniffer-named-{label}"] = exchange(proxy, controller, LOOPBACK, origin, http, inbound_name="Sniff")
     return results

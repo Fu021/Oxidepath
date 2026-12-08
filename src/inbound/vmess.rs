@@ -3,7 +3,7 @@ use std::{io, net::SocketAddr, path::Path, sync::Arc};
 use axum::body::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     net::TcpStream,
     sync::mpsc,
     time::timeout,
@@ -155,20 +155,11 @@ async fn serve_request(
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
-    let (user, request, mut client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
+    let (user, request, client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
     match request {
         Request::Connect(target) => {
-            let mut origin = peer
-                .open(target, snapshot, manager, INBOUND_TYPE, user)
-                .await?;
-            let mut cancelled = origin.guard.cancelled.clone();
-            tokio::select! {
-                result = copy_bidirectional(&mut client, &mut origin) => {
-                    result?;
-                }
-                _ = cancelled.changed() => {}
-            }
-            Ok(())
+            peer.relay_framed(client, target, snapshot, manager, (INBOUND_TYPE, user))
+                .await
         }
         Request::Datagram(target) => {
             relay_datagrams(client, target, peer, snapshot, manager, user).await

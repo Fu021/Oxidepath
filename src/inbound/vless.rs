@@ -9,7 +9,7 @@ use std::{
 
 use axum::body::Bytes;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf},
     net::TcpStream,
     time::timeout,
 };
@@ -214,7 +214,7 @@ async fn read_request(
 }
 
 async fn relay_request(
-    mut client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
+    client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send>,
     request: Request,
     peer: &Peer,
     snapshot: &Snapshot,
@@ -228,15 +228,8 @@ async fn relay_request(
                 .await;
         }
     };
-    let mut origin = peer.open(target, snapshot, manager, "Vless", user).await?;
-    let mut cancelled = origin.guard.cancelled.clone();
-    tokio::select! {
-        result = copy_bidirectional(&mut client, &mut origin) => {
-            result?;
-        }
-        _ = cancelled.changed() => {}
-    }
-    Ok(())
+    peer.relay_framed(client, target, snapshot, manager, ("Vless", user))
+        .await
 }
 
 fn validate_addons(mut input: &[u8]) -> io::Result<()> {

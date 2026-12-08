@@ -3,13 +3,16 @@ use std::{
     error::Error,
     io::{self, Cursor},
     net::IpAddr,
+    pin::Pin,
+    task::{Context, Poll},
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, ReadBuf, join, sink},
     time::{Instant, timeout_at},
 };
 use tokio_rustls::rustls::server::Acceptor;
@@ -28,6 +31,7 @@ use super::Target;
 
 const LIMIT: usize = 64 * 1024;
 const READ_WINDOW: Duration = Duration::from_secs(1);
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -401,6 +405,12 @@ fn valid_host(host: &str) -> bool {
 }
 
 fn http_host(prefix: &[u8]) -> Result<Option<String>, ()> {
+    if prefix.starts_with(HTTP2_PREFACE) {
+        return http2_host(prefix);
+    }
+    if HTTP2_PREFACE.starts_with(prefix) {
+        return Ok(None);
+    }
     const METHODS: &[&[u8]] = &[
         b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"TRACE",
     ];
@@ -467,6 +477,50 @@ fn authority_host(authority: &str) -> Option<String> {
     let authority = authority.parse::<axum::http::uri::Authority>().ok()?;
     let host = authority.host();
     valid_host(host.trim_end_matches('.')).then(|| host.to_owned())
+}
+
+struct ReadPrefix<'a>(&'a [u8]);
+
+impl AsyncRead for ReadPrefix<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.0.is_empty() && output.remaining() != 0 {
+            // The parser is polled once. Pending means it needs more bytes
+            // from the real connection. Its SETTINGS go only to the sink.
+            return Poll::Pending;
+        }
+        let count = output.remaining().min(self.0.len());
+        output.put_slice(&self.0[..count]);
+        self.0 = &self.0[count..];
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn http2_host(prefix: &[u8]) -> Result<Option<String>, ()> {
+    let parse = async {
+        let mut connection = h2::server::Builder::new()
+            .max_header_list_size(LIMIT as u32)
+            .handshake::<_, axum::body::Bytes>(join(ReadPrefix(prefix), sink()))
+            .await
+            .map_err(|_| ())?;
+        let (request, _) = connection.accept().await.ok_or(())?.map_err(|_| ())?;
+        let authority = request
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str());
+        let host = request
+            .headers()
+            .get("host")
+            .and_then(|value| value.to_str().ok());
+        authority
+            .and_then(authority_host)
+            .or_else(|| host.and_then(authority_host))
+            .ok_or(())
+    };
+    parse.now_or_never().transpose()
 }
 
 fn tls_host(prefix: &[u8]) -> Result<Option<String>, ()> {

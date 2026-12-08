@@ -27,8 +27,7 @@ use shadowsocks::{
 };
 use tokio::{
     io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, WriteHalf,
-        copy_bidirectional, split,
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, WriteHalf, split,
     },
     net::{TcpStream, UdpSocket},
     sync::mpsc,
@@ -233,7 +232,7 @@ impl Server {
 }
 
 async fn dispatch_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
-    mut client: BufReader<S>,
+    client: BufReader<S>,
     target: Target,
     peer: &Peer,
     snapshot: &Arc<Snapshot>,
@@ -246,17 +245,8 @@ async fn dispatch_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
     if target.host.eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa") {
         return relay_uot(client, true, peer, snapshot, manager, user).await;
     }
-    let mut origin = peer
-        .open(target, snapshot, manager, "ShadowSocks", &user)
-        .await?;
-    let mut cancelled = origin.guard.cancelled.clone();
-    tokio::select! {
-        result = copy_bidirectional(&mut client, &mut origin) => {
-            result?;
-        }
-        _ = cancelled.wait_for(|cancelled| *cancelled) => {}
-    }
-    Ok(())
+    peer.relay_framed(client, target, snapshot, manager, ("ShadowSocks", &user))
+        .await
 }
 
 struct Aead2022ServerStream<S> {

@@ -226,19 +226,67 @@ impl Peer {
     async fn relay<Stream: RelayStream>(
         &self,
         mut client: BufReader<Stream>,
+        target: Target,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+        identity: (&'static str, &str),
+        mut prefix: Vec<u8>,
+    ) -> io::Result<()> {
+        let origin = self
+            .sniff_and_open(
+                &mut client,
+                target,
+                snapshot,
+                manager,
+                identity,
+                &mut prefix,
+            )
+            .await?;
+        relay(client, origin, &prefix).await
+    }
+
+    async fn relay_framed(
+        &self,
+        mut client: impl AsyncRead + AsyncWrite + Unpin + Send,
+        target: Target,
+        snapshot: &Snapshot,
+        manager: &Arc<Manager>,
+        identity: (&'static str, &str),
+    ) -> io::Result<()> {
+        let mut prefix = Vec::new();
+        let mut origin = self
+            .sniff_and_open(
+                &mut client,
+                target,
+                snapshot,
+                manager,
+                identity,
+                &mut prefix,
+            )
+            .await?;
+        let mut cancelled = origin.guard.cancelled.clone();
+        tokio::select! {
+            result = async {
+                write_prefix(&mut origin, &prefix).await?;
+                copy_bidirectional(&mut client, &mut origin).await
+            } => { result?; }
+            _ = cancelled.changed() => {}
+        }
+        Ok(())
+    }
+
+    async fn sniff_and_open(
+        &self,
+        client: &mut (impl AsyncRead + Unpin),
         mut target: Target,
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
         (inbound_type, user): (&'static str, &str),
-        mut prefix: Vec<u8>,
-    ) -> io::Result<()> {
-        let sniff_host = self
-            .sniff(&mut client, &mut prefix, &mut target, snapshot)
-            .await;
-        let origin = self
-            .open_with_host(target, snapshot, manager, inbound_type, user, &sniff_host)
-            .await?;
-        relay(client, origin, &prefix).await
+        prefix: &mut Vec<u8>,
+    ) -> io::Result<Metered<TcpTunnel>> {
+        let sniff_host = self.sniff(client, prefix, &mut target, snapshot).await;
+        self.open_with_host(target, snapshot, manager, inbound_type, user, &sniff_host)
+            .await
     }
 
     async fn sniff(
@@ -387,13 +435,18 @@ async fn relay<Stream: RelayStream>(
     let mut cancelled = origin.guard.cancelled.clone();
     tokio::select! {
         result = async {
-            if !prefix.is_empty() {
-                origin.write_all(prefix).await?;
-                origin.flush().await?;
-            }
+            write_prefix(&mut origin, prefix).await?;
             Stream::transfer(client, origin).await
         } => result?,
         _ = cancelled.changed() => {}
+    }
+    Ok(())
+}
+
+async fn write_prefix(origin: &mut Metered<TcpTunnel>, prefix: &[u8]) -> io::Result<()> {
+    if !prefix.is_empty() {
+        origin.write_all(prefix).await?;
+        origin.flush().await?;
     }
     Ok(())
 }

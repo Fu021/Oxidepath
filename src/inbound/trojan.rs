@@ -2,9 +2,7 @@ use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc};
 
 use axum::body::Bytes;
 use tokio::{
-    io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional, split,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split},
     net::TcpStream,
     sync::mpsc,
     time::timeout,
@@ -19,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer, RelayStream, relay,
+    HANDSHAKE_TIMEOUT, Peer, RelayStream,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
     tls,
@@ -193,8 +191,16 @@ impl Server {
         let mut client = BufReader::new(stream);
         let (user, command, target) = read_request(&mut client, &self.users).await?;
         if command == 1 {
-            let origin = peer.open(target, snapshot, manager, "Trojan", user).await?;
-            return relay(client, origin, &[]).await;
+            return peer
+                .relay(
+                    client,
+                    target,
+                    snapshot,
+                    manager,
+                    ("Trojan", user),
+                    Vec::new(),
+                )
+                .await;
         }
         relay_udp(client, peer, snapshot, manager, user).await
     }
@@ -210,15 +216,9 @@ async fn forward_transport(
     let mut client = BufReader::new(stream);
     let (user, command, target) = read_request(&mut client, users).await?;
     if command == 1 {
-        let mut origin = peer.open(target, snapshot, manager, "Trojan", user).await?;
-        let mut cancelled = origin.guard.cancelled.clone();
-        tokio::select! {
-            result = copy_bidirectional(&mut client, &mut origin) => {
-                result?;
-            }
-            _ = cancelled.changed() => {}
-        }
-        return Ok(());
+        return peer
+            .relay_framed(client, target, snapshot, manager, ("Trojan", user))
+            .await;
     }
     relay_udp(client, peer, snapshot, manager, user).await
 }

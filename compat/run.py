@@ -127,7 +127,7 @@ from snell_dialer_cases import exercise_dialer_proxy_snell
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
 from snell_shadowtls_cases import exercise_snell_shadowtls
-from sniffer_cases import exercise_sniffer
+from sniffer_cases import exercise_sniffer, exercise_sniffer_named
 from system_hosts_cases import exercise_system_hosts
 from tunnel_cases import exercise_tunnels
 from udp_cases import exercise_udp
@@ -928,6 +928,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_xhttp_dialer(binary, reference, xhttp_h3_fixture, running_service, socks_address))
     results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_sniffer(binary, running_service, check_config))
+    results.update(exercise_sniffer_named(binary, reference, running_service))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
