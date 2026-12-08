@@ -451,6 +451,27 @@ rules:
 
 v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。各版本（含 v6）均可将 `obfs-opts.mode` 设为 `shadow-tls`，通过 `obfs-opts.version`（1–3，默认 2）、`obfs-opts.host`、`obfs-opts.password` 以及节点级 `client-fingerprint` 配置 ShadowTLS。
 
+## 配置 AnyTLS 入站
+
+```yaml
+listeners:
+  - name: anytls-server
+    type: anytls
+    listen: 127.0.0.1
+    port: 10443
+    users:
+      example: replace-with-a-password
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-NAME,anytls-server,DIRECT
+  - MATCH,REJECT
+```
+
+`users` 把用户名映射到客户端密码。用户名用于 `IN-USER` 与连接元数据，`IN-TYPE` 使用 `AnyTLS`。可按命名监听器的 TLS 配置使用 `client-auth-type` 与 `client-auth-cert` 验证客户端证书。在需要明文测试的环境中，可将 `allow-insecure` 设为 `true` 并省略证书。
+
+同一 AnyTLS 会话可承载多条 TCP 或 UDP 子流。UDP 支持 UoT v1 与 v2。可用 `padding-scheme` 指定多行填充方案，省略时使用内置方案。客户端校验和与服务端不同时，服务端会下发方案。
+
 ## 配置 AnyTLS 出站
 
 ```yaml

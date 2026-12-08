@@ -247,6 +247,7 @@ async fn handle(
                 Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vmess(server) => server.serve(stream, &peer, &snapshot, &manager).await,
+                Server::AnyTls(server) => server.serve(stream, &peer, &snapshot, &manager).await,
             };
         }
         if let Some(tls) = &listener.tls {

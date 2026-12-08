@@ -4,7 +4,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{HEADER_LEN, WASTE, append_frame};
 
-const DEFAULT: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
+pub(super) const DEFAULT: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 
 pub(super) struct Scheme {
     pub(super) checksum: String,
@@ -52,7 +52,7 @@ impl Scheme {
             .split('\n')
             .filter_map(|line| line.split_once('='))
             .collect();
-        let stop = entries.get("stop")?.parse().ok()?;
+        let stop = entries.get("stop")?.parse::<i64>().ok()? as u32;
         let sizes = entries
             .iter()
             .filter_map(|(index, sizes)| {

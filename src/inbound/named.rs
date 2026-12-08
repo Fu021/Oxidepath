@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    shadowsocks, tls, trojan,
+    anytls, shadowsocks, tls, trojan,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -27,6 +27,8 @@ enum Kind {
     Trojan,
     Vless,
     Vmess,
+    #[serde(rename = "anytls")]
+    AnyTls,
     Tunnel,
     Redir,
     Tproxy,
@@ -84,6 +86,7 @@ pub(crate) struct RawListener {
     password: Option<String>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
+    padding_scheme: Option<String>,
     certificate: Option<String>,
     private_key: Option<String>,
     client_auth_type: Option<String>,
@@ -105,6 +108,7 @@ pub(super) enum Server {
     Trojan(trojan::Server),
     Vless(vless::Server),
     Vmess(vmess::Server),
+    AnyTls(anytls::Server),
 }
 
 pub(crate) struct NamedListener {
@@ -158,6 +162,7 @@ impl NamedListener {
             Kind::Trojan => Protocol::Trojan,
             Kind::Vless => Protocol::Vless,
             Kind::Vmess => Protocol::Vmess,
+            Kind::AnyTls => Protocol::AnyTls,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -172,6 +177,9 @@ impl NamedListener {
             && protocol != Protocol::Shadowsocks
         {
             return Err("cipher, password and simple-obfs require a Shadowsocks listener".into());
+        }
+        if raw.padding_scheme.is_some() && protocol != Protocol::AnyTls {
+            return Err("padding-scheme requires an AnyTLS listener".into());
         }
         let tls_options = tls::Options {
             certificate: raw.certificate.as_deref().unwrap_or_default(),
@@ -208,6 +216,30 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::AnyTls {
+            if raw.ws_path.is_some() || raw.grpc_service_name.is_some() {
+                return Err(
+                    "ws-path and grpc-service-name are not supported on AnyTLS listeners".into(),
+                );
+            }
+            let users = match raw.users {
+                Some(Users::Map(users)) => users,
+                Some(Users::List(_)) => {
+                    return Err(
+                        "AnyTLS listener users must be a username-to-password mapping".into(),
+                    );
+                }
+                None => BTreeMap::new(),
+            };
+            let server = anytls::Server::new(
+                users,
+                raw.padding_scheme.as_deref(),
+                directory,
+                tls_options,
+                raw.allow_insecure.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::AnyTls(server)), None)
         } else if protocol == Protocol::Vless {
             let raw_users = match raw.users {
                 Some(Users::List(list)) => list,

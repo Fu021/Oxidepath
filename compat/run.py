@@ -19,6 +19,7 @@ from anytls_cases import exercise_anytls
 from anytls_dialer_cases import exercise_dialer_proxy_anytls
 from anytls_ech_cases import exercise_anytls_ech
 from anytls_fingerprint_cases import exercise_anytls_fingerprints
+from anytls_inbound_cases import exercise_anytls_inbound
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
@@ -979,6 +980,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_trojan_transport_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_ss(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
+    results.update(exercise_anytls_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_linux_daily(binary, reference, running_service, socks_address, socks_request))
     results.update(exercise_anytls_ech(
         binary, reference, running_service, check_config, socks_address,

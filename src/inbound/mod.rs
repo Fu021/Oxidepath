@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub(crate) mod access;
+mod anytls;
 mod http;
 mod mux;
 pub(crate) mod named;
@@ -36,6 +37,7 @@ mod trojan;
 #[cfg(target_os = "linux")]
 pub(crate) mod tun;
 pub(crate) mod tunnel;
+mod uot;
 mod vless;
 mod vless_udp;
 mod vmess;
@@ -59,6 +61,7 @@ pub enum Protocol {
     Trojan,
     Vless,
     Vmess,
+    AnyTls,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -82,6 +85,7 @@ impl Protocol {
             Self::Trojan => "DEFAULT-TROJAN",
             Self::Vless => "DEFAULT-VLESS",
             Self::Vmess => "DEFAULT-VMESS",
+            Self::AnyTls => "DEFAULT-ANYTLS",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]
