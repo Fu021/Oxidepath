@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -15,6 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    config::Config,
     egress,
     outbound::{
         AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association,
@@ -24,6 +25,7 @@ use crate::{
     runtime::{Runtime, Snapshot},
     tunnel::{
         Network, Route, Target, hysteria2, route_target,
+        sniffer::{Detected, UdpProbe},
         statistics::{Guard, Manager, Metadata},
     },
 };
@@ -440,6 +442,34 @@ async fn cancelled(guard: &mut Option<Guard>) {
     }
 }
 
+async fn sniff_initial(
+    mut probe: UdpProbe<'_>,
+    first: &Packet,
+    receiver: &mut mpsc::Receiver<Packet>,
+    pending: &mut VecDeque<Packet>,
+    config: &Config,
+) -> Option<Detected> {
+    if let Some(detected) = probe.sniff(&first.payload, config).ok()? {
+        return Some(detected);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut buffered = first.payload.len();
+    while pending.len() < QUEUE_SIZE && buffered < 4 * MAX_PACKET {
+        let packet = timeout_at(deadline, receiver.recv()).await.ok()??;
+        let outcome = if packet.target == first.target {
+            probe.sniff(&packet.payload, config)
+        } else {
+            Ok(None)
+        };
+        buffered += packet.payload.len();
+        pending.push_back(packet);
+        if let Some(detected) = outcome.ok()? {
+            return Some(detected);
+        }
+    }
+    None
+}
+
 pub(super) async fn run_session(
     mut receiver: mpsc::Receiver<Packet>,
     mut reply: impl DatagramReply,
@@ -476,6 +506,9 @@ pub(super) async fn run_session(
     let mut encoded = Vec::new();
     let mut expires = Instant::now() + IDLE_TIMEOUT;
     let mut guard: Option<Guard> = None;
+    let mut pending = VecDeque::new();
+    let mut sniffed = None;
+    let mut probed = false;
     loop {
         let (relay, control) = match &mut association {
             Some(association) => (Some(&association.datagrams), Some(&mut association.control)),
@@ -484,14 +517,30 @@ pub(super) async fn run_session(
         tokio::select! {
             _ = cancelled(&mut guard) => break,
             _ = association_closed(control) => break,
-            result = timeout_at(expires, receiver.recv()) => {
+            result = timeout_at(expires, async {
+                match pending.pop_front() {
+                    Some(packet) => Some(packet),
+                    None => receiver.recv().await,
+                }
+            }) => {
                 let Ok(Some(packet)) = result else { break };
+                if first && !probed {
+                    probed = true;
+                    if let Some(probe) = config.sniffer.probe_udp(&packet.target, inbound.source.ip(), config, resolver) {
+                        sniffed = sniff_initial(probe, &packet, &mut receiver, &mut pending, config).await;
+                    }
+                }
+                let sniff_host = sniffed.as_ref().map_or("", |detected| detected.host.as_str());
                 let original_ip = packet.target.host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
                 let cached = destinations.get(&packet.target.host);
                 let destination_key = cached.is_none().then(|| packet.target.host.clone());
                 let mut target = packet.target;
                 let mut route_info = None;
                 if first {
+                    if let Some(detected) = &sniffed && detected.override_destination {
+                        target.host.clone_from(&detected.host);
+                    }
+                    let source = crate::tunnel::RouteSource { sniff_host, ..source };
                     let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules, ..}))) = tokio::time::timeout(
                         Duration::from_secs(10),
                         route_target(target, source, config, resolver, Network::Udp),
@@ -746,7 +795,7 @@ pub(super) async fn run_session(
                         proxy: selection.policy.name().to_owned(), groups: selection.groups, provider: selection.provider,
                         network: "udp", inbound_type, dscp: inbound.dscp, inbound_name: inbound.listener.metadata_name(Network::Udp),
                         inbound_user: user.to_owned(), rematch_name, special_proxy: source.proxy.to_owned(), special_rules,
-                        host, sniff_host: String::new(), dns_mode, rule, source_asn, destination_asn, process,
+                        host, sniff_host: sniff_host.to_owned(), dns_mode, rule, source_asn, destination_asn, process,
                     }, config.settings().mode));
                 }
                 if let Some(guard) = &guard {

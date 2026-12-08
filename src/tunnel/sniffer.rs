@@ -1,3 +1,5 @@
+mod quic;
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -108,6 +110,28 @@ pub(crate) struct Sniffer {
 pub(crate) struct Detected {
     pub host: String,
     pub override_destination: bool,
+}
+
+pub(crate) struct UdpProbe<'a> {
+    initial: quic::Initial,
+    skip_domain: &'a Domains,
+    override_destination: bool,
+}
+
+impl UdpProbe<'_> {
+    pub fn sniff(&mut self, payload: &[u8], config: &Config) -> Result<Option<Detected>, ()> {
+        let Some(host) = self.initial.sniff(payload)? else {
+            return Ok(None);
+        };
+        let host = lower_simple(host.trim_end_matches('.'));
+        if !valid_host(&host) || self.skip_domain.matches(&host, config) {
+            return Err(());
+        }
+        Ok(Some(Detected {
+            host,
+            override_destination: self.override_destination,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +314,27 @@ fn rule_sets(
 }
 
 impl Sniffer {
+    pub fn probe_udp(
+        &self,
+        target: &Target,
+        source: IpAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> Option<UdpProbe<'_>> {
+        if !self.should_sniff(target, source, config, resolver) {
+            return None;
+        }
+        let probe = self
+            .probes
+            .iter()
+            .find(|probe| probe.protocol == Protocol::Quic && probe.supports(target.port))?;
+        Some(UdpProbe {
+            initial: quic::Initial::default(),
+            skip_domain: &self.skip_domain,
+            override_destination: probe.override_destination,
+        })
+    }
+
     pub async fn sniff_tcp(
         &self,
         stream: &mut (impl AsyncRead + Unpin),
@@ -299,11 +344,7 @@ impl Sniffer {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> Option<Detected> {
-        if !config.settings().sniffing
-            || !self.enabled
-            || self.skip_source.matches(source.to_canonical(), config)
-            || !self.should_probe(target, config, resolver)
-        {
+        if !self.should_sniff(target, source, config, resolver) {
             return None;
         }
         let http = self
@@ -344,6 +385,19 @@ impl Sniffer {
                 _ => return None,
             }
         }
+    }
+
+    fn should_sniff(
+        &self,
+        target: &Target,
+        source: IpAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> bool {
+        config.settings().sniffing
+            && self.enabled
+            && !self.skip_source.matches(source.to_canonical(), config)
+            && self.should_probe(target, config, resolver)
     }
 
     fn should_probe(&self, target: &Target, config: &Config, resolver: Option<&Resolver>) -> bool {

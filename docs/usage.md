@@ -108,7 +108,7 @@ Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obf
 
 ## 流量域名探测
 
-设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名、HTTP/2 的 `:authority` 或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。
+设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名、HTTP/2 的 `:authority` 或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。配置 QUIC 后，也可从 UDP Initial 数据报提取 SNI，回包保留原目标地址。
 
 ```yaml
 sniffer:
@@ -118,6 +118,8 @@ sniffer:
       ports: [80, 8080]
       override-destination: false
     TLS:
+      ports: [443]
+    QUIC:
       ports: [443]
   skip-domain: ['+.example.invalid']
 ```
