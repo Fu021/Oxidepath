@@ -224,6 +224,8 @@ impl Entry {
             Self::Snell(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
             Self::Vless(proxy) => &proxy.dialer_proxy,
+            Self::Hysteria2(proxy) => proxy.dialer_proxy(),
+            Self::Tuic(proxy) => &proxy.dialer_proxy,
             _ => "",
         }
     }

@@ -18,8 +18,8 @@ use std::{
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
-    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, RecvStream, Runtime, TokioRuntime,
-    TransportConfig, VarInt, congestion::BbrProfile,
+    AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, TokioRuntime, TransportConfig,
+    VarInt, congestion::BbrProfile,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -271,19 +271,25 @@ impl Dialer {
         }
     }
 
-    pub async fn connect(
+    pub async fn connect<Open>(
         &self,
         addresses: impl Iterator<Item = (SocketAddr, Option<PortHopping>)>,
         config: &quinn::ClientConfig,
         server_name: &str,
         password: &HeaderValue,
-    ) -> io::Result<Session> {
+        socket: impl Fn(SocketAddr) -> Open + Send + Sync,
+    ) -> io::Result<Session>
+    where
+        Open: Future<Output = io::Result<Option<Arc<dyn AsyncUdpSocket>>>> + Send,
+    {
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
         for (address, hopping) in addresses {
-            match self
-                .authenticate(config, address, server_name, password, hopping)
-                .await
-            {
+            let result = async {
+                let relay = socket(address).await?;
+                self.authenticate(config, address, server_name, password, hopping, relay)
+                    .await
+            };
+            match result.await {
                 Ok(session) => return Ok(session),
                 Err(error) => failure = error,
             }
@@ -298,6 +304,7 @@ impl Dialer {
         server_name: &str,
         password: &HeaderValue,
         hopping: Option<PortHopping>,
+        relay: Option<Arc<dyn AsyncUdpSocket>>,
     ) -> io::Result<Session> {
         let bandwidth = Arc::new(brutal::Bandwidth::new(
             self.congestion_window,
@@ -317,7 +324,7 @@ impl Dialer {
             .congestion_controller_factory(bandwidth.clone());
         config.transport_config(Arc::new(transport));
         let pacing = (self.upload != 0).then(|| Arc::clone(&bandwidth));
-        let (endpoint, hopping_socket) = self.endpoint(address, hopping, pacing)?;
+        let (endpoint, hopping_socket) = self.endpoint(address, hopping, pacing, relay)?;
         let (endpoint, connection) =
             quic::connect_endpoint(endpoint, &config, address, server_name).await?;
         let hop_loop = async move {
@@ -400,14 +407,25 @@ impl Dialer {
         address: SocketAddr,
         hopping: Option<PortHopping>,
         bandwidth: Option<Arc<brutal::Bandwidth>>,
+        relay: Option<Arc<dyn AsyncUdpSocket>>,
     ) -> io::Result<(Endpoint, Option<Arc<hop::Socket>>)> {
-        if hopping.is_none() && self.obfuscation.is_none() && bandwidth.is_none() {
+        if hopping.is_none() && self.obfuscation.is_none() && bandwidth.is_none() && relay.is_none()
+        {
             return Ok((quic::client_endpoint(address, None)?, None));
         }
-        let socket = quic::udp_socket(address, None)?;
-        socket.set_nonblocking(true)?;
-        let runtime = Arc::new(TokioRuntime);
-        let mut socket = runtime.wrap_udp_socket(socket)?;
+        let mut socket = if let Some(socket) = relay {
+            if hopping.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Hysteria2 port hopping through a dialer proxy",
+                ));
+            }
+            socket
+        } else {
+            let socket = quic::udp_socket(address, None)?;
+            socket.set_nonblocking(true)?;
+            TokioRuntime.wrap_udp_socket(socket)?
+        };
         let hopping = hopping
             .map(|hopping| Arc::new(hop::Socket::new(Arc::clone(&socket), address, hopping)));
         if let Some(hopping) = &hopping {
@@ -419,8 +437,7 @@ impl Dialer {
         if let Some(bandwidth) = bandwidth {
             socket = brutal::Socket::wrap(socket, bandwidth);
         }
-        let endpoint =
-            Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)?;
+        let endpoint = quic::relayed_endpoint(socket)?;
         Ok((endpoint, hopping))
     }
 }

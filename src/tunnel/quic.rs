@@ -1,4 +1,7 @@
+mod relay;
+
 use std::{
+    future::Future,
     io,
     net::{SocketAddr, UdpSocket},
     pin::Pin,
@@ -6,7 +9,9 @@ use std::{
     task::{Context, Poll},
 };
 
-use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, SendStream, TokioRuntime};
+use quinn::{
+    AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, SendStream, TokioRuntime,
+};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -19,6 +24,27 @@ pub(crate) async fn connect(
 ) -> io::Result<(Endpoint, Connection)> {
     let endpoint = client_endpoint(address, None)?;
     connect_endpoint(endpoint, config, address, server_name).await
+}
+
+pub(crate) trait Datagram: Send + 'static {
+    fn send(&mut self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn receive(&mut self) -> impl Future<Output = io::Result<Vec<u8>>> + Send;
+}
+
+pub(crate) fn relayed_socket(
+    address: SocketAddr,
+    datagram: impl Datagram,
+) -> Arc<dyn AsyncUdpSocket> {
+    Arc::new(relay::Socket::new(address, datagram))
+}
+
+pub(crate) fn relayed_endpoint(socket: Arc<dyn AsyncUdpSocket>) -> io::Result<Endpoint> {
+    Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(TokioRuntime),
+    )
 }
 
 pub(crate) fn client_endpoint(

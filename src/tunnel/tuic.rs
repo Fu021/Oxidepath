@@ -119,11 +119,15 @@ impl Client {
         }
     }
 
-    pub async fn session(
+    pub async fn session<Open>(
         &self,
         addresses: impl Future<Output = io::Result<impl Iterator<Item = SocketAddr>>>,
         server_name: &str,
-    ) -> io::Result<Arc<Session>> {
+        endpoint: impl Fn(SocketAddr) -> Open + Send + Sync,
+    ) -> io::Result<Arc<Session>>
+    where
+        Open: Future<Output = io::Result<Endpoint>> + Send,
+    {
         let mut current = self.session.lock().await;
         if let Some(session) = current.as_ref()
             && session.connection.close_reason().is_none()
@@ -132,7 +136,11 @@ impl Client {
         }
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
         for address in addresses.await? {
-            match self.authenticate(address, server_name).await {
+            let result = async {
+                let endpoint = endpoint(address).await?;
+                self.authenticate(endpoint, address, server_name).await
+            };
+            match result.await {
                 Ok(session) => return Ok(Arc::clone(current.insert(Arc::new(session)))),
                 Err(error) => failure = error,
             }
@@ -140,8 +148,14 @@ impl Client {
         Err(failure)
     }
 
-    async fn authenticate(&self, address: SocketAddr, server_name: &str) -> io::Result<Session> {
-        let (endpoint, connection) = quic::connect(&self.config, address, server_name).await?;
+    async fn authenticate(
+        &self,
+        endpoint: Endpoint,
+        address: SocketAddr,
+        server_name: &str,
+    ) -> io::Result<Session> {
+        let (endpoint, connection) =
+            quic::connect_endpoint(endpoint, &self.config, address, server_name).await?;
         let protocol = match &self.auth {
             Auth::V4(token) => {
                 let mut frame = [0; 34];

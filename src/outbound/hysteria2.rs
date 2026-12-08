@@ -11,7 +11,7 @@ use quinn::{congestion::BbrProfile, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, group::invalid, scalar::Scalar, tls};
+use super::{HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
@@ -69,6 +69,7 @@ pub(crate) struct Hysteria2Options {
     obfs_password: String,
     obfs_min_packet_size: i64,
     obfs_max_packet_size: i64,
+    dialer_proxy: String,
 }
 
 pub(crate) struct Hysteria2 {
@@ -86,6 +87,7 @@ struct Upstream {
     dialer: Dialer,
     tls: Tls,
     hopping: Option<PortHopping>,
+    dialer_proxy: String,
 }
 
 enum Tls {
@@ -172,6 +174,7 @@ impl Hysteria2 {
                 ),
                 tls,
                 hopping,
+                dialer_proxy: options.dialer_proxy,
             }),
             client: Client::new(options.handshake_timeout),
         })
@@ -179,6 +182,10 @@ impl Hysteria2 {
 
     pub fn server(&self) -> &Target {
         &self.upstream.server
+    }
+
+    pub fn dialer_proxy(&self) -> &str {
+        &self.upstream.dialer_proxy
     }
 
     pub async fn connect(
@@ -227,13 +234,13 @@ impl Upstream {
             .await?
             .collect();
         let tls = self.tls.config(&config, resolver.as_deref()).await?;
-        drop(config);
         self.dialer
             .connect(
                 addresses.into_iter(),
                 &tls,
                 &self.server_name,
                 &self.password,
+                |address| quic_socket(address, &self.dialer_proxy, &config, resolver.as_ref()),
             )
             .await
     }

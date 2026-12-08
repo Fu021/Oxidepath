@@ -9,12 +9,22 @@ use crate::{
         AnyTlsAssociation, Entry, ShadowsocksAssociation, Socks5Association, TrojanAssociation,
         TuicAssociation, VlessAssociation, VmessAssociation, encode_socks_address,
     },
-    tunnel::{Target, hysteria2, snell},
+    tunnel::{Target, hysteria2, quic, snell},
 };
 
 pub(in crate::dns::upstream) struct Datagram {
     address: SocketAddr,
     transport: Transport,
+}
+
+impl quic::Datagram for Datagram {
+    async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        Self::send(self, packet).await
+    }
+
+    async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        Self::receive(self).await
+    }
 }
 
 enum Transport {
@@ -95,9 +105,11 @@ impl Datagram {
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
-            Entry::Tuic(proxy) => {
-                Transport::Tuic(Box::new(proxy.associate(address, config, resolver).await?))
-            }
+            Entry::Tuic(proxy) => Transport::Tuic(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
+                    .await?,
+            )),
             Entry::Vless(proxy) => Transport::Vless(Box::new(
                 proxy
                     .associate(address, config, Some(dialer.resolver))

@@ -1,8 +1,9 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
+use quinn::AsyncUdpSocket;
 use tokio::net::UdpSocket;
 
-use crate::{config::Config, dns::Resolver, egress};
+use crate::{config::Config, dns::Resolver, egress, tunnel::quic};
 
 use super::socks5::{Socks5Association, chained_datagrams};
 
@@ -49,4 +50,37 @@ impl DatagramTransport {
             },
         }
     }
+}
+
+struct QuicDatagram {
+    transport: DatagramTransport,
+    buffer: Vec<u8>,
+}
+
+impl quic::Datagram for QuicDatagram {
+    async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.transport.send(packet).await
+    }
+
+    async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        let size = self.transport.recv(&mut self.buffer).await?;
+        Ok(self.buffer[..size].to_vec())
+    }
+}
+
+pub(super) async fn quic_socket(
+    address: SocketAddr,
+    dialer: &str,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<Option<Arc<dyn AsyncUdpSocket>>> {
+    if dialer.is_empty() {
+        return Ok(None);
+    }
+    let transport = DatagramTransport::open(address, dialer, config, resolver).await?;
+    let datagram = QuicDatagram {
+        transport,
+        buffer: vec![0; usize::from(u16::MAX)],
+    };
+    Ok(Some(quic::relayed_socket(address, datagram)))
 }

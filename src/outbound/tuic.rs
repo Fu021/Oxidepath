@@ -6,18 +6,18 @@ use std::{
     time::Duration,
 };
 
-use quinn::{TransportConfig, VarInt, congestion, crypto::rustls::QuicClientConfig};
+use quinn::{Endpoint, TransportConfig, VarInt, congestion, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, de::IgnoredAny};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, group::invalid, scalar::Scalar, tls};
+use super::{HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
         Target, quic,
         statistics::make_id,
-        tuic::{Association, Auth, Client, RelayMode},
+        tuic::{Association, Auth, Client, RelayMode, Session},
         uot,
         vless::parse_standard_uuid,
     },
@@ -58,6 +58,7 @@ pub(crate) struct TuicOptions {
     disable_mtu_discovery: bool,
     udp_over_stream: bool,
     udp_over_stream_version: i64,
+    dialer_proxy: String,
 }
 
 pub(crate) struct Tuic {
@@ -65,6 +66,7 @@ pub(crate) struct Tuic {
     pub id: String,
     pub health: HealthHistory,
     pub server: Target,
+    pub dialer_proxy: String,
     server_name: String,
     client: Client,
     uot: Option<uot::Version>,
@@ -188,6 +190,7 @@ impl Tuic {
                 port: options.port,
             },
             server_name,
+            dialer_proxy: options.dialer_proxy,
             uot: options.udp_over_stream.then_some(version),
             client: Client::new(
                 config,
@@ -202,13 +205,10 @@ impl Tuic {
     pub async fn connect(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(quic::Stream, IpAddr)> {
-        let session = self
-            .client
-            .session(self.addresses(config, resolver), &self.server_name)
-            .await?;
+        let session = self.session(config, resolver).await?;
         let remote = session.remote_ip();
         Ok((session.connect(target).await?, remote))
     }
@@ -216,8 +216,8 @@ impl Tuic {
     pub async fn associate(
         &self,
         address: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<TuicAssociation> {
         if let Some(version) = self.uot {
             let (stream, _) = self.connect(&version.target(), config, resolver).await?;
@@ -226,11 +226,34 @@ impl Tuic {
             )))
         } else {
             Ok(TuicAssociation::Native(
-                self.client
-                    .session(self.addresses(config, resolver), &self.server_name)
-                    .await?
-                    .associate()?,
+                self.session(config, resolver).await?.associate()?,
             ))
+        }
+    }
+
+    async fn session(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Arc<Session>> {
+        self.client
+            .session(
+                self.addresses(config, resolver.map(Arc::as_ref)),
+                &self.server_name,
+                |address| self.endpoint(address, config, resolver),
+            )
+            .await
+    }
+
+    async fn endpoint(
+        &self,
+        address: SocketAddr,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Endpoint> {
+        match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
+            Some(socket) => quic::relayed_endpoint(socket),
+            None => quic::client_endpoint(address, None),
         }
     }
 

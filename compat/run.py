@@ -108,6 +108,7 @@ from proxy_provider_cases import (
 )
 from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
+from quic_dialer_cases import exercise_quic_dialer
 from reject_drop_cases import exercise_reject_drop
 from reload_cases import exercise_reload
 from remote_provider_cases import (
@@ -920,6 +921,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
+    results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

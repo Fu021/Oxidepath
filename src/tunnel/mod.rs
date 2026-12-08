@@ -363,7 +363,7 @@ async fn dial_policy_endpoint(
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 Entry::Tuic(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 _ => None,

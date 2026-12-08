@@ -650,7 +650,7 @@ pub(super) async fn run_session(
                             Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
                                 proxy.associate(config, snapshot.resolver.as_ref())
                             }).await.map(QuicAssociation::Hysteria2),
-                            Entry::Tuic(proxy) => proxy.associate(address, config, resolver).await.map(QuicAssociation::Tuic),
+                            Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(QuicAssociation::Tuic),
                             _ => unreachable!(),
                         }
                     };
