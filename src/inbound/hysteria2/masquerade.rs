@@ -1,10 +1,8 @@
-use std::{
-    io,
-    path::{Component, Path, PathBuf},
-    time::Duration,
-};
+mod files;
 
-use futures_util::{TryStreamExt, stream};
+use std::{io, path::PathBuf, time::Duration};
+
+use futures_util::stream;
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
@@ -13,14 +11,10 @@ use hyper::{
     header::{self, HeaderMap, HeaderValue},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-    time::timeout,
-};
+use percent_encoding::percent_decode_str;
+use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
-use tokio_util::{either::Either, io::ReaderStream, task::AbortOnDropHandle};
+use tokio_util::{either::Either, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
@@ -71,7 +65,7 @@ impl Masquerade {
         let (response, _upstream) = match self {
             Self::NotFound => (not_found(head), None),
             Self::Files(root) => (
-                serve_file(root, &request)
+                files::serve_file(root, &request)
                     .await
                     .unwrap_or_else(|_| not_found(head)),
                 None,
@@ -146,233 +140,8 @@ fn not_found(head: bool) -> Response<Body> {
     text(StatusCode::NOT_FOUND, "404 page not found\n", head)
 }
 
-async fn serve_file(root: &Path, request: &Request<()>) -> io::Result<Response<Body>> {
-    let head = request.method() == Method::HEAD;
-    let url = request.uri();
-    let path = percent_decode_str(url.path())
-        .decode_utf8()
-        .map_err(io::Error::other)?;
-    if path.ends_with("/index.html") {
-        return redirect("./", url);
-    }
-    let root = fs::canonicalize(root).await?;
-    let mut file_path = root.clone();
-    for component in Path::new(path.trim_start_matches('/')).components() {
-        match component {
-            Component::Normal(name) => file_path.push(name),
-            Component::CurDir => {}
-            _ => return Ok(not_found(head)),
-        }
-    }
-    let mut file_path = rooted(&root, &file_path).await?;
-    if fs::metadata(&file_path).await?.is_dir() {
-        if !path.ends_with('/') {
-            let name = url.path().rsplit('/').next().unwrap_or_default();
-            return redirect(&format!("{name}/"), url);
-        }
-        file_path = match rooted(&root, &file_path.join("index.html")).await {
-            Ok(index) if fs::metadata(&index).await?.is_file() => index,
-            Ok(_) => return directory(&file_path, head).await,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return directory(&file_path, head).await;
-            }
-            Err(error) => return Err(error),
-        };
-    } else if path.ends_with('/') {
-        let name = url
-            .path()
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        return redirect(&format!("../{name}"), url);
-    }
-    let mut file = fs::File::open(&file_path).await?;
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        return Ok(not_found(head));
-    }
-    let len = metadata.len();
-    let range = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|range| range.to_str().ok());
-    let (mut response, offset, count) = match range {
-        Some(range) => {
-            let Some((start, end)) = byte_range(range, len) else {
-                let mut response = text(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "invalid range: failed to overlap\n",
-                    head,
-                );
-                response.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    header_value(format!("bytes */{len}"))?,
-                );
-                return Ok(response);
-            };
-            let mut response = empty(StatusCode::PARTIAL_CONTENT);
-            response.headers_mut().insert(
-                header::CONTENT_RANGE,
-                header_value(format!("bytes {start}-{end}/{len}"))?,
-            );
-            (response, start, end - start + 1)
-        }
-        None => (empty(StatusCode::OK), 0, len),
-    };
-    let content_type = file_type(&file_path, &mut file).await?;
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, header_value(count.to_string())?);
-    response
-        .headers_mut()
-        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if !head {
-        file.seek(SeekFrom::Start(offset)).await?;
-        let data = ReaderStream::new(file.take(count)).map_ok(Frame::data);
-        *response.body_mut() = StreamBody::new(data).boxed_unsync();
-    }
-    Ok(response)
-}
-
-const LINK_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b':')
-    .remove(b'@')
-    .remove(b'=')
-    .remove(b'$');
-
-async fn directory(path: &Path, head: bool) -> io::Result<Response<Body>> {
-    let mut response = empty(StatusCode::OK);
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    if head {
-        return Ok(response);
-    }
-    let mut entries = fs::read_dir(path).await?;
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        let mut name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().await?.is_dir() {
-            name.push('/');
-        }
-        names.push(name);
-    }
-    names.sort_unstable();
-    let mut body = String::from(
-        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
-    );
-    for name in names {
-        let link = percent_encode(name.trim_end_matches('/').as_bytes(), LINK_ESCAPE).to_string();
-        let slash = if name.ends_with('/') { "/" } else { "" };
-        body.push_str(&format!(
-            "<a href=\"{link}{slash}\">{}</a>\n",
-            html_escape(&name)
-        ));
-    }
-    body.push_str("</pre>\n");
-    *response.body_mut() = Full::new(Bytes::from(body))
-        .map_err(|error| match error {})
-        .boxed_unsync();
-    Ok(response)
-}
-
-fn html_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&#34;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-async fn rooted(root: &Path, path: &Path) -> io::Result<PathBuf> {
-    let path = fs::canonicalize(path).await?;
-    if !path.starts_with(root) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(path)
-}
-
-fn redirect(location: &str, uri: &Uri) -> io::Result<Response<Body>> {
-    let location = uri.query().map_or_else(
-        || location.to_owned(),
-        |query| format!("{location}?{query}"),
-    );
-    let mut response = empty(StatusCode::MOVED_PERMANENTLY);
-    response
-        .headers_mut()
-        .insert(header::LOCATION, header_value(location)?);
-    Ok(response)
-}
-
 fn header_value(value: String) -> io::Result<HeaderValue> {
     HeaderValue::from_str(&value).map_err(io::Error::other)
-}
-
-fn byte_range(range: &str, len: u64) -> Option<(u64, u64)> {
-    let (start, end) = range.strip_prefix("bytes=")?.trim().split_once('-')?;
-    let max = len.checked_sub(1)?;
-    if start.is_empty() {
-        let count = end.parse::<u64>().ok()?.min(len);
-        return (count != 0).then_some((len - count, max));
-    }
-    let start = start.parse::<u64>().ok()?;
-    let end = if end.is_empty() {
-        max
-    } else {
-        end.parse::<u64>().ok()?.min(max)
-    };
-    (start <= end).then_some((start, end))
-}
-
-async fn file_type(path: &Path, file: &mut fs::File) -> io::Result<&'static str> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
-    Ok(match extension.to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "txt" | "log" => "text/plain; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "ico" => "image/vnd.microsoft.icon",
-        "pdf" => "application/pdf",
-        _ => {
-            let mut prefix = [0; 512];
-            let len = file.read(&mut prefix).await?;
-            if prefix[..len]
-                .iter()
-                .any(|byte| matches!(*byte, 0..=8 | 11 | 14..=26 | 28..=31))
-            {
-                "application/octet-stream"
-            } else {
-                "text/plain; charset=utf-8"
-            }
-        }
-    })
 }
 
 pub(super) struct Reverse {

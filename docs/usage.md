@@ -581,7 +581,7 @@ rules:
 
 Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码。会话可并发转发 TCP 和 UDP。用户名可用于 `IN-USER` 和连接元数据，`IN-TYPE` 使用 `Hysteria2`。可设置 `client-auth-type` 和 `client-auth-cert` 验证客户端证书。使用混淆时，客户端和监听器分别配置相同的 `obfs`（`salamander` 或 `gecko`）与 `obfs-password`。
 
-可设置 `masquerade` 为 `file:///srv/hysteria2-site` 或 `https://origin.example.com/site`。普通 HTTP/3 请求和未通过认证的请求会交给文件站点或反向代理。认证后可以在同一条 QUIC 连接访问站点和打开代理流。反向代理使用入站请求的 `Host`，合并配置 URL 的路径和查询参数，并按现有路由选择上游出站。
+可设置 `masquerade` 为 `file:///srv/hysteria2-site` 或 `https://origin.example.com/site`。普通 HTTP/3 请求和未通过认证的请求会交给文件站点或反向代理。认证后可以在同一条 QUIC 连接访问站点和打开代理流。文件站点支持 HTTP 条件请求及一个或多个字节范围。反向代理使用入站请求的 `Host`，合并配置 URL 的路径和查询参数，并按现有路由选择上游出站。
 
 ## 配置 Hysteria2 出站
 

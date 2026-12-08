@@ -1,6 +1,10 @@
 from contextlib import ExitStack, contextmanager
+from email import policy
+from email.parser import BytesParser
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import ssl
 from pathlib import Path
 import subprocess
@@ -16,6 +20,9 @@ from tls_fixtures import certificate_authority, issue_certificate
 
 NAME = "hysteria2-site.test"
 AUTH = {"hysteria-auth": PASSWORD, "hysteria-cc-rx": "0"}
+MODIFIED = 1700000000
+EARLIER = formatdate(MODIFIED - 60, usegmt=True)
+CURRENT = formatdate(MODIFIED, usegmt=True)
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -72,6 +79,15 @@ def probe(fixture, port, authority, requests):
         }
         if headers.get("content-type") == "application/json":
             response["body"] = json.loads(response["body"])
+        elif headers.get("content-type", "").startswith("multipart/byteranges;"):
+            multipart = BytesParser(policy=policy.default).parsebytes(
+                f"Content-Type: {headers['content-type']}\r\n\r\n{response['body']}".encode("utf-8"),
+            )
+            response["headers"]["content-type"] = "multipart/byteranges"
+            response["body"] = [
+                {"range": part["Content-Range"], "type": part["Content-Type"], "body": part.get_content()}
+                for part in multipart.iter_parts()
+            ]
     return observed
 
 
@@ -95,6 +111,8 @@ def exercise_hysteria2_masquerade(binary, fixture, running_service):
         site.mkdir()
         (site / "index.html").write_text("<h1>Hysteria2 loopback</h1>\n", encoding="utf-8")
         (site / "hello.txt").write_text("abcdefghij", encoding="utf-8")
+        os.utime(site / "hello.txt", ns=(MODIFIED * 10**9, MODIFIED * 10**9 + 500000000))
+        (site / "empty.txt").touch()
         (site / "nested").mkdir()
         (site / "nested" / "index.html").write_text("<p>Nested</p>\n", encoding="utf-8")
         (site / "listing").mkdir()
@@ -113,6 +131,18 @@ def exercise_hysteria2_masquerade(binary, fixture, running_service):
                 "range": request("/hello.txt", headers={"range": "bytes=2-4"}),
                 "range-outside": request("/hello.txt", headers={"range": "bytes=12-14"}),
                 "range-suffix": request("/hello.txt", headers={"range": "bytes=-2"}),
+                "ranges-multipart": request("/hello.txt", headers={"range": "bytes=0-1,6-8"}),
+                "ranges-ignore-outside": request("/hello.txt", headers={"range": "bytes=8-9,12-14"}),
+                "ranges-overlap-exceeds-length": request("/hello.txt", headers={"range": "bytes=0-7,0-8"}),
+                "range-malformed": request("/hello.txt", headers={"range": "bytes=5-2"}),
+                "range-empty-content": request("/empty.txt", headers={"range": "bytes=0-"}),
+                "if-modified-unchanged": request("/hello.txt", headers={"if-modified-since": CURRENT}),
+                "if-modified-changed": request("/hello.txt", headers={"if-modified-since": EARLIER}),
+                "if-unmodified-failed": request("/hello.txt", headers={"if-unmodified-since": EARLIER}),
+                "if-none-match": request("/hello.txt", headers={"if-none-match": "*"}),
+                "if-match-failed": request("/hello.txt", headers={"if-match": '"fixture"'}),
+                "if-range-unchanged": request("/hello.txt", headers={"range": "bytes=2-4", "if-range": CURRENT}),
+                "if-range-changed": request("/hello.txt", headers={"range": "bytes=2-4", "if-range": EARLIER}),
                 "listing": request("/listing/"),
                 "post-file": request("/hello.txt", method="POST"),
                 "directory-redirect": request("/nested"),
