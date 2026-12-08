@@ -360,7 +360,7 @@ def exercise_vmess_inbound(binary, reference, running_service, check_config, soc
             ("legacy", {"uuid": LEGACY, "alterId": 4, "cipher": "aes-128-gcm"}),
         ):
             with recorder((LOOPBACK, listener_ports["plain"])) as relay:
-                proxy_port, = available_ports(1)
+                proxy_port, = available_ports(1, udp=True)
                 replay_client = {
                     "mixed-port": proxy_port,
                     "proxies": [node("Relay", "plain", options) | {"port": relay.server_address[1]}],
