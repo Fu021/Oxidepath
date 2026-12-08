@@ -2,7 +2,10 @@ use std::{io, path::Path};
 
 use aws_lc_rs::hmac;
 use serde::Deserialize;
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
 use tokio_util::either::Either;
 
@@ -10,8 +13,8 @@ use crate::tunnel::{shadowtls, shaped_tls};
 
 use super::{tls, tls_fingerprint};
 
-pub(crate) type Stream =
-    Either<TcpStream, Either<Box<shadowtls::V2Stream>, Box<shadowtls::v3::Stream>>>;
+pub(crate) type Stream<Io = TcpStream> =
+    Either<Io, Either<Box<shadowtls::V2Stream<Io>>, Box<shadowtls::v3::Stream<Io>>>>;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -162,7 +165,10 @@ impl Client {
         }
     }
 
-    pub(super) async fn connect(&self, socket: TcpStream) -> io::Result<Stream> {
+    pub(super) async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        socket: Io,
+    ) -> io::Result<Stream<Io>> {
         match self {
             Self::V1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();

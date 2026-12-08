@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import queue
@@ -285,11 +286,18 @@ class HealthRelay(socketserver.StreamRequestHandler):
                 if not readable:
                     return
                 for source in readable:
-                    data = source.recv(65536)
+                    try:
+                        data = source.recv(65536)
+                    except ConnectionResetError:
+                        return
                     destination = upstream if source is self.connection else self.connection
                     if not data:
                         active.remove(source)
-                        destination.shutdown(socket.SHUT_WR)
+                        try:
+                            destination.shutdown(socket.SHUT_WR)
+                        except OSError as error:
+                            if error.errno != errno.ENOTCONN:
+                                raise
                     else:
                         destination.sendall(data)
 

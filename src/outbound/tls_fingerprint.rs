@@ -612,10 +612,10 @@ impl ShadowV2Client {
         })
     }
 
-    pub(super) async fn connect(
+    pub(super) async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: shadowtls::V2Handshake,
-    ) -> io::Result<shadowtls::V2Stream> {
+        stream: shadowtls::V2Handshake<Io>,
+    ) -> io::Result<shadowtls::V2Stream<Io>> {
         let stream =
             shaped_tls::Stream::connect(stream, Arc::clone(&self.config), self.name.clone())
                 .await?;

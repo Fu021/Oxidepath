@@ -50,7 +50,7 @@ struct EarlyData {
     header: Option<HeaderName>,
 }
 
-pub(super) type Transport = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
+pub(super) type Transport<Io = Stream> = Either<BufReader<Io>, Websocket<BufReader<Io>>>;
 
 impl Client {
     /// `disguise` reproduces mihomo's plain VLESS behavior: without a `Host` header, each
@@ -193,7 +193,11 @@ impl Client {
         Ok((request, key, initial))
     }
 
-    pub async fn connect(&self, stream: Stream, initial: &[u8]) -> io::Result<Transport> {
+    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: Io,
+        initial: &[u8],
+    ) -> io::Result<Transport<Io>> {
         let mut stream = BufReader::new(stream);
         let (mut request, key, initial) = self.build_request(initial)?;
         if self.fast_open {
@@ -219,7 +223,10 @@ impl Client {
 
     /// Sends the HTTP Upgrade request without waiting for `101 Switching Protocols` so the caller
     /// can write early protocol data immediately; the response is verified on the first read.
-    pub async fn connect_fast_open(&self, stream: Stream) -> io::Result<FastOpenUpgrade> {
+    pub async fn connect_fast_open<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: Io,
+    ) -> io::Result<FastOpenUpgrade<Io>> {
         let mut stream = BufReader::new(stream);
         let (request, _, _) = self.build_request(&[])?;
         stream.write_all(&request).await?;
@@ -232,13 +239,13 @@ impl Client {
     }
 }
 
-pub(crate) struct FastOpenUpgrade {
-    stream: BufReader<Stream>,
+pub(crate) struct FastOpenUpgrade<Io = Stream> {
+    stream: BufReader<Io>,
     response_header: Vec<u8>,
     confirmed: bool,
 }
 
-impl AsyncRead for FastOpenUpgrade {
+impl<Io: AsyncRead + Unpin> AsyncRead for FastOpenUpgrade<Io> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -273,7 +280,7 @@ impl AsyncRead for FastOpenUpgrade {
     }
 }
 
-impl AsyncWrite for FastOpenUpgrade {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FastOpenUpgrade<Io> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

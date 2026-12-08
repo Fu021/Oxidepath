@@ -205,7 +205,11 @@ async fn dial_chain(
         stream = match proxy.as_ref() {
             Entry::Http(proxy) => proxy.connect_chained(stream, &target).await?,
             Entry::Socks5(proxy) => proxy.connect_chained(stream, &target).await?,
-            Entry::Shadowsocks(proxy) => Box::new(proxy.connect_chained(stream, &target).await?),
+            Entry::Shadowsocks(proxy) => Box::new(
+                proxy
+                    .connect_chained(stream, &target, config, resolver.map(Arc::as_ref))
+                    .await?,
+            ),
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
         if pending.peek().is_some() {

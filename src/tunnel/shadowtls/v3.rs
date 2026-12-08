@@ -40,7 +40,7 @@ const HELLO_RETRY_RANDOM: [u8; 32] = [
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
-pub(crate) type Stream = RecordStream<Records>;
+pub(crate) type Stream<Io = TcpStream> = RecordStream<Records, Io>;
 
 pub(crate) struct Client {
     config: Arc<ClientConfig>,
@@ -79,7 +79,10 @@ impl Client {
         })
     }
 
-    pub async fn connect(&self, mut socket: TcpStream) -> io::Result<Stream> {
+    pub async fn connect<Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut socket: Io,
+    ) -> io::Result<Stream<Io>> {
         let mut tls =
             ClientConnection::new(Arc::clone(&self.config), self.name.clone()).map_err(invalid)?;
         let mut handshake = None;

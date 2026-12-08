@@ -259,11 +259,14 @@ impl Shadowsocks {
         &self,
         stream: BoxedProxyStream,
         target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
     ) -> io::Result<ShadowsocksStream> {
         let stream = match &self.plugin {
             Plugin::None => stream,
             Plugin::Obfs(mode) => Box::new(obfs::Socket::new(stream, mode.clone())),
-            _ => return Err(io::ErrorKind::Unsupported.into()),
+            Plugin::ShadowTls(client) => Box::new(client.connect(stream).await?),
+            Plugin::V2ray(client) => client.connect_chained(stream, config, resolver).await?,
         };
         self.connect_transport(Either::Right(Box::new(Either::Right(stream))), target)
             .await
@@ -327,7 +330,8 @@ impl Shadowsocks {
             self.connect(socket, &target, config, resolver).await?
         } else {
             let stream = dial_via_proxy(&self.dialer_proxy, &self.server, config, resolver).await?;
-            self.connect_chained(stream, &target).await?
+            self.connect_chained(stream, &target, config, resolver.map(Arc::as_ref))
+                .await?
         };
         Ok(ShadowsocksAssociation::Uot(Box::new(
             uot::Association::new(stream, version, address),

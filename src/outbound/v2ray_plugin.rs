@@ -13,7 +13,7 @@ use tokio::{
 };
 use tokio_util::either::Either;
 
-use crate::{config::Config, dns::Resolver};
+use crate::{config::Config, dns::Resolver, tunnel::BoxedProxyStream};
 
 use super::{group::invalid, tls, websocket};
 
@@ -68,8 +68,8 @@ pub(super) struct Client {
     mux: bool,
 }
 
-type Underlying = Either<websocket::Transport, websocket::FastOpenUpgrade>;
-pub(super) type Stream = Either<Underlying, Box<MuxStream<Underlying>>>;
+type Underlying<Io> = Either<websocket::Transport<Io>, websocket::FastOpenUpgrade<Io>>;
+pub(super) type Stream<Io = tls::Stream> = Either<Underlying<Io>, Box<MuxStream<Underlying<Io>>>>;
 
 impl Client {
     pub fn new(options: Options, directory: &Path) -> io::Result<Self> {
@@ -134,6 +134,25 @@ impl Client {
             Some(client) => client.connect(socket, config, resolver).await?,
             None => Either::Left(socket),
         };
+        self.wrap(stream).await
+    }
+
+    pub async fn connect_chained(
+        &self,
+        socket: BoxedProxyStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<BoxedProxyStream> {
+        let stream = match &self.tls {
+            Some(client) => Either::Right(Box::new(
+                client.connect_stream(socket, config, resolver).await?,
+            )),
+            None => Either::Left(socket),
+        };
+        Ok(Box::new(self.wrap(stream).await?))
+    }
+
+    async fn wrap<Io: AsyncRead + AsyncWrite + Unpin>(&self, stream: Io) -> io::Result<Stream<Io>> {
         let transport = if self.websocket.is_fast_open() {
             Either::Right(self.websocket.connect_fast_open(stream).await?)
         } else {

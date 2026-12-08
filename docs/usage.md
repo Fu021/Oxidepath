@@ -104,7 +104,7 @@ rules:
 
 串联 UDP 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
 
-Shadowsocks 节点也可配置 `dialer-proxy`，目前覆盖无插件或使用 `obfs` 插件的 TCP 和 UDP over TCP。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
+Shadowsocks 节点也可配置 `dialer-proxy`，目前覆盖 TCP 和 UDP over TCP，可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
 ## 配置命名监听器
 

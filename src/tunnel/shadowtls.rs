@@ -24,14 +24,14 @@ const APPLICATION_DATA: u8 = 23;
 const MAX_PAYLOAD: usize = 16_384;
 const PROOF_LEN: usize = 8;
 
-pub(crate) struct V2Handshake {
-    framed: Framed<TcpStream, HandshakeRecords>,
+pub(crate) struct V2Handshake<Io = TcpStream> {
+    framed: Framed<Io, HandshakeRecords>,
     received: Bytes,
     transcript: hmac::Context,
 }
 
-impl V2Handshake {
-    pub fn new(socket: TcpStream, key: &hmac::Key) -> Self {
+impl<Io: AsyncRead + AsyncWrite + Unpin> V2Handshake<Io> {
+    pub fn new(socket: Io, key: &hmac::Key) -> Self {
         Self {
             framed: Framed::new(socket, HandshakeRecords),
             received: Bytes::new(),
@@ -39,21 +39,21 @@ impl V2Handshake {
         }
     }
 
-    pub fn into_stream(self, tls: ClientConnection) -> io::Result<V2Stream> {
+    pub fn into_stream(self, tls: ClientConnection) -> io::Result<V2Stream<Io>> {
         self.finish(
             (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3))
                 .then(|| OuterConnection::Standard(Box::new(tls))),
         )
     }
 
-    pub fn into_shaped_stream(self, tls: shaped::ClientConnection) -> io::Result<V2Stream> {
+    pub fn into_shaped_stream(self, tls: shaped::ClientConnection) -> io::Result<V2Stream<Io>> {
         self.finish(
             (tls.protocol_version() == Some(shaped::ProtocolVersion::TLSv1_3))
                 .then(|| OuterConnection::Shaped(Box::new(tls))),
         )
     }
 
-    fn finish(self, outer_tls: Option<OuterConnection>) -> io::Result<V2Stream> {
+    fn finish(self, outer_tls: Option<OuterConnection>) -> io::Result<V2Stream<Io>> {
         if !self.received.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -73,7 +73,7 @@ impl V2Handshake {
     }
 }
 
-impl AsyncRead for V2Handshake {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for V2Handshake<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -97,7 +97,7 @@ impl AsyncRead for V2Handshake {
     }
 }
 
-impl AsyncWrite for V2Handshake {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for V2Handshake<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -126,10 +126,10 @@ impl Decoder for HandshakeRecords {
     }
 }
 
-pub(crate) type V2Stream = RecordStream<Records>;
+pub(crate) type V2Stream<Io = TcpStream> = RecordStream<Records, Io>;
 
-pub(crate) struct RecordStream<Codec> {
-    framed: Framed<TcpStream, Codec>,
+pub(crate) struct RecordStream<Codec, Io = TcpStream> {
+    framed: Framed<Io, Codec>,
     received: Bytes,
 }
 
@@ -139,7 +139,7 @@ pub(crate) trait RecordCodec:
     fn max_payload(&self) -> usize;
 }
 
-impl<Codec: RecordCodec> AsyncRead for RecordStream<Codec> {
+impl<Codec: RecordCodec, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for RecordStream<Codec, Io> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -160,7 +160,9 @@ impl<Codec: RecordCodec> AsyncRead for RecordStream<Codec> {
     }
 }
 
-impl<Codec: RecordCodec> AsyncWrite for RecordStream<Codec> {
+impl<Codec: RecordCodec, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
+    for RecordStream<Codec, Io>
+{
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
