@@ -16,6 +16,7 @@ import threading
 import time
 
 from anytls_cases import exercise_anytls
+from anytls_dialer_cases import exercise_dialer_proxy_anytls
 from anytls_ech_cases import exercise_anytls_ech
 from anytls_fingerprint_cases import exercise_anytls_fingerprints
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
@@ -914,6 +915,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_trojan(binary, reference, running_service, socks_address))
+    results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

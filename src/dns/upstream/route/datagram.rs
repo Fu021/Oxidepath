@@ -44,9 +44,11 @@ impl Datagram {
         let config = &dialer.resolver.config;
         let resolver = Some(dialer.resolver.as_ref());
         let transport = match entry {
-            Entry::AnyTls(proxy) => {
-                Transport::AnyTls(Box::new(proxy.associate(address, config, resolver).await?))
-            }
+            Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
+                proxy
+                    .associate(address, config, Some(dialer.resolver))
+                    .await?,
+            )),
             Entry::Hysteria2(proxy) => Transport::Hysteria2(Box::new(
                 hysteria2::retry_handshake(|| proxy.associate(config, Some(dialer.resolver)))
                     .await?,

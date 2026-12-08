@@ -24,10 +24,7 @@ use rustls_shaped::{
     compress::{BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR},
     pki_types::ServerName,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     config::Config,
@@ -543,15 +540,6 @@ impl Client {
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
         Ok(Arc::new(config))
-    }
-
-    pub(super) async fn connect(
-        &self,
-        socket: TcpStream,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<shaped_tls::Stream> {
-        self.connect_stream(socket, config, resolver).await
     }
 
     pub(super) async fn connect_stream<Io>(

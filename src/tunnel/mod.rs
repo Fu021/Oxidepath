@@ -353,7 +353,8 @@ async fn dial_policy_endpoint(
             }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, resolver, true).await?;
+                    let (stream, remote) =
+                        proxy.connect(target, config, shared_resolver, true).await?;
                     Some((Either::Left(Box::new(stream)), remote))
                 }
                 Entry::Hysteria2(proxy) => {

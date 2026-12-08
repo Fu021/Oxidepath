@@ -215,6 +215,7 @@ impl Entry {
             Self::Socks5(proxy) => &proxy.dialer_proxy,
             Self::Shadowsocks(proxy) => &proxy.dialer_proxy,
             Self::Trojan(proxy) => &proxy.dialer_proxy,
+            Self::AnyTls(proxy) => &proxy.dialer_proxy,
             _ => "",
         }
     }

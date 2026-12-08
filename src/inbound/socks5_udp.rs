@@ -635,7 +635,7 @@ pub(super) async fn run_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::AnyTls(proxy) = entry.as_ref()
                 {
-                    let open = proxy.associate(address, config, resolver);
+                    let open = proxy.associate(address, config, snapshot.resolver.as_ref());
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };

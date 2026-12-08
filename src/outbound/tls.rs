@@ -316,12 +316,12 @@ impl EchClient {
         })
     }
 
-    pub async fn connect(
+    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: TcpStream,
+        stream: Io,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<Stream> {
+    ) -> io::Result<Stream<Io>> {
         Ok(Either::Right(Box::new(Either::Left(Either::Left(
             self.connect_stream(stream, config, resolver).await?,
         )))))
@@ -410,7 +410,10 @@ impl Client {
         })
     }
 
-    pub async fn connect(&self, stream: TcpStream) -> io::Result<Stream> {
+    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: Io,
+    ) -> io::Result<Stream<Io>> {
         Ok(Either::Right(Box::new(Either::Left(Either::Left(
             self.connect_stream(stream).await?,
         )))))

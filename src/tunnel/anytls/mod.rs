@@ -27,7 +27,7 @@ use tokio::{
 use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
-use super::{shadowtls, shaped_tls, statistics::Guard};
+use super::{BoxedProxyStream, shadowtls, shaped_tls, statistics::Guard};
 
 const WASTE: u8 = 0;
 const SYN: u8 = 1;
@@ -50,10 +50,15 @@ pub(crate) struct Client {
     metadata: String,
 }
 
-pub(crate) type Stream = Either<
-    crate::outbound::Stream,
-    Either<Box<shadowtls::V2Stream>, Either<Box<shadowtls::v3::Stream>, Box<shaped_tls::Stream>>>,
+pub(crate) type SecureStream<Io> = Either<
+    crate::outbound::Stream<Io>,
+    Either<
+        Box<shadowtls::V2Stream<Io>>,
+        Either<Box<shadowtls::v3::Stream<Io>>, Box<shaped_tls::Stream<Io>>>,
+    >,
 >;
+
+pub(crate) type Stream = Either<SecureStream<TcpStream>, BoxedProxyStream>;
 
 pub(crate) struct ClientStream {
     pipe: DuplexStream,

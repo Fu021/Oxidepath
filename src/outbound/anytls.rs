@@ -2,18 +2,22 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
 use serde::Deserialize;
-use tokio::{io::DuplexStream, net::TcpStream};
+use tokio::io::DuplexStream;
 use tokio_util::either::Either;
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, anytls, dial_endpoint, statistics::make_id, uot},
+    tunnel::{
+        BoxedProxyStream, ProxyIo, Target, anytls, check_dialer_cycle, dial_endpoint,
+        dial_via_proxy, statistics::make_id, uot,
+    },
 };
 
 use super::{encode_socks_address, shadowtls, tls, tls_fingerprint};
@@ -41,6 +45,7 @@ pub(crate) struct AnyTlsOptions {
     idle_session_timeout: i64,
     min_idle_session: i64,
     disable_reuse: bool,
+    dialer_proxy: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -63,6 +68,7 @@ pub(crate) struct AnyTls {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
+    pub dialer_proxy: String,
     password: [u8; 32],
     transport: Transport,
     session: anytls::Client,
@@ -99,6 +105,7 @@ impl AnyTls {
                 port: options.port,
             },
             udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
             password: digest(&SHA256, options.password.as_bytes())
                 .as_ref()
                 .try_into()
@@ -111,19 +118,28 @@ impl AnyTls {
     pub async fn connect(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
         direct_tcp: bool,
     ) -> io::Result<(anytls::ClientStream, IpAddr)> {
         let mut destination = Vec::with_capacity(32);
         encode_socks_address(target, &mut destination)?;
+        check_dialer_cycle(&self.id)?;
         let connect = async {
-            let socket = dial_endpoint(&self.server, config, resolver).await?;
-            let peer = socket.peer_addr()?.ip().to_canonical();
-            Ok((
-                self.transport.connect(socket, config, resolver).await?,
-                peer,
-            ))
+            let dns = resolver.map(Arc::as_ref);
+            if self.dialer_proxy.is_empty() {
+                let socket = dial_endpoint(&self.server, config, dns).await?;
+                let peer = socket.peer_addr()?.ip().to_canonical();
+                let stream = self.transport.connect(socket, config, dns).await?;
+                Ok((Either::Left(stream), peer))
+            } else {
+                let (socket, peer) =
+                    dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
+                        .await?;
+                let stream: BoxedProxyStream =
+                    Box::new(self.transport.connect(socket, config, dns).await?);
+                Ok((Either::Right(stream), peer))
+            }
         };
         self.session
             .open(destination, &self.password, connect, direct_tcp)
@@ -133,8 +149,8 @@ impl AnyTls {
     pub async fn associate(
         &self,
         address: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<AnyTlsAssociation> {
         let version = uot::Version::V2;
         let (stream, _) = self
@@ -208,19 +224,19 @@ impl Transport {
         }
     }
 
-    async fn connect(
+    async fn connect<Io: ProxyIo>(
         &self,
-        socket: TcpStream,
+        socket: Io,
         config: &Config,
         resolver: Option<&Resolver>,
-    ) -> io::Result<anytls::Stream> {
+    ) -> io::Result<anytls::SecureStream<Io>> {
         match self {
             Self::Tls(client) => Ok(Either::Left(client.connect(socket).await?)),
             Self::Ech(client) => Ok(Either::Left(
                 client.connect(socket, config, resolver).await?,
             )),
             Self::Fingerprint(client) => Ok(Either::Right(Either::Right(Either::Right(Box::new(
-                client.connect(socket, config, resolver).await?,
+                client.connect_stream(socket, config, resolver).await?,
             ))))),
             Self::ShadowTls(client) => match client.connect(socket).await? {
                 Either::Left(socket) => Ok(Either::Left(Either::Left(socket))),
