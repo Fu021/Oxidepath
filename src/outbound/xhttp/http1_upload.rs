@@ -11,15 +11,10 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
 };
-use tokio_util::either::Either;
 
-use crate::{
-    config::Config,
-    dns::Resolver,
-    tunnel::{Target, dial_endpoint},
-};
+use crate::tunnel::Target;
 
-use super::{RequestBody, discard, response_body, tls};
+use super::{Dialer, RequestBody, discard, response_body, tls};
 
 const MAX_IDLE_CONNECTIONS: usize = 2;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -40,8 +35,7 @@ pub(super) struct Upload {
     first: Option<Socket>,
     target: Target,
     tls: Option<Arc<tls::TransportClient>>,
-    config: Arc<Config>,
-    resolver: Option<Arc<Resolver>>,
+    dialer: Dialer,
 }
 
 impl Upload {
@@ -49,16 +43,14 @@ impl Upload {
         pool: Arc<Pool>,
         target: Target,
         tls: Option<Arc<tls::TransportClient>>,
-        config: Arc<Config>,
-        resolver: Option<Arc<Resolver>>,
+        dialer: Dialer,
     ) -> io::Result<(Self, IpAddr)> {
         let mut upload = Self {
             pool,
             first: None,
             target,
             tls,
-            config,
-            resolver,
+            dialer,
         };
         let socket = upload.socket().await?;
         let remote = socket.remote;
@@ -82,13 +74,10 @@ impl Upload {
                 }
             }
         }
-        let resolver = self.resolver.as_deref();
-        let stream = dial_endpoint(&self.target, &self.config, resolver).await?;
-        let remote = stream.peer_addr()?.ip().to_canonical();
-        let stream = match &self.tls {
-            Some(tls) => tls.connect(stream, &self.config, resolver).await?,
-            None => Either::Left(stream),
-        };
+        let (stream, remote) = self
+            .dialer
+            .stream(&self.target, self.tls.as_deref())
+            .await?;
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;

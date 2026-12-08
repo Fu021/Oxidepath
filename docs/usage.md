@@ -104,7 +104,7 @@ rules:
 
 串联 UDP 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
 
-Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
+Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
 ## 配置命名监听器
 

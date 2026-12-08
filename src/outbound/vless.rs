@@ -299,15 +299,28 @@ impl Vless {
         let Transport::Xhttp(client) = &self.transport else {
             return Err(invalid("missing XHTTP client"));
         };
+        let proxy = if self.dialer_proxy.is_empty() {
+            None
+        } else {
+            check_dialer_cycle(&self.id)?;
+            Some((self.id.as_str(), self.dialer_proxy.as_str()))
+        };
+        let dialer = xhttp::Dialer::new(config, resolver, proxy);
         let (mut stream, remote) = if client.is_pooled() {
             let (stream, remote) = client
-                .connect_pooled(&self.server, self.tls.as_ref(), config, resolver)
+                .connect_pooled(&self.server, self.tls.as_ref(), &dialer)
                 .await?;
             (Either::Right(stream), remote)
+        } else if client.is_http3() {
+            client.connect_http3(&dialer).await?
         } else {
-            client
-                .connect_http3(config, resolver.map(Arc::as_ref))
-                .await?
+            let (socket, remote) = dialer.stream(&self.server, self.tls.as_deref()).await?;
+            let upload = if client.requires_upload_socket() {
+                Some(dialer.stream(&self.server, self.tls.as_deref()).await?.0)
+            } else {
+                None
+            };
+            (client.connect(socket, upload, &dialer).await?, remote)
         };
         stream.write_all(&self.header(command, target)?).await?;
         Ok((
@@ -344,12 +357,11 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
+        if matches!(self.transport, Transport::Xhttp(_)) {
+            return self.open_xhttp(command, target, config, resolver).await;
+        }
         if !self.dialer_proxy.is_empty() {
             return self.open_chained(command, target, config, resolver).await;
-        }
-        if matches!(&self.transport, Transport::Xhttp(client) if client.is_http3() || client.is_pooled())
-        {
-            return self.open_xhttp(command, target, config, resolver).await;
         }
         let resolver = resolver.map(Arc::as_ref);
         let header = self.header(command, target)?;
@@ -382,26 +394,6 @@ impl Vless {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
-        if let Transport::Xhttp(client) = &self.transport {
-            let upload = if client.requires_upload_socket() {
-                let socket = dial_endpoint(&self.server, config, resolver).await?;
-                Some(match &self.tls {
-                    Some(tls) => tls.connect(socket, config, resolver).await?,
-                    None => Stream::Left(socket),
-                })
-            } else {
-                None
-            };
-            let mut stream = client.connect(stream, upload, config, resolver).await?;
-            stream.write_all(&header).await?;
-            return Ok((
-                Either::Left(UnpaddedStream {
-                    stream: Either::Right(Either::Left(Box::new(stream))),
-                    response: ResponseHeader::default(),
-                }),
-                remote,
-            ));
-        }
         Ok((
             Either::Left(UnpaddedStream {
                 stream: Either::Left(self.open_transport(stream, &header).await?),
@@ -418,12 +410,6 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
-        if matches!(self.transport, Transport::Xhttp(_)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "VLESS XHTTP dialer-proxy transport is unsupported",
-            ));
-        }
         check_dialer_cycle(&self.id)?;
         let header = self.header(command, target)?;
         let dns = resolver.map(Arc::as_ref);

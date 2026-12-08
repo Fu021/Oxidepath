@@ -22,15 +22,11 @@ use tokio::{
 };
 use tokio_rustls::rustls::{ClientConfig, version::TLS13};
 
-use crate::{
-    config::Config,
-    dns::Resolver,
-    tunnel::{Target, quic},
-};
+use crate::tunnel::Target;
 
 use super::{
-    BUFFER_SIZE, Client, Mode, RequestBody, RequestKind, Requests, http1_upload, invalid, reuse,
-    tls,
+    BUFFER_SIZE, Client, Dialer, Mode, RequestBody, RequestKind, Requests, http1_upload, invalid,
+    reuse, tls,
 };
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -76,24 +72,33 @@ impl H3Endpoint {
 
     pub(super) async fn connect(
         &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        dialer: &Dialer,
         keep_alive: i64,
     ) -> io::Result<(Arc<Session>, IpAddr)> {
         let tls = match &self.tls {
             Tls::Disabled => return Err(invalid("XHTTP HTTP/3 requires TLS without Reality")),
             Tls::Standard(tls) => quic_config(tls.as_ref().clone(), keep_alive)?,
-            Tls::Ech(client) => quic_config(client.config(config, resolver).await?, keep_alive)?,
+            Tls::Ech(client) => quic_config(
+                client
+                    .config(&dialer.config, dialer.resolver.as_deref())
+                    .await?,
+                keep_alive,
+            )?,
         };
-        let addresses = config
-            .lookup_proxy(&self.target.host, self.target.port, resolver)
+        let addresses = dialer
+            .config
+            .lookup_proxy(
+                &self.target.host,
+                self.target.port,
+                dialer.resolver.as_deref(),
+            )
             .await?;
         let mut error = None;
         for address in addresses
             .into_iter()
-            .filter(|address| !config.listens_on(*address, true))
+            .filter(|address| !dialer.config.listens_on(*address, true))
         {
-            match quic::connect(&tls, address, &self.servername).await {
+            match dialer.quic(address, &tls, &self.servername).await {
                 Ok((endpoint, connection)) => {
                     let (mut driver, sender) =
                         h3::client::new(h3_quinn::Connection::new(connection))

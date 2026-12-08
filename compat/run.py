@@ -152,6 +152,7 @@ from vless_xhttp_reuse_cases import exercise_xhttp_reuse
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 from websocket_header_cases import exercise_websocket_headers
+from xhttp_dialer_cases import exercise_xhttp_dialer
 
 
 ROOT = Path(__file__).resolve().parent
@@ -923,6 +924,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_vision_dialer(binary, reference, running_service, socks_address))
+    results.update(exercise_xhttp_dialer(binary, reference, xhttp_h3_fixture, running_service, socks_address))
     results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,

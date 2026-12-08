@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     io,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
     pin::Pin,
     sync::Arc,
@@ -36,10 +36,10 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{Target, dial_endpoint},
+    tunnel::{BoxedProxyStream, Target, dial_endpoint, dial_via_proxy, quic},
 };
 
-use super::{reality, tls, v2ray_http::escape_path};
+use super::{datagram::quic_socket, reality, tls, v2ray_http::escape_path};
 use h3::H3Endpoint;
 use layout::{Fields, Layout, LayoutOptions};
 
@@ -151,30 +151,85 @@ struct Download {
     pool: Option<Arc<reuse::Pool>>,
 }
 
-impl Download {
-    async fn connect(
+#[derive(Clone)]
+pub(super) struct Dialer {
+    config: Arc<Config>,
+    resolver: Option<Arc<Resolver>>,
+    proxy: Option<(Arc<str>, Arc<str>)>,
+}
+
+impl Dialer {
+    pub fn new(
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        proxy: Option<(&str, &str)>,
+    ) -> Self {
+        Self {
+            config: Arc::clone(config),
+            resolver: resolver.cloned(),
+            proxy: proxy.map(|(owner, name)| (Arc::from(owner), Arc::from(name))),
+        }
+    }
+
+    pub async fn stream(
         &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<(h3::Link, Option<reuse::Lease>)> {
+        target: &Target,
+        tls: Option<&tls::TransportClient>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        let (socket, remote): (BoxedProxyStream, IpAddr) = match &self.proxy {
+            Some((owner, name)) => {
+                dial_via_proxy(owner, name, target, &self.config, self.resolver.as_ref()).await?
+            }
+            None => {
+                let socket = dial_endpoint(target, &self.config, self.resolver.as_deref()).await?;
+                let remote = socket.peer_addr()?.ip().to_canonical();
+                (Box::new(socket), remote)
+            }
+        };
+        let socket = match tls {
+            Some(tls) => {
+                let socket = tls
+                    .connect(socket, &self.config, self.resolver.as_deref())
+                    .await?;
+                Box::new(socket) as BoxedProxyStream
+            }
+            None => socket,
+        };
+        Ok((socket, remote))
+    }
+
+    async fn quic(
+        &self,
+        address: SocketAddr,
+        tls: &quinn::ClientConfig,
+        name: &str,
+    ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
+        let Some((_, proxy)) = &self.proxy else {
+            return quic::connect(tls, address, name).await;
+        };
+        let socket = quic_socket(address, proxy, &self.config, self.resolver.as_ref()).await?;
+        let endpoint = match socket {
+            Some(socket) => quic::relayed_endpoint(socket)?,
+            None => quic::client_endpoint(address, None)?,
+        };
+        quic::connect_endpoint(endpoint, tls, address, name).await
+    }
+}
+
+impl Download {
+    async fn connect(&self, dialer: &Dialer) -> io::Result<(h3::Link, Option<reuse::Lease>)> {
         if let Some(pool) = &self.pool
             && !self.requests.http1
         {
-            let lease = pool
-                .acquire(|| self.pooled_connect(config, resolver))
-                .await?;
+            let lease = pool.acquire(|| self.pooled_connect(dialer)).await?;
             let (connection, _) = lease.connection()?;
             return Ok((connection, Some(lease)));
         }
-        Ok((self.connect_direct(config, resolver).await?.0, None))
+        Ok((self.connect_direct(dialer).await?.0, None))
     }
 
-    async fn pooled_connect(
-        &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<reuse::Link> {
-        let (connection, remote) = self.connect_direct(config, resolver).await?;
+    async fn pooled_connect(&self, dialer: &Dialer) -> io::Result<reuse::Link> {
+        let (connection, remote) = self.connect_direct(dialer).await?;
         match connection {
             h3::Link::Tcp(connection) => reuse::Link::h2(connection, remote),
             h3::Link::Quic(session) => Ok(reuse::Link::H3(session, remote)),
@@ -182,25 +237,15 @@ impl Download {
         }
     }
 
-    async fn connect_direct(
-        &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<(h3::Link, std::net::IpAddr)> {
+    async fn connect_direct(&self, dialer: &Dialer) -> io::Result<(h3::Link, IpAddr)> {
+        let keep_alive = self.pool.as_ref().map_or(0, |pool| pool.keep_alive());
         match &self.endpoint.transport {
             DownloadTransport::Quic(endpoint) => {
-                let keep_alive = self.pool.as_ref().map_or(0, |pool| pool.keep_alive());
-                let (session, remote) = endpoint.connect(config, resolver, keep_alive).await?;
+                let (session, remote) = endpoint.connect(dialer, keep_alive).await?;
                 Ok((h3::Link::Quic(session), remote))
             }
             DownloadTransport::Tcp { target, tls } => {
-                let socket = dial_endpoint(target, config, resolver).await?;
-                let remote = socket.peer_addr()?.ip().to_canonical();
-                let socket = match tls {
-                    Some(tls) => tls.connect(socket, config, resolver).await?,
-                    None => tls::Stream::Left(socket),
-                };
-                let keep_alive = self.pool.as_ref().map_or(0, |pool| pool.keep_alive());
+                let (socket, remote) = dialer.stream(target, tls.as_ref()).await?;
                 Ok((
                     h3::Link::Tcp(handshake(socket, self.requests.http1, keep_alive).await?),
                     remote,
@@ -349,9 +394,8 @@ impl Client {
         &self,
         target: &Target,
         tls: Option<&Arc<tls::TransportClient>>,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(h3::Stream, std::net::IpAddr)> {
+        dialer: &Dialer,
+    ) -> io::Result<(h3::Stream, IpAddr)> {
         let pool = self
             .pool
             .as_ref()
@@ -362,18 +406,10 @@ impl Client {
                     return Ok(reuse::Link::H1(Arc::new(http1_upload::Pool::default())));
                 }
                 if let Some(endpoint) = &self.h3 {
-                    let (session, remote) = endpoint
-                        .connect(config, resolver.map(Arc::as_ref), pool.keep_alive())
-                        .await?;
+                    let (session, remote) = endpoint.connect(dialer, pool.keep_alive()).await?;
                     return Ok(reuse::Link::H3(session, remote));
                 }
-                let resolver = resolver.map(Arc::as_ref);
-                let socket = dial_endpoint(target, config, resolver).await?;
-                let remote = socket.peer_addr()?.ip().to_canonical();
-                let socket = match tls {
-                    Some(tls) => tls.connect(socket, config, resolver).await?,
-                    None => tls::Stream::Left(socket),
-                };
+                let (socket, remote) = dialer.stream(target, tls.map(Arc::as_ref)).await?;
                 reuse::Link::h2(handshake(socket, false, pool.keep_alive()).await?, remote)
             })
             .await?;
@@ -382,26 +418,20 @@ impl Client {
                 lease.http1()?,
                 target.clone(),
                 tls.cloned(),
-                Arc::clone(config),
-                resolver.cloned(),
+                dialer.clone(),
             )
             .await?;
             (h3::Link::Http1Upload(Box::new(upload)), remote)
         } else {
             lease.connection()?
         };
-        let resolver = resolver.map(Arc::as_ref);
         let (download, download_lease) = match &self.download {
             Some(download) => {
-                let (connection, lease) = download.connect(config, resolver).await?;
+                let (connection, lease) = download.connect(dialer).await?;
                 (Some((connection, &download.requests)), lease)
             }
             None if self.requests.http1 => {
-                let socket = dial_endpoint(target, config, resolver).await?;
-                let socket = match tls {
-                    Some(tls) => tls.connect(socket, config, resolver).await?,
-                    None => tls::Stream::Left(socket),
-                };
+                let (socket, _) = dialer.stream(target, tls.map(Arc::as_ref)).await?;
                 let connection = handshake(socket, true, 0).await?;
                 (
                     Some((h3::Link::Tcp(connection), self.requests.as_ref())),
@@ -417,17 +447,16 @@ impl Client {
 
     pub async fn connect_http3(
         &self,
-        config: &Config,
-        resolver: Option<&Resolver>,
-    ) -> io::Result<(Either<Stream, h3::Stream>, std::net::IpAddr)> {
+        dialer: &Dialer,
+    ) -> io::Result<(Either<Stream, h3::Stream>, IpAddr)> {
         let endpoint = self
             .h3
             .as_ref()
             .ok_or_else(|| invalid("missing XHTTP HTTP/3 endpoint"))?;
-        let (upload, remote) = endpoint.connect(config, resolver, 0).await?;
+        let (upload, remote) = endpoint.connect(dialer, 0).await?;
         let (download, download_lease) = match &self.download {
             Some(download) => {
-                let (connection, lease) = download.connect(config, resolver).await?;
+                let (connection, lease) = download.connect(dialer).await?;
                 (Some((connection, &download.requests)), lease)
             }
             None => (None, None),
@@ -439,14 +468,13 @@ impl Client {
 
     pub async fn connect(
         &self,
-        socket: tls::Stream,
-        upload_socket: Option<tls::Stream>,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        socket: BoxedProxyStream,
+        upload_socket: Option<BoxedProxyStream>,
+        dialer: &Dialer,
     ) -> io::Result<Either<Stream, h3::Stream>> {
         let (requests, mut download, upload_socket, download_lease) = match &self.download {
             Some(download) => {
-                let (connection, lease) = download.connect(config, resolver).await?;
+                let (connection, lease) = download.connect(dialer).await?;
                 match connection {
                     h3::Link::Tcp(connection) => {
                         (&download.requests, connection, Some(socket), lease)
@@ -622,7 +650,11 @@ impl Requests {
     }
 }
 
-async fn handshake(stream: tls::Stream, http1: bool, keep_alive: i64) -> io::Result<Connection> {
+async fn handshake(
+    stream: BoxedProxyStream,
+    http1: bool,
+    keep_alive: i64,
+) -> io::Result<Connection> {
     let stream = TokioIo::new(stream);
     if http1 {
         let (client, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
