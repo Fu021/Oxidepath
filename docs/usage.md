@@ -587,6 +587,8 @@ Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码。
 
 可设置 `masquerade` 为 `file:///srv/hysteria2-site` 或 `https://origin.example.com/site`。普通 HTTP/3 请求和未通过认证的请求会交给文件站点或反向代理。认证后可以在同一条 QUIC 连接访问站点和打开代理流。文件站点支持 HTTP 条件请求及一个或多个字节范围。反向代理使用入站请求的 `Host`，合并配置 URL 的路径和查询参数，并按现有路由选择上游出站。
 
+在 `type: hysteria2` 的监听器下设置 `realm-opts`，可用该监听器的 UDP 端口进行 STUN 发现和 Realm 注册。普通 QUIC 客户端仍可直接连接该端口。信令与 STUN 配置字段与 Hysteria2 出站相同，信令请求可另用 `realm-opts.proxy` 指定出站。热重载移除监听器时会向信令服务注销。
+
 ## 配置 Hysteria2 Realm 信令监听器
 
 ```yaml

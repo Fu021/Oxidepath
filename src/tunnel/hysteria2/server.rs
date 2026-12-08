@@ -83,7 +83,13 @@ impl Server {
     }
 
     pub(crate) fn endpoint(&self, socket: UdpSocket) -> io::Result<Endpoint> {
-        let mut socket = TokioRuntime.wrap_udp_socket(socket)?;
+        self.endpoint_over(TokioRuntime.wrap_udp_socket(socket)?)
+    }
+
+    pub(crate) fn endpoint_over(
+        &self,
+        mut socket: Arc<dyn quinn::AsyncUdpSocket>,
+    ) -> io::Result<Endpoint> {
         if let Some(obfuscation) = &self.obfuscation {
             socket = obfuscation.wrap(socket, None);
         }

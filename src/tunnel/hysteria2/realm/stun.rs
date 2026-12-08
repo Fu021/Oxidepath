@@ -7,6 +7,7 @@ use std::{
 
 use tokio::{
     net::UdpSocket,
+    sync::mpsc,
     time::{Instant, timeout_at},
 };
 
@@ -14,9 +15,25 @@ const COOKIE: [u8; 4] = 0x2112a442_u32.to_be_bytes();
 const HEADER: usize = 20;
 const XOR_MAPPED_ADDRESS: [u8; 2] = 0x0020_u16.to_be_bytes();
 
+pub(super) struct Observation {
+    id: [u8; 12],
+    address: Option<SocketAddr>,
+}
+
+impl Observation {
+    pub fn parse(packet: &[u8]) -> Option<Self> {
+        let id = transaction_id(packet)?;
+        Some(Self {
+            id,
+            address: mapped_address(packet, &id),
+        })
+    }
+}
+
 pub(super) async fn discover(
     socket: &UdpSocket,
     servers: &[SocketAddr],
+    mut inbox: Option<&mut mpsc::Receiver<Observation>>,
 ) -> io::Result<Vec<SocketAddr>> {
     let mut pending = HashMap::new();
     for server in servers {
@@ -47,16 +64,24 @@ pub(super) async fn discover(
         }
         let deadline = Instant::now() + wait;
         while !pending.is_empty() {
-            let Ok(received) = timeout_at(deadline, socket.recv_from(&mut buffer)).await else {
+            let received = timeout_at(deadline, async {
+                if let Some(inbox) = inbox.as_mut() {
+                    return inbox.recv().await.ok_or(io::ErrorKind::BrokenPipe.into());
+                }
+                loop {
+                    let (size, _) = socket.recv_from(&mut buffer).await?;
+                    if let Some(reply) = Observation::parse(&buffer[..size]) {
+                        return Ok::<_, io::Error>(reply);
+                    }
+                }
+            })
+            .await;
+            let Ok(reply) = received else {
                 break;
             };
-            let (size, _) = received?;
-            let packet = &buffer[..size];
-            let Some(id) = transaction_id(packet) else {
-                continue;
-            };
-            if pending.remove(&id).is_some()
-                && let Some(address) = mapped_address(packet, &id)
+            let reply = reply?;
+            if pending.remove(&reply.id).is_some()
+                && let Some(address) = reply.address
                 && seen.insert(address)
             {
                 addresses.push(address);

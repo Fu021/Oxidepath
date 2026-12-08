@@ -1,4 +1,5 @@
 mod masquerade;
+pub(super) mod realm;
 mod streams;
 
 use std::{
@@ -38,6 +39,8 @@ const INBOUND_TYPE: &str = "Hysteria2";
 pub(super) struct Server {
     pub(super) wire: server::Server,
     pub(super) revision: u64,
+    pub(super) realm: Option<Arc<crate::outbound::hysteria2::realm::Client>>,
+    pub(super) enabled: bool,
     masquerade: Arc<Masquerade>,
 }
 
@@ -61,6 +64,7 @@ pub(super) struct Options {
     pub connection_window: u64,
     pub max_stream_window: u64,
     pub max_connection_window: u64,
+    pub realm_opts: crate::outbound::hysteria2::realm::Options,
 }
 
 impl Server {
@@ -113,9 +117,14 @@ impl Server {
             },
         )?;
         let masquerade = Masquerade::parse(&options.masquerade)?;
+        let realm =
+            crate::outbound::hysteria2::realm::Client::listener(options.realm_opts, directory);
+        let enabled = realm.is_ok();
         Ok(Self {
             wire,
             revision,
+            realm: realm.ok().flatten().map(Arc::new),
+            enabled,
             masquerade: Arc::new(masquerade),
         })
     }

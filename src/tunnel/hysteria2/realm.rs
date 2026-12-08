@@ -1,3 +1,4 @@
+mod socket;
 mod stun;
 
 use std::{
@@ -10,9 +11,10 @@ use std::{
 use aws_lc_rs::digest::{Context, SHA256};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use tokio::{net::UdpSocket, time};
+use tokio::{net::UdpSocket, sync::mpsc, time};
 
 use crate::egress;
+pub(crate) use socket::ServerSocket;
 
 const SALT_LEN: usize = 8;
 const MAGIC: &[u8; 8] = b"HYRLMv1\0";
@@ -119,7 +121,7 @@ impl LocalSocket {
             io::Error::new(io::ErrorKind::AddrNotAvailable, "no STUN servers resolved")
         })?;
         let socket = egress::udp(server, None).await?;
-        let addresses = stun::discover(&socket, servers).await?;
+        let addresses = stun::discover(&socket, servers, None).await?;
         Ok(Self { socket, addresses })
     }
 
@@ -128,41 +130,56 @@ impl LocalSocket {
         addresses: Vec<SocketAddr>,
         metadata: Metadata,
     ) -> io::Result<(UdpSocket, SocketAddr)> {
-        let peers = candidates(addresses, self.socket.local_addr()?.is_ipv4());
-        if peers.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no compatible Realm peers",
-            ));
-        }
-        let mut timer = time::interval(Duration::from_millis(100));
-        timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let mut buffer = [0; SALT_LEN + PREFIX_LEN + MAX_PADDING + 1];
-        let remote = time::timeout(Duration::from_secs(10), async {
-            loop {
-                tokio::select! {
-                    _ = timer.tick() => {
-                        for &peer in &peers {
-                            let _ = self.socket.send_to(&metadata.packet(HELLO), peer).await;
-                        }
-                    },
-                    received = self.socket.recv_from(&mut buffer) => {
-                        let (len, remote) = received?;
-                        match metadata.decode(&buffer[..len]) {
-                            Some(HELLO) => {
-                                let _ = self.socket.send_to(&metadata.packet(ACK), remote).await;
-                                return Ok::<_, io::Error>(remote);
-                            }
-                            Some(ACK) => return Ok(remote),
-                            _ => {}
-                        }
-                    },
-                }
-            }
-        })
-        .await??;
+        let remote = punch(&self.socket, addresses, metadata, None).await?;
         Ok((self.socket, remote))
     }
+}
+
+async fn punch(
+    socket: &UdpSocket,
+    addresses: Vec<SocketAddr>,
+    metadata: Metadata,
+    mut inbox: Option<mpsc::Receiver<(u8, SocketAddr)>>,
+) -> io::Result<SocketAddr> {
+    let peers = candidates(addresses, socket.local_addr()?.is_ipv4());
+    if peers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no compatible Realm peers",
+        ));
+    }
+    let mut timer = time::interval(Duration::from_millis(100));
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut buffer = [0; SALT_LEN + PREFIX_LEN + MAX_PADDING + 1];
+    time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {
+                    for &peer in &peers {
+                        let _ = socket.send_to(&metadata.packet(HELLO), peer).await;
+                    }
+                },
+                received = async {
+                    if let Some(inbox) = inbox.as_mut() {
+                        return inbox.recv().await.ok_or(io::ErrorKind::BrokenPipe.into());
+                    }
+                    loop {
+                        let (len, remote) = socket.recv_from(&mut buffer).await?;
+                        if let Some(kind) = metadata.decode(&buffer[..len]) {
+                            return Ok::<_, io::Error>((kind, remote));
+                        }
+                    }
+                } => {
+                    let (kind, remote) = received?;
+                    if kind == HELLO {
+                        let _ = socket.send_to(&metadata.packet(ACK), remote).await;
+                    }
+                    return Ok(remote);
+                },
+            }
+        }
+    })
+    .await?
 }
 
 fn candidates(addresses: Vec<SocketAddr>, ipv4: bool) -> Vec<SocketAddr> {

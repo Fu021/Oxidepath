@@ -121,6 +121,7 @@ pub(crate) struct RawListener {
     max_realms_per_ip: Option<i64>,
     trusted_proxy_header: Option<String>,
     realm_name_pattern: Option<String>,
+    realm_opts: Option<crate::outbound::hysteria2::realm::Options>,
     authentication_timeout: Option<u64>,
     congestion_controller: Option<String>,
     max_udp_relay_packet_size: Option<usize>,
@@ -359,11 +360,15 @@ impl NamedListener {
                     connection_window: raw.initial_connection_receive_window.unwrap_or_default(),
                     max_stream_window: raw.max_stream_receive_window.unwrap_or_default(),
                     max_connection_window: raw.max_connection_receive_window.unwrap_or_default(),
+                    realm_opts: raw.realm_opts.unwrap_or_default(),
                 },
                 directory,
                 tls_options,
             )
             .map_err(|error| error.to_string())?;
+            if !server.enabled {
+                ports.clear();
+            }
             (None, Some(Server::Hysteria2(Box::new(server))), None)
         } else if protocol == Protocol::Snell {
             let server = snell::Server::new(

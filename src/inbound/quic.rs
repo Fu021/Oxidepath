@@ -3,9 +3,12 @@ use std::{io, sync::Arc};
 use tokio::{net::UdpSocket, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{runtime::Runtime, tunnel::statistics::Manager};
+use crate::{
+    runtime::Runtime,
+    tunnel::{hysteria2::realm::ServerSocket, statistics::Manager},
+};
 
-use super::{Binding, Listener, Peer, named::Server};
+use super::{Binding, Listener, Peer, hysteria2::realm, named::Server};
 
 pub(crate) async fn listen(
     socket: UdpSocket,
@@ -14,16 +17,28 @@ pub(crate) async fn listen(
     manager: Arc<Manager>,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    let listener = binding
-        .listener(&runtime.snapshot())
-        .ok_or(io::ErrorKind::NotFound)?;
+    let snapshot = runtime.snapshot();
+    let listener = binding.listener(&snapshot).ok_or(io::ErrorKind::NotFound)?;
     let Listener::Named(named) = &listener else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let socket = socket.into_std()?;
-    let endpoint = match &named.server {
-        Some(Server::Hysteria2(server)) => server.wire.endpoint(socket)?,
-        Some(Server::Tuic(server)) => server.wire.endpoint(socket)?,
+    let (endpoint, registration) = match &named.server {
+        Some(Server::Hysteria2(server)) => {
+            if let Some(control) = &server.realm {
+                let socket = Arc::new(ServerSocket::new(socket));
+                let endpoint = server.wire.endpoint_over(socket.clone())?;
+                let listener = Arc::new(realm::Listener::new(
+                    Arc::clone(control),
+                    socket,
+                    snapshot,
+                    Arc::clone(&named.name),
+                ));
+                (endpoint, Some(tokio::spawn(listener.run(stop.clone()))))
+            } else {
+                (server.wire.endpoint(socket.into_std()?)?, None)
+            }
+        }
+        Some(Server::Tuic(server)) => (server.wire.endpoint(socket.into_std()?)?, None),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let local = endpoint.local_addr()?;
@@ -62,5 +77,8 @@ pub(crate) async fn listen(
     endpoint.close(0u32.into(), b"");
     tasks.shutdown().await;
     endpoint.wait_idle().await;
+    if let Some(registration) = registration {
+        let _ = registration.await;
+    }
     Ok(())
 }

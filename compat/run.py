@@ -70,6 +70,7 @@ from hysteria2_handshake_cases import exercise_hysteria2_handshake
 from hysteria2_hop_cases import exercise_hysteria2_hop
 from hysteria2_realm_cases import exercise_hysteria2_realm, exercise_hysteria2_realm_interop
 from hysteria2_realm_client_cases import exercise_hysteria2_realm_client
+from hysteria2_realm_inbound_cases import exercise_hysteria2_realm_inbound
 from hysteria2_realm_link_cases import exercise_hysteria2_realm_links
 from hysteria2_inbound_cases import exercise_hysteria2_inbound
 from hysteria2_masquerade_cases import exercise_hysteria2_masquerade
@@ -1023,6 +1024,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_hysteria2_realm(binary, running_service, check_config))
     results.update(exercise_hysteria2_realm_interop(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_realm_client(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_hysteria2_realm_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_realm_links(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_upload(
         binary, reference, running_service, check_config, socks_address,

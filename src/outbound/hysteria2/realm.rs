@@ -8,8 +8,8 @@ use std::{
 use futures_util::{StreamExt, future, stream::FuturesUnordered};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Request, Version,
-    body::Bytes,
+    Method, Request, Version,
+    body::{Bytes, Incoming},
     client::conn::{http1, http2},
     header::{self, HeaderValue},
 };
@@ -30,10 +30,10 @@ use crate::{
 
 use crate::tunnel::hysteria2::realm::{ConnectionInfo, LocalSocket};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Hash)]
 #[serde(default, rename_all = "kebab-case")]
-pub(super) struct Options {
-    enable: bool,
+pub(crate) struct Options {
+    pub enable: bool,
     server_url: String,
     token: String,
     realm_id: String,
@@ -45,15 +45,45 @@ pub(super) struct Options {
     certificate: String,
     private_key: String,
     alpn: Vec<String>,
+    proxy: String,
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     url: String,
-    token: String,
+    pub token: String,
     id: String,
     stun: Vec<String>,
     sni: String,
     tls: ClientConfig,
+    pub proxy: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Route<'a> {
+    pub owner: &'a str,
+    pub dialer: &'a str,
+    pub config: &'a Arc<Config>,
+    pub resolver: Option<&'a Arc<Resolver>>,
+}
+
+pub(crate) struct Reply {
+    pub body: Incoming,
+    pub driver: AbortOnDropHandle<()>,
+}
+
+impl Reply {
+    pub async fn json<T: serde::de::DeserializeOwned>(self) -> io::Result<T> {
+        let Self {
+            body,
+            driver: _driver,
+        } = self;
+        let body = Limited::new(body, 64 * 1024)
+            .collect()
+            .await
+            .map_err(io::Error::other)?
+            .to_bytes();
+        serde_json::from_slice(&body).map_err(io::Error::other)
+    }
 }
 
 impl Client {
@@ -91,7 +121,24 @@ impl Client {
             stun: options.stun_servers,
             sni: options.sni,
             tls,
+            proxy: options.proxy,
         }))
+    }
+
+    pub fn listener(options: Options, directory: &Path) -> io::Result<Option<Self>> {
+        if options.enable && (options.realm_id.is_empty() || options.stun_servers.is_empty()) {
+            return Err(invalid("Realm listeners require realm-id and stun-servers"));
+        }
+        Self::new(options, directory, false)
+    }
+
+    pub async fn stun_servers(&self, route: Route<'_>) -> io::Result<Vec<SocketAddr>> {
+        let mut addresses = Vec::new();
+        for server in &self.stun {
+            addresses
+                .extend(resolve_stun(server, route.config, route.resolver.map(Arc::as_ref)).await?);
+        }
+        Ok(addresses)
     }
 
     pub async fn connect(
@@ -101,28 +148,31 @@ impl Client {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(SocketAddr, Arc<dyn AsyncUdpSocket>)> {
+        let route = Route {
+            owner,
+            dialer,
+            config,
+            resolver,
+        };
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
-        for server in &self.stun {
-            let addresses = resolve_stun(server, config, resolver.map(Arc::as_ref)).await?;
-            for address in addresses {
-                if !dialer.is_empty() {
-                    let target = Target {
-                        host: address.ip().to_string(),
-                        port: address.port(),
-                    };
-                    let route = select_dialer(config, dialer, &target, Network::Udp)?;
-                    if !route.udp || !matches!(route.policy, Policy::Direct | Policy::Compatible) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "Hysteria2 Realm UDP requires a direct socket",
-                        ));
-                    }
+        for address in self.stun_servers(route).await? {
+            if !dialer.is_empty() {
+                let target = Target {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                };
+                let route = select_dialer(config, dialer, &target, Network::Udp)?;
+                if !route.udp || !matches!(route.policy, Policy::Direct | Policy::Compatible) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Hysteria2 Realm UDP requires a direct socket",
+                    ));
                 }
-                if address.is_ipv4() {
-                    v4.push(address);
-                } else {
-                    v6.push(address);
-                }
+            }
+            if address.is_ipv4() {
+                v4.push(address);
+            } else {
+                v6.push(address);
             }
         }
 
@@ -146,8 +196,16 @@ impl Client {
                 .flat_map(|socket| socket.addresses.iter().copied())
                 .collect(),
         );
-        let remote = self
-            .request(&local, owner, dialer, config, resolver)
+        let remote: ConnectionInfo = self
+            .request(
+                route,
+                Method::POST,
+                &["connect"],
+                &self.token,
+                Some(serde_json::to_vec(&local)?),
+            )
+            .await?
+            .json()
             .await?;
         let metadata = remote.metadata()?;
         let mut attempts: FuturesUnordered<_> = sockets
@@ -165,19 +223,25 @@ impl Client {
         Err(failure)
     }
 
-    async fn request(
+    pub async fn request(
         &self,
-        payload: &ConnectionInfo,
-        owner: &str,
-        dialer: &str,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<ConnectionInfo> {
+        route: Route<'_>,
+        method: Method,
+        path: &[&str],
+        token: &str,
+        payload: Option<Vec<u8>>,
+    ) -> io::Result<Reply> {
         let mut url = Url::parse(&self.url).map_err(invalid)?;
+        let https = match url.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => return Err(invalid("Realm control URL requires HTTP or HTTPS")),
+        };
         url.path_segments_mut()
             .map_err(|()| invalid("invalid Realm control URL"))?
             .pop_if_empty()
-            .extend(["v1", &self.id, "connect"]);
+            .extend(["v1", &self.id])
+            .extend(path.iter().copied());
         let host = match url
             .host()
             .ok_or_else(|| invalid("Realm control URL requires a host"))?
@@ -191,54 +255,60 @@ impl Client {
                 .port_or_known_default()
                 .ok_or_else(|| invalid("invalid Realm control URL port"))?,
         };
-        let stream: BoxedProxyStream = if dialer.is_empty() {
-            let addresses = config
-                .lookup_proxy(&host, target.port, resolver.map(Arc::as_ref))
+        let stream: BoxedProxyStream = if route.dialer.is_empty() {
+            let addresses = route
+                .config
+                .lookup_proxy(&host, target.port, route.resolver.map(Arc::as_ref))
                 .await?;
             Box::new(egress::connect(&addresses, None).await?)
         } else {
-            dial_via_proxy(owner, dialer, &target, config, resolver)
-                .await?
-                .0
+            dial_via_proxy(
+                route.owner,
+                route.dialer,
+                &target,
+                route.config,
+                route.resolver,
+            )
+            .await?
+            .0
         };
-        let (stream, h2) = match url.scheme() {
-            "http" => (Either::Left(stream), false),
-            "https" => {
-                let name = if self.sni.is_empty() {
-                    &host
-                } else {
-                    &self.sni
-                };
-                let client = tls::Client::with_config(name, self.tls.clone())?;
-                let stream = client.connect_stream(stream).await?;
-                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                (Either::Right(stream), h2)
-            }
-            _ => return Err(invalid("Realm control URL requires HTTP or HTTPS")),
+        let (stream, h2) = if https {
+            let name = if self.sni.is_empty() {
+                &host
+            } else {
+                &self.sni
+            };
+            let client = tls::Client::with_config(name, self.tls.clone())?;
+            let stream = client.connect_stream(stream).await?;
+            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            (Either::Right(stream), h2)
+        } else {
+            (Either::Left(stream), false)
         };
         let uri = if h2 {
             url.as_str()
         } else {
             &url[Position::BeforePath..Position::AfterQuery]
         };
-        let mut request = Request::post(uri)
-            .header(
-                header::HOST,
-                &url[Position::BeforeHost..Position::AfterPort],
-            )
-            .header(header::CONTENT_TYPE, "application/json");
-        if !self.token.is_empty() {
-            let mut token =
-                HeaderValue::from_str(&format!("Bearer {}", self.token)).map_err(invalid)?;
+        let mut request = Request::builder().method(method).uri(uri).header(
+            header::HOST,
+            &url[Position::BeforeHost..Position::AfterPort],
+        );
+        if payload.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        } else if path == ["events"] {
+            request = request.header(header::ACCEPT, "text/event-stream");
+        }
+        if !token.is_empty() {
+            let mut token = HeaderValue::from_str(&format!("Bearer {token}")).map_err(invalid)?;
             token.set_sensitive(true);
             request = request.header(header::AUTHORIZATION, token);
         }
-        let payload = serde_json::to_vec(payload).map_err(io::Error::other)?;
         let mut request = request
-            .body(Full::new(Bytes::from(payload)))
+            .body(Full::new(Bytes::from(payload.unwrap_or_default())))
             .map_err(invalid)?;
         let stream = TokioIo::new(stream);
-        let (response, _driver) = if h2 {
+        let (response, driver) = if h2 {
             *request.version_mut() = Version::HTTP_2;
             let (mut sender, connection) = http2::handshake(TokioExecutor::new(), stream)
                 .await
@@ -267,18 +337,23 @@ impl Client {
                 driver,
             )
         };
-        if !response.status().is_success() {
-            return Err(io::Error::other(format!(
-                "Realm control returned HTTP {}",
-                response.status()
-            )));
+        let status = response.status();
+        if !status.is_success() {
+            let kind = match status.as_u16() {
+                401 => io::ErrorKind::PermissionDenied,
+                404 => io::ErrorKind::NotFound,
+                409 => io::ErrorKind::AlreadyExists,
+                _ => io::ErrorKind::Other,
+            };
+            return Err(io::Error::new(
+                kind,
+                format!("Realm control returned HTTP {status}"),
+            ));
         }
-        let body = Limited::new(response.into_body(), 64 * 1024)
-            .collect()
-            .await
-            .map_err(io::Error::other)?
-            .to_bytes();
-        serde_json::from_slice(&body).map_err(io::Error::other)
+        Ok(Reply {
+            body: response.into_body(),
+            driver,
+        })
     }
 }
 
