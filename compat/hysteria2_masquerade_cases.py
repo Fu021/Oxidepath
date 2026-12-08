@@ -10,6 +10,7 @@ from threading import Thread
 from controller_cases import LOOPBACK, SECRET, TIMEOUT
 from hysteria2_cases import PASSWORD
 from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import stream_origin
 from tls_fixtures import certificate_authority, issue_certificate
 
 
@@ -59,7 +60,7 @@ def probe(fixture, port, authority, requests):
     result = subprocess.run(
         [fixture, "--request", f"{LOOPBACK}:{port}", authority, NAME],
         input=json.dumps(requests), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=TIMEOUT,
+        text=True, timeout=2 * TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
@@ -67,7 +68,7 @@ def probe(fixture, port, authority, requests):
         headers = response["headers"]
         response["headers"] = {
             key: value for key, value in headers.items()
-            if key in {"content-type", "content-range", "location", "allow", "hysteria-udp", "hysteria-cc-rx", "x-fixture-origin"}
+            if key in {"content-type", "content-range", "location", "allow", "hysteria-udp", "hysteria-cc-rx", "x-fixture-origin", "x-fixture-tcp-echo"}
         }
         if headers.get("content-type") == "application/json":
             response["body"] = json.loads(response["body"])
@@ -80,7 +81,7 @@ def request(path, *, authority=NAME, method="GET", headers=None, body=""):
 
 def exercise_hysteria2_masquerade(binary, fixture, running_service):
     results = {}
-    with TemporaryDirectory() as temp, origin_server() as origin, ExitStack() as stack:
+    with TemporaryDirectory() as temp, origin_server() as origin, stream_origin() as tcp_origin, ExitStack() as stack:
         directory = Path(temp)
         authority = certificate_authority(directory)
         certificate, key = issue_certificate(
@@ -145,6 +146,14 @@ def exercise_hysteria2_masquerade(binary, fixture, running_service):
             with running_service(binary, json.dumps(config), controller):
                 wait_for_controller(controller)
                 cases["auth"] = request("/auth", authority="hysteria", method="POST", headers=AUTH)
+                if label in ("default", "file", "reverse", "reverse-tls"):
+                    cases["post-auth-page"] = request("/hello.txt")
+                    cases["repeat-auth"] = request("/auth", authority="hysteria", method="POST", headers=AUTH | {"hysteria-auth": "wrong"})
+                if label in ("file", "reverse"):
+                    cases["site-and-tcp"] = {
+                        "target": f"{LOOPBACK}:{tcp_origin}", "payload": "same-connection-tcp",
+                        "page": request("/hello.txt"),
+                    }
                 observed = probe(fixture, upstream, authority[0], list(cases.values()))
                 for scenario, response in zip(cases, observed, strict=True):
                     results[f"hysteria2-masquerade-{label}-{scenario}"] = response

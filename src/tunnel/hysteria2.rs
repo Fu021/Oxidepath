@@ -690,7 +690,7 @@ async fn read_response(mut receive: RecvStream) -> io::Result<RecvStream> {
     Ok(receive)
 }
 
-async fn read_varint(stream: &mut RecvStream) -> io::Result<u64> {
+async fn read_varint(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let mut prefix = [0; 8];
     prefix[0] = stream.read_u8().await?;
     let length = varint_width(prefix[0]);
@@ -698,7 +698,7 @@ async fn read_varint(stream: &mut RecvStream) -> io::Result<u64> {
     Ok(decode_varint(&prefix[..length]))
 }
 
-async fn read_string(stream: &mut RecvStream, limit: usize) -> io::Result<Vec<u8>> {
+async fn read_string(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> io::Result<Vec<u8>> {
     let size = read_varint(stream).await?;
     if size > limit as u64 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -708,11 +708,11 @@ async fn read_string(stream: &mut RecvStream, limit: usize) -> io::Result<Vec<u8
     Ok(value)
 }
 
-fn varint_width(first: u8) -> usize {
+pub(crate) fn varint_width(first: u8) -> usize {
     1 << (first >> 6)
 }
 
-fn decode_varint(bytes: &[u8]) -> u64 {
+pub(crate) fn decode_varint(bytes: &[u8]) -> u64 {
     bytes[1..]
         .iter()
         .fold(u64::from(bytes[0] & 0x3f), |value, byte| {

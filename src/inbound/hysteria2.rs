@@ -1,4 +1,5 @@
 mod masquerade;
+mod streams;
 
 use std::{
     collections::{
@@ -9,11 +10,14 @@ use std::{
     io,
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use hyper::body::Bytes;
-use quinn::{Connection, RecvStream, SendStream, congestion::BbrProfile};
+use hyper::{Request, Response, body::Bytes};
+use quinn::{Connection, congestion::BbrProfile};
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 use crate::{
@@ -21,21 +25,20 @@ use crate::{
     tunnel::{
         Target,
         hysteria2::{Obfuscation, ReceiveWindows, server},
-        quic,
         statistics::Manager,
         udp_fragments::Reassembly,
     },
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls};
-use masquerade::Masquerade;
+use masquerade::{Masquerade, RequestStream};
 
 const INBOUND_TYPE: &str = "Hysteria2";
 
 pub(super) struct Server {
     pub(super) wire: server::Server,
     pub(super) revision: u64,
-    masquerade: Masquerade,
+    masquerade: Arc<Masquerade>,
 }
 
 #[derive(Hash)]
@@ -113,7 +116,7 @@ impl Server {
         Ok(Self {
             wire,
             revision,
-            masquerade,
+            masquerade: Arc::new(masquerade),
         })
     }
     pub(super) async fn serve(
@@ -123,37 +126,80 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut http3 =
-            h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .map_err(io::Error::other)?;
+        let (tcp_send, mut tcp) = mpsc::channel(1024);
+        let authenticated = Arc::new(AtomicBool::new(false));
+        let backend =
+            streams::Incoming::new(connection.clone(), tcp_send, Arc::clone(&authenticated));
+        let mut http3 = Http3::new(backend).await.map_err(io::Error::other)?;
+        let mut pages = JoinSet::new();
         let user = loop {
-            let request = http3
-                .accept()
-                .await
-                .map_err(io::Error::other)?
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
-            let (request, mut stream) =
-                request.resolve_request().await.map_err(io::Error::other)?;
+            let (request, stream) = next_page(&mut http3, &mut pages).await?;
             if let Some((user, response)) = self.wire.authenticate(connection, &request) {
-                stream
-                    .send_response(response)
-                    .await
-                    .map_err(io::Error::other)?;
-                stream.finish().await.map_err(io::Error::other)?;
+                authenticated.store(true, Ordering::Release);
+                respond_auth(stream, response).await?;
                 break user;
             }
-            self.masquerade.respond(stream, request, snapshot).await?;
+            self.page(&mut pages, stream, request, snapshot);
+        };
+        let http = async {
+            loop {
+                let (request, stream) = next_page(&mut http3, &mut pages).await?;
+                if let Some(response) = self.wire.repeat_auth(&request) {
+                    respond_auth(stream, response).await?;
+                } else {
+                    self.page(&mut pages, stream, request, snapshot);
+                }
+            }
         };
         tokio::select! {
-            result = serve_tcp(connection, peer, snapshot, manager, &user) => result,
+            result = http => result,
+            result = serve_tcp(&mut tcp, peer, snapshot, manager, &user) => result,
             result = serve_udp(&self.wire, connection, peer, snapshot, manager, &user) => result,
+        }
+    }
+
+    fn page(
+        &self,
+        pages: &mut JoinSet<()>,
+        stream: RequestStream,
+        request: Request<()>,
+        snapshot: &Arc<Snapshot>,
+    ) {
+        let snapshot = Arc::clone(snapshot);
+        let masquerade = Arc::clone(&self.masquerade);
+        pages.spawn(async move {
+            let _ = masquerade.respond(stream, request, &snapshot).await;
+        });
+    }
+}
+
+type Http3 = h3::server::Connection<streams::Incoming, Bytes>;
+
+async fn next_page(
+    http3: &mut Http3,
+    pages: &mut JoinSet<()>,
+) -> io::Result<(Request<()>, RequestStream)> {
+    loop {
+        tokio::select! {
+            next = http3.accept() => {
+                let next = next.map_err(io::Error::other)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+                return next.resolve_request().await.map_err(io::Error::other);
+            }
+            Some(_) = pages.join_next(), if !pages.is_empty() => {}
         }
     }
 }
 
+async fn respond_auth(mut stream: RequestStream, response: Response<()>) -> io::Result<()> {
+    stream
+        .send_response(response)
+        .await
+        .map_err(io::Error::other)?;
+    stream.finish().await.map_err(io::Error::other)
+}
+
 async fn serve_tcp(
-    connection: &Connection,
+    incoming: &mut mpsc::Receiver<streams::Stream>,
     peer: &Peer,
     snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
@@ -162,14 +208,14 @@ async fn serve_tcp(
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
-            request = connection.accept_bi() => {
-                let (send, receive) = request.map_err(io::Error::other)?;
+            request = incoming.recv() => {
+                let stream = request.ok_or(io::ErrorKind::UnexpectedEof)?;
                 let peer = peer.clone();
                 let snapshot = snapshot.clone();
                 let manager = manager.clone();
                 let user = user.clone();
                 streams.spawn(async move {
-                    let _ = forward_tcp(send, receive, &peer, &snapshot, &manager, &user).await;
+                    let _ = forward_tcp(stream, &peer, &snapshot, &manager, &user).await;
                 });
             }
             Some(_) = streams.join_next(), if !streams.is_empty() => {}
@@ -178,19 +224,18 @@ async fn serve_tcp(
 }
 
 async fn forward_tcp(
-    mut send: SendStream,
-    mut receive: RecvStream,
+    mut stream: streams::Stream,
     peer: &Peer,
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
     user: &str,
 ) -> io::Result<()> {
-    let target = timeout(HANDSHAKE_TIMEOUT, server::read_tcp(&mut receive)).await??;
+    let target = timeout(HANDSHAKE_TIMEOUT, server::read_tcp(&mut stream)).await??;
     // Keep the QUIC send half available until routing and the origin dial complete.
     let mut prefix = Vec::new();
     let origin = peer
         .sniff_and_open(
-            &mut receive,
+            &mut stream,
             target,
             snapshot,
             manager,
@@ -199,11 +244,10 @@ async fn forward_tcp(
         )
         .await;
     if let Err(error) = &origin {
-        server::respond(&mut send, Some(&error.to_string())).await?;
+        server::respond(&mut stream, Some(&error.to_string())).await?;
     }
     let origin = origin?;
-    server::respond(&mut send, None).await?;
-    let mut stream = quic::Stream::new(send, receive, Arc::new(()), 32 * 1024);
+    server::respond(&mut stream, None).await?;
     relay_opened(&mut stream, origin, &prefix).await
 }
 

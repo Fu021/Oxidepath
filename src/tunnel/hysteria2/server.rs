@@ -8,9 +8,10 @@ use std::{
 
 use hyper::{Method, Request, Response, body::Bytes};
 use quinn::{
-    Connection, Endpoint, EndpointConfig, RecvStream, Runtime, SendStream, TokioRuntime,
-    TransportConfig, congestion::BbrProfile, crypto::rustls::QuicServerConfig,
+    Connection, Endpoint, EndpointConfig, Runtime, TokioRuntime, TransportConfig,
+    congestion::BbrProfile, crypto::rustls::QuicServerConfig,
 };
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls::ServerConfig;
 
 use super::{
@@ -99,13 +100,7 @@ impl Server {
         connection: &Connection,
         request: &Request<()>,
     ) -> Option<(Arc<str>, Response<()>)> {
-        let uri = request.uri();
-        if request.method() != Method::POST
-            || uri.path() != "/auth"
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str() != "hysteria")
-        {
+        if !is_auth(request) {
             return None;
         }
         let password = request.headers().get("hysteria-auth")?.to_str().ok()?;
@@ -124,12 +119,21 @@ impl Server {
             (_, _, client) => client.min(self.send_rate),
         };
         brutal::authorize(connection, rate);
-        let response = Response::builder()
+        Some((Arc::clone(user), self.auth_response(rate == 0)))
+    }
+
+    pub(crate) fn repeat_auth(&self, request: &Request<()>) -> Option<Response<()>> {
+        is_auth(request)
+            .then(|| self.auth_response(self.receive_rate == 0 && self.ignore_client_bandwidth))
+    }
+
+    fn auth_response(&self, automatic: bool) -> Response<()> {
+        Response::builder()
             .status(233)
             .header("hysteria-udp", "true")
             .header(
                 "hysteria-cc-rx",
-                if rate == 0 {
+                if automatic {
                     "auto".to_owned()
                 } else {
                     self.receive_rate.to_string()
@@ -137,8 +141,7 @@ impl Server {
             )
             .header("hysteria-padding", padding(256..2048))
             .body(())
-            .expect("valid Hysteria2 response");
-        Some((Arc::clone(user), response))
+            .expect("valid Hysteria2 response")
     }
 
     pub(crate) fn association(&self, connection: Connection, id: u32) -> Association {
@@ -151,7 +154,16 @@ impl Server {
     }
 }
 
-pub(crate) async fn read_tcp(reader: &mut RecvStream) -> io::Result<Target> {
+fn is_auth(request: &Request<()>) -> bool {
+    let uri = request.uri();
+    request.method() == Method::POST
+        && uri.path() == "/auth"
+        && uri
+            .authority()
+            .is_some_and(|authority| authority.as_str() == "hysteria")
+}
+
+pub(crate) async fn read_tcp(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Target> {
     if read_varint(reader).await? != 0x401 {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -163,7 +175,10 @@ pub(crate) async fn read_tcp(reader: &mut RecvStream) -> io::Result<Target> {
         .ok_or(io::ErrorKind::InvalidData.into())
 }
 
-pub(crate) async fn respond(sender: &mut SendStream, error: Option<&str>) -> io::Result<()> {
+pub(crate) async fn respond(
+    sender: &mut (impl AsyncWrite + Unpin),
+    error: Option<&str>,
+) -> io::Result<()> {
     let mut output = vec![u8::from(error.is_some())];
     let error = error.unwrap_or_default().as_bytes();
     write_string(&mut output, &error[..error.len().min(super::MAX_MESSAGE)]);

@@ -29,7 +29,7 @@ use crate::{
     tunnel::{Target, inner},
 };
 
-pub(super) type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(super) type RequestStream = h3::server::RequestStream<super::streams::Stream, Bytes>;
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(super) enum Masquerade {
