@@ -105,9 +105,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(config: Config) -> Self {
+    fn new(mut config: Config, manager: &Arc<Manager>) -> Self {
         config.configure_egress();
         config.restore_proxy_selection();
+        config.connection_manager = Some(Arc::clone(manager));
         let config = Arc::new(config);
         let resolver = Resolver::new(&config, config.log_level() >= LogLevel::Warning);
         Self { config, resolver }
@@ -217,7 +218,7 @@ impl Runtime {
         config_path: PathBuf,
     ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<io::Error>)> {
         let (failures, receiver) = mpsc::unbounded_channel();
-        let snapshot = Snapshot::new(config);
+        let snapshot = Snapshot::new(config, &manager);
         snapshot.initialize_providers().await;
         let runtime = Arc::new(Self {
             current: RwLock::new(Arc::new(snapshot)),
@@ -347,7 +348,7 @@ impl Runtime {
         let (result, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _provider_updates = updates.write_owned().await;
-            let snapshot = Snapshot::new(config);
+            let snapshot = Snapshot::new(config, &runtime.manager);
             snapshot.initialize_providers().await;
             let prepared = match runtime.rebind(&mut services, prepared).await {
                 Ok(prepared) => prepared,

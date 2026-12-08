@@ -61,6 +61,8 @@ struct Overrides {
     udp_over_tcp: Option<OverrideFlag>,
     skip_cert_verify: Option<OverrideFlag>,
     #[serde(deserialize_with = "override_text")]
+    dialer_proxy: Option<String>,
+    #[serde(deserialize_with = "override_text")]
     name_cert_verify: Option<String>,
     #[serde(deserialize_with = "override_text")]
     up: Option<String>,
@@ -115,6 +117,13 @@ fn override_text<'de, Input: Deserializer<'de>>(
 
 impl Overrides {
     fn apply(&self, node: &mut Map<String, Value>, name: &str, kind: &str) -> io::Result<()> {
+        if let Some(dialer) = &self.dialer_proxy {
+            if dialer.is_empty() {
+                node.remove("dialer-proxy");
+            } else {
+                node.insert("dialer-proxy".into(), dialer.clone().into());
+            }
+        }
         if let Some(flag) = self.udp
             && kind != "http"
         {
@@ -176,6 +185,8 @@ pub(crate) struct RawProvider {
     header: HashMap<String, Vec<String>>,
     #[serde(default)]
     proxy: String,
+    #[serde(default)]
+    dialer_proxy: String,
     #[serde(default)]
     size_limit: i64,
     #[serde(default)]
@@ -369,7 +380,10 @@ impl ProxyProvider {
             return Err(invalid("invalid proxy provider name"));
         }
         let filters = Filters::new(&raw.filter, &raw.exclude_filter, &raw.exclude_type)?;
-        let overrides = raw.overrides.unwrap_or_default();
+        let mut overrides = raw.overrides.unwrap_or_default();
+        if overrides.dialer_proxy.is_none() && !raw.dialer_proxy.is_empty() {
+            overrides.dialer_proxy = Some(raw.dialer_proxy);
+        }
         let entries = if raw.payload.is_empty() {
             Vec::new()
         } else {

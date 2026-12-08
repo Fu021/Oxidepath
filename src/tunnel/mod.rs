@@ -2,6 +2,7 @@ pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
+pub(crate) mod inner_tcp;
 pub(crate) mod quic;
 mod reject;
 pub(crate) mod shadowaead;
@@ -162,11 +163,16 @@ async fn dial_chain(
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
-    let mut policy = Policy::Proxy(Arc::clone(proxy));
+    let mut selection = Selection {
+        policy: Policy::Proxy(Arc::clone(proxy)),
+        groups: Vec::new(),
+        provider: String::new(),
+        udp: false,
+    };
     let mut target = target.clone();
     let mut pending = Vec::new();
     let mut visited = HashSet::new();
-    while let Policy::Proxy(proxy) = &policy {
+    while let Policy::Proxy(proxy) = &selection.policy {
         let dialer = proxy.dialer_proxy();
         if dialer.is_empty() {
             break;
@@ -178,25 +184,32 @@ async fn dial_chain(
             ));
         }
         let endpoint = proxy.server().ok_or(io::ErrorKind::Unsupported)?.clone();
-        let selection = select_dialer(config, dialer, &endpoint, Network::Tcp)?;
-        pending.push((Arc::clone(proxy), target));
-        policy = selection.policy;
+        let next = select_dialer(config, dialer, &endpoint, Network::Tcp)?;
+        pending.push((std::mem::replace(&mut selection, next), target));
         target = endpoint;
     }
 
-    if matches!(policy, Policy::Direct | Policy::Compatible)
+    if matches!(selection.policy, Policy::Direct | Policy::Compatible)
         && let Some(ip) = config.hosts.resolve(&target.host).1
     {
         target.host = ip.to_string();
     }
-    let (stream, remote) = dial_policy_endpoint(&policy, &target, config, resolver).await?;
-    let mut stream: BoxedProxyStream = Box::new(stream);
-    for (proxy, target) in pending.into_iter().rev() {
+    let (stream, remote) =
+        dial_policy_endpoint(&selection.policy, &target, config, resolver).await?;
+    let mut stream = inner_tcp::track(config, selection, &target, remote, Box::new(stream));
+    let mut pending = pending.into_iter().rev().peekable();
+    while let Some((selection, target)) = pending.next() {
+        let Policy::Proxy(proxy) = &selection.policy else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
         stream = match proxy.as_ref() {
             Entry::Http(proxy) => proxy.connect_chained(stream, &target).await?,
             Entry::Socks5(proxy) => proxy.connect_chained(stream, &target).await?,
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
+        if pending.peek().is_some() {
+            stream = inner_tcp::track(config, selection, &target, remote, stream);
+        }
     }
     Ok((
         Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(

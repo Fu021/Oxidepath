@@ -1,0 +1,112 @@
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::{config::Config, outbound::Selection};
+
+use super::{
+    BoxedProxyStream, Target,
+    statistics::{Metadata, Metered},
+};
+
+pub(crate) fn track(
+    config: &Config,
+    selection: Selection,
+    target: &Target,
+    remote: IpAddr,
+    stream: BoxedProxyStream,
+) -> BoxedProxyStream {
+    let Some(manager) = &config.connection_manager else {
+        return stream;
+    };
+    let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
+    let destination = target.host.parse().ok();
+    let guard = manager.register_inner(Metadata {
+        source: unspecified,
+        inbound: unspecified,
+        network: "tcp",
+        inbound_type: "Inner",
+        dscp: 0,
+        inbound_name: "".into(),
+        inbound_user: String::new(),
+        rematch_name: String::new(),
+        special_proxy: String::new(),
+        special_rules: String::new(),
+        host: if destination.is_some() {
+            String::new()
+        } else {
+            target.host.clone()
+        },
+        destination,
+        source_asn: String::new(),
+        destination_asn: String::new(),
+        destination_port: target.port,
+        remote: remote.to_string(),
+        proxy: selection.policy.name().into(),
+        groups: selection.groups,
+        provider: selection.provider,
+        dns_mode: "normal",
+        rule: None,
+        process: None,
+    });
+    let mut cancelled = guard.cancelled.clone();
+    let cancelled = Box::pin(async move {
+        let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+    });
+    Box::new(InnerTcp {
+        stream: Metered { stream, guard },
+        cancelled,
+    })
+}
+
+struct InnerTcp {
+    stream: Metered<BoxedProxyStream>,
+    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl InnerTcp {
+    fn check_open(&mut self, context: &mut Context<'_>) -> io::Result<()> {
+        if *self.stream.guard.cancelled.borrow() || self.cancelled.as_mut().poll(context).is_ready()
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for InnerTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check_open(context)?;
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for InnerTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check_open(context)?;
+        Pin::new(&mut self.stream).poll_write(context, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_open(context)?;
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}

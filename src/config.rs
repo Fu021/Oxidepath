@@ -29,6 +29,7 @@ use crate::{
         geodata::{Geodata, Urls},
         provider::{RawProvider, RuleProvider},
     },
+    tunnel::statistics::Manager,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -177,6 +178,7 @@ pub struct Config {
     pub(crate) etag_support: bool,
     pub(crate) global_ua: String,
     pub(crate) unified_delay: bool,
+    pub(crate) connection_manager: Option<Arc<Manager>>,
     dialing: RwLock<egress::Defaults>,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
@@ -354,6 +356,7 @@ impl Config {
             sub_rules,
             outbounds,
             unified_delay: raw.unified_delay,
+            connection_manager: None,
             dialing: RwLock::new(egress::Defaults {
                 tcp_concurrent: raw.tcp_concurrent,
                 keep_alive_idle: raw.keep_alive_idle,

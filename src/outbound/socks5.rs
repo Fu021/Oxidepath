@@ -18,7 +18,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_endpoint, dial_policy, select_dialer,
+        BoxedProxyStream, Network, Target, dial_endpoint, dial_policy, inner_tcp, select_dialer,
         statistics::make_id,
     },
 };
@@ -278,11 +278,8 @@ impl Socks5 {
             {
                 target.host = ip.to_string();
             }
-            Box::new(
-                dial_policy(&selected.policy, &target, config, resolver)
-                    .await?
-                    .0,
-            )
+            let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
+            inner_tcp::track(config, selected, &target, remote, Box::new(stream))
         };
         let mut control = match &self.tls {
             Some(tls) => Either::Right(tls.connect_stream(stream).await?),

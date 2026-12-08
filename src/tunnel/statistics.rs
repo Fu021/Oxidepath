@@ -109,9 +109,16 @@ fn serialize_connections<S: Serializer>(
 impl Serialize for Metadata {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut object = serializer.serialize_struct("Metadata", 25)?;
+        let address = |socket: SocketAddr| {
+            if self.inbound_type == "Inner" && socket.ip().is_unspecified() {
+                String::new()
+            } else {
+                socket.ip().to_canonical().to_string()
+            }
+        };
         object.serialize_field("network", self.network)?;
         object.serialize_field("type", self.inbound_type)?;
-        object.serialize_field("sourceIP", &self.source.ip().to_canonical().to_string())?;
+        object.serialize_field("sourceIP", &address(self.source))?;
         object.serialize_field(
             "destinationIP",
             &self
@@ -125,7 +132,7 @@ impl Serialize for Metadata {
         object.serialize_field("destinationIPASN", &self.destination_asn)?;
         object.serialize_field("sourcePort", &self.source.port().to_string())?;
         object.serialize_field("destinationPort", &self.destination_port.to_string())?;
-        object.serialize_field("inboundIP", &self.inbound.ip().to_canonical().to_string())?;
+        object.serialize_field("inboundIP", &address(self.inbound))?;
         object.serialize_field("inboundPort", &self.inbound.port().to_string())?;
         object.serialize_field("inboundName", &self.inbound_name)?;
         object.serialize_field("inboundUser", &self.inbound_user)?;
@@ -186,6 +193,7 @@ pub struct Guard {
     manager: Arc<Manager>,
     pub connection: Arc<Connection>,
     pub cancelled: watch::Receiver<bool>,
+    count_global: bool,
 }
 
 pub fn make_id() -> String {
@@ -309,6 +317,14 @@ impl Manager {
             let network = metadata.network.to_ascii_uppercase();
             format!("[{network}] {source} --> {target} {route}")
         });
+        self.track(metadata, true)
+    }
+
+    pub(super) fn register_inner(self: &Arc<Self>, metadata: Metadata) -> Guard {
+        self.track(metadata, false)
+    }
+
+    fn track(self: &Arc<Self>, metadata: Metadata, count_global: bool) -> Guard {
         let id = make_id();
         let start = SystemTime::now();
         let (cancel, cancelled) = watch::channel(false);
@@ -329,6 +345,7 @@ impl Manager {
             manager: Arc::clone(self),
             connection,
             cancelled,
+            count_global,
         }
     }
 
@@ -403,18 +420,22 @@ impl Guard {
         self.connection
             .upload
             .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .upload
-            .fetch_add(amount as u64, Ordering::Relaxed);
+        if self.count_global {
+            self.manager
+                .upload
+                .fetch_add(amount as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn downloaded(&self, amount: usize) {
         self.connection
             .download
             .fetch_add(amount as u64, Ordering::Relaxed);
-        self.manager
-            .download
-            .fetch_add(amount as u64, Ordering::Relaxed);
+        if self.count_global {
+            self.manager
+                .download
+                .fetch_add(amount as u64, Ordering::Relaxed);
+        }
     }
 }
 
