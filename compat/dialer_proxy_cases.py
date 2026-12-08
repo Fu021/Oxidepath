@@ -121,7 +121,7 @@ def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address)
     with udp_socket(timeout=2) as relay, socks_upstream(udp_relay=relay) as upstream, stream_origin() as ready:
         upstream.relay_address = LOOPBACK
         for label, rules in (("forward", ["MATCH,DIRECT"]), ("blocked", ["NETWORK,UDP,REJECT", "MATCH,DIRECT"])):
-            first, controller, proxy = available_ports(3, udp=True)
+            first, controller, proxy, local_controller = available_ports(4, udp=True)
             first_config = {
                 "mixed-port": first, "external-controller": f"{LOOPBACK}:{controller}",
                 "secret": SECRET, "rules": rules,
@@ -133,15 +133,21 @@ def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address)
                     "port": upstream.server_address[1], "udp": True, "dialer-proxy": "First",
                 },
             ]
-            config = {"mixed-port": proxy, "proxies": proxies, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Last"]}
+            config = {
+                "mixed-port": proxy, "proxies": proxies, "secret": SECRET,
+                "external-controller": f"{LOOPBACK}:{local_controller}",
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Last"],
+            }
             with (
                 running_service(reference, json.dumps(first_config), first),
                 running_service(binary, json.dumps(config), proxy),
                 udp_socket(timeout=2) as client,
             ):
                 wait_for_controller(controller)
+                wait_for_controller(local_controller)
                 wait_for_stream(first, ready)
                 wait_for_stream(proxy, ready)
+                before = request(local_controller, "/connections")["body"]
                 datagrams = []
                 for host, payload in ((LOOPBACK, b"first"), ("::1", b""), (LOOPBACK, b"again")):
                     packet = b"\0\0\0" + socks_address(host, 12345) + payload
@@ -171,7 +177,35 @@ def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address)
                 results[f"dialer-proxy-udp-{label}"] = {
                     "control-reached": associated, "datagrams": datagrams, "via-dialer": first_udp,
                 }
+                if datagrams and label == "forward":
+                    results["dialer-proxy-udp-tracking"] = observe_udp_tracking(
+                        local_controller, relay.getsockname()[1], before,
+                    )
     return results
+
+
+def observe_udp_tracking(controller, relay_port, before):
+    def inner_udp(snapshot):
+        return [
+            entry for entry in snapshot["connections"] or []
+            if entry["metadata"]["network"] == "udp" and entry["metadata"]["type"] == "Inner"
+        ]
+
+    body = wait_snapshot(controller, inner_udp)
+    (entry,) = inner_udp(body)
+    fields = entry["metadata"] | {
+        "destinationPort": entry["metadata"]["destinationPort"] == str(relay_port),
+    }
+    status = request(controller, "/connections/" + entry["id"], "DELETE")["status"]
+    wait_snapshot(controller, lambda state: not any(
+        item["metadata"]["network"] == "udp" for item in state["connections"] or []
+    ))
+    return {
+        "chains": entry["chains"], "metadata": fields,
+        "upload": entry["upload"], "download": entry["download"], "close": status,
+        "global-upload": body["uploadTotal"] - before["uploadTotal"],
+        "global-download": body["downloadTotal"] - before["downloadTotal"],
+    }
 
 
 def exercise_dialer_proxy_metadata(binary, running_service):

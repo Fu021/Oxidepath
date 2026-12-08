@@ -12,25 +12,23 @@ use crate::{config::Config, outbound::Selection};
 
 use super::{
     BoxedProxyStream, Target,
-    statistics::{Metadata, Metered},
+    statistics::{Guard, Metadata, Metered},
 };
 
-pub(crate) fn track(
+pub(crate) fn register(
     config: &Config,
     selection: Selection,
     target: &Target,
-    remote: IpAddr,
-    stream: BoxedProxyStream,
-) -> BoxedProxyStream {
-    let Some(manager) = &config.connection_manager else {
-        return stream;
-    };
+    remote: String,
+    network: &'static str,
+) -> Option<Guard> {
+    let manager = config.connection_manager.as_ref()?;
     let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
     let destination = target.host.parse().ok();
-    let guard = manager.register_inner(Metadata {
+    Some(manager.register_inner(Metadata {
         source: unspecified,
         inbound: unspecified,
-        network: "tcp",
+        network,
         inbound_type: "Inner",
         dscp: 0,
         inbound_name: "".into(),
@@ -47,14 +45,26 @@ pub(crate) fn track(
         source_asn: String::new(),
         destination_asn: String::new(),
         destination_port: target.port,
-        remote: remote.to_string(),
+        remote,
         proxy: selection.policy.name().into(),
         groups: selection.groups,
         provider: selection.provider,
         dns_mode: "normal",
         rule: None,
         process: None,
-    });
+    }))
+}
+
+pub(crate) fn track_tcp(
+    config: &Config,
+    selection: Selection,
+    target: &Target,
+    remote: IpAddr,
+    stream: BoxedProxyStream,
+) -> BoxedProxyStream {
+    let Some(guard) = register(config, selection, target, remote.to_string(), "tcp") else {
+        return stream;
+    };
     let mut cancelled = guard.cancelled.clone();
     let cancelled = Box::pin(async move {
         let _ = cancelled.wait_for(|cancelled| *cancelled).await;

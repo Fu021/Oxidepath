@@ -2,7 +2,7 @@ pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria2;
-pub(crate) mod inner_tcp;
+pub(crate) mod inner;
 pub(crate) mod quic;
 mod reject;
 pub(crate) mod shadowaead;
@@ -196,7 +196,7 @@ async fn dial_chain(
     }
     let (stream, remote) =
         dial_policy_endpoint(&selection.policy, &target, config, resolver).await?;
-    let mut stream = inner_tcp::track(config, selection, &target, remote, Box::new(stream));
+    let mut stream = inner::track_tcp(config, selection, &target, remote, Box::new(stream));
     let mut pending = pending.into_iter().rev().peekable();
     while let Some((selection, target)) = pending.next() {
         let Policy::Proxy(proxy) = &selection.policy else {
@@ -208,7 +208,7 @@ async fn dial_chain(
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
         if pending.peek().is_some() {
-            stream = inner_tcp::track(config, selection, &target, remote, stream);
+            stream = inner::track_tcp(config, selection, &target, remote, stream);
         }
     }
     Ok((

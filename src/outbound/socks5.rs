@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
+    sync::watch,
 };
 use tokio_util::either::Either;
 
@@ -18,8 +19,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_endpoint, dial_policy, inner_tcp, select_dialer,
-        statistics::make_id,
+        BoxedProxyStream, Network, Target, dial_endpoint, dial_policy, inner, select_dialer,
+        statistics::{Guard, make_id},
     },
 };
 
@@ -75,6 +76,12 @@ pub(crate) struct Socks5Association {
 pub(crate) struct Socks5Datagrams {
     socket: UdpSocket,
     relay_headers: Vec<u8>,
+    accounting: Vec<RelayAccounting>,
+}
+
+struct RelayAccounting {
+    header_size: usize,
+    guard: Guard,
 }
 
 impl Socks5Datagrams {
@@ -85,7 +92,11 @@ impl Socks5Datagrams {
         let mut frame = Vec::with_capacity(self.relay_headers.len() + packet.len());
         frame.extend_from_slice(&self.relay_headers);
         frame.extend_from_slice(packet);
-        self.socket.send(&frame).await
+        let size = self.socket.send(&frame).await?;
+        for relay in &self.accounting {
+            relay.guard.uploaded(size.saturating_sub(relay.header_size));
+        }
+        Ok(size)
     }
 
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -95,6 +106,9 @@ impl Socks5Datagrams {
         loop {
             let size = self.socket.recv(buffer).await?;
             if buffer[..size].starts_with(&self.relay_headers) {
+                for relay in &self.accounting {
+                    relay.guard.downloaded(size - relay.header_size);
+                }
                 let prefix = self.relay_headers.len();
                 buffer.copy_within(prefix..size, 0);
                 return Ok(size - prefix);
@@ -105,17 +119,30 @@ impl Socks5Datagrams {
 
 pub(crate) enum Socks5Controls {
     Direct(Stream),
-    Chained(Vec<BoxedProxyStream>),
+    Chained {
+        controls: Vec<BoxedProxyStream>,
+        cancelled: Vec<watch::Receiver<bool>>,
+    },
 }
 
 impl Socks5Controls {
     pub async fn closed(&mut self) {
         match self {
             Self::Direct(control) => wait_for_close(control).await,
-            Self::Chained(controls) => {
+            Self::Chained {
+                controls,
+                cancelled,
+            } => {
                 let mut pending: FuturesUnordered<_> =
                     controls.iter_mut().map(wait_for_close).collect();
-                pending.next().await;
+                let mut trackers: FuturesUnordered<_> = cancelled
+                    .iter_mut()
+                    .map(|receiver| receiver.wait_for(|cancelled| *cancelled))
+                    .collect();
+                tokio::select! {
+                    _ = pending.next() => {},
+                    _ = trackers.next(), if !trackers.is_empty() => {},
+                }
             }
         }
     }
@@ -204,7 +231,13 @@ impl Socks5 {
         if relay.ip().is_unspecified() {
             relay.set_ip(peer);
         }
-        open_datagrams(relay, Vec::new(), Socks5Controls::Direct(control)).await
+        open_datagrams(
+            relay,
+            Vec::new(),
+            Vec::new(),
+            Socks5Controls::Direct(control),
+        )
+        .await
     }
 
     async fn associate_chained(
@@ -229,7 +262,7 @@ impl Socks5 {
             if matches!(selected.policy, Policy::Direct | Policy::Compatible) && selected.udp {
                 break;
             }
-            let Policy::Proxy(entry) = selected.policy else {
+            let Policy::Proxy(entry) = &selected.policy else {
                 return Err(io::ErrorKind::Unsupported.into());
             };
             let Entry::Socks5(proxy) = entry.as_ref() else {
@@ -245,19 +278,40 @@ impl Socks5 {
                 ));
             }
             let (control, next_relay) = proxy.chained_control(config, resolver).await?;
-            relays.push(target);
             controls.push(control);
             relay = next_relay;
             dialer.clone_from(&proxy.dialer_proxy);
+            let remote = proxy.server.host.clone();
+            relays.push((target, selected, remote));
         }
 
         let mut headers = Vec::new();
+        let mut accounting = Vec::new();
         // The proxy closest to the socket reads the outermost SOCKS5 header.
-        for target in relays.iter().rev() {
+        for (target, selection, remote) in relays.into_iter().rev() {
             headers.extend_from_slice(&[0; 3]);
-            encode_socks_address(target, &mut headers)?;
+            encode_socks_address(&target, &mut headers)?;
+            if let Some(guard) = inner::register(config, selection, &target, remote, "udp") {
+                accounting.push(RelayAccounting {
+                    header_size: headers.len(),
+                    guard,
+                });
+            }
         }
-        open_datagrams(relay, headers, Socks5Controls::Chained(controls)).await
+        let cancelled = accounting
+            .iter()
+            .map(|relay| relay.guard.cancelled.clone())
+            .collect();
+        open_datagrams(
+            relay,
+            headers,
+            accounting,
+            Socks5Controls::Chained {
+                controls,
+                cancelled,
+            },
+        )
+        .await
     }
 
     async fn chained_control(
@@ -279,7 +333,7 @@ impl Socks5 {
                 target.host = ip.to_string();
             }
             let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
-            inner_tcp::track(config, selected, &target, remote, Box::new(stream))
+            inner::track_tcp(config, selected, &target, remote, Box::new(stream))
         };
         let mut control = match &self.tls {
             Some(tls) => Either::Right(tls.connect_stream(stream).await?),
@@ -417,6 +471,7 @@ impl Socks5 {
 async fn open_datagrams(
     relay: SocketAddr,
     relay_headers: Vec<u8>,
+    accounting: Vec<RelayAccounting>,
     control: Socks5Controls,
 ) -> io::Result<Socks5Association> {
     let socket = crate::egress::udp(relay, None).await?;
@@ -425,6 +480,7 @@ async fn open_datagrams(
         datagrams: Socks5Datagrams {
             socket,
             relay_headers,
+            accounting,
         },
         control,
     })
