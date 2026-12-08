@@ -138,6 +138,7 @@ pub(crate) struct RawListener {
     client_auth_cert: Option<String>,
     ws_path: Option<String>,
     grpc_service_name: Option<String>,
+    xhttp_config: Option<vless::xhttp::Options>,
     ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
     mux_option: Option<super::mux::RawOptions>,
     #[serde(default)]
@@ -429,8 +430,12 @@ impl NamedListener {
                 raw.allow_insecure.unwrap_or_default(),
                 raw.ws_path.unwrap_or_default(),
                 raw.grpc_service_name.unwrap_or_default(),
+                raw.xhttp_config.unwrap_or_default(),
             )
             .map_err(|error| error.to_string())?;
+            if !server.enabled() {
+                ports.clear();
+            }
             (None, Some(Server::Vless(server)), None)
         } else if protocol == Protocol::Trojan {
             let raw_users = match raw.users {

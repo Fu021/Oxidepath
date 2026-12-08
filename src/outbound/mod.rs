@@ -29,7 +29,7 @@ mod vless;
 mod vmess;
 pub(crate) mod websocket;
 mod wireguard;
-mod xhttp;
+pub(crate) mod xhttp;
 
 use std::{
     collections::{HashMap, HashSet},

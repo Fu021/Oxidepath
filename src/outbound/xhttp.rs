@@ -1,6 +1,6 @@
 pub(super) mod h3;
 mod http1_upload;
-mod layout;
+pub(crate) mod layout;
 mod reuse;
 
 use std::{
@@ -100,7 +100,7 @@ pub(super) enum DownloadTransport {
 
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
-enum RangeOption {
+pub(crate) enum RangeOption {
     Text(String),
     Number(usize),
 }
@@ -112,7 +112,7 @@ impl Default for RangeOption {
 }
 
 impl RangeOption {
-    fn parse(self, fallback: RangeInclusive<usize>) -> Option<RangeInclusive<usize>> {
+    pub(crate) fn parse(self, fallback: RangeInclusive<usize>) -> Option<RangeInclusive<usize>> {
         match self {
             Self::Number(number) => Some(number..=number),
             Self::Text(text) => {
@@ -301,7 +301,7 @@ impl Client {
         let http1 = protocol(alpn) == "http/1.1";
         let host = authority(&options.host, default_host)?;
         let layout = Arc::new(Layout::new(options.layout)?);
-        let path = normalize_path(options.path, &layout);
+        let path = normalize_path(options.path, layout.uses_path());
         let method = if options.uplink_http_method.is_empty() {
             Method::POST
         } else {
@@ -324,7 +324,7 @@ impl Client {
                 let host = settings.host.as_deref().unwrap_or(&options.host);
                 requests.host = authority(host, &endpoint.servername)?;
                 if let Some(path) = settings.path {
-                    requests.path = normalize_path(path, &requests.layout);
+                    requests.path = normalize_path(path, requests.layout.uses_path());
                 }
                 if let Some(headers) = settings.headers {
                     requests.headers = request_headers(headers)?;
@@ -577,11 +577,11 @@ fn authority(host: &str, fallback: &str) -> io::Result<Authority> {
     host.parse().map_err(io::Error::other)
 }
 
-fn normalize_path(mut path: String, layout: &Layout) -> String {
+pub(crate) fn normalize_path(mut path: String, uses_path: bool) -> String {
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
-    if layout.uses_path() && !path.ends_with('/') {
+    if uses_path && !path.ends_with('/') {
         path.push('/');
     }
     path

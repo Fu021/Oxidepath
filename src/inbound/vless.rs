@@ -1,3 +1,5 @@
+pub(super) mod xhttp;
+
 use std::{
     collections::HashMap,
     io,
@@ -37,6 +39,8 @@ pub(super) struct Server {
     tls: Option<TlsAcceptor>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
+    xhttp: Option<Arc<xhttp::Server>>,
+    started: bool,
 }
 
 struct User {
@@ -52,18 +56,22 @@ impl Server {
         allow_insecure: bool,
         websocket_path: String,
         grpc_service: String,
+        xhttp_options: xhttp::Options,
     ) -> io::Result<Self> {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("VLESS ws-path must start with a slash"));
         }
-        let mut alpn = Vec::new();
-        if !websocket_path.is_empty() {
-            alpn.push(b"http/1.1".to_vec());
-        }
+        let xhttp = xhttp::Server::new(xhttp_options);
+        let started = xhttp.is_ok();
+        let xhttp = xhttp.ok().flatten().map(Arc::new);
         let grpc_path =
             (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
-        if grpc_path.is_some() {
-            alpn.insert(0, b"h2".to_vec());
+        let mut alpn = Vec::new();
+        if grpc_path.is_some() || xhttp.is_some() {
+            alpn.push(b"h2".to_vec());
+        }
+        if !websocket_path.is_empty() || xhttp.is_some() {
+            alpn.push(b"http/1.1".to_vec());
         }
         let tls = tls_options.acceptor(directory, alpn)?;
         if tls.is_none() && !allow_insecure {
@@ -92,7 +100,13 @@ impl Server {
             tls,
             websocket_path,
             grpc_path,
+            xhttp,
+            started,
         })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.started
     }
 
     pub async fn serve(
@@ -105,6 +119,7 @@ impl Server {
         if self.has_vision
             && self.grpc_path.is_none()
             && self.websocket_path.is_empty()
+            && self.xhttp.is_none()
             && let Some(tls) = &self.tls
         {
             let stream = timeout(
@@ -120,6 +135,24 @@ impl Server {
             )),
             None => Either::Left(stream),
         };
+        if let Some(xhttp) = &self.xhttp {
+            let mut first = [0; 4];
+            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
+            let stream = Replay {
+                prefix: Bytes::copy_from_slice(&first),
+                stream,
+            };
+            return xhttp
+                .serve(
+                    stream,
+                    &first == b"PRI ",
+                    &self.users,
+                    peer,
+                    snapshot,
+                    manager,
+                )
+                .await;
+        }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             if self.websocket_path.is_empty() {
