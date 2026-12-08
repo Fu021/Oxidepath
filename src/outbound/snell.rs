@@ -1,14 +1,13 @@
 use std::{io, net::IpAddr, path::Path, sync::Arc};
 
 use serde::Deserialize;
-use tokio::net::TcpStream;
 use tokio_util::{bytes::Bytes, either::Either};
 
 use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, dial_endpoint,
+        ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
         snell::{self, Pool, Version, obfs},
         statistics::make_id,
     },
@@ -29,6 +28,7 @@ pub(crate) struct SnellOptions {
     mode: String,
     obfs_opts: serde_json::Value,
     client_fingerprint: String,
+    dialer_proxy: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -92,7 +92,7 @@ impl SnellTransport {
         ))
     }
 
-    async fn wrap(&self, socket: TcpStream) -> io::Result<snell::Socket> {
+    async fn wrap<Io: ProxyIo>(&self, socket: Io) -> io::Result<snell::SecuredSocket<Io>> {
         match self {
             Self::Obfs(mode) => Ok(Either::Left(obfs::Socket::new(socket, mode.clone()))),
             Self::ShadowTls(client) => Ok(Either::Right(client.connect(socket).await?)),
@@ -106,6 +106,7 @@ pub(crate) struct Snell {
     pub health: super::HealthHistory,
     pub server: Target,
     pub udp: bool,
+    pub dialer_proxy: String,
     psk: Bytes,
     version: Version,
     pool: Option<Arc<Pool>>,
@@ -154,6 +155,7 @@ impl Snell {
                 port: options.port,
             },
             udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
             psk: Bytes::from(options.psk),
             version,
             pool: reuse.then(Arc::default),
@@ -164,15 +166,12 @@ impl Snell {
     pub async fn connect(
         &self,
         target: &Target,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(snell::Stream, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
         snell::Stream::connect(
-            async {
-                let socket = dial_endpoint(&self.server, config, resolver).await?;
-                let remote = socket.peer_addr()?.ip().to_canonical();
-                Ok((self.transport.wrap(socket).await?, remote))
-            },
+            self.open_socket(config, resolver),
             self.psk.clone(),
             &self.version,
             target,
@@ -181,8 +180,32 @@ impl Snell {
         .await
     }
 
-    pub async fn associate(&self, socket: TcpStream) -> io::Result<snell::Association> {
-        let socket = self.transport.wrap(socket).await?;
+    pub async fn associate(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<snell::Association> {
+        let (socket, _) = self.open_socket(config, resolver).await?;
         snell::Stream::associate(socket, self.psk.clone(), &self.version).await
+    }
+
+    async fn open_socket(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(snell::Socket, IpAddr)> {
+        if self.dialer_proxy.is_empty() {
+            let socket = dial_endpoint(&self.server, config, resolver.map(Arc::as_ref)).await?;
+            let remote = socket.peer_addr()?.ip().to_canonical();
+            Ok((Either::Left(self.transport.wrap(socket).await?), remote))
+        } else {
+            let (socket, remote) =
+                dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
+                    .await?;
+            Ok((
+                Either::Right(Box::new(self.transport.wrap(socket).await?)),
+                remote,
+            ))
+        }
     }
 }

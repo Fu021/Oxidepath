@@ -9,7 +9,7 @@ use crate::{
         AnyTlsAssociation, Entry, ShadowsocksAssociation, Socks5Association, TrojanAssociation,
         TuicAssociation, VlessAssociation, VmessAssociation, encode_socks_address,
     },
-    tunnel::{Target, dial_endpoint, hysteria2, snell},
+    tunnel::{Target, hysteria2, snell},
 };
 
 pub(in crate::dns::upstream) struct Datagram {
@@ -71,10 +71,9 @@ impl Datagram {
                 };
                 Transport::Shadowsocks(Box::new(association))
             }
-            Entry::Snell(proxy) => {
-                let stream = dial_endpoint(&proxy.server, config, resolver).await?;
-                Transport::Snell(Box::new(proxy.associate(stream).await?))
-            }
+            Entry::Snell(proxy) => Transport::Snell(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
             Entry::Socks5(proxy) => {
                 let association = proxy.associate(config, Some(dialer.resolver)).await?;
                 let mut header = vec![0, 0, 0];

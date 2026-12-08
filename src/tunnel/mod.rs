@@ -343,7 +343,8 @@ async fn dial_policy_endpoint(
                 return Ok((stream, remote));
             }
             if let Entry::Snell(proxy) = proxy.as_ref() {
-                let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
                         Either::Right(Either::Right(Box::new(stream))),

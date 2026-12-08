@@ -23,7 +23,7 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, dial_endpoint, hysteria2, route_target,
+        Network, Route, Target, hysteria2, route_target,
         statistics::{Guard, Manager, Metadata},
     },
 };
@@ -618,8 +618,8 @@ pub(super) async fn run_session(
                     let open = async {
                         match entry.as_ref() {
                             Entry::Snell(proxy) => {
-                                let stream = dial_endpoint(&proxy.server, config, resolver).await?;
-                                Box::pin(proxy.associate(stream)).await.map(Box::new).map(FramedAssociation::Snell)
+                                Box::pin(proxy.associate(config, snapshot.resolver.as_ref()))
+                                    .await.map(Box::new).map(FramedAssociation::Snell)
                             }
                             Entry::Vless(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless),
                             Entry::Vmess(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),

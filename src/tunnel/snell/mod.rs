@@ -12,14 +12,17 @@ use std::{
 };
 
 use futures_util::{Sink, SinkExt, Stream as FuturesStream, StreamExt};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
+};
 use tokio_util::{
     bytes::{Buf, Bytes},
     codec::Framed,
     either::Either,
 };
 
-use super::Target;
+use super::{BoxedProxyStream, Target};
 use record::{Codec, Mode, PACKET_LIMIT};
 
 pub(crate) enum Version {
@@ -32,7 +35,9 @@ pub(crate) enum Version {
     V6Raw,
 }
 
-pub(crate) type Socket = Either<obfs::Socket, crate::outbound::shadowtls::Stream>;
+pub(crate) type SecuredSocket<Io> =
+    Either<obfs::Socket<Io>, crate::outbound::shadowtls::Stream<Io>>;
+pub(crate) type Socket = Either<SecuredSocket<TcpStream>, BoxedProxyStream>;
 
 pub(crate) struct Stream {
     framed: Option<Transport>,
