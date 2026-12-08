@@ -8,12 +8,47 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{config::Config, outbound::Selection};
+use crate::{
+    config::Config,
+    outbound::{Policy, Selection},
+    runtime::Snapshot,
+};
 
 use super::{
-    BoxedProxyStream, Target,
+    BoxedProxyStream, Network, RouteSource, Target, TcpTunnel, dial, route_target,
     statistics::{Guard, Metadata, Metered},
 };
+
+pub(crate) async fn connect(
+    snapshot: &Snapshot,
+    proxy: &str,
+    target: Target,
+) -> io::Result<TcpTunnel> {
+    let resolver = snapshot.resolver.as_ref();
+    let source = RouteSource {
+        address: ([0, 0, 0, 0], 0).into(),
+        inbound_port: 0,
+        inbound_type: "Inner",
+        dscp: 0,
+        name: "",
+        proxy,
+        rule: "",
+        user: "",
+        sniff_host: "",
+    };
+    let route = route_target(
+        target,
+        source,
+        &snapshot.config,
+        resolver.map(|resolver| resolver.as_ref()),
+        Network::Tcp,
+    )
+    .await?
+    .filter(|route| !matches!(route.selection.policy, Policy::Reject | Policy::RejectDrop))
+    .ok_or(io::ErrorKind::PermissionDenied)?;
+    let (stream, _) = Box::pin(dial(&route, &snapshot.config, resolver)).await?;
+    Ok(stream)
+}
 
 pub(crate) fn register(
     config: &Config,

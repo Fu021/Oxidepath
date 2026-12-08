@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use hyper::{Method, Response, StatusCode, body::Bytes};
+use hyper::{Method, Request, Response, body::Bytes};
 use quinn::{
     Connection, Endpoint, EndpointConfig, RecvStream, Runtime, SendStream, TokioRuntime,
     TransportConfig, congestion::BbrProfile, crypto::rustls::QuicServerConfig,
@@ -40,8 +40,6 @@ pub(crate) struct Options {
     pub cwnd: i64,
     pub profile: BbrProfile,
 }
-
-type H3 = h3::server::Connection<h3_quinn::Connection, Bytes>;
 
 impl Server {
     pub(crate) fn new(tls: ServerConfig, options: Options) -> io::Result<Self> {
@@ -96,77 +94,51 @@ impl Server {
         )
     }
 
-    pub(crate) async fn authenticate(&self, connection: &Connection) -> io::Result<(Arc<str>, H3)> {
-        let mut h3 = H3::new(h3_quinn::Connection::new(connection.clone()))
-            .await
-            .map_err(io::Error::other)?;
-        while let Some(request) = h3.accept().await.map_err(io::Error::other)? {
-            let (request, mut stream) =
-                request.resolve_request().await.map_err(io::Error::other)?;
-            let uri = request.uri();
-            if request.method() == Method::POST
-                && uri.path() == "/auth"
-                && uri
-                    .authority()
-                    .is_some_and(|authority| authority.as_str() == "hysteria")
-                && let Some(password) = request
-                    .headers()
-                    .get("hysteria-auth")
-                    .and_then(|password| password.to_str().ok())
-                && let Some(user) = self.users.get(password)
-            {
-                let client_rate = request
-                    .headers()
-                    .get("hysteria-cc-rx")
-                    .and_then(|rate| rate.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if !(self.receive_rate > 0 && self.ignore_client_bandwidth && client_rate == 0) {
-                    let rate = match (self.receive_rate, self.ignore_client_bandwidth, client_rate)
-                    {
-                        (0, true, _) | (_, _, 0) => 0,
-                        (_, _, client) if self.send_rate == 0 => client,
-                        (_, _, client) => client.min(self.send_rate),
-                    };
-                    brutal::authorize(connection, rate);
-                    let response = Response::builder()
-                        .status(233)
-                        .header("hysteria-udp", "true")
-                        .header(
-                            "hysteria-cc-rx",
-                            if rate == 0 {
-                                "auto".to_owned()
-                            } else {
-                                self.receive_rate.to_string()
-                            },
-                        )
-                        .header("hysteria-padding", padding(256..2048))
-                        .body(())
-                        .map_err(io::Error::other)?;
-                    stream
-                        .send_response(response)
-                        .await
-                        .map_err(io::Error::other)?;
-                    stream.finish().await.map_err(io::Error::other)?;
-                    return Ok((user.clone(), h3));
-                }
-            }
-            let rejected = Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header("content-type", "text/plain; charset=utf-8")
-                .header("x-content-type-options", "nosniff")
-                .body(())
-                .unwrap();
-            stream
-                .send_response(rejected)
-                .await
-                .map_err(io::Error::other)?;
-            stream
-                .send_data(Bytes::from_static(b"404 page not found\n"))
-                .await
-                .map_err(io::Error::other)?;
-            stream.finish().await.map_err(io::Error::other)?;
+    pub(crate) fn authenticate(
+        &self,
+        connection: &Connection,
+        request: &Request<()>,
+    ) -> Option<(Arc<str>, Response<()>)> {
+        let uri = request.uri();
+        if request.method() != Method::POST
+            || uri.path() != "/auth"
+            || uri
+                .authority()
+                .is_none_or(|authority| authority.as_str() != "hysteria")
+        {
+            return None;
         }
-        Err(io::ErrorKind::UnexpectedEof.into())
+        let password = request.headers().get("hysteria-auth")?.to_str().ok()?;
+        let user = self.users.get(password)?;
+        let client_rate = request
+            .headers()
+            .get("hysteria-cc-rx")
+            .and_then(|rate| rate.to_str().ok()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        if self.receive_rate > 0 && self.ignore_client_bandwidth && client_rate == 0 {
+            return None;
+        }
+        let rate = match (self.receive_rate, self.ignore_client_bandwidth, client_rate) {
+            (0, true, _) | (_, _, 0) => 0,
+            (_, _, client) if self.send_rate == 0 => client,
+            (_, _, client) => client.min(self.send_rate),
+        };
+        brutal::authorize(connection, rate);
+        let response = Response::builder()
+            .status(233)
+            .header("hysteria-udp", "true")
+            .header(
+                "hysteria-cc-rx",
+                if rate == 0 {
+                    "auto".to_owned()
+                } else {
+                    self.receive_rate.to_string()
+                },
+            )
+            .header("hysteria-padding", padding(256..2048))
+            .body(())
+            .expect("valid Hysteria2 response");
+        Some((Arc::clone(user), response))
     }
 
     pub(crate) fn association(&self, connection: Connection, id: u32) -> Association {

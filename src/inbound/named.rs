@@ -104,6 +104,7 @@ pub(crate) struct RawListener {
     #[serde(default, deserialize_with = "crate::outbound::hysteria2::bandwidth")]
     down: u64,
     ignore_client_bandwidth: Option<bool>,
+    masquerade: Option<String>,
     udp_mtu: Option<usize>,
     max_idle_time: Option<u64>,
     token: Option<Vec<String>>,
@@ -306,6 +307,7 @@ impl NamedListener {
                     upload: raw.up,
                     download: raw.down,
                     ignore_client_bandwidth: raw.ignore_client_bandwidth.unwrap_or_default(),
+                    masquerade: raw.masquerade.unwrap_or_default(),
                     udp_mtu: raw.udp_mtu.unwrap_or_default(),
                     idle: raw.max_idle_time.unwrap_or_default(),
                     cwnd: raw.cwnd.unwrap_or_default(),

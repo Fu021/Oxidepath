@@ -15,41 +15,10 @@ use url::{Position, Url};
 
 use crate::{
     egress,
-    outbound::{Policy, connect_http_origin},
+    outbound::connect_http_origin,
     runtime::Snapshot,
-    tunnel::{Network, RouteSource, Target, dial, route_target},
+    tunnel::{Target, inner},
 };
-
-async fn connect(
-    snapshot: &Snapshot,
-    proxy: &str,
-    target: Target,
-) -> io::Result<crate::tunnel::TcpTunnel> {
-    let resolver = snapshot.resolver.as_ref();
-    let source = RouteSource {
-        address: ([0, 0, 0, 0], 0).into(),
-        inbound_port: 0,
-        inbound_type: "Inner",
-        dscp: 0,
-        name: "",
-        proxy,
-        rule: "",
-        user: "",
-        sniff_host: "",
-    };
-    let route = route_target(
-        target,
-        source,
-        &snapshot.config,
-        resolver.map(|resolver| resolver.as_ref()),
-        Network::Tcp,
-    )
-    .await?
-    .filter(|route| !matches!(route.selection.policy, Policy::Reject | Policy::RejectDrop))
-    .ok_or(io::ErrorKind::PermissionDenied)?;
-    let (stream, _) = Box::pin(dial(&route, &snapshot.config, resolver)).await?;
-    Ok(stream)
-}
 
 pub(super) async fn get(
     snapshot: Option<&Snapshot>,
@@ -82,7 +51,7 @@ pub(super) async fn get(
         port: url.port_or_known_default().expect("validated provider URL"),
     };
     let stream = match snapshot {
-        Some(snapshot) => Either::Left(Box::new(connect(snapshot, proxy, target).await?)),
+        Some(snapshot) => Either::Left(Box::new(inner::connect(snapshot, proxy, target).await?)),
         None => {
             let addresses = egress::lookup(&host, target.port, true).await?;
             Either::Right(egress::connect(&addresses, None).await?)

@@ -1,3 +1,5 @@
+mod masquerade;
+
 use std::{
     collections::{
         BTreeMap, HashMap,
@@ -10,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use hyper::body::Bytes;
 use quinn::{Connection, RecvStream, SendStream, congestion::BbrProfile};
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
@@ -25,12 +28,14 @@ use crate::{
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls};
+use masquerade::Masquerade;
 
 const INBOUND_TYPE: &str = "Hysteria2";
 
 pub(super) struct Server {
     pub(super) wire: server::Server,
     pub(super) revision: u64,
+    masquerade: Masquerade,
 }
 
 #[derive(Hash)]
@@ -44,6 +49,7 @@ pub(super) struct Options {
     pub upload: u64,
     pub download: u64,
     pub ignore_client_bandwidth: bool,
+    pub masquerade: String,
     pub udp_mtu: usize,
     pub idle: u64,
     pub cwnd: i64,
@@ -103,7 +109,12 @@ impl Server {
                 },
             },
         )?;
-        Ok(Self { wire, revision })
+        let masquerade = Masquerade::parse(&options.masquerade)?;
+        Ok(Self {
+            wire,
+            revision,
+            masquerade,
+        })
     }
     pub(super) async fn serve(
         &self,
@@ -112,7 +123,28 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (user, _http3) = self.wire.authenticate(connection).await?;
+        let mut http3 =
+            h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .map_err(io::Error::other)?;
+        let user = loop {
+            let request = http3
+                .accept()
+                .await
+                .map_err(io::Error::other)?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            let (request, mut stream) =
+                request.resolve_request().await.map_err(io::Error::other)?;
+            if let Some((user, response)) = self.wire.authenticate(connection, &request) {
+                stream
+                    .send_response(response)
+                    .await
+                    .map_err(io::Error::other)?;
+                stream.finish().await.map_err(io::Error::other)?;
+                break user;
+            }
+            self.masquerade.respond(stream, request, snapshot).await?;
+        };
         tokio::select! {
             result = serve_tcp(connection, peer, snapshot, manager, &user) => result,
             result = serve_udp(&self.wire, connection, peer, snapshot, manager, &user) => result,

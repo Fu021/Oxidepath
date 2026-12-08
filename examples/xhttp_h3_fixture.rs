@@ -17,6 +17,8 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
+#[path = "xhttp_h3_fixture/request.rs"]
+mod request;
 #[path = "xhttp_h3_fixture/transport_parameters.rs"]
 mod transport_parameters;
 
@@ -34,6 +36,11 @@ enum Requests {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, endpoint, authority, name] = args.as_slice()
+        && flag == "--request"
+    {
+        return request::run(endpoint.parse()?, authority, name).await;
+    }
     let [bind, upstream, certificate, key, rest @ ..] = args.as_slice() else {
         return Err(
             "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download|transport-parameters]".into(),
