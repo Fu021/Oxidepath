@@ -1,3 +1,5 @@
+pub(crate) mod server;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -286,7 +288,7 @@ impl Association {
         let mut destination = Vec::with_capacity(MAX_IP_ADDRESS);
         encode_packet_address(address, &mut destination);
         if self.session.protocol == Protocol::V4 {
-            let frame = encode_v4_packet(self.id, &destination, payload);
+            let frame = encode_v4_packet(u32::from(self.id), &destination, payload);
             if self.session.mode == RelayMode::Stream {
                 return send_stream(&self.session.connection, &frame).await;
             }
@@ -308,32 +310,15 @@ impl Association {
             let frame = encode_v5_packet(self.id, packet, 1, 0, &destination, payload);
             return send_stream(&self.session.connection, &frame).await;
         }
-        let connection = &self.session.connection;
-        let datagram_limit = connection
-            .max_datagram_size()
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        let part_size = datagram_limit
-            .checked_sub(PACKET_HEADER_V5 + destination.len())
-            .filter(|size| *size != 0)
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .min(self.session.max_fragment);
-        let count = u8::try_from(payload.len().div_ceil(part_size).max(1))
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        for index in 0..count {
-            let start = usize::from(index) * part_size;
-            let part = &payload[start..(start + part_size).min(payload.len())];
-            let target = if index == 0 {
-                &destination[..]
-            } else {
-                &[NO_ADDRESS]
-            };
-            let frame = encode_v5_packet(self.id, packet, count, index, target, part);
-            connection
-                .send_datagram_wait(frame.into())
-                .await
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
+        send_native_v5(
+            &self.session.connection,
+            self.id,
+            packet,
+            &destination,
+            payload,
+            self.session.max_fragment,
+        )
+        .await
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
@@ -356,6 +341,41 @@ impl Drop for Association {
             .remove(&self.id);
         let _ = self.session.dissociate.try_send(self.id);
     }
+}
+
+async fn send_native_v5(
+    connection: &Connection,
+    id: u16,
+    packet: u16,
+    destination: &[u8],
+    payload: &[u8],
+    max_fragment: usize,
+) -> io::Result<()> {
+    let datagram_limit = connection
+        .max_datagram_size()
+        .ok_or(io::ErrorKind::BrokenPipe)?;
+    let part_size = datagram_limit
+        .checked_sub(PACKET_HEADER_V5 + destination.len())
+        .filter(|size| *size != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .min(max_fragment);
+    let count = u8::try_from(payload.len().div_ceil(part_size).max(1))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    for index in 0..count {
+        let start = usize::from(index) * part_size;
+        let part = &payload[start..(start + part_size).min(payload.len())];
+        let target = if index == 0 {
+            destination
+        } else {
+            &[NO_ADDRESS]
+        };
+        let frame = encode_v5_packet(id, packet, count, index, target, part);
+        connection
+            .send_datagram_wait(frame.into())
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 async fn send_stream(connection: &Connection, frame: &[u8]) -> io::Result<()> {
@@ -431,10 +451,10 @@ async fn read_packet_stream(mut stream: RecvStream) -> io::Result<Bytes> {
     Ok(data.into())
 }
 
-fn encode_v4_packet(association: u16, address: &[u8], payload: &[u8]) -> Vec<u8> {
+fn encode_v4_packet(association: u32, address: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(PACKET_HEADER_V4 + address.len() + payload.len());
     frame.extend_from_slice(&[VERSION_V4, PACKET]);
-    frame.extend_from_slice(&u32::from(association).to_be_bytes());
+    frame.extend_from_slice(&association.to_be_bytes());
     frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     frame.extend_from_slice(address);
     frame.extend_from_slice(payload);
@@ -461,13 +481,21 @@ fn encode_v5_packet(
 }
 
 fn parse_v4_packet(frame: Bytes) -> Option<(u16, Fragment)> {
+    let (id, fragment) = parse_v4(frame, decode_packet_address)?;
+    Some((id.try_into().ok()?, fragment))
+}
+
+fn parse_v4<Address>(
+    frame: Bytes,
+    decode_target: impl FnOnce(&[u8]) -> io::Result<(Address, usize)>,
+) -> Option<(u32, Fragment<Address>)> {
     let header = frame.get(..PACKET_HEADER_V4)?;
     if header[..2] != [VERSION_V4, PACKET] {
         return None;
     }
-    let id = u16::try_from(u32::from_be_bytes(header[2..6].try_into().ok()?)).ok()?;
+    let id = u32::from_be_bytes(header[2..6].try_into().ok()?);
     let size = usize::from(u16::from_be_bytes(header[6..8].try_into().ok()?));
-    let (source, address_len) = decode_packet_address(&frame[PACKET_HEADER_V4..]).ok()?;
+    let (source, address_len) = decode_target(&frame[PACKET_HEADER_V4..]).ok()?;
     let offset = PACKET_HEADER_V4 + address_len;
     if frame.len() != offset + size {
         return None;
@@ -485,6 +513,13 @@ fn parse_v4_packet(frame: Bytes) -> Option<(u16, Fragment)> {
 }
 
 fn parse_v5_packet(frame: Bytes) -> Option<(u16, Fragment)> {
+    parse_v5(frame, decode_packet_address)
+}
+
+fn parse_v5<Address>(
+    frame: Bytes,
+    decode_target: impl FnOnce(&[u8]) -> io::Result<(Address, usize)>,
+) -> Option<(u16, Fragment<Address>)> {
     let header = frame.get(..PACKET_HEADER_V5)?;
     if header[..2] != [VERSION_V5, PACKET] {
         return None;
@@ -508,7 +543,7 @@ fn parse_v5_packet(frame: Bytes) -> Option<(u16, Fragment)> {
         }
         (None, 1)
     } else {
-        let (address, length) = decode_packet_address(&frame[PACKET_HEADER_V5..]).ok()?;
+        let (address, length) = decode_target(&frame[PACKET_HEADER_V5..]).ok()?;
         (Some(address), length)
     };
     let offset = PACKET_HEADER_V5 + address_len;

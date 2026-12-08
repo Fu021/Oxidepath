@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     runtime::Snapshot,
-    tunnel::{Target, statistics::Manager},
+    tunnel::{Target, statistics::Manager, uot::Version},
 };
 
 use super::{
@@ -31,11 +31,16 @@ pub(super) async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     manager: &Arc<Manager>,
     identity: (&'static str, &str),
 ) -> io::Result<()> {
-    if target.host.eq_ignore_ascii_case("sp.udp-over-tcp.arpa") {
-        return relay(client, false, peer, snapshot, manager, identity).await;
-    }
-    if target.host.eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa") {
-        return relay(client, true, peer, snapshot, manager, identity).await;
+    if let Some(version) = Version::for_host(&target.host) {
+        return relay(
+            client,
+            matches!(version, Version::V2),
+            peer,
+            snapshot,
+            manager,
+            identity,
+        )
+        .await;
     }
     peer.relay_framed(client, target, snapshot, manager, identity)
         .await

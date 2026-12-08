@@ -22,6 +22,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/inbound/` | `inbound/named.rs` |
 | `listener/sing_vless/`、`listener/trojan/` | `inbound/vless.rs`、`inbound/trojan.rs` |
 | `listener/sing_vmess/`、`listener/sing_shadowsocks/` | `inbound/vmess.rs`（握手在 `tunnel/vmess.rs`）、`inbound/shadowsocks.rs` |
+| `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
 | `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`tunnel/hysteria2/server.rs` |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |

@@ -10,7 +10,7 @@ from tuic_cases import PASSWORD, UUID
 from udp_cases import round_trip, udp_socket, wait_for_udp
 
 
-def exercise_tuic_uot(binary, reference, running_service, check_config, socks_address):
+def exercise_tuic_uot(binary, reference, running_service, check_config, socks_address, *, server_binary=None):
     base = {
         "name": "Relay", "type": "tuic", "server": LOOPBACK, "port": 12345,
         "uuid": UUID, "password": PASSWORD, "sni": "tuic-uot.test",
@@ -42,7 +42,7 @@ def exercise_tuic_uot(binary, reference, running_service, check_config, socks_ad
             "rules": ["MATCH,DIRECT"],
         }
         environment = {"SSL_CERT_FILE": str(authority[0])}
-        with running_service(reference, json.dumps(server), ready):
+        with running_service(server_binary or reference, json.dumps(server), ready):
             for version in (None, 1, 2):
                 node = base | {"port": upstream, "udp-over-stream": True}
                 if version is not None:

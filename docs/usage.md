@@ -578,6 +578,27 @@ rules:
 
 上游支持 ECH 时，可设置 `ech-opts.enable: true`。用 `ech-opts.config` 提供 Base64 配置列表，或省略该字段并通过 DNS HTTPS 记录获取配置。DNS 查询默认使用 `sni` 或服务器名称，也可通过 `ech-opts.query-server-name` 覆盖。
 
+## 配置 TUIC 入站
+
+```yaml
+listeners:
+  - name: tuic-server
+    type: tuic
+    listen: 127.0.0.1
+    port: 10445
+    token:
+      - replace-with-a-v4-token
+    users:
+      20c69ac0-c42a-405d-b78e-4733c4341950: replace-with-a-v5-password
+    certificate: server.pem
+    private-key: server-key.pem
+rules:
+  - IN-NAME,tuic-server,DIRECT
+  - MATCH,REJECT
+```
+
+同一 UDP 监听端口可用 `token` 列表认证 TUIC v4 客户端，并使用 `users` 中的 UUID 和密码认证 v5 客户端。可只配置需要的版本。v5 的 UUID 用作连接元数据和 `IN-USER` 的入站用户名。客户端可选择原生数据报、QUIC 单向流或 UoT v1/v2。
+
 ## 配置 TUIC 出站
 
 ```yaml

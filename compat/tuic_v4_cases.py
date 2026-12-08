@@ -20,7 +20,7 @@ SERVER_NAME = "tuic-v4.test"
 TARGET_NAME = "tuic-v4-origin.invalid"
 
 
-def exercise_tuic_v4(binary, reference, running_service, check_config, socks_address):
+def exercise_tuic_v4(binary, reference, running_service, check_config, socks_address, *, server_binary=None):
     results = {}
     base = {"name": "Relay", "type": "tuic", "server": LOOPBACK, "port": 443}
     for label, extra in (
@@ -84,7 +84,7 @@ def exercise_tuic_v4(binary, reference, running_service, check_config, socks_add
             "rules": [f"DST-PORT,{ready_origin},DIRECT", "MATCH,Use"],
         }
         with (
-            running_service(reference, json.dumps(server), server_ready, files=tls_files),
+            running_service(server_binary or reference, json.dumps(server), server_ready, files=tls_files),
             running_service(binary, json.dumps(client), proxy, environment=trust),
         ):
             wait_for_controller(controller)

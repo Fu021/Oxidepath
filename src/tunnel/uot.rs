@@ -16,6 +16,16 @@ pub(crate) enum Version {
 }
 
 impl Version {
+    pub(crate) fn for_host(host: &str) -> Option<Self> {
+        if host.eq_ignore_ascii_case("sp.udp-over-tcp.arpa") {
+            Some(Self::V1)
+        } else if host.eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa") {
+            Some(Self::V2)
+        } else {
+            None
+        }
+    }
+
     pub fn target(self) -> Target {
         Target {
             host: match self {

@@ -94,6 +94,7 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from tuic_cases import exercise_tuic
+from tuic_inbound_cases import exercise_tuic_inbound
 from tuic_uot_cases import exercise_tuic_uot
 from tuic_v4_cases import exercise_tuic_v4
 from proxy_provider_cases import (
@@ -1013,6 +1014,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_tuic_inbound(
+        binary, reference, fixture, running_service, check_config, socks_address,
     ))
     results.update(exercise_tuic_uot(
         binary, reference, running_service, check_config, socks_address,

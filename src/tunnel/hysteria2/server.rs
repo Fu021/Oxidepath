@@ -9,7 +9,7 @@ use std::{
 use hyper::{Method, Response, StatusCode, body::Bytes};
 use quinn::{
     Connection, Endpoint, EndpointConfig, RecvStream, Runtime, SendStream, TokioRuntime,
-    TransportConfig, VarInt, congestion::BbrProfile, crypto::rustls::QuicServerConfig,
+    TransportConfig, congestion::BbrProfile, crypto::rustls::QuicServerConfig,
 };
 use tokio_rustls::rustls::ServerConfig;
 
@@ -247,8 +247,4 @@ fn target(address: &str) -> Option<Target> {
         host: host.to_owned(),
         port: port.parse().ok()?,
     })
-}
-
-pub(crate) fn close(connection: &Connection) {
-    connection.close(VarInt::from_u32(0), b"");
 }

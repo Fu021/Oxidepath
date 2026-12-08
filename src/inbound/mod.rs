@@ -26,9 +26,10 @@ use crate::{
 pub(crate) mod access;
 mod anytls;
 mod http;
-pub(crate) mod hysteria2;
+mod hysteria2;
 mod mux;
 pub(crate) mod named;
+pub(crate) mod quic;
 pub(crate) mod shadowsocks;
 mod snell;
 pub(crate) mod socks5_udp;
@@ -36,6 +37,7 @@ pub(crate) mod tcp;
 mod tls;
 pub(crate) mod transparent;
 mod trojan;
+mod tuic;
 #[cfg(target_os = "linux")]
 pub(crate) mod tun;
 pub(crate) mod tunnel;
@@ -66,6 +68,7 @@ pub enum Protocol {
     AnyTls,
     Snell,
     Hysteria2,
+    Tuic,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -76,12 +79,12 @@ impl Protocol {
     pub fn supports_udp(self) -> bool {
         matches!(
             self,
-            Self::Socks5 | Self::Mixed | Self::Shadowsocks | Self::Tproxy | Self::Hysteria2
+            Self::Socks5 | Self::Mixed | Self::Shadowsocks | Self::Tproxy
         )
     }
 
     pub(crate) fn is_quic(self) -> bool {
-        self == Self::Hysteria2
+        matches!(self, Self::Hysteria2 | Self::Tuic)
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -96,6 +99,7 @@ impl Protocol {
             Self::AnyTls => "DEFAULT-ANYTLS",
             Self::Snell => "DEFAULT-SNELL",
             Self::Hysteria2 => "DEFAULT-HYSTERIA2",
+            Self::Tuic => "DEFAULT-TUIC",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]
@@ -300,7 +304,7 @@ impl Peer {
         identity: (&'static str, &str),
     ) -> io::Result<()> {
         let mut prefix = Vec::new();
-        let mut origin = self
+        let origin = self
             .sniff_and_open(
                 &mut client,
                 target,
@@ -310,15 +314,7 @@ impl Peer {
                 &mut prefix,
             )
             .await?;
-        let mut cancelled = origin.guard.cancelled.clone();
-        tokio::select! {
-            result = async {
-                write_prefix(&mut origin, &prefix).await?;
-                copy_bidirectional(&mut client, &mut origin).await
-            } => { result?; }
-            _ = cancelled.changed() => {}
-        }
-        Ok(())
+        relay_opened(&mut client, origin, &prefix).await
     }
 
     async fn sniff_and_open(
@@ -447,6 +443,22 @@ impl Peer {
         );
         Ok(Metered { stream, guard })
     }
+}
+
+async fn relay_opened(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    mut origin: Metered<TcpTunnel>,
+    prefix: &[u8],
+) -> io::Result<()> {
+    let mut cancelled = origin.guard.cancelled.clone();
+    tokio::select! {
+        result = async {
+            write_prefix(&mut origin, prefix).await?;
+            copy_bidirectional(client, &mut origin).await
+        } => { result?; }
+        _ = cancelled.changed() => {}
+    }
+    Ok(())
 }
 
 trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send + Sized + 'static {

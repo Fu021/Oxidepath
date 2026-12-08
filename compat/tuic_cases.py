@@ -24,7 +24,7 @@ def rejects(proxy, host, port):
         return True
 
 
-def exercise_tuic(client, reference, fixture, running_service, check_config, socks_address):
+def exercise_tuic(client, reference, fixture, running_service, check_config, socks_address, *, server_binary=None):
     results = {}
     with (
         tempfile.TemporaryDirectory() as temporary, stream_origin() as origin,
@@ -79,7 +79,7 @@ def exercise_tuic(client, reference, fixture, running_service, check_config, soc
             results[f"tuic-v5-window-config-{name}"] = check_config(
                 client, json.dumps({"proxies": [node | settings]}),
             )
-        with running_service(reference, json.dumps(server_config), ready):
+        with running_service(server_binary or reference, json.dumps(server_config), ready):
             for mode in ("native", "quic"):
                 relay = node | {"udp": False, "udp-relay-mode": mode, "max-udp-relay-packet-size": 600}
                 if mode == "quic":

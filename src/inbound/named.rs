@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, shadowsocks, snell, tls, trojan,
+    anytls, hysteria2, shadowsocks, snell, tls, trojan, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -31,6 +31,7 @@ enum Kind {
     AnyTls,
     Snell,
     Hysteria2,
+    Tuic,
     Tunnel,
     Redir,
     Tproxy,
@@ -105,6 +106,10 @@ pub(crate) struct RawListener {
     ignore_client_bandwidth: Option<bool>,
     udp_mtu: Option<usize>,
     max_idle_time: Option<u64>,
+    token: Option<Vec<String>>,
+    authentication_timeout: Option<u64>,
+    congestion_controller: Option<String>,
+    max_udp_relay_packet_size: Option<usize>,
     cwnd: Option<i64>,
     bbr_profile: Option<String>,
     initial_stream_receive_window: Option<u64>,
@@ -136,6 +141,7 @@ pub(super) enum Server {
     AnyTls(anytls::Server),
     Snell(snell::Server),
     Hysteria2(Box<hysteria2::Server>),
+    Tuic(Box<tuic::Server>),
 }
 
 pub(crate) struct NamedListener {
@@ -192,6 +198,7 @@ impl NamedListener {
             Kind::AnyTls => Protocol::AnyTls,
             Kind::Snell => Protocol::Snell,
             Kind::Hysteria2 => Protocol::Hysteria2,
+            Kind::Tuic => Protocol::Tuic,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -253,6 +260,31 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::Tuic {
+            let users = match raw.users {
+                Some(Users::Map(users)) => users,
+                Some(Users::List(_)) => {
+                    return Err("TUIC listener users must be a UUID-to-password mapping".into());
+                }
+                None => BTreeMap::new(),
+            };
+            let server = tuic::Server::new(
+                crate::tunnel::tuic::server::Options {
+                    tokens: raw.token.unwrap_or_default(),
+                    users,
+                    congestion: raw.congestion_controller.unwrap_or_default(),
+                    profile: raw.bbr_profile.unwrap_or_default(),
+                    cwnd: raw.cwnd.unwrap_or_default(),
+                    idle: raw.max_idle_time.unwrap_or_default(),
+                    auth_timeout: raw.authentication_timeout.unwrap_or_default(),
+                    max_fragment: raw.max_udp_relay_packet_size.unwrap_or_default(),
+                },
+                directory,
+                tls_options,
+                raw.alpn.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Tuic(Box::new(server))), None)
         } else if protocol == Protocol::Hysteria2 {
             let users = match raw.users {
                 Some(Users::Map(users)) => users,
@@ -527,6 +559,7 @@ impl NamedListener {
             name: Some(Arc::clone(&self.name)),
             revision: match &self.server {
                 Some(Server::Hysteria2(server)) => Some(server.revision),
+                Some(Server::Tuic(server)) => Some(server.revision),
                 _ => None,
             },
         })

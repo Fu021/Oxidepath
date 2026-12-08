@@ -27,12 +27,13 @@
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），控制器列表 | Restls、JLS，v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t` 检查配置，`-d` 和 `-f` 支持双短横线及等号写法，覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，空值恢复默认路径，支持相对文件及标准输入，`-config` 和 `CLASH_CONFIG_STRING` 读取标准 Base64 YAML 及优先级，`-ext-ctl` 和 `-secret` 覆盖启动时的控制器回环地址和认证密钥，无效 YAML、无效模式及未知规则目标 | 默认配置创建、更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
-| 命名监听器 | `http`、`socks`、`mixed`、`anytls`、`hysteria2`、`shadowsocks`、`snell`、`trojan`、`vless`、`vmess`、`tunnel`、`redir`、`tproxy`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
+| 命名监听器 | `http`、`socks`、`mixed`、`anytls`、`hysteria2`、`tuic`、`shadowsocks`、`snell`、`trojan`、`vless`、`vmess`、`tunnel`、`redir`、`tproxy`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关及无需 `force` 的热重载 | ECH、Reality、证书文件自动刷新、其他监听器类型、更多端口与绑定边界 |
 | Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4/IPv6 REDIRECT TCP、TPROXY TCP/UDP、规则拒绝、fake-IP 域名还原、连接元数据、UDP DSCP 选路、空数据报、UDP 多目标和回包源地址、热重载。IPv4 另覆盖指定出站 | 来源限制、更多路由组合、长连接和高负载 |
 | Linux TUN | IPv4/IPv6 TCP/UDP、fake-IP 域名及回包地址还原、TCP/UDP DNS 劫持、TCP 半关闭、空 UDP 数据报、控制器字段和重载。自动路由覆盖默认及自定义表和优先级、网段和接口包含与排除、UID 和 UID 范围筛选、出口探测及切换、DNS 上游绕过 TUN、重载及退出清理。nftables 自动重定向覆盖本机和转发的 IPv4/IPv6 TCP、转发 DNS、规则集标记模式的双栈 TCP/UDP、规则集更新和清理。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动重定向的更多规则集组合与重载边界、各模式的协议栈差异、复杂主机路由、多 UID 实机验证、实网长测及其他平台 |
 | 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
 | AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商和子流关闭，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ShadowTLS/ResTLS/JLS 入站包装、ECH、证书更新及配置诊断边界 |
 | Hysteria2 入站 | `type: hysteria2` 命名 QUIC/UDP 监听器，HTTP/3 密码认证、TLS 和客户端证书、TCP 域名及 IPv4/IPv6、并发流、UDP 多目标与会话隔离、分片和空数据报、Salamander 与 Gecko 混淆、`IN-USER`/`IN-NAME`/`IN-TYPE` 及连接元数据 | ECH、Realm、HTTP/3 `masquerade` 与认证后的 HTTP 请求、复用包装、带宽节奏和窗口边界 |
+| TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、0-RTT、拥塞与窗口的细节、其他配置和重连边界 |
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识及 `IN-USER`/`IN-NAME`/`IN-TYPE` | ShadowTLS/ResTLS/JLS 入站包装、超时与负载边界、配置诊断文案 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持传统 AEAD（AES-128/192/256-GCM、ChaCha20-IETF-Poly1305）和 AEAD-2022（AES-128/256-GCM、ChaCha20-Poly1305），AEAD-2022 AES-GCM `users` 多用户识别与 `IN-USER` 路由，原生 UDP（`udp: true`）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据 | 传统 AEAD 多用户、ShadowTLS/ResTLS/JLS/KcpTun 入站包装与更多重载边界 |
 | Trojan 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、接收 `Sec-WebSocket-Protocol` 中的 early data、gRPC（含与 WebSocket 共用监听端口）、`ss-option`（Trojan-Go Shadowsocks AEAD 加密层及无证书监听）、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | Reality、ECH 及更多重载边界 |
@@ -203,6 +204,8 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 `GET /dns/query` 差分覆盖默认 A、AAAA、CNAME、NXDOMAIN、非法类型、DNS 关闭和 Bearer 认证。该接口返回上游答复，可在配置 hosts 和 fake-IP 模式时查询上游记录。
 
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
+
+TUIC 入站用例让固定版客户端分别使用 v4 和 v5 的原生数据报、QUIC 单向流与 UoT，覆盖错误凭据、并发 TCP、UDP 会话隔离以及同端口接入两版客户端。v5 UUID 出现在入站元数据中，可用于 `IN-USER`。
 
 Hysteria2 入站用例使用固定版客户端验证仅 UDP 的 QUIC 监听、HTTP/3 密码认证、客户端证书、IP 和域名转发、并发连接、UDP 分片与会话隔离、混淆，以及入站名称、类型和用户选路。
 

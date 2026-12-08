@@ -10,12 +10,11 @@ use std::{
     sync::Arc,
 };
 
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt, congestion::BbrProfile};
-use tokio::{io::copy_bidirectional, net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
-use tokio_util::sync::CancellationToken;
+use quinn::{Connection, RecvStream, SendStream, congestion::BbrProfile};
+use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 use crate::{
-    runtime::{Runtime, Snapshot},
+    runtime::Snapshot,
     tunnel::{
         Target,
         hysteria2::{Obfuscation, ReceiveWindows, server},
@@ -25,15 +24,12 @@ use crate::{
     },
 };
 
-use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, named::Server as NamedServer, socks5_udp, tls,
-    write_prefix,
-};
+use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls};
 
 const INBOUND_TYPE: &str = "Hysteria2";
 
 pub(super) struct Server {
-    wire: server::Server,
+    pub(super) wire: server::Server,
     pub(super) revision: u64,
 }
 
@@ -109,72 +105,18 @@ impl Server {
         )?;
         Ok(Self { wire, revision })
     }
-}
-
-pub(crate) async fn listen(
-    socket: UdpSocket,
-    binding: Binding,
-    runtime: Arc<Runtime>,
-    manager: Arc<Manager>,
-    stop: CancellationToken,
-) -> io::Result<()> {
-    let listener = binding
-        .listener(&runtime.snapshot())
-        .ok_or(io::ErrorKind::NotFound)?;
-    let Listener::Named(named) = &listener else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    let Some(NamedServer::Hysteria2(server)) = &named.server else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    let endpoint = server.wire.endpoint(socket.into_std()?)?;
-    let local = endpoint.local_addr()?;
-    let mut tasks = JoinSet::new();
-    loop {
+    pub(super) async fn serve(
+        &self,
+        connection: &Connection,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let (user, _http3) = self.wire.authenticate(connection).await?;
         tokio::select! {
-            _ = stop.cancelled() => break,
-            Some(incoming) = endpoint.accept() => {
-                let snapshot = runtime.snapshot();
-                let Some(listener) = binding.listener(&snapshot) else { continue; };
-                let manager = manager.clone();
-                tasks.spawn(async move {
-                    let Ok(connection) = incoming.await else { return; };
-                    let peer = Peer {
-                        source: connection.remote_address(),
-                        inbound: local,
-                        dscp: 0,
-                        listener,
-                    };
-                    let Listener::Named(named) = &peer.listener else { return; };
-                    let Some(NamedServer::Hysteria2(server)) = &named.server else { return; };
-                    let _ = serve(&server.wire, &connection, &peer, &snapshot, &manager).await;
-                    server::close(&connection);
-                });
-            }
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            result = serve_tcp(connection, peer, snapshot, manager, &user) => result,
+            result = serve_udp(&self.wire, connection, peer, snapshot, manager, &user) => result,
         }
-    }
-    close_endpoint(endpoint, tasks).await;
-    Ok(())
-}
-
-async fn close_endpoint(endpoint: Endpoint, mut tasks: JoinSet<()>) {
-    endpoint.close(VarInt::from_u32(0), b"");
-    tasks.shutdown().await;
-    endpoint.wait_idle().await;
-}
-
-async fn serve(
-    server: &server::Server,
-    connection: &Connection,
-    peer: &Peer,
-    snapshot: &Arc<Snapshot>,
-    manager: &Arc<Manager>,
-) -> io::Result<()> {
-    let (user, _http3) = server.authenticate(connection).await?;
-    tokio::select! {
-        result = serve_tcp(connection, peer, snapshot, manager, &user) => result,
-        result = serve_udp(server, connection, peer, snapshot, manager, &user) => result,
     }
 }
 
@@ -227,18 +169,10 @@ async fn forward_tcp(
     if let Err(error) = &origin {
         server::respond(&mut send, Some(&error.to_string())).await?;
     }
-    let mut origin = origin?;
+    let origin = origin?;
     server::respond(&mut send, None).await?;
     let mut stream = quic::Stream::new(send, receive, Arc::new(()), 32 * 1024);
-    let mut cancelled = origin.guard.cancelled.clone();
-    tokio::select! {
-        result = async {
-            write_prefix(&mut origin, &prefix).await?;
-            copy_bidirectional(&mut stream, &mut origin).await
-        } => { result?; }
-        _ = cancelled.changed() => {}
-    }
-    Ok(())
+    relay_opened(&mut stream, origin, &prefix).await
 }
 
 struct UdpSession {
