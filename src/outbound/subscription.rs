@@ -57,7 +57,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         let scheme = scheme.to_ascii_lowercase();
         if matches!(
             scheme.as_str(),
-            "hysteria" | "hysteria2+realm" | "hy2+realm" | "ssr" | "mierus"
+            "hysteria2+realm" | "hy2+realm" | "ssr" | "mierus"
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -200,6 +200,7 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
                 }
             }
         }
+        "hysteria" => parse_hysteria(&parsed, &mut node),
         "hysteria2" | "hy2" => parse_hysteria2(&parsed, body, ports, &mut node),
         "trojan" => parse_trojan(&parsed, &mut node),
         "tuic" => parse_tuic(&parsed, body, &mut node)?,
@@ -276,6 +277,33 @@ fn split_hysteria2_ports(body: &str) -> (Cow<'_, str>, Option<&str>) {
         return (Cow::Owned(format!("{prefix}{first}{suffix}")), Some(ports));
     }
     (Cow::Borrowed(body), None)
+}
+
+fn parse_hysteria(url: &Url, node: &mut Map<String, Value>) {
+    node.insert("type".into(), "hysteria".into());
+    for (query, field) in [
+        ("peer", "sni"),
+        ("obfs", "obfs"),
+        ("auth", "auth-str"),
+        ("protocol", "protocol"),
+    ] {
+        node.insert(field.into(), query_value(url, query).into_owned().into());
+    }
+    let alpn = query_value(url, "alpn");
+    if !alpn.is_empty() {
+        node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
+    }
+    for (field, legacy) in [("up", "upmbps"), ("down", "downmbps")] {
+        let mut speed = query_value(url, field);
+        if speed.is_empty() {
+            speed = query_value(url, legacy);
+        }
+        node.insert(field.into(), speed.into_owned().into());
+    }
+    node.insert(
+        "skip-cert-verify".into(),
+        query_bool(&query_value(url, "insecure")).into(),
+    );
 }
 
 fn parse_hysteria2(url: &Url, body: &str, ports: Option<&str>, node: &mut Map<String, Value>) {

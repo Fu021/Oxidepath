@@ -223,7 +223,7 @@ ShadowTLS v3 握手重试用例检查首次会话 ID 的认证、重试后随机
 
 Hysteria2 用例以固定版作为 QUIC 上游，验证密码和证书拒绝、上游目标拒绝、TCP 并发流以及 UDP 会话隔离。用例将客户端 `udp-mtu` 设为 600 字节并双向传输约 3 KB 的数据报，以触发分片和重组。Salamander 和 Gecko 用例另外检查配置校验、TCP、分片 UDP 与错误混淆密码。
 
-Hysteria v1 用例让固定 mihomo 连接 Hysteria v1.3.5 的回环服务端。可用 `--hysteria-v1-server` 指定已下载的官方资产。用例覆盖普通 UDP、XPlus、WeChat、TLS 和密码校验、TCP Fast Open 与并发，以及 UDP 分片上行、IPv6 和空载荷。[官方发行版](https://github.com/HyNetworks/hysteria/releases/tag/v1.3.5) · [资产和 SHA-256](hysteria_v1_reference.json)
+Hysteria v1 用例让固定 mihomo 连接 Hysteria v1.3.5 的回环服务端。可用 `--hysteria-v1-server` 指定已下载的官方资产。用例覆盖普通 UDP、XPlus、WeChat、TLS 和密码校验、TCP Fast Open 与并发，以及 UDP 分片上行、IPv6 和空载荷。明文与 Base64 分享链接用例覆盖 `peer`、`auth`、带宽字段别名、XPlus 和 WeChat，以及密码和证书名称拒绝。[官方发行版](https://github.com/HyNetworks/hysteria/releases/tag/v1.3.5) · [资产和 SHA-256](hysteria_v1_reference.json)
 
 WireGuard 用例以 [`go.mod`](wireguard_fixture/go.mod) 和 [`go.sum`](wireguard_fixture/go.sum) 锁定独立 WireGuard-Go 夹具。夹具在回环提供 UDP 外层和双栈 TCP/UDP 回显，Rust 运行时只使用用户态 Rust 协议栈。
 

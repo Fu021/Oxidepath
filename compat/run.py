@@ -73,6 +73,7 @@ from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
 from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
+from hysteria_v1_link_cases import exercise_hysteria_v1_links
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
 from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
@@ -997,6 +998,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(exercise_hysteria_v1_links(binary, hysteria_v1, running_service, socks_address))
     results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
