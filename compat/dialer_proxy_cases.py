@@ -11,9 +11,10 @@ from health_cases import health_relay
 from http_outbound_cases import definition
 from outbound_cases import socks_upstream
 from reload_cases import available_ports, wait_for_controller
-from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from shadowsocks2022_cases import password
+from shadowsocks_cases import PASSWORD, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
-from udp_cases import udp_socket
+from udp_cases import round_trip, udp_socket
 
 
 def exercise_dialer_proxy(binary, running_service, check_config):
@@ -320,4 +321,55 @@ def exercise_dialer_provider(binary, running_service):
                 for relay in (first, second):
                     while not relay.requests.empty():
                         relay.requests.get_nowait()
+    return results
+
+
+def exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address):
+    results = {}
+    for cipher, key in (("aes-128-gcm", PASSWORD), ("2022-blake3-aes-128-gcm", password(16, 1))):
+        for plugin in ("", "http", "tls"):
+            with (
+                stream_origin() as origin, stream_origin() as ready, health_relay(LOOPBACK) as relay,
+                udp_socket(timeout=3) as target, udp_socket(timeout=3) as client,
+            ):
+                upstream, proxy, controller = available_ports(3, udp=True)
+                listener = {
+                    "name": "Server", "type": "shadowsocks", "listen": LOOPBACK,
+                    "port": upstream, "cipher": cipher, "password": key, "udp": False,
+                }
+                node = {
+                    "name": "SS", "type": "ss", "server": "ss.dialer.test", "port": upstream,
+                    "cipher": cipher, "password": key, "udp": True, "udp-over-tcp": True,
+                    "dialer-proxy": "First",
+                }
+                if plugin:
+                    listener["simple-obfs"] = {"enable": True, "mode": plugin}
+                    node |= {"plugin": "obfs", "plugin-opts": {"mode": plugin}}
+                config = {
+                    "mixed-port": proxy, "secret": SECRET, "external-controller": f"{LOOPBACK}:{controller}",
+                    "proxies": [definition(relay, "First"), node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,SS"],
+                }
+                server = {
+                    "listeners": [listener], "hosts": {"remote.dialer.test": LOOPBACK},
+                    "rules": ["MATCH,DIRECT"],
+                }
+                with (
+                    running_service(reference, json.dumps(server), upstream),
+                    running_service(binary, json.dumps(config), proxy),
+                ):
+                    wait_for_controller(controller)
+                    wait_for_stream(proxy, ready)
+                    tcp = stream_probe(proxy, "remote.dialer.test", origin, b"chained" * 300)
+                    request_tcp = relay.requests.get(timeout=2) if tcp else None
+                    address = socks_address(*target.getsockname())
+                    peer = round_trip(client, proxy, target, address, address)
+                    empty_peer = round_trip(client, proxy, target, address, address, payload=b"")
+                    request_udp = relay.requests.get(timeout=2)
+                    view = request(controller, "/proxies/SS")["body"]
+                    connect = ("CONNECT", f"ss.dialer.test:{upstream}")
+                    results[f"dialer-proxy-ss-{cipher}-{plugin or 'plain'}"] = {
+                        "tcp": tcp, "tcp-via-dialer": request_tcp == connect,
+                        "uot-same-session": peer == empty_peer, "uot-via-dialer": request_udp == connect,
+                        "dialer": view.get("dialer-proxy"),
+                    }
     return results

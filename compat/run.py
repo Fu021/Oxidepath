@@ -23,7 +23,7 @@ from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
 from dialer_proxy_cases import (
     exercise_dialer_provider, exercise_dialer_proxy, exercise_dialer_proxy_metadata,
-    exercise_dialer_proxy_udp,
+    exercise_dialer_proxy_shadowsocks, exercise_dialer_proxy_udp,
 )
 from dns_cases import (
     dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
@@ -906,6 +906,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_metadata(binary, running_service))
     results.update(exercise_dialer_proxy_udp(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_provider(binary, running_service))
+    results.update(exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

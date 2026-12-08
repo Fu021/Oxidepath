@@ -212,6 +212,7 @@ impl Entry {
         match self {
             Self::Http(proxy) => &proxy.dialer_proxy,
             Self::Socks5(proxy) => &proxy.dialer_proxy,
+            Self::Shadowsocks(proxy) => &proxy.dialer_proxy,
             _ => "",
         }
     }

@@ -19,7 +19,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_endpoint, dial_policy, inner, select_dialer,
+        BoxedProxyStream, Network, Target, dial_endpoint, dial_via_proxy, inner, select_dialer,
         statistics::{Guard, make_id},
     },
 };
@@ -325,15 +325,7 @@ impl Socks5 {
             relay_peer = Some(stream.peer_addr()?.ip().to_canonical());
             Box::new(stream)
         } else {
-            let selected = select_dialer(config, &self.dialer_proxy, &self.server, Network::Tcp)?;
-            let mut target = self.server.clone();
-            if matches!(selected.policy, Policy::Direct | Policy::Compatible)
-                && let Some(ip) = config.hosts.resolve(&target.host).1
-            {
-                target.host = ip.to_string();
-            }
-            let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
-            inner::track_tcp(config, selected, &target, remote, Box::new(stream))
+            dial_via_proxy(&self.dialer_proxy, &self.server, config, resolver).await?
         };
         let mut control = match &self.tls {
             Some(tls) => Either::Right(tls.connect_stream(stream).await?),

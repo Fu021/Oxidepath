@@ -2,6 +2,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Arc,
 };
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, MAX_TAG_LEN};
@@ -17,7 +18,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target,
+        BoxedProxyStream, Target, dial_endpoint, dial_via_proxy,
         shadowaead::{self, Cipher, crypto_error, zero_nonce},
         snell::obfs,
         statistics::make_id,
@@ -49,6 +50,8 @@ pub(crate) struct ShadowsocksOptions {
     plugin_opts: serde_json::Value,
     #[serde(default)]
     client_fingerprint: String,
+    #[serde(default)]
+    dialer_proxy: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -146,24 +149,21 @@ impl Plugin {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<TransportStream> {
-        match self {
-            Self::None => Ok(Either::Left(socket)),
-            Self::Obfs(mode) => Ok(Either::Right(Box::new(Either::Left(obfs::Socket::new(
-                socket,
-                mode.clone(),
-            ))))),
-            Self::ShadowTls(client) => Ok(Either::Right(Box::new(Either::Right(Either::Left(
-                client.connect(socket).await?,
-            ))))),
-            Self::V2ray(client) => Ok(Either::Right(Box::new(Either::Right(Either::Right(
+        let wrapped = match self {
+            Self::None => return Ok(Either::Left(socket)),
+            Self::Obfs(mode) => Either::Left(obfs::Socket::new(socket, mode.clone())),
+            Self::ShadowTls(client) => Either::Right(Either::Left(client.connect(socket).await?)),
+            Self::V2ray(client) => Either::Right(Either::Right(
                 client.connect(socket, config, resolver).await?,
-            ))))),
-        }
+            )),
+        };
+        Ok(Either::Right(Box::new(Either::Left(wrapped))))
     }
 }
 
-pub(super) type TransportStream =
-    Either<TcpStream, Box<Either<obfs::Socket, Either<shadowtls::Stream, v2ray_plugin::Stream>>>>;
+type PluginStream = Either<obfs::Socket, Either<shadowtls::Stream, v2ray_plugin::Stream>>;
+
+pub(super) type TransportStream = Either<TcpStream, Box<Either<PluginStream, BoxedProxyStream>>>;
 
 pub(crate) struct Shadowsocks {
     pub name: String,
@@ -172,6 +172,7 @@ pub(crate) struct Shadowsocks {
     pub server: Target,
     pub udp: bool,
     pub uot: Option<uot::Version>,
+    pub dialer_proxy: String,
     credentials: CipherCredentials,
     plugin: Plugin,
 }
@@ -237,6 +238,7 @@ impl Shadowsocks {
             server,
             udp: options.udp,
             uot: options.udp_over_tcp.then_some(uot_version),
+            dialer_proxy: options.dialer_proxy,
             credentials,
             plugin,
         })
@@ -250,6 +252,28 @@ impl Shadowsocks {
         resolver: Option<&Resolver>,
     ) -> io::Result<ShadowsocksStream> {
         let socket = self.plugin.wrap(socket, config, resolver).await?;
+        self.connect_transport(socket, target).await
+    }
+
+    pub async fn connect_chained(
+        &self,
+        stream: BoxedProxyStream,
+        target: &Target,
+    ) -> io::Result<ShadowsocksStream> {
+        let stream = match &self.plugin {
+            Plugin::None => stream,
+            Plugin::Obfs(mode) => Box::new(obfs::Socket::new(stream, mode.clone())),
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        self.connect_transport(Either::Right(Box::new(Either::Right(stream))), target)
+            .await
+    }
+
+    async fn connect_transport(
+        &self,
+        socket: TransportStream,
+        target: &Target,
+    ) -> io::Result<ShadowsocksStream> {
         let credentials = match &self.credentials {
             CipherCredentials::Legacy(credentials) => credentials,
             CipherCredentials::Aead2022(credentials) => {
@@ -269,6 +293,9 @@ impl Shadowsocks {
     }
 
     pub async fn associate(&self, address: SocketAddr) -> io::Result<ShadowsocksAssociation> {
+        if !matches!(self.dialer_proxy.as_str(), "" | "DIRECT" | "COMPATIBLE") {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let socket = crate::egress::udp(address, None).await?;
         socket.connect(address).await?;
         Ok(match &self.credentials {
@@ -288,15 +315,20 @@ impl Shadowsocks {
 
     pub async fn associate_uot(
         &self,
-        socket: TcpStream,
         version: uot::Version,
         address: SocketAddr,
-        config: &Config,
-        resolver: Option<&Resolver>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<ShadowsocksAssociation> {
-        let stream = self
-            .connect(socket, &version.target(), config, resolver)
-            .await?;
+        let target = version.target();
+        let stream = if self.dialer_proxy.is_empty() {
+            let resolver = resolver.map(Arc::as_ref);
+            let socket = dial_endpoint(&self.server, config, resolver).await?;
+            self.connect(socket, &target, config, resolver).await?
+        } else {
+            let stream = dial_via_proxy(&self.dialer_proxy, &self.server, config, resolver).await?;
+            self.connect_chained(stream, &target).await?
+        };
         Ok(ShadowsocksAssociation::Uot(Box::new(
             uot::Association::new(stream, version, address),
         )))

@@ -53,9 +53,8 @@ impl Datagram {
             )),
             Entry::Shadowsocks(proxy) => {
                 let association = if let Some(version) = proxy.uot {
-                    let stream = dial_endpoint(&proxy.server, config, resolver).await?;
                     proxy
-                        .associate_uot(stream, version, address, config, resolver)
+                        .associate_uot(version, address, config, Some(dialer.resolver))
                         .await?
                 } else {
                     let relay = config

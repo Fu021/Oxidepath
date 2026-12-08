@@ -205,6 +205,7 @@ async fn dial_chain(
         stream = match proxy.as_ref() {
             Entry::Http(proxy) => proxy.connect_chained(stream, &target).await?,
             Entry::Socks5(proxy) => proxy.connect_chained(stream, &target).await?,
+            Entry::Shadowsocks(proxy) => Box::new(proxy.connect_chained(stream, &target).await?),
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
         if pending.peek().is_some() {
@@ -216,6 +217,29 @@ async fn dial_chain(
             Either::Right(Either::Right(stream)),
         ))))),
         remote,
+    ))
+}
+
+pub(crate) async fn dial_via_proxy(
+    name: &str,
+    target: &Target,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<BoxedProxyStream> {
+    let selected = select_dialer(config, name, target, Network::Tcp)?;
+    let mut target = target.clone();
+    if matches!(selected.policy, Policy::Direct | Policy::Compatible)
+        && let Some(ip) = config.hosts.resolve(&target.host).1
+    {
+        target.host = ip.to_string();
+    }
+    let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
+    Ok(inner::track_tcp(
+        config,
+        selected,
+        &target,
+        remote,
+        Box::new(stream),
     ))
 }
 

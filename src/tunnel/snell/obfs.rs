@@ -58,8 +58,8 @@ impl Mode {
     }
 }
 
-pub(crate) struct Socket {
-    socket: TcpStream,
+pub(crate) struct Socket<Io = TcpStream> {
+    socket: Io,
     mode: Mode,
     first_write: bool,
     first_read: bool,
@@ -69,8 +69,8 @@ pub(crate) struct Socket {
     written: usize,
 }
 
-impl Socket {
-    pub fn new(socket: TcpStream, mode: Mode) -> Self {
+impl<Io: AsyncRead + AsyncWrite + Unpin> Socket<Io> {
+    pub fn new(socket: Io, mode: Mode) -> Self {
         Self {
             socket,
             mode,
@@ -143,7 +143,7 @@ impl Socket {
     }
 }
 
-impl AsyncRead for Socket {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Socket<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -196,7 +196,7 @@ impl AsyncRead for Socket {
     }
 }
 
-impl AsyncWrite for Socket {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Socket<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
