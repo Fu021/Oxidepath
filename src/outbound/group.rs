@@ -57,6 +57,7 @@ pub(crate) struct GroupOptions {
     pub exclude_filter: String,
     pub exclude_type: String,
     pub empty_fallback: String,
+    dialer_proxy: Option<serde_json::Value>,
     pub hidden: bool,
     pub icon: String,
     pub url: String,
@@ -73,6 +74,12 @@ impl GroupOptions {
     pub fn validate(&self) -> io::Result<()> {
         if self.kind.is_none() || self.name.is_empty() {
             return Err(invalid("proxy groups require a name and type"));
+        }
+        if self.dialer_proxy.is_some() {
+            eprintln!(
+                "The group [{}] with dialer-proxy configuration is not allowed, please set it directly on the proxy instead",
+                self.name
+            );
         }
         if self.kind() == GroupType::LoadBalance
             && self.strategy == Some(Strategy::RoundRobin)

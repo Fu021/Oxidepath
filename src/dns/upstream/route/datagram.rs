@@ -1,7 +1,6 @@
 use std::{io, net::SocketAddr};
 
 use hickory_proto::op::Message;
-use tokio::io::AsyncReadExt;
 
 use super::Dialer;
 use crate::{
@@ -74,8 +73,7 @@ impl Datagram {
                 Transport::Snell(Box::new(proxy.associate(stream).await?))
             }
             Entry::Socks5(proxy) => {
-                let control = dial_endpoint(&proxy.server, config, resolver).await?;
-                let association = proxy.associate(control).await?;
+                let association = proxy.associate(config, Some(dialer.resolver)).await?;
                 let mut header = vec![0, 0, 0];
                 encode_socks_address(
                     &Target {
@@ -158,21 +156,19 @@ impl Datagram {
 }
 
 impl Socks {
-    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+    async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(self.header.len() + packet.len());
         frame.extend_from_slice(&self.header);
         frame.extend_from_slice(packet);
-        self.association.socket.send(&frame).await?;
+        self.association.datagrams.send(&frame).await?;
         Ok(())
     }
 
     async fn receive(&mut self) -> io::Result<Vec<u8>> {
-        let mut control_byte = [0];
         loop {
             let size = tokio::select! {
-                result = self.association.socket.recv(&mut self.buffer) => result?,
-                result = self.association.control.read(&mut control_byte) => {
-                    result?;
+                result = self.association.datagrams.recv(&mut self.buffer) => result?,
+                () = self.association.control.closed() => {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
             };

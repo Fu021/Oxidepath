@@ -1,0 +1,170 @@
+import json
+from pathlib import Path
+import ssl
+from tempfile import TemporaryDirectory
+
+from connection_cases import wait_snapshot
+from controller_cases import LOOPBACK, SECRET, request
+from health_cases import health_relay
+from http_outbound_cases import definition
+from outbound_cases import socks_upstream
+from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from tls_fixtures import certificate_authority, issue_certificate
+from udp_cases import udp_socket
+
+
+def exercise_dialer_proxy(binary, running_service, check_config):
+    results = {}
+
+    def check(label, proxies, groups=()):
+        config = {"proxies": proxies, "proxy-groups": list(groups)}
+        results[f"dialer-proxy-config-{label}"] = check_config(binary, json.dumps(config))
+
+    base = {"name": "First", "type": "http", "server": LOOPBACK, "port": 12345}
+    second = base | {"name": "Second", "dialer-proxy": "First"}
+    check("missing", [base | {"dialer-proxy": "Missing"}])
+    check("self", [base | {"dialer-proxy": "First"}])
+    check("cycle", [base | {"dialer-proxy": "Second"}, second])
+    check("builtin", [base | {"dialer-proxy": "DIRECT"}])
+    check("named", [base, second])
+    check("group", [base, second | {"dialer-proxy": "Choose"}],
+          [{"name": "Choose", "type": "select", "proxies": ["First"]}])
+    check("group-option", [base],
+          [{"name": "Choose", "type": "select", "proxies": ["First"], "dialer-proxy": "Missing"}])
+    check("group-cycle", [base | {"dialer-proxy": "Choose"}],
+          [{"name": "Choose", "type": "select", "proxies": ["First"]}])
+
+    with TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        certificate, key = issue_certificate(
+            directory, authority, "last-proxy", "subjectAltName=DNS:last.dialer.test\n",
+        )
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certificate, key)
+        results.update(exercise_tcp_chain(binary, running_service, authority[0], tls))
+    return results
+
+
+def exercise_tcp_chain(binary, running_service, ca, tls):
+    results = {}
+    with (
+        health_relay(LOOPBACK) as first, health_relay(LOOPBACK) as middle,
+        socks_upstream() as last, socks_upstream(tls_context=tls) as secure, stream_origin() as ready,
+    ):
+        proxy, controller = available_ports(2, udp=True)
+        first_proxy = definition(first, "First")
+        middle_proxy = definition(middle, "Middle", server="middle.dialer.test")
+        middle_proxy["dialer-proxy"] = "Choose"
+        last_proxy = {
+            "name": "Last", "type": "socks5", "server": "last.dialer.test",
+            "port": last.server_address[1], "dialer-proxy": "Middle",
+        }
+        secure_proxy = last_proxy | {
+            "name": "Secure", "tls": True, "port": secure.server_address[1],
+        }
+        config = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "proxies": [first_proxy, middle_proxy, last_proxy, secure_proxy],
+            "proxy-groups": [{"name": "Choose", "type": "select", "proxies": ["First", "REJECT"]}],
+            "rules": [f"DST-PORT,{ready},DIRECT", "DOMAIN,secure.dialer.test,Secure", "MATCH,Last"],
+        }
+        with running_service(binary, json.dumps(config), proxy, environment={"SSL_CERT_FILE": str(ca)}):
+            wait_for_controller(controller)
+            wait_for_stream(proxy, ready)
+            result = stream_probe(proxy, "payload.dialer.test", 12345, b"forwarded")
+            first_request = first.requests.get(timeout=2) if result else None
+            middle_request = middle.requests.get(timeout=2) if result else None
+            last_request = last.requests.get(timeout=2) if result else None
+            results["dialer-proxy-tcp-chain"] = {
+                "payload": result,
+                "first": first_request == ("CONNECT", f"middle.dialer.test:{middle.server_address[1]}"),
+                "middle": middle_request == ("CONNECT", f"last.dialer.test:{last.server_address[1]}"),
+                "last": list(last_request[2:]) if last_request else None,
+                "controller-middle": request(controller, "/proxies/Middle")["body"].get("dialer-proxy"),
+                "controller-last": request(controller, "/proxies/Last")["body"].get("dialer-proxy"),
+            }
+            forwarded = stream_probe(proxy, "secure.dialer.test", 12345, b"secured")
+            if forwarded:
+                first.requests.get(timeout=2)
+                middle_target = middle.requests.get(timeout=2)
+                secure_request = secure.requests.get(timeout=2)
+            else:
+                middle_target = secure_request = None
+            results["dialer-proxy-tls-chain"] = {
+                "forwarded": forwarded,
+                "connect": middle_target == ("CONNECT", f"last.dialer.test:{secure.server_address[1]}"),
+                "socks": list(secure_request[2:]) if secure_request else None,
+            }
+            status = request(controller, "/proxies/Choose", "PUT", value={"name": "REJECT"})["status"]
+            try:
+                forwarded = stream_probe(proxy, "payload.dialer.test", 12345, b"blocked", timeout=2)
+            except (ConnectionError, TimeoutError):
+                forwarded = False
+            results["dialer-proxy-switch-group"] = {
+                "status": status, "forwarded": forwarded,
+                "entered-first-relay": not first.requests.empty(),
+            }
+            status = request(controller, "/proxies/Choose", "PUT", value={"name": "First"})["status"]
+            results["dialer-proxy-restore-group"] = {
+                "status": status,
+                "forwarded": stream_probe(proxy, "payload.dialer.test", 12345, b"resumed"),
+            }
+    return results
+
+
+def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address):
+    results = {}
+    with udp_socket(timeout=2) as relay, socks_upstream(udp_relay=relay) as upstream, stream_origin() as ready:
+        upstream.relay_address = LOOPBACK
+        for label, rules in (("forward", ["MATCH,DIRECT"]), ("blocked", ["NETWORK,UDP,REJECT", "MATCH,DIRECT"])):
+            first, controller, proxy = available_ports(3, udp=True)
+            first_config = {
+                "mixed-port": first, "external-controller": f"{LOOPBACK}:{controller}",
+                "secret": SECRET, "rules": rules,
+            }
+            proxies = [
+                {"name": "First", "type": "socks5", "server": LOOPBACK, "port": first, "udp": True},
+                {
+                    "name": "Last", "type": "socks5", "server": LOOPBACK,
+                    "port": upstream.server_address[1], "udp": True, "dialer-proxy": "First",
+                },
+            ]
+            config = {"mixed-port": proxy, "proxies": proxies, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Last"]}
+            with (
+                running_service(reference, json.dumps(first_config), first),
+                running_service(binary, json.dumps(config), proxy),
+                udp_socket(timeout=2) as client,
+            ):
+                wait_for_controller(controller)
+                wait_for_stream(first, ready)
+                wait_for_stream(proxy, ready)
+                datagrams = []
+                for host, payload in ((LOOPBACK, b"first"), ("::1", b""), (LOOPBACK, b"again")):
+                    packet = b"\0\0\0" + socks_address(host, 12345) + payload
+                    client.sendto(packet, (LOOPBACK, proxy))
+                    try:
+                        forwarded, peer = relay.recvfrom(65535)
+                    except TimeoutError:
+                        break
+                    relay.sendto(forwarded, peer)
+                    returned, source = client.recvfrom(65535)
+                    datagrams.append(forwarded == returned == packet and source == (LOOPBACK, proxy))
+                associated = not upstream.requests.empty()
+                if associated:
+                    upstream.requests.get_nowait()
+                    upstream.associations.get_nowait()
+                first_udp = False
+                if datagrams:
+                    def udp_connections(snapshot):
+                        return [
+                            entry for entry in snapshot["connections"] or []
+                            if entry["metadata"]["network"] == "udp"
+                            and entry["metadata"]["destinationPort"] == str(relay.getsockname()[1])
+                        ]
+                    first_udp = bool(udp_connections(wait_snapshot(controller, udp_connections)))
+                results[f"dialer-proxy-udp-{label}"] = {
+                    "control-reached": associated, "datagrams": datagrams, "via-dialer": first_udp,
+                }
+    return results

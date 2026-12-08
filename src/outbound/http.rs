@@ -4,12 +4,12 @@ use axum::http::{HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{Target, http::read_header, statistics::make_id};
+use crate::tunnel::{BoxedProxyStream, Target, http::read_header, statistics::make_id};
 
 use super::tls::{self, Stream};
 
@@ -31,6 +31,7 @@ pub(crate) struct HttpOptions {
     certificate: String,
     private_key: String,
     headers: BTreeMap<String, String>,
+    dialer_proxy: String,
 }
 
 pub(crate) struct Http {
@@ -38,6 +39,7 @@ pub(crate) struct Http {
     pub id: String,
     pub health: super::HealthHistory,
     pub server: Target,
+    pub dialer_proxy: String,
     headers: BTreeMap<String, String>,
     tls: Option<tls::Client>,
 }
@@ -96,6 +98,7 @@ impl Http {
                 host: options.server,
                 port: options.port,
             },
+            dialer_proxy: options.dialer_proxy,
             headers,
             tls,
         })
@@ -110,6 +113,26 @@ impl Http {
             Some(tls) => tls.connect(stream).await?,
             None => Either::Left(stream),
         };
+        self.handshake(stream, target).await
+    }
+
+    pub async fn connect_chained(
+        &self,
+        stream: BoxedProxyStream,
+        target: &Target,
+    ) -> io::Result<BoxedProxyStream> {
+        let stream = match &self.tls {
+            Some(tls) => Either::Right(tls.connect_stream(stream).await?),
+            None => Either::Left(stream),
+        };
+        Ok(Box::new(self.handshake(stream, target).await?))
+    }
+
+    async fn handshake<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: Io,
+        target: &Target,
+    ) -> io::Result<BufReader<Io>> {
         let mut stream = BufReader::new(stream);
         let host = if target.host.parse::<Ipv6Addr>().is_ok() {
             format!("[{}]", target.host)

@@ -88,6 +88,22 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 旧配置中的 `global-client-fingerprint` 会提示该功能已经移除。客户端指纹应在具体代理节点上通过 `client-fingerprint` 指定。
 
+### 出站拨号链
+
+在 HTTP CONNECT 或 SOCKS5 节点上设置 `dialer-proxy`，让该节点通过指定出站或代理组建立连接。规则继续引用提供最终转发的节点。下面的配置通过 `Pick` 选择的 HTTP CONNECT 节点连接 SOCKS5 节点。
+
+```yaml
+proxies:
+  - {name: First, type: http, server: 192.0.2.10, port: 8080}
+  - {name: Last, type: socks5, server: 192.0.2.20, port: 1080, dialer-proxy: Pick}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [First, DIRECT]}
+rules:
+  - MATCH,Last
+```
+
+串联 UDP 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
+
 ## 配置命名监听器
 
 ```yaml

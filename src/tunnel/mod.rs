@@ -20,12 +20,16 @@ pub(crate) mod websocket;
 pub(crate) mod xudp;
 
 use std::{
+    collections::HashSet,
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
 
-use tokio::{io::BufReader, net::TcpStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    net::TcpStream,
+};
 use tokio_util::either::Either;
 
 use crate::{
@@ -95,8 +99,16 @@ pub(crate) struct Route {
     pub special_rules: String,
 }
 
-type MultiplexedStream =
-    Either<Box<anytls::ClientStream>, Either<Box<quic::Stream>, reject::Rejected>>;
+pub(crate) trait ProxyIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin + Send> ProxyIo for Io {}
+
+pub(crate) type BoxedProxyStream = Box<dyn ProxyIo>;
+
+type MultiplexedStream = Either<
+    Box<anytls::ClientStream>,
+    Either<Box<quic::Stream>, Either<reject::Rejected, BoxedProxyStream>>,
+>;
 type FramedStream =
     Either<Box<VlessStream>, Either<Box<VmessStream>, Either<TrojanTransport, Box<snell::Stream>>>>;
 
@@ -112,7 +124,7 @@ pub(crate) type TcpTunnel = Either<
 /// ordinary connections instead of failing the dial.
 pub(crate) fn rejected(drop: bool) -> TcpTunnel {
     Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
-        Either::Right(reject::Rejected::new(drop)),
+        Either::Right(Either::Left(reject::Rejected::new(drop))),
     )))))
 }
 
@@ -131,6 +143,93 @@ pub(crate) async fn dial(
 }
 
 pub(crate) async fn dial_policy(
+    policy: &Policy,
+    target: &Target,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    if let Policy::Proxy(proxy) = policy
+        && !proxy.dialer_proxy().is_empty()
+    {
+        return Box::pin(dial_chain(proxy, target, config, resolver)).await;
+    }
+    dial_policy_endpoint(policy, target, config, resolver).await
+}
+
+async fn dial_chain(
+    proxy: &Arc<Entry>,
+    target: &Target,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    let mut policy = Policy::Proxy(Arc::clone(proxy));
+    let mut target = target.clone();
+    let mut pending = Vec::new();
+    let mut visited = HashSet::new();
+    while let Policy::Proxy(proxy) = &policy {
+        let dialer = proxy.dialer_proxy();
+        if dialer.is_empty() {
+            break;
+        }
+        if !visited.insert(proxy.id().to_owned()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dialer-proxy cycle",
+            ));
+        }
+        let endpoint = proxy.server().ok_or(io::ErrorKind::Unsupported)?.clone();
+        let selection = select_dialer(config, dialer, &endpoint, Network::Tcp)?;
+        pending.push((Arc::clone(proxy), target));
+        policy = selection.policy;
+        target = endpoint;
+    }
+
+    if matches!(policy, Policy::Direct | Policy::Compatible)
+        && let Some(ip) = config.hosts.resolve(&target.host).1
+    {
+        target.host = ip.to_string();
+    }
+    let (stream, remote) = dial_policy_endpoint(&policy, &target, config, resolver).await?;
+    let mut stream: BoxedProxyStream = Box::new(stream);
+    for (proxy, target) in pending.into_iter().rev() {
+        stream = match proxy.as_ref() {
+            Entry::Http(proxy) => proxy.connect_chained(stream, &target).await?,
+            Entry::Socks5(proxy) => proxy.connect_chained(stream, &target).await?,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+    }
+    Ok((
+        Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
+            Either::Right(Either::Right(stream)),
+        ))))),
+        remote,
+    ))
+}
+
+pub(crate) fn select_dialer(
+    config: &Config,
+    name: &str,
+    target: &Target,
+    network: Network,
+) -> io::Result<Selection> {
+    if !config.outbounds.contains(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("dialer-proxy {name:?} not found"),
+        ));
+    }
+    Ok(config.outbounds.resolve(
+        name,
+        SelectionContext {
+            host: &target.host,
+            destination: target.host.parse().ok(),
+            network: Some(network),
+            ..Default::default()
+        },
+    ))
+}
+
+async fn dial_policy_endpoint(
     policy: &Policy,
     target: &Target,
     config: &Arc<Config>,

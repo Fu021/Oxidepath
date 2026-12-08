@@ -28,7 +28,7 @@ pub(crate) mod websocket;
 mod xhttp;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
     net::IpAddr,
@@ -57,7 +57,7 @@ use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
 use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
-pub(crate) use socks5::{Socks5, Socks5Association};
+pub(crate) use socks5::{Socks5, Socks5Association, Socks5Controls, Socks5Datagrams};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{
     CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
@@ -206,6 +206,14 @@ impl Entry {
             Self::Vmess(proxy) => &proxy.server,
             Self::Rematch(_) => return None,
         })
+    }
+
+    pub(crate) fn dialer_proxy(&self) -> &str {
+        match self {
+            Self::Http(proxy) => &proxy.dialer_proxy,
+            Self::Socks5(proxy) => &proxy.dialer_proxy,
+            _ => "",
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -427,7 +435,37 @@ impl Outbounds {
             outbounds.entries.push(Arc::new(proxy));
         }
         outbounds.parse_groups(groups)?;
+        outbounds.validate_dialer_proxies()?;
         Ok(outbounds)
+    }
+
+    fn validate_dialer_proxies(&self) -> io::Result<()> {
+        let mut checked = HashSet::new();
+        let mut path = HashSet::new();
+        for entry in &self.entries {
+            let mut current = entry.as_ref();
+            while !current.dialer_proxy().is_empty() && !checked.contains(current.name()) {
+                if !path.insert(current.name()) {
+                    return Err(invalid(format!(
+                        "proxy [{}] has circular dialer-proxy dependency",
+                        entry.name()
+                    )));
+                }
+                let name = current.dialer_proxy();
+                if !self.contains(name) {
+                    return Err(invalid(format!(
+                        "proxy [{}] dialer-proxy [{name}] not found",
+                        current.name()
+                    )));
+                }
+                let Some(&index) = self.indices.get(name) else {
+                    break;
+                };
+                current = self.entries[index].as_ref();
+            }
+            checked.extend(path.drain());
+        }
+        Ok(())
     }
 
     fn parse_groups(&mut self, options: Vec<GroupOptions>) -> io::Result<()> {

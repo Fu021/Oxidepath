@@ -7,7 +7,6 @@ use std::{
 };
 
 use tokio::{
-    io::AsyncReadExt,
     net::UdpSocket,
     sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
@@ -18,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association, Stream,
-        TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
+        AnyTlsAssociation, Entry, Policy, ShadowsocksAssociation, Socks5Association,
+        Socks5Controls, Socks5Datagrams, TrojanAssociation, TuicAssociation, VlessAssociation,
+        VmessAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -342,12 +342,18 @@ async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(u
     }
 }
 
-async fn association_closed(control: Option<&mut Stream>) {
-    let Some(control) = control else {
-        return future::pending().await;
-    };
-    let mut buffer = [0; 512];
-    while let Ok(1..) = control.read(&mut buffer).await {}
+async fn association_closed(control: Option<&mut Socks5Controls>) {
+    match control {
+        Some(control) => control.closed().await,
+        None => future::pending().await,
+    }
+}
+
+async fn receive_socks5(relay: Option<&Socks5Datagrams>, buffer: &mut [u8]) -> io::Result<usize> {
+    match relay {
+        Some(relay) => relay.recv(buffer).await,
+        None => future::pending().await,
+    }
 }
 
 async fn receive_trojan(
@@ -472,7 +478,7 @@ pub(super) async fn run_session(
     let mut guard: Option<Guard> = None;
     loop {
         let (relay, control) = match &mut association {
-            Some(association) => (Some(&association.socket), Some(&mut association.control)),
+            Some(association) => (Some(&association.datagrams), Some(&mut association.control)),
             None => (None, None),
         };
         tokio::select! {
@@ -567,10 +573,7 @@ pub(super) async fn run_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::Socks5(proxy) = entry.as_ref()
                 {
-                    let open = async {
-                        let control = dial_endpoint(&proxy.server, config, resolver).await?;
-                        proxy.associate(control).await
-                    };
+                    let open = proxy.associate(config, snapshot.resolver.as_ref());
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };
@@ -659,7 +662,7 @@ pub(super) async fn run_session(
                 }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
-                    if association.socket.send(&encoded).await.is_err() {
+                    if association.datagrams.send(&encoded).await.is_err() {
                         break;
                     }
                 } else if let Some(association) = &mut trojan {
@@ -775,8 +778,8 @@ pub(super) async fn run_session(
                 send_reply(&mut reply, source, &buffer6[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
-            result = receive(relay, &mut proxy_buffer) => {
-                let Ok((size, _)) = result else { break };
+            result = receive_socks5(relay, &mut proxy_buffer) => {
+                let Ok(size) = result else { break };
                 let Some(packet) = parse(&proxy_buffer[..size]) else { break };
                 let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
                 let source = SocketAddr::new(ip.to_canonical(), packet.target.port);

@@ -21,6 +21,7 @@ from anytls_fingerprint_cases import exercise_anytls_fingerprints
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
+from dialer_proxy_cases import exercise_dialer_proxy, exercise_dialer_proxy_udp
 from dns_cases import (
     dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
     upstream_config,
@@ -898,6 +899,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_outbound_tls(
         binary, running_service, echo_origin, wait_for_forwarding, probe, socks_address, check_config,
     ))
+    results.update(exercise_dialer_proxy(binary, running_service, check_config))
+    results.update(exercise_dialer_proxy_udp(binary, reference, running_service, socks_address))
     results.update(exercise_groups(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

@@ -207,6 +207,7 @@ impl Proxies {
         let mut view = proxy_view(policy.name(), policy.kind(), id, policy.supports_udp());
         if let Policy::Proxy(proxy) = policy {
             use crate::outbound::Entry;
+            view["dialer-proxy"] = json!(proxy.dialer_proxy());
             match proxy.as_ref() {
                 Entry::Vless(proxy) => {
                     view["uot"] = true.into();
