@@ -166,6 +166,7 @@ from vless_xhttp_ech_cases import exercise_xhttp_ech
 from vless_xhttp_h3_cases import exercise_vless_xhttp_h3, exercise_xhttp_h3_download
 from vless_xhttp_inbound_cases import exercise_vless_xhttp_inbound
 from vless_xhttp_reuse_cases import exercise_xhttp_reuse
+from vless_xhttp_upload_cases import exercise_vless_xhttp_upload
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 from websocket_header_cases import exercise_websocket_headers
@@ -1110,6 +1111,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_vless_inbound(binary, reference, running_service, echo_origin, PAYLOAD))
     results.update(exercise_vless_vision_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_xhttp_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_vless_xhttp_upload(binary, reference, running_service, socks_address))
     results.update(exercise_vless_addons_inbound(binary, running_service))
     results.update(exercise_vless_websocket_inbound(binary, reference, running_service))
     results.update(exercise_vless_udp_inbound(binary, reference, running_service, socks_address))

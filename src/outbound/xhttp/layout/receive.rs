@@ -1,6 +1,10 @@
 use std::{io, ops::RangeInclusive, str::Split};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, header};
+use base64::{
+    Engine, alphabet,
+    engine::{GeneralPurpose, general_purpose::NO_PAD},
+};
 use url::form_urlencoded;
 
 use super::{LayoutOptions, Metadata, Padding, huffman_bits, invalid};
@@ -15,6 +19,29 @@ pub(crate) struct Layout {
     session: Metadata,
     sequence: Metadata,
     needs_credentials: bool,
+    uplink: Uplink,
+    uplink_key: String,
+}
+
+#[derive(Clone, Copy)]
+enum Uplink {
+    Auto,
+    Body,
+    Header,
+    Cookie,
+    Absent,
+}
+
+impl Uplink {
+    fn new(placement: &str) -> Self {
+        match placement {
+            "auto" => Self::Auto,
+            "" | "body" => Self::Body,
+            "header" => Self::Header,
+            "cookie" => Self::Cookie,
+            _ => Self::Absent,
+        }
+    }
 }
 
 impl Layout {
@@ -43,6 +70,8 @@ impl Layout {
             session,
             sequence,
             needs_credentials,
+            uplink: Uplink::new(&options.uplink_data_placement),
+            uplink_key: options.uplink_data_key,
         })
     }
 
@@ -52,6 +81,47 @@ impl Layout {
 
     pub(crate) fn needs_credentials(&self) -> bool {
         self.needs_credentials
+    }
+
+    pub(crate) fn obfuscated_padding(&self) -> bool {
+        self.padding_obfs
+    }
+
+    pub(crate) fn repeat_padding(&self) -> String {
+        Padding::generate(self.padding.clone(), false).unwrap_or_default()
+    }
+
+    pub(crate) fn packet_uses_body(&self) -> bool {
+        matches!(self.uplink, Uplink::Auto | Uplink::Body)
+    }
+
+    pub(crate) fn packet_fields(&self, headers: &HeaderMap) -> Result<Vec<u8>, &'static str> {
+        let mut payload = Vec::new();
+        if matches!(self.uplink, Uplink::Auto | Uplink::Header) {
+            let mut encoded = String::new();
+            for index in 0.. {
+                let value = header_text(headers, &format!("{}-{index}", self.uplink_key));
+                if value.is_empty() {
+                    break;
+                }
+                encoded.push_str(value);
+            }
+            payload =
+                decode_payload(&encoded).map_err(|_| "invalid base64 in header's payload\n")?;
+        }
+        if matches!(self.uplink, Uplink::Auto | Uplink::Cookie) {
+            let mut encoded = String::new();
+            for index in 0.. {
+                let Some(value) = cookie(headers, &format!("{}_{index}", self.uplink_key)) else {
+                    break;
+                };
+                encoded.push_str(value);
+            }
+            let cookie_data =
+                decode_payload(&encoded).map_err(|_| "invalid base64 in cookies' payload\n")?;
+            payload.extend_from_slice(&cookie_data);
+        }
+        Ok(payload)
     }
 
     pub(crate) fn metadata(&self, request: &Request<impl Sized>, suffix: &str) -> (String, String) {
@@ -89,7 +159,7 @@ impl Layout {
                 "x_padding",
             );
         }
-        let cookie = cookie(request.headers(), &self.padding_key);
+        let cookie = cookie(request.headers(), &self.padding_key).unwrap_or_default();
         if !cookie.is_empty() {
             return cookie.to_owned();
         }
@@ -144,7 +214,9 @@ fn metadata(
         Metadata::Path => path.next().unwrap_or_default().to_owned(),
         Metadata::Header(key) => header_text(request.headers(), key).to_owned(),
         Metadata::Query(key) => query_value(request.uri().query().unwrap_or_default(), key),
-        Metadata::Cookie(key) => cookie(request.headers(), key).to_owned(),
+        Metadata::Cookie(key) => cookie(request.headers(), key)
+            .unwrap_or_default()
+            .to_owned(),
         Metadata::Absent => String::new(),
     }
 }
@@ -156,7 +228,7 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -164,12 +236,20 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .flat_map(|field| field.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(key, _)| *key == name)
-        .map_or("", |(_, value)| {
+        .map(|(_, value)| {
             value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
                 .unwrap_or(value)
         })
+}
+
+fn decode_payload(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    ENGINE.decode(value)
 }
 
 fn url_query(url: &str) -> &str {
