@@ -623,7 +623,20 @@ rules:
 
 上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。
 
-`handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接。省略或小于等于零时沿用调用方的期限。`up` 和 `down` 设置发送和接收带宽，例如 `up: "20 Mbps"` 和 `down: "50 Mbps"`，纯整数按 Mbps 解释。认证时客户端向服务端发送 `down`。客户端在 `up` 为正且上游允许固定带宽时，按本地 `up` 和服务端公布的非零接收上限中较小者发送。上游要求 `auto` 或 `up` 为零时使用 BBR。Realm 仍待支持。
+`handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接。省略或小于等于零时沿用调用方的期限。`up` 和 `down` 设置发送和接收带宽，例如 `up: "20 Mbps"` 和 `down: "50 Mbps"`，纯整数按 Mbps 解释。认证时客户端向服务端发送 `down`。客户端在 `up` 为正且上游允许固定带宽时，按本地 `up` 和服务端公布的非零接收上限中较小者发送。上游要求 `auto` 或 `up` 为零时使用 BBR。
+
+配置 `realm-opts` 时，客户端先通过 STUN 查找外部地址，再向信令服务交换地址并建立 QUIC 连接。YAML 出站仍需填写 `server` 和 `port`，实际数据地址由 Realm 信令返回。Realm 与 `ports` 端口跳跃互斥，STUN 和数据连接使用直连 UDP。以下字段写在 `proxies` 对应节点中。
+
+```yaml
+    realm-opts:
+      enable: true
+      server-url: https://realm.example
+      token: replace-with-a-token
+      realm-id: relay
+      stun-servers: ['stun.example:3478']
+```
+
+`realm-opts.sni` 和证书验证设置用于 HTTPS 信令服务，节点自身的 `sni` 和证书验证设置用于 QUIC 数据端。
 
 `cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。
 

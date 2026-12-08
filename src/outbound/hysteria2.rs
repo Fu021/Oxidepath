@@ -1,5 +1,7 @@
+mod realm;
+
 use std::{
-    io,
+    future, io, iter,
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -70,6 +72,7 @@ pub(crate) struct Hysteria2Options {
     obfs_min_packet_size: i64,
     obfs_max_packet_size: i64,
     dialer_proxy: String,
+    realm_opts: realm::Options,
 }
 
 pub(crate) struct Hysteria2 {
@@ -88,6 +91,7 @@ struct Upstream {
     tls: Tls,
     hopping: Option<PortHopping>,
     dialer_proxy: String,
+    realm: Option<realm::Client>,
 }
 
 enum Tls {
@@ -106,6 +110,7 @@ impl Hysteria2 {
                 "Hysteria2 outbounds require a name, server and port or ports",
             ));
         }
+        let realm = realm::Client::new(options.realm_opts, directory, hopping.is_some())?;
         let obfuscation = Obfuscation::new(
             &options.obfs,
             &options.obfs_password,
@@ -175,6 +180,7 @@ impl Hysteria2 {
                 tls,
                 hopping,
                 dialer_proxy: options.dialer_proxy,
+                realm,
             }),
             client: Client::new(options.handshake_timeout),
         })
@@ -215,9 +221,10 @@ impl Hysteria2 {
         self.client
             .session(|| {
                 let upstream = Arc::clone(&self.upstream);
+                let owner = self.name.clone();
                 let config = Arc::clone(config);
                 let resolver = resolver.cloned();
-                async move { upstream.connect(config, resolver).await }
+                async move { upstream.connect(&owner, config, resolver).await }
             })
             .await
     }
@@ -226,9 +233,26 @@ impl Hysteria2 {
 impl Upstream {
     async fn connect(
         &self,
+        owner: &str,
         config: Arc<Config>,
         resolver: Option<Arc<Resolver>>,
     ) -> io::Result<Session> {
+        if let Some(realm) = &self.realm {
+            let (address, socket) = realm
+                .connect(owner, &self.dialer_proxy, &config, resolver.as_ref())
+                .await?;
+            let tls = self.tls.config(&config, resolver.as_deref()).await?;
+            return self
+                .dialer
+                .connect(
+                    iter::once((address, None)),
+                    &tls,
+                    &self.server_name,
+                    &self.password,
+                    |_| future::ready(Ok(Some(Arc::clone(&socket)))),
+                )
+                .await;
+        }
         let addresses: Vec<_> = self
             .addresses(&config, resolver.as_deref())
             .await?

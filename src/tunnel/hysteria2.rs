@@ -1,6 +1,7 @@
 pub(super) mod brutal;
 pub(super) mod hop;
 mod obfs;
+pub(crate) mod realm;
 pub(crate) mod server;
 
 use std::{

@@ -2,11 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 import json
+from pathlib import Path
+import socket
 import socketserver
+import ssl
 import struct
 import time
-from pathlib import Path
-import ssl
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -145,8 +146,14 @@ class STUN(socketserver.BaseRequestHandler):
         packet, transport = self.request
         if len(packet) < 20 or packet[:2] != b'\x00\x01' or packet[4:8] != COOKIE:
             return
-        mapped = bytes(int(octet) ^ mask for octet, mask in zip(self.client_address[0].split('.'), COOKIE))
-        value = b'\0\1' + struct.pack('!H', self.client_address[1] ^ 0x2112) + mapped
+        if self.server.drop_first and self.client_address not in self.server.requests:
+            self.server.requests.add(self.client_address)
+            return
+        ipv6 = transport.family == socket.AF_INET6
+        address = socket.inet_pton(transport.family, self.client_address[0])
+        key = packet[4:20] if ipv6 else COOKIE
+        mapped = bytes(byte ^ mask for byte, mask in zip(address, key))
+        value = bytes([0, 2 if ipv6 else 1]) + struct.pack('!H', self.client_address[1] ^ 0x2112) + mapped
         attr = struct.pack('!HH', 0x20, len(value)) + value
         packet = struct.pack('!HH', 0x101, len(attr)) + packet[4:20] + attr
         transport.sendto(packet, self.client_address)
@@ -154,8 +161,13 @@ class STUN(socketserver.BaseRequestHandler):
 
 
 @contextmanager
-def stun_server():
-    with socketserver.UDPServer((LOOPBACK, 0), STUN) as server:
+def stun_server(host=LOOPBACK, *, drop_first=False):
+    class Server(socketserver.UDPServer):
+        address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
+
+    with Server((host, 0), STUN) as server:
+        server.drop_first = drop_first
+        server.requests = set()
         server.peers = set()
         worker = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         worker.start()
