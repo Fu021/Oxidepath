@@ -107,6 +107,20 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("authentication".into(), json!(config.inbound.usernames()));
     fields.insert("etag-support".into(), json!(config.etag_support));
     fields.insert("global-ua".into(), json!(config.global_ua));
+    let dialing = config.dialing();
+    fields.insert("unified-delay".into(), json!(config.unified_delay));
+    fields.insert("tcp-concurrent".into(), json!(dialing.tcp_concurrent));
+    fields.insert("keep-alive-idle".into(), json!(dialing.keep_alive_idle));
+    fields.insert(
+        "keep-alive-interval".into(),
+        json!(dialing.keep_alive_interval),
+    );
+    fields.insert(
+        "disable-keep-alive".into(),
+        json!(dialing.disable_keep_alive),
+    );
+    fields.insert("interface-name".into(), json!(dialing.interface));
+    fields.insert("routing-mark".into(), json!(dialing.routing_mark as i32));
     fields.insert("geox-url".into(), json!(config.geodata.urls()));
     fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
     fields.insert(
@@ -127,7 +141,7 @@ async fn update_geodata(Extension(runtime): Extension<Arc<Runtime>>) -> Response
 async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes) -> Response {
     match serde_json::from_slice::<SettingsPatch>(&body) {
         Ok(patch) => {
-            runtime.snapshot().config.patch(patch);
+            runtime.patch_settings(patch);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(_) => error(StatusCode::BAD_REQUEST, "Body invalid"),

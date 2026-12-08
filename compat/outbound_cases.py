@@ -70,8 +70,8 @@ class SocksUpstream(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def socks_upstream(credentials=None, udp_relay=None, tls_context=None):
-    with socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksUpstream) as server:
+def socks_upstream(credentials=None, udp_relay=None, tls_context=None, *, host=LOOPBACK):
+    with socketserver.ThreadingTCPServer((host, 0), SocksUpstream) as server:
         if tls_context is not None:
             server.socket = tls_context.wrap_socket(server.socket, server_side=True)
         server.daemon_threads = True

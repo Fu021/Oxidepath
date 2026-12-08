@@ -41,6 +41,7 @@ from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
 from dot_cases import exercise_dot, exercise_dot_sessions
 from fakeip_cache_cases import exercise_fakeip_and_cache
+from general_options_cases import exercise_general_options
 from geodata_update_cases import exercise_geodata_updates
 from geoip_cases import exercise_geodata_reload, exercise_geoip
 from geosite_cases import exercise_geosite
@@ -118,6 +119,7 @@ from snell_shadowtls_cases import exercise_snell_shadowtls
 from system_hosts_cases import exercise_system_hosts
 from tunnel_cases import exercise_tunnels
 from udp_cases import exercise_udp
+from unified_delay_cases import exercise_unified_delay
 from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
@@ -194,7 +196,7 @@ def binary_env(directory):
     return environment
 
 
-def check_config(binary, contents, stdin=False, *, files=None):
+def check_config(binary, contents, stdin=False, *, files=None, diagnostic=None):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         path = directory / "config.yaml"
@@ -210,7 +212,10 @@ def check_config(binary, contents, stdin=False, *, files=None):
             timeout=TIMEOUT,
             env=binary_env(directory),
         )
-        return {"exit": result.returncode}
+        observed = {"exit": result.returncode}
+        if diagnostic is not None:
+            observed["diagnostic"] = diagnostic in result.stdout + result.stderr
+        return observed
 
 
 def exercise_config_paths(binary):
@@ -903,7 +908,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_port_rules(
         binary, running_service, check_config, echo_origin, wait_for_forwarding, probe, socks_address,
     ))
+    results.update(exercise_general_options(binary, running_service, check_config))
     results.update(exercise_health_controller(binary, running_service))
+    results.update(exercise_unified_delay(binary, running_service, check_config))
     results.update(exercise_automatic_health(binary, running_service))
     results.update(exercise_health_failover(
         binary, running_service, echo_origin, wait_for_forwarding, probe,

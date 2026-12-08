@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{Config, LogLevel},
+    config::{Config, LogLevel, SettingsPatch},
     controller,
     dns::{self, Resolver},
     inbound::{
@@ -106,6 +106,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn new(config: Config) -> Self {
+        config.configure_egress();
         config.restore_proxy_selection();
         let config = Arc::new(config);
         let resolver = Resolver::new(&config, config.log_level() >= LogLevel::Warning);
@@ -247,6 +248,10 @@ impl Runtime {
         Arc::clone(&self.current.read().unwrap())
     }
 
+    pub(crate) fn patch_settings(&self, patch: SettingsPatch) {
+        self.current.read().unwrap().config.patch(patch);
+    }
+
     pub fn select_proxy(&self, name: &str, member: &str) -> Result<(), SelectError> {
         let current = self.current.read().unwrap();
         let config = &current.config;
@@ -347,6 +352,7 @@ impl Runtime {
             let prepared = match runtime.rebind(&mut services, prepared).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
+                    runtime.current.read().unwrap().config.configure_egress();
                     let _ = result.send(Err(error.to_string()));
                     return;
                 }
@@ -356,6 +362,7 @@ impl Runtime {
             }
             {
                 let mut current = runtime.current.write().unwrap();
+                snapshot.config.configure_egress();
                 snapshot.config.restore_proxy_selection();
                 *current = Arc::new(snapshot);
             }

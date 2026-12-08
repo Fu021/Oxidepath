@@ -8,13 +8,14 @@ use std::{
 };
 
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{
     dns::{
         DnsConfig, Lookup, RawDnsConfig, Resolver,
         hosts::{Hosts, RawHost},
     },
+    egress,
     inbound::{
         Binding, Protocol,
         access::{Access, Lan},
@@ -85,6 +86,17 @@ struct RawConfig {
     geo_update_interval: Option<i64>,
     etag_support: Option<bool>,
     global_ua: Option<String>,
+    global_client_fingerprint: Option<String>,
+    #[serde(deserialize_with = "yaml_bool")]
+    unified_delay: bool,
+    #[serde(deserialize_with = "yaml_bool")]
+    tcp_concurrent: bool,
+    keep_alive_idle: i64,
+    keep_alive_interval: i64,
+    #[serde(deserialize_with = "yaml_bool")]
+    disable_keep_alive: bool,
+    interface_name: String,
+    routing_mark: i64,
     hosts: HashMap<String, RawHost>,
     dns: RawDnsConfig,
     ipv6: Option<bool>,
@@ -94,6 +106,28 @@ struct RawConfig {
 }
 
 pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.34";
+
+fn yaml_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct Bool;
+
+    impl<'de> de::Visitor<'de> for Bool {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a YAML boolean or null")
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+    }
+
+    deserializer.deserialize_any(Bool)
+}
 
 fn default_lan_allowed_ips() -> Option<Vec<IpNet>> {
     Some(vec![
@@ -142,6 +176,8 @@ pub struct Config {
     pub(crate) geo_update_interval: i64,
     pub(crate) etag_support: bool,
     pub(crate) global_ua: String,
+    pub(crate) unified_delay: bool,
+    dialing: RwLock<egress::Defaults>,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
     pub sub_rules: HashMap<String, RuleTable>,
@@ -159,12 +195,14 @@ pub struct Settings {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct SettingsPatch {
     mode: Option<Mode>,
     find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
     ipv6: Option<bool>,
+    tcp_concurrent: Option<bool>,
+    interface_name: Option<String>,
 }
 
 impl Config {
@@ -197,6 +235,15 @@ impl Config {
         directory: &Path,
         geodata: Geodata,
     ) -> Result<Self, Box<dyn Error>> {
+        if raw
+            .global_client_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| !fingerprint.is_empty())
+        {
+            eprintln!(
+                "The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead"
+            );
+        }
         let lan = Lan {
             enabled: raw.allow_lan,
             bind_address: raw.bind_address.unwrap_or_else(|| "*".to_owned()),
@@ -306,6 +353,15 @@ impl Config {
             rules,
             sub_rules,
             outbounds,
+            unified_delay: raw.unified_delay,
+            dialing: RwLock::new(egress::Defaults {
+                tcp_concurrent: raw.tcp_concurrent,
+                keep_alive_idle: raw.keep_alive_idle,
+                keep_alive_interval: raw.keep_alive_interval,
+                disable_keep_alive: raw.disable_keep_alive,
+                interface: raw.interface_name,
+                routing_mark: raw.routing_mark,
+            }),
             settings: RwLock::new(Settings {
                 mode: raw.mode,
                 find_process_mode: raw.find_process_mode,
@@ -341,6 +397,14 @@ impl Config {
         *self.settings.read().unwrap()
     }
 
+    pub(crate) fn dialing(&self) -> egress::Defaults {
+        self.dialing.read().unwrap().clone()
+    }
+
+    pub(crate) fn configure_egress(&self) {
+        egress::configure(&self.dialing.read().unwrap());
+    }
+
     pub fn log_level(&self) -> LogLevel {
         self.settings().log_level
     }
@@ -366,6 +430,16 @@ impl Config {
         }
         if let Some(ipv6) = patch.ipv6 {
             settings.ipv6 = ipv6;
+        }
+        drop(settings);
+        let mut dialing = self.dialing.write().unwrap();
+        if let Some(concurrent) = patch.tcp_concurrent {
+            dialing.tcp_concurrent = concurrent;
+            egress::set_tcp_concurrent(concurrent);
+        }
+        if let Some(name) = patch.interface_name {
+            egress::set_default_interface(&name);
+            dialing.interface = name;
         }
     }
 
@@ -408,6 +482,14 @@ impl Config {
     ) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+        }
+        if matches!(lookup, Lookup::Proxy)
+            && let Some(addresses) = self.hosts.addresses(host)
+        {
+            return Ok(addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address.to_canonical(), port))
+                .collect());
         }
         let ipv6 = self.settings().ipv6;
         if let Some(resolver) = resolver {

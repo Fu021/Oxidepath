@@ -77,6 +77,17 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码。没有有效用户名时返回 `null`。该接口的 `etag-support` 和 `global-ua` 反映当前配置，重载后随之更新。
 
+## 全局拨号与测速
+
+- `tcp-concurrent: true` 允许并发尝试代理节点的多个 TCP 地址，使用首个已建立的连接。
+- `keep-alive-idle` 和 `keep-alive-interval` 的单位均为秒。在 Linux 上，零使用 15 秒默认值，负值保留系统的对应设置。`disable-keep-alive: true` 关闭 TCP 保活。
+- `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
+- `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
+
+`GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
+
+旧配置中的 `global-client-fingerprint` 会提示该功能已经移除。客户端指纹应在具体代理节点上通过 `client-fingerprint` 指定。
+
 ## 配置命名监听器
 
 ```yaml

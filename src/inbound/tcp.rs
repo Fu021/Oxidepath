@@ -322,6 +322,7 @@ pub async fn listen(
     let local = listener.local_addr()?;
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::egress::keep_alive(socket2::SockRef::from(&stream));
         let snapshot = runtime.snapshot();
         let Some(inbound) = binding.listener(&snapshot) else {
             continue;

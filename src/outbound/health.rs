@@ -12,7 +12,7 @@ use hyper::{
     Method, Request,
     body::Bytes,
     client::conn::http1,
-    header::{CONNECTION, HOST},
+    header::{HOST, USER_AGENT},
 };
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -225,8 +225,12 @@ impl Probe<'_> {
             Err(ProbeError::Timeout)
         } else {
             match timeout(self.timeout, http_head(snapshot, &member, self.url)).await {
-                Ok(Ok(status)) => {
-                    let elapsed = start.elapsed().as_millis().clamp(1, u16::MAX.into()) as u16;
+                Ok(Ok((status, second))) => {
+                    let elapsed = second
+                        .unwrap_or(start)
+                        .elapsed()
+                        .as_millis()
+                        .clamp(1, u16::MAX.into()) as u16;
                     Ok((elapsed, self.expected.matches(status)))
                 }
                 Ok(Err(_)) => Err(ProbeError::Failed),
@@ -284,7 +288,13 @@ impl Probe<'_> {
     }
 }
 
-async fn http_head(snapshot: &Snapshot, member: &Member<'_>, url: &str) -> io::Result<u16> {
+/// Sends the probe HEAD request. With `unified-delay`, a second request on the
+/// same connection is timed instead, and its start instant is returned.
+async fn http_head(
+    snapshot: &Snapshot,
+    member: &Member<'_>,
+    url: &str,
+) -> io::Result<(u16, Option<Instant>)> {
     let url = Url::parse(url).map_err(invalid)?;
     let tls = match url.scheme() {
         "http" => false,
@@ -319,13 +329,16 @@ async fn http_head(snapshot: &Snapshot, member: &Member<'_>, url: &str) -> io::R
         host: address.map_or_else(|| alias.to_owned(), |ip| ip.to_string()),
         port: url.port_or_known_default().unwrap(),
     };
-    let request = Request::builder()
-        .method(Method::HEAD)
-        .uri(&url[Position::BeforePath..Position::AfterQuery])
-        .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
-        .header(CONNECTION, "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(invalid)?;
+    let request = || {
+        Request::builder()
+            .method(Method::HEAD)
+            .uri(&url[Position::BeforePath..Position::AfterQuery])
+            .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
+            .header(USER_AGENT, "Go-http-client/1.1")
+            .body(Empty::<Bytes>::new())
+            .map_err(invalid)
+    };
+    let first = request()?;
     let (stream, _) = dial_policy(
         &policy,
         &target,
@@ -341,14 +354,33 @@ async fn http_head(snapshot: &Snapshot, member: &Member<'_>, url: &str) -> io::R
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(io::Error::other)?;
-    let mut request = pin!(sender.send_request(request));
-    let response = tokio::select! {
-        biased;
-        result = &mut request => result,
-        result = connection => {
-            result.map_err(io::Error::other)?;
-            request.await
+    let unified = snapshot.config.unified_delay;
+    let mut exchange = pin!(async move {
+        let status = sender
+            .send_request(first)
+            .await
+            .map_err(io::Error::other)?
+            .status()
+            .as_u16();
+        if !unified {
+            return Ok((status, None));
         }
-    };
-    Ok(response.map_err(io::Error::other)?.status().as_u16())
+        let second = Instant::now();
+        let repeated = async {
+            sender.ready().await.map_err(io::Error::other)?;
+            sender
+                .send_request(request()?)
+                .await
+                .map_err(io::Error::other)
+        };
+        Ok(match repeated.await {
+            Ok(response) => (response.status().as_u16(), Some(second)),
+            Err(_) => (status, None),
+        })
+    });
+    tokio::select! {
+        biased;
+        result = &mut exchange => result,
+        _ = connection => exchange.await,
+    }
 }

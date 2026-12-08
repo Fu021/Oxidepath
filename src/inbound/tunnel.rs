@@ -156,6 +156,7 @@ pub(crate) async fn serve_tcp(
                 continue;
             }
         };
+        crate::egress::keep_alive(socket2::SockRef::from(&stream));
         let Ok(inbound) = stream.local_addr() else {
             continue;
         };
