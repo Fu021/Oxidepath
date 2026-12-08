@@ -528,6 +528,22 @@ ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS
 
 验证实际节点时，可用[独立节点探测](../compat/README.md#linux-日用验证)检查 HTTP、SOCKS5 和 UDP。
 
+## 配置 Hysteria v1 出站
+
+```yaml
+proxies:
+  - name: hy1-relay
+    type: hysteria
+    server: relay.example.com
+    port: 443
+    up: 20 Mbps
+    down: 100 Mbps
+    auth-str: replace-with-a-password
+    sni: relay.example.com
+```
+
+`up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
+
 ## 配置 Hysteria2 入站
 
 ```yaml

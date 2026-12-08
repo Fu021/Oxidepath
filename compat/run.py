@@ -65,6 +65,7 @@ from http_inbound_cases import (
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from hysteria2_cases import exercise_hysteria2
+from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from hysteria2_congestion_cases import exercise_hysteria2_congestion
 from hysteria2_handshake_cases import exercise_hysteria2_handshake
 from hysteria2_hop_cases import exercise_hysteria2_hop
@@ -772,7 +773,7 @@ def exercise_redir_host(binary):
     return results
 
 
-def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture):
+def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -994,6 +995,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_anytls_shadowtls(
         binary, reference, running_service, check_config, socks_address,
     ))
+    results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
@@ -1143,6 +1145,7 @@ def main():
     parser.add_argument("--xhttp-h3-fixture", type=Path)
     parser.add_argument("--doq-fixture", type=Path)
     parser.add_argument("--doh-h2-fixture", type=Path)
+    parser.add_argument("--hysteria-v1-server", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     args = parser.parse_args()
     fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
@@ -1160,9 +1163,10 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         mrs = mrs_fixtures(reference, Path(directory))
-        observed = exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture)
+        hysteria_v1 = install_hysteria_v1(args.hysteria_v1_server, Path(directory))
+        observed = exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1)
         compare(
-            observed, exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture),
+            observed, exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1),
             "reference repeat",
         )
         if args.observe:
@@ -1173,7 +1177,7 @@ def main():
         if args.candidate:
             candidate = args.candidate.resolve()
             compare(
-                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture),
+                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1),
                 "candidate",
             )
             print(f"Candidate matches reference on {len(observed)} scenarios.")

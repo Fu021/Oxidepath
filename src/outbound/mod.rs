@@ -5,6 +5,7 @@ mod group;
 mod grpc;
 mod health;
 mod http;
+mod hysteria;
 pub(crate) mod hysteria2;
 mod load_balance;
 pub(crate) mod mux;
@@ -58,6 +59,7 @@ use group::{DEFAULT_TEST_URL, invalid};
 pub(crate) use group::{Group, GroupOptions, GroupType};
 pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
 use http::{Http, HttpOptions};
+use hysteria::{Hysteria, HysteriaOptions};
 use hysteria2::{Hysteria2, Hysteria2Options};
 pub(crate) use mux::Association as MuxAssociation;
 pub(crate) use provider::{ProxyProvider, RawProvider};
@@ -109,6 +111,7 @@ enum RawAdapter {
     AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
     Http(HttpOptions),
+    Hysteria(HysteriaOptions),
     Hysteria2(Hysteria2Options),
     Trojan(TrojanOptions),
     Tuic(TuicOptions),
@@ -151,6 +154,7 @@ pub(crate) enum Entry {
     AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
+    Hysteria(Box<Hysteria>),
     Hysteria2(Box<Hysteria2>),
     Trojan(Trojan),
     Tuic(Tuic),
@@ -168,6 +172,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.name,
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
+            Self::Hysteria(proxy) => &proxy.name,
             Self::Hysteria2(proxy) => &proxy.name,
             Self::Trojan(proxy) => &proxy.name,
             Self::Tuic(proxy) => &proxy.name,
@@ -185,6 +190,7 @@ impl Entry {
             Self::AnyTls(_) => "AnyTLS",
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
+            Self::Hysteria(_) => "Hysteria",
             Self::Hysteria2(_) => "Hysteria2",
             Self::Trojan(_) => "Trojan",
             Self::Tuic(_) => "Tuic",
@@ -202,7 +208,7 @@ impl Entry {
             Self::AnyTls(proxy) => proxy.udp,
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
-            Self::Hysteria2(_) | Self::Tuic(_) => true,
+            Self::Hysteria(_) | Self::Hysteria2(_) | Self::Tuic(_) => true,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
             Self::Snell(proxy) => proxy.udp,
@@ -218,6 +224,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
+            Self::Hysteria(proxy) => &proxy.server,
             Self::Hysteria2(proxy) => proxy.server(),
             Self::Trojan(proxy) => &proxy.server,
             Self::Tuic(proxy) => &proxy.server,
@@ -240,6 +247,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
             Self::Vless(proxy) => &proxy.dialer_proxy,
+            Self::Hysteria(proxy) => &proxy.dialer_proxy,
             Self::Hysteria2(proxy) => proxy.dialer_proxy(),
             Self::Tuic(proxy) => &proxy.dialer_proxy,
             Self::Mux(proxy) => proxy.inner.dialer_proxy(),
@@ -257,6 +265,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.id,
             Self::Socks5(proxy) => &proxy.id,
             Self::Http(proxy) => &proxy.id,
+            Self::Hysteria(proxy) => &proxy.id,
             Self::Hysteria2(proxy) => &proxy.id,
             Self::Trojan(proxy) => &proxy.id,
             Self::Tuic(proxy) => &proxy.id,
@@ -274,6 +283,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.health,
             Self::Socks5(proxy) => &proxy.health,
             Self::Http(proxy) => &proxy.health,
+            Self::Hysteria(proxy) => &proxy.health,
             Self::Hysteria2(proxy) => &proxy.health,
             Self::Trojan(proxy) => &proxy.health,
             Self::Tuic(proxy) => &proxy.health,
@@ -298,6 +308,9 @@ impl Entry {
             RawAdapter::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
             RawAdapter::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawAdapter::Http(options) => Self::Http(Http::new(options, directory)?),
+            RawAdapter::Hysteria(options) => {
+                Self::Hysteria(Box::new(Hysteria::new(options, directory)?))
+            }
             RawAdapter::Hysteria2(options) => {
                 Self::Hysteria2(Box::new(Hysteria2::new(options, directory)?))
             }

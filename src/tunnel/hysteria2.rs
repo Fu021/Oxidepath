@@ -1,5 +1,5 @@
-mod brutal;
-mod hop;
+pub(super) mod brutal;
+pub(super) mod hop;
 mod obfs;
 pub(crate) mod server;
 

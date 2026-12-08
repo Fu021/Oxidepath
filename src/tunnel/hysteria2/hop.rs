@@ -74,7 +74,7 @@ impl PortHopping {
 }
 
 #[derive(Debug)]
-pub(super) struct Socket {
+pub(in crate::tunnel) struct Socket {
     socket: Arc<dyn AsyncUdpSocket>,
     logical: SocketAddr,
     current_port: AtomicU16,

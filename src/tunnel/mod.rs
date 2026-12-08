@@ -1,6 +1,7 @@
 pub(crate) mod anytls;
 pub(crate) mod grpc;
 pub(crate) mod http;
+pub(crate) mod hysteria;
 pub(crate) mod hysteria2;
 pub(crate) mod inner;
 pub(crate) mod quic;
@@ -366,6 +367,10 @@ async fn dial_policy_endpoint(
                         proxy.connect(target, config, shared_resolver, true).await?;
                     Some((Either::Left(Box::new(stream)), remote))
                 }
+                Entry::Hysteria(proxy) => {
+                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                    Some((Either::Right(Either::Left(Box::new(stream))), remote))
+                }
                 Entry::Hysteria2(proxy) => {
                     let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
@@ -405,6 +410,7 @@ async fn dial_policy_endpoint(
                 proxy.connect(stream, target, config, resolver).await?,
             )))),
             Entry::AnyTls(_)
+            | Entry::Hysteria(_)
             | Entry::Hysteria2(_)
             | Entry::Snell(_)
             | Entry::Trojan(_)

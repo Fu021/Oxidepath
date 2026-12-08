@@ -1,0 +1,265 @@
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use quinn::crypto::rustls::QuicClientConfig;
+use serde::Deserialize;
+use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
+
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{
+        Target,
+        hysteria::{self, Association, Client, Dialer, Session},
+        hysteria2::PortHopping,
+        quic,
+        statistics::make_id,
+    },
+};
+
+use super::{HealthHistory, datagram::quic_socket, group::invalid, hysteria2::bandwidth, tls};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct HysteriaOptions {
+    name: String,
+    server: String,
+    port: u16,
+    ports: String,
+    hop_interval: i64,
+    protocol: String,
+    obfs_protocol: String,
+    obfs: String,
+    auth: String,
+    auth_str: String,
+    sni: String,
+    alpn: Option<Vec<String>>,
+    ech_opts: tls::EchOptions,
+    skip_cert_verify: bool,
+    name_cert_verify: String,
+    fingerprint: String,
+    certificate: String,
+    private_key: String,
+    #[serde(deserialize_with = "bandwidth")]
+    up: u64,
+    #[serde(deserialize_with = "bandwidth")]
+    down: u64,
+    up_speed: i64,
+    down_speed: i64,
+    recv_window_conn: i64,
+    recv_window: i64,
+    disable_mtu_discovery: bool,
+    fast_open: bool,
+    #[serde(rename = "udp")]
+    _udp: bool,
+    dialer_proxy: String,
+}
+
+pub(crate) struct Hysteria {
+    pub name: String,
+    pub id: String,
+    pub health: HealthHistory,
+    pub server: Target,
+    pub dialer_proxy: String,
+    server_name: String,
+    auth: Vec<u8>,
+    tls: Tls,
+    hopping: Option<PortHopping>,
+    dialer: Dialer,
+    client: Client,
+}
+
+enum Tls {
+    Standard(quinn::ClientConfig),
+    Ech(Box<tls::EchClient>),
+}
+
+impl Hysteria {
+    pub(crate) fn new(options: HysteriaOptions, directory: &Path) -> io::Result<Self> {
+        let hop_interval = if options.hop_interval == 0 {
+            10
+        } else {
+            options.hop_interval
+        };
+        let hopping = PortHopping::parse(&options.ports, &hop_interval.to_string())?;
+        if options.name.is_empty()
+            || options.server.is_empty()
+            || (options.port == 0 && hopping.is_none())
+        {
+            return Err(invalid(
+                "Hysteria nodes require a name, server and port or ports",
+            ));
+        }
+        if options.up == 0 || options.down == 0 {
+            return Err(invalid(
+                "Hysteria nodes require nonzero up and down bandwidth",
+            ));
+        }
+        let upload = alias_bandwidth(options.up, options.up_speed);
+        let download = alias_bandwidth(options.down, options.down_speed);
+        let auth = if options.auth.is_empty() {
+            options.auth_str.into_bytes()
+        } else {
+            let input = options.auth.replace(['\r', '\n'], "");
+            STANDARD.decode(input).map_err(invalid)?
+        };
+        let protocol = if !options.obfs_protocol.is_empty() {
+            options.obfs_protocol
+        } else if options.protocol.is_empty() {
+            "udp".to_owned()
+        } else {
+            options.protocol
+        };
+        let server_name = if options.sni.is_empty() {
+            options.server.clone()
+        } else {
+            options.sni
+        };
+        ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        let default_alpn = ["hysteria".to_owned()];
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: Some(options.alpn.as_deref().unwrap_or(&default_alpn)),
+        };
+        let tls = match options.ech_opts.parse(&server_name)? {
+            Some(source) => Tls::Ech(Box::new(tls::EchClient::new(
+                &server_name,
+                directory,
+                tls_options,
+                source,
+            )?)),
+            None => Tls::Standard(quic_config(tls::client_config(
+                directory,
+                tls_options,
+                &[&TLS13],
+            )?)?),
+        };
+        Ok(Self {
+            name: options.name,
+            id: make_id(),
+            health: HealthHistory::default(),
+            server: Target {
+                host: options.server,
+                port: options.port,
+            },
+            dialer_proxy: options.dialer_proxy,
+            server_name,
+            auth,
+            tls,
+            hopping,
+            dialer: Dialer::new(hysteria::Options {
+                obfs: options.obfs,
+                protocol,
+                upload,
+                download,
+                stream_window: options.recv_window_conn,
+                connection_window: options.recv_window,
+                disable_mtu: options.disable_mtu_discovery,
+                fast_open: options.fast_open,
+            }),
+            client: Client::new(),
+        })
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(quic::Stream, IpAddr)> {
+        let session = self.session(config, resolver).await?;
+        Ok((session.connect(target).await?, session.remote_ip()))
+    }
+
+    pub(crate) async fn associate(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Association> {
+        self.session(config, resolver).await?.associate().await
+    }
+
+    async fn session(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Arc<Session>> {
+        self.client
+            .session(async {
+                let addresses = config
+                    .lookup_proxy(
+                        &self.server.host,
+                        self.server.port,
+                        resolver.map(Arc::as_ref),
+                    )
+                    .await?;
+                let tls = match &self.tls {
+                    Tls::Standard(tls) => tls.clone(),
+                    Tls::Ech(ech) => {
+                        quic_config(ech.config(config, resolver.map(Arc::as_ref)).await?)?
+                    }
+                };
+                let mut failure = io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no Hysteria server address",
+                );
+                for mut address in addresses {
+                    let hopping = if let Some(hopping) = &self.hopping {
+                        let Some(hopping) = hopping.allowed(|port| {
+                            !config.listens_on(SocketAddr::new(address.ip(), port), true)
+                        }) else {
+                            continue;
+                        };
+                        address.set_port(hopping.choose_port());
+                        Some(hopping)
+                    } else {
+                        if config.listens_on(address, true) {
+                            continue;
+                        }
+                        None
+                    };
+                    let relay = quic_socket(address, &self.dialer_proxy, config, resolver).await?;
+                    match self
+                        .dialer
+                        .connect(
+                            address,
+                            hopping,
+                            tls.clone(),
+                            &self.server_name,
+                            &self.auth,
+                            relay,
+                        )
+                        .await
+                    {
+                        Ok(session) => return Ok(session),
+                        Err(error) => failure = error,
+                    }
+                }
+                Err(failure)
+            })
+            .await
+    }
+}
+
+fn alias_bandwidth(rate: u64, mbps: i64) -> u64 {
+    if mbps == 0 {
+        rate
+    } else {
+        mbps.wrapping_mul(125000) as u64
+    }
+}
+
+fn quic_config(config: tokio_rustls::rustls::ClientConfig) -> io::Result<quinn::ClientConfig> {
+    Ok(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(config).map_err(invalid)?,
+    )))
+}

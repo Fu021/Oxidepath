@@ -10,7 +10,7 @@ use crate::{
         TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
         encode_socks_address,
     },
-    tunnel::{Target, hysteria2, quic, snell},
+    tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
 
 pub(in crate::dns::upstream) struct Datagram {
@@ -30,6 +30,7 @@ impl quic::Datagram for Datagram {
 
 enum Transport {
     AnyTls(Box<AnyTlsAssociation>),
+    Hysteria(Box<hysteria::Association>),
     Hysteria2(Box<hysteria2::Association>),
     Mux(Box<MuxAssociation>),
     Shadowsocks(Box<ShadowsocksAssociation>),
@@ -60,6 +61,9 @@ impl Datagram {
                 proxy
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
+            )),
+            Entry::Hysteria(proxy) => Transport::Hysteria(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
             )),
             Entry::Hysteria2(proxy) => Transport::Hysteria2(Box::new(
                 hysteria2::retry_handshake(|| proxy.associate(config, Some(dialer.resolver)))
@@ -136,6 +140,7 @@ impl Datagram {
         let address = self.address;
         match &mut self.transport {
             Transport::AnyTls(proxy) => proxy.send(address, packet).await,
+            Transport::Hysteria(proxy) => proxy.send(address, packet).await,
             Transport::Hysteria2(proxy) => proxy.send(address, packet).await,
             Transport::Mux(proxy) => proxy.send(address, packet).await,
             Transport::Shadowsocks(proxy) => proxy.send(address, packet).await,
@@ -152,6 +157,7 @@ impl Datagram {
         loop {
             let (source, data) = match &mut self.transport {
                 Transport::AnyTls(proxy) => proxy.receive().await?,
+                Transport::Hysteria(proxy) => proxy.receive().await?,
                 Transport::Hysteria2(proxy) => proxy.receive().await?,
                 Transport::Mux(proxy) => proxy.receive().await?,
                 Transport::Shadowsocks(proxy) => proxy.receive().await?,

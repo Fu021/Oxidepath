@@ -24,7 +24,7 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, hysteria2, route_target,
+        Network, Route, Target, hysteria, hysteria2, route_target,
         sniffer::{Detected, UdpProbe},
         statistics::{Guard, Manager, Metadata},
     },
@@ -161,6 +161,7 @@ impl FramedAssociation {
 }
 
 enum QuicAssociation {
+    Hysteria(Box<hysteria::Association>),
     Hysteria2(hysteria2::Association),
     Tuic(TuicAssociation),
 }
@@ -168,6 +169,7 @@ enum QuicAssociation {
 impl QuicAssociation {
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
+            Self::Hysteria(association) => association.send(address, payload).await,
             Self::Hysteria2(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
         }
@@ -175,6 +177,7 @@ impl QuicAssociation {
 
     async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         match self {
+            Self::Hysteria(association) => association.receive().await,
             Self::Hysteria2(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
         }
@@ -696,10 +699,11 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Hysteria2(_) | Entry::Tuic(_))
+                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
+                            Entry::Hysteria(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(QuicAssociation::Hysteria),
                             Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
                                 proxy.associate(config, snapshot.resolver.as_ref())
                             }).await.map(QuicAssociation::Hysteria2),

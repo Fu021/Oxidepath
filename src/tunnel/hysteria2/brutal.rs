@@ -32,7 +32,7 @@ const INITIAL_PACKET_SIZE: u64 = 1280;
 const MAX_BBR_WINDOW: u64 = u64::MAX / 1_000_000_000;
 
 #[derive(Debug)]
-pub(super) struct Bandwidth {
+pub(in crate::tunnel) struct Bandwidth {
     bbr: Arc<BbrConfig>,
     bbr_window: u64,
     authenticated: AtomicBool,
@@ -286,7 +286,7 @@ impl Controller for Brutal {
 }
 
 #[derive(Debug)]
-pub(super) struct Socket {
+pub(in crate::tunnel) struct Socket {
     socket: Arc<dyn AsyncUdpSocket>,
     bandwidth: Arc<Bandwidth>,
     pacing: Mutex<Pacing>,
