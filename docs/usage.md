@@ -544,6 +544,24 @@ proxies:
 
 `up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
 
+## 配置 WireGuard 出站
+
+```yaml
+proxies:
+  - name: wg-relay
+    type: wireguard
+    server: relay.example.com
+    port: 51820
+    ip: 10.88.0.2/32
+    ipv6: fd88::2/128
+    private-key: <Base64 客户端私钥>
+    public-key: <Base64 对端公钥>
+    udp: true
+    persistent-keepalive: 25
+```
+
+`ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。
+
 ## 配置 Hysteria2 入站
 
 ```yaml

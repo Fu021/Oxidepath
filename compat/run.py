@@ -65,7 +65,6 @@ from http_inbound_cases import (
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
 from hysteria2_cases import exercise_hysteria2
-from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from hysteria2_congestion_cases import exercise_hysteria2_congestion
 from hysteria2_handshake_cases import exercise_hysteria2_handshake
 from hysteria2_hop_cases import exercise_hysteria2_hop
@@ -73,6 +72,7 @@ from hysteria2_inbound_cases import exercise_hysteria2_inbound
 from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
+from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
 from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
@@ -161,6 +161,7 @@ from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 from websocket_header_cases import exercise_websocket_headers
 from xhttp_dialer_cases import exercise_xhttp_dialer
+from wireguard_cases import exercise_wireguard
 
 
 ROOT = Path(__file__).resolve().parent
@@ -773,7 +774,7 @@ def exercise_redir_host(binary):
     return results
 
 
-def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1):
+def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -996,6 +997,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
@@ -1146,6 +1148,7 @@ def main():
     parser.add_argument("--doq-fixture", type=Path)
     parser.add_argument("--doh-h2-fixture", type=Path)
     parser.add_argument("--hysteria-v1-server", type=Path)
+    parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     args = parser.parse_args()
     fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
@@ -1160,13 +1163,17 @@ def main():
     if not doh_h2_fixture.is_file():
         parser.error("build the doh_h2_fixture example or pass --doh-h2-fixture")
     doh_h2_fixture = doh_h2_fixture.resolve()
+    wireguard_fixture = args.wireguard_fixture or ROOT.parent / "target/debug/wireguard_fixture"
+    if not wireguard_fixture.is_file():
+        parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
+    wireguard_fixture = wireguard_fixture.resolve()
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         mrs = mrs_fixtures(reference, Path(directory))
         hysteria_v1 = install_hysteria_v1(args.hysteria_v1_server, Path(directory))
-        observed = exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1)
+        observed = exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture)
         compare(
-            observed, exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1),
+            observed, exercise(reference, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture),
             "reference repeat",
         )
         if args.observe:
@@ -1177,7 +1184,7 @@ def main():
         if args.candidate:
             candidate = args.candidate.resolve()
             compare(
-                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1),
+                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture),
                 "candidate",
             )
             print(f"Candidate matches reference on {len(observed)} scenarios.")

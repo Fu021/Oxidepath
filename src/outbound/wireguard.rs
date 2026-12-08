@@ -1,0 +1,638 @@
+mod device;
+
+use std::{
+    future, io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use boringtun::{
+    noise::{Tunn, TunnResult},
+    x25519::{PublicKey, StaticSecret},
+};
+use ipnet::IpNet;
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+    time::{MissedTickBehavior, interval},
+};
+use tokio_smoltcp::{Net, TcpStream, UdpSocket};
+
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{Target, check_dialer_cycle, statistics::make_id},
+};
+
+use super::{HealthHistory, datagram::DatagramTransport, group::invalid};
+
+const QUEUE_SIZE: usize = 128;
+const MAX_PACKET: usize = u16::MAX as usize;
+const DEFAULT_MTU: usize = 1408;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct PeerOptions {
+    server: String,
+    port: i64,
+    public_key: String,
+    pre_shared_key: String,
+    reserved: Vec<i64>,
+    allowed_ips: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct StackOptions {
+    mode: String,
+    congestion_controller: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct WireGuardOptions {
+    name: String,
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    ipv6: String,
+    #[serde(default)]
+    private_key: String,
+    #[serde(default)]
+    udp: bool,
+    #[serde(default)]
+    mtu: i64,
+    #[serde(default)]
+    persistent_keepalive: i64,
+    #[serde(default)]
+    dialer_proxy: String,
+    #[serde(default)]
+    ip_stack: StackOptions,
+    #[serde(default)]
+    peers: Vec<PeerOptions>,
+    #[serde(flatten)]
+    endpoint: PeerOptions,
+}
+
+struct Peer {
+    endpoint: Target,
+    public_key: Vec<u8>,
+    pre_shared_key: Vec<u8>,
+    reserved: [u8; 3],
+    allowed_ips: Vec<String>,
+}
+
+pub(crate) struct WireGuard {
+    pub name: String,
+    pub id: String,
+    pub health: HealthHistory,
+    pub udp: bool,
+    pub dialer_proxy: String,
+    pub server: Target,
+    local_addresses: Vec<IpNet>,
+    private_key: Vec<u8>,
+    peers: Vec<Peer>,
+    mtu: i64,
+    persistent_keepalive: i64,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+impl WireGuard {
+    pub(super) fn new(mut options: WireGuardOptions) -> io::Result<Self> {
+        let local_addresses = [(options.ip.as_str(), 32), (options.ipv6.as_str(), 128)]
+            .into_iter()
+            .filter(|(address, _)| !address.is_empty())
+            .map(|(address, prefix)| {
+                if address.contains('/') {
+                    address.parse().map_err(invalid)
+                } else {
+                    IpNet::new(address.parse().map_err(invalid)?, prefix).map_err(invalid)
+                }
+            })
+            .collect::<io::Result<Vec<IpNet>>>()?;
+        if local_addresses.is_empty() {
+            return Err(invalid("WireGuard requires a local address"));
+        }
+        if !matches!(
+            options.ip_stack.mode.to_ascii_lowercase().as_str(),
+            "" | "auto" | "mips" | "gvisor"
+        ) {
+            return Err(invalid("invalid WireGuard IP stack mode"));
+        }
+        if !matches!(
+            options
+                .ip_stack
+                .congestion_controller
+                .to_ascii_lowercase()
+                .as_str(),
+            "" | "cubic" | "reno" | "bbr" | "bbr3"
+        ) {
+            return Err(invalid("invalid WireGuard congestion controller"));
+        }
+        let default_reserved = reserved(&options.endpoint.reserved)?;
+        let private_key = decode_key(&options.private_key)?;
+        if options.peers.is_empty() {
+            options.endpoint.allowed_ips = local_addresses
+                .iter()
+                .map(|address| match address {
+                    IpNet::V4(_) => "0.0.0.0/0".into(),
+                    IpNet::V6(_) => "::/0".into(),
+                })
+                .collect();
+            options.peers.push(options.endpoint);
+        }
+        let peers = options
+            .peers
+            .into_iter()
+            .map(|peer| {
+                if peer.allowed_ips.is_empty() {
+                    return Err(invalid("missing allowed-ips for WireGuard peer"));
+                }
+                Ok(Peer {
+                    endpoint: Target {
+                        host: peer.server,
+                        port: peer.port as u16,
+                    },
+                    public_key: decode_key(&peer.public_key)?,
+                    pre_shared_key: decode_key(&peer.pre_shared_key)?,
+                    reserved: reserved(&peer.reserved)?
+                        .or(default_reserved)
+                        .unwrap_or_default(),
+                    allowed_ips: peer.allowed_ips,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Self {
+            name: options.name,
+            id: make_id(),
+            health: HealthHistory::default(),
+            udp: options.udp,
+            dialer_proxy: options.dialer_proxy,
+            server: peers[0].endpoint.clone(),
+            local_addresses,
+            peers,
+            private_key,
+            mtu: options.mtu,
+            persistent_keepalive: options.persistent_keepalive,
+            session: Mutex::new(None),
+        })
+    }
+
+    pub async fn connect(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(Stream, IpAddr)> {
+        let session = self.session(config, resolver).await?;
+        let addresses = config
+            .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
+            .await?;
+        let mut last_error = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for address in addresses {
+            let Some(index) = session.routes.peer(address.ip()) else {
+                continue;
+            };
+            let Some(stack) = session.stacks.for_ip(address.ip()) else {
+                continue;
+            };
+            match stack.net.tcp_connect(address).await {
+                Ok(stream) => {
+                    let endpoint = session.endpoints[index];
+                    return Ok((
+                        Stream {
+                            stream,
+                            _session: session,
+                        },
+                        endpoint.ip(),
+                    ));
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    pub async fn associate(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Association> {
+        let session = self.session(config, resolver).await?;
+        Ok(Association {
+            ipv4: bind(&session.stacks.ipv4).await?,
+            ipv6: bind(&session.stacks.ipv6).await?,
+            session,
+        })
+    }
+
+    async fn session(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Arc<Session>> {
+        if !self.dialer_proxy.is_empty() {
+            check_dialer_cycle(&self.name)?;
+        }
+        let mut session = self.session.lock().await;
+        if let Some(session) = session
+            .as_ref()
+            .filter(|session| session.tasks.iter().all(|task| !task.is_finished()))
+        {
+            return Ok(Arc::clone(session));
+        }
+        let open = self.open(config, resolver).await?;
+        Ok(Arc::clone(session.insert(Arc::new(open))))
+    }
+
+    async fn open(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Session> {
+        let private_key = fixed_key(&self.private_key)?;
+        if self.local_addresses.iter().any(|local| {
+            use tokio_smoltcp::smoltcp::wire::IpAddress;
+            let address = IpAddress::from(local.addr());
+            !address.is_unicast() && !address.is_unspecified()
+        }) {
+            return Err(invalid("invalid WireGuard local address"));
+        }
+        let mtu = if self.mtu == 0 {
+            DEFAULT_MTU
+        } else {
+            usize::try_from(self.mtu)
+                .ok()
+                .filter(|mtu| (68..=MAX_PACKET - 64).contains(mtu))
+                .ok_or_else(|| invalid("invalid WireGuard MTU"))?
+        };
+        if mtu < 1280
+            && self
+                .local_addresses
+                .iter()
+                .any(|address| matches!(address, IpNet::V6(_)))
+        {
+            return Err(invalid("invalid WireGuard IPv6 MTU"));
+        }
+        let keepalive = u16::try_from(self.persistent_keepalive).map_err(invalid)?;
+        let mut endpoints = Vec::with_capacity(self.peers.len());
+        let mut transports = Vec::with_capacity(self.peers.len());
+        let mut routes = Vec::with_capacity(self.peers.len());
+        for (index, peer) in self.peers.iter().enumerate() {
+            let public_key = PublicKey::from(fixed_key(&peer.public_key)?);
+            let preshared = if peer.pre_shared_key.is_empty() {
+                None
+            } else {
+                Some(fixed_key(&peer.pre_shared_key)?)
+            };
+            for prefix in &peer.allowed_ips {
+                routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
+            }
+            let mut addresses = config
+                .lookup_proxy(
+                    &peer.endpoint.host,
+                    peer.endpoint.port,
+                    resolver.map(Arc::as_ref),
+                )
+                .await?;
+            let endpoint = addresses
+                .drain(..)
+                .find(|address| !config.listens_on(*address, true))
+                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            let transport =
+                DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
+            let tunnel = Tunn::new(
+                StaticSecret::from(private_key),
+                public_key,
+                preshared,
+                (keepalive != 0).then_some(keepalive),
+                index as u32,
+                None,
+            );
+            endpoints.push(endpoint);
+            transports.push((transport, tunnel, peer.reserved));
+        }
+        routes.sort_by_key(|(prefix, _)| prefix.prefix_len());
+        let routes = Arc::new(Routes(routes));
+        let mut stacks = Families::default();
+        let mut incoming = Families::default();
+        let mut outgoing = Families::default();
+        for local in &self.local_addresses {
+            let (net, input, output) = device::stack(*local, mtu);
+            *stacks.for_ip_mut(local.addr()) = Some(Stack {
+                address: local.addr(),
+                net,
+            });
+            *incoming.for_ip_mut(local.addr()) = Some(input);
+            *outgoing.for_ip_mut(local.addr()) = Some(output);
+        }
+        let mut tasks = Vec::with_capacity(endpoints.len() + 1);
+        let mut senders = Vec::with_capacity(endpoints.len());
+        for (index, (transport, tunnel, reserved)) in transports.into_iter().enumerate() {
+            let (sender, packets) = mpsc::channel(QUEUE_SIZE);
+            senders.push(sender);
+            let peer = PeerSession {
+                transport,
+                tunnel,
+                reserved,
+                index,
+                endpoint: endpoints[index],
+                incoming: incoming.clone(),
+                routes: Arc::clone(&routes),
+            };
+            tasks.push(tokio::spawn(peer.run(packets)));
+        }
+        tasks.push(tokio::spawn(forward(
+            outgoing,
+            senders,
+            Arc::clone(&routes),
+        )));
+        Ok(Session {
+            stacks,
+            endpoints,
+            routes,
+            tasks,
+        })
+    }
+}
+
+fn decode_key(key: &str) -> io::Result<Vec<u8>> {
+    let key = key.replace(['\r', '\n'], "");
+    STANDARD.decode(key).map_err(invalid)
+}
+
+fn fixed_key(key: &[u8]) -> io::Result<[u8; 32]> {
+    key.try_into()
+        .map_err(|_| invalid("invalid WireGuard key length"))
+}
+
+fn reserved(value: &[i64]) -> io::Result<Option<[u8; 3]>> {
+    match value {
+        [] => Ok(None),
+        &[a, b, c] => Ok(Some([a as u8, b as u8, c as u8])),
+        _ => Err(invalid("WireGuard reserved requires three bytes")),
+    }
+}
+
+#[derive(Clone)]
+struct Families<T> {
+    ipv4: Option<T>,
+    ipv6: Option<T>,
+}
+
+impl<T> Default for Families<T> {
+    fn default() -> Self {
+        Self {
+            ipv4: None,
+            ipv6: None,
+        }
+    }
+}
+
+impl<T> Families<T> {
+    fn for_ip(&self, ip: IpAddr) -> Option<&T> {
+        if ip.is_ipv4() {
+            self.ipv4.as_ref()
+        } else {
+            self.ipv6.as_ref()
+        }
+    }
+
+    fn for_ip_mut(&mut self, ip: IpAddr) -> &mut Option<T> {
+        if ip.is_ipv4() {
+            &mut self.ipv4
+        } else {
+            &mut self.ipv6
+        }
+    }
+}
+
+struct Routes(Vec<(IpNet, usize)>);
+
+impl Routes {
+    fn peer(&self, address: IpAddr) -> Option<usize> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(prefix, _)| prefix.contains(&address))
+            .map(|(_, index)| *index)
+    }
+}
+
+struct Stack {
+    address: IpAddr,
+    net: Net,
+}
+
+struct Session {
+    stacks: Families<Stack>,
+    endpoints: Vec<SocketAddr>,
+    routes: Arc<Routes>,
+    tasks: Vec<JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn bind(stack: &Option<Stack>) -> io::Result<Option<UdpSocket>> {
+    match stack {
+        Some(stack) => stack
+            .net
+            .udp_bind(SocketAddr::new(stack.address, 0))
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn forward(
+    mut outputs: Families<mpsc::Receiver<Vec<u8>>>,
+    peers: Vec<mpsc::Sender<Vec<u8>>>,
+    routes: Arc<Routes>,
+) -> io::Result<()> {
+    while outputs.ipv4.is_some() || outputs.ipv6.is_some() {
+        let packet = tokio::select! {
+            packet = next_packet(&mut outputs.ipv4) => packet,
+            packet = next_packet(&mut outputs.ipv6) => packet,
+        };
+        if let Some(packet) = packet
+            && let Some(index) = Tunn::dst_address(&packet).and_then(|ip| routes.peer(ip))
+        {
+            let _ = peers[index].try_send(packet);
+        }
+    }
+    Ok(())
+}
+
+async fn next_packet(packets: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8>> {
+    let packet = match packets {
+        Some(packets) => packets.recv().await,
+        None => future::pending().await,
+    };
+    if packet.is_none() {
+        *packets = None;
+    }
+    packet
+}
+
+struct PeerSession {
+    transport: DatagramTransport,
+    tunnel: Tunn,
+    reserved: [u8; 3],
+    index: usize,
+    endpoint: SocketAddr,
+    incoming: Families<mpsc::Sender<Vec<u8>>>,
+    routes: Arc<Routes>,
+}
+
+impl PeerSession {
+    async fn run(mut self, mut outgoing: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+        let mut receive_buffer = vec![0; MAX_PACKET];
+        let mut send_buffer = vec![0; MAX_PACKET];
+        let mut timer = interval(Duration::from_millis(250));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let mut flush = false;
+            let result = tokio::select! {
+                packet = outgoing.recv() => match packet {
+                    Some(packet) => self.tunnel.encapsulate(&packet, &mut send_buffer),
+                    None => return Ok(()),
+                },
+                received = self.transport.recv(&mut receive_buffer) => {
+                    let size = match received {
+                        Ok(size) if size >= 4 => size,
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
+                        Err(error) => return Err(error),
+                    };
+                    receive_buffer[1..4].fill(0);
+                    let result = self.tunnel.decapsulate(Some(self.endpoint.ip()), &receive_buffer[..size], &mut send_buffer);
+                    flush = matches!(result, TunnResult::WriteToNetwork(_));
+                    result
+                },
+                _ = timer.tick() => self.tunnel.update_timers(&mut send_buffer),
+            };
+            self.handle(result).await?;
+            if flush {
+                loop {
+                    let result = self.tunnel.decapsulate(None, &[], &mut send_buffer);
+                    if !matches!(result, TunnResult::WriteToNetwork(_)) {
+                        break;
+                    }
+                    self.handle(result).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle(&mut self, result: TunnResult<'_>) -> io::Result<()> {
+        match result {
+            TunnResult::Done | TunnResult::Err(_) => {}
+            TunnResult::WriteToNetwork(packet) => {
+                packet[1..4].copy_from_slice(&self.reserved);
+                if let Err(error) = self.transport.send(packet).await
+                    && error.kind() != io::ErrorKind::ConnectionRefused
+                {
+                    return Err(error);
+                }
+            }
+            TunnResult::WriteToTunnelV4(packet, source) => self.deliver(packet, source.into()),
+            TunnResult::WriteToTunnelV6(packet, source) => self.deliver(packet, source.into()),
+        }
+        Ok(())
+    }
+
+    fn deliver(&self, packet: &[u8], source: IpAddr) {
+        if self.routes.peer(source) == Some(self.index)
+            && let Some(sender) = self.incoming.for_ip(source)
+        {
+            let _ = sender.try_send(packet.to_vec());
+        }
+    }
+}
+
+pub(crate) struct Stream {
+    stream: TcpStream,
+    _session: Arc<Session>,
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+pub(crate) struct Association {
+    ipv4: Option<UdpSocket>,
+    ipv6: Option<UdpSocket>,
+    session: Arc<Session>,
+}
+
+impl Association {
+    pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        if self.session.routes.peer(address.ip()).is_none() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        let socket = if address.is_ipv4() {
+            &self.ipv4
+        } else {
+            &self.ipv6
+        };
+        socket
+            .as_ref()
+            .ok_or(io::ErrorKind::AddrNotAvailable)?
+            .send_to(payload, address)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn receive(&self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        tokio::select! {
+            result = receive(&self.ipv4) => result,
+            result = receive(&self.ipv6) => result,
+        }
+    }
+}
+
+async fn receive(socket: &Option<UdpSocket>) -> io::Result<(SocketAddr, Vec<u8>)> {
+    let Some(socket) = socket else {
+        return future::pending().await;
+    };
+    let mut buffer = vec![0; MAX_PACKET];
+    let (size, source) = socket.recv_from(&mut buffer).await?;
+    buffer.truncate(size);
+    Ok((source, buffer))
+}

@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"sync"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+const proxyPublicKey = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+
+type loopbackBind struct {
+	mu       sync.RWMutex
+	socket   *net.UDPConn
+	reserved [3]byte
+}
+
+type endpoint struct{ address netip.AddrPort }
+
+func (ep *endpoint) ClearSrc()           {}
+func (ep *endpoint) SrcToString() string { return "127.0.0.1" }
+func (ep *endpoint) SrcIP() netip.Addr   { return netip.MustParseAddr("127.0.0.1") }
+func (ep *endpoint) DstToString() string { return ep.address.String() }
+func (ep *endpoint) DstIP() netip.Addr   { return ep.address.Addr() }
+func (ep *endpoint) DstToBytes() []byte {
+	data, _ := ep.address.MarshalBinary()
+	return data
+}
+
+func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.socket != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		return nil, 0, err
+	}
+	b.socket = socket
+	read := func(packets [][]byte, lengths []int, peers []conn.Endpoint) (int, error) {
+		for {
+			read, remote, err := socket.ReadFromUDPAddrPort(packets[0])
+			if err != nil {
+				return 0, err
+			}
+			if read < 4 || !bytes.Equal(packets[0][1:4], b.reserved[:]) {
+				continue
+			}
+			clear(packets[0][1:4])
+			lengths[0], peers[0] = read, &endpoint{remote}
+			return 1, nil
+		}
+	}
+	return []conn.ReceiveFunc{read}, uint16(socket.LocalAddr().(*net.UDPAddr).Port), nil
+}
+
+func (b *loopbackBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.socket == nil {
+		return nil
+	}
+	err := b.socket.Close()
+	b.socket = nil
+	return err
+}
+
+func (b *loopbackBind) SetMark(uint32) error { return nil }
+func (b *loopbackBind) BatchSize() int       { return 1 }
+
+func (b *loopbackBind) ParseEndpoint(text string) (conn.Endpoint, error) {
+	address, err := netip.ParseAddrPort(text)
+	return &endpoint{address}, err
+}
+
+func (b *loopbackBind) Send(buffers [][]byte, target conn.Endpoint) error {
+	b.mu.RLock()
+	socket := b.socket
+	b.mu.RUnlock()
+	if socket == nil {
+		return net.ErrClosed
+	}
+	for _, buffer := range buffers {
+		copy(buffer[1:4], b.reserved[:])
+		if _, err := socket.WriteToUDPAddrPort(buffer, target.(*endpoint).address); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func main() {
+	if len(os.Args) != 5 {
+		log.Fatal("usage: wireguard_fixture echo-port private-key-hex pre-shared-key-hex reserved-hex")
+	}
+	port, err := strconv.ParseUint(os.Args[1], 10, 16)
+	if err != nil {
+		log.Fatal(err)
+	}
+	local := []netip.Addr{netip.MustParseAddr("10.88.0.1"), netip.MustParseAddr("fd88::1")}
+	tun, network, err := netstack.CreateNetTUN(local, nil, 1420)
+	if err != nil {
+		log.Fatal(err)
+	}
+	reserved, err := hex.DecodeString(os.Args[4])
+	if err != nil || len(reserved) != 3 {
+		log.Fatal("invalid WireGuard reserved bytes")
+	}
+	bind := &loopbackBind{reserved: [3]byte(reserved)}
+	dev := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "wireguard fixture: "))
+	defer dev.Close()
+	config := "private_key=" + os.Args[2] +
+		"\npublic_key=" + proxyPublicKey + "\nallowed_ip=10.88.0.2/32\nallowed_ip=fd88::2/128\n"
+	if os.Args[3] != "" {
+		config += "preshared_key=" + os.Args[3] + "\n"
+	}
+	if err := dev.IpcSet(config); err != nil {
+		log.Fatal(err)
+	}
+	if err := dev.Up(); err != nil {
+		log.Fatal(err)
+	}
+	for _, ip := range local {
+		address := netip.AddrPortFrom(ip, uint16(port))
+		tcp, err := network.ListenTCPAddrPort(address)
+		if err != nil {
+			log.Fatal(err)
+		}
+		udp, err := network.ListenUDPAddrPort(address)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go echoTCP(tcp)
+		go echoUDP(udp)
+	}
+	fmt.Println("ready", bind.socket.LocalAddr().(*net.UDPAddr).Port)
+	select {}
+}
+
+func echoTCP(listener net.Listener) {
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer connection.Close()
+			_, _ = io.Copy(connection, connection)
+		}()
+	}
+}
+
+func echoUDP(socket net.PacketConn) {
+	buffer := make([]byte, 65535)
+	for {
+		count, address, err := socket.ReadFrom(buffer)
+		if err != nil {
+			return
+		}
+		_, _ = socket.WriteTo(buffer[:count], address)
+	}
+}

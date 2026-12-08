@@ -20,7 +20,7 @@ use crate::{
     outbound::{
         AnyTlsAssociation, Entry, MuxAssociation, Policy, ShadowsocksAssociation,
         Socks5Association, Socks5Controls, Socks5Datagrams, TrojanAssociation, TuicAssociation,
-        VlessAssociation, VmessAssociation,
+        VlessAssociation, VmessAssociation, WireGuardAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -160,18 +160,20 @@ impl FramedAssociation {
     }
 }
 
-enum QuicAssociation {
+enum PacketAssociation {
     Hysteria(Box<hysteria::Association>),
     Hysteria2(hysteria2::Association),
     Tuic(TuicAssociation),
+    WireGuard(Box<WireGuardAssociation>),
 }
 
-impl QuicAssociation {
+impl PacketAssociation {
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
             Self::Hysteria(association) => association.send(address, payload).await,
             Self::Hysteria2(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
+            Self::WireGuard(association) => association.send(address, payload).await,
         }
     }
 
@@ -180,6 +182,7 @@ impl QuicAssociation {
             Self::Hysteria(association) => association.receive().await,
             Self::Hysteria2(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
+            Self::WireGuard(association) => association.receive().await,
         }
     }
 }
@@ -400,8 +403,8 @@ async fn receive_anytls(
     }
 }
 
-async fn receive_quic(
-    association: Option<&mut QuicAssociation>,
+async fn receive_packet_association(
+    association: Option<&mut PacketAssociation>,
 ) -> io::Result<(SocketAddr, Vec<u8>)> {
     match association {
         Some(association) => association.receive().await,
@@ -501,7 +504,7 @@ pub(super) async fn run_session(
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut framed = None;
     let mut anytls: Option<AnyTlsAssociation> = None;
-    let mut quic = None;
+    let mut packet_association = None;
     let mut first = true;
     let mut direct_route = false;
     let mut destinations = HashMap::<String, Destination>::new();
@@ -584,7 +587,7 @@ pub(super) async fn run_session(
                     }
                 }
                 let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
-                    (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &quic)
+                    (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &packet_association)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
                         break;
@@ -699,22 +702,23 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_))
+                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_) | Entry::WireGuard(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
-                            Entry::Hysteria(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(QuicAssociation::Hysteria),
+                            Entry::Hysteria(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Hysteria),
                             Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
                                 proxy.associate(config, snapshot.resolver.as_ref())
-                            }).await.map(QuicAssociation::Hysteria2),
-                            Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(QuicAssociation::Tuic),
+                            }).await.map(PacketAssociation::Hysteria2),
+                            Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(PacketAssociation::Tuic),
+                            Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
                             _ => unreachable!(),
                         }
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await else {
                         break;
                     };
-                    quic = Some(opened);
+                    packet_association = Some(opened);
                 }
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
@@ -755,7 +759,7 @@ pub(super) async fn run_session(
                     if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
-                } else if let Some(association) = &mut quic {
+                } else if let Some(association) = &mut packet_association {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
                         _ = cancelled(&mut guard) => break,
@@ -765,7 +769,7 @@ pub(super) async fn run_session(
                         Ok(Ok(())) => {}
                         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
                             if first {
-                                quic = None;
+                                packet_association = None;
                             }
                             continue;
                         }
@@ -862,7 +866,7 @@ pub(super) async fn run_session(
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
-            result = receive_quic(quic.as_mut()) => {
+            result = receive_packet_association(packet_association.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
                 send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;

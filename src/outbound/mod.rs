@@ -28,6 +28,7 @@ pub(crate) mod v2ray_plugin;
 mod vless;
 mod vmess;
 pub(crate) mod websocket;
+mod wireguard;
 mod xhttp;
 
 use std::{
@@ -84,6 +85,8 @@ use vless::{Vless, VlessOptions};
 pub(crate) use vless::{VlessAssociation, VlessStream};
 use vmess::{Vmess, VmessOptions};
 pub(crate) use vmess::{VmessAssociation, VmessStream};
+pub(crate) use wireguard::Association as WireGuardAssociation;
+use wireguard::{WireGuard, WireGuardOptions};
 
 use crate::tunnel::{Network, Target, statistics::make_id};
 
@@ -120,6 +123,7 @@ enum RawAdapter {
     Snell(SnellOptions),
     Vless(VlessOptions),
     Vmess(VmessOptions),
+    WireGuard(WireGuardOptions),
     Rematch(RematchOptions),
 }
 
@@ -162,6 +166,7 @@ pub(crate) enum Entry {
     Snell(Snell),
     Vless(Vless),
     Vmess(Box<Vmess>),
+    WireGuard(Box<WireGuard>),
     Rematch(Rematch),
     Mux(Box<mux::Mux>),
 }
@@ -180,6 +185,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
+            Self::WireGuard(proxy) => &proxy.name,
             Self::Rematch(proxy) => &proxy.name,
             Self::Mux(proxy) => proxy.inner.name(),
         }
@@ -198,6 +204,7 @@ impl Entry {
             Self::Snell(_) => "Snell",
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
+            Self::WireGuard(_) => "WireGuard",
             Self::Rematch(_) => "Rematch",
             Self::Mux(proxy) => proxy.inner.kind(),
         }
@@ -214,6 +221,7 @@ impl Entry {
             Self::Snell(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
+            Self::WireGuard(proxy) => proxy.udp,
             Self::Rematch(_) => true,
             Self::Mux(proxy) => !proxy.only_tcp || proxy.inner.supports_udp(),
         }
@@ -232,6 +240,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
+            Self::WireGuard(proxy) => &proxy.server,
             Self::Rematch(_) => return None,
             Self::Mux(proxy) => return proxy.inner.server(),
         })
@@ -246,6 +255,7 @@ impl Entry {
             Self::AnyTls(proxy) => &proxy.dialer_proxy,
             Self::Snell(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
+            Self::WireGuard(proxy) => &proxy.dialer_proxy,
             Self::Vless(proxy) => &proxy.dialer_proxy,
             Self::Hysteria(proxy) => &proxy.dialer_proxy,
             Self::Hysteria2(proxy) => proxy.dialer_proxy(),
@@ -273,6 +283,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
+            Self::WireGuard(proxy) => &proxy.id,
             Self::Rematch(proxy) => &proxy.id,
             Self::Mux(proxy) => proxy.inner.id(),
         }
@@ -291,6 +302,7 @@ impl Entry {
             Self::Snell(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
+            Self::WireGuard(proxy) => &proxy.health,
             Self::Rematch(proxy) => &proxy.health,
             Self::Mux(proxy) => proxy.inner.health(),
         }
@@ -322,6 +334,7 @@ impl Entry {
             RawAdapter::Snell(options) => Self::Snell(Snell::new(options, directory)?),
             RawAdapter::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawAdapter::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
+            RawAdapter::WireGuard(options) => Self::WireGuard(Box::new(WireGuard::new(options)?)),
             RawAdapter::Rematch(options) => {
                 if options.name.is_empty()
                     || (options.target_rematch_name.is_none() && options.target_sub_rule.is_none())

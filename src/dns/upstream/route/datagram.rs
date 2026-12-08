@@ -8,7 +8,7 @@ use crate::{
     outbound::{
         AnyTlsAssociation, Entry, MuxAssociation, ShadowsocksAssociation, Socks5Association,
         TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
-        encode_socks_address,
+        WireGuardAssociation, encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -40,6 +40,7 @@ enum Transport {
     Tuic(Box<TuicAssociation>),
     Vless(Box<VlessAssociation>),
     Vmess(Box<VmessAssociation>),
+    WireGuard(Box<WireGuardAssociation>),
 }
 
 struct Socks {
@@ -131,6 +132,9 @@ impl Datagram {
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
+            Entry::WireGuard(proxy) => Transport::WireGuard(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
             Entry::Http(_) | Entry::Rematch(_) => return Err(io::ErrorKind::Unsupported.into()),
         };
         Ok(Self { address, transport })
@@ -150,6 +154,7 @@ impl Datagram {
             Transport::Tuic(proxy) => proxy.send(address, packet).await,
             Transport::Vless(proxy) => proxy.send(address, packet).await,
             Transport::Vmess(proxy) => proxy.send(address, packet).await,
+            Transport::WireGuard(proxy) => proxy.send(address, packet).await,
         }
     }
 
@@ -167,6 +172,7 @@ impl Datagram {
                 Transport::Tuic(proxy) => proxy.receive().await?,
                 Transport::Vless(proxy) => proxy.receive().await?,
                 Transport::Vmess(proxy) => proxy.receive().await?,
+                Transport::WireGuard(proxy) => proxy.receive().await?,
             };
             if source == self.address {
                 return Ok(data);

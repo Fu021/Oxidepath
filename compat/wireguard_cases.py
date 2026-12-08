@@ -1,0 +1,217 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from dialer_proxy_cases import wait_snapshot
+from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from udp_cases import udp_socket, wait_for_udp
+
+
+IPV4 = "10.88.0.1"
+IPV6 = "fd88::1"
+PRIVATE = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+PUBLIC = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+PRESHARED = bytes(range(1, 33))
+FIXTURE_PRIVATE = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+SECOND_PRIVATE = bytes(range(32, 64))
+SECOND_PUBLIC = bytes.fromhex("358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254")
+RESERVED = bytes((1, 2, 17))
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+@contextmanager
+def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3)):
+    echo, = available_ports(1)
+    with TemporaryDirectory() as temp:
+        log = Path(temp) / "wireguard.log"
+        with log.open("w") as output:
+            process = subprocess.Popen(
+                [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex()],
+                stdout=output, stderr=output, stdin=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + TIMEOUT
+                while True:
+                    lines = log.read_text().splitlines(keepends=True)
+                    endpoint = next((line for line in lines if line.startswith("ready ") and line.endswith("\n")), None)
+                    if endpoint is not None:
+                        break
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("WireGuard loopback listener did not start")
+                    time.sleep(0.02)
+                yield int(endpoint.split()[1]), echo
+            except Exception as error:
+                error.add_note(log.read_text())
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+def echo_udp(sender, proxy, address, payload):
+    packet = b"\0\0\0" + address + payload
+    sender.sendto(packet, (LOOPBACK, proxy))
+    try:
+        return sender.recvfrom(65535) == (packet, (LOOPBACK, proxy))
+    except TimeoutError:
+        return False
+
+
+def exercise_wireguard(binary, reference, fixture, running_service, check_config, socks_address):
+    basic = {
+        "name": "Relay", "type": "wireguard", "server": LOOPBACK, "port": 51820,
+        "private-key": b64(PRIVATE), "public-key": b64(PUBLIC),
+        "ip": "10.88.0.2", "ipv6": "fd88::2", "udp": True,
+    }
+    results = {}
+    for label, options in (
+        ("basic", {}), ("private-bad", {"private-key": "bad!"}),
+        ("public-bad", {"public-key": "bad!"}),
+        ("preshared-bad", {"pre-shared-key": "bad!"}),
+        ("private-empty", {"private-key": ""}), ("public-empty", {"public-key": ""}),
+        ("reserved-short", {"reserved": [1]}), ("reserved-valid", {"reserved": [1, 2, 3]}),
+        ("reserved-overflow", {"reserved": [1, 2, 257]}),
+        ("no-address", {"ip": "", "ipv6": ""}), ("invalid-address", {"ip": "bad"}),
+        ("ipv6-only", {"ip": "", "ipv6": "fd88::2/120"}),
+        ("allowed-invalid", {"allowed-ips": ["bad"]}), ("mtu-default", {"mtu": 0}),
+        ("mtu-negative", {"mtu": -1}), ("stack-mips", {"ip-stack": {"mode": "mips"}}),
+        ("stack-invalid", {"ip-stack": {"mode": "bad"}}),
+        ("stack-gvisor", {"ip-stack": {"mode": "gvisor"}}),
+        ("stack-bbr3", {"ip-stack": {"congestion-controller": "bbr3"}}),
+        ("stack-invalid-cc", {"ip-stack": {"congestion-controller": "bad"}}),
+        ("peer-invalid-allowed", {"peers": [{"public-key": b64(PUBLIC), "allowed-ips": ["bad"]}]}),
+        ("peer-missing-allowed", {"peers": [{"public-key": b64(PUBLIC)}]}),
+    ):
+        results[f"wireguard-config-{label}"] = check_config(
+            binary, json.dumps({"proxies": [basic | options]}),
+        )
+
+    with stream_origin() as ready:
+        for label, preshared, peers in (
+            ("default", b"", False),
+            ("preshared", PRESHARED, False),
+            ("peers", PRESHARED, True),
+            ("reserved", b"", False),
+        ):
+            prefix = f"wireguard-{label}"
+            reserved = RESERVED if label == "reserved" else bytes(3)
+            with wireguard_echo(fixture, preshared, reserved=reserved) as (port, echo), udp_socket(timeout=3) as sender:
+                proxy, controller = available_ports(2)
+                node = basic | {"port": port, "persistent-keepalive": 3, "mtu": 1380}
+                if preshared:
+                    node["pre-shared-key"] = b64(preshared)
+                if label == "reserved":
+                    node["reserved"] = list(reserved)
+                if peers:
+                    peer = {key: node.pop(key) for key in ("server", "port", "public-key", "pre-shared-key")}
+                    node["peers"] = [peer | {"allowed-ips": [IPV4 + "/32", IPV6 + "/128"]}]
+                config = {
+                    "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
+                    "secret": SECRET, "hosts": {"wireguard-target.invalid": IPV4},
+                    "proxies": [node, node | {"name": "NoUdp", "udp": False}],
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                }
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_controller(controller)
+                    wait_for_stream(proxy, ready)
+                    inventory = request(controller, "/proxies/Relay")["body"]
+                    results[f"{prefix}-inventory"] = {key: inventory[key] for key in ("name", "type", "udp", "uot")}
+                    no_udp = request(controller, "/proxies/NoUdp")["body"]
+                    results[f"{prefix}-udp-disabled-option"] = no_udp["udp"]
+                    results[f"{prefix}-tcp-ipv4"] = stream_probe(proxy, IPV4, echo, b"wireguard-ipv4")
+                    results[f"{prefix}-tcp-ipv6"] = stream_probe(proxy, IPV6, echo, b"wireguard-ipv6")
+                    results[f"{prefix}-tcp-domain"] = stream_probe(proxy, "wireguard-target.invalid", echo, b"wireguard-domain")
+                    results[f"{prefix}-tcp-half-close"] = stream_probe(
+                        proxy, IPV4, echo, b"wireguard-half-close", half_close=True,
+                    )
+                    if label == "default":
+                        with ThreadPoolExecutor(max_workers=3) as pool:
+                            tests = [pool.submit(stream_probe, proxy, IPV4, echo, bytes([n])*8192) for n in range(3)]
+                            results[f"{prefix}-tcp-concurrent"] = all(test.result() for test in tests)
+                    for version, host in ((4, IPV4), (6, IPV6)):
+                        address = socks_address(host, echo)
+                        results[f"{prefix}-udp-ipv{version}"] = echo_udp(sender, proxy, address, b"wireguard-udp")
+                        results[f"{prefix}-udp-empty-ipv{version}"] = echo_udp(sender, proxy, address, b"")
+        with (
+            wireguard_echo(fixture) as (first, echo4),
+            wireguard_echo(fixture, private=SECOND_PRIVATE) as (second, echo6),
+            udp_socket(timeout=3) as sender,
+        ):
+            proxy, = available_ports(1, udp=True)
+            node = {
+                "name": "Relay", "type": "wireguard", "private-key": b64(PRIVATE),
+                "ip": "10.88.0.2/32", "ipv6": "fd88::2/128", "udp": True,
+                "peers": [
+                    {"server": LOOPBACK, "port": second, "public-key": b64(SECOND_PUBLIC),
+                     "allowed-ips": ["0.0.0.0/0", "::/0"]},
+                    {"server": LOOPBACK, "port": first, "public-key": b64(PUBLIC),
+                     "allowed-ips": [IPV4 + "/32"]},
+                ],
+            }
+            config = {
+                "mixed-port": proxy, "proxies": [node],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+            }
+            with running_service(binary, json.dumps(config), proxy):
+                wait_for_stream(proxy, ready)
+                for version, host, port in ((4, IPV4, echo4), (6, IPV6, echo6)):
+                    try:
+                        results[f"wireguard-multi-peer-tcp-ipv{version}"] = stream_probe(proxy, host, port, b"wg-peer")
+                    except OSError as error:
+                        error.add_note(f"WireGuard multi-peer {host}:{port}")
+                        raise
+                    results[f"wireguard-multi-peer-udp-ipv{version}"] = echo_udp(sender, proxy, socks_address(host, port), b"wg-peer")
+
+        with (
+            wireguard_echo(fixture) as (server, echo),
+            udp_socket(timeout=3) as sender,
+            udp_socket(timeout=1) as ready_sender,
+            udp_socket(timeout=1) as dialer_ready,
+        ):
+            proxy, first, controller = available_ports(3, udp=True)
+            first_config = {
+                "mixed-port": first, "external-controller": f"{LOOPBACK}:{controller}",
+                "secret": SECRET, "rules": ["MATCH,DIRECT"],
+            }
+            config = {
+                "mixed-port": proxy, "hosts": {"wireguard-endpoint.invalid": LOOPBACK},
+                "proxies": [
+                    basic | {"server": "wireguard-endpoint.invalid", "port": server, "dialer-proxy": "First"},
+                    {"name": "First", "type": "socks5", "server": LOOPBACK, "port": first, "udp": True},
+                ],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+            }
+            with (
+                running_service(reference, json.dumps(first_config), first),
+                running_service(binary, json.dumps(config), proxy),
+            ):
+                wait_for_controller(controller)
+                wait_for_stream(proxy, ready)
+                wait_for_udp(ready_sender, first, dialer_ready, socks_address(*dialer_ready.getsockname()))
+                results["wireguard-dialer-tcp"] = stream_probe(proxy, IPV4, echo, b"wg-dialer")
+                results["wireguard-dialer-udp"] = echo_udp(sender, proxy, socks_address(IPV6, echo), b"wg-dialer")
+
+                def relayed(state):
+                    return any(
+                        entry["metadata"]["network"] == "udp" and entry["metadata"]["destinationPort"] == str(server)
+                        for entry in state["connections"] or []
+                    )
+
+                wait_snapshot(controller, relayed)
+                results["wireguard-dialer-relayed"] = True
+    return results

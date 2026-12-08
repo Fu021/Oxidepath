@@ -27,6 +27,9 @@ jobs:
           cargo +1.89.0 clippy --locked --all-targets -- -D warnings
           cargo +1.89.0 test --locked
           cargo +1.89.0 build --locked --bins --examples
+      - name: Build the WireGuard loopback fixture
+        id: wireguard
+        run: go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .
       - name: Add a loopback alias for DNS tests
         run: echo '127.0.0.1 oxidepath-system-host.test' | sudo tee -a /etc/hosts >/dev/null
       - name: Enable user namespaces for compatibility tests
@@ -49,7 +52,7 @@ jobs:
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 666 /dev/net/tun
       - name: Compare with the official reference
-        if: ${{ !cancelled() && steps.namespaces.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.namespaces.outcome == 'success' && steps.wireguard.outcome == 'success' }}
         run: |
           unshare --map-current-user --pid --fork --mount-proc --kill-child \
             python3 compat/run.py --candidate target/debug/oxidepath

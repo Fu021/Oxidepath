@@ -361,6 +361,10 @@ async fn dial_policy_endpoint(
                     remote,
                 ));
             }
+            if let Entry::WireGuard(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(Box::new(stream)), remote));
+            }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) =
@@ -417,6 +421,7 @@ async fn dial_policy_endpoint(
             | Entry::Tuic(_)
             | Entry::Vless(_)
             | Entry::Vmess(_)
+            | Entry::WireGuard(_)
             | Entry::Mux(_)
             | Entry::Rematch(_) => unreachable!(),
         },
