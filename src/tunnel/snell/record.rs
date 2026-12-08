@@ -295,10 +295,11 @@ impl Decoder for Codec {
     }
 }
 
-impl Encoder<&[u8]> for Codec {
+impl<T: AsRef<[u8]>> Encoder<T> for Codec {
     type Error = io::Error;
 
-    fn encode(&mut self, payload: &[u8], output: &mut BytesMut) -> io::Result<()> {
+    fn encode(&mut self, payload: T, output: &mut BytesMut) -> io::Result<()> {
+        let payload = payload.as_ref();
         let length = payload.len();
         if length > self.mode.record_limit() {
             return Err(invalid("Snell record payload too large"));

@@ -432,6 +432,26 @@ AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密�
 
 `udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）、`plugin: v2ray-plugin`（`plugin-opts.mode: websocket`，默认 `host: bing.com` 和 `mux: true`，支持 `path`、`headers`、`tls`、`ech-opts`、`skip-cert-verify`、`name-cert-verify`、`fingerprint`、`certificate`/`private-key`、`v2ray-http-upgrade`、`v2ray-http-upgrade-fast-open`，同样适用于 `ss://` 链接中的 `v2ray-plugin` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。AEAD-2022 的 AES-CCM 及其他插件待实现。
 
+## 配置 Snell 入站
+
+```yaml
+listeners:
+  - name: snell-server
+    type: snell
+    listen: 127.0.0.1
+    port: 10830
+    psk: replace-with-a-shared-key
+    version: 4
+    udp: true
+rules:
+  - IN-NAME,snell-server,DIRECT
+  - MATCH,REJECT
+```
+
+命名监听器缺省使用 v4。v1 至 v5 可通过 `obfs-opts.mode` 选择 `http` 或 `tls`。v6 需要至少 12 字节且最多 255 字节的 PSK，支持 `default`、`unshaped` 和 `unsafe-raw`。其中 `unsafe-raw` 会发送明文，且不校验 PSK，适用于独立的测试环境。
+
+`udp` 默认为 `false`，设为 `true` 时在 Snell TCP 会话中转发 UDP。客户端发送的标识会作为 `IN-USER` 和连接元数据中的入站用户名。
+
 ## 配置 Snell 出站
 
 ```yaml

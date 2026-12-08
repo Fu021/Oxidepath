@@ -248,6 +248,7 @@ async fn handle(
                 Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vmess(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::AnyTls(server) => server.serve(stream, &peer, &snapshot, &manager).await,
+                Server::Snell(server) => server.serve(stream, &peer, &snapshot, &manager).await,
             };
         }
         if let Some(tls) = &listener.tls {

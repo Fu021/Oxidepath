@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, shadowsocks, tls, trojan,
+    anytls, shadowsocks, snell, tls, trojan,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -29,6 +29,7 @@ enum Kind {
     Vmess,
     #[serde(rename = "anytls")]
     AnyTls,
+    Snell,
     Tunnel,
     Redir,
     Tproxy,
@@ -87,6 +88,10 @@ pub(crate) struct RawListener {
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
+    psk: Option<String>,
+    version: Option<i64>,
+    mode: Option<String>,
+    obfs_opts: Option<snell::ObfsOptions>,
     certificate: Option<String>,
     private_key: Option<String>,
     client_auth_type: Option<String>,
@@ -109,6 +114,7 @@ pub(super) enum Server {
     Vless(vless::Server),
     Vmess(vmess::Server),
     AnyTls(anytls::Server),
+    Snell(snell::Server),
 }
 
 pub(crate) struct NamedListener {
@@ -163,6 +169,7 @@ impl NamedListener {
             Kind::Vless => Protocol::Vless,
             Kind::Vmess => Protocol::Vmess,
             Kind::AnyTls => Protocol::AnyTls,
+            Kind::Snell => Protocol::Snell,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -180,6 +187,14 @@ impl NamedListener {
         }
         if raw.padding_scheme.is_some() && protocol != Protocol::AnyTls {
             return Err("padding-scheme requires an AnyTLS listener".into());
+        }
+        if protocol != Protocol::Snell
+            && (raw.psk.is_some()
+                || raw.version.is_some()
+                || raw.mode.is_some()
+                || raw.obfs_opts.is_some())
+        {
+            return Err("psk, version, mode and obfs-opts require a Snell listener".into());
         }
         let tls_options = tls::Options {
             certificate: raw.certificate.as_deref().unwrap_or_default(),
@@ -216,6 +231,16 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
+        } else if protocol == Protocol::Snell {
+            let server = snell::Server::new(
+                raw.psk.unwrap_or_default(),
+                raw.version.unwrap_or_default(),
+                raw.mode.as_deref().unwrap_or_default(),
+                raw.obfs_opts.unwrap_or_default(),
+                raw.udp.unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::Snell(server)), None)
         } else if protocol == Protocol::AnyTls {
             if raw.ws_path.is_some() || raw.grpc_service_name.is_some() {
                 return Err(

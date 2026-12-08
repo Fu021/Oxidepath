@@ -1,6 +1,7 @@
 pub(crate) mod obfs;
 mod profile;
 mod record;
+pub(crate) mod server;
 
 use std::{
     io,
@@ -80,6 +81,18 @@ pub(crate) struct Association {
 }
 
 impl Version {
+    pub(crate) fn v6(mode: &str, psk: &str) -> io::Result<Self> {
+        if !(12..=255).contains(&psk.len()) {
+            return Err(invalid("Snell v6 requires a PSK of 12 to 255 bytes"));
+        }
+        match mode {
+            "unshaped" => Ok(Self::V6Unshaped),
+            "unsafe-raw" => Ok(Self::V6Raw),
+            "" | "default" => Ok(Self::V6),
+            _ => Err(invalid("invalid Snell v6 mode")),
+        }
+    }
+
     fn mode(&self) -> Mode {
         match self {
             Self::V1 => Mode::LegacyChaCha20,
@@ -198,6 +211,30 @@ impl Stream {
             .transpose()?
             .ok_or(io::ErrorKind::UnexpectedEof.into())
     }
+
+    fn poll_write_record(
+        &mut self,
+        context: &mut Context<'_>,
+        prefix: Option<u8>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let transport = self.transport();
+        ready!(Sink::<&[u8]>::poll_ready(
+            Pin::new(&mut *transport),
+            context
+        ))?;
+        let limit = transport.codec_mut().stream_limit(Instant::now());
+        let length = input.len().min(limit - usize::from(prefix.is_some()));
+        if let Some(command) = prefix {
+            let mut frame = Vec::with_capacity(1 + length);
+            frame.push(command);
+            frame.extend_from_slice(&input[..length]);
+            Sink::<&[u8]>::start_send(Pin::new(transport), &frame)?;
+        } else {
+            Sink::<&[u8]>::start_send(Pin::new(transport), &input[..length])?;
+        }
+        Poll::Ready(Ok(length))
+    }
 }
 
 impl Drop for Stream {
@@ -254,16 +291,7 @@ impl AsyncWrite for Stream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let transport = stream.transport();
-        ready!(Sink::<&[u8]>::poll_ready(
-            Pin::new(&mut *transport),
-            context
-        ))?;
-        let length = input
-            .len()
-            .min(transport.codec_mut().stream_limit(Instant::now()));
-        Sink::<&[u8]>::start_send(Pin::new(transport), &input[..length])?;
-        Poll::Ready(Ok(length))
+        stream.poll_write_record(context, None, input)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {

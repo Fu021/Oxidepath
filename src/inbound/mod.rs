@@ -29,6 +29,7 @@ mod http;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod shadowsocks;
+mod snell;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
 mod tls;
@@ -62,6 +63,7 @@ pub enum Protocol {
     Vless,
     Vmess,
     AnyTls,
+    Snell,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -86,6 +88,7 @@ impl Protocol {
             Self::Vless => "DEFAULT-VLESS",
             Self::Vmess => "DEFAULT-VMESS",
             Self::AnyTls => "DEFAULT-ANYTLS",
+            Self::Snell => "DEFAULT-SNELL",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]

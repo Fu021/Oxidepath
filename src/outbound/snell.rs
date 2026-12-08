@@ -125,15 +125,7 @@ impl Snell {
             2 if !options.udp => Version::V2,
             3 => Version::V3,
             4 | 5 => Version::V4,
-            6 if !(12..=255).contains(&options.psk.len()) => {
-                return Err(invalid("Snell v6 requires a PSK of 12 to 255 bytes"));
-            }
-            6 => match options.mode.as_str() {
-                "unshaped" => Version::V6Unshaped,
-                "unsafe-raw" => Version::V6Raw,
-                "" | "default" => Version::V6,
-                _ => return Err(invalid("invalid Snell v6 mode")),
-            },
+            6 => Version::v6(&options.mode, &options.psk).map_err(invalid)?,
             _ => return Err(invalid("unsupported Snell version or UDP mode")),
         };
         if options.version != 6 && !options.mode.is_empty() {
