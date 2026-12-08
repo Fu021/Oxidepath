@@ -143,6 +143,18 @@ func main() {
 		}
 		go echoTCP(tcp)
 		go echoUDP(udp)
+		dnsAddress := netip.AddrPortFrom(ip, 15353)
+		dnsUDP, err := network.ListenUDPAddrPort(dnsAddress)
+		if err != nil {
+			log.Fatal(err)
+		}
+		dnsTCP, err := network.ListenTCPAddrPort(dnsAddress)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go answerUDP(dnsUDP)
+		go answerTCP(dnsTCP)
+
 	}
 	fmt.Println("ready", bind.socket.LocalAddr().(*net.UDPAddr).Port)
 	select {}

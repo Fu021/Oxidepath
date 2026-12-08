@@ -1,4 +1,5 @@
 mod device;
+mod dns;
 
 use std::{
     future, io,
@@ -76,6 +77,10 @@ pub(super) struct WireGuardOptions {
     ip_stack: StackOptions,
     #[serde(default)]
     peers: Vec<PeerOptions>,
+    #[serde(default)]
+    remote_dns_resolve: bool,
+    #[serde(default)]
+    dns: Vec<String>,
     #[serde(flatten)]
     endpoint: PeerOptions,
 }
@@ -100,6 +105,7 @@ pub(crate) struct WireGuard {
     peers: Vec<Peer>,
     mtu: i64,
     persistent_keepalive: i64,
+    remote_dns: Option<Arc<dns::RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
 }
 
@@ -168,6 +174,9 @@ impl WireGuard {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let remote_dns = (options.remote_dns_resolve && !options.dns.is_empty())
+            .then(|| dns::RemoteDns::new(&options.dns).map(Arc::new))
+            .transpose()?;
         Ok(Self {
             name: options.name,
             id: make_id(),
@@ -180,6 +189,7 @@ impl WireGuard {
             private_key,
             mtu: options.mtu,
             persistent_keepalive: options.persistent_keepalive,
+            remote_dns,
             session: Mutex::new(None),
         })
     }
@@ -191,9 +201,14 @@ impl WireGuard {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(Stream, IpAddr)> {
         let session = self.session(config, resolver).await?;
-        let addresses = config
-            .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
-            .await?;
+        let addresses = resolve(
+            self.remote_dns.as_deref(),
+            target,
+            &session,
+            config,
+            resolver,
+        )
+        .await?;
         let mut last_error = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
             let Some(index) = session.routes.peer(address.ip()) else {
@@ -228,6 +243,7 @@ impl WireGuard {
         Ok(Association {
             ipv4: bind(&session.stacks.ipv4).await?,
             ipv6: bind(&session.stacks.ipv6).await?,
+            remote_dns: self.remote_dns.clone(),
             session,
         })
     }
@@ -359,6 +375,23 @@ impl WireGuard {
             routes,
             tasks,
         })
+    }
+}
+
+async fn resolve(
+    remote_dns: Option<&dns::RemoteDns>,
+    target: &Target,
+    session: &Arc<Session>,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<Vec<SocketAddr>> {
+    match remote_dns {
+        Some(remote) => remote.resolve(target, session, config, resolver).await,
+        None => {
+            config
+                .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
+                .await
+        }
     }
 }
 
@@ -598,10 +631,27 @@ impl AsyncWrite for Stream {
 pub(crate) struct Association {
     ipv4: Option<UdpSocket>,
     ipv6: Option<UdpSocket>,
+    remote_dns: Option<Arc<dns::RemoteDns>>,
     session: Arc<Session>,
 }
 
 impl Association {
+    pub async fn resolve(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        resolve(
+            self.remote_dns.as_deref(),
+            target,
+            &self.session,
+            config,
+            resolver,
+        )
+        .await
+    }
+
     pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         if self.session.routes.peer(address.ip()).is_none() {
             return Err(io::ErrorKind::AddrNotAvailable.into());

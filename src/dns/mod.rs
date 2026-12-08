@@ -40,6 +40,7 @@ use crate::{
 use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
+pub(crate) use upstream::{exchange_frame, first_response, parse_response};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1038,7 +1039,7 @@ fn lookup_query(mut name: Name, kind: RecordType) -> Message {
     request
 }
 
-async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
+pub(crate) async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
     host: &str,
     ipv6: bool,
     exchange: impl Fn(Message) -> Fut,

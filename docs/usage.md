@@ -560,7 +560,7 @@ proxies:
     persistent-keepalive: 25
 ```
 
-`ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。
+`ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://` 或 `tcp://` 上游地址通过 WireGuard 隧道访问。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。
 
 ## 配置 Hysteria2 入站
 

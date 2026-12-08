@@ -489,7 +489,7 @@ impl Bootstrap {
     }
 }
 
-async fn first_response<Endpoint, Exchange>(
+pub(crate) async fn first_response<Endpoint, Exchange>(
     servers: &[Endpoint],
     request: &Message,
     exchange: impl Fn(Endpoint, Arc<[u8]>, Message) -> Exchange,
@@ -595,7 +595,7 @@ impl NumericServer {
     }
 }
 
-async fn exchange_frame(
+pub(crate) async fn exchange_frame(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     packet: &[u8],
     request: &Message,
@@ -605,7 +605,7 @@ async fn exchange_frame(
     parse_response(&read_frame(&mut stream).await?, request)
 }
 
-fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
+pub(crate) fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream DNS response");
     let response = Message::from_vec(packet).map_err(|_| invalid())?;
     if response.metadata.id != request.metadata.id

@@ -586,6 +586,18 @@ pub(super) async fn run_session(
                         Err(_) => continue,
                     }
                 }
+                let wireguard = if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && let Entry::WireGuard(proxy) = entry.udp_adapter()
+                {
+                    let open = proxy.associate(config, snapshot.resolver.as_ref());
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        break;
+                    };
+                    Some(PacketAssociation::WireGuard(Box::new(opened)))
+                } else {
+                    None
+                };
                 let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
                     (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &packet_association)
                 {
@@ -607,8 +619,14 @@ pub(super) async fn run_session(
                     if let Some(ip) = static_ip {
                         target.host = ip.to_string();
                     }
+                    let wireguard_resolver = match wireguard.as_ref().or(packet_association.as_ref()) {
+                        Some(PacketAssociation::WireGuard(association)) => Some(association.as_ref()),
+                        _ => None,
+                    };
                     let lookup = tokio::time::timeout(Duration::from_secs(10), async {
-                        if direct_route {
+                        if let Some(association) = wireguard_resolver {
+                            association.resolve(&target, config, snapshot.resolver.as_ref()).await
+                        } else if direct_route {
                             config.lookup_direct(&target.host, target.port, resolver).await
                         } else {
                             config.lookup(&target.host, target.port, resolver).await
@@ -627,6 +645,9 @@ pub(super) async fn run_session(
                     else { continue };
                     address
                 };
+                if let Some(wireguard) = wireguard {
+                    packet_association = Some(wireguard);
+                }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::Socks5(proxy) = entry.udp_adapter()
@@ -702,7 +723,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_) | Entry::WireGuard(_))
+                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
@@ -711,7 +732,6 @@ pub(super) async fn run_session(
                                 proxy.associate(config, snapshot.resolver.as_ref())
                             }).await.map(PacketAssociation::Hysteria2),
                             Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(PacketAssociation::Tuic),
-                            Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
                             _ => unreachable!(),
                         }
                     };

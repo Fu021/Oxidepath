@@ -164,6 +164,7 @@ from vmess_options_cases import exercise_vmess_options
 from websocket_header_cases import exercise_websocket_headers
 from xhttp_dialer_cases import exercise_xhttp_dialer
 from wireguard_cases import exercise_wireguard
+from wireguard_dns_cases import exercise_wireguard_dns
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1001,6 +1002,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(exercise_hysteria_v1_links(binary, hysteria_v1, running_service, socks_address))
     results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
