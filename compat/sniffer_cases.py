@@ -105,6 +105,7 @@ def exchange(proxy, controller, host, port, request_bytes, fragmented=False, *, 
             return next((
                 entry for entry in view["connections"] or []
                 if entry["metadata"][field] == value
+                and entry["metadata"]["destinationPort"] == str(port)
             ), None)
 
         observed = matching(wait_snapshot(controller, matching))
@@ -163,7 +164,7 @@ def exercise_sniffer(binary, running_service, check_config):
         ("tls-rule-only", "TLS", LOOPBACK, False, {}),
     ):
         payload = hello if kind == "TLS" else http2_request(f"{SNIFF_HOST}:81") if label.startswith("http2") else http
-        with origins(len(payload)) as origin:
+        with origins(len(payload)) as origin, stream_origin() as ready:
             proxy, controller = available_ports(2, udp=True)
             if "sniffing" in filters:
                 settings = {"enable": True, "port-whitelist": [origin]}
@@ -180,6 +181,7 @@ def exercise_sniffer(binary, running_service, check_config):
             }
             with running_service(binary, json.dumps(config), proxy):
                 wait_for_controller(controller)
+                wait_for_stream(proxy, ready)
                 try:
                     observed = exchange(proxy, controller, host, origin, payload, label == "http")
                 except Exception as error:
@@ -233,7 +235,7 @@ def exercise_sniffer_named(binary, reference, running_service):
             client = {
                 "mixed-port": proxy,
                 "proxies": [{"name": "Relay", "type": label, "server": LOOPBACK, "port": upstream} | node],
-                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                "rules": ["MATCH,Relay"],
             }
             with (
                 running_service(binary, json.dumps(server), upstream),
