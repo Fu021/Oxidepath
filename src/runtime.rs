@@ -400,6 +400,9 @@ impl Runtime {
         if !replace_controller {
             config.controller = previous.config.controller;
             config
+                .controller_tls
+                .clone_from(&previous.config.controller_tls);
+            config
                 .controller_unix
                 .clone_from(&previous.config.controller_unix);
             config.secret.clone_from(&previous.config.secret);

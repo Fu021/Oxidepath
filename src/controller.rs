@@ -32,6 +32,7 @@ mod cors;
 mod dns_query;
 mod logs;
 pub(crate) mod server;
+pub(crate) mod tls;
 #[cfg(unix)]
 mod unix;
 

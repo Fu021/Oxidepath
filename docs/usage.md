@@ -46,11 +46,15 @@ oxidepath -f config.yaml
 
 Linux 还可通过 `external-controller-unix` 启用 Unix 套接字。相对路径以配置目录为基准，也可使用 `-ext-ctl-unix` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX` 覆写。若同时配置 TCP 和 Unix 控制器，两个地址共享配置和连接状态。TCP 使用配置的 `secret`，Unix 套接字由文件系统权限控制。程序重启时可重用已失效的套接字路径，保留普通文件及仍由其他进程监听的套接字。
 
+设置 `external-controller-tls: '127.0.0.1:9443'` 可启用 HTTPS 控制器，支持 HTTP/1.1 和 HTTP/2，与其他控制器共享状态。可用 `-ext-ctl-tls` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS` 覆写地址。HTTPS 使用相同的 `secret`，证书和私钥在顶层 `tls.certificate` 和 `tls.private-key` 配置，均可使用内联 PEM 或配置目录内的文件。两项均省略时会生成自签名证书。文件更新后，配对有效的新证书会用于后续握手。
+
+双向 TLS 可配置 `tls.client-auth-type` 和 `tls.client-auth-cert`。只填客户端 CA 时，服务端会要求并验证客户端证书。显式模式支持 `require-and-verify`、`verify-if-given`、`request` 和 `require-any`，含义与命名监听器相同。
+
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
 启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
 
-在 Unix 系统上，向进程发送 `SIGHUP` 会重新应用配置。文件配置会重新读取，标准输入和 Base64 配置会重新应用启动时读取的内容。命令行和环境变量中的控制器覆写继续生效。成功后，进程按新配置切换入站、TCP 和 Unix 控制器及控制器密钥，已建立的代理连接继续转发。文件无法读取或解析失败时，当前配置继续生效。
+在 Unix 系统上，向进程发送 `SIGHUP` 会重新应用配置。文件配置会重新读取，标准输入和 Base64 配置会重新应用启动时读取的内容。命令行和环境变量中的控制器覆写继续生效。成功后，进程按新配置切换入站、TCP、HTTPS 和 Unix 控制器及控制器密钥，已建立的代理连接继续转发。文件无法读取或解析失败时，当前配置继续生效。
 
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 

@@ -21,7 +21,7 @@ use tokio_rustls::{
 use crate::outbound::tls_material;
 
 #[derive(Hash)]
-pub(super) struct Options<'a> {
+pub(crate) struct Options<'a> {
     pub certificate: &'a str,
     pub private_key: &'a str,
     pub client_auth_type: &'a str,

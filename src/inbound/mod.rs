@@ -35,7 +35,7 @@ pub(crate) mod shadowsocks;
 mod snell;
 pub(crate) mod socks5_udp;
 pub(crate) mod tcp;
-mod tls;
+pub(crate) mod tls;
 pub(crate) mod transparent;
 mod trojan;
 mod tuic;

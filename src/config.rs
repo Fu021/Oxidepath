@@ -103,9 +103,11 @@ struct RawConfig {
     dns: RawDnsConfig,
     ipv6: Option<bool>,
     external_controller: String,
+    external_controller_tls: String,
     external_controller_unix: Option<PathBuf>,
     external_controller_cors: CorsSettings,
     secret: String,
+    tls: crate::controller::tls::Material,
 }
 
 pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.34";
@@ -173,6 +175,7 @@ pub struct Config {
     pub dns: Option<DnsConfig>,
     pub(crate) sniffer: crate::tunnel::sniffer::Sniffer,
     pub controller: Option<SocketAddr>,
+    pub(crate) controller_tls: Option<crate::controller::tls::Endpoint>,
     pub(crate) controller_unix: Option<PathBuf>,
     pub(crate) controller_cors: CorsSettings,
     pub secret: String,
@@ -216,6 +219,7 @@ pub struct SettingsPatch {
 #[derive(Default)]
 pub(crate) struct ControllerOverrides {
     pub address: Option<String>,
+    pub tls_address: Option<String>,
     pub unix_path: Option<PathBuf>,
     pub secret: Option<String>,
 }
@@ -231,6 +235,9 @@ impl Config {
         if let Some(overrides) = overrides {
             if let Some(address) = &overrides.address {
                 raw.external_controller.clone_from(address);
+            }
+            if let Some(address) = &overrides.tls_address {
+                raw.external_controller_tls.clone_from(address);
             }
             if overrides.unix_path.is_some() {
                 raw.external_controller_unix
@@ -356,6 +363,13 @@ impl Config {
                 hosts,
             )?,
             controller,
+            controller_tls: (!raw.external_controller_tls.is_empty()).then(|| {
+                crate::controller::tls::Endpoint {
+                    address: raw.external_controller_tls,
+                    directory: directory.to_path_buf(),
+                    material: raw.tls,
+                }
+            }),
             controller_unix: raw
                 .external_controller_unix
                 .filter(|path| !path.as_os_str().is_empty())

@@ -30,6 +30,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -f  Read a YAML file or use - for standard input\n\
                      -config  Read a Base64-encoded YAML configuration\n\
                      -ext-ctl  Override the controller address\n\
+                     -ext-ctl-tls  Override the HTTPS controller address\n\
                      -ext-ctl-unix  Override the controller Unix socket\n\
                      -secret  Override the controller secret\n\
                      -v  Print the version";
@@ -40,6 +41,7 @@ struct Options {
     file: Option<PathBuf>,
     config: Option<OsString>,
     controller: Option<String>,
+    controller_tls: Option<String>,
     controller_unix: Option<PathBuf>,
     secret: Option<String>,
     check: bool,
@@ -173,6 +175,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("-ext-ctl" | "--ext-ctl") => {
                 options.controller = Some(next_text(&mut arguments, "-ext-ctl")?);
             }
+            Some("-ext-ctl-tls" | "--ext-ctl-tls") => {
+                options.controller_tls = Some(next_text(&mut arguments, "-ext-ctl-tls")?);
+            }
             Some("-ext-ctl-unix" | "--ext-ctl-unix") => {
                 options.controller_unix = Some(next_path(&mut arguments, "-ext-ctl-unix")?);
             }
@@ -192,6 +197,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Some(("-config" | "--config", value)) => options.config = Some(value.into()),
                 Some(("-ext-ctl" | "--ext-ctl", value)) => {
                     options.controller = Some(value.to_owned())
+                }
+                Some(("-ext-ctl-tls" | "--ext-ctl-tls", value)) => {
+                    options.controller_tls = Some(value.to_owned())
                 }
                 Some(("-ext-ctl-unix" | "--ext-ctl-unix", value)) => {
                     options.controller_unix = Some(value.into())
@@ -216,6 +224,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             address: options
                 .controller
                 .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok())
+                .filter(|value| !value.is_empty()),
+            tls_address: options
+                .controller_tls
+                .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS").ok())
                 .filter(|value| !value.is_empty()),
             unix_path: options
                 .controller_unix
