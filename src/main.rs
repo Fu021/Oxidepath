@@ -15,7 +15,7 @@ use std::{
     error::Error,
     ffi::OsString,
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -82,14 +82,65 @@ fn configuration_location(options: &Options) -> (PathBuf, PathBuf) {
     (directory, path)
 }
 
-fn read_configuration(path: &Path) -> io::Result<String> {
-    if path.as_os_str() == "-" {
+fn initialize_configuration(directory: &Path, path: &Path) -> io::Result<()> {
+    if fs::metadata(directory).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        fs::create_dir_all(directory)?;
+    }
+    if !fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".oxidepath-config-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o644));
+    }
+    let mut file = builder.tempfile_in(parent)?;
+    file.write_all(b"mixed-port: 7890")?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
+fn read_configuration(
+    directory: &Path,
+    path: &mut PathBuf,
+    encoded: Option<OsString>,
+) -> Result<String, Box<dyn Error>> {
+    let supplied = if let Some(encoded) = encoded {
+        let encoded = encoded
+            .into_string()
+            .map_err(|_| "configuration is not valid Base64")?
+            .replace(['\r', '\n'], "");
+        Some(String::from_utf8(STANDARD.decode(encoded)?)?)
+    } else if path.as_os_str() == "-" {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
-        return Ok(input);
+        Some(input)
+    } else {
+        None
+    };
+    if let Some(input) = supplied {
+        if !input.is_empty() {
+            return Ok(input);
+        }
+        *path = PathBuf::from("config.yaml");
+    } else {
+        initialize_configuration(directory, path)?;
     }
-    fs::read_to_string(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    let input = fs::read_to_string(path.as_path())
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    if input.is_empty() {
+        return Err(format!("configuration file {} is empty", path.display()).into());
+    }
+    Ok(input)
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -143,20 +194,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (directory, path) = configuration_location(&options);
+    let (directory, mut path) = configuration_location(&options);
     let encoded = options
         .config
         .or_else(|| env::var_os("CLASH_CONFIG_STRING"))
         .filter(|value| !value.is_empty());
-    let input = if let Some(encoded) = encoded {
-        let encoded = encoded
-            .into_string()
-            .map_err(|_| "configuration is not valid Base64")?
-            .replace(['\r', '\n'], "");
-        String::from_utf8(STANDARD.decode(encoded)?)?
-    } else {
-        read_configuration(&path)?
-    };
+    let input = read_configuration(&directory, &mut path, encoded)?;
     let (controller, secret) = if options.check {
         (None, None)
     } else {

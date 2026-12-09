@@ -9,6 +9,7 @@ import platform
 import shutil
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import tempfile
@@ -300,6 +301,53 @@ def exercise_config_paths(binary):
             )
             results[f"config-path-{label}"] = {"exit": process.returncode}
         return results
+
+
+def exercise_config_creation(binary):
+    valid = b"rules: ['MATCH,DIRECT']\n"
+    encoded = base64.b64encode(valid).decode()
+    observed = {}
+    for label, existing, directories, arguments, data in (
+        ('default', {}, (), ['-t'], b''),
+        ('create-home', {}, (), ['-t', '-d', 'new/home'], b''),
+        ('existing-home', {}, ('already',), ['-t', '-d', 'already'], b''),
+        ('explicit-file', {}, ('selected',), ['-t', '-d', 'new/home', '-f', 'selected/relay.yaml'], b''),
+        ('relative-file', {}, (), ['-t', '-d', 'already', '-f', 'relative.yaml'], b''),
+        ('file-parent-missing', {}, (), ['-t', '-d', 'new/home', '-f', 'selected/relay.yaml'], b''),
+        ('existing-file', {'yaml/relay.yaml': valid}, (), ['-t', '-d', 'new/home', '-f', 'yaml/relay.yaml'], b''),
+        ('empty-file', {'yaml/relay.yaml': b''}, (), ['-t', '-d', 'new/home', '-f', 'yaml/relay.yaml'], b''),
+        ('stdin', {}, (), ['-t', '-d', 'new/home', '-f', '-'], valid),
+        ('empty-stdin', {}, (), ['-t', '-d', 'new/home', '-f', '-'], b''),
+        ('empty-stdin-cwd', {'config.yaml': valid}, (), ['-t', '-d', 'new/home', '-f', '-'], b''),
+        ('empty-stdin-home', {'new/home/config.yaml': valid}, (), ['-t', '-d', 'new/home', '-f', '-'], b''),
+        ('empty-decoded-cwd', {'config.yaml': valid}, (), ['-t', '-d', 'new/home', '-config', '\n'], b''),
+        ('encoded', {}, (), ['-t', '-d', 'new/home', '-f', 'selected/relay.yaml', '-config', encoded], b''),
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for directory in directories:
+                (root / directory).mkdir(parents=True)
+            for name, contents in existing.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+                path.chmod(0o600)
+            check = subprocess.run(
+                [binary, *arguments], input=data, cwd=root, env=binary_env(root),
+                capture_output=True, timeout=TIMEOUT, umask=0o022,
+            )
+            written = {}
+            for file in sorted(root.rglob("*.yaml")):
+                name = file.relative_to(root).as_posix()
+                if name in ("mihomo/config.yaml", "oxidepath/config.yaml"):
+                    name = "default/config.yaml"
+                written[name] = [file.read_text(), stat.S_IMODE(file.stat().st_mode)]
+            observed[f"config-creation-{label}"] = {
+                "exit": check.returncode,
+                "files": written,
+                "home": (root / "new/home").is_dir(),
+            }
+    return observed
 
 
 def exercise_config_string(binary):
@@ -808,6 +856,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         ),
     }
     results.update(exercise_config_paths(binary))
+    results.update(exercise_config_creation(binary))
     results.update(exercise_config_string(binary))
     results.update(exercise_controller_overrides(binary))
     for listener, protocol, policy in (

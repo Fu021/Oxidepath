@@ -42,6 +42,8 @@ oxidepath -f config.yaml
 
 `-d` 和 `-f` 分别覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，可写成 `-d=目录` 或 `--f=文件`。相对的 `-f` 路径从当前工作目录解析，`-f=-` 从标准输入读取。显式传入空值会清除相应的环境变量覆盖，恢复默认目录或在所选目录读取 `config.yaml`。`--t=true` 也可用于检查配置。
 
+使用文件配置时，程序会先创建配置目录，并在配置文件缺失时写入 `mixed-port: 7890`。显式指定 `-f` 时，文件所在的父目录需已存在，或属于本次创建的配置目录。检查模式也会执行这一步。标准输入或 Base64 配置解码后为空时，从当前工作目录读取已有的 `config.yaml`。
+
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
 启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
