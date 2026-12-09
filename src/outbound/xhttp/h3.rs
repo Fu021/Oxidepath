@@ -85,7 +85,7 @@ impl H3Endpoint {
                 keep_alive,
             )?,
         };
-        let addresses = dialer
+        let mut addresses = dialer
             .config
             .lookup_proxy(
                 &self.target.host,
@@ -93,6 +93,9 @@ impl H3Endpoint {
                 dialer.resolver.as_deref(),
             )
             .await?;
+        if dialer.proxy.is_none() {
+            dialer.dialing.order_addresses(&mut addresses);
+        }
         let mut error = None;
         for address in addresses
             .into_iter()

@@ -61,10 +61,23 @@ pub(crate) fn client_endpoint(
     address: SocketAddr,
     interface: Option<&str>,
 ) -> io::Result<Endpoint> {
-    if interface.is_none() && !egress::uses_socket_options() {
+    client_endpoint_with(
+        address,
+        egress::SocketOptions {
+            interface,
+            ..egress::SocketOptions::default()
+        },
+    )
+}
+
+pub(crate) fn client_endpoint_with(
+    address: SocketAddr,
+    options: egress::SocketOptions<'_>,
+) -> io::Result<Endpoint> {
+    if options.interface.is_none() && options.mark == 0 && !egress::uses_socket_options() {
         return Endpoint::client(egress::udp_address(address));
     }
-    let socket = udp_socket(address, interface)?;
+    let socket = udp_socket_with(address, options)?;
     Endpoint::new(
         EndpointConfig::default(),
         None,
@@ -74,8 +87,21 @@ pub(crate) fn client_endpoint(
 }
 
 pub(super) fn udp_socket(address: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
+    udp_socket_with(
+        address,
+        egress::SocketOptions {
+            interface,
+            ..egress::SocketOptions::default()
+        },
+    )
+}
+
+fn udp_socket_with(
+    address: SocketAddr,
+    options: egress::SocketOptions<'_>,
+) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(egress::udp_address(address))?;
-    egress::bind_interface(SockRef::from(&socket), address, interface)?;
+    egress::configure_socket(SockRef::from(&socket), address, options)?;
     Ok(socket)
 }
 

@@ -13,7 +13,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         statistics::make_id,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
         vmess::{self, Cipher, Command},
@@ -22,13 +22,13 @@ use crate::{
 };
 
 use super::{
-    V2rayTransport, grpc, reality, shadowtls,
+    Dialing, V2rayTransport, grpc, reality, shadowtls,
     tls::{self, Stream},
     v2ray_h2, v2ray_http, websocket,
 };
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct VmessOptions {
     name: String,
     server: String,
@@ -62,6 +62,8 @@ pub(crate) struct VmessOptions {
     global_padding: bool,
     authenticated_length: bool,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 enum Transport {
@@ -86,6 +88,7 @@ pub(crate) struct Vmess {
     pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     client: vmess::Client,
     tls: Option<tls::TransportClient>,
     transport: Transport,
@@ -224,6 +227,7 @@ impl Vmess {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             client: vmess::Client::new(
                 parse_uuid(&options.uuid),
                 cipher,
@@ -299,7 +303,13 @@ impl Vmess {
         if let Transport::Grpc(client) = &self.transport {
             let (mut stream, remote) = if self.dialer_proxy.is_empty() {
                 client
-                    .connect(&self.server, self.tls.as_ref(), config, dns, None)
+                    .connect(
+                        &self.server,
+                        self.tls.as_ref(),
+                        config,
+                        dns,
+                        Some(&self.dialing),
+                    )
                     .await?
             } else {
                 client
@@ -318,8 +328,8 @@ impl Vmess {
             return Ok((handshake.bind(Either::Left(stream)), remote));
         }
         if self.dialer_proxy.is_empty() {
-            let socket = dial_endpoint(&self.server, config, dns).await?;
-            let remote = socket.peer_addr()?.ip().to_canonical();
+            let (socket, remote) =
+                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
             let stream = self
                 .open_transport(socket, &handshake.request, config, dns)
                 .await?;

@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import json
 from pathlib import Path
@@ -42,18 +42,23 @@ def inspect_socket(process, *, local=None, remote=None):
             if local is not None:
                 if sock.type != socket.SOCK_DGRAM or sock.getsockname()[1] != local:
                     continue
-            result = {
-                'protocol': sock.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL),
-                'mark': sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK),
-                'device': sock.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b'\0').decode(),
-            }
-            if remote is not None:
-                result['fast-open'] = bool(sock.getsockopt(socket.IPPROTO_TCP, TCP_FASTOPEN_CONNECT))
-            return result
+            return describe_socket(sock, tcp=remote is not None)
     raise AssertionError(f'no outbound socket for {local=} {remote=}')
 
 
-def tcp_options(proxy, process, host, port, *, peer=None, greeting=b''):
+def describe_socket(sock, *, tcp=False):
+    result = {
+        'protocol': sock.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL),
+        'mark': sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK),
+        'device': sock.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b'\0').decode(),
+    }
+    if tcp:
+        result['fast-open'] = bool(sock.getsockopt(socket.IPPROTO_TCP, TCP_FASTOPEN_CONNECT))
+    return result
+
+
+@contextmanager
+def established_tunnel(proxy, host, port, *, greeting=b''):
     destination = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
     with socket.create_connection((LOOPBACK, proxy), timeout=TIMEOUT) as client, client.makefile('rb') as stream:
         client.sendall(f'CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\noptions'.encode())
@@ -62,6 +67,11 @@ def tcp_options(proxy, process, host, port, *, peer=None, greeting=b''):
             pass
         assert stream.read(len(greeting)) == greeting
         assert stream.read(7) == b'options'
+        yield
+
+
+def tcp_options(proxy, process, host, port, *, peer=None, greeting=b''):
+    with established_tunnel(proxy, host, port, greeting=greeting):
         return inspect_socket(process, remote=peer or (host, port))
 
 

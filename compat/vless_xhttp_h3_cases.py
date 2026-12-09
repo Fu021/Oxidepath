@@ -16,11 +16,11 @@ from vmess_cases import UUID
 
 
 @contextmanager
-def forwarder(binary, upstream, certificate, key, *options, capture=None):
+def forwarder(binary, upstream, certificate, key, *options, capture=None, host=LOOPBACK):
     with (
         tempfile.TemporaryFile(mode="w+", encoding="utf-8") as logs,
         subprocess.Popen(
-            [binary, f"{LOOPBACK}:0", f"{LOOPBACK}:{upstream}", certificate, key, *options],
+            [binary, f"{host}:0", f"{LOOPBACK}:{upstream}", certificate, key, *options],
             stdout=subprocess.PIPE, stderr=capture or logs, text=True,
         ) as process,
     ):

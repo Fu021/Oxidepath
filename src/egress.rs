@@ -342,22 +342,7 @@ pub(crate) fn udp_address(address: SocketAddr) -> SocketAddr {
     }
 }
 
-pub(crate) fn bind_interface(
-    socket: SockRef<'_>,
-    address: SocketAddr,
-    explicit: Option<&str>,
-) -> io::Result<()> {
-    configure_socket(
-        socket,
-        address,
-        SocketOptions {
-            interface: explicit,
-            ..SocketOptions::default()
-        },
-    )
-}
-
-fn configure_socket(
+pub(crate) fn configure_socket(
     socket: SockRef<'_>,
     address: SocketAddr,
     options: SocketOptions<'_>,

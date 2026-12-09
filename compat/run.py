@@ -191,6 +191,7 @@ from vless_xhttp_cases import exercise_vless_xhttp
 from vless_xhttp_ech_cases import exercise_xhttp_ech
 from vless_xhttp_h3_cases import exercise_vless_xhttp_h3, exercise_xhttp_h3_download
 from vless_xhttp_inbound_cases import exercise_vless_xhttp_inbound
+from xhttp_h3_socket_cases import exercise_xhttp_h3_socket_options
 from vless_xhttp_reuse_cases import exercise_xhttp_reuse
 from vless_xhttp_shared_cases import exercise_vless_xhttp_shared
 from vless_xhttp_upload_cases import exercise_vless_xhttp_upload
@@ -897,6 +898,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dial_families(binary))
     results.update(exercise_tcp_proxy_options(binary))
     results.update(exercise_tls_proxy_socket_options(binary, reference))
+    results.update(exercise_xhttp_h3_socket_options(binary, reference, xhttp_h3_fixture))
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (

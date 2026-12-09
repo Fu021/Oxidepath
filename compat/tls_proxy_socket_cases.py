@@ -10,6 +10,8 @@ from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
+from vless_xhttp_cases import SERVER_ENV
+from vmess_cases import UUID
 
 
 def exercise_tls_proxy_socket_options(binary, reference):
@@ -38,9 +40,16 @@ def observe(binary, reference, running_process, check_config, socks_address):
         )
         auth = 'fixture-test-password'
         trust = {'SSL_CERT_FILE': str(ca[0])}
-        for kind in ('trojan', 'anytls'):
-            upstream, wrapped, server_ready = available_ports(3)
-            users = [{'username': 'fixture', 'password': auth}] if kind == 'trojan' else {'fixture': auth}
+        for kind in ('trojan', 'anytls', 'vmess', 'vless'):
+            upstream, wrapped, xhttp, server_ready = available_ports(4)
+            if kind in ('vmess', 'vless'):
+                users = [{'username': 'fixture', 'uuid': UUID}]
+                credentials = {'uuid': UUID, 'tls': True, 'servername': 'socket-opts.invalid'}
+                if kind == 'vmess':
+                    credentials |= {'alterId': 0, 'cipher': 'aes-128-gcm'}
+            else:
+                users = [{'username': 'fixture', 'password': auth}] if kind == 'trojan' else {'fixture': auth}
+                credentials = {'password': auth, 'sni': 'socket-opts.invalid'}
             listener = {
                 'name': 'backend', 'type': kind, 'listen': EXTRA_IP, 'port': upstream, 'users': users,
                 'certificate': certificate.read_text(), 'private-key': key.read_text(),
@@ -48,7 +57,7 @@ def observe(binary, reference, running_process, check_config, socks_address):
             server = {'mixed-port': server_ready, 'listeners': [listener], 'rules': ['MATCH,DIRECT']}
             options = {'mptcp': True, 'tfo': True, 'interface-name': 'lo', 'routing-mark': 826}
             cases = [('native', options), ('chained', options | {'dialer-proxy': 'DIRECT'})]
-            if kind == 'trojan':
+            if kind != 'anytls':
                 server['listeners'].append(listener | {
                     'name': 'http', 'port': wrapped, 'ws-path': '/ws', 'grpc-service-name': 'Tunnel',
                 })
@@ -56,17 +65,27 @@ def observe(binary, reference, running_process, check_config, socks_address):
                     ('ws', options | {'alpn': ['http/1.1'], 'network': 'ws', 'ws-opts': {'path': '/ws'}}),
                     ('grpc', options | {'alpn': ['h2'], 'network': 'grpc', 'grpc-opts': {'grpc-service-name': 'Tunnel'}}),
                 ])
-            with running_process(reference, json.dumps(server), server_ready):
+            if kind == 'vless':
+                path = '/xhttp/socket-options'
+                server['listeners'].append(listener | {
+                    'name': 'xhttp', 'port': xhttp, 'xhttp-config': {'mode': 'auto', 'path': path},
+                })
+                cases.extend([
+                    (mode, options | {'alpn': [alpn], 'network': 'xhttp',
+                                      'xhttp-opts': {'mode': 'stream-one', 'path': path}})
+                    for mode, alpn in (('xhttp-h1', 'http/1.1'), ('xhttp-h2', 'h2'))
+                ])
+            with running_process(reference, json.dumps(server), server_ready, environment=SERVER_ENV):
                 wait_for_stream(server_ready, ready)
                 for mode, flags in cases:
                     proxy, api = available_ports(2)
-                    port = wrapped if mode in ('ws', 'grpc') else upstream
+                    port = {'ws': wrapped, 'grpc': wrapped, 'xhttp-h1': xhttp, 'xhttp-h2': xhttp}.get(mode, upstream)
                     config = {
                         'mixed-port': proxy, 'external-controller': f'{LOOPBACK}:{api}', 'routing-mark': 743,
                         'proxies': [{
                             'name': 'Relay', 'type': kind, 'server': EXTRA_IP, 'port': port,
-                            'sni': 'socket-opts.invalid', 'password': auth, 'udp': True,
-                        } | flags],
+                            'udp': True,
+                        } | credentials | flags],
                         'rules': [f'DST-PORT,{ready},DIRECT', 'MATCH,Relay'],
                     }
                     serialized = json.dumps(config)

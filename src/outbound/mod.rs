@@ -291,6 +291,8 @@ impl Entry {
             Self::Shadowsocks(node) => Some(&node.dialing),
             Self::Trojan(node) => Some(&node.dialing),
             Self::AnyTls(node) => Some(&node.dialing),
+            Self::Vless(node) => Some(&node.dialing),
+            Self::Vmess(node) => Some(&node.dialing),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }

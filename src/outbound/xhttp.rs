@@ -36,10 +36,10 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint, dial_via_proxy, quic},
+    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, quic},
 };
 
-use super::{datagram::quic_socket, reality, tls, v2ray_http::escape_path};
+use super::{Dialing, datagram::quic_socket, reality, tls, v2ray_http::escape_path};
 use h3::H3Endpoint;
 use layout::{Fields, Layout, LayoutOptions};
 
@@ -156,6 +156,7 @@ pub(super) struct Dialer {
     config: Arc<Config>,
     resolver: Option<Arc<Resolver>>,
     proxy: Option<(Arc<str>, Arc<str>)>,
+    dialing: Arc<Dialing>,
 }
 
 impl Dialer {
@@ -163,11 +164,13 @@ impl Dialer {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
         proxy: Option<(&str, &str)>,
+        dialing: &Arc<Dialing>,
     ) -> Self {
         Self {
             config: Arc::clone(config),
             resolver: resolver.cloned(),
             proxy: proxy.map(|(owner, name)| (Arc::from(owner), Arc::from(name))),
+            dialing: Arc::clone(dialing),
         }
     }
 
@@ -181,8 +184,13 @@ impl Dialer {
                 dial_via_proxy(owner, name, target, &self.config, self.resolver.as_ref()).await?
             }
             None => {
-                let socket = dial_endpoint(target, &self.config, self.resolver.as_deref()).await?;
-                let remote = socket.peer_addr()?.ip().to_canonical();
+                let (socket, remote) = dial_endpoint_with(
+                    target,
+                    &self.config,
+                    self.resolver.as_deref(),
+                    Some(&self.dialing),
+                )
+                .await?;
                 (Box::new(socket), remote)
             }
         };
@@ -205,7 +213,8 @@ impl Dialer {
         name: &str,
     ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
         let Some((_, proxy)) = &self.proxy else {
-            return quic::connect(tls, address, name).await;
+            let endpoint = quic::client_endpoint_with(address, self.dialing.socket_options())?;
+            return quic::connect_endpoint(endpoint, tls, address, name).await;
         };
         let socket = quic_socket(address, proxy, &self.config, self.resolver.as_ref()).await?;
         let endpoint = match socket {

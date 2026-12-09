@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         statistics::make_id,
         vision,
         vless::{
@@ -28,13 +28,13 @@ use crate::{
 };
 
 use super::{
-    V2rayTransport, grpc, reality, shadowtls,
+    Dialing, V2rayTransport, grpc, reality, shadowtls,
     tls::{self, Stream},
     v2ray_h2, v2ray_http, websocket, xhttp,
 };
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct VlessOptions {
     name: String,
     server: String,
@@ -66,6 +66,8 @@ pub(crate) struct VlessOptions {
     xudp: bool,
     packet_encoding: String,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 enum Transport {
@@ -85,6 +87,7 @@ pub(crate) struct Vless {
     pub udp: bool,
     pub xudp: bool,
     pub dialer_proxy: String,
+    pub dialing: Arc<Dialing>,
     uuid: [u8; 16],
     vision: bool,
     tls: Option<Arc<tls::TransportClient>>,
@@ -244,6 +247,7 @@ impl Vless {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: Arc::new(options.dialing),
             xudp,
             uuid: parse_uuid(&options.uuid),
             vision,
@@ -305,7 +309,7 @@ impl Vless {
             check_dialer_cycle(&self.id)?;
             Some((self.id.as_str(), self.dialer_proxy.as_str()))
         };
-        let dialer = xhttp::Dialer::new(config, resolver, proxy);
+        let dialer = xhttp::Dialer::new(config, resolver, proxy, &self.dialing);
         let (mut stream, remote) = if client.is_pooled() {
             let (stream, remote) = client
                 .connect_pooled(&self.server, self.tls.as_ref(), &dialer)
@@ -370,7 +374,13 @@ impl Vless {
                 return Err(invalid("VLESS Vision requires TLS over TCP"));
             }
             let (mut stream, remote) = client
-                .connect(&self.server, self.tls.as_deref(), config, resolver, None)
+                .connect(
+                    &self.server,
+                    self.tls.as_deref(),
+                    config,
+                    resolver,
+                    Some(&self.dialing),
+                )
                 .await?;
             stream.write_all(&header).await?;
             stream.flush().await?;
@@ -384,8 +394,8 @@ impl Vless {
                 remote,
             ));
         }
-        let socket = dial_endpoint(&self.server, config, resolver).await?;
-        let remote = socket.peer_addr()?.ip().to_canonical();
+        let (socket, remote) =
+            dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
         if self.vision {
             let stream = self.open_vision(socket, header, config, resolver).await?;
             return Ok((Either::Right(Either::Left(Box::new(stream))), remote));

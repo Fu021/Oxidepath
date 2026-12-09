@@ -125,6 +125,9 @@ Shadowsocks 的 TCP、原生 UDP 和 UDP over TCP 同样采用节点级拨号选
 
 Trojan 和 AnyTLS 在建立上游 TCP 连接时使用相同的节点级拨号选项，适用于 Trojan 的原生 TLS、WebSocket 和 gRPC，以及两种协议各自的 UDP 承载。
 
+VMess 和 VLESS 的 TCP、WebSocket、gRPC，以及 VLESS 的 XHTTP HTTP/1.1 和 HTTP/2，同样会将节点选项用于上游 TCP 套接字。
+XHTTP HTTP/3 将网卡和路由标记应用到 QUIC 的 UDP 套接字。
+
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
 ### 出站拨号链
