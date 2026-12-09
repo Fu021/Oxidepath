@@ -1,0 +1,137 @@
+import json
+import socket
+import struct
+import time
+
+from amnezia_wireguard_cases import LEGACY_NODE, amnezia_echo
+from controller_cases import LOOPBACK
+from reload_cases import available_ports
+from shadowsocks_cases import stream_origin, wait_for_stream
+from udp_cases import udp_socket, wait_for_udp
+from wireguard_cases import IPV4, capture_datagrams, echo_udp, wait_for_wireguard
+
+
+INITIATION_HEADER = 31000000
+BASE = {'version': 3, 'h1': INITIATION_HEADER, 's1': 13}
+
+
+def observe_retries(binary, running_service, socks_address, options, total):
+    node = LEGACY_NODE | {'amnezia-wg-option': BASE | options}
+    times = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, udp_socket() as ready_udp:
+        peer.bind((LOOPBACK, 0))
+        proxy, = available_ports(1, udp=True)
+        settings = {
+            'mixed-port': proxy,
+            'proxies': [node | {'port': peer.getsockname()[1]}],
+            'rules': [f'DST-PORT,{ready_udp.getsockname()[1]},DIRECT', 'MATCH,Amnezia'],
+        }
+        with running_service(binary, json.dumps(settings), proxy), udp_socket() as readiness, udp_socket() as sender:
+            wait_for_udp(readiness, proxy, ready_udp, socks_address(*ready_udp.getsockname()))
+            probe = b'\0\0\0' + socks_address(IPV4, 5151) + b'retry probe'
+            peer.settimeout(0.25)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if not times:
+                    sender.sendto(probe, (LOOPBACK, proxy))
+                try:
+                    frame = peer.recv(65535)
+                except TimeoutError:
+                    continue
+                if len(frame) == 161 and struct.unpack_from('<I', frame, 13)[0] == INITIATION_HEADER:
+                    if not times:
+                        deadline = time.monotonic() + total
+                    times.append(time.monotonic())
+    return [later - earlier for earlier, later in zip(times, times[1:])], len(times)
+
+
+def observe_session_rekey(binary, fixture, running_service, socks_address, ready, options):
+    node = LEGACY_NODE | {'amnezia-wg-option': BASE | options}
+    with amnezia_echo(fixture, BASE) as (upstream, echo), capture_datagrams(upstream) as (endpoint, trace):
+        proxy, = available_ports(1, udp=True)
+        settings = {
+            'mixed-port': proxy,
+            'proxies': [node | {'port': endpoint}],
+            'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+        }
+        with running_service(binary, json.dumps(settings), proxy), udp_socket(timeout=2) as sender:
+            wait_for_stream(proxy, ready)
+            wait_for_wireguard(proxy, echo)
+            before = len(trace)
+            time.sleep(1.35)
+            probe_ok = echo_udp(sender, proxy, socks_address(IPV4, echo), b'timing test')
+            stop = time.monotonic() + 0.8
+            while time.monotonic() < stop:
+                if any(
+                    direction == 'out' and len(frame) == 161 and struct.unpack_from('<I', frame, 13)[0] == INITIATION_HEADER
+                    for direction, frame in trace[before:]
+                ):
+                    return {'probe': probe_ok, 'rekey': True}
+                time.sleep(0.02)
+            return {'probe': probe_ok, 'rekey': False}
+
+
+def observe_keepalive(binary, fixture, running_service, socks_address, ready):
+    options = BASE | {'keepalive-timeout': '1'}
+    node = LEGACY_NODE | {'amnezia-wg-option': options}
+    with amnezia_echo(fixture, BASE) as (upstream, echo), capture_datagrams(upstream) as (endpoint, trace):
+        proxy, = available_ports(1, udp=True)
+        settings = {
+            'mixed-port': proxy,
+            'proxies': [node | {'port': endpoint}],
+            'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+        }
+        with running_service(binary, json.dumps(settings), proxy), udp_socket(timeout=2) as sender:
+            wait_for_stream(proxy, ready)
+            target = socks_address(IPV4, echo)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if echo_udp(sender, proxy, target, b'initial UDP'):
+                    break
+            else:
+                raise RuntimeError('v3 UDP session did not become ready')
+            time.sleep(1.3)
+            result = echo_udp(sender, proxy, target, b'custom keepalive')
+            start = len(trace)
+            now = time.monotonic()
+            while time.monotonic() - now < 1.8:
+                if any(
+                    direction == 'out' and len(frame) == 32 and frame[:4] == b'\x04\0\0\0'
+                    for direction, frame in trace[start:]
+                ):
+                    elapsed = time.monotonic() - now
+                    return {'relay': result, 'keepalive': 0.75 <= elapsed < 1.65}
+                time.sleep(0.02)
+            return {'relay': result, 'keepalive': False}
+
+
+def exercise_amnezia_wireguard_timing(binary, fixture, running_service, check_config, socks_address):
+    observed = {}
+    for label, options, duration, tolerance in (
+        ('fast', {'rekey-timeout': '1', 'max-handshake-attempts': '1'}, 4.5, (0.85, 1.6)),
+        ('slow', {'rekey-timeout': '6'}, 7.3, (5.85, 6.6)),
+    ):
+        gaps, attempts = observe_retries(binary, running_service, socks_address, options, duration)
+        minimum, maximum = tolerance
+        observed[label] = {
+            'attempts': attempts,
+            'interval': bool(gaps) and all(minimum <= gap < maximum for gap in gaps),
+        }
+    invalid = {'rekey-timeout': 'invalid'}
+    node = LEGACY_NODE | {'amnezia-wg-option': BASE | invalid}
+    _, attempts = observe_retries(binary, running_service, socks_address, invalid, 1.5)
+    observed['invalid'] = {
+        'config': check_config(binary, json.dumps({'proxies': [node]})),
+        'attempts': attempts,
+    }
+    with stream_origin() as ready:
+        for label in ('rekey-after-time', 'reject-after-time'):
+            options = {label: '1', 'rekey-timeout': '1'}
+            observed[label] = observe_session_rekey(
+                binary, fixture, running_service, socks_address, ready, options,
+            )
+        observed['keepalive-timeout'] = observe_keepalive(
+            binary, fixture, running_service, socks_address, ready,
+        )
+
+    return {f'wireguard-amnezia-v3-timing-{label}': value for label, value in observed.items()}

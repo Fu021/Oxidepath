@@ -7,7 +7,7 @@ use chacha20::{
 };
 use serde::Deserialize;
 
-use super::{invalid, range, text};
+use super::{invalid, range, text, timing};
 
 pub(super) const DEFAULT_UDP_WINDOW: usize = 500;
 const NONCE_LENGTH: usize = 12;
@@ -21,6 +21,8 @@ pub(super) struct Options {
     content_padding_addition: String,
     random_trailers: bool,
     disable_cookies: bool,
+    #[serde(flatten)]
+    timings: timing::Options,
 }
 
 impl Options {
@@ -29,6 +31,7 @@ impl Options {
             || !self.content_padding_addition.is_empty()
             || self.random_trailers
             || self.disable_cookies
+            || self.timings.configured()
     }
 
     pub(super) fn validate_config(&self) -> io::Result<()> {
@@ -62,6 +65,7 @@ impl Options {
             content_padding,
             random_trailers: self.random_trailers,
             disable_cookies: self.disable_cookies,
+            timings: self.timings.compile()?,
         })
     }
 }
@@ -71,6 +75,7 @@ pub(super) struct Profile {
     content_padding: Option<RangeInclusive<usize>>,
     pub(super) random_trailers: bool,
     pub(super) disable_cookies: bool,
+    pub(super) timings: Option<timing::Profile>,
 }
 
 impl Profile {

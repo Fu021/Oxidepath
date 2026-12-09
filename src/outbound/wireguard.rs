@@ -3,6 +3,7 @@ mod device;
 mod dns;
 
 use std::{
+    collections::VecDeque,
     future, io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
@@ -395,9 +396,16 @@ impl WireGuard {
             .map(|_| PublicKey::from(&StaticSecret::from(private_key)));
         let rate_limiter = amnezia
             .as_ref()
-            .filter(|profile| profile.disables_cookies())
+            .filter(|profile| profile.disables_cookies() || profile.has_timers())
             .zip(local_public.as_ref())
-            .map(|(_, local)| Arc::new(RateLimiter::new(local, u64::MAX)));
+            .map(|(profile, local)| {
+                let limit = if profile.disables_cookies() {
+                    u64::MAX
+                } else {
+                    10
+                };
+                Arc::new(RateLimiter::new(local, limit))
+            });
         let mut transports = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
@@ -451,7 +459,7 @@ impl WireGuard {
         let mut senders = Vec::with_capacity(self.peers.len());
         let mut peers = Vec::with_capacity(self.peers.len());
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
-        for (index, (endpoint, transport, tunnel, reserved, amnezia)) in
+        for (index, (endpoint, transport, tunnel, reserved, codec)) in
             transports.into_iter().enumerate()
         {
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
@@ -465,7 +473,11 @@ impl WireGuard {
                 configured_reserved: reserved,
                 active_reserved: reserved,
                 learned_ipv4_reserved,
-                amnezia,
+                amnezia: codec,
+                timers: amnezia
+                    .as_ref()
+                    .and_then(|profile| profile.timers(keepalive)),
+                rate_limiter: rate_limiter.clone(),
                 mtu,
                 index,
                 endpoint: bound,
@@ -648,6 +660,8 @@ struct PeerSession {
     active_reserved: [u8; 3],
     learned_ipv4_reserved: Option<[u8; 3]>,
     amnezia: Option<amnezia::Codec>,
+    timers: Option<amnezia::timing::Timers>,
+    rate_limiter: Option<Arc<RateLimiter>>,
     mtu: usize,
     index: usize,
     endpoint: watch::Sender<SocketAddr>,
@@ -663,7 +677,9 @@ impl PeerSession {
     ) -> io::Result<()> {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
-        let mut timer = interval(Duration::from_millis(250));
+        let mut queued_on_expiry = VecDeque::new();
+        let milliseconds = if self.timers.is_some() { 50 } else { 250 };
+        let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let mut flush = false;
@@ -677,6 +693,18 @@ impl PeerSession {
                 },
                 packet = outgoing.recv() => match packet {
                     Some(mut packet) => {
+                        if let Some(timers) = &mut self.timers {
+                            if timers.exhausted() {
+                                timers.allow_new_handshake();
+                            }
+                            if timers.session_expired() {
+                                timers.request_refresh();
+                                if queued_on_expiry.len() < QUEUE_SIZE {
+                                    queued_on_expiry.push_back(packet);
+                                }
+                                continue;
+                            }
+                        }
                         if let Some(codec) = &mut self.amnezia {
                             codec.pad_transport(&mut packet, self.mtu);
                         }
@@ -698,8 +726,15 @@ impl PeerSession {
                         receive_buffer[1..4].fill(0);
                         &receive_buffer[..size]
                     };
+                    if self.timers.as_ref().is_some_and(|timers| !timers.permits_receive(packet)) {
+                        continue;
+                    }
                     let source = self.endpoint.borrow().ip();
                     let result = self.tunnel.decapsulate(Some(source), packet, &mut send_buffer);
+                    if let Some(timers) = &mut self.timers && authenticated(packet[0], &result) {
+                        let data = matches!(&result, TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..));
+                        timers.received(packet, data);
+                    }
                     // The reference's unconnected UDP bind learns mapped IPv4 addresses.
                     // Its per-endpoint override is keyed by the originally configured address.
                     if let Some(reserved) = self.learned_ipv4_reserved
@@ -713,7 +748,26 @@ impl PeerSession {
                     flush = matches!(result, TunnResult::WriteToNetwork(_));
                     result
                 },
-                _ = timer.tick() => self.tunnel.update_timers(&mut send_buffer),
+                _ = timer.tick() => match &mut self.timers {
+                    Some(timers) => {
+                        use amnezia::timing::Action;
+
+                        if let Some(limiter) = &self.rate_limiter {
+                            limiter.reset_count();
+                        }
+                        match timers.tick() {
+                            Some(Action::Handshake) => self.tunnel.format_handshake_initiation(&mut send_buffer, false),
+                            Some(Action::Retry) => self.tunnel.format_handshake_initiation(&mut send_buffer, true),
+                            Some(Action::Keepalive) if !timers.session_expired() => self.tunnel.encapsulate(&[], &mut send_buffer),
+                            Some(Action::Keepalive) => {
+                                timers.request_refresh();
+                                TunnResult::Done
+                            }
+                            None => TunnResult::Done,
+                        }
+                    }
+                    None => self.tunnel.update_timers(&mut send_buffer),
+                },
             };
             self.handle(result).await?;
             if flush {
@@ -723,6 +777,19 @@ impl PeerSession {
                         break;
                     }
                     self.handle(result).await?;
+                }
+                if self
+                    .timers
+                    .as_ref()
+                    .is_some_and(|timers| !timers.session_expired())
+                {
+                    while let Some(mut packet) = queued_on_expiry.pop_front() {
+                        if let Some(codec) = &mut self.amnezia {
+                            codec.pad_transport(&mut packet, self.mtu);
+                        }
+                        let result = self.tunnel.encapsulate(&packet, &mut send_buffer);
+                        self.handle(result).await?;
+                    }
                 }
             }
         }
@@ -738,6 +805,11 @@ impl PeerSession {
                     packet[1..4].copy_from_slice(&self.active_reserved);
                     self.transport.send(packet).await
                 };
+                if result.is_ok()
+                    && let Some(timers) = &mut self.timers
+                {
+                    timers.sent(packet);
+                }
                 if let Err(error) = result
                     && error.kind() != io::ErrorKind::ConnectionRefused
                 {

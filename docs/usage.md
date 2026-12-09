@@ -591,7 +591,9 @@ AmneziaWG v3 在同一配置下使用 `version: 3`。可继续使用 `h1` 至 `h
 - `random-trailers` 随机改变握手和数据帧的长度。握手随机尾部独立于内容填充。
 - `i1` 至 `i5` 可独立配置。v3 模板支持字节、Unix 时间戳和随机字段，可用 `<dz 1>` 插入一个零字节长度字段。
 
-v3 自定义计时器、随机填充的空保活包及 Cookie 边界仍待验证。
+v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-timeout` 分别设置握手重试、密钥刷新、密钥接收有效期和保活的秒数。用 `max-handshake-attempts` 调整握手尝试次数。可以填写固定整数或闭区间，例如 `"1-2"`。
+
+v3 的重试耗尽与密钥过期边界、随机填充的空保活包及 Cookie 边界仍待验证。
 
 ## 配置 Hysteria2 入站
 

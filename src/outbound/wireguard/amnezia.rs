@@ -1,5 +1,6 @@
 mod cookie;
 mod junk;
+pub(super) mod timing;
 mod v3;
 
 use std::{io, ops::RangeInclusive, sync::Arc};
@@ -245,6 +246,16 @@ impl Profile {
 
     pub(super) fn disables_cookies(&self) -> bool {
         self.v3().is_some_and(|profile| profile.disable_cookies)
+    }
+
+    pub(super) fn timers(&self, keepalive: u16) -> Option<timing::Timers> {
+        self.v3()
+            .and_then(|profile| profile.timings.clone())
+            .map(|profile| timing::Timers::new(profile, keepalive))
+    }
+
+    pub(super) fn has_timers(&self) -> bool {
+        self.v3().is_some_and(|profile| profile.timings.is_some())
     }
 }
 
