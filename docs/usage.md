@@ -111,6 +111,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 `GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
 
+TCP 拨号同时有 IPv4 和 IPv6 地址时，会同时尝试两个地址族。指定 `ip-version: ipv4-prefer` 或 `ipv6-prefer` 后，另一地址族即使先连通也会为偏好地址族保留约 300 毫秒的机会。偏好地址族已返回失败时，可立即采用已连通的地址。
+
 旧配置中的 `global-client-fingerprint` 会提示该功能已经移除。客户端指纹应在具体代理节点上通过 `client-fingerprint` 指定。
 
 ### 命名直连

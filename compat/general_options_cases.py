@@ -60,7 +60,8 @@ def keep_alive_timers(proxy, origin):
 def stalled_listener(host, port):
     """A listener whose accept queue is full, so further SYNs are dropped."""
     with ExitStack() as stack:
-        listener = stack.enter_context(socket.socket())
+        family = socket.AF_INET6 if ':' in host else socket.AF_INET
+        listener = stack.enter_context(socket.socket(family))
         listener.bind((host, port))
         listener.listen(0)
         # Linux admits one pending connection when listen's backlog is zero.

@@ -28,6 +28,7 @@ from anytls_inbound_cases import exercise_anytls_inbound
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
+from dial_families_cases import exercise_dial_families
 from dialer_proxy_cases import (
     exercise_dialer_provider, exercise_dialer_proxy, exercise_dialer_proxy_metadata,
     exercise_dialer_proxy_udp,
@@ -893,6 +894,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_inbound_tcp_options(binary))
     results.update(exercise_dns_listen(binary))
     results.update(exercise_direct_node(binary))
+    results.update(exercise_dial_families(binary))
     results.update(exercise_tcp_proxy_options(binary))
     results.update(exercise_tls_proxy_socket_options(binary, reference))
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))

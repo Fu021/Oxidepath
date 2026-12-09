@@ -11,8 +11,10 @@ use std::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::time::{Instant, interval_at};
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const FAMILY_FALLBACK: Duration = Duration::from_millis(300);
 
 static TCP_CONCURRENT: AtomicBool = AtomicBool::new(false);
 static KEEP_ALIVE_IDLE: AtomicI64 = AtomicI64::new(0);
@@ -38,6 +40,13 @@ pub(crate) struct SocketOptions<'a> {
     pub mark: u32,
     pub fast_open: bool,
     pub multipath: bool,
+    pub preferred_family: Option<AddressFamily>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressFamily {
+    Ipv4,
+    Ipv6,
 }
 
 impl SocketOptions<'_> {
@@ -137,7 +146,30 @@ pub(crate) async fn connect_with(
     addresses: &[SocketAddr],
     options: SocketOptions<'_>,
 ) -> io::Result<(TcpStream, SocketAddr)> {
-    let (stream, address) = if addresses.len() > 1 && TCP_CONCURRENT.load(Ordering::Relaxed) {
+    let parallel = TCP_CONCURRENT.load(Ordering::Relaxed);
+    let single_family = addresses.first().is_none_or(|first| {
+        addresses
+            .iter()
+            .all(|address| address.is_ipv4() == first.is_ipv4())
+    });
+    let (stream, address) = if single_family || (parallel && options.preferred_family.is_none()) {
+        dial_addresses(addresses, options, parallel).await?
+    } else {
+        let (ipv4, ipv6): (Vec<_>, Vec<_>) =
+            addresses.iter().copied().partition(SocketAddr::is_ipv4);
+        dial_families(&ipv4, &ipv6, options, parallel).await?
+    };
+    keep_alive(SockRef::from(&stream));
+    Ok((stream, address))
+}
+
+async fn dial_addresses(
+    addresses: &[SocketAddr],
+    options: SocketOptions<'_>,
+    parallel: bool,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let mut last = io::ErrorKind::AddrNotAvailable.into();
+    if parallel && addresses.len() > 1 {
         let mut attempts = addresses
             .iter()
             .map(|&address| async move {
@@ -145,30 +177,64 @@ pub(crate) async fn connect_with(
                 Ok((stream, address))
             })
             .collect::<FuturesUnordered<_>>();
-        let mut error = io::ErrorKind::AddrNotAvailable.into();
-        loop {
-            match attempts.next().await {
-                Some(Ok(stream)) => break stream,
-                Some(Err(failure)) => error = failure,
-                None => return Err(error),
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
             }
         }
     } else {
-        let mut error = io::ErrorKind::AddrNotAvailable.into();
-        let mut connected = None;
         for address in addresses {
             match connect_one(*address, options).await {
-                Ok(stream) => {
-                    connected = Some((stream, *address));
-                    break;
-                }
-                Err(failure) => error = failure,
+                Ok(stream) => return Ok((stream, *address)),
+                Err(error) => last = error,
             }
         }
-        connected.ok_or(error)?
+    }
+    Err(last)
+}
+
+async fn dial_families(
+    ipv4: &[SocketAddr],
+    ipv6: &[SocketAddr],
+    options: SocketOptions<'_>,
+    parallel: bool,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let Some(preferred) = options.preferred_family else {
+        let ipv4 = dial_addresses(ipv4, options, parallel);
+        let ipv6 = dial_addresses(ipv6, options, parallel);
+        tokio::pin!(ipv4, ipv6);
+        return tokio::select! {
+            first = &mut ipv4 => match first { Ok(stream) => Ok(stream), Err(_) => ipv6.await },
+            first = &mut ipv6 => match first { Ok(stream) => Ok(stream), Err(_) => ipv4.await },
+        };
     };
-    keep_alive(SockRef::from(&stream));
-    Ok((stream, address))
+    let (primary, secondary) = match preferred {
+        AddressFamily::Ipv4 => (ipv4, ipv6),
+        AddressFamily::Ipv6 => (ipv6, ipv4),
+    };
+    let primary = dial_addresses(primary, options, parallel);
+    let secondary = dial_addresses(secondary, options, parallel);
+    tokio::pin!(primary, secondary);
+    let mut timer = interval_at(Instant::now() + FAMILY_FALLBACK, FAMILY_FALLBACK);
+    let mut fallback = None;
+    loop {
+        tokio::select! {
+            preferred = &mut primary => {
+                return match (preferred, fallback) {
+                    (Ok(stream), _) | (Err(_), Some(Ok(stream))) => Ok(stream),
+                    (Err(error), Some(Err(_))) => Err(error),
+                    (Err(_), None) => secondary.await,
+                };
+            }
+            secondary = &mut secondary, if fallback.is_none() => fallback = Some(secondary),
+            _ = timer.tick() => {
+                if let Some(Ok(stream)) = fallback {
+                    return Ok(stream);
+                }
+            }
+        }
+    }
 }
 
 async fn connect_one(address: SocketAddr, options: SocketOptions<'_>) -> io::Result<TcpStream> {

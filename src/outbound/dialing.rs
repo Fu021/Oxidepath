@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use serde::Deserialize;
 
-use crate::egress::SocketOptions;
+use crate::egress::{AddressFamily, SocketOptions};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -21,6 +21,11 @@ impl Dialing {
             mark: self.routing_mark as u32,
             fast_open: self.tfo,
             multipath: self.mptcp,
+            preferred_family: match self.ip_version.as_str() {
+                "ipv4-prefer" => Some(AddressFamily::Ipv4),
+                "ipv6-prefer" => Some(AddressFamily::Ipv6),
+                _ => None,
+            },
         }
     }
 
