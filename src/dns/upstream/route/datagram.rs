@@ -87,12 +87,7 @@ impl Datagram {
                         .associate_uot(version, address, config, Some(dialer.resolver))
                         .await?
                 } else {
-                    let relay = config
-                        .lookup_proxy(&proxy.server.host, proxy.server.port, resolver)
-                        .await?
-                        .into_iter()
-                        .find(|relay| !config.listens_on(*relay, true))
-                        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                    let relay = proxy.datagram_endpoint(config, resolver).await?;
                     proxy
                         .associate(relay, config, Some(dialer.resolver))
                         .await?

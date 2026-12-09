@@ -693,10 +693,7 @@ pub(super) async fn run_session(
                                 .associate_uot(version, address, config, snapshot.resolver.as_ref())
                                 .await;
                         }
-                        let address = config.lookup_proxy(&proxy.server.host, proxy.server.port, resolver).await?
-                            .into_iter()
-                            .find(|address| !config.listens_on(*address, true))
-                            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                        let address = proxy.datagram_endpoint(config, resolver).await?;
                         proxy.associate(address, config, snapshot.resolver.as_ref()).await
                     };
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {

@@ -161,6 +161,7 @@ from snell_inbound_cases import exercise_snell_inbound
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
 from snell_shadowtls_cases import exercise_snell_shadowtls
+from ss_socket_cases import exercise_ss_socket_options
 from sniffer_cases import exercise_sniffer, exercise_sniffer_named
 from sniffer_quic_cases import exercise_sniffer_quic
 from system_hosts_cases import exercise_system_hosts
@@ -1163,6 +1164,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_ss_socket_options(binary, reference))
     results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_plugins(binary, reference, running_service, check_config, socks_address))

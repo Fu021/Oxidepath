@@ -15,7 +15,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Target, dial_endpoint, dial_via_proxy,
+        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy,
         shadowaead::{self, Cipher, crypto_error, zero_nonce},
         snell::obfs,
         statistics::make_id,
@@ -24,14 +24,14 @@ use crate::{
 };
 
 use super::{
-    datagram::DatagramTransport, encode_socks_address, group::invalid, shadowsocks2022, shadowtls,
-    tls, v2ray_plugin,
+    Dialing, datagram::DatagramTransport, encode_socks_address, group::invalid, shadowsocks2022,
+    shadowtls, tls, v2ray_plugin,
 };
 
 const MAX_DATAGRAM: usize = 65507;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct ShadowsocksOptions {
     name: String,
     server: String,
@@ -52,6 +52,8 @@ pub(crate) struct ShadowsocksOptions {
     client_fingerprint: String,
     #[serde(default)]
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 #[derive(Default, Deserialize)]
@@ -173,6 +175,7 @@ pub(crate) struct Shadowsocks {
     pub udp: bool,
     pub uot: Option<uot::Version>,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     credentials: CipherCredentials,
     plugin: Plugin,
 }
@@ -239,6 +242,7 @@ impl Shadowsocks {
             udp: options.udp,
             uot: options.udp_over_tcp.then_some(uot_version),
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             credentials,
             plugin,
         })
@@ -301,7 +305,14 @@ impl Shadowsocks {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<ShadowsocksAssociation> {
-        let socket = DatagramTransport::open(address, &self.dialer_proxy, config, resolver).await?;
+        let socket = DatagramTransport::open_with(
+            address,
+            &self.dialer_proxy,
+            config,
+            resolver,
+            self.dialing.socket_options(),
+        )
+        .await?;
         Ok(match &self.credentials {
             CipherCredentials::Legacy(credentials) => {
                 ShadowsocksAssociation::Legacy(LegacyAssociation {
@@ -317,6 +328,23 @@ impl Shadowsocks {
         })
     }
 
+    pub(crate) async fn datagram_endpoint(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<SocketAddr> {
+        let mut addresses = config
+            .lookup_proxy(&self.server.host, self.server.port, resolver)
+            .await?;
+        if self.dialer_proxy.is_empty() {
+            self.dialing.order_addresses(&mut addresses);
+        }
+        addresses
+            .into_iter()
+            .find(|address| !config.listens_on(*address, true))
+            .ok_or(io::ErrorKind::AddrNotAvailable.into())
+    }
+
     pub async fn associate_uot(
         &self,
         version: uot::Version,
@@ -327,7 +355,8 @@ impl Shadowsocks {
         let target = version.target();
         let stream = if self.dialer_proxy.is_empty() {
             let resolver = resolver.map(Arc::as_ref);
-            let socket = dial_endpoint(&self.server, config, resolver).await?;
+            let (socket, _) =
+                dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
             self.connect(socket, &target, config, resolver).await?
         } else {
             let (stream, _) =

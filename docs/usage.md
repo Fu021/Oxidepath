@@ -119,6 +119,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 HTTP CONNECT 和 SOCKS5 节点支持相同的拨号选项。`ip-version` 作用于代理服务器地址。SOCKS5 UDP 中继使用节点配置的网卡和路由标记，通过 `dialer-proxy` 串联时，实际创建套接字的出站应用自己的选项。
 
+Shadowsocks 的 TCP、原生 UDP 和 UDP over TCP 同样采用节点级拨号选项。TCP Fast Open 和 MPTCP 作用于 TCP 套接字，包括 UDP over TCP 使用的连接。
+
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
 ### 出站拨号链

@@ -19,8 +19,25 @@ impl DatagramTransport {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Self> {
+        Self::open_with(
+            address,
+            dialer,
+            config,
+            resolver,
+            egress::SocketOptions::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn open_with(
+        address: SocketAddr,
+        dialer: &str,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        options: egress::SocketOptions<'_>,
+    ) -> io::Result<Self> {
         if dialer.is_empty() {
-            let socket = egress::udp(address, None).await?;
+            let socket = egress::udp_with(address, options).await?;
             socket.connect(address).await?;
             return Ok(Self::Direct(socket));
         }
