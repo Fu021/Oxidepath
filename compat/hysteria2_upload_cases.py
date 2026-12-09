@@ -75,6 +75,7 @@ def exercise_hysteria2_upload(binary, reference, running_service, check_config, 
             running_service(binary, json.dumps(config), proxy),
             ThreadPoolExecutor(max_workers=len(cases)) as workers,
         ):
+            wait_for_stream(server_ready, ready)
             wait_for_stream(proxy, ready)
             for name, *_ in cases:
                 assert stream_probe(proxy, f"{name}.invalid", origin, b"ready"), name
