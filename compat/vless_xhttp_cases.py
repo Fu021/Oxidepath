@@ -32,7 +32,7 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
     ):
         trust = {"SSL_CERT_FILE": str(authority)}
         for security in ("plain", "tls", "reality"):
-            upstream, proxy = available_ports(2, udp=True)
+            upstream, proxy, upstream_ready = available_ports(3, udp=True)
             listener = {
                 "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
                 "users": [{"uuid": UUID}],
@@ -58,11 +58,14 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
                 listener["allow-insecure"] = True
             server = {
                 "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                "mixed-port": upstream_ready,
             }
             client = {"mixed-port": proxy, "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"]}
             with running_service(
                 reference, json.dumps(server), upstream, environment=SERVER_ENV,
             ):
+                # The reference opens named listeners before its tunnel starts forwarding.
+                wait_for_stream(upstream_ready, ready)
                 for http in ("h2", "http/1.1"):
                     for mode in ("auto", "stream-one", "stream-up", "packet-up"):
                         options = {
@@ -117,7 +120,7 @@ def exercise_download_settings(binary, reference, running_service, check_config,
         stream_origin() as ready, udp_socket(timeout=TIMEOUT) as echo,
         forward_relay(HttpTap) as upload, forward_relay(HttpTap) as download,
     ):
-        upstream, proxy = available_ports(2, udp=True)
+        upstream, proxy, upstream_ready = available_ports(3, udp=True)
         upload.upstream = download.upstream = upstream
         download.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         download.tls_context.load_cert_chain(certificate, key)
@@ -128,7 +131,10 @@ def exercise_download_settings(binary, reference, running_service, check_config,
             "users": [{"uuid": UUID}], "allow-insecure": True,
             "xhttp-config": {"mode": "auto", "path": PATH, "x-padding-bytes": "32"},
         }
-        server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+        server = {
+            "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+            "mixed-port": upstream_ready,
+        }
         node = {
             "name": "Relay", "type": "vless", "server": LOOPBACK,
             "port": upload.server_address[1], "uuid": UUID, "network": "xhttp",
@@ -145,6 +151,7 @@ def exercise_download_settings(binary, reference, running_service, check_config,
         }
         trust = {"SSL_CERT_FILE": str(authority)}
         with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
+            wait_for_stream(upstream_ready, ready)
             for mode in ("auto", "stream-up", "packet-up"):
                 config = client | {"proxies": [node | {"xhttp-opts": options | {"mode": mode}}]}
                 prefix = f"vless-xhttp-download-{mode}"
@@ -234,7 +241,7 @@ def exercise_custom_layout(binary, reference, running_service, check_config, soc
         cover_site() as (_, authority, certificate, key), stream_origin() as origin,
         stream_origin() as ready, udp_socket(timeout=TIMEOUT) as echo,
     ):
-        server_port, proxy_port = available_ports(2, udp=True)
+        server_port, proxy_port, server_ready = available_ports(3, udp=True)
         node = {
             "type": "vless", "server": LOOPBACK, "port": server_port, "uuid": UUID,
             "network": "xhttp", "udp": True, "name": "Relay", "servername": COVER_NAME, "tls": True,
@@ -252,8 +259,12 @@ def exercise_custom_layout(binary, reference, running_service, check_config, soc
                 "users": [{"uuid": UUID}], "certificate": certificate.read_text(),
                 "private-key": key.read_text(), "xhttp-config": options,
             }
-            server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+            server = {
+                "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                "mixed-port": server_ready,
+            }
             with running_service(reference, json.dumps(server), server_port, environment=SERVER_ENV):
+                wait_for_stream(server_ready, ready)
                 for http in ("h2", "http/1.1"):
                     config = client | {"proxies": [node | {"alpn": [http], "xhttp-opts": options}]}
                     prefix = f"vless-xhttp-layout-{label}-{http}"
@@ -345,14 +356,18 @@ def exercise_http1_requests(binary, reference, running_service):
     results = {}
     with stream_origin() as origin, stream_origin() as ready:
         host = "xhttp-wire.test"
-        upstream, proxy = available_ports(2, udp=True)
+        upstream, proxy, upstream_ready = available_ports(3, udp=True)
         listener = {
             "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
             "users": [{"uuid": UUID}], "allow-insecure": True,
             "xhttp-config": {"mode": "auto", "host": host, "path": PATH, "x-padding-bytes": "32"},
         }
-        server = {"listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"]}
+        server = {
+            "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+            "mixed-port": upstream_ready,
+        }
         with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
+            wait_for_stream(upstream_ready, ready)
             for mode in ("stream-one", "stream-up", "packet-up"):
                 for no_grpc in (False, True):
                     with forward_relay(HttpTap) as wire:
