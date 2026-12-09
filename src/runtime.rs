@@ -470,9 +470,7 @@ impl Runtime {
                 .clone_from(&previous.config.controller_doh);
             config.secret.clone_from(&previous.config.secret);
         }
-        let prepared = prepare(&config, &services)
-            .await
-            .map_err(|error| error.to_string())?;
+        let prepared = prepare(&config, &services).map_err(|error| error.to_string())?;
         let previous_resolver = previous.resolver.clone();
         let runtime = Arc::clone(self);
         let updates = Arc::clone(&self.provider_updates);
@@ -511,7 +509,7 @@ impl Runtime {
 
     async fn install(self: &Arc<Self>, config: &Config) -> io::Result<()> {
         let mut services = self.services.lock().await;
-        let prepared = prepare(config, &services).await?;
+        let prepared = prepare(config, &services)?;
         self.replace(&mut services, prepared).await;
         Ok(())
     }
@@ -672,7 +670,7 @@ impl Runtime {
             if services.tunnels.contains_key(key) {
                 continue;
             }
-            let bound = match tunnel::bind(key).await {
+            let bound = match tunnel::bind(key, snapshot.config.inbound_tcp).await {
                 Ok(bound) => bound,
                 Err(error) => {
                     if snapshot.config.log_level() >= LogLevel::Error {
@@ -805,7 +803,7 @@ struct Prepared {
     dns: Option<(SocketAddr, TcpListener, UdpSocket)>,
 }
 
-async fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
+fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
     let listeners = config.inbound_bindings().collect::<Vec<_>>();
     let inbound_keys = listeners.iter().cloned().collect::<HashSet<_>>();
     let dns_address = config.dns.as_ref().and_then(|dns| dns.listen);
@@ -826,13 +824,14 @@ async fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
         let bound = bind_inbound(&key, config.inbound_tcp)?;
         inbounds.push((key, bound));
     }
-    let dns = if let Some(address) = dns_address
+    let dns = if let Some(dns) = &config.dns
+        && let Some(address) = dns.listen
         && services
             .dns
             .as_ref()
             .is_none_or(|(current, _)| *current != address)
     {
-        let (tcp, udp) = dns::bind(address).await?;
+        let (tcp, udp) = dns::bind(address, config.inbound_tcp, dns.listen_routing_mark)?;
         Some((address, tcp, udp))
     } else {
         None
@@ -854,11 +853,7 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
             || (right.ip().is_unspecified() && (right.is_ipv6() || left.is_ipv4())))
 }
 
-pub(crate) fn listener_socket(
-    address: SocketAddr,
-    kind: Type,
-    tcp_options: TcpOptions,
-) -> io::Result<Socket> {
+fn listener_socket(address: SocketAddr, kind: Type, tcp_options: TcpOptions) -> io::Result<Socket> {
     let socket = tcp_options.socket(Domain::for_address(address), kind)?;
     if address.is_ipv6() && address.ip().is_unspecified() {
         socket.set_only_v6(false)?;
@@ -867,6 +862,34 @@ pub(crate) fn listener_socket(
         #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
     }
+    Ok(socket)
+}
+
+pub(crate) fn bind_tcp_listener(
+    address: SocketAddr,
+    mark: u32,
+    tcp_options: TcpOptions,
+) -> io::Result<TcpListener> {
+    let socket = bind_marked_socket(address, Type::STREAM, mark, tcp_options)?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+pub(crate) fn bind_marked_socket(
+    address: SocketAddr,
+    kind: Type,
+    mark: u32,
+    tcp_options: TcpOptions,
+) -> io::Result<Socket> {
+    let socket = listener_socket(address, kind, tcp_options)?;
+    #[cfg(target_os = "linux")]
+    if mark != 0 {
+        socket.set_mark(mark)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mark;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
     Ok(socket)
 }
 

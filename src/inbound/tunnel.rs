@@ -3,18 +3,18 @@ use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use serde::Deserialize;
 use tokio::{
     io::BufReader,
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, UdpSocket, lookup_host},
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::LogLevel,
-    runtime::Runtime,
+    runtime::{Runtime, bind_tcp_listener},
     tunnel::{Target, statistics::Manager},
 };
 
-use super::{Listener, Peer, socks5_udp};
+use super::{Listener, Peer, socks5_udp, tcp_options::TcpOptions};
 
 /// A fixed-target port forward from the top-level `tunnels` list or a
 /// `type: tunnel` listener. Each value covers one network on one address.
@@ -206,15 +206,20 @@ pub(crate) async fn serve_udp(
     .await
 }
 
-pub(crate) async fn bind(tunnel: &Tunnel) -> io::Result<Bound> {
+pub(crate) async fn bind(tunnel: &Tunnel, tcp_options: TcpOptions) -> io::Result<Bound> {
     if tunnel.udp {
         UdpSocket::bind(tunnel.address.as_str())
             .await
             .map(Bound::Udp)
     } else {
-        TcpListener::bind(tunnel.address.as_str())
-            .await
-            .map(Bound::Tcp)
+        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for address in lookup_host(tunnel.address.as_str()).await? {
+            match bind_tcp_listener(address, 0, tcp_options) {
+                Ok(listener) => return Ok(Bound::Tcp(listener)),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
 }
 

@@ -20,7 +20,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config, inbound::tcp_options::TcpOptions, runtime::Runtime, tunnel::statistics::Manager,
+    config::Config,
+    inbound::tcp_options::TcpOptions,
+    runtime::{Runtime, bind_tcp_listener},
+    tunnel::statistics::Manager,
 };
 
 #[derive(Default)]
@@ -164,26 +167,12 @@ pub(super) async fn bind_address(
     };
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for address in addresses {
-        match bind_socket(address, mark, tcp_options) {
+        match bind_tcp_listener(address, mark, tcp_options) {
             Ok(listener) => return Ok(listener),
             Err(error) => last = error,
         }
     }
     Err(last)
-}
-
-fn bind_socket(address: SocketAddr, mark: u32, tcp_options: TcpOptions) -> io::Result<TcpListener> {
-    let socket = crate::runtime::listener_socket(address, socket2::Type::STREAM, tcp_options)?;
-    #[cfg(target_os = "linux")]
-    if mark != 0 {
-        socket.set_mark(mark)?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = mark;
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(1024)?;
-    TcpListener::from_std(socket.into())
 }
 
 async fn serve<L: Listener>(

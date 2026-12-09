@@ -22,6 +22,7 @@ use hickory_proto::{
 use ipnet::IpNet;
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
+use socket2::Type;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
@@ -36,7 +37,9 @@ mod upstream;
 
 use crate::{
     config::{Config, LogLevel},
+    inbound::tcp_options::TcpOptions,
     rules::RuleSources,
+    runtime::{bind_marked_socket, bind_tcp_listener},
 };
 use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
@@ -72,6 +75,7 @@ enum EnhancedMode {
 pub struct RawDnsConfig {
     enable: bool,
     listen: String,
+    listen_routing_mark: i64,
     ipv6: bool,
     use_hosts: bool,
     use_system_hosts: bool,
@@ -100,6 +104,7 @@ impl Default for RawDnsConfig {
         Self {
             enable: false,
             listen: String::new(),
+            listen_routing_mark: 0,
             ipv6: false,
             use_hosts: true,
             use_system_hosts: true,
@@ -140,6 +145,7 @@ impl Default for RawDnsConfig {
 
 pub struct DnsConfig {
     pub listen: Option<SocketAddr>,
+    pub(crate) listen_routing_mark: u32,
     ipv6: bool,
     use_hosts: bool,
     upstreams: Upstreams,
@@ -214,6 +220,7 @@ impl RawDnsConfig {
         };
         Ok(Some(DnsConfig {
             listen,
+            listen_routing_mark: self.listen_routing_mark as u32,
             ipv6: self.ipv6 && ipv6,
             use_hosts: self.use_hosts,
             upstreams,
@@ -1182,9 +1189,14 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> i
     stream.write_all(packet).await
 }
 
-pub async fn bind(address: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
-    let tcp = TcpListener::bind(address).await?;
-    let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+pub(crate) fn bind(
+    address: SocketAddr,
+    tcp_options: TcpOptions,
+    routing_mark: u32,
+) -> io::Result<(TcpListener, UdpSocket)> {
+    let tcp = bind_tcp_listener(address, routing_mark, tcp_options)?;
+    let udp = bind_marked_socket(tcp.local_addr()?, Type::DGRAM, routing_mark, tcp_options)?;
+    let udp = UdpSocket::from_std(udp.into())?;
     Ok((tcp, udp))
 }
 

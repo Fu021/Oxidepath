@@ -105,7 +105,7 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 - `tcp-concurrent: true` 允许并发尝试代理节点的多个 TCP 地址，使用首个已建立的连接。
 - `keep-alive-idle` 和 `keep-alive-interval` 的单位均为秒。在 Linux 上，零使用 15 秒默认值，负值保留系统的对应设置。`disable-keep-alive: true` 关闭 TCP 保活。
-- Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
+- Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理、DNS 和端口转发 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
 
@@ -1041,6 +1041,8 @@ dns:
 ```
 
 将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist`、`whitelist` 或 `rule` 模式的域名过滤。配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。
+
+Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `SO_MARK`。重载时，监听地址相同则保留已有套接字的标记。
 
 在 `dns` 中启用规则模式后，`fake-ip-filter` 按顺序执行，首条命中的 `real-ip` 查询上游，`fake-ip` 分配虚假地址。没有命中时默认分配虚假地址。
 

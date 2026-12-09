@@ -75,6 +75,60 @@ def wait_socket_options(process, port):
     raise AssertionError(f'no listening socket on port {port}')
 
 
+def socket_is_marked(port, network, mark):
+    listeners = subprocess.run(
+        ['ss', '-H', '-l', '-n', f'-{network}', f'fwmark = {mark & 0xffffffff}'],
+        capture_output=True, text=True, check=True,
+    )
+    return any(line.split()[3] == f'{LOOPBACK}:{port}' for line in listeners.stdout.splitlines())
+
+
+def observe_dns_and_tunnels(binary, running_process):
+    mixed, api, dns, tunnel, named, new_dns, new_tunnel, origin = available_ports(8)
+    config = {
+        'mixed-port': mixed, 'external-controller': f'{LOOPBACK}:{api}',
+        'inbound-tfo': True, 'inbound-mptcp': True,
+        'dns': {'enable': True, 'listen': f'{LOOPBACK}:{dns}', 'listen-routing-mark': 357,
+                'nameserver': [f'{LOOPBACK}:{origin}']},
+        'tunnels': [f'tcp/udp,{LOOPBACK}:{tunnel},{LOOPBACK}:{origin}'],
+        'listeners': [{'name': 'named', 'type': 'tunnel', 'listen': LOOPBACK, 'port': named,
+                       'network': ['tcp', 'udp'], 'target': f'{LOOPBACK}:{origin}'}],
+    }
+    with running_process(binary, json.dumps(config), mixed) as (_, process):
+        wait_for_controller(api)
+        results = {
+            'dns': wait_socket_options(process, dns),
+            'dns-tcp-mark': socket_is_marked(dns, 't', 357),
+            'dns-udp-mark': socket_is_marked(dns, 'u', 357),
+            'global-tunnel': wait_socket_options(process, tunnel),
+            'named-tunnel': wait_socket_options(process, named),
+            'global-tunnel-unmarked': socket_is_marked(tunnel, 't', 0),
+        }
+        config['dns']['listen-routing-mark'] = -1
+        config['inbound-tfo'] = False
+        config['inbound-mptcp'] = False
+        results['dns-tunnel-reload'] = request(api, '/configs?force=true', 'PUT', value={
+            'payload': json.dumps(config),
+        })['status']
+        results['same-dns-tcp'] = wait_socket_options(process, dns)
+        results['same-dns-tcp-mark'] = socket_is_marked(dns, 't', 357)
+        results['same-dns-udp-mark'] = socket_is_marked(dns, 'u', 357)
+        results['same-tunnel'] = wait_socket_options(process, tunnel)
+        config['dns']['listen'] = f'{LOOPBACK}:{new_dns}'
+        config['tunnels'] = [f'tcp/udp,{LOOPBACK}:{new_tunnel},{LOOPBACK}:{origin}']
+        results['dns-tunnel-new-address'] = request(api, '/configs?force=true', 'PUT', value={
+            'payload': json.dumps(config),
+        })['status']
+        results['new-dns-tcp'] = wait_socket_options(process, new_dns)
+        results['new-dns-tcp-mark'] = socket_is_marked(new_dns, 't', -1)
+        results['new-dns-udp-mark'] = socket_is_marked(new_dns, 'u', -1)
+        results['new-dns-removed-tcp'] = socket_options(process, dns) is None
+        results['new-dns-removed-udp'] = not socket_is_marked(dns, 'u', 357)
+        results['new-tunnel-tcp'] = wait_socket_options(process, new_tunnel)
+        results['new-tunnel-removed-tcp'] = socket_options(process, tunnel) is None
+    return results
+
+
 def observe(binary, running_process):
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     Path('/proc/sys/net/core/somaxconn').write_text('73')
@@ -118,6 +172,7 @@ def observe(binary, running_process):
                 process.send_signal(signal.SIGHUP)
                 wait_for(lambda: request(api, '/configs').get('body', {}).get('mode'), 'global')
                 results['sighup-controller'] = wait_for(lambda: socket_options(process, api), [IPPROTO_MPTCP, 73])
+    results.update(observe_dns_and_tunnels(binary, running_process))
     multipath.write_text('0')
     mixed, api = available_ports(2)
     config = {
