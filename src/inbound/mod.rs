@@ -43,6 +43,7 @@ mod tuic;
 pub(crate) mod tun;
 pub(crate) mod tunnel;
 mod uot;
+mod v2ray_mux;
 mod vless;
 mod vless_udp;
 mod vmess;

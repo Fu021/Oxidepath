@@ -1,0 +1,152 @@
+from contextlib import contextmanager
+import ipaddress
+import json
+import socket
+import ssl
+import struct
+from socketserver import BaseRequestHandler
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID as UUIDValue
+
+from controller_cases import LOOPBACK, TIMEOUT
+from reload_cases import available_ports
+from shadowsocks_cases import stream_origin
+from tls_fixtures import certificate_authority, issue_certificate
+from udp_cases import udp_socket
+from vless_cases import UUID
+from vless_udp_inbound_cases import frame
+
+
+NAME = 'mux-inbound.test'
+MUX_REQUEST = b'\x00' + UUIDValue(UUID).bytes + b'\x00\x03'
+
+
+class ClosingOrigin(BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b'one response then close')
+        self.request.shutdown(socket.SHUT_WR)
+
+
+def address(host, port):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        data = host.encode()
+        return struct.pack('!HBB', port, 2, len(data)) + data
+    return struct.pack('!HB', port, 1 if ip.version == 4 else 3) + ip.packed
+
+
+def mux(session, status, *, target=None, network=1, payload=None, error=False):
+    flags = (payload is not None) | (2 if error else 0)
+    fields = struct.pack('!HBB', session, status, flags)
+    if target is not None:
+        fields += bytes([network]) + address(*target)
+    return frame(fields) + (b'' if payload is None else frame(payload))
+
+
+def read_mux(stream):
+    header_size = stream.read(2)
+    if not header_size:
+        return None
+    header = stream.read(int.from_bytes(header_size))
+    session, status, flags = struct.unpack('!HBB', header[:4])
+    data = stream.read(int.from_bytes(stream.read(2))) if flags & 1 else b''
+    return session, status, flags, header[4:], data
+
+
+@contextmanager
+def mux_client(port, tls=None):
+    with socket.create_connection((LOOPBACK, port), TIMEOUT) as raw:
+        stream = tls.wrap_socket(raw, server_hostname=NAME) if tls is not None else raw
+        with stream, stream.makefile('rb') as reader:
+            stream.sendall(MUX_REQUEST)
+            yield stream, reader
+
+
+def exercise_vless_mux_inbound(binary, running_service):
+    results = {}
+    with (
+        TemporaryDirectory() as temporary, stream_origin() as first,
+        stream_origin() as second, stream_origin(handler=ClosingOrigin) as closing,
+        udp_socket(timeout=TIMEOUT) as first_udp,
+        udp_socket('::1', timeout=TIMEOUT) as second_udp,
+    ):
+        directory = Path(temporary)
+        ca = certificate_authority(directory)
+        cert, key = issue_certificate(
+            directory, ca, 'vless-mux-inbound',
+            f'subjectAltName=DNS:{NAME}\nextendedKeyUsage=serverAuth\n',
+        )
+        port, = available_ports(1)
+        listener = {
+            'type': 'vless', 'name': 'Mux', 'listen': LOOPBACK, 'port': port,
+            'users': [{'uuid': UUID, 'username': 'mux user'}],
+            'allow-insecure': True,
+        }
+        for label, security in (
+            ('clear', {}), ('tls', {'certificate': cert.read_text(), 'private-key': key.read_text()}),
+        ):
+            tls = ssl.create_default_context(cafile=str(ca[0])) if label == 'tls' else None
+            config = {
+                'listeners': [listener | security],
+                'rules': ['IN-NAME,Mux,DIRECT', 'MATCH,REJECT'],
+                'hosts': {'second-mux.invalid': LOOPBACK},
+            }
+            prefix = f'vless-inbound-mux-{label}'
+            with running_service(binary, json.dumps(config), port), mux_client(port, tls) as (client, stream):
+                client.sendall(
+                    mux(113, 1, target=(LOOPBACK, first))
+                    + mux(127, 1, target=('second-mux.invalid', second))
+                )
+                for session, payload in ((113, b'first TCP'), (127, b'second TCP')):
+                    client.sendall(mux(session, 2, payload=payload))
+                    if session == 113:
+                        results[f'{prefix}-reply-prefix'] = stream.read(2).hex()
+                    identifier, status, flags, target, data = read_mux(stream)
+                    assert identifier == session, (identifier, session)
+                    results[f'{prefix}-tcp-{session}'] = [status, flags, target.hex(), data.hex()]
+                client.sendall(mux(281, 1, target=first_udp.getsockname(), network=2, payload=b'UDP first'))
+                data, peer = first_udp.recvfrom(65535)
+                first_udp.sendto(b'echo-' + data, peer)
+                identifier, status, flags, source, data = read_mux(stream)
+                results[f'{prefix}-udp-start'] = [
+                    identifier, status, flags, source == b'\x02' + address(*first_udp.getsockname()), data.hex(),
+                ]
+                client.sendall(mux(281, 2, payload=b'no address'))
+                data, repeated_peer = first_udp.recvfrom(65535)
+                first_udp.sendto(b'echo-' + data, repeated_peer)
+                result = read_mux(stream)
+                results[f'{prefix}-udp-inherited'] = [
+                    repeated_peer == peer, result[0], result[4].hex(),
+                ]
+                client.sendall(mux(281, 2, target=second_udp.getsockname()[:2], network=2, payload=b'UDP other address'))
+                data, other_peer = second_udp.recvfrom(65535)
+                second_udp.sendto(b'echo-' + data, other_peer)
+                result = read_mux(stream)
+                results[f'{prefix}-udp-ipv6'] = [
+                    result[0], result[3] == b'\x02' + address(*second_udp.getsockname()[:2]), result[4].hex(),
+                ]
+                client.sendall(mux(282, 1, target=first_udp.getsockname(), network=2, payload=b'separate UDP'))
+                data, second_peer = first_udp.recvfrom(65535)
+                first_udp.sendto(b'echo-' + data, second_peer)
+                result = read_mux(stream)
+                results[f'{prefix}-udp-independent'] = [
+                    result[0], second_peer != peer, result[4].hex(),
+                ]
+                client.sendall(mux(57487, 2, payload=b'unknown stream') + mux(0, 4))
+                result = read_mux(stream)
+                results[f'{prefix}-unknown-stream'] = list(result[:3])
+                client.sendall(mux(113, 3) + mux(127, 2, payload=b'still active'))
+                result = read_mux(stream)
+                results[f'{prefix}-tcp-sibling-survives'] = [result[0], result[4].hex()]
+                client.sendall(mux(365, 1, target=(LOOPBACK, closing)))
+                result = read_mux(stream)
+                results[f'{prefix}-remote-data'] = [result[0], result[4].hex()]
+                client.settimeout(1)
+                try:
+                    result = read_mux(stream)
+                except TimeoutError:
+                    result = None
+                results[f'{prefix}-remote-end'] = None if result is None else list(result[:3])
+    return results

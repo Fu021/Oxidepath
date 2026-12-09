@@ -273,7 +273,7 @@ rules:
 
 设置 `grpc-service-name: GunService` 可监听 VLESS gRPC。服务名对应 `/GunService/Tun`，也可填写以 `/` 开头的完整路径。gRPC 和 WebSocket 可共用一个监听端口。监听器配置证书时，gRPC 通过 TLS 协商 HTTP/2。明文测试需设置 `allow-insecure: true`。
 
-VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux 仍待实现。
+VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。原生 Mux 可在同一条 VLESS 连接中转发多条 TCP 和 UDP 子流，并支持 XUDP。
 
 VLESS 监听器可配置 `xhttp-config`，用 `mode: stream-one`、`path: /vless/` 和 `host` 接收 XHTTP 单流。客户端在 `xhttp-opts` 中填写对应的模式、路径和 Host。监听器支持明文和 TLS 下的 HTTP/1.1 与 HTTP/2，明文配置需启用 `allow-insecure`。
 

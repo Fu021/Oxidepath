@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer, tls, vless_udp,
+    HANDSHAKE_TIMEOUT, Peer, tls, v2ray_mux, vless_udp,
     websocket::{self, Replay},
 };
 
@@ -225,7 +225,7 @@ impl Server {
             vision::RecordStream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
         >,
         peer: &Peer,
-        snapshot: &Snapshot,
+        snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, &self.users)).await??;
@@ -292,7 +292,7 @@ async fn serve_request(
     early_data: Bytes,
     users: &HashMap<[u8; 16], User>,
     peer: &Peer,
-    snapshot: &Snapshot,
+    snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
     let mut stream = BufReader::new(Response {
@@ -359,7 +359,7 @@ async fn read_request<'a>(
                 vless_udp::Request::Fixed(target)
             })
         }
-        3 => Request::Udp(vless_udp::Request::Xudp),
+        3 => Request::Mux,
         _ => return Err(invalid("unsupported VLESS command")),
     };
     Ok(Header {
@@ -374,7 +374,7 @@ async fn relay_request(
     client: BufReader<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
     request: Request,
     peer: &Peer,
-    snapshot: &Snapshot,
+    snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
     user: &str,
 ) -> io::Result<()> {
@@ -383,6 +383,9 @@ async fn relay_request(
         Request::Udp(request) => {
             return vless_udp::relay(client, request, peer, snapshot, manager, ("Vless", user))
                 .await;
+        }
+        Request::Mux => {
+            return v2ray_mux::relay(client, peer, snapshot, manager, ("Vless", user)).await;
         }
     };
     peer.relay_framed(client, target, snapshot, manager, ("Vless", user))
@@ -458,6 +461,7 @@ fn read_bytes<'a>(input: &mut &'a [u8], length: usize) -> io::Result<&'a [u8]> {
 enum Request {
     Tcp(Target),
     Udp(vless_udp::Request),
+    Mux,
 }
 
 struct Response<Stream> {
