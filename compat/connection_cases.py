@@ -147,6 +147,25 @@ def structured_log(event, target):
     }
 
 
+@contextmanager
+def emit_logs_until_observed(emit):
+    # HTTP upgrade can finish before mihomo registers the log subscription.
+    observed = threading.Event()
+
+    def trigger():
+        while not observed.is_set():
+            emit()
+            observed.wait(0.05)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        emitting = worker.submit(trigger)
+        try:
+            yield
+        finally:
+            observed.set()
+            emitting.result()
+
+
 def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe, socks_address):
     with (
         echo_origin() as origin, socket.socket() as unavailable,
@@ -167,9 +186,8 @@ def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe
                 results["controller-logs-websocket-bad-token"] = status
             with websocket(port, "/logs?level=&format=unknown", token=SECRET) as (status, stream):
                 assert status == 101, status
-                request(port, "/version")
-                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
-                event = read_frame(stream)
+                with emit_logs_until_observed(lambda: probe(proxy, LOOPBACK, target, "1.1", "DIRECT")):
+                    event = read_frame(stream)
                 results["controller-logs-websocket"] = {
                     "status": status, **event, "payload": log_message(event["payload"], target),
                 }
@@ -177,39 +195,38 @@ def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe
                 address = socks_address(LOOPBACK, udp_target)
                 round_trip(udp_client, proxy, udp_origin, address, address)
                 event = read_frame(stream)
+                while (
+                    event["payload"].startswith("[TCP] ") and f"{LOOPBACK}:{target}" in event["payload"]
+                ):
+                    event = read_frame(stream)
                 results["controller-logs-udp"] = {
                     **event, "payload": log_message(event["payload"], udp_target),
                 }
             with websocket(port, "/logs?format=structured", headers=AUTH) as (status, stream):
                 assert status == 101, status
-                request(port, "/version")
-                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                with emit_logs_until_observed(lambda: probe(proxy, LOOPBACK, target, "1.1", "DIRECT")):
+                    event = read_frame(stream)
                 results["controller-logs-websocket-structured"] = {
-                    "status": status, **structured_log(read_frame(stream), target),
+                    "status": status, **structured_log(event, target),
                 }
 
-            sent = threading.Event()
-
-            def read_warning():
-                connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
-                try:
-                    connection.request("GET", "/logs?level=warning&format=structured", headers=AUTH)
-                    sent.set()
-                    response = connection.getresponse()
-                    return {
-                        "status": response.status,
-                        "content-type": response.getheader("Content-Type"),
-                        **structured_log(json.loads(response.readline()), refused),
-                    }
-                finally:
-                    connection.close()
-
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                warning = worker.submit(read_warning)
-                assert sent.wait(TIMEOUT)
-                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+            def rejected_destination():
                 assert not probe(proxy, LOOPBACK, refused, "1.1", "REJECT")["payload"]
-                results["controller-logs-http-warning"] = warning.result(timeout=TIMEOUT)
+
+            connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
+            try:
+                connection.request("GET", "/logs?level=warning&format=structured", headers=AUTH)
+                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                with emit_logs_until_observed(rejected_destination):
+                    response = connection.getresponse()
+                    event = json.loads(response.readline())
+                results["controller-logs-http-warning"] = {
+                    "status": response.status,
+                    "content-type": response.getheader("Content-Type"),
+                    **structured_log(event, refused),
+                }
+            finally:
+                connection.close()
     return results
 
 
