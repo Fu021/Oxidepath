@@ -1,8 +1,5 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 import json
-import select
-import socket
-from threading import Event, Thread
 import time
 
 from controller_cases import LOOPBACK, TIMEOUT
@@ -11,46 +8,11 @@ from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from udp_cases import udp_socket
 from wireguard_cases import (
     IPV4, IPV6, PRIVATE, PUBLIC, RESERVED, SECOND_PRIVATE, SECOND_PUBLIC, b64,
-    echo_udp, wireguard_echo,
+    capture_datagrams, echo_udp, wireguard_echo,
 )
 
 
 PEER_RESERVED = bytes((7, 23, 131))
-
-
-@contextmanager
-def capture(endpoint, host):
-    family = socket.AF_INET6 if host == '::1' else socket.AF_INET
-    with (
-        socket.socket(family, socket.SOCK_DGRAM) as inbound,
-        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as outbound,
-    ):
-        inbound.bind((host, 0))
-        outbound.connect((LOOPBACK, endpoint))
-        trace = []
-        exit_signal = Event()
-
-        def loop():
-            peer = None
-            while not exit_signal.is_set():
-                incoming, _, _ = select.select([inbound, outbound], [], [], 0.05)
-                for sock in incoming:
-                    if sock is inbound:
-                        packet, peer = inbound.recvfrom(65535)
-                        trace.append(('send', packet[:4].hex(), len(packet)))
-                        outbound.send(packet)
-                    elif peer is not None:
-                        packet = outbound.recv(65535)
-                        trace.append(('recv', packet[:4].hex(), len(packet)))
-                        inbound.sendto(packet, peer)
-
-        worker = Thread(target=loop, daemon=True)
-        worker.start()
-        try:
-            yield inbound.getsockname()[1], trace
-        finally:
-            exit_signal.set()
-            worker.join()
 
 
 def exercise_wireguard_peer_reserved(binary, reference, fixture, running_service, check_config, socks_address):
@@ -100,7 +62,7 @@ def exercise_wireguard_peer_reserved(binary, reference, fixture, running_service
                     node['dialer-proxy'] = 'Socks'
                     proxies.append({'name': 'Socks', 'type': 'socks5', 'server': LOOPBACK, 'port': dialer, 'udp': True})
                 address = '::1' if mode == 'native-ipv6' else LOOPBACK
-                with relay_server, capture(second, address) as (relay, trace):
+                with relay_server, capture_datagrams(second, address) as (relay, trace):
                     peers[-1].update(server=address, port=relay)
                     with (
                         running_service(binary, json.dumps(config | {'proxies': proxies}), proxy),
@@ -122,9 +84,9 @@ def exercise_wireguard_peer_reserved(binary, reference, fixture, running_service
                             results[f'{label}-udp-{ip}'] = echo_udp(
                                 client, proxy, socks_address(target, port), b'per-peer reserved',
                             )
-                    for message, kind in (('initiation', '01'), ('transport', '04')):
+                    for message, kind in (('initiation', 1), ('transport', 4)):
                         results[f'{prefix}-{mode}-{message}-bytes'] = sorted({
-                            header[2:] for direction, header, _ in trace
-                            if direction == 'send' and header.startswith(kind)
+                            packet[1:4].hex() for direction, packet in trace
+                            if direction == 'out' and len(packet) >= 4 and packet[0] == kind
                         })
     return results

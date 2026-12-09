@@ -1,3 +1,4 @@
+mod amnezia;
 mod device;
 mod dns;
 
@@ -77,6 +78,7 @@ pub(super) struct WireGuardOptions {
     dialer_proxy: String,
     #[serde(default)]
     ip_stack: StackOptions,
+    amnezia_wg_option: Option<amnezia::Options>,
     #[serde(default)]
     peers: Vec<PeerOptions>,
     #[serde(default)]
@@ -125,6 +127,7 @@ pub(crate) struct WireGuard {
     private_key: Vec<u8>,
     peers: Vec<Peer>,
     default_reserved: [u8; 3],
+    amnezia: Option<amnezia::Options>,
     mtu: i64,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
@@ -165,6 +168,9 @@ impl WireGuard {
             return Err(invalid("invalid WireGuard congestion controller"));
         }
         let default_reserved = reserved(&options.endpoint.reserved)?;
+        if let Some(amnezia) = &options.amnezia_wg_option {
+            amnezia.validate_config()?;
+        }
         let private_key = decode_key(&options.private_key)?;
         if options.peers.is_empty() {
             options.endpoint.allowed_ips = local_addresses
@@ -211,6 +217,7 @@ impl WireGuard {
             peers,
             private_key,
             default_reserved: default_reserved.unwrap_or_default(),
+            amnezia: options.amnezia_wg_option,
             mtu: options.mtu,
             persistent_keepalive: options.persistent_keepalive,
             refresh_server_ip_interval: options.refresh_server_ip_interval,
@@ -377,6 +384,15 @@ impl WireGuard {
             return Err(invalid("invalid WireGuard IPv6 MTU"));
         }
         let keepalive = u16::try_from(self.persistent_keepalive).map_err(invalid)?;
+        let amnezia = self
+            .amnezia
+            .as_ref()
+            .map(amnezia::Options::profile)
+            .transpose()?
+            .map(Arc::new);
+        let local_public = amnezia
+            .as_ref()
+            .map(|_| PublicKey::from(&StaticSecret::from(private_key)).to_bytes());
         let mut transports = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
@@ -392,6 +408,12 @@ impl WireGuard {
             let endpoint = peer.resolve(config, resolver).await?;
             let transport =
                 DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
+            let codec = amnezia
+                .as_ref()
+                .zip(local_public.as_ref())
+                .map(|(profile, local)| {
+                    amnezia::Codec::new(Arc::clone(profile), local, public_key.as_bytes())
+                });
             let tunnel = Tunn::new(
                 StaticSecret::from(private_key),
                 public_key,
@@ -400,7 +422,7 @@ impl WireGuard {
                 index as u32,
                 None,
             );
-            transports.push((endpoint, transport, tunnel, peer.reserved));
+            transports.push((endpoint, transport, tunnel, peer.reserved, codec));
         }
         routes.sort_by_key(|(prefix, _)| prefix.prefix_len());
         let routes = Arc::new(Routes(routes));
@@ -420,7 +442,9 @@ impl WireGuard {
         let mut senders = Vec::with_capacity(self.peers.len());
         let mut peers = Vec::with_capacity(self.peers.len());
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
-        for (index, (endpoint, transport, tunnel, reserved)) in transports.into_iter().enumerate() {
+        for (index, (endpoint, transport, tunnel, reserved, amnezia)) in
+            transports.into_iter().enumerate()
+        {
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             senders.push(sender);
             let (updates, changes) = mpsc::channel(1);
@@ -432,6 +456,7 @@ impl WireGuard {
                 configured_reserved: reserved,
                 active_reserved: reserved,
                 learned_ipv4_reserved,
+                amnezia,
                 index,
                 endpoint: bound,
                 incoming: incoming.clone(),
@@ -443,6 +468,7 @@ impl WireGuard {
             outgoing,
             senders,
             Arc::clone(&routes),
+            amnezia.is_some().then_some(mtu),
         )));
         Ok(Session {
             stacks,
@@ -580,15 +606,19 @@ async fn forward(
     mut outputs: Families<mpsc::Receiver<Vec<u8>>>,
     peers: Vec<mpsc::Sender<Vec<u8>>>,
     routes: Arc<Routes>,
+    padding_mtu: Option<usize>,
 ) -> io::Result<()> {
     while outputs.ipv4.is_some() || outputs.ipv6.is_some() {
         let packet = tokio::select! {
             packet = next_packet(&mut outputs.ipv4) => packet,
             packet = next_packet(&mut outputs.ipv6) => packet,
         };
-        if let Some(packet) = packet
+        if let Some(mut packet) = packet
             && let Some(index) = Tunn::dst_address(&packet).and_then(|ip| routes.peer(ip))
         {
+            if let Some(mtu) = padding_mtu {
+                amnezia::pad_transport(&mut packet, mtu);
+            }
             let _ = peers[index].try_send(packet);
         }
     }
@@ -612,6 +642,7 @@ struct PeerSession {
     configured_reserved: [u8; 3],
     active_reserved: [u8; 3],
     learned_ipv4_reserved: Option<[u8; 3]>,
+    amnezia: Option<amnezia::Codec>,
     index: usize,
     endpoint: watch::Sender<SocketAddr>,
     incoming: Families<mpsc::Sender<Vec<u8>>>,
@@ -649,15 +680,22 @@ impl PeerSession {
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                         Err(error) => return Err(error),
                     };
-                    receive_buffer[1..4].fill(0);
+                    let packet = if let Some(codec) = &self.amnezia {
+                        let Some(packet) = codec.receive(&mut receive_buffer[..size]) else { continue; };
+                        packet
+                    } else {
+                        receive_buffer[1..4].fill(0);
+                        &receive_buffer[..size]
+                    };
                     let source = self.endpoint.borrow().ip();
-                    let result = self.tunnel.decapsulate(Some(source), &receive_buffer[..size], &mut send_buffer);
+                    let result = self.tunnel.decapsulate(Some(source), packet, &mut send_buffer);
                     // The reference's unconnected UDP bind learns mapped IPv4 addresses.
                     // Its per-endpoint override is keyed by the originally configured address.
                     if let Some(reserved) = self.learned_ipv4_reserved
+                        && self.amnezia.is_none()
                         && source.is_ipv4()
                         && matches!(self.transport, DatagramTransport::Direct(_))
-                        && authenticated(receive_buffer[0], &result)
+                        && authenticated(packet[0], &result)
                     {
                         self.active_reserved = reserved;
                     }
@@ -683,8 +721,13 @@ impl PeerSession {
         match result {
             TunnResult::Done | TunnResult::Err(_) => {}
             TunnResult::WriteToNetwork(packet) => {
-                packet[1..4].copy_from_slice(&self.active_reserved);
-                if let Err(error) = self.transport.send(packet).await
+                let result = if let Some(codec) = &mut self.amnezia {
+                    codec.send(&mut self.transport, packet).await
+                } else {
+                    packet[1..4].copy_from_slice(&self.active_reserved);
+                    self.transport.send(packet).await
+                };
+                if let Err(error) = result
                     && error.kind() != io::ErrorKind::ConnectionRefused
                 {
                     return Err(error);

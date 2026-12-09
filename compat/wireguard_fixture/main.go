@@ -23,7 +23,7 @@ const proxyPublicKey = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98e
 type loopbackBind struct {
 	mu       sync.RWMutex
 	socket   *net.UDPConn
-	reserved [3]byte
+	reserved *[3]byte
 }
 
 type endpoint struct{ address netip.AddrPort }
@@ -39,31 +39,49 @@ func (ep *endpoint) DstToBytes() []byte {
 }
 
 func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.socket != nil {
-		return nil, 0, conn.ErrBindAlreadyOpen
-	}
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	socket, err := b.open(port)
 	if err != nil {
 		return nil, 0, err
 	}
-	b.socket = socket
 	read := func(packets [][]byte, lengths []int, peers []conn.Endpoint) (int, error) {
-		for {
-			read, remote, err := socket.ReadFromUDPAddrPort(packets[0])
-			if err != nil {
-				return 0, err
-			}
-			if read < 4 || !bytes.Equal(packets[0][1:4], b.reserved[:]) {
-				continue
-			}
-			clear(packets[0][1:4])
-			lengths[0], peers[0] = read, &endpoint{remote}
-			return 1, nil
+		length, peer, err := b.receive(socket, packets[0])
+		if err != nil {
+			return 0, err
 		}
+		lengths[0], peers[0] = length, peer
+		return 1, nil
 	}
 	return []conn.ReceiveFunc{read}, uint16(socket.LocalAddr().(*net.UDPAddr).Port), nil
+}
+
+func (b *loopbackBind) open(port uint16) (*net.UDPConn, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.socket != nil {
+		return nil, conn.ErrBindAlreadyOpen
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		return nil, err
+	}
+	b.socket = socket
+	return socket, nil
+}
+
+func (b *loopbackBind) receive(socket *net.UDPConn, packet []byte) (int, *endpoint, error) {
+	for {
+		read, remote, err := socket.ReadFromUDPAddrPort(packet)
+		if err != nil {
+			return 0, nil, err
+		}
+		if b.reserved != nil {
+			if read < 4 || !bytes.Equal(packet[1:4], b.reserved[:]) {
+				continue
+			}
+			clear(packet[1:4])
+		}
+		return read, &endpoint{remote}, nil
+	}
 }
 
 func (b *loopbackBind) Close() error {
@@ -93,7 +111,9 @@ func (b *loopbackBind) Send(buffers [][]byte, target conn.Endpoint) error {
 		return net.ErrClosed
 	}
 	for _, buffer := range buffers {
-		copy(buffer[1:4], b.reserved[:])
+		if b.reserved != nil {
+			copy(buffer[1:4], b.reserved[:])
+		}
 		if _, err := socket.WriteToUDPAddrPort(buffer, target.(*endpoint).address); err != nil {
 			return err
 		}
@@ -104,6 +124,10 @@ func (b *loopbackBind) Send(buffers [][]byte, target conn.Endpoint) error {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "vmess-mux" {
 		runVMessMuxFixture(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "amnezia" {
+		runAmneziaFixture(os.Args[2:])
 		return
 	}
 	if len(os.Args) != 5 && len(os.Args) != 7 {
@@ -122,7 +146,7 @@ func main() {
 	if err != nil || len(reserved) != 3 {
 		log.Fatal("invalid WireGuard reserved bytes")
 	}
-	bind := &loopbackBind{reserved: [3]byte(reserved)}
+	bind := &loopbackBind{reserved: (*[3]byte)(reserved)}
 	dev := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "wireguard fixture: "))
 	defer dev.Close()
 	config := "private_key=" + os.Args[2] +

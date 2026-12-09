@@ -3,8 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import select
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -39,11 +42,17 @@ def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=
     echo, = available_ports(1)
     while echo in (DNS_PORT, DOT_PORT, DOH_PORT, DOQ_PORT, DOH3_PORT):
         echo, = available_ports(1)
+    with wireguard_process([fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls]) as port:
+        yield port, echo
+
+
+@contextmanager
+def wireguard_process(command):
     with TemporaryDirectory() as temp:
         log = Path(temp) / "wireguard.log"
         with log.open("w") as output:
             process = subprocess.Popen(
-                [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls],
+                command,
                 stdout=output, stderr=output, stdin=subprocess.DEVNULL,
             )
             try:
@@ -56,7 +65,7 @@ def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=
                     if process.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError("WireGuard loopback listener did not start")
                     time.sleep(0.02)
-                yield int(endpoint.split()[1]), echo
+                yield int(endpoint.split()[1])
             except Exception as error:
                 error.add_note(log.read_text())
                 raise
@@ -68,6 +77,41 @@ def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+
+@contextmanager
+def capture_datagrams(endpoint, host=LOOPBACK):
+    family = socket.AF_INET6 if host == '::1' else socket.AF_INET
+    with (
+        socket.socket(family, socket.SOCK_DGRAM) as inbound,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as outbound,
+    ):
+        inbound.bind((host, 0))
+        outbound.connect((LOOPBACK, endpoint))
+        trace = []
+        stopped = Event()
+
+        def relay_packets():
+            peer = None
+            while not stopped.is_set():
+                sockets, _, _ = select.select([inbound, outbound], [], [], 0.05)
+                for sock in sockets:
+                    if sock is inbound:
+                        packet, peer = inbound.recvfrom(65535)
+                        trace.append(('out', packet))
+                        outbound.send(packet)
+                    elif peer is not None:
+                        packet = outbound.recv(65535)
+                        trace.append(('in', packet))
+                        inbound.sendto(packet, peer)
+
+        worker = Thread(target=relay_packets, daemon=True)
+        worker.start()
+        try:
+            yield inbound.getsockname()[1], trace
+        finally:
+            stopped.set()
+            worker.join()
 
 
 def wait_for_wireguard(proxy, port):

@@ -3,10 +3,12 @@ module oxidepath.test/wireguard-fixture
 go 1.23.1
 
 require (
+	github.com/metacubex/amneziawg-go v0.0.0-20260908071407-0c1c6f40ecd7
 	github.com/metacubex/http v0.1.7
 	github.com/metacubex/sing v0.5.9
 	github.com/metacubex/sing-vmess v0.2.5
 	github.com/metacubex/tls v0.1.7
+	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
 	golang.org/x/net v0.39.0
 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
 )

@@ -576,6 +576,14 @@ proxies:
 
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。解析失败时保留旧对端。
 
+使用旧版 AmneziaWG 对端时，在 WireGuard 节点下添加 `amnezia-wg-option`。以下配置字段应与对端一致。
+
+- `h1` 至 `h4` 分别用于握手请求、握手响应、Cookie 和数据。可填十进制整数或表示闭区间的字符串，例如 `"41000000-41000016"`。各区间不能重叠。
+- `s1` 至 `s4` 分别设置四种报文的前置填充字节数。
+- `jc` 设置握手请求前发送的杂包数，`jmin` 和 `jmax` 设置每个杂包的最小和最大字节数。
+
+当前回环已验证旧版 AmneziaWG 双栈 TCP 与 UDP 转发。Cookie 交换、特殊杂包和 v3 仍待兼容。
+
 ## 配置 Hysteria2 入站
 
 ```yaml
