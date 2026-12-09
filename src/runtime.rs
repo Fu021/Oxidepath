@@ -56,7 +56,7 @@ pub async fn run(
     #[cfg(not(unix))]
     let shutdown = std::future::pending::<()>();
     tokio::pin!(shutdown);
-    let tcp_controller = Servers::bind_tcp(&config).await?;
+    let tcp_controller = Servers::bind_tcp(&config).await;
     let manager = Arc::new(Manager::default());
     let (runtime, mut failures) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
@@ -434,6 +434,7 @@ impl Runtime {
         }
         if !replace_controller {
             config.controller = previous.config.controller;
+            config.controller_routing_mark = previous.config.controller_routing_mark;
             config
                 .controller_tls
                 .clone_from(&previous.config.controller_tls);

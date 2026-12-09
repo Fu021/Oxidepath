@@ -105,6 +105,7 @@ struct RawConfig {
     external_controller: String,
     external_controller_tls: String,
     external_controller_unix: Option<PathBuf>,
+    external_controller_routing_mark: i64,
     external_controller_cors: CorsSettings,
     external_doh_server: String,
     external_ui: Option<PathBuf>,
@@ -181,6 +182,7 @@ pub struct Config {
     pub controller: Option<SocketAddr>,
     pub(crate) controller_tls: Option<crate::controller::tls::Endpoint>,
     pub(crate) controller_unix: Option<PathBuf>,
+    pub(crate) controller_routing_mark: u32,
     pub(crate) controller_cors: CorsSettings,
     pub(crate) controller_doh: String,
     pub(crate) controller_ui: Option<PathBuf>,
@@ -229,6 +231,7 @@ pub(crate) struct ControllerOverrides {
     pub tls_address: Option<String>,
     pub unix_path: Option<PathBuf>,
     pub ui_path: Option<PathBuf>,
+    pub routing_mark: Option<i64>,
     pub secret: Option<String>,
 }
 
@@ -253,6 +256,9 @@ impl Config {
             }
             if let Some(secret) = &overrides.secret {
                 raw.secret.clone_from(secret);
+            }
+            if let Some(mark) = overrides.routing_mark {
+                raw.external_controller_routing_mark = mark;
             }
         }
         let mut config = Self::from_raw(raw, directory, geodata)?;
@@ -399,6 +405,7 @@ impl Config {
                 .external_controller_unix
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(|path| directory.join(path)),
+            controller_routing_mark: raw.external_controller_routing_mark as u32,
             controller_cors: raw.external_controller_cors,
             controller_doh: raw.external_doh_server,
             controller_ui,

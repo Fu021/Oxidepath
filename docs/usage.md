@@ -50,6 +50,8 @@ Linux 还可通过 `external-controller-unix` 启用 Unix 套接字。相对路�
 
 双向 TLS 可配置 `tls.client-auth-type` 和 `tls.client-auth-cert`。只填客户端 CA 时，服务端会要求并验证客户端证书。显式模式支持 `require-and-verify`、`verify-if-given`、`request` 和 `require-any`，含义与命名监听器相同。
 
+Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 TCP 套接字设置 `SO_MARK`。`-ext-ctl-routing-mark` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK` 可以覆写，显式传入 `0` 时使用 YAML 值。标记随 `SIGHUP` 重新绑定生效。
+
 开启内置 DNS 后，可设置 `external-doh-server: /dns-query`，在控制器地址提供 DoH。客户端可发起带无填充 Base64URL `dns` 参数的 GET，或带 `Content-Type: application/dns-message` 的 POST。DoH 路径独立于 REST 的 `secret` 认证，使用同一内置 DNS 和缓存。用 `SIGHUP` 重新绑定控制器时可切换路径。
 
 设置 `external-ui: panel` 后，控制器从配置目录的 `panel/` 提供静态面板。浏览器访问 `/ui/`，静态资源由该目录提供。可用 `-ext-ui` 或 `CLASH_OVERRIDE_EXTERNAL_UI_DIR` 覆写目录，用 `SIGHUP` 切换到更新后的路径。

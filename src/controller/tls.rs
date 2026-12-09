@@ -43,15 +43,15 @@ pub(super) struct Bound {
 }
 
 impl Endpoint {
-    pub(super) async fn bind(&self) -> io::Result<Bound> {
+    pub(super) async fn bind(&self, mark: u32) -> io::Result<Bound> {
         let endpoint = self.clone();
         let (config, watcher) = tokio::task::spawn_blocking(move || endpoint.configure())
             .await
             .map_err(io::Error::other)??;
         let listener = if self.address.starts_with(':') {
-            TcpListener::bind(format!("[::]{}", self.address)).await?
+            super::server::bind_address(format!("[::]{}", self.address), mark).await?
         } else {
-            TcpListener::bind(self.address.as_str()).await?
+            super::server::bind_address(self.address.as_str(), mark).await?
         };
         Ok(Bound {
             listener,

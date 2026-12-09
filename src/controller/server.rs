@@ -8,7 +8,7 @@ use hyper_util::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
+    net::{TcpListener, ToSocketAddrs},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -23,13 +23,15 @@ pub(crate) struct Servers {
 }
 
 impl Servers {
-    pub(crate) async fn bind_tcp(config: &Config) -> io::Result<Option<TcpListener>> {
-        let Some(address) = config.controller else {
-            return Ok(None);
-        };
-        TcpListener::bind(address).await.map(Some).map_err(|error| {
-            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
-        })
+    pub(crate) async fn bind_tcp(config: &Config) -> Option<TcpListener> {
+        let address = config.controller?;
+        match bind_address(address, config.controller_routing_mark).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                eprintln!("oxidepath: bind controller {address}: {error}");
+                None
+            }
+        }
     }
 
     pub(crate) async fn start(
@@ -48,7 +50,7 @@ impl Servers {
             self.tasks.spawn(serve(listener, service, None));
         }
         if let Some(endpoint) = &config.controller_tls {
-            match endpoint.bind().await {
+            match endpoint.bind(config.controller_routing_mark).await {
                 Ok(bound) => {
                     let service = super::endpoint(router.clone(), Arc::clone(&config), true);
                     if let Some(watcher) = bound.watcher {
@@ -97,15 +99,44 @@ impl Servers {
         if let Some(path) = self.unix_path.take() {
             path.remove();
         }
-        let tcp = match Self::bind_tcp(&config).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                eprintln!("oxidepath: {error}");
-                None
-            }
-        };
+        let tcp = Self::bind_tcp(&config).await;
         self.start(config, tcp, runtime, manager).await;
     }
+}
+
+pub(super) async fn bind_address(
+    address: impl ToSocketAddrs,
+    mark: u32,
+) -> io::Result<TcpListener> {
+    #[cfg(target_os = "linux")]
+    if mark != 0 {
+        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for address in tokio::net::lookup_host(address).await? {
+            match bind_marked(address, mark) {
+                Ok(listener) => return Ok(listener),
+                Err(error) => last = error,
+            }
+        }
+        return Err(last);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mark;
+    TcpListener::bind(address).await
+}
+
+#[cfg(target_os = "linux")]
+fn bind_marked(address: std::net::SocketAddr, mark: u32) -> io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket2::SockRef::from(&socket).set_mark(mark)?;
+    socket.bind(address)?;
+    socket.listen(1024)
 }
 
 async fn serve<L: Listener>(mut listener: L, router: Router, acceptor: Option<TlsAcceptor>) {

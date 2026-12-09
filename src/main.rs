@@ -33,6 +33,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -ext-ctl  Override the controller address\n\
                      -ext-ctl-tls  Override the HTTPS controller address\n\
                      -ext-ctl-unix  Override the controller Unix socket\n\
+                     -ext-ctl-routing-mark  Override the controller socket mark\n\
                      -ext-ui  Override the external UI directory\n\
                      -secret  Override the controller secret\n\
                      -v  Print the version";
@@ -45,6 +46,7 @@ struct Options {
     controller: Option<String>,
     controller_tls: Option<String>,
     controller_unix: Option<PathBuf>,
+    controller_routing_mark: Option<i64>,
     external_ui: Option<PathBuf>,
     secret: Option<String>,
     check: bool,
@@ -187,6 +189,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("-ext-ui" | "--ext-ui") => {
                 options.external_ui = Some(next_path(&mut arguments, "-ext-ui")?);
             }
+            Some("-ext-ctl-routing-mark" | "--ext-ctl-routing-mark") => {
+                let mark = next_text(&mut arguments, "-ext-ctl-routing-mark")?;
+                options.controller_routing_mark = Some(mark.parse()?);
+            }
             Some("-secret" | "--secret") => {
                 options.secret = Some(next_text(&mut arguments, "-secret")?);
             }
@@ -211,6 +217,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     options.controller_unix = Some(value.into())
                 }
                 Some(("-ext-ui" | "--ext-ui", value)) => options.external_ui = Some(value.into()),
+                Some(("-ext-ctl-routing-mark" | "--ext-ctl-routing-mark", value)) => {
+                    options.controller_routing_mark = Some(value.parse()?);
+                }
                 Some(("-secret" | "--secret", value)) => options.secret = Some(value.to_owned()),
                 _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
             },
@@ -246,6 +255,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .external_ui
                 .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_UI_DIR").map(PathBuf::from))
                 .filter(|value| !value.as_os_str().is_empty()),
+            routing_mark: options
+                .controller_routing_mark
+                .or_else(|| {
+                    env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK")
+                        .ok()?
+                        .parse()
+                        .ok()
+                })
+                .filter(|mark| *mark != 0),
             secret: options
                 .secret
                 .or_else(|| env::var("CLASH_OVERRIDE_SECRET").ok())
