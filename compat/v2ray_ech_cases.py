@@ -90,7 +90,7 @@ def exercise_v2ray_ech(binary, reference, running_service, check_config, socks_a
                         }
                 if network in ("http", "h2"):
                     continue
-                upstream, proxy = available_ports(2, udp=True)
+                upstream, proxy, upstream_ready = available_ports(3, udp=True)
                 node["port"] = upstream
                 client = {"mixed-port": proxy, "proxies": [node], "rules": rules}
                 user = {"username": "fixture", "uuid": UUID}
@@ -103,9 +103,12 @@ def exercise_v2ray_ech(binary, reference, running_service, check_config, socks_a
                 } | server_options
                 server = {
                     "log-level": "debug", "listeners": [listener], "hosts": {TARGET: LOOPBACK},
+                    "mixed-port": upstream_ready,
                     "rules": ["MATCH,DIRECT"],
                 }
                 with running_service(reference, json.dumps(server), upstream) as upstream_directory:
+                    # The reference binds named listeners before enabling its tunnel.
+                    wait_for_stream(upstream_ready, ready)
                     with (
                         running_service(binary, json.dumps(client), proxy, environment=trust),
                         udp_socket(timeout=TIMEOUT) as sender,
@@ -169,6 +172,7 @@ def exercise_v2ray_ech(binary, reference, running_service, check_config, socks_a
                     running_service(reference, json.dumps(server | {"listeners": [plain_listener]}), upstream),
                     running_service(binary, json.dumps(client | {"proxies": [node | {"tls": False}]}), proxy),
                 ):
+                    wait_for_stream(upstream_ready, ready)
                     wait_for_stream(proxy, ready)
                     results[f"{protocol}-ech-tls-disabled-tcp"] = stream_probe(
                         proxy, TARGET, origin, b"plain",
