@@ -64,6 +64,8 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 在 Unix 系统上，向进程发送 `SIGHUP` 会重新应用配置。文件配置会重新读取，标准输入和 Base64 配置会重新应用启动时读取的内容。命令行和环境变量中的控制器覆写继续生效。成功后，进程按新配置切换入站、TCP、HTTPS 和 Unix 控制器及控制器密钥，已建立的代理连接继续转发。文件无法读取或解析失败时，当前配置继续生效。
 
+`POST /restart` 会发送成功应答并关闭现有连接，再用原启动参数重新执行程序。文件配置会在启动时重新读取。在 Unix 上，重启后进程 PID 保持不变。
+
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。

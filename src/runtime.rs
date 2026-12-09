@@ -39,7 +39,7 @@ pub async fn run(
     directory: PathBuf,
     config_path: PathBuf,
     reload: SignalReload,
-) -> io::Result<()> {
+) -> io::Result<Option<PathBuf>> {
     #[cfg(unix)]
     let (shutdown, mut hangup) = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -58,7 +58,7 @@ pub async fn run(
     tokio::pin!(shutdown);
     let tcp_controller = Servers::bind_tcp(&config).await;
     let manager = Arc::new(Manager::default());
-    let (runtime, mut failures) =
+    let (runtime, mut events) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
     let snapshot = runtime.snapshot();
     let mut controllers = Servers::default();
@@ -97,8 +97,15 @@ pub async fn run(
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            result = failures.recv() => break Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
-            _ = &mut shutdown => break Ok(()),
+            event = events.recv() => match event {
+                Some(RuntimeEvent::Failure(error)) => break Err(error),
+                Some(RuntimeEvent::Restart(executable)) => {
+                    controllers.graceful_shutdown().await;
+                    break Ok(Some(executable));
+                }
+                None => break Err(io::Error::other("listener supervision stopped")),
+            },
+            _ = &mut shutdown => break Ok(None),
             _ = reload_requested => {
                 match runtime.reload_on_signal(&reload).await {
                     Ok(()) => {
@@ -223,6 +230,11 @@ impl InboundService {
     }
 }
 
+enum RuntimeEvent {
+    Failure(io::Error),
+    Restart(PathBuf),
+}
+
 pub struct Runtime {
     current: RwLock<Arc<Snapshot>>,
     services: Arc<Mutex<Services>>,
@@ -230,19 +242,19 @@ pub struct Runtime {
     ui_updates: Mutex<()>,
     pub(crate) storage: Arc<Store>,
     manager: Arc<Manager>,
-    failures: mpsc::UnboundedSender<io::Error>,
+    events: mpsc::UnboundedSender<RuntimeEvent>,
     directory: PathBuf,
     config_path: PathBuf,
 }
 
 impl Runtime {
-    pub async fn start(
+    async fn start(
         config: Config,
         manager: Arc<Manager>,
         directory: PathBuf,
         config_path: PathBuf,
-    ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<io::Error>)> {
-        let (failures, receiver) = mpsc::unbounded_channel();
+    ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>)> {
+        let (events, receiver) = mpsc::unbounded_channel();
         let snapshot = Snapshot::new(config, &manager);
         snapshot.initialize_providers().await;
         let storage = Arc::new(Store::open(&directory).await);
@@ -260,7 +272,7 @@ impl Runtime {
             ui_updates: Mutex::default(),
             storage,
             manager,
-            failures,
+            events,
             directory,
             config_path,
         });
@@ -275,6 +287,12 @@ impl Runtime {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.current.read().unwrap())
+    }
+
+    pub(crate) fn request_restart(&self, executable: PathBuf) -> io::Result<()> {
+        self.events
+            .send(RuntimeEvent::Restart(executable))
+            .map_err(io::Error::other)
     }
 
     async fn initialize_ui(self: &Arc<Self>) {
@@ -496,13 +514,13 @@ impl Runtime {
     where
         F: std::future::Future<Output = io::Result<()>> + Send + 'static,
     {
-        let failures = self.failures.clone();
+        let events = self.events.clone();
         tokio::spawn(async move {
             let error = match task.await {
                 Ok(()) => io::Error::other("listener stopped unexpectedly"),
                 Err(error) => error,
             };
-            let _ = failures.send(error);
+            let _ = events.send(RuntimeEvent::Failure(error));
         })
     }
 
@@ -699,12 +717,12 @@ impl Runtime {
                     let cancelled = stop.clone();
                     let runtime = Arc::clone(self);
                     let manager = Arc::clone(&self.manager);
-                    let failures = self.failures.clone();
+                    let events = self.events.clone();
                     let task = tokio::spawn(async move {
                         if let Err(error) =
                             crate::inbound::tun::serve(bound, runtime, manager, cancelled).await
                         {
-                            let _ = failures.send(error);
+                            let _ = events.send(RuntimeEvent::Failure(error));
                         }
                     });
                     services.tun = Some(TunService {
@@ -739,7 +757,7 @@ impl Runtime {
             let stop = stop_udp.clone();
             let runtime = Arc::clone(self);
             let manager = Arc::clone(&self.manager);
-            let failures = self.failures.clone();
+            let events = self.events.clone();
             let binding = key.clone();
             tokio::spawn(async move {
                 let result = if binding.protocol.is_quic() {
@@ -750,7 +768,7 @@ impl Runtime {
                     socks5_udp::listen(udp, binding, runtime, manager, stop).await
                 };
                 if let Err(error) = result {
-                    let _ = failures.send(error);
+                    let _ = events.send(RuntimeEvent::Failure(error));
                 }
             })
         });

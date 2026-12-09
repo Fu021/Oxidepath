@@ -2,6 +2,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{Router, serve::Listener};
@@ -16,12 +17,14 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 
 use crate::{config::Config, runtime::Runtime, tunnel::statistics::Manager};
 
 #[derive(Default)]
 pub(crate) struct Servers {
     tasks: JoinSet<()>,
+    drain: CancellationToken,
     #[cfg(unix)]
     unix_path: Option<super::unix::BoundPath>,
 }
@@ -51,17 +54,22 @@ impl Servers {
         let router = super::router(Arc::clone(runtime), Arc::clone(manager));
         if let Some(listener) = tcp {
             let service = super::endpoint(router.clone(), Arc::clone(&config), true);
-            self.tasks.spawn(serve(listener, service, None));
+            self.spawn(listener, service, None);
         }
         if let Some(endpoint) = &config.controller_tls {
             match endpoint.bind(config.controller_routing_mark).await {
                 Ok(bound) => {
                     let service = super::endpoint(router.clone(), Arc::clone(&config), true);
                     if let Some(watcher) = bound.watcher {
-                        self.tasks.spawn(watcher.run());
+                        let drain = self.drain.clone();
+                        self.tasks.spawn(async move {
+                            tokio::select! {
+                                _ = drain.cancelled() => {}
+                                _ = watcher.run() => {}
+                            }
+                        });
                     }
-                    self.tasks
-                        .spawn(serve(bound.listener, service, Some(bound.acceptor)));
+                    self.spawn(bound.listener, service, Some(bound.acceptor));
                 }
                 Err(error) => {
                     eprintln!(
@@ -76,11 +84,11 @@ impl Servers {
             match super::unix::bind(path).await {
                 Ok((listener, bound)) => {
                     self.unix_path = Some(bound);
-                    self.tasks.spawn(serve(
+                    self.spawn(
                         listener,
                         super::endpoint(router, Arc::clone(&config), false),
                         None,
-                    ));
+                    );
                 }
                 Err(error) => {
                     eprintln!(
@@ -89,6 +97,23 @@ impl Servers {
                     );
                 }
             }
+        }
+    }
+
+    fn spawn<L: Listener>(&mut self, listener: L, router: Router, acceptor: Option<TlsAcceptor>) {
+        self.tasks
+            .spawn(serve(listener, router, acceptor, self.drain.clone()));
+    }
+
+    pub(crate) async fn graceful_shutdown(&mut self) {
+        self.drain.cancel();
+        if tokio::time::timeout(Duration::from_secs(1), async {
+            while self.tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            self.tasks.shutdown().await;
         }
     }
 
@@ -150,44 +175,71 @@ fn bind_socket(address: SocketAddr, mark: u32) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-async fn serve<L: Listener>(mut listener: L, router: Router, acceptor: Option<TlsAcceptor>) {
+async fn serve<L: Listener>(
+    mut listener: L,
+    router: Router,
+    acceptor: Option<TlsAcceptor>,
+    drain: CancellationToken,
+) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            _ = drain.cancelled() => break,
             (stream, _) = listener.accept() => {
                 let router = router.clone();
                 let acceptor = acceptor.clone();
+                let drain = drain.clone();
                 connections.spawn(async move {
                     if let Some(acceptor) = acceptor {
-                        if let Ok(stream) = acceptor.accept(stream).await {
+                        let secured = tokio::select! {
+                            _ = drain.cancelled() => return,
+                            secured = acceptor.accept(stream) => secured,
+                        };
+                        if let Ok(stream) = secured {
                             let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                            serve_connection(stream, router, http2).await;
+                            serve_connection(stream, router, http2, drain).await;
                         }
                     } else {
-                        serve_connection(stream, router, false).await;
+                        serve_connection(stream, router, false, drain).await;
                     }
                 });
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 async fn serve_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     router: Router,
     use_http2: bool,
+    drain: CancellationToken,
 ) {
     let io = TokioIo::new(stream);
     let service = TowerToHyperService::new(router);
     if use_http2 {
-        let _ = http2::Builder::new(TokioExecutor::new())
-            .serve_connection(io, service)
-            .await;
+        let connection = http2::Builder::new(TokioExecutor::new()).serve_connection(io, service);
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = &mut connection => {}
+            _ = drain.cancelled() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
+        }
     } else {
-        let _ = http1::Builder::new()
+        let connection = http1::Builder::new()
             .serve_connection(io, service)
-            .with_upgrades()
-            .await;
+            .with_upgrades();
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = &mut connection => {}
+            _ = drain.cancelled() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
+        }
     }
 }

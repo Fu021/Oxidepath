@@ -87,6 +87,26 @@ async fn update_ui(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
     }
 }
 
+async fn restart(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(cause) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("getting path: {cause}"),
+            );
+        }
+    };
+    match runtime.request_restart(executable) {
+        Ok(()) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            "{\"status\":\"ok\"}\n",
+        )
+            .into_response(),
+        Err(cause) => error(StatusCode::INTERNAL_SERVER_ERROR, &cause.to_string()),
+    }
+}
+
 async fn version() -> Json<Value> {
     Json(json!({"meta": true, "version": env!("CARGO_PKG_VERSION")}))
 }
@@ -948,6 +968,8 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
         .route("/upgrade/ui", post(update_ui))
+        .route("/restart", post(restart))
+        .route("/restart/", post(restart))
         .route(
             "/storage/{key}",
             get(storage::get)

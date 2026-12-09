@@ -40,20 +40,22 @@ def frame(kind, flags=0, stream=0, payload=b''):
     return len(payload).to_bytes(3, 'big') + bytes((kind, flags)) + stream.to_bytes(4, 'big') + payload
 
 
-def h2_mode(port, context):
+def h2_json(port, context, path, *, method='GET', closes_connection=False):
     with tls_connection(port, context) as client, client.makefile('rb') as reader:
         alpn = client.selected_alpn_protocol()
         assert alpn == 'h2', alpn
-        path, host = b'/configs', SERVER_NAME.encode()
+        path, host = path.encode(), SERVER_NAME.encode()
         token = f'Bearer {SECRET}'.encode()
-        # Indexed GET and HTTPS, followed by literal values for :path, :authority and authorization.
-        headers = (b'\x82\x87\x04' + bytes([len(path)]) + path
+        # Indexed method and HTTPS, followed by literal values for :path, :authority and authorization.
+        headers = (bytes(({'GET': 0x82, 'POST': 0x83}[method], 0x87, 0x04)) + bytes([len(path)]) + path
                    + b'\x01' + bytes([len(host)]) + host
                    + b'\x0f\x08' + bytes([len(token)]) + token)
         client.sendall(PREFACE + frame(SETTINGS) + frame(HEADERS, END_HEADERS | END_STREAM, 1, headers))
         data = bytearray()
         while True:
             header = reader.read(9)
+            if not header and closes_connection and data:
+                return [alpn, json.loads(data)]
             assert len(header) == 9, 'HTTP/2 controller closed before sending a response'
             size = int.from_bytes(header[:3], 'big')
             kind, flags, stream = header[3], header[4], int.from_bytes(header[5:], 'big') & 0x7fffffff
@@ -63,7 +65,7 @@ def h2_mode(port, context):
             if kind == DATA and stream == 1:
                 data.extend(payload)
                 if flags & END_STREAM:
-                    return [alpn, json.loads(data)['mode']]
+                    return [alpn, json.loads(data)]
 
 
 def exercise_controller_tls(binary, running_process, check_config):
@@ -110,7 +112,8 @@ def exercise_controller_tls(binary, running_process, check_config):
             results['h1-missing-token'] = tls_status(tls, trusted, None)
             results['h1-wrong-token'] = tls_status(tls, trusted, 'wrong')
             results['h1-untrusted-server'] = tls_status(tls, untrusted)
-            results['h2-mode'] = h2_mode(tls, h2)
+            protocol, body = h2_json(tls, h2, '/configs')
+            results['h2-mode'] = [protocol, body['mode']]
             results['plain-controller'] = wait_for(lambda: request(plain, '/version')['status'], 200)
             with tls_connection(tls, trusted) as connection:
                 status, _ = exchange(connection, 'PATCH', '/configs', {'mode': 'direct'}, SECRET)

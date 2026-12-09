@@ -18,7 +18,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -280,7 +280,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("configuration test is successful");
         return Ok(());
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let restart = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(runtime::run(
@@ -292,7 +292,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                 overrides,
             },
         ))?;
+    if let Some(executable) = restart {
+        execute_restart(executable)?;
+    }
     Ok(())
+}
+
+fn execute_restart(executable: PathBuf) -> io::Result<()> {
+    let mut command = Command::new(executable);
+    let mut arguments = env::args_os();
+    let original_command = arguments.next();
+    command.args(arguments);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        if let Some(original_command) = original_command {
+            command.arg0(original_command);
+        }
+        Err(command.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = original_command;
+        command.spawn().map(|_| ())
+    }
 }
 
 fn main() -> ExitCode {
