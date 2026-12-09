@@ -11,12 +11,15 @@ use tokio_util::either::Either;
 
 use crate::tunnel::{BoxedProxyStream, Target, http::read_header, statistics::make_id};
 
-use super::tls::{self, Stream};
+use super::{
+    Dialing,
+    tls::{self, Stream},
+};
 
 const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct HttpOptions {
     name: String,
     server: String,
@@ -32,6 +35,8 @@ pub(crate) struct HttpOptions {
     private_key: String,
     headers: BTreeMap<String, String>,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Http {
@@ -40,6 +45,7 @@ pub(crate) struct Http {
     pub health: super::HealthHistory,
     pub server: Target,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     headers: BTreeMap<String, String>,
     tls: Option<tls::Client>,
 }
@@ -98,6 +104,7 @@ impl Http {
                 host: options.server,
                 port: options.port,
             },
+            dialing: options.dialing,
             dialer_proxy: options.dialer_proxy,
             headers,
             tls,

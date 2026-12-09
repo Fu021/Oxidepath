@@ -141,8 +141,9 @@ impl Dialer<'_> {
             } else {
                 addresses
             };
-            node.order_addresses(&mut addresses);
-            let (stream, _) = egress::connect_with(&addresses, node.socket_options()).await?;
+            node.dialing.order_addresses(&mut addresses);
+            let (stream, _) =
+                egress::connect_with(&addresses, node.dialing.socket_options()).await?;
             return Ok(Either::Left(stream));
         }
         match selection.policy {

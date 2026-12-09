@@ -645,7 +645,7 @@ pub(super) async fn run_session(
                     if target.host.parse::<IpAddr>().is_err()
                         && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
                     {
-                        node.order_addresses(&mut addresses);
+                        node.dialing.order_addresses(&mut addresses);
                     }
                     let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
                     else { continue };
@@ -822,7 +822,7 @@ pub(super) async fn run_session(
                     let options = route_info
                         .as_ref()
                         .and_then(|(selection, ..)| selection.policy.direct_node())
-                        .map(|node| node.socket_options())
+                        .map(|node| node.dialing.socket_options())
                         .unwrap_or_default();
                     if send_direct(socket, address, &packet.payload, options).await.is_err() {
                         continue;

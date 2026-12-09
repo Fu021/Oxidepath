@@ -153,10 +153,6 @@ pub(crate) async fn connect_with(
                 None => return Err(error),
             }
         }
-    } else if options.use_system_socket() {
-        let stream = TcpStream::connect(addresses).await?;
-        let address = stream.peer_addr()?;
-        (stream, address)
     } else {
         let mut error = io::ErrorKind::AddrNotAvailable.into();
         let mut connected = None;

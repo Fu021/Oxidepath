@@ -62,7 +62,7 @@ impl Datagram {
         let resolver = Some(dialer.resolver.as_ref());
         let transport = match entry.udp_adapter() {
             Entry::Direct(node) => {
-                Transport::Direct(egress::udp_with(address, node.socket_options()).await?)
+                Transport::Direct(egress::udp_with(address, node.dialing.socket_options()).await?)
             }
             Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
                 proxy

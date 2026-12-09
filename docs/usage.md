@@ -117,6 +117,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 `type: direct` 创建可用于规则和代理组的直连节点，支持 TCP 和 UDP。Linux 上可为节点设置 `interface-name`、`routing-mark`、`tfo` 和 `mptcp`。网卡与路由标记对回环套接字跳过。`ip-version: ipv4` 或 `ipv6` 限制 TCP 拨号的地址族，`ipv4-prefer` 和 `ipv6-prefer` 调整尝试顺序。DNS 上游也可通过 `#节点名` 使用命名直连。
 
+HTTP CONNECT 和 SOCKS5 节点支持相同的拨号选项。`ip-version` 作用于代理服务器地址。SOCKS5 UDP 中继使用节点配置的网卡和路由标记，通过 `dialer-proxy` 串联时，实际创建套接字的出站应用自己的选项。
+
 ### 出站拨号链
 
 在 HTTP CONNECT 或 SOCKS5 节点上设置 `dialer-proxy`，让该节点通过指定出站或代理组建立连接。规则继续引用提供最终转发的节点。下面的配置通过 `Pick` 选择的 HTTP CONNECT 节点连接 SOCKS5 节点。

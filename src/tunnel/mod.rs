@@ -42,8 +42,8 @@ use crate::{
     dns::{MappedHost, Resolver},
     egress,
     outbound::{
-        Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream, TrojanTransport,
-        VlessStream, VmessStream,
+        Dialing, Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream,
+        TrojanTransport, VlessStream, VmessStream,
     },
     process::Owner,
     rules::{Decision, RuleTable},
@@ -314,17 +314,9 @@ async fn dial_policy_endpoint(
     let shared_resolver = resolver;
     let resolver = resolver.map(Arc::as_ref);
     if let Some(node) = policy.direct_node() {
-        let mut addresses = config
-            .lookup_direct(&target.host, target.port, resolver)
-            .await?;
-        node.order_addresses(&mut addresses);
-        addresses.retain(|address| !config.listens_on(*address, false));
-        let (stream, address) = egress::connect_with(&addresses, node.socket_options()).await?;
-        stream.set_nodelay(true)?;
-        return Ok((
-            Either::Left(Either::Left(stream)),
-            address.ip().to_canonical(),
-        ));
+        let (stream, address) =
+            dial_tcp(target, config, resolver, false, Some(&node.dialing)).await?;
+        return Ok((Either::Left(Either::Left(stream)), address));
     }
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
@@ -410,14 +402,11 @@ async fn dial_policy_endpoint(
         Policy::Direct | Policy::Compatible => target,
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
-    let stream = dial_tcp(
-        endpoint,
-        config,
-        resolver,
-        matches!(policy, Policy::Proxy(_)),
-    )
-    .await?;
-    let remote = stream.peer_addr()?.ip().to_canonical();
+    let (stream, remote) = if let Policy::Proxy(proxy) = policy {
+        dial_endpoint_with(endpoint, config, resolver, proxy.dialing()).await?
+    } else {
+        dial_tcp(endpoint, config, resolver, false, None).await?
+    };
     let stream = match policy {
         Policy::Proxy(proxy) => match proxy.as_ref() {
             Entry::Socks5(proxy) => Either::Left(proxy.connect(stream, target).await?),
@@ -450,7 +439,18 @@ pub(crate) async fn dial_endpoint(
     config: &Config,
     resolver: Option<&Resolver>,
 ) -> io::Result<TcpStream> {
-    dial_tcp(endpoint, config, resolver, true).await
+    dial_endpoint_with(endpoint, config, resolver, None)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+pub(crate) async fn dial_endpoint_with(
+    endpoint: &Target,
+    config: &Config,
+    resolver: Option<&Resolver>,
+    dialing: Option<&Dialing>,
+) -> io::Result<(TcpStream, IpAddr)> {
+    dial_tcp(endpoint, config, resolver, true, dialing).await
 }
 
 async fn dial_tcp(
@@ -458,7 +458,8 @@ async fn dial_tcp(
     config: &Config,
     resolver: Option<&Resolver>,
     proxy: bool,
-) -> io::Result<TcpStream> {
+    dialing: Option<&Dialing>,
+) -> io::Result<(TcpStream, IpAddr)> {
     let mut addresses = if proxy {
         config
             .lookup_proxy(&endpoint.host, endpoint.port, resolver)
@@ -469,9 +470,13 @@ async fn dial_tcp(
             .await?
     };
     addresses.retain(|address| !config.listens_on(*address, false));
-    let stream = egress::connect(&addresses, None).await?;
+    if let Some(dialing) = dialing {
+        dialing.order_addresses(&mut addresses);
+    }
+    let options = dialing.map(Dialing::socket_options).unwrap_or_default();
+    let (stream, address) = egress::connect_with(&addresses, options).await?;
     stream.set_nodelay(true)?;
-    Ok(stream)
+    Ok((stream, address.ip().to_canonical()))
 }
 
 pub(crate) async fn route_target(

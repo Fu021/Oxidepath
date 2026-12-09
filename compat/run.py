@@ -35,11 +35,11 @@ from dialer_proxy_cases import (
 from dialer_proxy_shadowsocks_cases import (
     exercise_dialer_proxy_shadowsocks, exercise_dialer_proxy_ss_plugins, exercise_dialer_proxy_ss_udp,
 )
+from direct_node_cases import exercise_direct_node
 from dns_cases import (
     dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
     exercise_dns_stale, upstream_config,
 )
-from direct_node_cases import exercise_direct_node
 from dns_fake_ip_rule_cases import exercise_fake_ip_lists, exercise_fake_ip_rules
 from dns_direct_cases import exercise_dns_direct
 from dns_fallback_cases import exercise_dns_fallback
@@ -118,6 +118,7 @@ from trojan_dialer_cases import exercise_dialer_proxy_trojan
 from trojan_ech_cases import exercise_trojan_ech
 from trojan_transport_cases import exercise_trojan_transports
 from trojan_inbound_cases import exercise_trojan_inbound
+from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from tuic_cases import exercise_tuic
@@ -889,6 +890,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_inbound_tcp_options(binary))
     results.update(exercise_dns_listen(binary))
     results.update(exercise_direct_node(binary))
+    results.update(exercise_tcp_proxy_options(binary))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),

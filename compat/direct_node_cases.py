@@ -53,15 +53,16 @@ def inspect_socket(process, *, local=None, remote=None):
     raise AssertionError(f'no outbound socket for {local=} {remote=}')
 
 
-def tcp_options(proxy, process, host, port):
+def tcp_options(proxy, process, host, port, *, peer=None, greeting=b''):
     destination = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
     with socket.create_connection((LOOPBACK, proxy), timeout=TIMEOUT) as client, client.makefile('rb') as stream:
         client.sendall(f'CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\noptions'.encode())
         assert stream.readline().split()[1:2] == [b'200']
         while stream.readline() not in (b'', b'\r\n'):
             pass
+        assert stream.read(len(greeting)) == greeting
         assert stream.read(7) == b'options'
-        return inspect_socket(process, remote=(host, port))
+        return inspect_socket(process, remote=peer or (host, port))
 
 
 def configuration(proxy, api, ready, options):

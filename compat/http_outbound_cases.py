@@ -46,8 +46,8 @@ class HttpUpstream(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def http_upstream(tls_context=None):
-    with socketserver.ThreadingTCPServer((LOOPBACK, 0), HttpUpstream) as server:
+def http_upstream(tls_context=None, *, host=LOOPBACK):
+    with socketserver.ThreadingTCPServer((host, 0), HttpUpstream) as server:
         server.daemon_threads = True
         server.requests = queue.Queue()
         server.response = b"HTTP/1.1 200 OK\r\nX-Upstream: ready\r\n\r\n" + PREFACE

@@ -19,18 +19,19 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_endpoint, dial_via_proxy, inner, select_dialer,
+        BoxedProxyStream, Network, Target, dial_endpoint_with, dial_via_proxy, inner,
+        select_dialer,
         statistics::{Guard, make_id},
     },
 };
 
 use super::{
-    Entry, Policy, encode_socks_address,
+    Dialing, Entry, Policy, encode_socks_address,
     tls::{self, Stream},
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct Socks5Options {
     name: String,
     server: String,
@@ -55,6 +56,8 @@ pub(crate) struct Socks5Options {
     udp: bool,
     #[serde(default)]
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Socks5 {
@@ -64,6 +67,7 @@ pub(crate) struct Socks5 {
     pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     credentials: Option<(String, String)>,
     tls: Option<tls::Client>,
 }
@@ -194,6 +198,7 @@ impl Socks5 {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             credentials: (!options.username.is_empty())
                 .then_some((options.username, options.password)),
             tls,
@@ -227,8 +232,9 @@ impl Socks5 {
         if !matches!(self.dialer_proxy.as_str(), "" | "DIRECT" | "COMPATIBLE") {
             return Box::pin(self.associate_chained(config, resolver)).await;
         }
-        let stream = dial_endpoint(&self.server, config, resolver.map(Arc::as_ref)).await?;
-        let peer = stream.peer_addr()?.ip().to_canonical();
+        let dialing = self.dialer_proxy.is_empty().then_some(&self.dialing);
+        let (stream, peer) =
+            dial_endpoint_with(&self.server, config, resolver.map(Arc::as_ref), dialing).await?;
         let mut control = self.transport(stream).await?;
         let mut relay = self.negotiate_relay(&mut control).await?;
         if relay.ip().is_unspecified() {
@@ -239,6 +245,7 @@ impl Socks5 {
             Vec::new(),
             Vec::new(),
             Socks5Controls::Direct(control),
+            dialing,
         )
         .await
     }
@@ -266,8 +273,14 @@ impl Socks5 {
     ) -> io::Result<(BoxedProxyStream, SocketAddr)> {
         let mut relay_peer = None;
         let stream: BoxedProxyStream = if self.dialer_proxy.is_empty() {
-            let stream = dial_endpoint(&self.server, config, resolver.map(Arc::as_ref)).await?;
-            relay_peer = Some(stream.peer_addr()?.ip().to_canonical());
+            let (stream, peer) = dial_endpoint_with(
+                &self.server,
+                config,
+                resolver.map(Arc::as_ref),
+                Some(&self.dialing),
+            )
+            .await?;
+            relay_peer = Some(peer);
             Box::new(stream)
         } else {
             dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
@@ -422,6 +435,7 @@ pub(super) async fn chained_datagrams(
     }
     let mut relays = Vec::new();
     let mut dialer = dialer_name.to_owned();
+    let mut socket_node = None;
     loop {
         if dialer.is_empty() {
             break;
@@ -431,7 +445,10 @@ pub(super) async fn chained_datagrams(
             port: relay.port(),
         };
         let selected = select_dialer(config, &dialer, &target, Network::Udp)?;
-        if matches!(selected.policy, Policy::Direct | Policy::Compatible) && selected.udp {
+        if selected.udp && selected.policy.is_direct() {
+            if let Policy::Proxy(entry) = selected.policy {
+                socket_node = Some(entry);
+            }
             break;
         }
         let Policy::Proxy(entry) = &selected.policy else {
@@ -453,6 +470,9 @@ pub(super) async fn chained_datagrams(
         controls.push(control);
         relay = next_relay;
         dialer.clone_from(&proxy.dialer_proxy);
+        if dialer.is_empty() {
+            socket_node = Some(Arc::clone(entry));
+        }
         let remote = proxy.server.host.clone();
         relays.push((target, selected, remote));
     }
@@ -482,6 +502,7 @@ pub(super) async fn chained_datagrams(
             controls,
             cancelled,
         },
+        socket_node.as_deref().and_then(Entry::dialing),
     )
     .await
 }
@@ -491,8 +512,10 @@ async fn open_datagrams(
     relay_headers: Vec<u8>,
     accounting: Vec<RelayAccounting>,
     control: Socks5Controls,
+    dialing: Option<&Dialing>,
 ) -> io::Result<Socks5Association> {
-    let socket = crate::egress::udp(relay, None).await?;
+    let options = dialing.map(Dialing::socket_options).unwrap_or_default();
+    let socket = crate::egress::udp_with(relay, options).await?;
     socket.connect(relay).await?;
     Ok(Socks5Association {
         datagrams: Socks5Datagrams {

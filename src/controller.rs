@@ -250,8 +250,10 @@ impl Proxies {
             view["dialer-proxy"] = json!(proxy.dialer_proxy());
             let mux = matches!(proxy.as_ref(), Entry::Mux(_));
             view["smux"] = mux.into();
+            if let Some(dialing) = proxy.dialing() {
+                dialing.view(&mut view);
+            }
             match proxy.udp_adapter() {
-                Entry::Direct(node) => node.view(&mut view),
                 Entry::Mux(_) => view["uot"] = true.into(),
                 Entry::Vless(proxy) => {
                     view["uot"] = true.into();

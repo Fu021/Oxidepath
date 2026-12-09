@@ -1,5 +1,6 @@
 mod anytls;
 mod datagram;
+mod dialing;
 mod direct;
 mod disguise;
 mod group;
@@ -44,6 +45,8 @@ use std::{
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio_util::either::Either;
+
+pub(crate) use dialing::Dialing;
 
 type V2rayTransport<Io = TcpStream> = Either<
     tls::Stream<Io>,
@@ -275,6 +278,16 @@ impl Entry {
     pub(crate) fn wraps_dialer_stream(&self) -> bool {
         matches!(self, Self::Http(_) | Self::Socks5(_) | Self::Shadowsocks(_))
             && !self.dialer_proxy().is_empty()
+    }
+
+    pub(crate) fn dialing(&self) -> Option<&Dialing> {
+        match self {
+            Self::Direct(node) => Some(&node.dialing),
+            Self::Http(node) => Some(&node.dialing),
+            Self::Socks5(node) => Some(&node.dialing),
+            Self::Mux(node) => node.inner.dialing(),
+            _ => None,
+        }
     }
 
     pub fn id(&self) -> &str {
