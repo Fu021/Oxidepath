@@ -59,6 +59,7 @@ from controller_storage_cases import exercise_controller_storage
 from controller_mark_cases import exercise_controller_mark
 from controller_address_cases import exercise_controller_address
 from controller_restart_cases import exercise_controller_restart
+from controller_geo_upgrade_cases import exercise_controller_geo_upgrade
 from signal_reload_cases import exercise_signal_reload
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
@@ -881,6 +882,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_controller_mark(binary))
     results.update(exercise_controller_address(binary, running_process, check_config))
     results.update(exercise_controller_restart(binary, running_process))
+    results.update(exercise_controller_geo_upgrade(binary, running_process))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),

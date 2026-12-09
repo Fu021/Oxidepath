@@ -66,6 +66,8 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 `POST /restart` 会发送成功应答并关闭现有连接，再用原启动参数重新执行程序。文件配置会在启动时重新读取。在 Unix 上，重启后进程 PID 保持不变。
 
+`POST /upgrade/geo` 和 `POST /configs/geo` 均可手动更新当前配置使用的地理数据库。并发请求共享同一更新锁。
+
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。

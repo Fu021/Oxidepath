@@ -968,6 +968,7 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
         .route("/upgrade/ui", post(update_ui))
+        .route("/upgrade/geo", post(update_geodata))
         .route("/restart", post(restart))
         .route("/restart/", post(restart))
         .route(
