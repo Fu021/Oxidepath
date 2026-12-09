@@ -134,17 +134,18 @@ def exercise_mux(binary, running_service, protocol, connect):
             }
             prefix = f'{protocol}-inbound-mux-{label}'
             with running_service(binary, json.dumps(config), port), connect(port, authority) as (client, stream):
-                client.sendall(
-                    mux(113, 1, target=(LOOPBACK, first))
-                    + mux(127, 1, target=('second-mux.invalid', second))
-                )
-                for session, payload in ((113, b'first TCP'), (127, b'second TCP')):
-                    client.sendall(mux(session, 2, payload=payload))
+                for session, target, payload in (
+                    (113, (LOOPBACK, first), b'first TCP'),
+                    (127, ('second-mux.invalid', second), b'second TCP'),
+                ):
+                    client.sendall(mux(session, 1, target=target) + mux(session, 2, payload=payload))
                     if protocol == 'vless' and session == 113:
                         results[f'{prefix}-reply-prefix'] = stream.read(2).hex()
                     identifier, status, flags, target, data = read_mux(stream)
                     assert identifier == session, (identifier, session)
                     results[f'{prefix}-tcp-{session}'] = [status, flags, target.hex(), data.hex()]
+                client.sendall(mux(113, 2, payload=b'first stream remains open'))
+                assert read_mux(stream) == (113, 2, 1, b'', b'first stream remains open')
                 client.sendall(mux(281, 1, target=first_udp.getsockname(), network=2, payload=b'UDP first'))
                 data, peer = first_udp.recvfrom(65535)
                 first_udp.sendto(b'echo-' + data, peer)
