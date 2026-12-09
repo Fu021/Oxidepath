@@ -155,7 +155,7 @@ from vless_addons_inbound_cases import exercise_vless_addons_inbound
 from vless_grpc_cases import exercise_vless_grpc
 from vless_inbound_cases import exercise_vless_inbound
 from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
-from vless_mux_inbound_cases import exercise_vless_mux_inbound
+from v2ray_mux_inbound_cases import exercise_vless_mux_inbound, exercise_vmess_mux_inbound
 from vless_reality_inbound_cases import exercise_vless_reality_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
 from vless_vision_cases import exercise_vless_vision
@@ -1074,6 +1074,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_shadowsocks_v2ray_plugin(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_vmess_mux_inbound(binary, running_service, wireguard_fixture))
     results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_snell_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_snell_obfs(binary, reference, running_service, check_config, socks_address))

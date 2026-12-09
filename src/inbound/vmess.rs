@@ -24,7 +24,7 @@ use crate::{
 use super::{
     HANDSHAKE_TIMEOUT, Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
-    tls, vless_udp,
+    tls, v2ray_mux,
     websocket::{self, Replay},
 };
 
@@ -152,7 +152,7 @@ async fn serve_request(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     server: &vmess::Server,
     peer: &Peer,
-    snapshot: &Snapshot,
+    snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
     let (user, request, client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
@@ -165,15 +165,7 @@ async fn serve_request(
             relay_datagrams(client, target, peer, snapshot, manager, user).await
         }
         Request::Multiplex => {
-            vless_udp::relay(
-                client,
-                vless_udp::Request::Xudp,
-                peer,
-                snapshot,
-                manager,
-                (INBOUND_TYPE, user),
-            )
-            .await
+            v2ray_mux::relay(client, peer, snapshot, manager, (INBOUND_TYPE, user)).await
         }
     }
 }

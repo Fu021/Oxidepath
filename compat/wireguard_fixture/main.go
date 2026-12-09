@@ -102,6 +102,10 @@ func (b *loopbackBind) Send(buffers [][]byte, target conn.Endpoint) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "vmess-mux" {
+		runVMessMuxFixture(os.Args[2:])
+		return
+	}
 	if len(os.Args) != 5 && len(os.Args) != 7 {
 		log.Fatal("usage: wireguard_fixture echo-port private-key-hex pre-shared-key-hex reserved-hex [dns-cert dns-key]")
 	}

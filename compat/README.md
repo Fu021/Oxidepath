@@ -6,7 +6,7 @@
 
 行为基准为 mihomo `v1.19.34`，提交 `0455d0d28c4526937380505153e65a843d8612e8`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
-使用 Python 3.11 或更高版本及 OpenSSL。运行 `cargo +1.89.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard 对端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
+使用 Python 3.11 或更高版本及 OpenSSL。运行 `cargo +1.89.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard 对端和 VMess Mux 客户端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
 
 固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
@@ -40,7 +40,7 @@
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识及 `IN-USER`/`IN-NAME`/`IN-TYPE` | ShadowTLS/ResTLS/JLS 入站包装、超时与负载边界、配置诊断文案 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持传统 AEAD（AES-128/192/256-GCM、ChaCha20-IETF-Poly1305）和 AEAD-2022（AES-128/256-GCM、ChaCha20-Poly1305），AEAD-2022 AES-GCM `users` 多用户识别与 `IN-USER` 路由，原生 UDP（`udp: true`）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据 | 传统 AEAD 多用户、ShadowTLS/ResTLS/JLS/KcpTun 入站包装与更多重载边界 |
 | Trojan 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、接收 `Sec-WebSocket-Protocol` 中的 early data、gRPC（含与 WebSocket 共用监听端口）、`ss-option`（Trojan-Go Shadowsocks AEAD 加密层及无证书监听）、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | Reality、ECH 及更多重载边界 |
-| VMess 入站 | `type: vmess` 命名监听器，AEAD 认证与 `alterId` 老式认证，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，`global-padding` 与 `authenticated-length`，UUID 与名称映射、`IN-USER`/`IN-TYPE`/`IN-NAME` 与连接元数据，AEAD 重放拒绝与老式请求可重放，TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、early data、gRPC 明文与 TLS（含与 WebSocket 共用端口）、错误路径和服务名拒绝，IPv4/IPv6 及 TCP 域名目标、TCP 半关闭（gRPC 与固定版一致不传递），固定目标 UDP、packetaddr 与 XUDP 的多目标、IPv6、大数据报和空数据报 | 请求时间偏差边界、客户端证书、ShadowTLS/ResTLS/JLS/Reality/mKCP 等入站包装及更多重载边界 |
+| VMess 入站 | `type: vmess` 命名监听器，AEAD 认证与 `alterId` 老式认证，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，`global-padding` 与 `authenticated-length`，UUID 与名称映射、`IN-USER`/`IN-TYPE`/`IN-NAME` 与连接元数据，AEAD 重放拒绝与老式请求可重放，TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、early data、gRPC 明文与 TLS（含与 WebSocket 共用端口）、错误路径和服务名拒绝，IPv4/IPv6 及 TCP 域名目标、TCP 半关闭（gRPC 与固定版一致不传递），固定目标 UDP、packetaddr 与 XUDP 的多目标、IPv6、大数据报和空数据报，原生 Mux 多条 TCP 与 UDP 子流及各子流的关闭通知 | 请求时间偏差边界、客户端证书、ShadowTLS/ResTLS/JLS/Reality/mKCP 等入站包装及更多重载边界 |
 | VLESS 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、gRPC 明文与 TLS，接收 `Sec-WebSocket-Protocol` 中的 early data，固定目标 UDP 的域名选路与拒绝、原生 Mux 多条 TCP 与 UDP 子流、XUDP 和 packetaddr，UUID 与名称映射、IPv4/IPv6 和 TCP 域名目标、`IN-NAME`、连接元数据、首包头和 TCP 半关闭、非法 UUID 与版本拒绝、TLS 1.2 和 1.3 客户端证书认证、Vision 用户流模式、外层 TCP/TLS 上的内层 TLS 1.3 双向记录直传及 XUDP，明文与 TLS 下通过 HTTP/1.1、HTTP/2 的 XHTTP 单流和分离模式 TCP/UDP，以及 XHTTP、gRPC、WebSocket 和 HTTP Upgrade 共用监听端口，Reality 在 TCP、Vision、gRPC 和 XHTTP 上的认证、TCP/UDP 和普通 TLS 回退 | 更多 UDP 域名和路由组合、Mux 会话生命周期和 XUDP 跨连接恢复、gRPC 连接生命周期和异常帧边界、XHTTP 更多会话生命周期、Reality 覆盖站点握手线缆及回退限速、Vision 与其他外层传输的组合、VLESS 加密及更多路径、配置和重载边界 |
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
@@ -230,7 +230,7 @@ Hysteria v1 用例让固定 mihomo 连接 Hysteria v1.3.5 的回环服务端。�
 
 VLESS XHTTP 入站用例使用固定版客户端，验证明文和 TLS 下 HTTP/1.1 与 HTTP/2 的 `stream-one` TCP、UDP，同时比较 Host 与路径校验、HTTP 方法、填充、CORS 预检和配置检查结果。分离模式用例交叉使用 HTTP/1.1 和 HTTP/2 上下行，检查 `stream-up`、`packet-up` 和 `auto`，覆盖路径、请求头、查询和 Cookie 布局、重复上传、分包重排、队列溢出及超长请求。同端口的组合用例验证明文与 TLS 下的 XHTTP、gRPC、WebSocket 和 HTTP Upgrade，并核对路径重叠时 XHTTP 优先的行为。
 
-VLESS 原生 Mux 入站用例覆盖明文与 TLS，同一连接承载两条 TCP 和两条 UDP 子流，并比较缺省 UDP 目标、IPv6 改发、未知 ID 拒绝、目标关闭和其他子流的连续转发。
+VLESS 与 VMess 原生 Mux 入站用例覆盖明文与 TLS，同一连接承载两条 TCP 和两条 UDP 子流，并比较缺省 UDP 目标、IPv6 改发、未知 ID 拒绝、目标关闭和其他子流的连续转发。
 
 VLESS Reality 入站用例覆盖 Chrome、Firefox、普通及混合密钥交换、空 Short ID、错误公钥、Short ID 与 SNI、时间窗口、覆盖站点走规则或指定出站、普通 TLS 上的 HTTP/2 透传，以及 TCP、Vision、gRPC 与 XHTTP 的 TCP 和 UDP。
 

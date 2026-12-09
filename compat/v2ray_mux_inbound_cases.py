@@ -1,9 +1,11 @@
 from contextlib import contextmanager
 import ipaddress
 import json
+import select
 import socket
 import ssl
 import struct
+import subprocess
 from socketserver import BaseRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,7 +58,8 @@ def read_mux(stream):
 
 
 @contextmanager
-def mux_client(port, tls=None):
+def vless_client(port, authority):
+    tls = ssl.create_default_context(cafile=str(authority)) if authority is not None else None
     with socket.create_connection((LOOPBACK, port), TIMEOUT) as raw:
         stream = tls.wrap_socket(raw, server_hostname=NAME) if tls is not None else raw
         with stream, stream.makefile('rb') as reader:
@@ -64,7 +67,43 @@ def mux_client(port, tls=None):
             yield stream, reader
 
 
+@contextmanager
+def vmess_client(fixture, port, authority):
+    arguments = [
+        fixture, 'vmess-mux', f'{LOOPBACK}:{port}', UUID,
+        'aes-128-gcm' if authority is not None else 'none',
+    ]
+    if authority is not None:
+        arguments.extend([authority, NAME])
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE) as process:
+        try:
+            readable, _, _ = select.select([process.stdout], [], [], TIMEOUT)
+            if not readable:
+                raise TimeoutError('VMess Mux fixture did not start')
+            bound_port = int(process.stdout.readline())
+            with (
+                socket.create_connection((LOOPBACK, bound_port), TIMEOUT) as client,
+                client.makefile('rb') as reader,
+            ):
+                yield client, reader
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=TIMEOUT)
+
+
 def exercise_vless_mux_inbound(binary, running_service):
+    return exercise_mux(binary, running_service, 'vless', vless_client)
+
+
+def exercise_vmess_mux_inbound(binary, running_service, fixture):
+    return exercise_mux(
+        binary, running_service, 'vmess',
+        lambda port, authority: vmess_client(fixture, port, authority),
+    )
+
+
+def exercise_mux(binary, running_service, protocol, connect):
     results = {}
     with (
         TemporaryDirectory() as temporary, stream_origin() as first,
@@ -75,33 +114,33 @@ def exercise_vless_mux_inbound(binary, running_service):
         directory = Path(temporary)
         ca = certificate_authority(directory)
         cert, key = issue_certificate(
-            directory, ca, 'vless-mux-inbound',
+            directory, ca, f'{protocol}-mux-inbound',
             f'subjectAltName=DNS:{NAME}\nextendedKeyUsage=serverAuth\n',
         )
         port, = available_ports(1)
         listener = {
-            'type': 'vless', 'name': 'Mux', 'listen': LOOPBACK, 'port': port,
+            'type': protocol, 'name': 'Mux', 'listen': LOOPBACK, 'port': port,
             'users': [{'uuid': UUID, 'username': 'mux user'}],
             'allow-insecure': True,
         }
         for label, security in (
             ('clear', {}), ('tls', {'certificate': cert.read_text(), 'private-key': key.read_text()}),
         ):
-            tls = ssl.create_default_context(cafile=str(ca[0])) if label == 'tls' else None
+            authority = ca[0] if label == 'tls' else None
             config = {
                 'listeners': [listener | security],
                 'rules': ['IN-NAME,Mux,DIRECT', 'MATCH,REJECT'],
                 'hosts': {'second-mux.invalid': LOOPBACK},
             }
-            prefix = f'vless-inbound-mux-{label}'
-            with running_service(binary, json.dumps(config), port), mux_client(port, tls) as (client, stream):
+            prefix = f'{protocol}-inbound-mux-{label}'
+            with running_service(binary, json.dumps(config), port), connect(port, authority) as (client, stream):
                 client.sendall(
                     mux(113, 1, target=(LOOPBACK, first))
                     + mux(127, 1, target=('second-mux.invalid', second))
                 )
                 for session, payload in ((113, b'first TCP'), (127, b'second TCP')):
                     client.sendall(mux(session, 2, payload=payload))
-                    if session == 113:
+                    if protocol == 'vless' and session == 113:
                         results[f'{prefix}-reply-prefix'] = stream.read(2).hex()
                     identifier, status, flags, target, data = read_mux(stream)
                     assert identifier == session, (identifier, session)
