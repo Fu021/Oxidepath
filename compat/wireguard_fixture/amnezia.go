@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 
+	awgV3 "github.com/metacubex/amneziawg-go/device"
 	awg "github.com/metacubex/amneziawg-go/device_v1"
 	"github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
@@ -63,7 +64,7 @@ type amneziaTun struct {
 
 func (adapter amneziaTun) Events() <-chan awgTun.Event { return adapter.events }
 
-func runAmneziaFixture(args []string) {
+func runAmneziaFixture(args []string, versionThree bool) {
 	if len(args) != 3 && len(args) != 6 {
 		log.Fatal("usage: wireguard_fixture amnezia echo-port private-key-hex amnezia-uapi [initiation-padding cookie-padding cookie-type]")
 	}
@@ -94,7 +95,18 @@ func runAmneziaFixture(args []string) {
 			log.Fatal(err)
 		}
 	}
-	dev := awg.NewDevice(amneziaTun{tun, events}, bind, device.NewLogger(device.LogLevelError, "amnezia fixture: "), 0)
+	var dev interface {
+		IpcSet(string) error
+		Up() error
+		Close()
+	}
+	logger := device.NewLogger(device.LogLevelError, "amnezia fixture: ")
+	deviceTun := amneziaTun{tun, events}
+	if versionThree {
+		dev = awgV3.NewDevice(deviceTun, bind, logger, 0)
+	} else {
+		dev = awg.NewDevice(deviceTun, bind, logger, 0)
+	}
 	defer dev.Close()
 	config := "private_key=" + args[1] + "\n" + string(settings) +
 		"public_key=" + proxyPublicKey + "\nallowed_ip=10.88.0.2/32\nallowed_ip=fd88::2/128\n"

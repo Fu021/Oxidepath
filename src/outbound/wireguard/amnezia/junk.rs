@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 use super::{MAX_DATAGRAM, integer, invalid, text};
 
 const ALPHANUMERIC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGITS: &[u8] = b"0123456789";
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -44,6 +46,36 @@ impl Options {
             last_special: Mutex::new(None),
             counter: AtomicU64::new(0),
         })
+    }
+
+    pub(super) fn compile_v3(&self) -> io::Result<V3Packets> {
+        if self.itime != 0
+            || [&self.j1, &self.j2, &self.j3]
+                .iter()
+                .any(|spec| !spec.is_empty())
+        {
+            return Err(invalid(
+                "AmneziaWG v3 does not accept legacy j1–j3 or itime",
+            ));
+        }
+        [&self.i1, &self.i2, &self.i3, &self.i4, &self.i5]
+            .into_iter()
+            .filter_map(|value| Packet::parse_v3(value).transpose())
+            .collect::<io::Result<Vec<_>>>()
+            .map(V3Packets)
+    }
+}
+
+pub(super) struct V3Packets(Vec<Packet>);
+
+impl V3Packets {
+    pub(super) async fn generate(&self) -> io::Result<Vec<Vec<u8>>> {
+        let counter = AtomicU64::new(0);
+        let mut output = Vec::with_capacity(self.0.len());
+        for packet in &self.0 {
+            output.push(packet.generate(&counter).await?);
+        }
+        Ok(output)
     }
 }
 
@@ -139,7 +171,7 @@ impl Packet {
                     }
                     let alphabet: &[u8] = match name {
                         "rc" => ALPHANUMERIC,
-                        "rd" => b"0123456789",
+                        "rd" => DIGITS,
                         _ => b"",
                     };
                     Tag::Random { length, alphabet }
@@ -167,6 +199,47 @@ impl Packet {
         Ok(Self { parts, size })
     }
 
+    fn parse_v3(mut text: &str) -> io::Result<Option<Self>> {
+        let mut parts = Vec::new();
+        let mut size: usize = 0;
+        while let Some((_, remainder)) = text.split_once('<') {
+            let (tag, rest) = remainder
+                .split_once('>')
+                .ok_or_else(|| invalid("unterminated AmneziaWG v3 junk packet tag"))?;
+            let mut words = tag.split_whitespace();
+            let name = words.next().unwrap_or_default();
+            let value = words.next().unwrap_or_default();
+            let part = match name {
+                "b" => Tag::Bytes(decode_hex(
+                    value.strip_prefix("0x").unwrap_or(value),
+                    false,
+                )?),
+                "t" => Tag::ShortTimestamp,
+                "r" | "rc" | "rd" => {
+                    let length = value.parse().map_err(invalid)?;
+                    let alphabet: &[u8] = match name {
+                        "rc" => LETTERS,
+                        "rd" => DIGITS,
+                        _ => b"",
+                    };
+                    Tag::Random { length, alphabet }
+                }
+                "d" | "ds" => Tag::Zero(0),
+                "dz" => Tag::Zero(value.parse().map_err(invalid)?),
+                _ => return Err(invalid("invalid AmneziaWG v3 junk packet tag")),
+            };
+            size = size.saturating_add(part.size());
+            if size > MAX_DATAGRAM {
+                return Err(invalid(
+                    "AmneziaWG v3 junk packet exceeds the UDP datagram size",
+                ));
+            }
+            parts.push(part);
+            text = rest;
+        }
+        Ok((!parts.is_empty()).then_some(Self { parts, size }))
+    }
+
     async fn generate(&self, counter: &AtomicU64) -> io::Result<Vec<u8>> {
         let mut output = Vec::with_capacity(self.size);
         for part in &self.parts {
@@ -175,12 +248,13 @@ impl Packet {
                 Tag::Counter => {
                     output.extend_from_slice(&counter.load(Ordering::Relaxed).to_be_bytes())
                 }
-                Tag::Timestamp => {
+                Tag::Timestamp | Tag::ShortTimestamp => {
                     let seconds = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_err(io::Error::other)?
                         .as_secs();
-                    output.extend_from_slice(&seconds.to_be_bytes());
+                    let encoded = seconds.to_be_bytes();
+                    output.extend_from_slice(&encoded[encoded.len() - part.size()..]);
                 }
                 Tag::Random { length, alphabet } => {
                     let start = output.len();
@@ -195,6 +269,7 @@ impl Packet {
                 }
                 Tag::Wait(duration) if !duration.is_zero() => tokio::time::sleep(*duration).await,
                 Tag::Wait(_) => {}
+                Tag::Zero(length) => output.resize(output.len() + length, 0),
             }
         }
         Ok(output)
@@ -205,11 +280,13 @@ enum Tag {
     Bytes(Vec<u8>),
     Counter,
     Timestamp,
+    ShortTimestamp,
     Random {
         length: usize,
         alphabet: &'static [u8],
     },
     Wait(Duration),
+    Zero(usize),
 }
 
 impl Tag {
@@ -217,7 +294,8 @@ impl Tag {
         match self {
             Self::Bytes(bytes) => bytes.len(),
             Self::Counter | Self::Timestamp => 8,
-            Self::Random { length, .. } => *length,
+            Self::ShortTimestamp => 4,
+            Self::Random { length, .. } | Self::Zero(length) => *length,
             Self::Wait(_) => 0,
         }
     }
@@ -227,8 +305,16 @@ fn decode_bytes(value: &str) -> io::Result<Vec<u8>> {
     let hex = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
-        .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or_else(|| invalid("invalid AmneziaWG junk packet hex"))?;
+    decode_hex(hex, true)
+}
+
+fn decode_hex(hex: &str, legacy: bool) -> io::Result<Vec<u8>> {
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || (!legacy && (hex.is_empty() || hex.len() % 2 != 0))
+    {
+        return Err(invalid("invalid AmneziaWG junk packet hex"));
+    }
     let padded;
     let hex = if hex.len() % 2 == 0 {
         hex

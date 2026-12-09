@@ -17,6 +17,7 @@ import time
 
 from amnezia_wireguard_cases import exercise_amnezia_wireguard, exercise_amnezia_wireguard_cookie
 from amnezia_wireguard_handshake_cases import exercise_amnezia_wireguard_handshake
+from amnezia_wireguard_v3_cases import exercise_amnezia_wireguard_v3
 from anytls_cases import exercise_anytls
 from anytls_dialer_cases import exercise_dialer_proxy_anytls
 from anytls_ech_cases import exercise_anytls_ech
@@ -1023,6 +1024,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_amnezia_wireguard(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_amnezia_wireguard_cookie(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
+    results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))

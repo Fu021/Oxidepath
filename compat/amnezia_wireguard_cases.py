@@ -1,3 +1,4 @@
+import base64
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -33,8 +34,18 @@ def amnezia_echo(fixture, options, *, cookie=False):
     port, = available_ports(1)
     with TemporaryDirectory() as temporary:
         setup = Path(temporary) / 'awg.ipc'
-        setup.write_text(''.join(f'{name}={value}\n' for name, value in options.items()))
-        command = [fixture, 'amnezia', str(port), FIXTURE_PRIVATE.hex(), setup]
+        entries = []
+        for name, value in options.items():
+            if name == 'version':
+                continue
+            if name == 'header-protection-key':
+                value = base64.b64decode(value).hex()
+            if isinstance(value, bool):
+                value = str(value).lower()
+            entries.append(f"{name.replace('-', '_')}={value}\n")
+        setup.write_text(''.join(entries))
+        variant = 'amnezia-v3' if options.get('version') == 3 else 'amnezia'
+        command = [fixture, variant, str(port), FIXTURE_PRIVATE.hex(), setup]
         if cookie:
             command.extend([str(options['s1']), str(options['s3']), str(tag(options['h3']).start)])
         with wireguard_process(command) as endpoint:

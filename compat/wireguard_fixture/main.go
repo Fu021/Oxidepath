@@ -127,7 +127,11 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "amnezia" {
-		runAmneziaFixture(os.Args[2:])
+		runAmneziaFixture(os.Args[2:], false)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "amnezia-v3" {
+		runAmneziaFixture(os.Args[2:], true)
 		return
 	}
 	if len(os.Args) != 5 && len(os.Args) != 7 {

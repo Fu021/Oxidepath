@@ -13,7 +13,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun::{
-    noise::{Tunn, TunnResult},
+    noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
 use ipnet::IpNet;
@@ -392,7 +392,12 @@ impl WireGuard {
             .map(Arc::new);
         let local_public = amnezia
             .as_ref()
-            .map(|_| PublicKey::from(&StaticSecret::from(private_key)).to_bytes());
+            .map(|_| PublicKey::from(&StaticSecret::from(private_key)));
+        let rate_limiter = amnezia
+            .as_ref()
+            .filter(|profile| profile.disables_cookies())
+            .zip(local_public.as_ref())
+            .map(|(_, local)| Arc::new(RateLimiter::new(local, u64::MAX)));
         let mut transports = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
@@ -412,7 +417,11 @@ impl WireGuard {
                 .as_ref()
                 .zip(local_public.as_ref())
                 .map(|(profile, local)| {
-                    amnezia::Codec::new(Arc::clone(profile), local, public_key.as_bytes())
+                    amnezia::Codec::new(
+                        Arc::clone(profile),
+                        local.as_bytes(),
+                        public_key.as_bytes(),
+                    )
                 });
             let tunnel = Tunn::new(
                 StaticSecret::from(private_key),
@@ -420,7 +429,7 @@ impl WireGuard {
                 preshared,
                 (keepalive != 0).then_some(keepalive),
                 index as u32,
-                None,
+                rate_limiter.clone(),
             );
             transports.push((endpoint, transport, tunnel, peer.reserved, codec));
         }
@@ -457,6 +466,7 @@ impl WireGuard {
                 active_reserved: reserved,
                 learned_ipv4_reserved,
                 amnezia,
+                mtu,
                 index,
                 endpoint: bound,
                 incoming: incoming.clone(),
@@ -468,7 +478,6 @@ impl WireGuard {
             outgoing,
             senders,
             Arc::clone(&routes),
-            amnezia.is_some().then_some(mtu),
         )));
         Ok(Session {
             stacks,
@@ -606,19 +615,15 @@ async fn forward(
     mut outputs: Families<mpsc::Receiver<Vec<u8>>>,
     peers: Vec<mpsc::Sender<Vec<u8>>>,
     routes: Arc<Routes>,
-    padding_mtu: Option<usize>,
 ) -> io::Result<()> {
     while outputs.ipv4.is_some() || outputs.ipv6.is_some() {
         let packet = tokio::select! {
             packet = next_packet(&mut outputs.ipv4) => packet,
             packet = next_packet(&mut outputs.ipv6) => packet,
         };
-        if let Some(mut packet) = packet
+        if let Some(packet) = packet
             && let Some(index) = Tunn::dst_address(&packet).and_then(|ip| routes.peer(ip))
         {
-            if let Some(mtu) = padding_mtu {
-                amnezia::pad_transport(&mut packet, mtu);
-            }
             let _ = peers[index].try_send(packet);
         }
     }
@@ -643,6 +648,7 @@ struct PeerSession {
     active_reserved: [u8; 3],
     learned_ipv4_reserved: Option<[u8; 3]>,
     amnezia: Option<amnezia::Codec>,
+    mtu: usize,
     index: usize,
     endpoint: watch::Sender<SocketAddr>,
     incoming: Families<mpsc::Sender<Vec<u8>>>,
@@ -670,7 +676,12 @@ impl PeerSession {
                     continue;
                 },
                 packet = outgoing.recv() => match packet {
-                    Some(packet) => self.tunnel.encapsulate(&packet, &mut send_buffer),
+                    Some(mut packet) => {
+                        if let Some(codec) = &mut self.amnezia {
+                            codec.pad_transport(&mut packet, self.mtu);
+                        }
+                        self.tunnel.encapsulate(&packet, &mut send_buffer)
+                    },
                     None => return Ok(()),
                 },
                 received = self.transport.recv(&mut receive_buffer) => {

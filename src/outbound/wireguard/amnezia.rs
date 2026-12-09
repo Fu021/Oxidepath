@@ -1,14 +1,15 @@
 mod cookie;
 mod junk;
+mod v3;
 
 use std::{io, ops::RangeInclusive, sync::Arc};
 
 use aws_lc_rs::rand;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use blake2::{
     Blake2s256, Blake2sMac,
     digest::{Digest, KeyInit, Mac, consts::U16},
 };
+use chacha20::cipher::StreamCipher;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use subtle::ConstantTimeEq;
 
@@ -23,14 +24,10 @@ const PACKET_SIZES: [usize; 4] = [148, 92, 64, 32];
 const MAX_DATAGRAM: usize = 65_507;
 const MAX_SEGMENT: usize = 65_535;
 
-pub(super) fn pad_transport(packet: &mut Vec<u8>, mtu: usize) {
+fn alignment_padding(size: usize, mtu: usize) -> usize {
     // Unpadded data can have a handshake length and be dropped by a legacy peer.
-    let size = packet.len();
     let last_unit = if size > mtu { size % mtu } else { size };
-    packet.resize(
-        size + last_unit.next_multiple_of(16).min(mtu) - last_unit,
-        0,
-    );
+    last_unit.next_multiple_of(16).min(mtu) - last_unit
 }
 
 #[derive(Default, Deserialize)]
@@ -60,8 +57,8 @@ pub(super) struct Options {
     h3: String,
     #[serde(deserialize_with = "text")]
     h4: String,
-    #[serde(deserialize_with = "text")]
-    header_protection_key: String,
+    #[serde(flatten)]
+    v3: v3::Options,
     #[serde(flatten)]
     handshake_junk: junk::Options,
 }
@@ -83,7 +80,7 @@ fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
         .map_err(D::Error::custom)
 }
 
-fn header_range(text: &str, default: u32) -> io::Result<RangeInclusive<u32>> {
+fn range(text: &str, default: u32) -> io::Result<RangeInclusive<u32>> {
     if text.is_empty() {
         return Ok(default..=default);
     }
@@ -93,14 +90,10 @@ fn header_range(text: &str, default: u32) -> io::Result<RangeInclusive<u32>> {
     if start > end {
         return Err(invalid("invalid AmneziaWG magic header range"));
     }
-    Ok(if start <= u32::from(TRANSPORT) {
-        default..=default
-    } else {
-        start..=end
-    })
+    Ok(start..=end)
 }
 
-fn choose_value<T>(range: &RangeInclusive<T>) -> T
+fn choose_value<T>(range: &RangeInclusive<T>, inclusive: bool) -> T
 where
     T: ::rand::distr::uniform::SampleUniform + Copy + PartialOrd,
 {
@@ -109,6 +102,8 @@ where
     let (&min, &max) = (range.start(), range.end());
     if min == max {
         min
+    } else if inclusive {
+        ::rand::rng().random_range(range.clone())
     } else {
         ::rand::rng().random_range(min..max)
     }
@@ -116,27 +111,28 @@ where
 
 impl Options {
     pub(super) fn validate_config(&self) -> io::Result<()> {
-        if !self.header_protection_key.is_empty() {
-            STANDARD
-                .decode(&self.header_protection_key)
-                .map_err(invalid)?;
-        }
-        Ok(())
+        self.v3.validate_config()
     }
 
     pub(super) fn profile(&self) -> io::Result<Profile> {
-        if self.version == 3 || !self.header_protection_key.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported AmneziaWG profile",
-            ));
+        let version_three = self.version == 3;
+        if !version_three && self.v3.has_settings() {
+            return Err(invalid("AmneziaWG v3 settings in a legacy profile"));
         }
-        let headers = [
-            header_range(&self.h1, 1)?,
-            header_range(&self.h2, 2)?,
-            header_range(&self.h3, 3)?,
-            header_range(&self.h4, 4)?,
+        let mut headers = [
+            range(&self.h1, 1)?,
+            range(&self.h2, 2)?,
+            range(&self.h3, 3)?,
+            range(&self.h4, 4)?,
         ];
+        if !version_three {
+            for (index, header) in headers.iter_mut().enumerate() {
+                if *header.start() <= u32::from(TRANSPORT) {
+                    let default = index as u32 + u32::from(INITIATION);
+                    *header = default..=default;
+                }
+            }
+        }
         let mut sorted = headers.clone();
         sorted.sort_by_key(|range| *range.start());
         if sorted
@@ -155,7 +151,7 @@ impl Options {
         let mut ordered_sizes = sizes;
         ordered_sizes.sort_unstable();
         if ordered_sizes[3] >= MAX_SEGMENT
-            || ordered_sizes.windows(2).any(|pair| pair[0] == pair[1])
+            || (!version_three && ordered_sizes.windows(2).any(|pair| pair[0] == pair[1]))
         {
             return Err(invalid("invalid AmneziaWG padding"));
         }
@@ -164,17 +160,28 @@ impl Options {
         let junk_count = usize::try_from(self.jc).map_err(invalid)?;
         if junk_minimum > junk_maximum
             || junk_maximum >= MAX_SEGMENT
-            || (junk_count > 0 && junk_minimum == junk_maximum && junk_maximum + 1 == MAX_SEGMENT)
+            || (!version_three
+                && junk_count > 0
+                && junk_minimum == junk_maximum
+                && junk_maximum + 1 == MAX_SEGMENT)
         {
             return Err(invalid("invalid AmneziaWG random junk size"));
         }
+        let protocol = if version_three {
+            Protocol::V3 {
+                profile: self.v3.compile(&padding)?,
+                packets: self.handshake_junk.compile_v3()?,
+            }
+        } else {
+            Protocol::Legacy(self.handshake_junk.compile()?)
+        };
         Ok(Profile {
             headers,
             padding,
             sizes,
             junk_count,
             junk_size: junk_minimum..=junk_maximum,
-            handshake_junk: self.handshake_junk.compile()?,
+            protocol,
         })
     }
 }
@@ -185,7 +192,15 @@ pub(super) struct Profile {
     sizes: [usize; 4],
     junk_count: usize,
     junk_size: RangeInclusive<usize>,
-    handshake_junk: junk::HandshakeJunk,
+    protocol: Protocol,
+}
+
+enum Protocol {
+    Legacy(junk::HandshakeJunk),
+    V3 {
+        profile: v3::Profile,
+        packets: junk::V3Packets,
+    },
 }
 
 impl Profile {
@@ -200,10 +215,36 @@ impl Profile {
             .then_some(DATA)
     }
 
+    fn find_v3(&self, data: &[u8], mask: [u8; 4], trailers: bool) -> Option<usize> {
+        self.sizes.iter().enumerate().position(|(index, &size)| {
+            let valid_size = data.len() == size
+                || (data.len() > size
+                    && (index == usize::from(TRANSPORT - INITIATION) || trailers));
+            valid_size
+                && self.headers[index].contains(&v3::unmask_type(
+                    data[self.padding[index]..self.padding[index] + 4]
+                        .try_into()
+                        .unwrap(),
+                    mask,
+                ))
+        })
+    }
+
     fn type_at(&self, data: &[u8], padding: usize) -> Option<usize> {
         let bytes = data.get(padding..padding + 4)?.try_into().ok()?;
         let kind = u32::from_le_bytes(bytes);
         self.headers.iter().position(|range| range.contains(&kind))
+    }
+
+    fn v3(&self) -> Option<&v3::Profile> {
+        match &self.protocol {
+            Protocol::V3 { profile, .. } => Some(profile),
+            Protocol::Legacy(_) => None,
+        }
+    }
+
+    pub(super) fn disables_cookies(&self) -> bool {
+        self.v3().is_some_and(|profile| profile.disable_cookies)
     }
 }
 
@@ -212,6 +253,7 @@ pub(super) struct Codec {
     local_mac1: [u8; 32],
     remote_mac1: [u8; 32],
     cookie: cookie::State,
+    udp_window: usize,
     output: Vec<u8>,
 }
 
@@ -222,14 +264,31 @@ impl Codec {
             local_mac1: key(b"mac1----", local),
             remote_mac1: key(b"mac1----", remote),
             cookie: cookie::State::new(local, remote),
+            udp_window: v3::DEFAULT_UDP_WINDOW,
             output: Vec::new(),
         }
     }
 
     pub(super) fn receive<'a>(&mut self, frame: &'a mut [u8]) -> Option<&'a [u8]> {
-        let index = self.profile.find(frame)?;
-        let packet = &mut frame[self.profile.padding[index]..];
+        let mut cipher = self.profile.v3().and_then(|profile| profile.cipher(frame));
+        let mask = cipher.as_mut().map(v3::header_mask).unwrap_or_default();
+        let index = match self.profile.v3() {
+            Some(profile) => self.profile.find_v3(frame, mask, profile.random_trailers)?,
+            None => self.profile.find(frame)?,
+        };
         let kind = index as u8 + INITIATION;
+        let end = if kind == TRANSPORT {
+            frame.len()
+        } else {
+            self.profile.sizes[index]
+        };
+        let packet = &mut frame[self.profile.padding[index]..end];
+        if let Some(mut cipher) = cipher {
+            let header = v3::unmask_type(packet[..4].try_into().unwrap(), mask);
+            packet[..4].copy_from_slice(&header.to_le_bytes());
+            let length = v3::crypt_len(index, packet.len());
+            cipher.apply_keystream(&mut packet[4..length]);
+        }
         if matches!(kind, INITIATION | RESPONSE) {
             let offset = packet.len() - 32;
             let mac = keyed_mac(&self.local_mac1, &packet[..offset]);
@@ -247,30 +306,58 @@ impl Codec {
         Some(packet)
     }
 
+    pub(super) fn pad_transport(&mut self, packet: &mut Vec<u8>, mtu: usize) {
+        let size = packet.len();
+        let padding = self.profile.v3().and_then(|profile| {
+            let kind = usize::from(TRANSPORT - INITIATION);
+            let wire_size = size + self.profile.sizes[kind];
+            self.udp_window = self.udp_window.max(wire_size);
+            profile.content_padding(wire_size, self.udp_window)
+        });
+        packet.resize(
+            size + padding.unwrap_or_else(|| alignment_padding(size, mtu)),
+            0,
+        );
+    }
+
     pub(super) async fn send(
         &mut self,
         transport: &mut DatagramTransport,
         packet: &[u8],
     ) -> io::Result<()> {
         let kind = packet[0];
+        let inclusive = self.profile.v3().is_some();
         if kind == INITIATION {
-            for junk in self
-                .profile
-                .handshake_junk
-                .generate(self.profile.junk_count)
-                .await?
-            {
+            let templates = match &self.profile.protocol {
+                Protocol::Legacy(handler) => handler.generate(self.profile.junk_count).await?,
+                Protocol::V3 { packets, .. } => packets.generate().await?,
+            };
+            for junk in templates {
                 transport.send(&junk).await?;
             }
             for _ in 0..self.profile.junk_count {
-                let length = choose_value(&self.profile.junk_size);
+                let length = choose_value(&self.profile.junk_size, inclusive);
                 self.fill_junk(length)?;
                 transport.send(&self.output).await?;
             }
         }
         let index = usize::from(kind - INITIATION);
         let padding = self.profile.padding[index];
-        if packet.len() + padding > MAX_DATAGRAM {
+        let wire_size = padding + packet.len();
+        let trailer = if kind == TRANSPORT {
+            0
+        } else {
+            let window = if kind == COOKIE {
+                v3::DEFAULT_UDP_WINDOW
+            } else {
+                self.udp_window
+            };
+            self.profile
+                .v3()
+                .and_then(|profile| profile.trailer(wire_size, window))
+                .unwrap_or_default()
+        };
+        if wire_size + trailer > MAX_DATAGRAM {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "AmneziaWG packet is too large",
@@ -279,16 +366,30 @@ impl Codec {
         self.fill_junk(padding)?;
         self.output.extend_from_slice(packet);
         let packet = &mut self.output[padding..];
-        let header = choose_value(&self.profile.headers[index]);
+        let header = choose_value(&self.profile.headers[index], inclusive);
         packet[..4].copy_from_slice(&header.to_le_bytes());
         match kind {
             INITIATION | RESPONSE => self.cookie.sent_handshake(packet, &self.remote_mac1),
             COOKIE => self.cookie.send_reply(packet)?,
             _ => {}
         }
+        if let Some(mut cipher) = self
+            .profile
+            .v3()
+            .and_then(|profile| profile.cipher(&self.output))
+        {
+            let length = v3::crypt_len(index, wire_size - padding);
+            cipher.apply_keystream(&mut self.output[padding..padding + length]);
+        }
+        if trailer != 0 {
+            self.output.resize(wire_size + trailer, 0);
+            rand::fill(&mut self.output[wire_size..]).map_err(io::Error::other)?;
+        }
         transport.send(&self.output).await?;
-        if kind != COOKIE {
-            self.profile.handshake_junk.count_packet();
+        if kind != COOKIE
+            && let Protocol::Legacy(handler) = &self.profile.protocol
+        {
+            handler.count_packet();
         }
         Ok(())
     }
