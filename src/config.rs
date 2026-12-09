@@ -20,6 +20,7 @@ use crate::{
         Binding, Protocol,
         access::{Access, Lan},
         named::{NamedListener, RawListener},
+        tcp_options::TcpOptions,
         tunnel::{RawTunnel, Tunnel},
     },
     outbound::{GroupOptions, Outbounds, RawOutbound, RawProvider as RawProxyProvider},
@@ -66,6 +67,10 @@ struct RawConfig {
     tun: crate::inbound::tun::RawTun,
     find_process_mode: FindMode,
     allow_lan: bool,
+    #[serde(deserialize_with = "yaml_bool")]
+    inbound_tfo: bool,
+    #[serde(deserialize_with = "yaml_bool")]
+    inbound_mptcp: bool,
     bind_address: Option<String>,
     #[serde(default = "default_lan_allowed_ips")]
     lan_allowed_ips: Option<Vec<IpNet>>,
@@ -176,6 +181,7 @@ pub struct Config {
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Config>,
     pub inbound: Access,
+    pub(crate) inbound_tcp: TcpOptions,
     pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
     pub(crate) sniffer: crate::tunnel::sniffer::Sniffer,
@@ -399,6 +405,10 @@ impl Config {
                 .map(|path| directory.join(path)),
             controller_routing_mark: raw.external_controller_routing_mark as u32,
             controller_cors: raw.external_controller_cors,
+            inbound_tcp: TcpOptions {
+                fast_open: raw.inbound_tfo,
+                multipath: raw.inbound_mptcp,
+            },
             controller_doh: raw.external_doh_server,
             controller_ui,
             controller_ui_update,

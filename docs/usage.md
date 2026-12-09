@@ -105,6 +105,7 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 - `tcp-concurrent: true` 允许并发尝试代理节点的多个 TCP 地址，使用首个已建立的连接。
 - `keep-alive-idle` 和 `keep-alive-interval` 的单位均为秒。在 Linux 上，零使用 15 秒默认值，负值保留系统的对应设置。`disable-keep-alive: true` 关闭 TCP 保活。
+- Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
 

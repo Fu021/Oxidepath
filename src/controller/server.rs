@@ -19,7 +19,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Config, runtime::Runtime, tunnel::statistics::Manager};
+use crate::{
+    config::Config, inbound::tcp_options::TcpOptions, runtime::Runtime, tunnel::statistics::Manager,
+};
 
 #[derive(Default)]
 pub(crate) struct Servers {
@@ -30,9 +32,9 @@ pub(crate) struct Servers {
 }
 
 impl Servers {
-    pub(crate) async fn bind_tcp(config: &Config) -> Option<TcpListener> {
+    pub(crate) async fn bind_tcp(config: &Config, tcp_options: TcpOptions) -> Option<TcpListener> {
         let address = config.controller.as_deref()?;
-        match bind_address(address, config.controller_routing_mark).await {
+        match bind_address(address, config.controller_routing_mark, tcp_options).await {
             Ok(listener) => Some(listener),
             Err(error) => {
                 eprintln!("oxidepath: bind controller {address}: {error}");
@@ -45,6 +47,7 @@ impl Servers {
         &mut self,
         config: Arc<Config>,
         tcp: Option<TcpListener>,
+        tcp_options: TcpOptions,
         runtime: &Arc<Runtime>,
         manager: &Arc<Manager>,
     ) {
@@ -57,7 +60,10 @@ impl Servers {
             self.spawn(listener, service, None);
         }
         if let Some(endpoint) = &config.controller_tls {
-            match endpoint.bind(config.controller_routing_mark).await {
+            match endpoint
+                .bind(config.controller_routing_mark, tcp_options)
+                .await
+            {
                 Ok(bound) => {
                     let service = super::endpoint(router.clone(), Arc::clone(&config), true);
                     if let Some(watcher) = bound.watcher {
@@ -120,6 +126,7 @@ impl Servers {
     pub(crate) async fn restart(
         &mut self,
         config: Arc<Config>,
+        tcp_options: TcpOptions,
         runtime: &Arc<Runtime>,
         manager: &Arc<Manager>,
     ) {
@@ -128,12 +135,16 @@ impl Servers {
         if let Some(path) = self.unix_path.take() {
             path.remove();
         }
-        let tcp = Self::bind_tcp(&config).await;
-        self.start(config, tcp, runtime, manager).await;
+        let tcp = Self::bind_tcp(&config, tcp_options).await;
+        self.start(config, tcp, tcp_options, runtime, manager).await;
     }
 }
 
-pub(super) async fn bind_address(address: &str, mark: u32) -> io::Result<TcpListener> {
+pub(super) async fn bind_address(
+    address: &str,
+    mark: u32,
+    tcp_options: TcpOptions,
+) -> io::Result<TcpListener> {
     let addresses = if let Some(port) = address
         .strip_prefix(':')
         .or_else(|| address.strip_prefix("0.0.0.0:"))
@@ -153,7 +164,7 @@ pub(super) async fn bind_address(address: &str, mark: u32) -> io::Result<TcpList
     };
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for address in addresses {
-        match bind_socket(address, mark) {
+        match bind_socket(address, mark, tcp_options) {
             Ok(listener) => return Ok(listener),
             Err(error) => last = error,
         }
@@ -161,8 +172,8 @@ pub(super) async fn bind_address(address: &str, mark: u32) -> io::Result<TcpList
     Err(last)
 }
 
-fn bind_socket(address: SocketAddr, mark: u32) -> io::Result<TcpListener> {
-    let socket = crate::runtime::listener_socket(address, socket2::Type::STREAM)?;
+fn bind_socket(address: SocketAddr, mark: u32, tcp_options: TcpOptions) -> io::Result<TcpListener> {
+    let socket = crate::runtime::listener_socket(address, socket2::Type::STREAM, tcp_options)?;
     #[cfg(target_os = "linux")]
     if mark != 0 {
         socket.set_mark(mark)?;

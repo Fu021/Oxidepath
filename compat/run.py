@@ -97,6 +97,7 @@ from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from hysteria_v1_hop_cases import exercise_hysteria_v1_hop
 from hysteria_v1_link_cases import exercise_hysteria_v1_links
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
+from inbound_tcp_options_cases import exercise_inbound_tcp_options
 from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
@@ -883,6 +884,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_controller_address(binary, running_process, check_config))
     results.update(exercise_controller_restart(binary, running_process))
     results.update(exercise_controller_geo_upgrade(binary, running_process))
+    results.update(exercise_inbound_tcp_options(binary))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),

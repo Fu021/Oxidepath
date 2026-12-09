@@ -10,7 +10,7 @@
 
 固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
-控制器路由标记用例在 `unshare -rn` 创建的临时网络命名空间内用 `ss` 观察 TCP 套接字，需要系统支持用户和网络命名空间及 iproute2。
+控制器路由标记和入站 TCP 选项用例使用 `unshare -rn` 创建临时网络命名空间，需要系统支持用户和网络命名空间及 iproute2。入站 TCP 选项用例还需要 Linux MPTCP 和 `pidfd_getfd`，用于读取测试进程的实际监听选项和验证内核回退。
 
 透明代理使用独立的 Linux 差分：`python3 compat/transparent_cases.py --candidate target/debug/oxidepath`。它需要 `unshare -rn`、`ip`、`nft`、可用的用户和网络命名空间，以及宿主机加载相应的 TPROXY 和 REDIRECT 模块。测试只修改临时网络命名空间，监听端口避开内核的临时端口范围，固定结果保存在 `transparent_expected.json`。同样可使用 `--reference-archive` 指定已下载的官方压缩包，运行前会校验 SHA-256。
 
@@ -18,7 +18,7 @@
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
-| 全局连接与测速选项 | `tcp-concurrent` 并发拨号，可通过 `PATCH /configs` 切换。代理节点解析使用静态 `hosts`。Linux TCP 入站和出站保活、默认出口网卡及路由标记的回环例外、控制器回显及 PATCH 生效范围。`unified-delay` 在同一 HTTP/1.1 连接发送第二次 HEAD，连接关闭时沿用首次结果。 | 双栈拨号选择与失败顺序、保活包间隔及其他入站、非回环网卡绑定与路由标记组合、其他平台的套接字选项、测速 HTTPS 和连接异常边界 |
+| 全局连接与测速选项 | `tcp-concurrent` 并发拨号，可通过 `PATCH /configs` 切换。代理节点解析使用静态 `hosts`。Linux TCP 入站和出站保活、默认出口网卡及路由标记的回环例外、控制器回显及 PATCH 生效范围。Linux mixed 和命名 HTTP 监听的 `inbound-tfo`、`inbound-mptcp`、内核禁用回退及重载后的套接字选项。`unified-delay` 在同一 HTTP/1.1 连接发送第二次 HEAD，连接关闭时沿用首次结果。 | 双栈拨号选择与失败顺序、保活包间隔及其他入站、非回环网卡绑定与路由标记组合、节点级 TCP Fast Open 和 MPTCP、其他平台的套接字选项、测速 HTTPS 和连接异常边界 |
 | 流量域名探测 | `sniffer` 对 HTTP/1、HTTP/2 与 TLS TCP 流量提取域名，可为域名规则提供匹配依据或改写目标。覆盖默认与自定义端口、旧字段、源与目标地址和域名过滤、规则订阅、`PATCH /configs` 和 `sniffHost` 元数据，另覆盖 VMess、VLESS、Trojan 与 Shadowsocks 命名 TCP 入站。QUIC UDP 用例覆盖 Initial 数据报乱序、合并、目标改写与以原目标地址回包。 | QUIC 版本与超时边界、Linux TUN 探测差分、DNS 映射与失败缓存的更多边界 |
 | 流量复用 | `smux` 支持 `h2mux`、`smux` v1 与 `yamux`。Shadowsocks 双向差分覆盖 TCP、带地址的 UDP、IPv6、空数据报、连接上限和流数限制、填充、`only-tcp`、半关闭和控制器字段。VMess、VLESS 与 Trojan 通过默认 h2mux 双向验证。 | TCP Brutal、统计细节、其他底层协议以及高负载和重连边界 |
 | 出站拨号链 | HTTP CONNECT 和 SOCKS5 的多级 `dialer-proxy`，覆盖选择组切换、TLS SOCKS5、节点引用校验和控制器回显。Shadowsocks 的 TCP 与 UoT 覆盖传统 AEAD 和 AEAD-2022 的无插件及 HTTP/TLS simple-obfs，还覆盖 ShadowTLS v1–v3 和 `v2ray-plugin` 的 WebSocket mux、WSS、HTTP Upgrade Fast Open。SOCKS5 经 SOCKS5 串联的 UDP 覆盖回环 IPv4/IPv6、空数据报和拨号代理拒绝 UDP。Shadowsocks 经 SOCKS5 转发原生 UDP，覆盖传统 AEAD、AEAD-2022 AES-GCM 和 ChaCha8-Poly1305 的 IPv6 与空数据报。Trojan 的 TCP 与 UDP 覆盖 TLS、带 Chrome 指纹的 WSS 和 gRPC，并核对 gRPC 共用拨号连接。AnyTLS 覆盖普通 TLS 与 Chrome 指纹的 TCP/UoT，以及前一条流结束后的会话复用和 `disable-reuse`。Snell 覆盖 v2 与 HTTP 混淆 v4 的半关闭和 TCP 连接复用，以及 v4/v6 UDP。VMess 与 VLESS 覆盖明文 TCP、带 Chrome 指纹的 WSS 和 gRPC 的 TCP/UDP 转发，并核对 gRPC 共用拨号连接。VLESS Vision 经 HTTP CONNECT 转发普通 TCP、可切换直传的内层 TLS 1.3 和 UDP。VLESS XHTTP 覆盖 HTTP/1.1 和 HTTP/2 经 CONNECT、HTTP/3 经 UDP SOCKS5、分离下载及带复用的连接。Hysteria2 与 TUIC 可经 SOCKS5 转发 QUIC 流量，覆盖 Hysteria2 的 Salamander 和 Gecko、TUIC v4 与 v5 的原生数据报、QUIC 单向流和 UoT。TCP 与 SOCKS5 UDP 的内部连接独立计数，关闭内层连接会结束对应会话。支持内联和文件订阅的节点级及订阅级拨号选项和覆写。 | Shadowsocks 其他 UDP 拨号代理与更多插件组合、VMess/VLESS 的 HTTP 与 HTTP/2 拨号差分、Hysteria2 跳端口和其他 UDP 拨号代理、其他协议经拨号代理建连、直接拨号链与其他统计边界 |

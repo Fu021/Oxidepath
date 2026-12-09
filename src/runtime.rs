@@ -21,7 +21,9 @@ use crate::{
     dns::{self, Resolver},
     inbound::{
         Binding, Protocol, quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp,
-        tcp, transparent,
+        tcp,
+        tcp_options::TcpOptions,
+        transparent,
         tunnel::{self, Bound, Tunnel},
     },
     outbound::SelectError,
@@ -56,7 +58,8 @@ pub async fn run(
     #[cfg(not(unix))]
     let shutdown = std::future::pending::<()>();
     tokio::pin!(shutdown);
-    let tcp_controller = Servers::bind_tcp(&config).await;
+    let startup_tcp = TcpOptions::default();
+    let tcp_controller = Servers::bind_tcp(&config, startup_tcp).await;
     let manager = Arc::new(Manager::default());
     let (runtime, mut events) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
@@ -66,6 +69,7 @@ pub async fn run(
         .start(
             Arc::clone(&snapshot.config),
             tcp_controller,
+            startup_tcp,
             &runtime,
             &manager,
         )
@@ -107,10 +111,11 @@ pub async fn run(
             },
             _ = &mut shutdown => break Ok(None),
             _ = reload_requested => {
+                let previous_tcp = runtime.snapshot().config.inbound_tcp;
                 match runtime.reload_on_signal(&reload).await {
                     Ok(()) => {
                         let config = Arc::clone(&runtime.snapshot().config);
-                        controllers.restart(config, &runtime, &manager).await;
+                        controllers.restart(config, previous_tcp, &runtime, &manager).await;
                         runtime.initialize_ui().await;
                     }
                     Err(error) => eprintln!("oxidepath: Parse config error: {error}"),
@@ -212,6 +217,7 @@ impl TunnelService {
 }
 
 struct InboundService {
+    tcp_options: TcpOptions,
     stop_udp: CancellationToken,
     tcp: Option<JoinHandle<()>>,
     udp: Option<JoinHandle<()>>,
@@ -531,23 +537,23 @@ impl Runtime {
     ) -> io::Result<Prepared> {
         let replaced = services
             .inbounds
-            .keys()
-            .filter(|key| {
+            .iter()
+            .filter(|(key, _)| {
                 !prepared.inbound_keys.contains(key)
                     && prepared
                         .deferred
                         .iter()
                         .any(|replacement| overlaps(key.address, replacement.address))
             })
-            .cloned()
+            .map(|(key, service)| (key.clone(), service.tcp_options))
             .collect::<Vec<_>>();
-        for key in &replaced {
+        for (key, _) in &replaced {
             services.inbounds.remove(key).unwrap().stop().await;
         }
         let result = prepared
             .deferred
             .iter()
-            .map(|key| bind_inbound(key).map(|bound| (key.clone(), bound)))
+            .map(|key| bind_inbound(key, prepared.tcp_options).map(|bound| (key.clone(), bound)))
             .collect::<io::Result<Vec<_>>>();
         match result {
             Ok(inbounds) => {
@@ -557,9 +563,9 @@ impl Runtime {
             Err(error) => {
                 drop(prepared);
                 let mut restore_errors = Vec::new();
-                for key in replaced {
-                    match bind_inbound(&key) {
-                        Ok(bound) => self.spawn_inbound(services, key, bound),
+                for (key, tcp_options) in replaced {
+                    match bind_inbound(&key, tcp_options) {
+                        Ok(bound) => self.spawn_inbound(services, key, bound, tcp_options),
                         Err(error) => restore_errors.push(error.to_string()),
                     }
                 }
@@ -596,7 +602,7 @@ impl Runtime {
             }
         }
         for (key, bound) in prepared.inbounds {
-            self.spawn_inbound(services, key, bound);
+            self.spawn_inbound(services, key, bound, prepared.tcp_options);
         }
         self.replace_tunnels(services).await;
         #[cfg(target_os = "linux")]
@@ -739,7 +745,13 @@ impl Runtime {
         }
     }
 
-    fn spawn_inbound(self: &Arc<Self>, services: &mut Services, key: Binding, bound: BoundInbound) {
+    fn spawn_inbound(
+        self: &Arc<Self>,
+        services: &mut Services,
+        key: Binding,
+        bound: BoundInbound,
+        tcp_options: TcpOptions,
+    ) {
         let stop_udp = CancellationToken::new();
         let (tcp, udp) = match bound {
             BoundInbound::Tcp(tcp, udp) => (
@@ -772,13 +784,20 @@ impl Runtime {
                 }
             })
         });
-        services
-            .inbounds
-            .insert(key, InboundService { stop_udp, tcp, udp });
+        services.inbounds.insert(
+            key,
+            InboundService {
+                tcp_options,
+                stop_udp,
+                tcp,
+                udp,
+            },
+        );
     }
 }
 
 struct Prepared {
+    tcp_options: TcpOptions,
     inbound_keys: HashSet<Binding>,
     inbounds: Vec<(Binding, BoundInbound)>,
     deferred: Vec<Binding>,
@@ -804,7 +823,7 @@ async fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
             deferred.push(key);
             continue;
         }
-        let bound = bind_inbound(&key)?;
+        let bound = bind_inbound(&key, config.inbound_tcp)?;
         inbounds.push((key, bound));
     }
     let dns = if let Some(address) = dns_address
@@ -819,6 +838,7 @@ async fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
         None
     };
     Ok(Prepared {
+        tcp_options: config.inbound_tcp,
         inbound_keys,
         inbounds,
         deferred,
@@ -834,8 +854,12 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
             || (right.ip().is_unspecified() && (right.is_ipv6() || left.is_ipv4())))
 }
 
-pub(crate) fn listener_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
-    let socket = Socket::new(Domain::for_address(address), kind, None)?;
+pub(crate) fn listener_socket(
+    address: SocketAddr,
+    kind: Type,
+    tcp_options: TcpOptions,
+) -> io::Result<Socket> {
+    let socket = tcp_options.socket(Domain::for_address(address), kind)?;
     if address.is_ipv6() && address.ip().is_unspecified() {
         socket.set_only_v6(false)?;
     }
@@ -846,8 +870,13 @@ pub(crate) fn listener_socket(address: SocketAddr, kind: Type) -> io::Result<Soc
     Ok(socket)
 }
 
-fn bind_socket(address: SocketAddr, kind: Type, transparent_proxy: bool) -> io::Result<Socket> {
-    let socket = listener_socket(address, kind)?;
+fn bind_socket(
+    address: SocketAddr,
+    kind: Type,
+    transparent_proxy: bool,
+    tcp_options: TcpOptions,
+) -> io::Result<Socket> {
+    let socket = listener_socket(address, kind, tcp_options)?;
     if transparent_proxy {
         transparent::prepare(&socket, address.is_ipv6(), kind == Type::DGRAM)?;
     }
@@ -861,24 +890,34 @@ enum BoundInbound {
     Quic(UdpSocket),
 }
 
-fn bind_inbound(key: &Binding) -> io::Result<BoundInbound> {
+fn bind_inbound(key: &Binding, tcp_options: TcpOptions) -> io::Result<BoundInbound> {
     let address = key.address;
     if key.protocol.is_quic() {
         return bind_inbound_udp(key).map(BoundInbound::Quic);
     }
-    let tcp = bind_socket(address, Type::STREAM, key.protocol == Protocol::Tproxy)
-        .and_then(|socket| {
-            socket.listen(1024)?;
-            TcpListener::from_std(socket.into())
-        })
-        .map_err(|error| io::Error::new(error.kind(), format!("bind {address}: {error}")))?;
+    let tcp = bind_socket(
+        address,
+        Type::STREAM,
+        key.protocol == Protocol::Tproxy,
+        tcp_options,
+    )
+    .and_then(|socket| {
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    })
+    .map_err(|error| io::Error::new(error.kind(), format!("bind {address}: {error}")))?;
     let udp = key.udp.then(|| bind_inbound_udp(key)).transpose()?;
     Ok(BoundInbound::Tcp(tcp, udp))
 }
 
 fn bind_inbound_udp(key: &Binding) -> io::Result<UdpSocket> {
     let address = key.address;
-    bind_socket(address, Type::DGRAM, key.protocol == Protocol::Tproxy)
-        .and_then(|socket| UdpSocket::from_std(socket.into()))
-        .map_err(|error| io::Error::new(error.kind(), format!("bind UDP {address}: {error}")))
+    bind_socket(
+        address,
+        Type::DGRAM,
+        key.protocol == Protocol::Tproxy,
+        TcpOptions::default(),
+    )
+    .and_then(|socket| UdpSocket::from_std(socket.into()))
+    .map_err(|error| io::Error::new(error.kind(), format!("bind UDP {address}: {error}")))
 }

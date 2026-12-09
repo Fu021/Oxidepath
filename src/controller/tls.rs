@@ -18,7 +18,7 @@ use tokio_rustls::{
     },
 };
 
-use crate::inbound::tls;
+use crate::inbound::{tcp_options::TcpOptions, tls};
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -43,12 +43,12 @@ pub(super) struct Bound {
 }
 
 impl Endpoint {
-    pub(super) async fn bind(&self, mark: u32) -> io::Result<Bound> {
+    pub(super) async fn bind(&self, mark: u32, tcp_options: TcpOptions) -> io::Result<Bound> {
         let endpoint = self.clone();
         let (config, watcher) = tokio::task::spawn_blocking(move || endpoint.configure())
             .await
             .map_err(io::Error::other)??;
-        let listener = super::server::bind_address(&self.address, mark).await?;
+        let listener = super::server::bind_address(&self.address, mark, tcp_options).await?;
         Ok(Bound {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
