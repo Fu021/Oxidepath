@@ -59,8 +59,9 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
             directory, authority, "anytls-ech",
             f"subjectAltName=DNS:{PRIVATE_NAME}\nextendedKeyUsage=serverAuth\n",
         )
-        upstream, proxy = available_ports(2, udp=True)
+        upstream, proxy, upstream_ready = available_ports(3, udp=True)
         server_config = {
+            "mixed-port": upstream_ready,
             "listeners": [{
                 "name": "server", "type": "anytls", "listen": LOOPBACK, "port": upstream,
                 "users": {"test": PASSWORD}, "certificate": certificate.read_text(),
@@ -99,6 +100,7 @@ def exercise_anytls_ech(binary, reference, running_service, check_config, socks_
         upstream_url = lambda server: f"udp://{LOOPBACK}:{server.server_address[1]}"
         environment = {"SSL_CERT_FILE": str(authority[0])}
         with running_service(reference, json.dumps(server_config), upstream):
+            wait_for_stream(upstream_ready, ready)
             for label, ech, success in options + [
                 ("dns-override", {"enable": True, "query-server-name": "anytls-override.test"}, True),
             ]:

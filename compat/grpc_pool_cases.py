@@ -194,9 +194,10 @@ def exercise_grpc_pool(binary, reference, running_service, socks_address):
         trust = {"SSL_CERT_FILE": str(authority[0])}
         listeners = []
         profiles = {}
+        upstream_ready, *ports = available_ports(6, udp=True)
         for (kind, secure), port in zip(
             (("vless", False), ("vless", True), ("vmess", False), ("vmess", True), ("trojan", True)),
-            available_ports(5, udp=True), strict=True,
+            ports, strict=True,
         ):
             label = f"{kind}-{'tls' if secure else 'clear'}"
             credentials = {"password": PASSWORD} if kind == "trojan" else {"uuid": UUID}
@@ -214,7 +215,7 @@ def exercise_grpc_pool(binary, reference, running_service, socks_address):
                 if kind == "vmess":
                     node.update(cipher="aes-128-gcm", alterId=0)
             profiles[label] = (node, port, not secure)
-        server = {"listeners": listeners, "rules": ["MATCH,DIRECT"]}
+        server = {"listeners": listeners, "mixed-port": upstream_ready, "rules": ["MATCH,DIRECT"]}
         variants = (
             ("default", None),
             ("max-connections", {"max-connections": 3}),
@@ -225,6 +226,7 @@ def exercise_grpc_pool(binary, reference, running_service, socks_address):
             ("numeric-text", {"max-connections": "0x3", "min-streams": "0b10"}),
         )
         with running_service(reference, json.dumps(server), listeners[0]["port"]):
+            wait_for_stream(upstream_ready, ready)
             for label, profile in profiles.items():
                 cases = variants if label == "vless-clear" else variants[:1]
                 for option, options in cases:
