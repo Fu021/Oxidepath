@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{Config, ControllerOverrides, LogLevel, SettingsPatch},
-    controller::server::Servers,
+    controller::{server::Servers, storage::Store},
     dns::{self, Resolver},
     inbound::{
         Binding, Protocol, quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp,
@@ -228,6 +228,7 @@ pub struct Runtime {
     services: Arc<Mutex<Services>>,
     provider_updates: Arc<AsyncRwLock<()>>,
     ui_updates: Mutex<()>,
+    pub(crate) storage: Arc<Store>,
     manager: Arc<Manager>,
     failures: mpsc::UnboundedSender<io::Error>,
     directory: PathBuf,
@@ -244,6 +245,7 @@ impl Runtime {
         let (failures, receiver) = mpsc::unbounded_channel();
         let snapshot = Snapshot::new(config, &manager);
         snapshot.initialize_providers().await;
+        let storage = Arc::new(Store::open(&directory).await);
         let runtime = Arc::new(Self {
             current: RwLock::new(Arc::new(snapshot)),
             services: Arc::new(Mutex::new(Services {
@@ -256,6 +258,7 @@ impl Runtime {
             })),
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
+            storage,
             manager,
             failures,
             directory,

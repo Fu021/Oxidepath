@@ -33,13 +33,19 @@ mod dns_query;
 mod doh;
 mod logs;
 pub(crate) mod server;
+pub(crate) mod storage;
 pub(crate) mod tls;
 pub(crate) mod ui;
 #[cfg(unix)]
 mod unix;
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "message": message }))).into_response()
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        format!("{}\n", json!({ "message": message })),
+    )
+        .into_response()
 }
 
 async fn authorize(State(config): State<Arc<Config>>, request: Request, next: Next) -> Response {
@@ -942,6 +948,13 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
         .route("/upgrade/ui", post(update_ui))
+        .route(
+            "/storage/{key}",
+            get(storage::get)
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED })
+                .put(storage::put)
+                .delete(storage::delete),
+        )
         .fallback(fallback)
         .layer(Extension(proxy_state))
         .layer(Extension(manager))

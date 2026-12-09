@@ -93,6 +93,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码。没有有效用户名时返回 `null`。该接口的 `etag-support` 和 `global-ua` 反映当前配置，重载后随之更新。
 
+面板可通过 `GET`、`PUT` 和 `DELETE /storage/{key}` 持久化 JSON。键按 URL 路径段编码，`PUT` 保留请求中的 JSON 原文，缺失键返回 `null`。存储总容量为 1 MiB，键最长 64 字节。空间不足时按最近写入时间从旧到新淘汰键。数据保存在配置目录中的 `oxidepath-storage.json`，重载和重启后继续可用。
+
 ## 全局拨号与测速
 
 - `tcp-concurrent: true` 允许并发尝试代理节点的多个 TCP 地址，使用首个已建立的连接。
