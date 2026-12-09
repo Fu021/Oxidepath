@@ -87,6 +87,7 @@ pub async fn run(
         }
     }
     drop(snapshot);
+    runtime.initialize_ui().await;
     let ticker = tokio::spawn(Arc::clone(&manager).tick());
     let result = loop {
         let reload_requested = async {
@@ -103,6 +104,7 @@ pub async fn run(
                     Ok(()) => {
                         let config = Arc::clone(&runtime.snapshot().config);
                         controllers.restart(config, &runtime, &manager).await;
+                        runtime.initialize_ui().await;
                     }
                     Err(error) => eprintln!("oxidepath: Parse config error: {error}"),
                 }
@@ -225,6 +227,7 @@ pub struct Runtime {
     current: RwLock<Arc<Snapshot>>,
     services: Arc<Mutex<Services>>,
     provider_updates: Arc<AsyncRwLock<()>>,
+    ui_updates: Mutex<()>,
     manager: Arc<Manager>,
     failures: mpsc::UnboundedSender<io::Error>,
     directory: PathBuf,
@@ -252,6 +255,7 @@ impl Runtime {
                 providers: JoinSet::new(),
             })),
             provider_updates: Arc::default(),
+            ui_updates: Mutex::default(),
             manager,
             failures,
             directory,
@@ -268,6 +272,29 @@ impl Runtime {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.current.read().unwrap())
+    }
+
+    async fn initialize_ui(self: &Arc<Self>) {
+        if self.snapshot().config.controller_ui_update.automatic()
+            && let Err(error) = self.update_ui(true).await
+        {
+            eprintln!("oxidepath: {error}");
+        }
+    }
+
+    pub(crate) async fn update_ui(self: &Arc<Self>, automatic: bool) -> Result<(), String> {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let _updating = runtime.ui_updates.lock().await;
+            let snapshot = runtime.snapshot();
+            snapshot
+                .config
+                .controller_ui_update
+                .refresh(&snapshot, automatic)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub(crate) fn patch_settings(&self, patch: SettingsPatch) {
@@ -423,7 +450,7 @@ impl Runtime {
         let updates = Arc::clone(&self.provider_updates);
         let (result, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _provider_updates = updates.write_owned().await;
+            let provider_updates = updates.write_owned().await;
             let snapshot = Snapshot::new(config, &runtime.manager);
             snapshot.initialize_providers().await;
             let prepared = match runtime.rebind(&mut services, prepared).await {
@@ -444,6 +471,11 @@ impl Runtime {
                 *current = Arc::new(snapshot);
             }
             runtime.replace(&mut services, prepared).await;
+            drop(services);
+            drop(provider_updates);
+            if !replace_controller {
+                runtime.initialize_ui().await;
+            }
             let _ = result.send(Ok(()));
         });
         receive.await.map_err(|error| error.to_string())?

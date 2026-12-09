@@ -80,7 +80,7 @@ impl RemoteProvider {
     ) -> io::Result<Download> {
         time::timeout(
             Duration::from_secs(20),
-            self.fetch(Some(snapshot), etag, observe_headers),
+            self.fetch(Some(snapshot), etag, observe_headers, true),
         )
         .await?
     }
@@ -91,11 +91,23 @@ impl RemoteProvider {
     ) -> io::Result<Vec<u8>> {
         let Download::Changed { contents, .. } = time::timeout(
             Duration::from_secs(90),
-            self.fetch(snapshot, None, async |_| {}),
+            self.fetch(snapshot, None, async |_| {}, true),
         )
         .await??
         else {
             return Err(io::Error::other("unexpected 304 database response"));
+        };
+        Ok(contents)
+    }
+
+    pub(crate) async fn download_response_body(&self, snapshot: &Snapshot) -> io::Result<Vec<u8>> {
+        let Download::Changed { contents, .. } = time::timeout(
+            Duration::from_secs(90),
+            self.fetch(Some(snapshot), None, async |_| {}, false),
+        )
+        .await??
+        else {
+            return Err(io::Error::other("unexpected conditional response"));
         };
         Ok(contents)
     }
@@ -105,6 +117,7 @@ impl RemoteProvider {
         snapshot: Option<&Snapshot>,
         etag: Option<HeaderValue>,
         observe_headers: impl AsyncFnOnce(&HeaderMap),
+        require_success: bool,
     ) -> io::Result<Download> {
         let mut headers = self.headers.clone();
         let user_agent = snapshot.map_or(DEFAULT_USER_AGENT, |snapshot| &snapshot.config.global_ua);
@@ -157,7 +170,7 @@ impl RemoteProvider {
         if response.status() == StatusCode::NOT_MODIFIED && conditional {
             return Ok(Download::NotModified);
         }
-        if !response.status().is_success() {
+        if require_success && !response.status().is_success() {
             return Err(io::Error::other(response.status().to_string()));
         }
         let etag = self

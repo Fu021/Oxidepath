@@ -12,6 +12,8 @@ use axum::{
 
 use crate::http_files;
 
+pub(crate) mod update;
+
 pub(crate) fn configured_path(
     directory: &Path,
     root: Option<&Path>,

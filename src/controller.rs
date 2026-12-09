@@ -74,6 +74,13 @@ async fn hello() -> Json<Value> {
     Json(json!({"hello": "oxidepath"}))
 }
 
+async fn update_ui(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
+    match runtime.update_ui(false).await {
+        Ok(()) => Json(json!({ "status": "ok" })).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
 async fn version() -> Json<Value> {
     Json(json!({"meta": true, "version": env!("CARGO_PKG_VERSION")}))
 }
@@ -934,6 +941,7 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
+        .route("/upgrade/ui", post(update_ui))
         .fallback(fallback)
         .layer(Extension(proxy_state))
         .layer(Extension(manager))

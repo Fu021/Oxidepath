@@ -109,6 +109,7 @@ struct RawConfig {
     external_doh_server: String,
     external_ui: Option<PathBuf>,
     external_ui_name: Option<PathBuf>,
+    external_ui_url: Option<String>,
     secret: String,
     tls: crate::controller::tls::Material,
 }
@@ -183,6 +184,7 @@ pub struct Config {
     pub(crate) controller_cors: CorsSettings,
     pub(crate) controller_doh: String,
     pub(crate) controller_ui: Option<PathBuf>,
+    pub(crate) controller_ui_update: crate::controller::ui::update::Update,
     pub secret: String,
     pub(crate) geodata: Geodata,
     pub(crate) geo_auto_update: bool,
@@ -255,7 +257,9 @@ impl Config {
         }
         let mut config = Self::from_raw(raw, directory, geodata)?;
         if let Some(path) = overrides.and_then(|overrides| overrides.ui_path.as_ref()) {
-            config.controller_ui = Some(directory.join(path));
+            let root = directory.join(path);
+            config.controller_ui_update.set_root(root.clone());
+            config.controller_ui = Some(root);
         }
         Ok(config)
     }
@@ -343,6 +347,12 @@ impl Config {
             raw.external_ui.as_deref(),
             raw.external_ui_name.as_deref(),
         )?;
+        let controller_ui_update = crate::controller::ui::update::Update::new(
+            directory,
+            controller_ui.clone(),
+            raw.external_ui_name,
+            raw.external_ui_url,
+        );
         let hosts = Arc::new(Hosts::parse(raw.hosts, raw.dns.use_system_hosts())?);
         let named_listeners = NamedListener::parse_all(raw.listeners, directory)?;
         let mut tunnels = Vec::new();
@@ -392,6 +402,7 @@ impl Config {
             controller_cors: raw.external_controller_cors,
             controller_doh: raw.external_doh_server,
             controller_ui,
+            controller_ui_update,
             secret: raw.secret,
             geodata,
             geo_auto_update: raw.geo_auto_update,
