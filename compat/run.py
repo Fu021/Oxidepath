@@ -52,6 +52,7 @@ from controller_cases import (
 )
 from controller_unix_cases import exercise_controller_unix
 from controller_tls_cases import exercise_controller_tls
+from controller_doh_cases import exercise_controller_doh
 from signal_reload_cases import exercise_signal_reload
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
@@ -867,6 +868,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_controller_overrides(binary))
     results.update(exercise_controller_unix(binary, running_process, check_config))
     results.update(exercise_controller_tls(binary, running_process, check_config))
+    results.update(exercise_controller_doh(binary, running_process))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),

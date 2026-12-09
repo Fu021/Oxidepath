@@ -30,6 +30,7 @@ use crate::{
 
 mod cors;
 mod dns_query;
+mod doh;
 mod logs;
 pub(crate) mod server;
 pub(crate) mod tls;
@@ -932,6 +933,7 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
+        .fallback(doh::fallback)
         .layer(Extension(proxy_state))
         .layer(Extension(manager))
         .layer(Extension(runtime))

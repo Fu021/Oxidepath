@@ -17,6 +17,7 @@ use hickory_proto::{
         DNSClass, Name, RData, Record, RecordType,
         rdata::{A, AAAA, CNAME, svcb::SvcParamValue},
     },
+    serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
 };
 use ipnet::IpNet;
 use lru::LruCache;
@@ -874,17 +875,7 @@ impl Resolver {
             )
             .await
         };
-        set_request_metadata(&request, &mut response);
-        if let Some(edns) = &request.edns
-            && response.edns.is_none()
-            && response.metadata.response_code != ResponseCode::ServFail
-        {
-            let mut reply_edns = Edns::new();
-            reply_edns
-                .set_max_payload(RESPONSE_EDNS_SIZE)
-                .set_dnssec_ok(edns.flags().dnssec_ok);
-            response.edns = Some(reply_edns);
-        }
+        prepare_reply(&request, &mut response);
         let payload = response.to_vec().ok()?;
         let limit = request
             .edns
@@ -1150,6 +1141,20 @@ fn set_request_metadata(request: &Message, response: &mut Message) {
     response.queries.clone_from(&request.queries);
 }
 
+fn prepare_reply(request: &Message, response: &mut Message) {
+    set_request_metadata(request, response);
+    if let Some(edns) = &request.edns
+        && response.edns.is_none()
+        && response.metadata.response_code != ResponseCode::ServFail
+    {
+        let mut reply_edns = Edns::new();
+        reply_edns
+            .set_max_payload(RESPONSE_EDNS_SIZE)
+            .set_dnssec_ok(edns.flags().dnssec_ok);
+        response.edns = Some(reply_edns);
+    }
+}
+
 fn empty_response(request: &Message, code: ResponseCode) -> Message {
     let mut message = Message::error_msg(request.metadata.id, request.metadata.op_code, code);
     message.metadata.authoritative = code == ResponseCode::NoError;
@@ -1248,6 +1253,96 @@ pub(crate) async fn respond_hijacked(
     let mut response = empty_response(&request, ResponseCode::ServFail);
     set_request_metadata(&request, &mut response);
     response.to_vec().ok()
+}
+
+pub(crate) async fn respond_doh(
+    packet: &[u8],
+    snapshot: &crate::runtime::Snapshot,
+) -> Result<Vec<u8>, &'static str> {
+    let mut request = decode_doh_message(packet)?;
+    request.queries.truncate(1);
+    let dns = snapshot
+        .config
+        .dns
+        .as_ref()
+        .ok_or("DNS section is disabled")?;
+    let resolver = snapshot
+        .resolver
+        .as_ref()
+        .ok_or("DNS section is disabled")?;
+    let mut response = if request.queries.is_empty() {
+        empty_response(&request, ResponseCode::ServFail)
+    } else {
+        let mut lookup = request.clone();
+        lookup.metadata.message_type = MessageType::Query;
+        lookup.metadata.op_code = OpCode::Query;
+        timeout(
+            DNS_TIMEOUT,
+            resolver.answer(
+                &lookup,
+                dns,
+                &snapshot.config.hosts,
+                snapshot.config.log_level() >= LogLevel::Warning,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| empty_response(&request, ResponseCode::ServFail))
+    };
+    response.metadata.message_type = MessageType::Response;
+    response.metadata.op_code = request.metadata.op_code;
+    response.metadata.authoritative = response.metadata.response_code != ResponseCode::ServFail;
+    prepare_reply(&request, &mut response);
+    let limit = request
+        .edns
+        .as_ref()
+        .map_or(512, |edns| edns.max_payload().clamp(512, HIJACK_UDP_LIMIT));
+    encode_doh_reply(response, limit).ok_or("dns: packing failed")
+}
+
+fn decode_doh_message(packet: &[u8]) -> Result<Message, &'static str> {
+    const OVERFLOW: &str = "dns: overflow unpacking uint16";
+    if let Ok(message) = Message::from_vec(packet) {
+        return Ok(message);
+    }
+    if packet.len() < 12 {
+        return Err(OVERFLOW);
+    }
+    if packet[4..12] != [0, 1, 0, 0, 0, 0, 0, 0] {
+        return Err("dns: bad question name");
+    }
+    let mut question = BinDecoder::new(packet).clone(12);
+    Name::read(&mut question).map_err(|_| "dns: bad question name")?;
+    if !matches!(question.len(), 0 | 2) {
+        return Err(OVERFLOW);
+    }
+    // A question ending at the name or type uses zero for the absent fields.
+    let mut padded = packet.to_vec();
+    padded.resize(padded.len() + 4 - question.len(), 0);
+    Message::from_vec(&padded).map_err(|_| OVERFLOW)
+}
+
+fn encode_doh_reply(mut response: Message, limit: u16) -> Option<Vec<u8>> {
+    let complete = response.to_vec().ok()?;
+    if complete.len() <= usize::from(limit) {
+        return Some(complete);
+    }
+    let edns = response.edns.take();
+    let opt_size = if let Some(edns) = &edns {
+        let mut opt = Vec::new();
+        Record::from(edns)
+            .emit(&mut BinEncoder::new(&mut opt))
+            .ok()?;
+        u16::try_from(opt.len()).ok()?
+    } else {
+        0
+    };
+    let mut limited = Vec::new();
+    let mut encoder = BinEncoder::new(&mut limited);
+    encoder.set_max_size(limit.checked_sub(opt_size)?);
+    response.emit(&mut encoder).ok()?;
+    let mut message = Message::from_vec(&limited).ok()?;
+    message.edns = edns;
+    message.to_vec().ok()
 }
 
 pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {

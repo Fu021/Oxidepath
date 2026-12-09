@@ -405,6 +405,9 @@ impl Runtime {
             config
                 .controller_unix
                 .clone_from(&previous.config.controller_unix);
+            config
+                .controller_doh
+                .clone_from(&previous.config.controller_doh);
             config.secret.clone_from(&previous.config.secret);
         }
         let prepared = prepare(&config, &services)

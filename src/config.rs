@@ -106,6 +106,7 @@ struct RawConfig {
     external_controller_tls: String,
     external_controller_unix: Option<PathBuf>,
     external_controller_cors: CorsSettings,
+    external_doh_server: String,
     secret: String,
     tls: crate::controller::tls::Material,
 }
@@ -178,6 +179,7 @@ pub struct Config {
     pub(crate) controller_tls: Option<crate::controller::tls::Endpoint>,
     pub(crate) controller_unix: Option<PathBuf>,
     pub(crate) controller_cors: CorsSettings,
+    pub(crate) controller_doh: String,
     pub secret: String,
     pub(crate) geodata: Geodata,
     pub(crate) geo_auto_update: bool,
@@ -375,6 +377,7 @@ impl Config {
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(|path| directory.join(path)),
             controller_cors: raw.external_controller_cors,
+            controller_doh: raw.external_doh_server,
             secret: raw.secret,
             geodata,
             geo_auto_update: raw.geo_auto_update,
