@@ -20,6 +20,7 @@
 | --- | --- | --- |
 | 全局连接与测速选项 | `tcp-concurrent` 并发拨号，可通过 `PATCH /configs` 切换。代理节点解析使用静态 `hosts`。Linux TCP 入站和出站保活、默认出口网卡及路由标记的回环例外、控制器回显及 PATCH 生效范围。Linux mixed、命名 HTTP、DNS 和端口转发监听的 `inbound-tfo`、`inbound-mptcp`、内核禁用回退及重载后的套接字选项。`unified-delay` 在同一 HTTP/1.1 连接发送第二次 HEAD，连接关闭时沿用首次结果。 | 双栈拨号选择与失败顺序、保活包间隔及其他入站、非回环网卡绑定与路由标记组合、其他代理协议的节点级 TCP Fast Open 和 MPTCP、其他平台的套接字选项、测速 HTTPS 和连接异常边界 |
 | 命名直连出站 | `type: direct` 经选择组转发 TCP 和 UDP。覆盖 IPv4/IPv6 地址族限制、Linux 节点级 TCP Fast Open、MPTCP 和内核回退、非回环套接字的出接口与路由标记、控制器回显、经命名直连的 TCP/UDP DNS 上游。 | 多地址偏好与并发拨号组合、跨平台选项及更多拨号链组合 |
+| 命名 DNS 和拒绝出站 | `type: dns` 和 `type: reject` 可经选择组应用。覆盖 TCP DNS 帧、UDP 应答源、DNS 禁用时的 `SERVFAIL`、拒绝后关闭 TCP、丢弃 UDP，以及控制器字段。 | 长连接跨重载、异常及大报文边界 |
 | HTTP CONNECT 和 SOCKS5 节点拨号 | 节点地址族、Linux TCP Fast Open、MPTCP 和禁用时回退、出口网卡与路由标记。覆盖内联订阅、SOCKS5 UDP 中继，以及 `dialer-proxy` 使用内置或命名直连时的套接字选项。 | 多地址并发及更多拨号链和平台组合 |
 | 流量域名探测 | `sniffer` 对 HTTP/1、HTTP/2 与 TLS TCP 流量提取域名，可为域名规则提供匹配依据或改写目标。覆盖默认与自定义端口、旧字段、源与目标地址和域名过滤、规则订阅、`PATCH /configs` 和 `sniffHost` 元数据，另覆盖 VMess、VLESS、Trojan 与 Shadowsocks 命名 TCP 入站。QUIC UDP 用例覆盖 Initial 数据报乱序、合并、目标改写与以原目标地址回包。 | QUIC 版本与超时边界、Linux TUN 探测差分、DNS 映射与失败缓存的更多边界 |
 | 流量复用 | `smux` 支持 `h2mux`、`smux` v1 与 `yamux`。Shadowsocks 双向差分覆盖 TCP、带地址的 UDP、IPv6、空数据报、连接上限和流数限制、填充、`only-tcp`、半关闭和控制器字段。VMess、VLESS 与 Trojan 通过默认 h2mux 双向验证。 | TCP Brutal、统计细节、其他底层协议以及高负载和重连边界 |

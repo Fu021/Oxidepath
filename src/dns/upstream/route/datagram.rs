@@ -8,8 +8,8 @@ use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, MuxAssociation, ShadowsocksAssociation, Socks5Association,
-        TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
+        AnyTlsAssociation, Entry, LocalKind, MuxAssociation, ShadowsocksAssociation,
+        Socks5Association, TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
         WireGuardAssociation, encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
@@ -61,7 +61,7 @@ impl Datagram {
         let config = &dialer.resolver.config;
         let resolver = Some(dialer.resolver.as_ref());
         let transport = match entry.udp_adapter() {
-            Entry::Direct(node) => {
+            Entry::Local(node) if node.kind == LocalKind::Direct => {
                 Transport::Direct(egress::udp_with(address, node.dialing.socket_options()).await?)
             }
             Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
@@ -141,7 +141,9 @@ impl Datagram {
             Entry::WireGuard(proxy) => Transport::WireGuard(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
-            Entry::Http(_) | Entry::Rematch(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Entry::Http(_) | Entry::Rematch(_) | Entry::Local(_) => {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
         };
         Ok(Self { address, transport })
     }

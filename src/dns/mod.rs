@@ -51,7 +51,7 @@ use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const HIJACK_UDP_LIMIT: u16 = 2048;
+pub(crate) const HIJACK_UDP_LIMIT: u16 = 2048;
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
 const RESPONSE_EDNS_SIZE: u16 = 1232;
 const HOSTS_TTL: u32 = 10;
@@ -1251,7 +1251,7 @@ pub async fn serve_tcp(tcp: TcpListener, runtime: Arc<crate::runtime::Runtime>) 
 }
 
 pub(crate) async fn serve_connection(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     runtime: &crate::runtime::Runtime,
     hijacked: bool,
 ) {
@@ -1260,16 +1260,47 @@ pub(crate) async fn serve_connection(
     } else {
         DNS_TIMEOUT
     };
-    while let Ok(Ok(request)) = timeout(read_timeout, read_frame(&mut stream)).await {
+    serve_frames(stream, Some(read_timeout), move |request| async move {
         let snapshot = runtime.snapshot();
-        let response = if hijacked {
+        if hijacked {
             respond_hijacked(&request, &snapshot, false).await
         } else if let Some(resolver) = &snapshot.resolver {
             resolver.respond(&request, &snapshot.config, None).await
         } else {
             None
+        }
+    })
+    .await;
+}
+
+pub(crate) async fn relay_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    config: &Config,
+    resolver: Option<&Resolver>,
+) {
+    serve_frames(stream, None, move |request| async move {
+        relay_message(&request, config, resolver, false).await
+    })
+    .await;
+}
+
+async fn serve_frames<Reply>(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    read_timeout: Option<Duration>,
+    respond: impl Fn(Vec<u8>) -> Reply,
+) where
+    Reply: std::future::Future<Output = Option<Vec<u8>>> + Send,
+{
+    loop {
+        let read = read_frame(&mut stream);
+        let request = match read_timeout {
+            Some(deadline) => timeout(deadline, read).await.ok().and_then(Result::ok),
+            None => read.await.ok(),
         };
-        let Some(response) = response else {
+        let Some(request) = request else {
+            break;
+        };
+        let Some(response) = respond(request).await else {
             break;
         };
         if !matches!(
@@ -1286,10 +1317,19 @@ pub(crate) async fn respond_hijacked(
     snapshot: &crate::runtime::Snapshot,
     udp: bool,
 ) -> Option<Vec<u8>> {
-    if let Some(resolver) = &snapshot.resolver
+    relay_message(packet, &snapshot.config, snapshot.resolver.as_deref(), udp).await
+}
+
+async fn relay_message(
+    packet: &[u8],
+    config: &Config,
+    resolver: Option<&Resolver>,
+    udp: bool,
+) -> Option<Vec<u8>> {
+    if let Some(resolver) = resolver
         && let Ok(response) = timeout(
             DNS_TIMEOUT,
-            resolver.respond(packet, &snapshot.config, udp.then_some(HIJACK_UDP_LIMIT)),
+            resolver.respond(packet, config, udp.then_some(HIJACK_UDP_LIMIT)),
         )
         .await
     {

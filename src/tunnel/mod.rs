@@ -39,7 +39,7 @@ use tokio_util::either::Either;
 
 use crate::{
     config::Config,
-    dns::{MappedHost, Resolver},
+    dns::{self, MappedHost, Resolver},
     egress,
     outbound::{
         Dialing, Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream,
@@ -313,6 +313,19 @@ async fn dial_policy_endpoint(
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let shared_resolver = resolver;
     let resolver = resolver.map(Arc::as_ref);
+    if policy.is_dns() {
+        let (stream, relay) = tokio::io::duplex(65536);
+        let config = Arc::clone(config);
+        let resolver = shared_resolver.cloned();
+        tokio::spawn(async move {
+            dns::relay_connection(relay, &config, resolver.as_deref()).await;
+        });
+        let address = target.host.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        return Ok((chained_stream(Box::new(stream)), address));
+    }
+    if matches!(policy, Policy::Proxy(_)) && policy.is_reject() {
+        return Ok((rejected(false), IpAddr::from([0, 0, 0, 0])));
+    }
     if let Some(node) = policy.direct_node() {
         let (stream, address) =
             dial_tcp(target, config, resolver, false, Some(&node.dialing)).await?;
@@ -416,7 +429,7 @@ async fn dial_policy_endpoint(
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
                 proxy.connect(stream, target, config, resolver).await?,
             )))),
-            Entry::Direct(_)
+            Entry::Local(_)
             | Entry::AnyTls(_)
             | Entry::Hysteria(_)
             | Entry::Hysteria2(_)

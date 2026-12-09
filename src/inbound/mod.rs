@@ -404,7 +404,10 @@ impl Peer {
         let (stream, remote) = match route.selection.policy {
             Policy::Reject => (rejected(false), String::new()),
             Policy::RejectDrop => (rejected(true), String::new()),
-            Policy::Proxy(ref proxy) if matches!(proxy.as_ref(), Entry::Rematch(_)) => {
+            Policy::Proxy(ref proxy)
+                if route.selection.policy.is_reject()
+                    || matches!(proxy.as_ref(), Entry::Rematch(_)) =>
+            {
                 (rejected(false), String::new())
             }
             _ => {

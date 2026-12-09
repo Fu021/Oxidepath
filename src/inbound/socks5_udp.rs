@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     net::UdpSocket,
     sync::{Mutex, Semaphore, mpsc},
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
-    egress,
+    dns, egress,
     outbound::{
         AnyTlsAssociation, Entry, MuxAssociation, Policy, ShadowsocksAssociation,
         Socks5Association, Socks5Controls, Socks5Datagrams, TrojanAssociation, TuicAssociation,
@@ -508,6 +509,8 @@ pub(super) async fn run_session(
     let mut packet_association = None;
     let mut first = true;
     let mut direct_route = false;
+    let mut dns_route = false;
+    let mut dns_queries = FuturesUnordered::new();
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
     let mut buffer4 = vec![0; MAX_PACKET];
@@ -555,7 +558,7 @@ pub(super) async fn run_session(
                         Duration::from_secs(10),
                         route_target(target, source, config, resolver, Network::Udp),
                     ).await else { break };
-                    if matches!(selection.policy, Policy::Reject | Policy::RejectDrop) {
+                    if selection.policy.is_reject() {
                         break;
                     }
                     if matches!(&selection.policy, Policy::Proxy(proxy) if
@@ -570,6 +573,7 @@ pub(super) async fn run_session(
                     }
                     target = routed;
                     direct_route = selection.policy.is_direct();
+                    dns_route = selection.policy.is_dns();
                     route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules));
                 } else if cached.is_none()
                     && let Some(ip) = original_ip
@@ -599,7 +603,11 @@ pub(super) async fn run_session(
                 } else {
                     None
                 };
-                let address = if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
+                let address = if dns_route {
+                    let address = target.host.parse::<IpAddr>().ok().or(original_ip)
+                        .unwrap_or(IpAddr::from([127, 0, 0, 2]));
+                    SocketAddr::new(address, target.port)
+                } else if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
                     (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &packet_association)
                 {
                     if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
@@ -817,7 +825,7 @@ pub(super) async fn run_session(
                         }
                         _ => break,
                     }
-                } else {
+                } else if !dns_route {
                     let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
                     let options = route_info
                         .as_ref()
@@ -856,8 +864,21 @@ pub(super) async fn run_session(
                 if let Some(original_ip) = original_ip {
                     reverse.entry(address.ip()).or_insert(original_ip);
                 }
+                if dns_route && packet.payload.len() <= usize::from(dns::HIJACK_UDP_LIMIT)
+                    && dns_queries.len() < QUEUE_SIZE
+                {
+                    dns_queries.push(async move {
+                        (address, dns::respond_hijacked(&packet.payload, snapshot, true).await)
+                    });
+                }
                 first = false;
                 expires = Instant::now() + IDLE_TIMEOUT;
+            }
+            Some((source, response)) = dns_queries.next() => {
+                if let Some(response) = response {
+                    send_reply(&mut reply, source, &response, &reverse, guard.as_ref(), &mut encoded).await;
+                    expires = Instant::now() + IDLE_TIMEOUT;
+                }
             }
             result = receive(ipv4.as_ref(), &mut buffer4) => {
                 let Ok((size, source)) = result else { break };
