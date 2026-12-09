@@ -44,6 +44,8 @@ oxidepath -f config.yaml
 
 使用文件配置时，程序会先创建配置目录，并在配置文件缺失时写入 `mixed-port: 7890`。显式指定 `-f` 时，文件所在的父目录需已存在，或属于本次创建的配置目录。检查模式也会执行这一步。标准输入或 Base64 配置解码后为空时，从当前工作目录读取已有的 `config.yaml`。
 
+Linux 还可通过 `external-controller-unix` 启用 Unix 套接字。相对路径以配置目录为基准，也可使用 `-ext-ctl-unix` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX` 覆写。若同时配置 TCP 和 Unix 控制器，两个地址共享配置和连接状态。TCP 使用配置的 `secret`，Unix 套接字由文件系统权限控制。程序重启时可重用已失效的套接字路径，保留普通文件及仍由其他进程监听的套接字。
+
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
 启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。

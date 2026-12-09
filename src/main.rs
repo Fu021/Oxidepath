@@ -29,6 +29,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -f  Read a YAML file or use - for standard input\n\
                      -config  Read a Base64-encoded YAML configuration\n\
                      -ext-ctl  Override the controller address\n\
+                     -ext-ctl-unix  Override the controller Unix socket\n\
                      -secret  Override the controller secret\n\
                      -v  Print the version";
 
@@ -38,6 +39,7 @@ struct Options {
     file: Option<PathBuf>,
     config: Option<OsString>,
     controller: Option<String>,
+    controller_unix: Option<PathBuf>,
     secret: Option<String>,
     check: bool,
 }
@@ -170,6 +172,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("-ext-ctl" | "--ext-ctl") => {
                 options.controller = Some(next_text(&mut arguments, "-ext-ctl")?);
             }
+            Some("-ext-ctl-unix" | "--ext-ctl-unix") => {
+                options.controller_unix = Some(next_path(&mut arguments, "-ext-ctl-unix")?);
+            }
             Some("-secret" | "--secret") => {
                 options.secret = Some(next_text(&mut arguments, "-secret")?);
             }
@@ -186,6 +191,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Some(("-config" | "--config", value)) => options.config = Some(value.into()),
                 Some(("-ext-ctl" | "--ext-ctl", value)) => {
                     options.controller = Some(value.to_owned())
+                }
+                Some(("-ext-ctl-unix" | "--ext-ctl-unix", value)) => {
+                    options.controller_unix = Some(value.into())
                 }
                 Some(("-secret" | "--secret", value)) => options.secret = Some(value.to_owned()),
                 _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
@@ -214,10 +222,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .filter(|value| !value.is_empty()),
         )
     };
-    let config = Config::parse(&input, &directory, controller, secret)?;
+    let mut config = Config::parse(&input, &directory, controller, secret)?;
     if options.check {
         println!("configuration test is successful");
         return Ok(());
+    }
+    if let Some(path) = options
+        .controller_unix
+        .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from))
+        .filter(|value| !value.as_os_str().is_empty())
+    {
+        config.controller_unix = Some(directory.join(path));
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

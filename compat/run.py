@@ -50,6 +50,7 @@ from controller_cases import (
     controller_proxy, exercise_controller, exercise_controller_runtime_settings,
     exercise_lan_configs, request as controller_request,
 )
+from controller_unix_cases import exercise_controller_unix
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
@@ -859,6 +860,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_config_creation(binary))
     results.update(exercise_config_string(binary))
     results.update(exercise_controller_overrides(binary))
+    results.update(exercise_controller_unix(binary, running_process, check_config))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),

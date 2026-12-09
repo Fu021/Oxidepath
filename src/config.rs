@@ -3,7 +3,7 @@ use std::{
     error::Error,
     io,
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -103,6 +103,7 @@ struct RawConfig {
     dns: RawDnsConfig,
     ipv6: Option<bool>,
     external_controller: String,
+    external_controller_unix: Option<PathBuf>,
     external_controller_cors: CorsSettings,
     secret: String,
 }
@@ -172,6 +173,7 @@ pub struct Config {
     pub dns: Option<DnsConfig>,
     pub(crate) sniffer: crate::tunnel::sniffer::Sniffer,
     pub controller: Option<SocketAddr>,
+    pub(crate) controller_unix: Option<PathBuf>,
     pub(crate) controller_cors: CorsSettings,
     pub secret: String,
     pub(crate) geodata: Geodata,
@@ -349,6 +351,10 @@ impl Config {
                 hosts,
             )?,
             controller,
+            controller_unix: raw
+                .external_controller_unix
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| directory.join(path)),
             controller_cors: raw.external_controller_cors,
             secret: raw.secret,
             geodata,

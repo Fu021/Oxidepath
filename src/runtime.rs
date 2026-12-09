@@ -50,6 +50,20 @@ pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io
         })?),
         None => None,
     };
+    #[cfg(unix)]
+    let controller_unix = match config.controller_unix.as_ref() {
+        Some(path) => match controller::unix::bind(path).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                eprintln!(
+                    "oxidepath: bind Unix controller {}: {error}",
+                    path.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let mut tasks = JoinSet::new();
     let manager = Arc::new(Manager::default());
     let (runtime, mut failures) =
@@ -71,18 +85,24 @@ pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io
             });
         }
     }
+    let config = Arc::clone(&snapshot.config);
     drop(snapshot);
     let ticker = Arc::clone(&manager);
     tasks.spawn(async move {
         ticker.tick().await;
         Ok(())
     });
-    if let Some(listener) = controller {
-        tasks.spawn(controller::serve(
-            listener,
-            Arc::clone(&runtime),
-            Arc::clone(&manager),
-        ));
+    if controller.is_some() || config.controller_unix.is_some() {
+        let router = controller::router(Arc::clone(&runtime), Arc::clone(&manager));
+        if let Some(listener) = controller {
+            let service = controller::endpoint(router.clone(), Arc::clone(&config), true);
+            tasks.spawn(async move { axum::serve(listener, service).await });
+        }
+        #[cfg(unix)]
+        if let Some(listener) = controller_unix {
+            let service = controller::endpoint(router, config, false);
+            tasks.spawn(async move { axum::serve(listener, service).await });
+        }
     }
     let result = tokio::select! {
         result = tasks.join_next() => match result {
@@ -348,6 +368,9 @@ impl Runtime {
             config.inbound.lan.clone_from(&previous.config.inbound.lan);
         }
         config.controller = previous.config.controller;
+        config
+            .controller_unix
+            .clone_from(&previous.config.controller_unix);
         config.secret.clone_from(&previous.config.secret);
         let prepared = prepare(&config, &services)
             .await

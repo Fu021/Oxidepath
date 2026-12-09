@@ -16,7 +16,6 @@ use futures_util::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
 
 use crate::{
     config::{Config, LogLevel, SettingsPatch},
@@ -32,6 +31,8 @@ use crate::{
 mod cors;
 mod dns_query;
 mod logs;
+#[cfg(unix)]
+pub(crate) mod unix;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()
@@ -874,12 +875,7 @@ async fn memory(Extension(manager): Extension<Arc<Manager>>, request: Request) -
     .await
 }
 
-pub async fn serve(
-    listener: TcpListener,
-    runtime: Arc<Runtime>,
-    manager: Arc<Manager>,
-) -> io::Result<()> {
-    let config = Arc::clone(&runtime.snapshot().config);
+pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc<Config>> {
     let proxy_state = Arc::new(Proxies {
         direct_id: statistics::make_id(),
         reject_id: statistics::make_id(),
@@ -888,7 +884,7 @@ pub async fn serve(
         pass_id: statistics::make_id(),
         pass_rule_id: statistics::make_id(),
     });
-    let router = Router::new()
+    Router::new()
         .route("/", get(hello))
         .route("/version", get(version))
         .route("/configs", get(configs).patch(patch_configs).put(reload))
@@ -937,14 +933,23 @@ pub async fn serve(
         .layer(Extension(proxy_state))
         .layer(Extension(manager))
         .layer(Extension(runtime))
-        .route_layer(middleware::from_fn_with_state(
+}
+
+pub(crate) fn endpoint(
+    mut router: Router<Arc<Config>>,
+    config: Arc<Config>,
+    authenticate: bool,
+) -> Router {
+    if authenticate {
+        router = router.route_layer(middleware::from_fn_with_state(
             Arc::clone(&config),
             authorize,
-        ))
+        ));
+    }
+    router
         .layer(middleware::from_fn_with_state(
             Arc::clone(&config),
             cors::apply,
         ))
-        .with_state(config);
-    axum::serve(listener, router).await
+        .with_state(config)
 }
