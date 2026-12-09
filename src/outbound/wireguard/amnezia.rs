@@ -1,3 +1,4 @@
+mod cookie;
 mod junk;
 
 use std::{io, ops::RangeInclusive, sync::Arc};
@@ -15,6 +16,8 @@ use super::{DatagramTransport, invalid};
 use crate::outbound::scalar::Scalar;
 
 const INITIATION: u8 = 1;
+const RESPONSE: u8 = 2;
+const COOKIE: u8 = 3;
 const TRANSPORT: u8 = 4;
 const PACKET_SIZES: [usize; 4] = [148, 92, 64, 32];
 const MAX_DATAGRAM: usize = 65_507;
@@ -208,6 +211,7 @@ pub(super) struct Codec {
     profile: Arc<Profile>,
     local_mac1: [u8; 32],
     remote_mac1: [u8; 32],
+    cookie: cookie::State,
     output: Vec<u8>,
 }
 
@@ -215,27 +219,30 @@ impl Codec {
     pub(super) fn new(profile: Arc<Profile>, local: &[u8; 32], remote: &[u8; 32]) -> Self {
         Self {
             profile,
-            local_mac1: mac1_key(local),
-            remote_mac1: mac1_key(remote),
+            local_mac1: key(b"mac1----", local),
+            remote_mac1: key(b"mac1----", remote),
+            cookie: cookie::State::new(local, remote),
             output: Vec::new(),
         }
     }
 
-    pub(super) fn receive<'a>(&self, frame: &'a mut [u8]) -> Option<&'a [u8]> {
+    pub(super) fn receive<'a>(&mut self, frame: &'a mut [u8]) -> Option<&'a [u8]> {
         let index = self.profile.find(frame)?;
         let packet = &mut frame[self.profile.padding[index]..];
-        let mac = matches!(index, 0 | 1).then(|| packet.len() - 32);
-        if let Some(offset) = mac
-            && !bool::from(
-                mac1(&self.local_mac1, &packet[..offset]).ct_eq(&packet[offset..offset + 16]),
-            )
-        {
-            return None;
-        }
-        packet[..4].copy_from_slice(&((index + 1) as u32).to_le_bytes());
-        if let Some(offset) = mac {
-            let mac = mac1(&self.local_mac1, &packet[..offset]);
-            packet[offset..offset + 16].copy_from_slice(&mac);
+        let kind = index as u8 + INITIATION;
+        if matches!(kind, INITIATION | RESPONSE) {
+            let offset = packet.len() - 32;
+            let mac = keyed_mac(&self.local_mac1, &packet[..offset]);
+            if !bool::from(mac.ct_eq(&packet[offset..offset + 16])) {
+                return None;
+            }
+            self.cookie
+                .received_handshake(packet, u32::from(kind), &self.local_mac1);
+        } else {
+            if kind == COOKIE {
+                self.cookie.receive_reply(packet)?;
+            }
+            packet[..4].copy_from_slice(&u32::from(kind).to_le_bytes());
         }
         Some(packet)
     }
@@ -274,13 +281,13 @@ impl Codec {
         let packet = &mut self.output[padding..];
         let header = choose_value(&self.profile.headers[index]);
         packet[..4].copy_from_slice(&header.to_le_bytes());
-        if kind < TRANSPORT && kind != 3 {
-            let offset = packet.len() - 32;
-            let mac = mac1(&self.remote_mac1, &packet[..offset]);
-            packet[offset..offset + 16].copy_from_slice(&mac);
+        match kind {
+            INITIATION | RESPONSE => self.cookie.sent_handshake(packet, &self.remote_mac1),
+            COOKIE => self.cookie.send_reply(packet)?,
+            _ => {}
         }
         transport.send(&self.output).await?;
-        if kind != 3 {
+        if kind != COOKIE {
             self.profile.handshake_junk.count_packet();
         }
         Ok(())
@@ -292,15 +299,16 @@ impl Codec {
     }
 }
 
-fn mac1_key(public_key: &[u8; 32]) -> [u8; 32] {
+fn key(label: &[u8], public_key: &[u8; 32]) -> [u8; 32] {
     let mut digest = Blake2s256::new();
-    Digest::update(&mut digest, b"mac1----");
+    Digest::update(&mut digest, label);
     Digest::update(&mut digest, public_key);
     digest.finalize().into()
 }
 
-fn mac1(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
-    let mut mac = <Blake2sMac<U16> as KeyInit>::new_from_slice(key).expect("32-byte BLAKE2s key");
+fn keyed_mac(key: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut mac =
+        <Blake2sMac<U16> as KeyInit>::new_from_slice(key).expect("valid BLAKE2s key length");
     Mac::update(&mut mac, data);
     mac.finalize().into_bytes().into()
 }

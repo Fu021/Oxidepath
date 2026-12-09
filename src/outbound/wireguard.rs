@@ -680,7 +680,7 @@ impl PeerSession {
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                         Err(error) => return Err(error),
                     };
-                    let packet = if let Some(codec) = &self.amnezia {
+                    let packet = if let Some(codec) = &mut self.amnezia {
                         let Some(packet) = codec.receive(&mut receive_buffer[..size]) else { continue; };
                         packet
                     } else {

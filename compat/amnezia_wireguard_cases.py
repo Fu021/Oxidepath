@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
+import time
 
 from controller_cases import LOOPBACK
 from reload_cases import available_ports
@@ -14,13 +15,29 @@ from wireguard_cases import (
 )
 
 
+LEGACY_NODE = {
+    'name': 'Amnezia', 'type': 'wireguard', 'server': LOOPBACK, 'port': 51820,
+    'private-key': b64(PRIVATE), 'public-key': b64(PUBLIC),
+    'ip': '10.88.0.2', 'ipv6': 'fd88::2', 'udp': True, 'mtu': 1380,
+}
+LEGACY_PADDING = {'s1': 13, 's2': 21, 's3': 7, 's4': 9}
+LEGACY_HEADERS = (
+    ('fixed', {'h1': 31000000, 'h2': 32000000, 'h3': 33000000, 'h4': 34000000}),
+    ('ranges', {'h1': '41000000-41000016', 'h2': '42000000-42000016',
+                'h3': '43000000-43000016', 'h4': '44000000-44000016'}),
+)
+
+
 @contextmanager
-def amnezia_echo(fixture, options):
+def amnezia_echo(fixture, options, *, cookie=False):
     port, = available_ports(1)
     with TemporaryDirectory() as temporary:
         setup = Path(temporary) / 'awg.ipc'
         setup.write_text(''.join(f'{name}={value}\n' for name, value in options.items()))
-        with wireguard_process([fixture, 'amnezia', str(port), FIXTURE_PRIVATE.hex(), setup]) as endpoint:
+        command = [fixture, 'amnezia', str(port), FIXTURE_PRIVATE.hex(), setup]
+        if cookie:
+            command.extend([str(options['s1']), str(options['s3']), str(tag(options['h3']).start)])
+        with wireguard_process(command) as endpoint:
             yield endpoint, port
 
 
@@ -61,30 +78,21 @@ def wire_shape(trace, options):
 def exercise_amnezia_wireguard(binary, fixture, running_service, check_config, socks_address):
     results = {}
     with stream_origin() as ready:
-        default = {
-            'name': 'Amnezia', 'type': 'wireguard', 'server': LOOPBACK, 'port': 51820,
-            'private-key': b64(PRIVATE), 'public-key': b64(PUBLIC),
-            'ip': '10.88.0.2', 'ipv6': 'fd88::2', 'udp': True, 'mtu': 1380,
-        }
-        common = {'jc': 3, 'jmin': 31, 'jmax': 39, 's1': 13, 's2': 21, 's3': 7, 's4': 9}
+        common = LEGACY_PADDING | {'jc': 3, 'jmin': 31, 'jmax': 39}
         for label, overrides in (
             ('bad-key', {'header-protection-key': 'invalid'}),
             ('bad-header', {'h1': 'invalid'}),
             ('empty', {}),
             ('non-three-version', {'version': 17, 'h1': 31000000}),
         ):
-            node = default | {'amnezia-wg-option': overrides}
+            node = LEGACY_NODE | {'amnezia-wg-option': overrides}
             results[f'wireguard-amnezia-config-{label}'] = check_config(binary, json.dumps({'proxies': [node]}))
-        for label, tags in (
-            ('fixed', {'h1': 31000000, 'h2': 32000000, 'h3': 33000000, 'h4': 34000000}),
-            ('ranges', {'h1': '41000000-41000016', 'h2': '42000000-42000016',
-                        'h3': '43000000-43000016', 'h4': '44000000-44000016'}),
-        ):
+        for label, tags in LEGACY_HEADERS:
             options = common | tags
             with amnezia_echo(fixture, options) as (upstream, echo), capture_datagrams(upstream) as (ingress, wire):
                 proxy, = available_ports(1, udp=True)
                 config = {
-                    'mixed-port': proxy, 'proxies': [default | {'port': ingress, 'amnezia-wg-option': options}],
+                    'mixed-port': proxy, 'proxies': [LEGACY_NODE | {'port': ingress, 'amnezia-wg-option': options}],
                     'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
                 }
                 prefix = f'wireguard-amnezia-{label}'
@@ -99,4 +107,58 @@ def exercise_amnezia_wireguard(binary, fixture, running_service, check_config, s
                             raise
                         results[f'{prefix}-udp-{name}'] = echo_udp(sender, proxy, socks_address(host, echo), b'amnezia udp')
                 results[f'{prefix}-wire'] = wire_shape(wire, options)
+    return results
+
+
+def cookie_wire_shape(trace, options):
+    initiation = [
+        packet[options['s1']:] for direction, packet in trace
+        if direction == 'out' and len(packet) == options['s1'] + 148
+        and identify(packet, options['s1'], tag(options['h1']))
+    ]
+    cookies = [
+        packet[options['s3']:] for direction, packet in trace
+        if direction == 'in' and len(packet) == options['s3'] + 64
+        and identify(packet, options['s3'], tag(options['h3']))
+    ]
+    return {
+        'cookie-for-first': bool(cookies and initiation) and cookies[0][4:8] == initiation[0][4:8],
+        'first-zero-mac2': bool(initiation) and initiation[0][-16:] == bytes(16),
+        'retry-mac2': any(packet[-16:] != bytes(16) for packet in initiation[1:]),
+        'response': any(
+            len(packet) == options['s2'] + 92 and identify(packet, options['s2'], tag(options['h2']))
+            for direction, packet in trace if direction == 'in'
+        ),
+    }
+
+
+def exercise_amnezia_wireguard_cookie(binary, fixture, running_service, socks_address):
+    results = {}
+    with stream_origin() as ready:
+        for label, headers in LEGACY_HEADERS:
+            options = LEGACY_PADDING | headers
+            with (
+                amnezia_echo(fixture, options, cookie=True) as (peer, echo),
+                capture_datagrams(peer) as (endpoint, trace),
+            ):
+                proxy, = available_ports(1, udp=True)
+                settings = {
+                    'mixed-port': proxy,
+                    'proxies': [LEGACY_NODE | {'port': endpoint, 'amnezia-wg-option': options}],
+                    'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+                }
+                prefix = f'wireguard-amnezia-cookie-{label}'
+                with running_service(binary, json.dumps(settings), proxy), udp_socket(timeout=0.4) as sender:
+                    wait_for_stream(proxy, ready)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if echo_udp(sender, proxy, socks_address(IPV4, echo), b'cookie response'):
+                            results[f'{prefix}-udp-ipv4'] = True
+                            break
+                    else:
+                        results[f'{prefix}-udp-ipv4'] = False
+                    results[f'{prefix}-tcp-ipv6'] = stream_probe(
+                        proxy, IPV6, echo, b'cookie challenge', timeout=5,
+                    )
+                results[f'{prefix}-wire'] = cookie_wire_shape(trace, options)
     return results

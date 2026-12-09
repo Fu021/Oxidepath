@@ -16,7 +16,10 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-type amneziaBind struct{ *loopbackBind }
+type amneziaBind struct {
+	*loopbackBind
+	cookie *amneziaCookieChallenge
+}
 
 func (b amneziaBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	socket, err := b.open(port)
@@ -24,12 +27,23 @@ func (b amneziaBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, err
 	}
 	read := func(packets [][]byte, lengths []int, peers []conn.Endpoint) (int, error) {
-		length, peer, err := b.receive(socket, packets[0])
-		if err != nil {
-			return 0, err
+		for {
+			length, peer, err := b.receive(socket, packets[0])
+			if err != nil {
+				return 0, err
+			}
+			if b.cookie != nil {
+				challenged, err := b.cookie.reply(socket, packets[0][:length], peer)
+				if err != nil {
+					return 0, err
+				}
+				if challenged {
+					continue
+				}
+			}
+			lengths[0], peers[0] = length, peer
+			return 1, nil
 		}
-		lengths[0], peers[0] = length, peer
-		return 1, nil
 	}
 	return []conn.ReceiveFunc{read}, uint16(socket.LocalAddr().(*net.UDPAddr).Port), nil
 }
@@ -50,8 +64,8 @@ type amneziaTun struct {
 func (adapter amneziaTun) Events() <-chan awgTun.Event { return adapter.events }
 
 func runAmneziaFixture(args []string) {
-	if len(args) != 3 {
-		log.Fatal("usage: wireguard_fixture amnezia echo-port private-key-hex amnezia-uapi")
+	if len(args) != 3 && len(args) != 6 {
+		log.Fatal("usage: wireguard_fixture amnezia echo-port private-key-hex amnezia-uapi [initiation-padding cookie-padding cookie-type]")
 	}
 	port, err := strconv.ParseUint(args[0], 10, 16)
 	if err != nil {
@@ -73,7 +87,13 @@ func runAmneziaFixture(args []string) {
 			events <- awgTun.Event(event)
 		}
 	}()
-	bind := amneziaBind{&loopbackBind{}}
+	bind := amneziaBind{loopbackBind: &loopbackBind{}}
+	if len(args) == 6 {
+		bind.cookie, err = newAmneziaCookieChallenge(args[1], args[3:])
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	dev := awg.NewDevice(amneziaTun{tun, events}, bind, device.NewLogger(device.LogLevelError, "amnezia fixture: "), 0)
 	defer dev.Close()
 	config := "private_key=" + args[1] + "\n" + string(settings) +
