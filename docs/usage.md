@@ -556,6 +556,8 @@ proxies:
 
 ## 配置 WireGuard 出站
 
+WireGuard 的 `peers` 可以分别设置三字节的 `reserved`。单对端、IPv6 服务器端点和 SOCKS5 串联的会话沿用对端配置。配置多个对端且直连 IPv4 服务器时，收到认证回包后的后续包按固定版行为使用顶层 `reserved`。
+
 ```yaml
 proxies:
   - name: wg-relay

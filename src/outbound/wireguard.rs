@@ -124,6 +124,7 @@ pub(crate) struct WireGuard {
     local_addresses: Vec<IpNet>,
     private_key: Vec<u8>,
     peers: Vec<Peer>,
+    default_reserved: [u8; 3],
     mtu: i64,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
@@ -209,6 +210,7 @@ impl WireGuard {
             local_addresses,
             peers,
             private_key,
+            default_reserved: default_reserved.unwrap_or_default(),
             mtu: options.mtu,
             persistent_keepalive: options.persistent_keepalive,
             refresh_server_ip_interval: options.refresh_server_ip_interval,
@@ -417,6 +419,7 @@ impl WireGuard {
         let mut tasks = Vec::with_capacity(self.peers.len() + 1);
         let mut senders = Vec::with_capacity(self.peers.len());
         let mut peers = Vec::with_capacity(self.peers.len());
+        let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
         for (index, (endpoint, transport, tunnel, reserved)) in transports.into_iter().enumerate() {
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             senders.push(sender);
@@ -426,7 +429,9 @@ impl WireGuard {
             let peer = PeerSession {
                 transport,
                 tunnel,
-                reserved,
+                configured_reserved: reserved,
+                active_reserved: reserved,
+                learned_ipv4_reserved,
                 index,
                 endpoint: bound,
                 incoming: incoming.clone(),
@@ -604,7 +609,9 @@ async fn next_packet(packets: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Ve
 struct PeerSession {
     transport: DatagramTransport,
     tunnel: Tunn,
-    reserved: [u8; 3],
+    configured_reserved: [u8; 3],
+    active_reserved: [u8; 3],
+    learned_ipv4_reserved: Option<[u8; 3]>,
     index: usize,
     endpoint: watch::Sender<SocketAddr>,
     incoming: Families<mpsc::Sender<Vec<u8>>>,
@@ -628,6 +635,7 @@ impl PeerSession {
                     let Some(update) = update else { return Ok(()); };
                     self.transport = update.transport;
                     self.endpoint.send_replace(update.endpoint);
+                    self.active_reserved = self.configured_reserved;
                     continue;
                 },
                 packet = outgoing.recv() => match packet {
@@ -644,6 +652,15 @@ impl PeerSession {
                     receive_buffer[1..4].fill(0);
                     let source = self.endpoint.borrow().ip();
                     let result = self.tunnel.decapsulate(Some(source), &receive_buffer[..size], &mut send_buffer);
+                    // The reference's unconnected UDP bind learns mapped IPv4 addresses.
+                    // Its per-endpoint override is keyed by the originally configured address.
+                    if let Some(reserved) = self.learned_ipv4_reserved
+                        && source.is_ipv4()
+                        && matches!(self.transport, DatagramTransport::Direct(_))
+                        && authenticated(receive_buffer[0], &result)
+                    {
+                        self.active_reserved = reserved;
+                    }
                     flush = matches!(result, TunnResult::WriteToNetwork(_));
                     result
                 },
@@ -666,7 +683,7 @@ impl PeerSession {
         match result {
             TunnResult::Done | TunnResult::Err(_) => {}
             TunnResult::WriteToNetwork(packet) => {
-                packet[1..4].copy_from_slice(&self.reserved);
+                packet[1..4].copy_from_slice(&self.active_reserved);
                 if let Err(error) = self.transport.send(packet).await
                     && error.kind() != io::ErrorKind::ConnectionRefused
                 {
@@ -685,6 +702,17 @@ impl PeerSession {
         {
             let _ = sender.try_send(packet.to_vec());
         }
+    }
+}
+
+fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
+    match (kind, result) {
+        (1 | 2, TunnResult::WriteToNetwork(reply)) => matches!(reply.first(), Some(2 | 4)),
+        (
+            4,
+            TunnResult::Done | TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..),
+        ) => true,
+        _ => false,
     }
 }
 

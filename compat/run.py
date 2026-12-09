@@ -177,6 +177,7 @@ from xhttp_dialer_cases import exercise_xhttp_dialer
 from wireguard_cases import exercise_wireguard
 from wireguard_dns_cases import exercise_wireguard_dns
 from wireguard_encrypted_dns_cases import exercise_wireguard_encrypted_dns
+from wireguard_peer_reserved_cases import exercise_wireguard_peer_reserved
 from wireguard_refresh_cases import exercise_wireguard_refresh
 
 
@@ -1017,6 +1018,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_hysteria_v1_hop(binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(exercise_hysteria_v1_links(binary, hysteria_v1, running_service, socks_address))
     results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_refresh(binary, wireguard_fixture, running_service, socks_address))
