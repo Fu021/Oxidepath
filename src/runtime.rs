@@ -184,7 +184,7 @@ struct Services {
     tunnels: HashMap<Tunnel, TunnelService>,
     #[cfg(target_os = "linux")]
     tun: Option<TunService>,
-    dns: Option<(SocketAddr, Vec<JoinHandle<()>>)>,
+    dns: Option<(dns::ListenAddress, Vec<JoinHandle<()>>)>,
     providers: JoinSet<()>,
 }
 
@@ -589,31 +589,15 @@ impl Runtime {
         for key in removed {
             services.inbounds.remove(&key).unwrap().stop().await;
         }
-        if services
-            .dns
-            .as_ref()
-            .is_some_and(|(address, _)| Some(*address) != prepared.dns_address)
-            && let Some((_, tasks)) = services.dns.take()
-        {
-            for task in tasks {
-                task.abort();
-            }
-        }
         for (key, bound) in prepared.inbounds {
             self.spawn_inbound(services, key, bound, prepared.tcp_options);
         }
+        let snapshot = self.snapshot();
+        let config = &snapshot.config;
+        self.replace_dns(services, config).await;
         self.replace_tunnels(services).await;
         #[cfg(target_os = "linux")]
         self.replace_tun(services).await;
-        if let Some((address, tcp, udp)) = prepared.dns {
-            let tasks = vec![
-                self.supervise(dns::serve_tcp(tcp, Arc::clone(self))),
-                self.supervise(dns::serve_udp(udp, Arc::clone(self))),
-            ];
-            services.dns = Some((address, tasks));
-        }
-        let snapshot = self.snapshot();
-        let config = &snapshot.config;
         services.providers = JoinSet::new();
         for name in config.rule_providers.keys() {
             let name = name.clone();
@@ -650,6 +634,36 @@ impl Runtime {
                     .await;
             });
         }
+    }
+
+    async fn replace_dns(self: &Arc<Self>, services: &mut Services, config: &Config) {
+        let listen = config.dns.as_ref().and_then(|dns| dns.listen.as_ref());
+        if services.dns.as_ref().map(|(address, _)| address) == listen {
+            return;
+        }
+        if let Some((_, tasks)) = services.dns.take() {
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+        let Some((dns, address)) = config.dns.as_ref().zip(listen) else {
+            return;
+        };
+        let mark = dns.listen_routing_mark;
+        let options = config.inbound_tcp;
+        let mut tasks = Vec::with_capacity(2);
+        match address.bind_tcp(mark, options) {
+            Ok(tcp) => tasks.push(self.supervise(dns::serve_tcp(tcp, Arc::clone(self)))),
+            Err(error) => eprintln!("oxidepath: bind DNS TCP {}: {error}", address.address),
+        }
+        match address.bind_udp(mark, options) {
+            Ok(udp) => tasks.push(self.supervise(dns::serve_udp(udp, Arc::clone(self)))),
+            Err(error) => eprintln!("oxidepath: bind DNS UDP {}: {error}", address.address),
+        }
+        services.dns = Some((address.clone(), tasks));
     }
 
     /// Keeps unchanged forwards, closes removed ones, then starts new ones.
@@ -799,14 +813,11 @@ struct Prepared {
     inbound_keys: HashSet<Binding>,
     inbounds: Vec<(Binding, BoundInbound)>,
     deferred: Vec<Binding>,
-    dns_address: Option<SocketAddr>,
-    dns: Option<(SocketAddr, TcpListener, UdpSocket)>,
 }
 
 fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
     let listeners = config.inbound_bindings().collect::<Vec<_>>();
     let inbound_keys = listeners.iter().cloned().collect::<HashSet<_>>();
-    let dns_address = config.dns.as_ref().and_then(|dns| dns.listen);
     let mut inbounds = Vec::new();
     let mut deferred = Vec::new();
     for key in listeners {
@@ -824,25 +835,11 @@ fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
         let bound = bind_inbound(&key, config.inbound_tcp)?;
         inbounds.push((key, bound));
     }
-    let dns = if let Some(dns) = &config.dns
-        && let Some(address) = dns.listen
-        && services
-            .dns
-            .as_ref()
-            .is_none_or(|(current, _)| *current != address)
-    {
-        let (tcp, udp) = dns::bind(address, config.inbound_tcp, dns.listen_routing_mark)?;
-        Some((address, tcp, udp))
-    } else {
-        None
-    };
     Ok(Prepared {
         tcp_options: config.inbound_tcp,
         inbound_keys,
         inbounds,
         deferred,
-        dns_address,
-        dns,
     })
 }
 

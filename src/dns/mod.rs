@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::{FutureExt, future::BoxFuture};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
@@ -144,7 +144,7 @@ impl Default for RawDnsConfig {
 }
 
 pub struct DnsConfig {
-    pub listen: Option<SocketAddr>,
+    pub(crate) listen: Option<ListenAddress>,
     pub(crate) listen_routing_mark: u32,
     ipv6: bool,
     use_hosts: bool,
@@ -152,6 +152,56 @@ pub struct DnsConfig {
     cache_max_size: NonZeroUsize,
     map_hosts: bool,
     fake_ip: Option<FakeIpConfig>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ListenAddress {
+    pub address: SocketAddr,
+    requested: String,
+}
+
+impl ListenAddress {
+    fn parse(requested: String) -> Option<Self> {
+        let (host, port) = requested.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok().filter(|&port| port != 0)?;
+        let address = match host {
+            "" | "0.0.0.0" => (Ipv6Addr::UNSPECIFIED, port).into(),
+            "localhost" => (Ipv4Addr::LOCALHOST, port).into(),
+            _ => requested.parse().ok()?,
+        };
+        Some(Self { address, requested })
+    }
+
+    fn bind<T>(&self, bind: impl Fn(SocketAddr) -> io::Result<T>) -> io::Result<T> {
+        let error = match bind(self.address) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => error,
+        };
+        let unavailable = matches!(
+            error.kind(),
+            io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+        );
+        #[cfg(unix)]
+        let unavailable = unavailable
+            || matches!(
+                error.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+            );
+        if self.address.is_ipv6() && self.address.ip().is_unspecified() && unavailable {
+            bind((Ipv4Addr::UNSPECIFIED, self.address.port()).into())
+        } else {
+            Err(error)
+        }
+    }
+
+    pub(crate) fn bind_tcp(&self, mark: u32, options: TcpOptions) -> io::Result<TcpListener> {
+        self.bind(|address| bind_tcp_listener(address, mark, options))
+    }
+
+    pub(crate) fn bind_udp(&self, mark: u32, options: TcpOptions) -> io::Result<UdpSocket> {
+        let udp = self.bind(|address| bind_marked_socket(address, Type::DGRAM, mark, options))?;
+        UdpSocket::from_std(udp.into())
+    }
 }
 
 struct FakeIpConfig {
@@ -191,16 +241,14 @@ impl RawDnsConfig {
         if !self.enable {
             return Ok(None);
         }
-        let listen = if self.listen.is_empty() {
-            None
-        } else {
-            let address = self.listen.parse::<SocketAddr>()?;
-            if !address.ip().is_loopback() {
-                return Err("dns.listen must be a loopback address in this alpha".into());
-            }
-            (address.port() != 0).then_some(address)
-        };
-        let upstreams = Upstreams::parse(&mut self, sources, listen, ipv6, hosts)?;
+        let listen = ListenAddress::parse(std::mem::take(&mut self.listen));
+        let upstreams = Upstreams::parse(
+            &mut self,
+            sources,
+            listen.as_ref().map(|listen| listen.address),
+            ipv6,
+            hosts,
+        )?;
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;
@@ -1189,17 +1237,6 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> i
     stream.write_all(packet).await
 }
 
-pub(crate) fn bind(
-    address: SocketAddr,
-    tcp_options: TcpOptions,
-    routing_mark: u32,
-) -> io::Result<(TcpListener, UdpSocket)> {
-    let tcp = bind_tcp_listener(address, routing_mark, tcp_options)?;
-    let udp = bind_marked_socket(tcp.local_addr()?, Type::DGRAM, routing_mark, tcp_options)?;
-    let udp = UdpSocket::from_std(udp.into())?;
-    Ok((tcp, udp))
-}
-
 pub async fn serve_tcp(tcp: TcpListener, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
     loop {
@@ -1358,25 +1395,26 @@ fn encode_doh_reply(mut response: Message, limit: u16) -> Option<Vec<u8>> {
 }
 
 pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {
-    let socket = Arc::new(udp);
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
+    let mut queries = FuturesUnordered::new();
     let mut buffer = vec![0; MAX_DNS_PACKET];
     loop {
-        let slot = Arc::clone(&slots).acquire_owned().await.unwrap();
-        let (size, peer) = socket.recv_from(&mut buffer).await?;
-        let request = buffer[..size].to_vec();
-        let socket = Arc::clone(&socket);
-        let snapshot = runtime.snapshot();
-        tokio::spawn(async move {
-            let _slot = slot;
-            if let Some(resolver) = &snapshot.resolver
-                && let Some(response) = resolver
-                    .respond(&request, &snapshot.config, Some(u16::MAX))
-                    .await
-            {
-                let _ = socket.send_to(&response, peer).await;
+        tokio::select! {
+            packet = udp.recv_from(&mut buffer), if queries.len() < MAX_CONCURRENT => {
+                let (size, peer) = packet?;
+                let request = buffer[..size].to_vec();
+                let snapshot = runtime.snapshot();
+                queries.push(async move {
+                    let resolver = snapshot.resolver.as_ref()?;
+                    let response = resolver.respond(&request, &snapshot.config, Some(u16::MAX)).await?;
+                    Some((peer, response))
+                });
             }
-        });
+            Some(result) = queries.next() => {
+                if let Some((peer, response)) = result {
+                    let _ = udp.send_to(&response, peer).await;
+                }
+            }
+        }
     }
 }
 

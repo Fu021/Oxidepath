@@ -463,7 +463,11 @@ impl Config {
                 .named_listeners
                 .values()
                 .any(|listener| listener.binds(address, udp))
-            || self.dns.as_ref().and_then(|dns| dns.listen) == Some(address)
+            || self
+                .dns
+                .as_ref()
+                .and_then(|dns| dns.listen.as_ref())
+                .is_some_and(|listen| listen.address == address)
     }
 
     pub fn settings(&self) -> Settings {

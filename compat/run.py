@@ -42,6 +42,7 @@ from dns_cases import (
 from dns_fake_ip_rule_cases import exercise_fake_ip_lists, exercise_fake_ip_rules
 from dns_direct_cases import exercise_dns_direct
 from dns_fallback_cases import exercise_dns_fallback
+from dns_listen_cases import exercise_dns_listen
 from dns_policy_cases import exercise_dns_policy
 from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_rule_set_cases import exercise_dns_rule_sets
@@ -885,6 +886,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_controller_restart(binary, running_process))
     results.update(exercise_controller_geo_upgrade(binary, running_process))
     results.update(exercise_inbound_tcp_options(binary))
+    results.update(exercise_dns_listen(binary))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),

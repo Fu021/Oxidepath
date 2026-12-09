@@ -131,14 +131,14 @@ def upstream_config(upstream, transport="udp"):
     return f"  nameserver: ['{transport}://{LOOPBACK}:{upstream.server_address[1]}']\n"
 
 
-def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *, timeout=TIMEOUT):
+def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *, timeout=TIMEOUT, address=LOOPBACK):
     qtype = RECORD_TYPES[kind]
     packet = struct.pack("!6H", identifier, 0x0100, 1, 0, 0, int(edns))
     packet += wire_name(name) + struct.pack("!HH", qtype, 1)
     if edns:
         packet += b"\x00" + struct.pack("!HHIH", 41, 1500, 0x8000, 0)
     if protocol == "tcp":
-        with socket.create_connection((LOOPBACK, port), timeout=timeout) as client:
+        with socket.create_connection((address, port), timeout=timeout) as client:
             client.sendall(struct.pack("!H", len(packet)) + packet)
             with client.makefile("rb") as stream:
                 length, = struct.unpack("!H", stream.read(2))
@@ -146,9 +146,10 @@ def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *
     else:
         deadline = time.monotonic() + timeout
         while True:
-            with socket.socket(type=socket.SOCK_DGRAM) as client:
+            family = socket.AF_INET6 if ':' in address else socket.AF_INET
+            with socket.socket(family, socket.SOCK_DGRAM) as client:
                 client.settimeout(timeout)
-                client.connect((LOOPBACK, port))
+                client.connect((address, port))
                 try:
                     client.send(packet)
                     response = client.recv(65535)

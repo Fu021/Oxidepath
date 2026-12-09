@@ -1044,6 +1044,8 @@ dns:
 
 Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `SO_MARK`。重载时，监听地址相同则保留已有套接字的标记。
 
+`dns.listen` 接受 IP 地址或 `localhost`。例如，`127.0.0.1:1053` 和 `localhost:1053` 监听 IPv4 回环，`:1053`、`0.0.0.0:1053` 和 `[::]:1053` 在支持 IPv6 的 Linux 上监听 IPv4 与 IPv6。端口填 `0` 时关闭 DNS 监听。TCP 和 UDP 分别绑定，单一传输的绑定失败时另一种仍可响应。重载使用新的监听地址时会重新绑定。
+
 在 `dns` 中启用规则模式后，`fake-ip-filter` 按顺序执行，首条命中的 `real-ip` 查询上游，`fake-ip` 分配虚假地址。没有命中时默认分配虚假地址。
 
 ```yaml
