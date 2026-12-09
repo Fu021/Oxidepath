@@ -1,10 +1,12 @@
 use std::{io, net::SocketAddr};
 
 use hickory_proto::op::Message;
+use tokio::net::UdpSocket;
 
 use super::Dialer;
 use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
+    egress,
     outbound::{
         AnyTlsAssociation, Entry, MuxAssociation, ShadowsocksAssociation, Socks5Association,
         TrojanAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
@@ -29,6 +31,7 @@ impl quic::Datagram for Datagram {
 }
 
 enum Transport {
+    Direct(UdpSocket),
     AnyTls(Box<AnyTlsAssociation>),
     Hysteria(Box<hysteria::Association>),
     Hysteria2(Box<hysteria2::Association>),
@@ -58,6 +61,9 @@ impl Datagram {
         let config = &dialer.resolver.config;
         let resolver = Some(dialer.resolver.as_ref());
         let transport = match entry.udp_adapter() {
+            Entry::Direct(node) => {
+                Transport::Direct(egress::udp_with(address, node.socket_options()).await?)
+            }
             Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
                 proxy
                     .associate(address, config, Some(dialer.resolver))
@@ -143,6 +149,7 @@ impl Datagram {
     pub(super) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         let address = self.address;
         match &mut self.transport {
+            Transport::Direct(socket) => socket.send_to(packet, address).await.map(|_| ()),
             Transport::AnyTls(proxy) => proxy.send(address, packet).await,
             Transport::Hysteria(proxy) => proxy.send(address, packet).await,
             Transport::Hysteria2(proxy) => proxy.send(address, packet).await,
@@ -161,6 +168,12 @@ impl Datagram {
     pub(super) async fn receive(&mut self) -> io::Result<Vec<u8>> {
         loop {
             let (source, data) = match &mut self.transport {
+                Transport::Direct(socket) => {
+                    let mut data = vec![0; MAX_DNS_PACKET];
+                    let (size, source) = socket.recv_from(&mut data).await?;
+                    data.truncate(size);
+                    (source, data)
+                }
                 Transport::AnyTls(proxy) => proxy.receive().await?,
                 Transport::Hysteria(proxy) => proxy.receive().await?,
                 Transport::Hysteria2(proxy) => proxy.receive().await?,

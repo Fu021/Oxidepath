@@ -210,7 +210,7 @@ async fn dial_chain(
         target = endpoint;
     }
 
-    if matches!(selection.policy, Policy::Direct | Policy::Compatible)
+    if selection.policy.is_direct()
         && let Some(ip) = config.hosts.resolve(&target.host).1
     {
         target.host = ip.to_string();
@@ -255,7 +255,7 @@ pub(crate) fn dial_via_proxy<'a>(
             .scope(path, async {
                 let selected = select_dialer(config, name, target, Network::Tcp)?;
                 let mut target = target.clone();
-                if matches!(selected.policy, Policy::Direct | Policy::Compatible)
+                if selected.policy.is_direct()
                     && let Some(ip) = config.hosts.resolve(&target.host).1
                 {
                     target.host = ip.to_string();
@@ -313,6 +313,19 @@ async fn dial_policy_endpoint(
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let shared_resolver = resolver;
     let resolver = resolver.map(Arc::as_ref);
+    if let Some(node) = policy.direct_node() {
+        let mut addresses = config
+            .lookup_direct(&target.host, target.port, resolver)
+            .await?;
+        node.order_addresses(&mut addresses);
+        addresses.retain(|address| !config.listens_on(*address, false));
+        let (stream, address) = egress::connect_with(&addresses, node.socket_options()).await?;
+        stream.set_nodelay(true)?;
+        return Ok((
+            Either::Left(Either::Left(stream)),
+            address.ip().to_canonical(),
+        ));
+    }
     let endpoint = match policy {
         Policy::Proxy(proxy) => {
             if matches!(proxy.as_ref(), Entry::Rematch(_)) {
@@ -414,7 +427,8 @@ async fn dial_policy_endpoint(
             Entry::Shadowsocks(proxy) => Either::Right(Either::Right(Either::Left(Box::new(
                 proxy.connect(stream, target, config, resolver).await?,
             )))),
-            Entry::AnyTls(_)
+            Entry::Direct(_)
+            | Entry::AnyTls(_)
             | Entry::Hysteria(_)
             | Entry::Hysteria2(_)
             | Entry::Snell(_)

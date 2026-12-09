@@ -416,10 +416,11 @@ async fn send_direct(
     socket: &mut Option<UdpSocket>,
     address: SocketAddr,
     payload: &[u8],
+    options: egress::SocketOptions<'_>,
 ) -> io::Result<usize> {
     let socket = match socket {
         Some(socket) => socket,
-        None => socket.insert(egress::udp(address, None).await?),
+        None => socket.insert(egress::udp_with(address, options).await?),
     };
     socket.send_to(payload, address).await
 }
@@ -568,7 +569,7 @@ pub(super) async fn run_session(
                         break;
                     }
                     target = routed;
-                    direct_route = matches!(selection.policy, Policy::Direct | Policy::Compatible);
+                    direct_route = selection.policy.is_direct();
                     route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules));
                 } else if cached.is_none()
                     && let Some(ip) = original_ip
@@ -632,7 +633,7 @@ pub(super) async fn run_session(
                             config.lookup(&target.host, target.port, resolver).await
                         }
                     });
-                    let addresses = match tokio::select! {
+                    let mut addresses = match tokio::select! {
                         biased;
                         _ = cancelled(&mut guard) => break,
                         _ = association_closed(association.as_mut().map(|association| &mut association.control)) => break,
@@ -641,6 +642,11 @@ pub(super) async fn run_session(
                         Ok(Ok(addresses)) => addresses,
                         _ => continue,
                     };
+                    if target.host.parse::<IpAddr>().is_err()
+                        && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
+                    {
+                        node.order_addresses(&mut addresses);
+                    }
                     let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
                     else { continue };
                     address
@@ -813,7 +819,12 @@ pub(super) async fn run_session(
                     }
                 } else {
                     let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
-                    if send_direct(socket, address, &packet.payload).await.is_err() {
+                    let options = route_info
+                        .as_ref()
+                        .and_then(|(selection, ..)| selection.policy.direct_node())
+                        .map(|node| node.socket_options())
+                        .unwrap_or_default();
+                    if send_direct(socket, address, &packet.payload, options).await.is_err() {
                         continue;
                     }
                 }

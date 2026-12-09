@@ -9,7 +9,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use socket2::{SockRef, TcpKeepalive};
+use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -30,6 +30,24 @@ pub(crate) struct Defaults {
     pub(crate) disable_keep_alive: bool,
     pub(crate) interface: String,
     pub(crate) routing_mark: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SocketOptions<'a> {
+    pub interface: Option<&'a str>,
+    pub mark: u32,
+    pub fast_open: bool,
+    pub multipath: bool,
+}
+
+impl SocketOptions<'_> {
+    fn use_system_socket(self) -> bool {
+        self.interface.is_none()
+            && self.mark == 0
+            && !self.fast_open
+            && !self.multipath
+            && !uses_socket_options()
+    }
 }
 
 pub(crate) fn configure(defaults: &Defaults) {
@@ -104,10 +122,28 @@ pub(crate) async fn connect(
     addresses: &[SocketAddr],
     interface: Option<&str>,
 ) -> io::Result<TcpStream> {
-    let stream = if addresses.len() > 1 && TCP_CONCURRENT.load(Ordering::Relaxed) {
+    connect_with(
+        addresses,
+        SocketOptions {
+            interface,
+            ..SocketOptions::default()
+        },
+    )
+    .await
+    .map(|(stream, _)| stream)
+}
+
+pub(crate) async fn connect_with(
+    addresses: &[SocketAddr],
+    options: SocketOptions<'_>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, address) = if addresses.len() > 1 && TCP_CONCURRENT.load(Ordering::Relaxed) {
         let mut attempts = addresses
             .iter()
-            .map(|address| connect_one(*address, interface))
+            .map(|&address| async move {
+                let stream = connect_one(address, options).await?;
+                Ok((stream, address))
+            })
             .collect::<FuturesUnordered<_>>();
         let mut error = io::ErrorKind::AddrNotAvailable.into();
         loop {
@@ -117,15 +153,17 @@ pub(crate) async fn connect(
                 None => return Err(error),
             }
         }
-    } else if interface.is_none() && !uses_socket_options() {
-        TcpStream::connect(addresses).await?
+    } else if options.use_system_socket() {
+        let stream = TcpStream::connect(addresses).await?;
+        let address = stream.peer_addr()?;
+        (stream, address)
     } else {
         let mut error = io::ErrorKind::AddrNotAvailable.into();
         let mut connected = None;
         for address in addresses {
-            match connect_one(*address, interface).await {
+            match connect_one(*address, options).await {
                 Ok(stream) => {
-                    connected = Some(stream);
+                    connected = Some((stream, *address));
                     break;
                 }
                 Err(failure) => error = failure,
@@ -134,25 +172,103 @@ pub(crate) async fn connect(
         connected.ok_or(error)?
     };
     keep_alive(SockRef::from(&stream));
-    Ok(stream)
+    Ok((stream, address))
 }
 
-async fn connect_one(address: SocketAddr, interface: Option<&str>) -> io::Result<TcpStream> {
-    if interface.is_none() && !uses_socket_options() {
+async fn connect_one(address: SocketAddr, options: SocketOptions<'_>) -> io::Result<TcpStream> {
+    if options.use_system_socket() {
         return TcpStream::connect(address).await;
     }
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
+    let socket = tcp_socket(Domain::for_address(address), options.multipath)?;
+    socket.set_nonblocking(true)?;
+    configure_socket(SockRef::from(&socket), address, options)?;
+    #[cfg(target_os = "linux")]
+    if options.fast_open {
+        set_tcp_option(SockRef::from(&socket), libc::TCP_FASTOPEN_CONNECT, 1)?;
+        let pending = match socket.connect(&address.into()) {
+            Ok(()) => false,
+            Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => true,
+            Err(error) => return Err(error),
+        };
+        let stream = TcpStream::from_std(socket.into())?;
+        if pending {
+            stream.writable().await?;
+            if let Some(error) = stream.take_error()? {
+                return Err(error);
+            }
+        }
+        return Ok(stream);
+    }
+    TcpSocket::from_std_stream(socket.into())
+        .connect(address)
+        .await
+}
+
+pub(crate) fn tcp_socket(domain: Domain, multipath: bool) -> io::Result<Socket> {
+    #[cfg(target_os = "linux")]
+    if multipath
+        && let Ok(socket) = Socket::new(
+            domain,
+            Type::STREAM,
+            Some(socket2::Protocol::from(libc::IPPROTO_MPTCP)),
+        )
+    {
+        return Ok(socket);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = multipath;
+    Socket::new(domain, Type::STREAM, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_tcp_option(
+    socket: SockRef<'_>,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // setsockopt reads the C integer only during the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            name,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
     };
-    bind_interface(SockRef::from(&socket), address, interface)?;
-    socket.connect(address).await
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+    ) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 pub(crate) async fn udp(address: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
+    udp_with(
+        address,
+        SocketOptions {
+            interface,
+            ..SocketOptions::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn udp_with(
+    address: SocketAddr,
+    options: SocketOptions<'_>,
+) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(udp_address(address)).await?;
-    bind_interface(SockRef::from(&socket), address, interface)?;
+    configure_socket(SockRef::from(&socket), address, options)?;
     Ok(socket)
 }
 
@@ -169,18 +285,34 @@ pub(crate) fn bind_interface(
     address: SocketAddr,
     explicit: Option<&str>,
 ) -> io::Result<()> {
+    configure_socket(
+        socket,
+        address,
+        SocketOptions {
+            interface: explicit,
+            ..SocketOptions::default()
+        },
+    )
+}
+
+fn configure_socket(
+    socket: SockRef<'_>,
+    address: SocketAddr,
+    options: SocketOptions<'_>,
+) -> io::Result<()> {
     if !crate::dns::is_unicast(address.ip().to_canonical()) {
         return Ok(());
     }
-    let configured = explicit
+    let configured = options
+        .interface
         .filter(|name| !name.is_empty())
         .map(Arc::from)
         .or_else(default_interface);
     #[cfg(target_os = "linux")]
     {
-        let mark = match linux::routing_mark() {
-            0 => default_mark(),
-            mark => mark,
+        let mark = match (options.mark, linux::routing_mark()) {
+            (0, 0) => default_mark(),
+            (0, mark) | (mark, _) => mark,
         };
         if mark != 0 {
             socket.set_mark(mark)?;

@@ -1,3 +1,4 @@
+from contextlib import closing
 import ctypes
 import errno
 import json
@@ -26,7 +27,7 @@ def exercise_inbound_tcp_options(binary):
     return json.loads(result.stdout)
 
 
-def socket_options(process, port):
+def process_sockets(process):
     libc = ctypes.CDLL(None, use_errno=True)
     pidfd = os.pidfd_open(process.pid)
     try:
@@ -45,22 +46,27 @@ def socket_options(process, port):
                     continue
                 raise
             with sock:
-                if sock.family not in (socket.AF_INET, socket.AF_INET6):
-                    continue
-                if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
-                    continue
-                if sock.getsockname()[1] != port:
-                    continue
-                protocol = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL)
-                try:
-                    fastopen = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_FASTOPEN)
-                except OSError as error:
-                    if error.errno not in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
-                        raise
-                    fastopen = None
-                return [protocol, fastopen]
+                if sock.family in (socket.AF_INET, socket.AF_INET6):
+                    yield sock
     finally:
         os.close(pidfd)
+
+
+def socket_options(process, port):
+    with closing(process_sockets(process)) as sockets:
+        for sock in sockets:
+            if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+                continue
+            if sock.getsockname()[1] != port:
+                continue
+            protocol = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL)
+            try:
+                fastopen = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_FASTOPEN)
+            except OSError as error:
+                if error.errno not in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
+                    raise
+                fastopen = None
+            return [protocol, fastopen]
     return None
 
 

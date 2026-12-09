@@ -1,5 +1,6 @@
 mod anytls;
 mod datagram;
+mod direct;
 mod disguise;
 mod group;
 mod grpc;
@@ -110,6 +111,7 @@ pub(crate) struct RawOutbound {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum RawAdapter {
+    Direct(direct::Options),
     #[serde(rename = "anytls")]
     AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
@@ -155,6 +157,7 @@ impl Rematch {
 }
 
 pub(crate) enum Entry {
+    Direct(direct::Direct),
     AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
@@ -174,6 +177,7 @@ pub(crate) enum Entry {
 impl Entry {
     pub(crate) fn name(&self) -> &str {
         match self {
+            Self::Direct(proxy) => &proxy.name,
             Self::AnyTls(proxy) => &proxy.name,
             Self::Socks5(proxy) => &proxy.name,
             Self::Http(proxy) => &proxy.name,
@@ -193,6 +197,7 @@ impl Entry {
 
     fn kind(&self) -> &'static str {
         match self {
+            Self::Direct(_) => "Direct",
             Self::AnyTls(_) => "AnyTLS",
             Self::Socks5(_) => "Socks5",
             Self::Http(_) => "Http",
@@ -212,6 +217,7 @@ impl Entry {
 
     fn supports_udp(&self) -> bool {
         match self {
+            Self::Direct(_) => true,
             Self::AnyTls(proxy) => proxy.udp,
             Self::Socks5(proxy) => proxy.udp,
             Self::Http(_) => false,
@@ -229,6 +235,7 @@ impl Entry {
 
     pub(crate) fn server(&self) -> Option<&Target> {
         Some(match self {
+            Self::Direct(_) => return None,
             Self::AnyTls(proxy) => &proxy.server,
             Self::Socks5(proxy) => &proxy.server,
             Self::Http(proxy) => &proxy.server,
@@ -272,6 +279,7 @@ impl Entry {
 
     pub fn id(&self) -> &str {
         match self {
+            Self::Direct(proxy) => &proxy.id,
             Self::AnyTls(proxy) => &proxy.id,
             Self::Socks5(proxy) => &proxy.id,
             Self::Http(proxy) => &proxy.id,
@@ -291,6 +299,7 @@ impl Entry {
 
     fn health(&self) -> &HealthHistory {
         match self {
+            Self::Direct(proxy) => &proxy.health,
             Self::AnyTls(proxy) => &proxy.health,
             Self::Socks5(proxy) => &proxy.health,
             Self::Http(proxy) => &proxy.health,
@@ -317,6 +326,7 @@ impl Entry {
 
     fn parse(raw: RawOutbound, directory: &Path) -> io::Result<Self> {
         let entry = match raw.adapter {
+            RawAdapter::Direct(options) => Self::Direct(direct::Direct::new(options)?),
             RawAdapter::AnyTls(options) => Self::AnyTls(AnyTls::new(options, directory)?),
             RawAdapter::Socks5(options) => Self::Socks5(Socks5::new(options, directory)?),
             RawAdapter::Http(options) => Self::Http(Http::new(options, directory)?),
@@ -406,6 +416,20 @@ pub(crate) enum Policy {
 }
 
 impl Policy {
+    pub(crate) fn direct_node(&self) -> Option<&direct::Direct> {
+        let Self::Proxy(entry) = self else {
+            return None;
+        };
+        match entry.as_ref() {
+            Entry::Direct(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct | Self::Compatible) || self.direct_node().is_some()
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Direct => "DIRECT",

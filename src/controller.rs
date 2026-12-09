@@ -251,6 +251,7 @@ impl Proxies {
             let mux = matches!(proxy.as_ref(), Entry::Mux(_));
             view["smux"] = mux.into();
             match proxy.udp_adapter() {
+                Entry::Direct(node) => node.view(&mut view),
                 Entry::Mux(_) => view["uot"] = true.into(),
                 Entry::Vless(proxy) => {
                     view["uot"] = true.into();

@@ -135,6 +135,16 @@ impl Dialer<'_> {
             .map(SocketAddr::ip)
             .or_else(|| target.host.parse().ok());
         let (selection, interface) = self.select(target, destination, Network::Tcp).await;
+        if let Some(node) = selection.policy.direct_node() {
+            let mut addresses = if addresses.is_empty() {
+                self.addresses(target).await?
+            } else {
+                addresses
+            };
+            node.order_addresses(&mut addresses);
+            let (stream, _) = egress::connect_with(&addresses, node.socket_options()).await?;
+            return Ok(Either::Left(stream));
+        }
         match selection.policy {
             Policy::Direct | Policy::Compatible => {
                 let addresses = if addresses.is_empty() {
