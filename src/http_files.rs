@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures_util::{TryStreamExt, stream};
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Bytes, Frame},
@@ -18,9 +18,9 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
-use super::{Body, empty, header_value, not_found, text};
+pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
-pub(super) async fn serve_file(root: &Path, request: &Request<()>) -> io::Result<Response<Body>> {
+pub(crate) async fn serve_file(root: &Path, request: &Request<()>) -> io::Result<Response<Body>> {
     let head = request.method() == Method::HEAD;
     let url = request.uri();
     let path = percent_decode_str(url.path())
@@ -487,4 +487,38 @@ async fn file_type(path: &Path, file: &mut fs::File) -> io::Result<&'static str>
             }
         }
     })
+}
+
+pub(crate) fn empty(status: StatusCode) -> Response<Body> {
+    let body = Empty::new().map_err(|error| match error {}).boxed_unsync();
+    Response::builder()
+        .status(status)
+        .body(body)
+        .expect("valid HTTP status")
+}
+
+fn text(status: StatusCode, value: &'static str, head: bool) -> Response<Body> {
+    let mut response = empty(status);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if !head {
+        *response.body_mut() = Full::new(Bytes::from_static(value.as_bytes()))
+            .map_err(|error| match error {})
+            .boxed_unsync();
+    }
+    response
+}
+
+pub(crate) fn not_found(head: bool) -> Response<Body> {
+    text(StatusCode::NOT_FOUND, "404 page not found\n", head)
+}
+
+fn header_value(value: String) -> io::Result<HeaderValue> {
+    HeaderValue::from_str(&value).map_err(io::Error::other)
 }

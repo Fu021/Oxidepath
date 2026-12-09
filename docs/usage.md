@@ -52,6 +52,8 @@ Linux 还可通过 `external-controller-unix` 启用 Unix 套接字。相对路�
 
 开启内置 DNS 后，可设置 `external-doh-server: /dns-query`，在控制器地址提供 DoH。客户端可发起带无填充 Base64URL `dns` 参数的 GET，或带 `Content-Type: application/dns-message` 的 POST。DoH 路径独立于 REST 的 `secret` 认证，使用同一内置 DNS 和缓存。用 `SIGHUP` 重新绑定控制器时可切换路径。
 
+设置 `external-ui: panel` 后，控制器从配置目录的 `panel/` 提供静态面板。浏览器访问 `/ui/`，静态资源由该目录提供。可用 `-ext-ui` 或 `CLASH_OVERRIDE_EXTERNAL_UI_DIR` 覆写目录，用 `SIGHUP` 切换到更新后的路径。
+
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
 启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。

@@ -107,6 +107,8 @@ struct RawConfig {
     external_controller_unix: Option<PathBuf>,
     external_controller_cors: CorsSettings,
     external_doh_server: String,
+    external_ui: Option<PathBuf>,
+    external_ui_name: Option<PathBuf>,
     secret: String,
     tls: crate::controller::tls::Material,
 }
@@ -180,6 +182,7 @@ pub struct Config {
     pub(crate) controller_unix: Option<PathBuf>,
     pub(crate) controller_cors: CorsSettings,
     pub(crate) controller_doh: String,
+    pub(crate) controller_ui: Option<PathBuf>,
     pub secret: String,
     pub(crate) geodata: Geodata,
     pub(crate) geo_auto_update: bool,
@@ -223,6 +226,7 @@ pub(crate) struct ControllerOverrides {
     pub address: Option<String>,
     pub tls_address: Option<String>,
     pub unix_path: Option<PathBuf>,
+    pub ui_path: Option<PathBuf>,
     pub secret: Option<String>,
 }
 
@@ -249,7 +253,11 @@ impl Config {
                 raw.secret.clone_from(secret);
             }
         }
-        Self::from_raw(raw, directory, geodata)
+        let mut config = Self::from_raw(raw, directory, geodata)?;
+        if let Some(path) = overrides.and_then(|overrides| overrides.ui_path.as_ref()) {
+            config.controller_ui = Some(directory.join(path));
+        }
+        Ok(config)
     }
 
     fn from_raw(
@@ -330,6 +338,11 @@ impl Config {
             }
             Some(address)
         };
+        let controller_ui = crate::controller::ui::configured_path(
+            directory,
+            raw.external_ui.as_deref(),
+            raw.external_ui_name.as_deref(),
+        )?;
         let hosts = Arc::new(Hosts::parse(raw.hosts, raw.dns.use_system_hosts())?);
         let named_listeners = NamedListener::parse_all(raw.listeners, directory)?;
         let mut tunnels = Vec::new();
@@ -378,6 +391,7 @@ impl Config {
                 .map(|path| directory.join(path)),
             controller_cors: raw.external_controller_cors,
             controller_doh: raw.external_doh_server,
+            controller_ui,
             secret: raw.secret,
             geodata,
             geo_auto_update: raw.geo_auto_update,

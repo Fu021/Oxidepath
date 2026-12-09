@@ -1,9 +1,7 @@
-mod files;
-
 use std::{io, path::PathBuf, time::Duration};
 
 use futures_util::stream;
-use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Buf, Bytes, Frame, Incoming},
@@ -18,13 +16,13 @@ use tokio_util::{either::Either, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
+    http_files::{Body, empty, not_found, serve_file},
     outbound::https_dns_config,
     runtime::Snapshot,
     tunnel::{Target, inner},
 };
 
 pub(super) type RequestStream = h3::server::RequestStream<super::streams::Stream, Bytes>;
-type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(super) enum Masquerade {
     NotFound,
@@ -65,7 +63,7 @@ impl Masquerade {
         let (response, _upstream) = match self {
             Self::NotFound => (not_found(head), None),
             Self::Files(root) => (
-                files::serve_file(root, &request)
+                serve_file(root, &request)
                     .await
                     .unwrap_or_else(|_| not_found(head)),
                 None,
@@ -108,40 +106,6 @@ impl Masquerade {
         }
         send.finish().await.map_err(io::Error::other)
     }
-}
-
-fn empty(status: StatusCode) -> Response<Body> {
-    let body = Empty::new().map_err(|error| match error {}).boxed_unsync();
-    Response::builder()
-        .status(status)
-        .body(body)
-        .expect("valid HTTP status")
-}
-
-fn text(status: StatusCode, value: &'static str, head: bool) -> Response<Body> {
-    let mut response = empty(status);
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if !head {
-        *response.body_mut() = Full::new(Bytes::from_static(value.as_bytes()))
-            .map_err(|error| match error {})
-            .boxed_unsync();
-    }
-    response
-}
-
-fn not_found(head: bool) -> Response<Body> {
-    text(StatusCode::NOT_FOUND, "404 page not found\n", head)
-}
-
-fn header_value(value: String) -> io::Result<HeaderValue> {
-    HeaderValue::from_str(&value).map_err(io::Error::other)
 }
 
 pub(super) struct Reverse {

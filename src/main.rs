@@ -2,6 +2,7 @@ mod config;
 mod controller;
 mod dns;
 mod egress;
+mod http_files;
 mod inbound;
 mod outbound;
 mod process;
@@ -32,6 +33,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -ext-ctl  Override the controller address\n\
                      -ext-ctl-tls  Override the HTTPS controller address\n\
                      -ext-ctl-unix  Override the controller Unix socket\n\
+                     -ext-ui  Override the external UI directory\n\
                      -secret  Override the controller secret\n\
                      -v  Print the version";
 
@@ -43,6 +45,7 @@ struct Options {
     controller: Option<String>,
     controller_tls: Option<String>,
     controller_unix: Option<PathBuf>,
+    external_ui: Option<PathBuf>,
     secret: Option<String>,
     check: bool,
 }
@@ -181,6 +184,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("-ext-ctl-unix" | "--ext-ctl-unix") => {
                 options.controller_unix = Some(next_path(&mut arguments, "-ext-ctl-unix")?);
             }
+            Some("-ext-ui" | "--ext-ui") => {
+                options.external_ui = Some(next_path(&mut arguments, "-ext-ui")?);
+            }
             Some("-secret" | "--secret") => {
                 options.secret = Some(next_text(&mut arguments, "-secret")?);
             }
@@ -204,6 +210,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Some(("-ext-ctl-unix" | "--ext-ctl-unix", value)) => {
                     options.controller_unix = Some(value.into())
                 }
+                Some(("-ext-ui" | "--ext-ui", value)) => options.external_ui = Some(value.into()),
                 Some(("-secret" | "--secret", value)) => options.secret = Some(value.to_owned()),
                 _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
             },
@@ -234,6 +241,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .or_else(|| {
                     env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from)
                 })
+                .filter(|value| !value.as_os_str().is_empty()),
+            ui_path: options
+                .external_ui
+                .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_UI_DIR").map(PathBuf::from))
                 .filter(|value| !value.as_os_str().is_empty()),
             secret: options
                 .secret

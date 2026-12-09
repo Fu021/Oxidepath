@@ -397,6 +397,11 @@ impl Runtime {
             config.listeners.clone_from(&previous.config.listeners);
             config.inbound.lan.clone_from(&previous.config.inbound.lan);
         }
+        if !replace_controller || config.controller_ui.is_none() {
+            config
+                .controller_ui
+                .clone_from(&previous.config.controller_ui);
+        }
         if !replace_controller {
             config.controller = previous.config.controller;
             config

@@ -1,8 +1,5 @@
-use std::sync::Arc;
-
 use axum::{
-    Extension,
-    extract::{Request, State},
+    extract::Request,
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -20,11 +17,7 @@ const MAX_PACKET: usize = u16::MAX as usize;
 const DNS_QUERY: GeneralPurpose =
     GeneralPurpose::new(&URL_SAFE, NO_PAD.with_decode_allow_trailing_bits(true));
 
-pub(super) async fn fallback(
-    State(config): State<Arc<Config>>,
-    Extension(runtime): Extension<Arc<Runtime>>,
-    request: Request,
-) -> Response {
+pub(super) async fn respond(config: &Config, runtime: &Runtime, request: Request) -> Response {
     let endpoint = config.controller_doh.trim_end_matches('/');
     let path = request.uri().path();
     if !config.controller_doh.starts_with('/')

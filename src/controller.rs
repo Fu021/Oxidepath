@@ -34,6 +34,7 @@ mod doh;
 mod logs;
 pub(crate) mod server;
 pub(crate) mod tls;
+pub(crate) mod ui;
 #[cfg(unix)]
 mod unix;
 
@@ -933,10 +934,25 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
-        .fallback(doh::fallback)
+        .fallback(fallback)
         .layer(Extension(proxy_state))
         .layer(Extension(manager))
         .layer(Extension(runtime))
+}
+
+async fn fallback(
+    State(config): State<Arc<Config>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+    request: Request,
+) -> Response {
+    let path = request.uri().path();
+    if let Some(root) = &config.controller_ui
+        && (path == "/ui" || path.starts_with("/ui/"))
+    {
+        ui::serve(root, request).await
+    } else {
+        doh::respond(&config, &runtime, request).await
+    }
 }
 
 pub(crate) fn endpoint(
