@@ -179,7 +179,7 @@ pub struct Config {
     pub hosts: Arc<Hosts>,
     pub dns: Option<DnsConfig>,
     pub(crate) sniffer: crate::tunnel::sniffer::Sniffer,
-    pub controller: Option<SocketAddr>,
+    pub controller: Option<String>,
     pub(crate) controller_tls: Option<crate::controller::tls::Endpoint>,
     pub(crate) controller_unix: Option<PathBuf>,
     pub(crate) controller_routing_mark: u32,
@@ -339,15 +339,7 @@ impl Config {
         let sniffer = raw.sniffer.parse(sources)?;
         let sniffing = sniffer.enabled;
         let ipv6 = raw.ipv6.unwrap_or(true);
-        let controller = if raw.external_controller.is_empty() {
-            None
-        } else {
-            let address: SocketAddr = raw.external_controller.parse()?;
-            if !address.ip().is_loopback() {
-                return Err("external-controller must be a loopback address in this alpha".into());
-            }
-            Some(address)
-        };
+        let controller = (!raw.external_controller.is_empty()).then_some(raw.external_controller);
         let controller_ui = crate::controller::ui::configured_path(
             directory,
             raw.external_ui.as_deref(),

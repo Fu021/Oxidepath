@@ -60,7 +60,7 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
-启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器回环地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
+启动时可用 `-ext-ctl` 和 `-secret` 分别覆盖 YAML 中的控制器地址和认证密钥。也可设置 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER` 和 `CLASH_OVERRIDE_SECRET`。命令行参数优先，显式传入空值会使用 YAML 中的相应设置。控制器地址可以使用 IPv4、IPv6 或主机名，`:9090` 和通配地址可监听双栈。`-t` 检查配置内容，控制器热重载沿用启动时的地址和密钥。
 
 在 Unix 系统上，向进程发送 `SIGHUP` 会重新应用配置。文件配置会重新读取，标准输入和 Base64 配置会重新应用启动时读取的内容。命令行和环境变量中的控制器覆写继续生效。成功后，进程按新配置切换入站、TCP、HTTPS 和 Unix 控制器及控制器密钥，已建立的代理连接继续转发。文件无法读取或解析失败时，当前配置继续生效。
 
@@ -1121,7 +1121,7 @@ external-controller: 127.0.0.1:9090
 secret: replace-with-a-secret
 ```
 
-控制器监听本机回环地址，接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`GET /configs` 提供 `lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。`PATCH /configs` 可修改 `mode`、`log-level`、`ipv6` 和 `find-process-mode`，`PATCH /rules/disable` 按索引启停规则。
+控制器按配置监听，TCP 和 HTTPS 接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`GET /configs` 提供 `lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。`PATCH /configs` 可修改 `mode`、`log-level`、`ipv6` 和 `find-process-mode`，`PATCH /rules/disable` 按索引启停规则。
 
 浏览器控制面板可通过 `external-controller-cors` 配置跨域请求。`allow-origins` 接受来源列表，也可写 `https://*.example.com` 一类的通配来源。省略该字段或设为空列表时允许任意来源。`allow-private-network` 默认为 `true`，允许控制器响应浏览器的私有网络预检。控制器启动时读取这些选项，业务请求仍使用 Bearer 认证。
 

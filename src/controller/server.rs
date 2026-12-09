@@ -1,4 +1,8 @@
-use std::{io, sync::Arc};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{Router, serve::Listener};
 use hyper::server::conn::{http1, http2};
@@ -8,7 +12,7 @@ use hyper_util::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpListener, ToSocketAddrs},
+    net::{TcpListener, lookup_host},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -24,7 +28,7 @@ pub(crate) struct Servers {
 
 impl Servers {
     pub(crate) async fn bind_tcp(config: &Config) -> Option<TcpListener> {
-        let address = config.controller?;
+        let address = config.controller.as_deref()?;
         match bind_address(address, config.controller_routing_mark).await {
             Ok(listener) => Some(listener),
             Err(error) => {
@@ -104,39 +108,46 @@ impl Servers {
     }
 }
 
-pub(super) async fn bind_address(
-    address: impl ToSocketAddrs,
-    mark: u32,
-) -> io::Result<TcpListener> {
+pub(super) async fn bind_address(address: &str, mark: u32) -> io::Result<TcpListener> {
+    let addresses = if let Some(port) = address
+        .strip_prefix(':')
+        .or_else(|| address.strip_prefix("0.0.0.0:"))
+        .or_else(|| address.strip_prefix("[::]:"))
+    {
+        let port = port
+            .parse::<u16>()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        vec![
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        ]
+    } else {
+        let mut addresses = lookup_host(address).await?.collect::<Vec<_>>();
+        addresses.sort_by_key(SocketAddr::is_ipv6);
+        addresses
+    };
+    let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    for address in addresses {
+        match bind_socket(address, mark) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+fn bind_socket(address: SocketAddr, mark: u32) -> io::Result<TcpListener> {
+    let socket = crate::runtime::listener_socket(address, socket2::Type::STREAM)?;
     #[cfg(target_os = "linux")]
     if mark != 0 {
-        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in tokio::net::lookup_host(address).await? {
-            match bind_marked(address, mark) {
-                Ok(listener) => return Ok(listener),
-                Err(error) => last = error,
-            }
-        }
-        return Err(last);
+        socket.set_mark(mark)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = mark;
-    TcpListener::bind(address).await
-}
-
-#[cfg(target_os = "linux")]
-fn bind_marked(address: std::net::SocketAddr, mark: u32) -> io::Result<TcpListener> {
-    use tokio::net::TcpSocket;
-
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    socket2::SockRef::from(&socket).set_mark(mark)?;
-    socket.bind(address)?;
-    socket.listen(1024)
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
 }
 
 async fn serve<L: Listener>(mut listener: L, router: Router, acceptor: Option<TlsAcceptor>) {

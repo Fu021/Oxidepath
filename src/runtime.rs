@@ -433,7 +433,7 @@ impl Runtime {
                 .clone_from(&previous.config.controller_ui);
         }
         if !replace_controller {
-            config.controller = previous.config.controller;
+            config.controller.clone_from(&previous.config.controller);
             config.controller_routing_mark = previous.config.controller_routing_mark;
             config
                 .controller_tls
@@ -816,7 +816,7 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
             || (right.ip().is_unspecified() && (right.is_ipv6() || left.is_ipv4())))
 }
 
-fn bind_socket(address: SocketAddr, kind: Type, transparent_proxy: bool) -> io::Result<Socket> {
+pub(crate) fn listener_socket(address: SocketAddr, kind: Type) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
     if address.is_ipv6() && address.ip().is_unspecified() {
         socket.set_only_v6(false)?;
@@ -825,6 +825,11 @@ fn bind_socket(address: SocketAddr, kind: Type, transparent_proxy: bool) -> io::
         #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
     }
+    Ok(socket)
+}
+
+fn bind_socket(address: SocketAddr, kind: Type, transparent_proxy: bool) -> io::Result<Socket> {
+    let socket = listener_socket(address, kind)?;
     if transparent_proxy {
         transparent::prepare(&socket, address.is_ipv6(), kind == Type::DGRAM)?;
     }

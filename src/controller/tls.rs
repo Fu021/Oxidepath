@@ -48,11 +48,7 @@ impl Endpoint {
         let (config, watcher) = tokio::task::spawn_blocking(move || endpoint.configure())
             .await
             .map_err(io::Error::other)??;
-        let listener = if self.address.starts_with(':') {
-            super::server::bind_address(format!("[::]{}", self.address), mark).await?
-        } else {
-            super::server::bind_address(self.address.as_str(), mark).await?
-        };
+        let listener = super::server::bind_address(&self.address, mark).await?;
         Ok(Bound {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
