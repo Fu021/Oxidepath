@@ -138,6 +138,7 @@ pub(crate) struct RawListener {
     client_auth_cert: Option<String>,
     ws_path: Option<String>,
     grpc_service_name: Option<String>,
+    reality_config: Option<vless::reality::Options>,
     xhttp_config: Option<vless::xhttp::Options>,
     ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
     mux_option: Option<super::mux::RawOptions>,
@@ -428,9 +429,12 @@ impl NamedListener {
                 directory,
                 tls_options,
                 raw.allow_insecure.unwrap_or_default(),
-                raw.ws_path.unwrap_or_default(),
-                raw.grpc_service_name.unwrap_or_default(),
-                raw.xhttp_config.unwrap_or_default(),
+                vless::TransportOptions {
+                    websocket_path: raw.ws_path.unwrap_or_default(),
+                    grpc_service: raw.grpc_service_name.unwrap_or_default(),
+                    xhttp: raw.xhttp_config.unwrap_or_default(),
+                    reality: raw.reality_config.unwrap_or_default(),
+                },
             )
             .map_err(|error| error.to_string())?;
             if !server.enabled() {

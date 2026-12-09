@@ -1,3 +1,4 @@
+pub(super) mod reality;
 pub(super) mod xhttp;
 
 use std::{
@@ -37,10 +38,18 @@ pub(super) struct Server {
     users: Arc<HashMap<[u8; 16], User>>,
     has_vision: bool,
     tls: Option<TlsAcceptor>,
+    reality: Option<reality::Server>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
     xhttp: Option<Arc<xhttp::Server>>,
     started: bool,
+}
+
+pub(super) struct TransportOptions {
+    pub websocket_path: String,
+    pub grpc_service: String,
+    pub xhttp: xhttp::Options,
+    pub reality: reality::Options,
 }
 
 struct User {
@@ -54,18 +63,27 @@ impl Server {
         directory: &Path,
         tls_options: tls::Options<'_>,
         allow_insecure: bool,
-        websocket_path: String,
-        grpc_service: String,
-        xhttp_options: xhttp::Options,
+        transport: TransportOptions,
     ) -> io::Result<Self> {
+        let TransportOptions {
+            websocket_path,
+            grpc_service,
+            xhttp,
+            reality,
+        } = transport;
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("VLESS ws-path must start with a slash"));
         }
         let grpc_path =
             (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
-        let xhttp = xhttp::Server::new(xhttp_options, &websocket_path, grpc_path.as_ref());
-        let started = xhttp.is_ok();
+        let xhttp = xhttp::Server::new(xhttp, &websocket_path, grpc_path.as_ref());
+        let wants_reality = reality.enabled();
+        let reality = reality::Server::new(reality);
+        let configured_tls =
+            !tls_options.certificate.is_empty() && !tls_options.private_key.is_empty();
+        let started = xhttp.is_ok() && reality.is_ok() && !(wants_reality && configured_tls);
         let xhttp = xhttp.ok().flatten().map(Arc::new);
+        let reality = reality.ok().flatten();
         let mut alpn = Vec::new();
         if grpc_path.is_some() || xhttp.is_some() {
             alpn.push(b"h2".to_vec());
@@ -74,7 +92,7 @@ impl Server {
             alpn.push(b"http/1.1".to_vec());
         }
         let tls = tls_options.acceptor(directory, alpn)?;
-        if tls.is_none() && !allow_insecure {
+        if tls.is_none() && !allow_insecure && !wants_reality {
             return Err(invalid("VLESS listener requires TLS or allow-insecure"));
         }
         let flows: HashMap<_, _> = users
@@ -98,6 +116,7 @@ impl Server {
             users: Arc::new(users),
             has_vision,
             tls,
+            reality,
             websocket_path,
             grpc_path,
             xhttp,
@@ -116,12 +135,21 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        if self.has_vision
+        let vision = self.has_vision
             && self.grpc_path.is_none()
             && self.websocket_path.is_empty()
-            && self.xhttp.is_none()
-            && let Some(tls) = &self.tls
-        {
+            && self.xhttp.is_none();
+        if let Some(reality) = &self.reality {
+            let Some(mut stream) = reality.accept(stream, snapshot).await? else {
+                return Ok(());
+            };
+            if vision {
+                return self.serve_vision(stream, peer, snapshot, manager).await;
+            }
+            stream.get_mut().0.allow_buffering();
+            return self.serve_transport(stream, peer, snapshot, manager).await;
+        }
+        if vision && let Some(tls) = &self.tls {
             let stream = timeout(
                 HANDSHAKE_TIMEOUT,
                 tls.accept(vision::RecordStream::new(stream)),
@@ -129,12 +157,22 @@ impl Server {
             .await??;
             return self.serve_vision(stream, peer, snapshot, manager).await;
         }
-        let mut stream = match &self.tls {
+        let stream = match &self.tls {
             Some(tls) => Either::Right(Box::new(
                 timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
             )),
             None => Either::Left(stream),
         };
+        self.serve_transport(stream, peer, snapshot, manager).await
+    }
+
+    async fn serve_transport(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
         if let Some(xhttp) = &self.xhttp {
             let mut first = [0; 4];
             timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
@@ -183,7 +221,9 @@ impl Server {
 
     async fn serve_vision(
         &self,
-        mut stream: tokio_rustls::server::TlsStream<vision::RecordStream>,
+        mut stream: tokio_rustls::server::TlsStream<
+            vision::RecordStream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+        >,
         peer: &Peer,
         snapshot: &Snapshot,
         manager: &Arc<Manager>,

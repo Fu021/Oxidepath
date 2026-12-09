@@ -130,7 +130,7 @@ fn split_host_port(value: &str) -> Option<(&str, &str)> {
     (!host.contains([':', '[', ']'])).then_some((host, port))
 }
 
-fn parse_target(value: &str) -> Option<Target> {
+pub(super) fn parse_target(value: &str) -> Option<Target> {
     let (host, port) = split_host_port(value)?;
     let port = port.parse::<u16>().ok()?;
     if host.parse::<IpAddr>().is_err() && host.len() > 255 {

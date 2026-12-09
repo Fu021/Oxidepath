@@ -273,13 +273,15 @@ rules:
 
 设置 `grpc-service-name: GunService` 可监听 VLESS gRPC。服务名对应 `/GunService/Tun`，也可填写以 `/` 开头的完整路径。gRPC 和 WebSocket 可共用一个监听端口。监听器配置证书时，gRPC 通过 TLS 协商 HTTP/2。明文测试需设置 `allow-insecure: true`。
 
-VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux 和 Reality 入站仍待实现。
+VLESS 监听器可以接收固定目标 UDP、单会话 XUDP 和 packetaddr 数据报。客户端需在 VLESS 节点上启用 `udp: true`。通用 Mux 仍待实现。
 
 VLESS 监听器可配置 `xhttp-config`，用 `mode: stream-one`、`path: /vless/` 和 `host` 接收 XHTTP 单流。客户端在 `xhttp-opts` 中填写对应的模式、路径和 Host。监听器支持明文和 TLS 下的 HTTP/1.1 与 HTTP/2，明文配置需启用 `allow-insecure`。
 
 `stream-up` 与 `packet-up` 使用独立的上传和下载请求，`auto` 同时接受三种模式。可在 `xhttp-config` 配置会话 ID、序号、填充与分包数据的承载位置。分包上传用 `sc-max-each-post-bytes` 限制单请求数据量，用 `sc-max-buffered-posts` 设置重排队列上限。分离模式默认发送 `text/event-stream` 响应头，`no-sse-header: true` 可省略它。XHTTP 可以与 WebSocket、HTTP Upgrade 和 gRPC 共用监听端口。请求路径匹配 XHTTP 前缀时先由 XHTTP 处理，其余路径交给对应的 WebSocket 或 gRPC 处理器。
 
 TCP/TLS 监听器可为用户设置 `flow: xtls-rprx-vision`。该用户也可发起普通 VLESS 请求。Vision 可处理普通 TCP 和内层 TLS，支持内层 TLS 1.3 双向记录直传。Vision 的 UDP 使用 XUDP。
+
+VLESS 监听器可用 `reality-config` 接收 Reality。填入 `private-key`、`short-id` 列表、`server-names` 与 TLS 1.3 覆盖站点的 `dest`（主机和端口），客户端配置对应的公钥和 Short ID。认证通过的连接支持 TCP、Vision、gRPC 与 XHTTP。普通 TLS 和认证失败的连接转发到 `dest`，可用 `proxy` 指定覆盖站点的出站。可用 `max-time-difference` 限制客户端时间差，单位为微秒，默认零表示省略此限制。Reality 与静态 TLS 证书分别配置。
 
 ## 配置 Trojan 入站
 

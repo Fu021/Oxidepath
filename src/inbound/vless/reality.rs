@@ -1,0 +1,254 @@
+mod handshake;
+
+use std::{
+    collections::HashSet,
+    io,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use aws_lc_rs::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    agreement::{PrivateKey, UnparsedPublicKey, X25519, agree},
+    hmac,
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncWriteExt, copy_bidirectional},
+    net::TcpStream,
+    time::timeout,
+    try_join,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig, SignatureAlgorithm, SignatureScheme,
+        crypto::aws_lc_rs::{default_provider, sign::any_supported_type},
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer},
+        sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
+        version::TLS13,
+    },
+    server::TlsStream,
+};
+
+use crate::{
+    inbound::tunnel::parse_target,
+    runtime::Snapshot,
+    tunnel::{
+        Target, inner,
+        reality::{authentication_key, short_id},
+        vision::RecordStream,
+    },
+};
+
+use super::{HANDSHAKE_TIMEOUT, Replay, invalid};
+
+type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(in crate::inbound) struct Options {
+    dest: String,
+    private_key: String,
+    short_id: Vec<String>,
+    server_names: Vec<String>,
+    max_time_difference: i64,
+    proxy: String,
+}
+
+impl Options {
+    pub(super) fn enabled(&self) -> bool {
+        !self.private_key.is_empty()
+    }
+}
+
+pub(super) struct Server {
+    destination: Option<Target>,
+    proxy: String,
+    private_key: PrivateKey,
+    short_ids: HashSet<[u8; 8]>,
+    server_names: HashSet<String>,
+    max_time_difference: i64,
+    signing_key: Arc<dyn SigningKey>,
+    public_key: [u8; 32],
+}
+
+impl Server {
+    pub(super) fn new(options: Options) -> io::Result<Option<Self>> {
+        if !options.enabled() {
+            return Ok(None);
+        }
+        let key = URL_SAFE_NO_PAD
+            .decode(options.private_key.replace(['\r', '\n'], ""))
+            .map_err(io::Error::other)?;
+        let private_key = PrivateKey::from_private_key(&X25519, &key).map_err(io::Error::other)?;
+        let short_ids = options
+            .short_id
+            .iter()
+            .map(|value| short_id(value).ok_or_else(|| invalid("invalid REALITY short ID")))
+            .collect::<io::Result<_>>()?;
+        let pkcs8 =
+            Ed25519KeyPair::generate_pkcs8v1(&SystemRandom::new()).map_err(io::Error::other)?;
+        let signing_key = any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            pkcs8.as_ref(),
+        )))
+        .map_err(io::Error::other)?;
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(io::Error::other)?;
+        let public_key = key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| invalid("invalid REALITY certificate public key"))?;
+        Ok(Some(Self {
+            destination: parse_target(&options.dest),
+            proxy: options.proxy,
+            private_key,
+            short_ids,
+            server_names: options.server_names.into_iter().collect(),
+            max_time_difference: options.max_time_difference,
+            signing_key,
+            public_key,
+        }))
+    }
+
+    pub(super) async fn accept(
+        &self,
+        mut stream: TcpStream,
+        snapshot: &Snapshot,
+    ) -> io::Result<Option<SecureStream>> {
+        let destination = self
+            .destination
+            .clone()
+            .ok_or_else(|| invalid("invalid REALITY destination"))?;
+        let (greeting, mut cover) = timeout(HANDSHAKE_TIMEOUT, async {
+            try_join!(
+                handshake::read_greeting(&mut stream, 1),
+                inner::connect(snapshot, &self.proxy, destination),
+            )
+        })
+        .await??;
+        // The cover sees the original ClientHello whether authentication succeeds or fails.
+        timeout(HANDSHAKE_TIMEOUT, async {
+            cover.write_all(&greeting.wire).await?;
+            cover.flush().await
+        })
+        .await??;
+        let Some(key) = greeting
+            .handshake
+            .and_then(|hello| self.authenticate(hello))
+        else {
+            copy_bidirectional(&mut stream, &mut cover).await?;
+            return Ok(None);
+        };
+        let reply = timeout(HANDSHAKE_TIMEOUT, handshake::read_greeting(&mut cover, 2)).await??;
+        let Some(hello) = reply
+            .handshake
+            .as_deref()
+            .and_then(handshake::Server::parse)
+        else {
+            let mut cover = Replay {
+                prefix: reply.wire,
+                stream: cover,
+            };
+            copy_bidirectional(&mut stream, &mut cover).await?;
+            return Ok(None);
+        };
+        drop(cover);
+
+        let mut provider = default_provider();
+        provider
+            .cipher_suites
+            .retain(|suite| u16::from(suite.suite()) == hello.cipher);
+        provider
+            .kx_groups
+            .sort_by_key(|group| u16::from(group.name()) != hello.group);
+        let certified_key = CertifiedKey::new(
+            vec![certificate(&self.public_key, &key)],
+            Arc::new(RealitySigningKey(Arc::clone(&self.signing_key))),
+        );
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&TLS13])
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
+        config.send_tls13_tickets = 0;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let stream = RecordStream::new(Replay {
+            prefix: greeting.wire,
+            stream,
+        });
+        timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+            .await?
+            .map(Some)
+    }
+
+    fn authenticate(&self, mut message: Vec<u8>) -> Option<[u8; 32]> {
+        let hello = handshake::Client::parse(&message)?;
+        if !self.server_names.contains(hello.server_name) {
+            return None;
+        }
+        let x25519 = UnparsedPublicKey::new(&X25519, hello.x25519_share);
+        let key = agree(&self.private_key, x25519, (), |exchange| {
+            authentication_key(exchange, &hello.random).map_err(|_| ())
+        })
+        .ok()?;
+        let iv = Nonce::try_assume_unique_for_key(&hello.random[20..]).ok()?;
+        let mut session_id = hello.session_id;
+        message[39..71].fill(0);
+        let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).ok()?);
+        let plaintext = aead
+            .open_in_place(iv, Aad::from(message), &mut session_id)
+            .ok()?;
+        let id: [u8; 8] = plaintext.get(8..16)?.try_into().ok()?;
+        let timestamp = u32::from_be_bytes(plaintext.get(4..8)?.try_into().ok()?);
+        (self.short_ids.contains(&id) && self.valid_time(timestamp)).then_some(key)
+    }
+
+    fn valid_time(&self, timestamp: u32) -> bool {
+        if self.max_time_difference == 0 {
+            return true;
+        }
+        let time = UNIX_EPOCH + Duration::from_secs(u64::from(timestamp));
+        let now = SystemTime::now();
+        let distance = now
+            .duration_since(time)
+            .unwrap_or_else(|error| error.duration());
+        u64::try_from(self.max_time_difference)
+            .is_ok_and(|maximum| distance <= Duration::from_micros(maximum))
+    }
+}
+
+#[derive(Debug)]
+struct RealitySigningKey(Arc<dyn SigningKey>);
+
+impl SigningKey for RealitySigningKey {
+    fn choose_scheme(&self, _offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        // Authenticated REALITY peers use Ed25519 even when the browser profile omits it.
+        self.0.choose_scheme(&[SignatureScheme::ED25519])
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        self.0.public_key()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
+// REALITY places HMAC-SHA512 of the public key in the certificate signature.
+// The TLS CertificateVerify message still uses the Ed25519 private key.
+fn certificate(public: &[u8], key: &[u8; 32]) -> CertificateDer<'static> {
+    const BEFORE_PUBLIC_KEY: &[u8] = b"\x30\x81\xaf\x30\x63\xa0\x03\x02\x01\x02\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x30\x00\x30\x22\x18\x0f\x30\x30\x30\x31\x30\x31\x30\x31\x30\x30\x30\x30\x30\x30\x5a\x18\x0f\x30\x30\x30\x31\x30\x31\x30\x31\x30\x30\x30\x30\x30\x30\x5a\x30\x00\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
+    const BEFORE_SIGNATURE: &[u8] = b"\x30\x05\x06\x03\x2b\x65\x70\x03\x41\x00";
+    let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, key), public);
+    let mut der = Vec::with_capacity(BEFORE_PUBLIC_KEY.len() + 32 + BEFORE_SIGNATURE.len() + 64);
+    der.extend_from_slice(BEFORE_PUBLIC_KEY);
+    der.extend_from_slice(public);
+    der.extend_from_slice(BEFORE_SIGNATURE);
+    der.extend_from_slice(mac.as_ref());
+    CertificateDer::from(der)
+}

@@ -10,7 +10,6 @@ use std::{
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     agreement::{PrivateKey, UnparsedPublicKey, X25519, agree},
-    hkdf::{HKDF_SHA256, Salt},
     hmac::{HMAC_SHA512, Key, verify},
     rand as secure_random,
 };
@@ -33,7 +32,10 @@ use rustls_shaped::{
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::tunnel::shaped_tls;
+use crate::tunnel::{
+    reality::{authentication_key, short_id},
+    shaped_tls,
+};
 
 use super::{
     CertificateCheck,
@@ -88,19 +90,8 @@ impl Options {
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| invalid("invalid REALITY public key"))?;
-        let encoded = self.short_id.as_bytes();
-        let mut short_id = [0; 8];
-        if encoded.len() > 2 * short_id.len() || !encoded.len().is_multiple_of(2) {
-            return Err(invalid("invalid REALITY short ID length"));
-        }
-        for (pair, byte) in encoded.chunks_exact(2).zip(&mut short_id) {
-            let high = char::from(pair[0]).to_digit(16);
-            let low = char::from(pair[1]).to_digit(16);
-            *byte = high
-                .zip(low)
-                .map(|(high, low)| ((high << 4) | low) as u8)
-                .ok_or_else(|| invalid("invalid REALITY short ID"))?;
-        }
+        let short_id =
+            short_id(&self.short_id).ok_or_else(|| invalid("invalid REALITY short ID"))?;
         Ok(Some(Config {
             public_key,
             short_id,
@@ -264,12 +255,7 @@ impl FinalizesClientHello for Session {
             return Err(invalid());
         }
         hello.get_mut(39..71).ok_or_else(invalid)?.fill(0);
-        let mut key = [0; 32];
-        Salt::new(HKDF_SHA256, &random[..20])
-            .extract(&self.exchange)
-            .expand(&[b"REALITY"], HKDF_SHA256)
-            .and_then(|material| material.fill(&mut key))
-            .map_err(|_| invalid())?;
+        let key = authentication_key(&self.exchange, &random).map_err(|_| invalid())?;
         self.key.set(key).map_err(|_| invalid())?;
         let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| invalid())?);
         let now = SystemTime::now()

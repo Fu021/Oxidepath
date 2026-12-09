@@ -5,6 +5,7 @@ pub(crate) mod hysteria;
 pub(crate) mod hysteria2;
 pub(crate) mod inner;
 pub(crate) mod quic;
+pub(crate) mod reality;
 mod reject;
 pub(crate) mod shadowaead;
 pub(crate) mod shadowtls;
