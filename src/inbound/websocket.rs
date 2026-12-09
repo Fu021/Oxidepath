@@ -53,21 +53,16 @@ pub(super) async fn accept<Stream: AsyncRead + AsyncWrite + Unpin>(
     };
     let key = field("sec-websocket-key");
     let raw = field("upgrade") == b"websocket" && key.is_empty();
+    let (accept, early_data) = handshake(raw, key, field("sec-websocket-protocol"));
     let mut response =
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n"
             .to_vec();
-    if !raw {
+    if let Some(accept) = accept {
         response.extend_from_slice(b"Sec-WebSocket-Accept: ");
-        response.extend_from_slice(derive_accept_key(key).as_bytes());
+        response.extend_from_slice(accept.as_bytes());
         response.extend_from_slice(b"\r\n");
     }
     response.extend_from_slice(b"\r\n");
-
-    let early_data = String::from_utf8_lossy(field("sec-websocket-protocol"))
-        .replace('+', "-")
-        .replace('/', "_")
-        .replace('=', "");
-    let early_data = Bytes::from(URL_SAFE_NO_PAD.decode(early_data).unwrap_or_default());
     stream.write_all(&response).await?;
     stream.flush().await?;
     let stream = if raw {
@@ -76,6 +71,16 @@ pub(super) async fn accept<Stream: AsyncRead + AsyncWrite + Unpin>(
         Either::Right(Websocket::new(stream, Role::Server).await)
     };
     Ok((stream, early_data))
+}
+
+pub(super) fn handshake(raw: bool, key: &[u8], early_data: &[u8]) -> (Option<String>, Bytes) {
+    let accept = (!raw).then(|| derive_accept_key(key));
+    let early_data = String::from_utf8_lossy(early_data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .replace('=', "");
+    let early_data = Bytes::from(URL_SAFE_NO_PAD.decode(early_data).unwrap_or_default());
+    (accept, early_data)
 }
 
 fn invalid(message: &'static str) -> io::Error {

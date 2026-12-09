@@ -61,11 +61,11 @@ impl Server {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("VLESS ws-path must start with a slash"));
         }
-        let xhttp = xhttp::Server::new(xhttp_options);
-        let started = xhttp.is_ok();
-        let xhttp = xhttp.ok().flatten().map(Arc::new);
         let grpc_path =
             (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
+        let xhttp = xhttp::Server::new(xhttp_options, &websocket_path, grpc_path.as_ref());
+        let started = xhttp.is_ok();
+        let xhttp = xhttp.ok().flatten().map(Arc::new);
         let mut alpn = Vec::new();
         if grpc_path.is_some() || xhttp.is_some() {
             alpn.push(b"h2".to_vec());

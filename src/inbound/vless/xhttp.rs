@@ -1,3 +1,4 @@
+mod fallback;
 mod upload;
 
 use std::{
@@ -66,10 +67,16 @@ pub(super) struct Server {
     stream_up_secs: RangeInclusive<usize>,
     max_post_bytes: usize,
     no_sse_header: bool,
+    websocket_path: String,
+    grpc_path: Option<Arc<str>>,
 }
 
 impl Server {
-    pub(super) fn new(options: Options) -> io::Result<Option<Self>> {
+    pub(super) fn new(
+        options: Options,
+        websocket_path: &str,
+        grpc_path: Option<&Arc<str>>,
+    ) -> io::Result<Option<Self>> {
         if options.path.is_empty() && options.mode.is_empty() && options.host.is_empty() {
             return Ok(None);
         }
@@ -105,6 +112,8 @@ impl Server {
             stream_up_secs,
             max_post_bytes,
             no_sse_header: options.no_sse_header,
+            websocket_path: websocket_path.to_owned(),
+            grpc_path: grpc_path.cloned(),
         }))
     }
 
@@ -139,6 +148,7 @@ impl Server {
                 .header_read_timeout(HANDSHAKE_TIMEOUT)
                 .half_close(true)
                 .serve_connection(io, service)
+                .with_upgrades()
                 .await
         }
         .map_err(io::Error::other)
@@ -158,7 +168,8 @@ impl Application {
     async fn respond(self, request: Request<Incoming>) -> Response<Body> {
         let path = percent_decode_str(request.uri().path()).decode_utf8_lossy();
         let Some(suffix) = path.strip_prefix(&self.server.path) else {
-            return not_found(Response::new(Body::empty()));
+            let path = path.into_owned();
+            return self.fallback(request, &path);
         };
         let host = request
             .uri()
@@ -219,7 +230,7 @@ impl Application {
                 return not_found(response);
             }
             stream_headers(&mut response, false);
-            *response.body_mut() = self.stream(request_body(request.into_body()));
+            *response.body_mut() = self.stream(request_body(request.into_body()), None);
             return response;
         }
 
@@ -230,7 +241,7 @@ impl Application {
             }
             let input = self.server.sessions.download(session, entry);
             stream_headers(&mut response, !self.server.no_sse_header);
-            *response.body_mut() = self.stream(input);
+            *response.body_mut() = self.stream(input, None);
             return response;
         }
         if sequence.is_empty() && matches!(self.server.mode.as_str(), "" | "auto" | "stream-up") {
@@ -356,28 +367,46 @@ impl Application {
         response
     }
 
-    fn stream(self, input: Input) -> Body {
+    fn stream(self, input: Input, encode: Option<fn(&[u8]) -> Bytes>) -> Body {
         let (output, source) = duplex(64 * 1024);
         let transport = join(input, output);
-        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            if let Err(error) = serve_request(
-                transport,
-                Bytes::new(),
-                &self.users,
-                &self.peer,
-                &self.snapshot,
-                &self.manager,
-            )
-            .await
-                && self.snapshot.config.log_level() == crate::config::LogLevel::Debug
-            {
-                eprintln!("oxidepath: VLESS XHTTP stream {error}");
-            }
-        }));
+        let task = AbortOnDropHandle::new(tokio::spawn(self.relay(transport, Bytes::new())));
+        let source = if encode.is_some() {
+            ReaderStream::with_capacity(source, crate::tunnel::grpc::MAX_WRITE)
+        } else {
+            ReaderStream::new(source)
+        };
         Body::from_stream(stream::unfold(
-            (ReaderStream::new(source), task),
-            |(mut source, task)| async move { source.next().await.map(|item| (item, (source, task))) },
+            (source, task),
+            move |(mut source, task)| async move {
+                let item = source.next().await?;
+                let item = item.map(|chunk| match encode {
+                    Some(encode) => encode(&chunk),
+                    None => chunk,
+                });
+                Some((item, (source, task)))
+            },
         ))
+    }
+
+    async fn relay(
+        self,
+        transport: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        early_data: Bytes,
+    ) {
+        if let Err(error) = serve_request(
+            transport,
+            early_data,
+            &self.users,
+            &self.peer,
+            &self.snapshot,
+            &self.manager,
+        )
+        .await
+            && self.snapshot.config.log_level() == crate::config::LogLevel::Debug
+        {
+            eprintln!("oxidepath: VLESS HTTP stream {error}");
+        }
     }
 }
 
