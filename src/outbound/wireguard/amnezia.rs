@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, io, ops::RangeInclusive, sync::Arc};
+mod junk;
+
+use std::{io, ops::RangeInclusive, sync::Arc};
 
 use aws_lc_rs::rand;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -6,15 +8,17 @@ use blake2::{
     Blake2s256, Blake2sMac,
     digest::{Digest, KeyInit, Mac, consts::U16},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use subtle::ConstantTimeEq;
 
 use super::{DatagramTransport, invalid};
+use crate::outbound::scalar::Scalar;
 
 const INITIATION: u8 = 1;
 const TRANSPORT: u8 = 4;
 const PACKET_SIZES: [usize; 4] = [148, 92, 64, 32];
 const MAX_DATAGRAM: usize = 65_507;
+const MAX_SEGMENT: usize = 65_535;
 
 pub(super) fn pad_transport(packet: &mut Vec<u8>, mtu: usize) {
     // Unpadded data can have a handshake length and be dropped by a legacy peer.
@@ -29,53 +33,81 @@ pub(super) fn pad_transport(packet: &mut Vec<u8>, mtu: usize) {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
+    #[serde(deserialize_with = "integer")]
     version: i64,
-    jc: usize,
-    jmin: usize,
-    jmax: usize,
-    s1: usize,
-    s2: usize,
-    s3: usize,
-    s4: usize,
-    h1: Header,
-    h2: Header,
-    h3: Header,
-    h4: Header,
+    #[serde(deserialize_with = "integer")]
+    jc: i64,
+    #[serde(deserialize_with = "integer")]
+    jmin: i64,
+    #[serde(deserialize_with = "integer")]
+    jmax: i64,
+    #[serde(deserialize_with = "integer")]
+    s1: i64,
+    #[serde(deserialize_with = "integer")]
+    s2: i64,
+    #[serde(deserialize_with = "integer")]
+    s3: i64,
+    #[serde(deserialize_with = "integer")]
+    s4: i64,
+    #[serde(deserialize_with = "text")]
+    h1: String,
+    #[serde(deserialize_with = "text")]
+    h2: String,
+    #[serde(deserialize_with = "text")]
+    h3: String,
+    #[serde(deserialize_with = "text")]
+    h4: String,
+    #[serde(deserialize_with = "text")]
     header_protection_key: String,
     #[serde(flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
+    handshake_junk: junk::Options,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Header {
-    Integer(u32),
-    Text(String),
-}
-
-impl Default for Header {
-    fn default() -> Self {
-        Self::Text(String::new())
+fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        None => Ok(0),
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| D::Error::custom("invalid AmneziaWG integer")),
     }
 }
 
-impl Header {
-    fn range(&self, default: u32) -> io::Result<RangeInclusive<u32>> {
-        let (start, end) = match self {
-            Self::Integer(value) => (*value, *value),
-            Self::Text(text) if text.is_empty() => (default, default),
-            Self::Text(text) => {
-                let (start, end) = text.split_once('-').unwrap_or((text, text));
-                (
-                    start.parse().map_err(invalid)?,
-                    end.parse().map_err(invalid)?,
-                )
-            }
-        };
-        if start > end {
-            return Err(invalid("invalid AmneziaWG magic header range"));
-        }
-        Ok(start..=end)
+fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Option::<Scalar>::deserialize(input)?
+        .map(Scalar::text)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(D::Error::custom)
+}
+
+fn header_range(text: &str, default: u32) -> io::Result<RangeInclusive<u32>> {
+    if text.is_empty() {
+        return Ok(default..=default);
+    }
+    let (start, end) = text.split_once('-').unwrap_or((text, text));
+    let start = start.parse::<u32>().map_err(invalid)?;
+    let end = end.parse::<u32>().map_err(invalid)?;
+    if start > end {
+        return Err(invalid("invalid AmneziaWG magic header range"));
+    }
+    Ok(if start <= u32::from(TRANSPORT) {
+        default..=default
+    } else {
+        start..=end
+    })
+}
+
+fn choose_value<T>(range: &RangeInclusive<T>) -> T
+where
+    T: ::rand::distr::uniform::SampleUniform + Copy + PartialOrd,
+{
+    use ::rand::Rng;
+
+    let (&min, &max) = (range.start(), range.end());
+    if min == max {
+        min
+    } else {
+        ::rand::rng().random_range(min..max)
     }
 }
 
@@ -90,25 +122,17 @@ impl Options {
     }
 
     pub(super) fn profile(&self) -> io::Result<Profile> {
-        let has_special_junk = ["i1", "i2", "i3", "i4", "i5", "j1", "j2", "j3"]
-            .into_iter()
-            .any(|field| {
-                self.extra
-                    .get(field)
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-            });
-        if self.version == 3 || !self.header_protection_key.is_empty() || has_special_junk {
+        if self.version == 3 || !self.header_protection_key.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unsupported AmneziaWG profile",
             ));
         }
         let headers = [
-            self.h1.range(1)?,
-            self.h2.range(2)?,
-            self.h3.range(3)?,
-            self.h4.range(4)?,
+            header_range(&self.h1, 1)?,
+            header_range(&self.h2, 2)?,
+            header_range(&self.h3, 3)?,
+            header_range(&self.h4, 4)?,
         ];
         let mut sorted = headers.clone();
         sorted.sort_by_key(|range| *range.start());
@@ -118,21 +142,36 @@ impl Options {
         {
             return Err(invalid("AmneziaWG magic headers overlap"));
         }
-        let padding = [self.s1, self.s2, self.s3, self.s4];
-        if self.jmin > self.jmax
-            || self.jmax > MAX_DATAGRAM
-            || padding
-                .iter()
-                .zip(PACKET_SIZES)
-                .any(|(&padding, length)| padding > MAX_DATAGRAM - length)
+        let padding = [
+            usize::try_from(self.s1).map_err(invalid)?,
+            usize::try_from(self.s2).map_err(invalid)?,
+            usize::try_from(self.s3).map_err(invalid)?,
+            usize::try_from(self.s4).map_err(invalid)?,
+        ];
+        let sizes = std::array::from_fn(|index| PACKET_SIZES[index].saturating_add(padding[index]));
+        let mut ordered_sizes = sizes;
+        ordered_sizes.sort_unstable();
+        if ordered_sizes[3] >= MAX_SEGMENT
+            || ordered_sizes.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(invalid("invalid AmneziaWG padding"));
+        }
+        let junk_minimum = usize::try_from(self.jmin).map_err(invalid)?;
+        let junk_maximum = usize::try_from(self.jmax).map_err(invalid)?;
+        let junk_count = usize::try_from(self.jc).map_err(invalid)?;
+        if junk_minimum > junk_maximum
+            || junk_maximum >= MAX_SEGMENT
+            || (junk_count > 0 && junk_minimum == junk_maximum && junk_maximum + 1 == MAX_SEGMENT)
+        {
+            return Err(invalid("invalid AmneziaWG random junk size"));
         }
         Ok(Profile {
             headers,
             padding,
-            junk_count: self.jc,
-            junk_size: self.jmin..=self.jmax,
+            sizes,
+            junk_count,
+            junk_size: junk_minimum..=junk_maximum,
+            handshake_junk: self.handshake_junk.compile()?,
         })
     }
 }
@@ -140,26 +179,28 @@ impl Options {
 pub(super) struct Profile {
     headers: [RangeInclusive<u32>; 4],
     padding: [usize; 4],
+    sizes: [usize; 4],
     junk_count: usize,
     junk_size: RangeInclusive<usize>,
+    handshake_junk: junk::HandshakeJunk,
 }
 
 impl Profile {
     fn find(&self, data: &[u8]) -> Option<usize> {
-        self.headers
-            .iter()
-            .zip(self.padding)
-            .enumerate()
-            .find_map(|(index, (headers, padding))| {
-                let length = PACKET_SIZES[index] + padding;
-                if data.len() < length || (index != 3 && data.len() != length) {
-                    return None;
-                }
-                let bytes = data.get(padding..padding + 4)?.try_into().ok()?;
-                headers
-                    .contains(&u32::from_le_bytes(bytes))
-                    .then_some(index)
-            })
+        const DATA: usize = (TRANSPORT - INITIATION) as usize;
+        if let Some(index) = self.sizes.iter().position(|size| *size == data.len())
+            && self.type_at(data, self.padding[index])? == index
+        {
+            return Some(index);
+        }
+        (data.len() >= self.sizes[DATA] && self.type_at(data, self.padding[DATA])? == DATA)
+            .then_some(DATA)
+    }
+
+    fn type_at(&self, data: &[u8], padding: usize) -> Option<usize> {
+        let bytes = data.get(padding..padding + 4)?.try_into().ok()?;
+        let kind = u32::from_le_bytes(bytes);
+        self.headers.iter().position(|range| range.contains(&kind))
     }
 }
 
@@ -204,12 +245,18 @@ impl Codec {
         transport: &mut DatagramTransport,
         packet: &[u8],
     ) -> io::Result<()> {
-        use ::rand::Rng;
-
         let kind = packet[0];
         if kind == INITIATION {
+            for junk in self
+                .profile
+                .handshake_junk
+                .generate(self.profile.junk_count)
+                .await?
+            {
+                transport.send(&junk).await?;
+            }
             for _ in 0..self.profile.junk_count {
-                let length = ::rand::rng().random_range(self.profile.junk_size.clone());
+                let length = choose_value(&self.profile.junk_size);
                 self.fill_junk(length)?;
                 transport.send(&self.output).await?;
             }
@@ -225,14 +272,18 @@ impl Codec {
         self.fill_junk(padding)?;
         self.output.extend_from_slice(packet);
         let packet = &mut self.output[padding..];
-        let header = ::rand::rng().random_range(self.profile.headers[index].clone());
+        let header = choose_value(&self.profile.headers[index]);
         packet[..4].copy_from_slice(&header.to_le_bytes());
         if kind < TRANSPORT && kind != 3 {
             let offset = packet.len() - 32;
             let mac = mac1(&self.remote_mac1, &packet[..offset]);
             packet[offset..offset + 16].copy_from_slice(&mac);
         }
-        transport.send(&self.output).await
+        transport.send(&self.output).await?;
+        if kind != 3 {
+            self.profile.handshake_junk.count_packet();
+        }
+        Ok(())
     }
 
     fn fill_junk(&mut self, length: usize) -> io::Result<()> {
