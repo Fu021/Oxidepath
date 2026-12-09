@@ -31,8 +31,9 @@ use crate::{
 mod cors;
 mod dns_query;
 mod logs;
+pub(crate) mod server;
 #[cfg(unix)]
-pub(crate) mod unix;
+mod unix;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()

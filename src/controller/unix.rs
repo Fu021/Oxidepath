@@ -2,13 +2,38 @@ use std::{
     fs::{self, DirBuilder},
     io,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use tokio::net::{UnixListener, UnixStream};
 
-pub(crate) async fn bind(path: &Path) -> io::Result<UnixListener> {
+pub(super) struct BoundPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl BoundPath {
+    pub(super) fn remove(self) {
+        let owned = fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            metadata.file_type().is_socket()
+                && metadata.dev() == self.dev
+                && metadata.ino() == self.ino
+        });
+        if owned
+            && let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "oxidepath: remove Unix controller {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+pub(super) async fn bind(path: &Path) -> io::Result<(UnixListener, BoundPath)> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -29,7 +54,15 @@ pub(crate) async fn bind(path: &Path) -> io::Result<UnixListener> {
         result => result?,
     };
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    Ok(listener)
+    let bound = fs::symlink_metadata(path)?;
+    Ok((
+        listener,
+        BoundPath {
+            path: path.to_owned(),
+            dev: bound.dev(),
+            ino: bound.ino(),
+        },
+    ))
 }
 
 async fn stale_socket(path: &Path) -> io::Result<bool> {

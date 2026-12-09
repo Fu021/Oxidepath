@@ -213,29 +213,34 @@ pub struct SettingsPatch {
     interface_name: Option<String>,
 }
 
-impl Config {
-    pub fn parse(
-        input: &str,
-        directory: &Path,
-        controller: Option<String>,
-        secret: Option<String>,
-    ) -> Result<Self, Box<dyn Error>> {
-        let mut raw: RawConfig = serde_saphyr::from_str(input)?;
-        if let Some(controller) = controller {
-            raw.external_controller = controller;
-        }
-        if let Some(secret) = secret {
-            raw.secret = secret;
-        }
-        Self::from_raw(raw, directory, Geodata::new(directory))
-    }
+#[derive(Default)]
+pub(crate) struct ControllerOverrides {
+    pub address: Option<String>,
+    pub unix_path: Option<PathBuf>,
+    pub secret: Option<String>,
+}
 
+impl Config {
     pub(crate) fn parse_with_geodata(
         input: &str,
         directory: &Path,
         geodata: Geodata,
+        overrides: Option<&ControllerOverrides>,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::from_raw(serde_saphyr::from_str(input)?, directory, geodata)
+        let mut raw: RawConfig = serde_saphyr::from_str(input)?;
+        if let Some(overrides) = overrides {
+            if let Some(address) = &overrides.address {
+                raw.external_controller.clone_from(address);
+            }
+            if overrides.unix_path.is_some() {
+                raw.external_controller_unix
+                    .clone_from(&overrides.unix_path);
+            }
+            if let Some(secret) = &overrides.secret {
+                raw.secret.clone_from(secret);
+            }
+        }
+        Self::from_raw(raw, directory, geodata)
     }
 
     fn from_raw(

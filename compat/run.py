@@ -51,6 +51,7 @@ from controller_cases import (
     exercise_lan_configs, request as controller_request,
 )
 from controller_unix_cases import exercise_controller_unix
+from signal_reload_cases import exercise_signal_reload
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
 from doq_cases import exercise_doq
@@ -491,7 +492,7 @@ def running_service(binary, contents, ready_port, files=None, environment=None, 
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
-    extra_args=(),
+    extra_args=(), stdin_config=False,
 ):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
@@ -504,18 +505,21 @@ def running_process(
                 seed_file.write_bytes(value)
             else:
                 seed_file.write_text(value, encoding="utf-8")
-        arguments = [binary, "-d", directory, "-f", path, *extra_args]
+        arguments = [binary, "-d", directory, "-f", "-" if stdin_config else path, *extra_args]
         if config_string is not None:
             arguments.extend(["-config", config_string])
         with (directory / "proxy.log").open("w+", encoding="utf-8") as logs:
             process = subprocess.Popen(
                 arguments,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_config else subprocess.DEVNULL,
                 stdout=logs,
                 stderr=logs,
                 env=binary_env(directory) | (environment or {}),
             )
             try:
+                if stdin_config:
+                    with process.stdin as stream:
+                        stream.write(contents.encode())
                 deadline = time.monotonic() + TIMEOUT
                 while process.poll() is None and time.monotonic() < deadline:
                     try:
@@ -861,6 +865,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_config_string(binary))
     results.update(exercise_controller_overrides(binary))
     results.update(exercise_controller_unix(binary, running_process, check_config))
+    results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),

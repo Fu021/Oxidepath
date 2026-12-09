@@ -21,7 +21,8 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use config::Config;
+use config::{Config, ControllerOverrides};
+use rules::geodata::Geodata;
 
 const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -t  Check the configuration and exit\n\
@@ -115,7 +116,7 @@ fn read_configuration(
     directory: &Path,
     path: &mut PathBuf,
     encoded: Option<OsString>,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<(String, bool), Box<dyn Error>> {
     let supplied = if let Some(encoded) = encoded {
         let encoded = encoded
             .into_string()
@@ -131,7 +132,7 @@ fn read_configuration(
     };
     if let Some(input) = supplied {
         if !input.is_empty() {
-            return Ok(input);
+            return Ok((input, true));
         }
         *path = PathBuf::from("config.yaml");
     } else {
@@ -142,7 +143,7 @@ fn read_configuration(
     if input.is_empty() {
         return Err(format!("configuration file {} is empty", path.display()).into());
     }
-    Ok(input)
+    Ok((input, false))
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -207,37 +208,49 @@ fn run() -> Result<(), Box<dyn Error>> {
         .config
         .or_else(|| env::var_os("CLASH_CONFIG_STRING"))
         .filter(|value| !value.is_empty());
-    let input = read_configuration(&directory, &mut path, encoded)?;
-    let (controller, secret) = if options.check {
-        (None, None)
+    let (input, from_memory) = read_configuration(&directory, &mut path, encoded)?;
+    let overrides = if options.check {
+        ControllerOverrides::default()
     } else {
-        (
-            options
+        ControllerOverrides {
+            address: options
                 .controller
                 .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok())
                 .filter(|value| !value.is_empty()),
-            options
+            unix_path: options
+                .controller_unix
+                .or_else(|| {
+                    env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from)
+                })
+                .filter(|value| !value.as_os_str().is_empty()),
+            secret: options
                 .secret
                 .or_else(|| env::var("CLASH_OVERRIDE_SECRET").ok())
                 .filter(|value| !value.is_empty()),
-        )
+        }
     };
-    let mut config = Config::parse(&input, &directory, controller, secret)?;
+    let config = Config::parse_with_geodata(
+        &input,
+        &directory,
+        Geodata::new(&directory),
+        Some(&overrides),
+    )?;
     if options.check {
         println!("configuration test is successful");
         return Ok(());
     }
-    if let Some(path) = options
-        .controller_unix
-        .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from))
-        .filter(|value| !value.as_os_str().is_empty())
-    {
-        config.controller_unix = Some(directory.join(path));
-    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(runtime::run(config, directory, path))?;
+        .block_on(runtime::run(
+            config,
+            directory,
+            path,
+            runtime::SignalReload {
+                contents: from_memory.then_some(input),
+                overrides,
+            },
+        ))?;
     Ok(())
 }
 

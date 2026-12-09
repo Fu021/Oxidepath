@@ -16,8 +16,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{Config, LogLevel, SettingsPatch},
-    controller,
+    config::{Config, ControllerOverrides, LogLevel, SettingsPatch},
+    controller::server::Servers,
     dns::{self, Resolver},
     inbound::{
         Binding, Protocol, quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp,
@@ -29,46 +29,47 @@ use crate::{
     tunnel::statistics::Manager,
 };
 
-pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    let shutdown = {
+pub(crate) struct SignalReload {
+    pub contents: Option<String>,
+    pub overrides: ControllerOverrides,
+}
+
+pub async fn run(
+    config: Config,
+    directory: PathBuf,
+    config_path: PathBuf,
+    reload: SignalReload,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let (shutdown, mut hangup) = {
         use tokio::signal::unix::{SignalKind, signal};
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
-        async move {
+        let shutdown = async move {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
             }
-        }
+        };
+        (shutdown, signal(SignalKind::hangup())?)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let shutdown = std::future::pending::<()>();
-    let controller = match config.controller {
-        Some(address) => Some(TcpListener::bind(address).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("bind controller {address}: {error}"))
-        })?),
-        None => None,
-    };
-    #[cfg(unix)]
-    let controller_unix = match config.controller_unix.as_ref() {
-        Some(path) => match controller::unix::bind(path).await {
-            Ok(listener) => Some(listener),
-            Err(error) => {
-                eprintln!(
-                    "oxidepath: bind Unix controller {}: {error}",
-                    path.display()
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    let mut tasks = JoinSet::new();
+    tokio::pin!(shutdown);
+    let tcp_controller = Servers::bind_tcp(&config).await?;
     let manager = Arc::new(Manager::default());
     let (runtime, mut failures) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
     let snapshot = runtime.snapshot();
+    let mut controllers = Servers::default();
+    controllers
+        .start(
+            Arc::clone(&snapshot.config),
+            tcp_controller,
+            &runtime,
+            &manager,
+        )
+        .await;
     if snapshot.config.geo_auto_update {
         let hours = u64::try_from(snapshot.config.geo_update_interval).unwrap_or_default();
         if hours == 0 {
@@ -85,34 +86,31 @@ pub async fn run(config: Config, directory: PathBuf, config_path: PathBuf) -> io
             });
         }
     }
-    let config = Arc::clone(&snapshot.config);
     drop(snapshot);
-    let ticker = Arc::clone(&manager);
-    tasks.spawn(async move {
-        ticker.tick().await;
-        Ok(())
-    });
-    if controller.is_some() || config.controller_unix.is_some() {
-        let router = controller::router(Arc::clone(&runtime), Arc::clone(&manager));
-        if let Some(listener) = controller {
-            let service = controller::endpoint(router.clone(), Arc::clone(&config), true);
-            tasks.spawn(async move { axum::serve(listener, service).await });
+    let ticker = tokio::spawn(Arc::clone(&manager).tick());
+    let result = loop {
+        let reload_requested = async {
+            #[cfg(unix)]
+            hangup.recv().await;
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = failures.recv() => break Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
+            _ = &mut shutdown => break Ok(()),
+            _ = reload_requested => {
+                match runtime.reload_on_signal(&reload).await {
+                    Ok(()) => {
+                        let config = Arc::clone(&runtime.snapshot().config);
+                        controllers.restart(config, &runtime, &manager).await;
+                    }
+                    Err(error) => eprintln!("oxidepath: Parse config error: {error}"),
+                }
+            }
         }
-        #[cfg(unix)]
-        if let Some(listener) = controller_unix {
-            let service = controller::endpoint(router, config, false);
-            tasks.spawn(async move { axum::serve(listener, service).await });
-        }
-    }
-    let result = tokio::select! {
-        result = tasks.join_next() => match result {
-            Some(result) => result.map_err(io::Error::other).and_then(|result| result),
-            None => Err(io::Error::other("runtime stopped")),
-        },
-        result = failures.recv() => Err(result.unwrap_or_else(|| io::Error::other("listener supervision stopped"))),
-        _ = shutdown => Ok(()),
     };
-    tasks.shutdown().await;
+    ticker.abort();
+    drop(controllers);
     #[cfg(target_os = "linux")]
     if let Some(service) = runtime.services.lock().await.tun.take() {
         service.stop().await;
@@ -352,8 +350,40 @@ impl Runtime {
             contents
         };
         let geodata = self.snapshot().config.geodata.clone();
-        let mut config = Config::parse_with_geodata(&contents, &self.directory, geodata)
+        let config = Config::parse_with_geodata(&contents, &self.directory, geodata, None)
             .map_err(|error| error.to_string())?;
+        self.apply_reload(config, force, false).await
+    }
+
+    async fn reload_on_signal(self: &Arc<Self>, reload: &SignalReload) -> Result<(), String> {
+        let file_contents;
+        let contents = if let Some(contents) = reload.contents.as_deref() {
+            contents
+        } else {
+            file_contents = tokio::fs::read_to_string(&self.config_path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if file_contents.is_empty() {
+                return Err(format!(
+                    "configuration file {} is empty",
+                    self.config_path.display()
+                ));
+            }
+            &file_contents
+        };
+        let geodata = self.snapshot().config.geodata.clone();
+        let config =
+            Config::parse_with_geodata(contents, &self.directory, geodata, Some(&reload.overrides))
+                .map_err(|error| error.to_string())?;
+        self.apply_reload(config, true, true).await
+    }
+
+    async fn apply_reload(
+        self: &Arc<Self>,
+        mut config: Config,
+        force: bool,
+        replace_controller: bool,
+    ) -> Result<(), String> {
         let mut services = Arc::clone(&self.services).lock_owned().await;
         let previous = self.snapshot();
         for (name, listener) in &mut config.named_listeners {
@@ -367,11 +397,13 @@ impl Runtime {
             config.listeners.clone_from(&previous.config.listeners);
             config.inbound.lan.clone_from(&previous.config.inbound.lan);
         }
-        config.controller = previous.config.controller;
-        config
-            .controller_unix
-            .clone_from(&previous.config.controller_unix);
-        config.secret.clone_from(&previous.config.secret);
+        if !replace_controller {
+            config.controller = previous.config.controller;
+            config
+                .controller_unix
+                .clone_from(&previous.config.controller_unix);
+            config.secret.clone_from(&previous.config.secret);
+        }
         let prepared = prepare(&config, &services)
             .await
             .map_err(|error| error.to_string())?;
