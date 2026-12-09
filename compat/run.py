@@ -113,6 +113,7 @@ from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
 from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
+from tls_proxy_socket_cases import exercise_tls_proxy_socket_options
 from transport_shadowtls_cases import exercise_transport_shadowtls
 from trojan_cases import exercise_trojan
 from trojan_dialer_cases import exercise_dialer_proxy_trojan
@@ -893,6 +894,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dns_listen(binary))
     results.update(exercise_direct_node(binary))
     results.update(exercise_tcp_proxy_options(binary))
+    results.update(exercise_tls_proxy_socket_options(binary, reference))
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (

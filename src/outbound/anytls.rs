@@ -15,15 +15,15 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, anytls, check_dialer_cycle, dial_endpoint,
+        BoxedProxyStream, ProxyIo, Target, anytls, check_dialer_cycle, dial_endpoint_with,
         dial_via_proxy, statistics::make_id, uot,
     },
 };
 
-use super::{encode_socks_address, shadowtls, tls, tls_fingerprint};
+use super::{Dialing, encode_socks_address, shadowtls, tls, tls_fingerprint};
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct AnyTlsOptions {
     name: String,
     server: String,
@@ -46,6 +46,8 @@ pub(crate) struct AnyTlsOptions {
     min_idle_session: i64,
     disable_reuse: bool,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 #[derive(Default, Deserialize)]
@@ -69,6 +71,7 @@ pub(crate) struct AnyTls {
     pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     password: [u8; 32],
     transport: Transport,
     session: anytls::Client,
@@ -106,6 +109,7 @@ impl AnyTls {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             password: digest(&SHA256, options.password.as_bytes())
                 .as_ref()
                 .try_into()
@@ -128,8 +132,8 @@ impl AnyTls {
         let connect = async {
             let dns = resolver.map(Arc::as_ref);
             if self.dialer_proxy.is_empty() {
-                let socket = dial_endpoint(&self.server, config, dns).await?;
-                let peer = socket.peer_addr()?.ip().to_canonical();
+                let (socket, peer) =
+                    dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
                 let stream = self.transport.connect(socket, config, dns).await?;
                 Ok((Either::Left(stream), peer))
             } else {

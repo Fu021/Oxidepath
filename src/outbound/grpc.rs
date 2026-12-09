@@ -18,7 +18,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        ProxyIo, Target, dial_endpoint,
+        ProxyIo, Target, dial_endpoint_with,
         grpc::{
             self,
             client::{Connection, Lease},
@@ -133,10 +133,10 @@ impl Client {
         tls: Option<&tls::TransportClient>,
         config: &Config,
         resolver: Option<&Resolver>,
+        dialing: Option<&super::Dialing>,
     ) -> io::Result<(grpc::Stream, IpAddr)> {
         self.connect_with(|| async {
-            let socket = dial_endpoint(endpoint, config, resolver).await?;
-            let remote = socket.peer_addr()?.ip().to_canonical();
+            let (socket, remote) = dial_endpoint_with(endpoint, config, resolver, dialing).await?;
             Ok((secure_stream(socket, tls, config, resolver).await?, remote))
         })
         .await

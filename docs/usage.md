@@ -121,6 +121,8 @@ HTTP CONNECT 和 SOCKS5 节点支持相同的拨号选项。`ip-version` 作用�
 
 Shadowsocks 的 TCP、原生 UDP 和 UDP over TCP 同样采用节点级拨号选项。TCP Fast Open 和 MPTCP 作用于 TCP 套接字，包括 UDP over TCP 使用的连接。
 
+Trojan 和 AnyTLS 在建立上游 TCP 连接时使用相同的节点级拨号选项，适用于 Trojan 的原生 TLS、WebSocket 和 gRPC，以及两种协议各自的 UDP 承载。
+
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
 ### 出站拨号链

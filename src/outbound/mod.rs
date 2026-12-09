@@ -289,6 +289,8 @@ impl Entry {
             Self::Http(node) => Some(&node.dialing),
             Self::Socks5(node) => Some(&node.dialing),
             Self::Shadowsocks(node) => Some(&node.dialing),
+            Self::Trojan(node) => Some(&node.dialing),
+            Self::AnyTls(node) => Some(&node.dialing),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }

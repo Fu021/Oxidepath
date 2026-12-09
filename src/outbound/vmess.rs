@@ -299,7 +299,7 @@ impl Vmess {
         if let Transport::Grpc(client) = &self.transport {
             let (mut stream, remote) = if self.dialer_proxy.is_empty() {
                 client
-                    .connect(&self.server, self.tls.as_ref(), config, dns)
+                    .connect(&self.server, self.tls.as_ref(), config, dns, None)
                     .await?
             } else {
                 client

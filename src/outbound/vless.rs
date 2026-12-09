@@ -370,7 +370,7 @@ impl Vless {
                 return Err(invalid("VLESS Vision requires TLS over TCP"));
             }
             let (mut stream, remote) = client
-                .connect(&self.server, self.tls.as_deref(), config, resolver)
+                .connect(&self.server, self.tls.as_deref(), config, resolver, None)
                 .await?;
             stream.write_all(&header).await?;
             stream.flush().await?;

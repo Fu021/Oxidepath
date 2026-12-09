@@ -17,13 +17,13 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         shadowaead, statistics::make_id,
     },
 };
 
 use super::{
-    encode_socks_address, grpc, reality, shadowtls,
+    Dialing, encode_socks_address, grpc, reality, shadowtls,
     tls::{self, Stream},
     websocket,
 };
@@ -45,7 +45,7 @@ pub(crate) fn password_key(password: &str) -> [u8; 56] {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct TrojanOptions {
     name: String,
     server: String,
@@ -69,6 +69,8 @@ pub(crate) struct TrojanOptions {
     ss_opts: shadowaead::TrojanOptions,
     udp: bool,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Trojan {
@@ -78,6 +80,7 @@ pub(crate) struct Trojan {
     pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     password: [u8; 56],
     tls: tls::TransportClient,
     transport: Transport,
@@ -196,6 +199,7 @@ impl Trojan {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             password: password_key(&options.password),
             tls,
             transport,
@@ -277,12 +281,18 @@ impl Trojan {
         let header = self.request_header(command, target)?;
         if let Transport::Grpc(client) = &self.transport {
             let (stream, remote) = client
-                .connect(&self.server, Some(&self.tls), config, resolver)
+                .connect(
+                    &self.server,
+                    Some(&self.tls),
+                    config,
+                    resolver,
+                    Some(&self.dialing),
+                )
                 .await?;
             return Ok((self.open_grpc(stream, &header).await?, remote));
         }
-        let socket = dial_endpoint(&self.server, config, resolver).await?;
-        let remote = socket.peer_addr()?.ip().to_canonical();
+        let (socket, remote) =
+            dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
         let stream = self.tls.connect(socket, config, resolver).await?;
         Ok((self.open_stream(stream, &header).await?, remote))
     }
