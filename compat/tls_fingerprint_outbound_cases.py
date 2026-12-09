@@ -164,8 +164,9 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
                 srv.close()
 
         # 2. Trojan ordinary TLS forwarding with all fingerprints + random across TCP/WS/gRPC.
-        tcp_port, http_port, proxy = available_ports(3, udp=True)
+        tcp_port, http_port, proxy, upstream_ready = available_ports(4, udp=True)
         trojan_server = {
+            "mixed-port": upstream_ready,
             "listeners": [
                 {
                     "name": "tcp", "type": "trojan", "listen": LOOPBACK, "port": tcp_port,
@@ -220,6 +221,7 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
             running_service(binary, json.dumps(trojan_client), proxy, environment=trust),
             udp_socket(timeout=TIMEOUT) as sender,
         ):
+            wait_for_stream(upstream_ready, ready)
             wait_for_stream(proxy, ready)
             for label, _ in trojan_cases:
                 results[f"outbound-fp-trojan-{label}"] = stream_probe(
@@ -230,7 +232,7 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
 
         # 3. ECH + client-fingerprint across Trojan, VMess, and VLESS (TCP/Vision/WS/gRPC).
         for proto in ("trojan", "vmess", "vless"):
-            tcp_port, http_port, proxy = available_ports(3, udp=True)
+            tcp_port, http_port, proxy, upstream_ready = available_ports(4, udp=True)
             ech_tls = tls_cert | {"ech-key": ech_key}
             if proto == "trojan":
                 tcp_user = [{"username": "c", "password": PASSWORD}]
@@ -258,6 +260,7 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
                     "servername": SERVER_NAME, "udp": True, "ech-opts": inline_ech,
                 }
             server_cfg = {
+                "mixed-port": upstream_ready,
                 "listeners": [
                     {
                         "name": "tcp", "type": proto, "listen": LOOPBACK, "port": tcp_port,
@@ -307,6 +310,7 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
                 running_service(binary, json.dumps(client_cfg), proxy, environment=trust),
                 udp_socket(timeout=TIMEOUT) as sender,
             ):
+                wait_for_stream(upstream_ready, ready)
                 wait_for_stream(proxy, ready)
                 for label, _, ok in proto_cases:
                     if ok:
