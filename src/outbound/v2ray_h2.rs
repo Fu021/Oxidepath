@@ -78,6 +78,7 @@ pub(crate) struct Stream {
     send: SendStream<Bytes>,
     pending: Bytes,
     send_closed: bool,
+    reset: bool,
 }
 
 enum Receive {
@@ -94,12 +95,22 @@ impl Stream {
         Self::new(Receive::Waiting(response), send)
     }
 
+    /// Abandons both directions, as mihomo does for HTTP/2 tunnels without half-close support.
+    pub(crate) fn reset(&mut self) {
+        if !self.send_closed {
+            self.send_closed = true;
+            self.send.send_reset(h2::Reason::CANCEL);
+        }
+        self.reset = true;
+    }
+
     fn new(receive: Receive, send: SendStream<Bytes>) -> Self {
         Self {
             receive,
             send,
             pending: Bytes::new(),
             send_closed: false,
+            reset: false,
         }
     }
 }
@@ -111,7 +122,7 @@ impl AsyncRead for Stream {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
-        if output.remaining() == 0 {
+        if output.remaining() == 0 || stream.reset {
             return Poll::Ready(Ok(()));
         }
         if let Receive::Waiting(response) = &mut stream.receive {

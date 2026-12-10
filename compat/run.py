@@ -125,6 +125,7 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
+from trusttunnel_cases import exercise_trusttunnel
 from tuic_cases import exercise_tuic
 from tuic_inbound_cases import exercise_tuic_inbound
 from tuic_uot_cases import exercise_tuic_uot
@@ -1155,6 +1156,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_hysteria2_hop(
         binary, reference, running_service, check_config, socks_address,
     ))
+    results.update(exercise_trusttunnel(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
