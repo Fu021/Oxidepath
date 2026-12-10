@@ -784,13 +784,14 @@ impl Runtime {
             let events = self.events.clone();
             let binding = key.clone();
             tokio::spawn(async move {
-                let result = if binding.protocol.is_quic() {
-                    quic_inbound::listen(udp, binding, runtime, manager, stop).await
-                } else if binding.protocol == Protocol::Shadowsocks {
-                    shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
-                } else {
-                    socks5_udp::listen(udp, binding, runtime, manager, stop).await
-                };
+                let result =
+                    if binding.protocol.is_quic() || binding.protocol == Protocol::TrustTunnel {
+                        quic_inbound::listen(udp, binding, runtime, manager, stop).await
+                    } else if binding.protocol == Protocol::Shadowsocks {
+                        shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
+                    } else {
+                        socks5_udp::listen(udp, binding, runtime, manager, stop).await
+                    };
                 if let Err(error) = result {
                     let _ = events.send(RuntimeEvent::Failure(error));
                 }
@@ -912,7 +913,7 @@ enum BoundInbound {
 
 fn bind_inbound(key: &Binding, tcp_options: TcpOptions) -> io::Result<BoundInbound> {
     let address = key.address;
-    if key.protocol.is_quic() {
+    if key.protocol.is_quic() || !key.tcp {
         return bind_inbound_udp(key).map(BoundInbound::Quic);
     }
     let tcp = bind_socket(

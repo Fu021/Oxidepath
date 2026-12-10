@@ -39,6 +39,7 @@ pub(crate) async fn listen(
             }
         }
         Some(Server::Tuic(server)) => (server.wire.endpoint(socket.into_std()?)?, None),
+        Some(Server::TrustTunnel(server)) => (server.endpoint(socket.into_std()?)?, None),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let local = endpoint.local_addr()?;
@@ -65,6 +66,9 @@ pub(crate) async fn listen(
                         }
                         Some(Server::Tuic(server)) => {
                             let _ = server.serve(&connection, &peer, &snapshot, &manager).await;
+                        }
+                        Some(Server::TrustTunnel(server)) => {
+                            let _ = server.serve_quic(&connection, &peer, &snapshot, &manager).await;
                         }
                         _ => {}
                     }

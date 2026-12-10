@@ -126,6 +126,7 @@ from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from trusttunnel_cases import exercise_trusttunnel
+from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
 from tuic_cases import exercise_tuic
 from tuic_inbound_cases import exercise_tuic_inbound
 from tuic_uot_cases import exercise_tuic_uot
@@ -201,6 +202,7 @@ from vless_xhttp_reuse_cases import exercise_xhttp_reuse
 from vless_xhttp_shared_cases import exercise_vless_xhttp_shared
 from vless_xhttp_upload_cases import exercise_vless_xhttp_upload
 from vless_xudp_global_cases import exercise_vless_xudp_global_id
+from udp_dual_stack_cases import exercise_udp_dual_stack
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
 from websocket_header_cases import exercise_websocket_headers
@@ -1157,6 +1159,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, reference, running_service, check_config, socks_address,
     ))
     results.update(exercise_trusttunnel(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_trusttunnel_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_udp_dual_stack(binary, running_service, socks_address))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))

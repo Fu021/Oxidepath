@@ -334,6 +334,37 @@ pub(crate) async fn udp_with(
     Ok(socket)
 }
 
+/// mihomo's DIRECT listens on `udp` with an empty address, which Go binds dual-stack,
+/// so one session reaches IPv4 and IPv6 targets from the same port. Send through
+/// [`dual_stack_target`] so IPv4 targets use the mapped form this socket accepts.
+pub(crate) async fn udp_dual_stack_with(
+    address: SocketAddr,
+    options: SocketOptions<'_>,
+) -> io::Result<UdpSocket> {
+    let dual = (|| {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        socket.set_only_v6(false)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        UdpSocket::from_std(socket.into())
+    })();
+    let socket = match dual {
+        Ok(socket) => socket,
+        Err(_) => UdpSocket::bind(udp_address(address)).await?,
+    };
+    configure_socket(SockRef::from(&socket), address, options)?;
+    Ok(socket)
+}
+
+pub(crate) fn dual_stack_target(socket: &UdpSocket, address: SocketAddr) -> SocketAddr {
+    match (socket.local_addr(), address) {
+        (Ok(SocketAddr::V6(_)), SocketAddr::V4(target)) => {
+            SocketAddr::new(target.ip().to_ipv6_mapped().into(), target.port())
+        }
+        _ => address,
+    }
+}
+
 pub(crate) fn udp_address(address: SocketAddr) -> SocketAddr {
     if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))

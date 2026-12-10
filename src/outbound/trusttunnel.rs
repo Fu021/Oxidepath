@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::{
@@ -28,7 +28,9 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        quic, statistics::make_id,
+        quic,
+        statistics::make_id,
+        trusttunnel::{UDP_HEADER, UDP_HOST, decode_address, encode_address},
     },
 };
 
@@ -39,8 +41,6 @@ use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, tls, 
 /// mihomo identifies itself as `<GOOS> <app>/<version>` and tags UDP frames with the app name.
 const APP_NAME: &str = "mihomo";
 const APP_VERSION: &str = "v1.19.34";
-const UDP_HOST: &str = "_udp2";
-const UDP_HEADER: usize = 16 + 2 + 16 + 2;
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
 const BRIDGE_BUFFER: usize = 64 * 1024;
 
@@ -589,30 +589,5 @@ impl Association {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
-    }
-}
-
-fn encode_address(address: IpAddr) -> [u8; 16] {
-    match address.to_canonical() {
-        IpAddr::V4(address) => {
-            let mut encoded = [0; 16];
-            encoded[12..].copy_from_slice(&address.octets());
-            encoded
-        }
-        IpAddr::V6(address) => address.octets(),
-    }
-}
-
-fn decode_address(encoded: [u8; 16]) -> IpAddr {
-    let address = Ipv6Addr::from(encoded);
-    if encoded[..12] == [0; 12] && address != Ipv6Addr::LOCALHOST {
-        IpAddr::V4(Ipv4Addr::new(
-            encoded[12],
-            encoded[13],
-            encoded[14],
-            encoded[15],
-        ))
-    } else {
-        IpAddr::V6(address)
     }
 }

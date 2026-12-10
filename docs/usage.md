@@ -563,6 +563,27 @@ rules:
 
 AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server`。可指定 `alpn`、`name-cert-verify`、证书 `fingerprint` 及客户端 `certificate` 和 `private-key`。`udp: true` 启用 UoT v2。
 
+## 配置 TrustTunnel 入站
+
+```yaml
+listeners:
+  - name: trusttunnel-server
+    type: trusttunnel
+    listen: 0.0.0.0
+    port: 443
+    users:
+      - username: your-name
+        password: your-password
+    certificate: server.pem
+    private-key: server-key.pem
+    # network: [tcp, udp]
+rules:
+  - IN-NAME,trusttunnel-server,DIRECT
+  - MATCH,REJECT
+```
+
+监听器在 TLS 上接受 HTTP/2 和 HTTP/1.1 的 `CONNECT`，不协商 ALPN，按客户端是否发送 HTTP/2 前言区分协议。`network` 默认只含 `tcp`；加入 `udp` 后同一端口还提供 HTTP/3，只写 `udp` 时不监听 TCP。认证使用 `Proxy-Authorization: Basic`，`users` 为空时拒绝所有请求。认证失败返回 407，认证通过但方法不是 `CONNECT` 返回 405。`_udp2` 承载 UDP，`_check` 返回 200，`_icmp` 返回 501。HTTP/1.1 的 `CONNECT` 与 mihomo 一样立即结束客户端方向，只适合连通性检查。缺少证书时配置检查仍通过，监听器启动失败并输出错误。`ech-key` 暂不支持。
+
 ## 配置 TrustTunnel 出站
 
 ```yaml

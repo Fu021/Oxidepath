@@ -14,6 +14,7 @@ pub(crate) mod snell;
 pub(crate) mod sniffer;
 pub(crate) mod statistics;
 pub(crate) mod tcp_relay;
+pub(crate) mod trusttunnel;
 pub(crate) mod tuic;
 pub(crate) mod udp_fragments;
 pub(crate) mod uot;

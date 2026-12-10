@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, tls, trojan, tuic,
+    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, tls, trojan, trusttunnel, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -34,6 +34,8 @@ enum Kind {
     #[serde(rename = "hysteria2-realm")]
     Hysteria2Realm,
     Tuic,
+    #[serde(rename = "trusttunnel")]
+    TrustTunnel,
     Tunnel,
     Redir,
     Tproxy,
@@ -160,6 +162,7 @@ pub(super) enum Server {
     Hysteria2(Box<hysteria2::Server>),
     Hysteria2Realm(Box<hysteria2_realm::Server>),
     Tuic(Box<tuic::Server>),
+    TrustTunnel(Box<trusttunnel::Server>),
 }
 
 pub(crate) struct NamedListener {
@@ -218,11 +221,12 @@ impl NamedListener {
             Kind::Hysteria2 => Protocol::Hysteria2,
             Kind::Hysteria2Realm => Protocol::Hysteria2Realm,
             Kind::Tuic => Protocol::Tuic,
+            Kind::TrustTunnel => Protocol::TrustTunnel,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
         };
-        if raw.network.is_some() || raw.target.is_some() {
+        if raw.target.is_some() || raw.network.is_some() && protocol != Protocol::TrustTunnel {
             return Err("network and target require a tunnel listener".into());
         }
         if raw.ss_option.is_some() && protocol != Protocol::Trojan {
@@ -250,6 +254,7 @@ impl NamedListener {
             client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
         };
+        let mut trusttunnel_udp = false;
         let (users, server, tls) = if protocol == Protocol::Shadowsocks {
             if raw.allow_insecure.is_some()
                 || raw.ws_path.is_some()
@@ -372,6 +377,49 @@ impl NamedListener {
                 ports.clear();
             }
             (None, Some(Server::Hysteria2(Box::new(server))), None)
+        } else if protocol == Protocol::TrustTunnel {
+            let users = match raw.users {
+                Some(Users::List(list)) => list
+                    .into_iter()
+                    .map(|user| match user {
+                        User::Password { username, password } => {
+                            Ok((username.unwrap_or_default(), password))
+                        }
+                        User::Vless { .. } | User::Vmess { .. } => {
+                            Err("TrustTunnel listener users require a password")
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(Users::Map(_)) => {
+                    return Err("TrustTunnel listener users must be a list".into());
+                }
+                None => Vec::new(),
+            };
+            // mihomo listens on TCP alone unless `network` names UDP, which adds HTTP/3.
+            let networks = raw.network.as_deref().unwrap_or_default();
+            let (tcp, udp) = if networks.is_empty() {
+                (true, false)
+            } else {
+                let has = |prefix: &str| {
+                    networks
+                        .iter()
+                        .any(|network| network.to_ascii_lowercase().starts_with(prefix))
+                };
+                (has("tcp"), has("udp"))
+            };
+            trusttunnel_udp = udp;
+            // mihomo accepts the configuration and only fails when the listener starts.
+            let server = match trusttunnel::Server::new(users, directory, tls_options, tcp, udp) {
+                Ok(server) => Some(Server::TrustTunnel(Box::new(server))),
+                Err(error) => {
+                    eprintln!("oxidepath: TrustTunnel listener {:?}: {error}", raw.name);
+                    None
+                }
+            };
+            if server.is_none() || !tcp && !udp {
+                ports.clear();
+            }
+            (None, server, None)
         } else if protocol == Protocol::Snell {
             let server = snell::Server::new(
                 raw.psk.unwrap_or_default(),
@@ -561,7 +609,9 @@ impl NamedListener {
                 .map(|port| SocketAddr::new(address, port))
                 .collect(),
             protocol,
-            udp: protocol.is_quic() || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
+            udp: protocol.is_quic()
+                || trusttunnel_udp
+                || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
         })
     }
@@ -613,6 +663,7 @@ impl NamedListener {
         self.addresses.iter().map(|&address| Binding {
             address,
             protocol: self.protocol,
+            tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp),
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
             revision: match &self.server {

@@ -25,7 +25,7 @@ mod tls_fingerprint;
 mod trojan;
 mod trusttunnel;
 mod tuic;
-mod v2ray_h2;
+pub(crate) mod v2ray_h2;
 mod v2ray_http;
 pub(crate) mod v2ray_plugin;
 mod vless;

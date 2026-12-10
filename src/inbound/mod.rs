@@ -39,6 +39,7 @@ pub(crate) mod tcp_options;
 pub(crate) mod tls;
 pub(crate) mod transparent;
 mod trojan;
+mod trusttunnel;
 mod tuic;
 #[cfg(target_os = "linux")]
 pub(crate) mod tun;
@@ -73,6 +74,7 @@ pub enum Protocol {
     Hysteria2,
     Hysteria2Realm,
     Tuic,
+    TrustTunnel,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -105,6 +107,7 @@ impl Protocol {
             Self::Hysteria2 => "DEFAULT-HYSTERIA2",
             Self::Hysteria2Realm => "DEFAULT-HYSTERIA2-REALM",
             Self::Tuic => "DEFAULT-TUIC",
+            Self::TrustTunnel => "DEFAULT-TRUSTTUNNEL",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]
@@ -128,6 +131,8 @@ impl Protocol {
 pub(crate) struct Binding {
     pub address: SocketAddr,
     pub protocol: Protocol,
+    /// Cleared for listeners that serve only over UDP, such as TrustTunnel with `network: [udp]`.
+    pub tcp: bool,
     pub udp: bool,
     pub name: Option<Arc<str>>,
     revision: Option<u64>,
@@ -138,6 +143,7 @@ impl Binding {
         Self {
             address,
             protocol,
+            tcp: true,
             udp: protocol.supports_udp(),
             name: None,
             revision: None,

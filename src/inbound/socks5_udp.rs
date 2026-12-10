@@ -425,9 +425,11 @@ async fn send_direct(
 ) -> io::Result<usize> {
     let socket = match socket {
         Some(socket) => socket,
-        None => socket.insert(egress::udp_with(address, options).await?),
+        None => socket.insert(egress::udp_dual_stack_with(address, options).await?),
     };
-    socket.send_to(payload, address).await
+    socket
+        .send_to(payload, egress::dual_stack_target(socket, address))
+        .await
 }
 
 async fn send_reply(
@@ -503,8 +505,7 @@ pub(super) async fn run_session(
         inbound.dscp,
         user,
     );
-    let mut ipv4 = None;
-    let mut ipv6 = None;
+    let mut direct = None;
     let mut association: Option<Socks5Association> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
@@ -517,8 +518,7 @@ pub(super) async fn run_session(
     let mut dns_queries = FuturesUnordered::new();
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
-    let mut buffer4 = vec![0; MAX_PACKET];
-    let mut buffer6 = vec![0; MAX_PACKET];
+    let mut buffer = vec![0; MAX_PACKET];
     let mut proxy_buffer = Vec::new();
     let mut encoded = Vec::new();
     let mut expires = Instant::now() + IDLE_TIMEOUT;
@@ -829,13 +829,12 @@ pub(super) async fn run_session(
                         _ => break,
                     }
                 } else if !dns_route {
-                    let socket = if address.is_ipv4() { &mut ipv4 } else { &mut ipv6 };
                     let options = route_info
                         .as_ref()
                         .and_then(|(selection, ..)| selection.policy.direct_node())
                         .map(|node| node.dialing.socket_options())
                         .unwrap_or_default();
-                    if send_direct(socket, address, &packet.payload, options).await.is_err() {
+                    if send_direct(&mut direct, address, &packet.payload, options).await.is_err() {
                         continue;
                     }
                 }
@@ -883,14 +882,10 @@ pub(super) async fn run_session(
                     expires = Instant::now() + IDLE_TIMEOUT;
                 }
             }
-            result = receive(ipv4.as_ref(), &mut buffer4) => {
+            result = receive(direct.as_ref(), &mut buffer) => {
                 let Ok((size, source)) = result else { break };
-                send_reply(&mut reply, source, &buffer4[..size], &reverse, guard.as_ref(), &mut encoded).await;
-                expires = Instant::now() + IDLE_TIMEOUT;
-            }
-            result = receive(ipv6.as_ref(), &mut buffer6) => {
-                let Ok((size, source)) = result else { break };
-                send_reply(&mut reply, source, &buffer6[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+                send_reply(&mut reply, source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {

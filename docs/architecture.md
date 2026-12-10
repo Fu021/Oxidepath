@@ -29,6 +29,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |
+| `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
 | `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs` |
 | `listener/sing_tun/` | `inbound/tun.rs` |
 | `listener/tunnel/`、`listener/config/tunnel.go` | `inbound/tunnel.rs` |
