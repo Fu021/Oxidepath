@@ -63,6 +63,34 @@ pub(super) async fn connect(
     Ok((send, receive))
 }
 
+/// Sends a bodiless request and returns the response status, as mihomo's health check does.
+pub(super) async fn status(
+    connection: &quinn::Connection,
+    authority: &str,
+    headers: &[(&str, &[u8])],
+) -> io::Result<u16> {
+    let (mut send, mut receive) = connect(connection, authority, headers).await?;
+    send.finish().map_err(io::Error::other)?;
+    while let Some(kind) = read_varint(&mut receive).await? {
+        let length = read_varint(&mut receive)
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if length > MAX_HEADERS {
+            return Err(invalid("oversized HTTP/3 frame"));
+        }
+        let mut block = vec![0; length as usize];
+        receive
+            .read_exact(&mut block)
+            .await
+            .map_err(io::Error::other)?;
+        if kind == FRAME_HEADERS {
+            let _ = receive.stop(0u32.into());
+            return decode_status(&block).ok_or_else(|| invalid("missing HTTP/3 status"));
+        }
+    }
+    Err(io::ErrorKind::UnexpectedEof.into())
+}
+
 pub(super) async fn upload(
     mut send: quinn::SendStream,
     mut input: ReadHalf<DuplexStream>,

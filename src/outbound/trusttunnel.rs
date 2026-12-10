@@ -4,11 +4,11 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::{HeaderValue, Method, Request, Uri, header};
@@ -30,7 +30,7 @@ use crate::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         quic,
         statistics::make_id,
-        trusttunnel::{UDP_HEADER, UDP_HOST, decode_address, encode_address},
+        trusttunnel::{CHECK_HOST, UDP_HEADER, UDP_HOST, decode_address, encode_address},
     },
 };
 
@@ -43,6 +43,8 @@ const APP_NAME: &str = "mihomo";
 const APP_VERSION: &str = "v1.19.34";
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
 const BRIDGE_BUFFER: usize = 64 * 1024;
+/// mihomo's `DefaultHealthCheckTimeout`: both the idle interval and the probe deadline.
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(7);
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -62,8 +64,7 @@ pub(crate) struct TrustTunnelOptions {
     certificate: String,
     private_key: String,
     udp: bool,
-    #[serde(rename = "health-check")]
-    _health_check: bool,
+    health_check: bool,
     quic: bool,
     #[serde(rename = "congestion-controller")]
     _congestion_controller: String,
@@ -91,6 +92,8 @@ pub(crate) struct TrustTunnel {
     authorization: HeaderValue,
     user_agent: HeaderValue,
     udp_user_agent: HeaderValue,
+    /// `health-check: true` sends `_check` once a connection has been idle this long.
+    health_check: Option<Duration>,
     pool: Pool,
 }
 
@@ -125,6 +128,7 @@ struct Connection {
     active: Arc<AtomicUsize>,
     driver: Arc<JoinHandle<()>>,
     remote: IpAddr,
+    activity: Arc<StdMutex<Instant>>,
 }
 
 struct Lease(Arc<AtomicUsize>);
@@ -213,6 +217,7 @@ impl TrustTunnel {
             user_agent: HeaderValue::try_from(format!("{os} {APP_NAME}/{APP_VERSION}"))
                 .map_err(invalid)?,
             udp_user_agent: HeaderValue::try_from(format!("{os} {UDP_HOST}")).map_err(invalid)?,
+            health_check: options.health_check.then_some(HEALTH_CHECK_INTERVAL),
             pool: Pool {
                 max_connections: if default_pool {
                     8
@@ -274,24 +279,29 @@ impl TrustTunnel {
             .uri(Uri::try_from(authority).map_err(invalid)?)
             .header(header::USER_AGENT, user_agent)
             .header(header::PROXY_AUTHORIZATION, &self.authorization)
+            .header(header::ACCEPT_ENCODING, "gzip")
             .body(())
             .map_err(io::Error::other)?;
         let connection = self.connection(config, resolver).await?;
         let lease = Lease(Arc::clone(&connection.active));
         match connection.open(request.clone()).await {
-            Ok(inner) => Ok((
-                TunnelStream {
-                    inner,
-                    _lease: lease,
-                },
-                connection.remote,
-            )),
+            Ok(inner) => {
+                connection.touch();
+                Ok((
+                    TunnelStream {
+                        inner,
+                        _lease: lease,
+                    },
+                    connection.remote,
+                ))
+            }
             Err(_) => {
                 self.retire(&connection).await;
                 drop(lease);
                 let connection = self.connection(config, resolver).await?;
                 let lease = Lease(Arc::clone(&connection.active));
                 let inner = connection.open(request).await?;
+                connection.touch();
                 Ok((
                     TunnelStream {
                         inner,
@@ -332,8 +342,23 @@ impl TrustTunnel {
             }
         };
         connection.active.fetch_add(1, Ordering::Relaxed);
+        if let Some(interval) = self.health_check {
+            let request = self.health_request()?;
+            tokio::spawn(connection.clone().check_health(request, interval));
+        }
         connections.push(connection.clone());
         Ok(connection)
+    }
+
+    fn health_request(&self) -> io::Result<Request<()>> {
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri(Uri::from_static(CHECK_HOST))
+            .header(header::USER_AGENT, std::env::consts::OS)
+            .header(header::PROXY_AUTHORIZATION, &self.authorization)
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(())
+            .map_err(io::Error::other)
     }
 
     async fn retire(&self, stale: &Connection) {
@@ -404,6 +429,7 @@ impl TrustTunnel {
                     active: Arc::new(AtomicUsize::new(0)),
                     driver: Arc::new(driver),
                     remote: address.ip().to_canonical(),
+                    activity: Arc::new(StdMutex::new(Instant::now())),
                 })
             };
             match attempt.await {
@@ -427,10 +453,58 @@ async fn handshake_h2(stream: impl ProxyIo + 'static, remote: IpAddr) -> io::Res
         active: Arc::new(AtomicUsize::new(0)),
         driver: Arc::new(driver),
         remote,
+        activity: Arc::new(StdMutex::new(Instant::now())),
     })
 }
 
 impl Connection {
+    fn touch(&self) {
+        *self.activity.lock().unwrap() = Instant::now();
+    }
+
+    /// Mirrors mihomo's per-client timer: every successful request pushes the
+    /// next `_check` back, and a failed probe drops the connection.
+    async fn check_health(self, request: Request<()>, interval: Duration) {
+        loop {
+            let due = *self.activity.lock().unwrap() + interval;
+            tokio::time::sleep_until(due.into()).await;
+            if self.driver.is_finished() {
+                return;
+            }
+            if *self.activity.lock().unwrap() + interval > Instant::now() {
+                continue;
+            }
+            let status = tokio::time::timeout(interval, self.status(request.clone())).await;
+            self.touch();
+            if !matches!(status, Ok(Ok(200))) {
+                self.driver.abort();
+                return;
+            }
+        }
+    }
+
+    async fn status(&self, request: Request<()>) -> io::Result<u16> {
+        match &self.link {
+            Link::H2(sender) => {
+                let (response, _) = sender
+                    .clone()
+                    .ready()
+                    .await
+                    .and_then(|mut sender| sender.send_request(request, true))
+                    .map_err(io::Error::other)?;
+                Ok(response.await.map_err(io::Error::other)?.status().as_u16())
+            }
+            Link::H3 { connection, .. } => {
+                let headers: Vec<_> = request
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_bytes()))
+                    .collect();
+                h3::status(connection, CHECK_HOST, &headers).await
+            }
+        }
+    }
+
     async fn open(&self, request: Request<()>) -> io::Result<Inner> {
         match &self.link {
             Link::H2(sender) => {

@@ -127,6 +127,7 @@ from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
+from trusttunnel_wire_cases import exercise_trusttunnel_wire
 from tuic_cases import exercise_tuic
 from tuic_inbound_cases import exercise_tuic_inbound
 from tuic_uot_cases import exercise_tuic_uot
@@ -1160,6 +1161,10 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_trusttunnel(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_trusttunnel_inbound(binary, reference, running_service, check_config, socks_address))
+    # The TrustTunnel request recorder is built next to the DoH fixture.
+    results.update(exercise_trusttunnel_wire(
+        binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
+    ))
     results.update(exercise_udp_dual_stack(binary, running_service, socks_address))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
@@ -1317,6 +1322,8 @@ def main():
     if not doh_h2_fixture.is_file():
         parser.error("build the doh_h2_fixture example or pass --doh-h2-fixture")
     doh_h2_fixture = doh_h2_fixture.resolve()
+    if not doh_h2_fixture.with_name("trusttunnel_fixture").is_file():
+        parser.error("build the trusttunnel_fixture example next to doh_h2_fixture")
     wireguard_fixture = args.wireguard_fixture or ROOT.parent / "target/debug/wireguard_fixture"
     if not wireguard_fixture.is_file():
         parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
