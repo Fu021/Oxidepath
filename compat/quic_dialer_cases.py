@@ -10,6 +10,7 @@ from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
 from tuic_cases import PASSWORD as TUIC_PASSWORD, UUID
+from trusttunnel_cases import PASSWORD as TRUSTTUNNEL_PASSWORD, USERNAME as TRUSTTUNNEL_USERNAME
 from tuic_v4_cases import TOKEN
 from udp_cases import round_trip, udp_socket, wait_for_udp
 
@@ -35,6 +36,11 @@ def exercise_quic_dialer(binary, reference, running_service, socks_address):
             ("tuic-quic", "tuic", tuic_client | {"udp-relay-mode": "quic"}, tuic_server),
             ("tuic-uot", "tuic", tuic_client | {"udp-over-stream": True, "udp-over-stream-version": 2}, tuic_server),
         ]
+        cases.append((
+            "trusttunnel-quic", "trusttunnel",
+            {"username": TRUSTTUNNEL_USERNAME, "password": TRUSTTUNNEL_PASSWORD, "quic": True, "udp": True},
+            {"users": [{"username": TRUSTTUNNEL_USERNAME, "password": TRUSTTUNNEL_PASSWORD}], "network": ["tcp", "udp"]},
+        ))
         for name in ("salamander", "gecko"):
             obfs = {"obfs": name, "obfs-password": OBFS_PASSWORD}
             cases.append((f"hysteria2-{name}", "hysteria2", hysteria_client | obfs, hysteria_server | obfs))
