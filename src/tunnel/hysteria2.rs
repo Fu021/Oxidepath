@@ -35,6 +35,7 @@ use super::{
     Target, quic,
     udp_fragments::{Fragment, Reassembly},
 };
+use crate::outbound::Dialing;
 pub(crate) use hop::PortHopping;
 pub(crate) use obfs::Obfuscation;
 
@@ -88,6 +89,7 @@ pub(crate) struct Dialer {
     congestion_window: i64,
     bbr_profile: BbrProfile,
     windows: ReceiveWindows,
+    dialing: Dialing,
 }
 
 pub(crate) struct ReceiveWindows {
@@ -270,7 +272,16 @@ impl Dialer {
             congestion_window,
             bbr_profile,
             windows,
+            dialing: Dialing::default(),
         }
+    }
+
+    pub fn with_dialing(self, dialing: Dialing) -> Self {
+        Self { dialing, ..self }
+    }
+
+    pub fn dialing(&self) -> &Dialing {
+        &self.dialing
     }
 
     pub async fn connect<Open>(
@@ -413,7 +424,10 @@ impl Dialer {
     ) -> io::Result<(Endpoint, Option<Arc<hop::Socket>>)> {
         if hopping.is_none() && self.obfuscation.is_none() && bandwidth.is_none() && relay.is_none()
         {
-            return Ok((quic::client_endpoint(address, None)?, None));
+            return Ok((
+                quic::client_endpoint_with(address, self.dialing.socket_options())?,
+                None,
+            ));
         }
         let mut socket = if let Some(socket) = relay {
             if hopping.is_some() {
@@ -424,7 +438,7 @@ impl Dialer {
             }
             socket
         } else {
-            let socket = quic::udp_socket(address, None)?;
+            let socket = quic::udp_socket_with(address, self.dialing.socket_options())?;
             socket.set_nonblocking(true)?;
             TokioRuntime.wrap_udp_socket(socket)?
         };

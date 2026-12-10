@@ -10,7 +10,7 @@ use quinn::{Endpoint, TransportConfig, VarInt, congestion, crypto::rustls::QuicC
 use serde::{Deserialize, de::IgnoredAny};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
+use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
@@ -27,7 +27,7 @@ const DEFAULT_STREAM_WINDOW: u32 = 15 * 1024 * 1024;
 const DEFAULT_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct TuicOptions {
     name: String,
     server: String,
@@ -59,6 +59,8 @@ pub(crate) struct TuicOptions {
     udp_over_stream: bool,
     udp_over_stream_version: i64,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Tuic {
@@ -67,6 +69,7 @@ pub(crate) struct Tuic {
     pub health: HealthHistory,
     pub server: Target,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     server_name: String,
     client: Client,
     uot: Option<uot::Version>,
@@ -191,6 +194,7 @@ impl Tuic {
             },
             server_name,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing.datagram(),
             uot: options.udp_over_stream.then_some(version),
             client: Client::new(
                 config,
@@ -253,7 +257,7 @@ impl Tuic {
     ) -> io::Result<Endpoint> {
         match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
             Some(socket) => quic::relayed_endpoint(socket),
-            None => quic::client_endpoint(address, None),
+            None => quic::client_endpoint_with(address, self.dialing.socket_options()),
         }
     }
 
@@ -262,9 +266,12 @@ impl Tuic {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<impl Iterator<Item = SocketAddr>> {
-        let addresses = config
+        let mut addresses = config
             .lookup_proxy(&self.server.host, self.server.port, resolver)
             .await?;
+        if self.dialer_proxy.is_empty() {
+            self.dialing.order_addresses(&mut addresses);
+        }
         Ok(addresses
             .into_iter()
             .filter(|address| !config.listens_on(*address, true)))

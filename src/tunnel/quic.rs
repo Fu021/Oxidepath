@@ -96,7 +96,7 @@ pub(super) fn udp_socket(address: SocketAddr, interface: Option<&str>) -> io::Re
     )
 }
 
-fn udp_socket_with(
+pub(super) fn udp_socket_with(
     address: SocketAddr,
     options: egress::SocketOptions<'_>,
 ) -> io::Result<UdpSocket> {

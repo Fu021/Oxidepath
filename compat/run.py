@@ -143,6 +143,7 @@ from proxy_provider_cases import (
 from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from quic_dialer_cases import exercise_quic_dialer
+from quic_socket_cases import exercise_quic_socket_options
 from reject_drop_cases import exercise_reject_drop
 from reload_cases import exercise_reload
 from remote_provider_cases import (
@@ -900,6 +901,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_tcp_proxy_options(binary))
     results.update(exercise_tls_proxy_socket_options(binary, reference))
     results.update(exercise_xhttp_h3_socket_options(binary, reference, xhttp_h3_fixture))
+    results.update(exercise_quic_socket_options(binary, reference))
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
     results.update(exercise_signal_reload(binary, running_process))
     for listener, protocol, policy in (

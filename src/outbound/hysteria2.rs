@@ -13,7 +13,7 @@ use quinn::{congestion::BbrProfile, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
-use super::{HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
+use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
 use crate::{
     config::Config,
     dns::Resolver,
@@ -28,7 +28,7 @@ use crate::{
 };
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct Hysteria2Options {
     name: String,
     server: String,
@@ -73,6 +73,8 @@ pub(crate) struct Hysteria2Options {
     obfs_max_packet_size: i64,
     dialer_proxy: String,
     realm_opts: realm::Options,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Hysteria2 {
@@ -176,7 +178,8 @@ impl Hysteria2 {
                         options.max_stream_receive_window,
                         options.max_connection_receive_window,
                     ),
-                ),
+                )
+                .with_dialing(options.dialing.datagram()),
                 tls,
                 hopping,
                 dialer_proxy: options.dialer_proxy,
@@ -192,6 +195,10 @@ impl Hysteria2 {
 
     pub fn dialer_proxy(&self) -> &str {
         &self.upstream.dialer_proxy
+    }
+
+    pub fn dialing(&self) -> &Dialing {
+        self.upstream.dialer.dialing()
     }
 
     pub async fn connect(
@@ -274,9 +281,12 @@ impl Upstream {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<impl Iterator<Item = (SocketAddr, Option<PortHopping>)>> {
-        let addresses = config
+        let mut addresses = config
             .lookup_proxy(&self.server.host, self.server.port, resolver)
             .await?;
+        if self.dialer_proxy.is_empty() {
+            self.dialer.dialing().order_addresses(&mut addresses);
+        }
         Ok(addresses.into_iter().filter_map(|mut address| {
             if let Some(hopping) = &self.hopping {
                 let hopping = hopping.allowed(|port| {

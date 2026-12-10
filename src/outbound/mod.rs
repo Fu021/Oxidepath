@@ -294,6 +294,8 @@ impl Entry {
             Self::Vless(node) => Some(&node.dialing),
             Self::Vmess(node) => Some(&node.dialing),
             Self::Snell(node) => Some(&node.dialing),
+            Self::Tuic(node) => Some(&node.dialing),
+            Self::Hysteria2(node) => Some(node.dialing()),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }

@@ -29,6 +29,14 @@ impl Dialing {
         }
     }
 
+    pub(crate) fn datagram(self) -> Self {
+        Self {
+            tfo: false,
+            mptcp: false,
+            ..self
+        }
+    }
+
     pub(crate) fn view(&self, view: &mut serde_json::Value) {
         view["interface"] = serde_json::json!(self.interface_name);
         view["routing-mark"] = self.routing_mark.into();
