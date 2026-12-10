@@ -177,6 +177,7 @@ from v2ray_dialer_cases import exercise_v2ray_dialer
 from v2ray_ech_cases import exercise_v2ray_ech
 from v2ray_h2_cases import exercise_v2ray_h2
 from v2ray_http_cases import exercise_v2ray_http
+from v2ray_transport_dialer_cases import exercise_v2ray_transport_dialer
 from vless_cases import exercise_vless
 from vless_addons_inbound_cases import exercise_vless_addons_inbound
 from vless_grpc_cases import exercise_vless_grpc
@@ -1050,6 +1051,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
     results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
+    results.update(exercise_v2ray_transport_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_vision_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_xhttp_dialer(binary, reference, xhttp_h3_fixture, running_service, socks_address))
     results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
