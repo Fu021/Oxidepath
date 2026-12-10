@@ -7,16 +7,16 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        ProxyIo, Target, check_dialer_cycle, dial_endpoint, dial_via_proxy,
+        ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         snell::{self, Pool, Version, obfs},
         statistics::make_id,
     },
 };
 
-use super::{group::invalid, shadowtls, tls};
+use super::{Dialing, group::invalid, shadowtls, tls};
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct SnellOptions {
     name: String,
     server: String,
@@ -29,6 +29,8 @@ pub(crate) struct SnellOptions {
     obfs_opts: serde_json::Value,
     client_fingerprint: String,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 #[derive(Default, Deserialize)]
@@ -107,6 +109,7 @@ pub(crate) struct Snell {
     pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     psk: Bytes,
     version: Version,
     pool: Option<Arc<Pool>>,
@@ -148,6 +151,7 @@ impl Snell {
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
             psk: Bytes::from(options.psk),
             version,
             pool: reuse.then(Arc::default),
@@ -187,8 +191,13 @@ impl Snell {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(snell::Socket, IpAddr)> {
         if self.dialer_proxy.is_empty() {
-            let socket = dial_endpoint(&self.server, config, resolver.map(Arc::as_ref)).await?;
-            let remote = socket.peer_addr()?.ip().to_canonical();
+            let (socket, remote) = dial_endpoint_with(
+                &self.server,
+                config,
+                resolver.map(Arc::as_ref),
+                Some(&self.dialing),
+            )
+            .await?;
             Ok((Either::Left(self.transport.wrap(socket).await?), remote))
         } else {
             let (socket, remote) =

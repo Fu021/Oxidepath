@@ -293,6 +293,7 @@ impl Entry {
             Self::AnyTls(node) => Some(&node.dialing),
             Self::Vless(node) => Some(&node.dialing),
             Self::Vmess(node) => Some(&node.dialing),
+            Self::Snell(node) => Some(&node.dialing),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }

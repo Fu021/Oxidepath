@@ -447,16 +447,6 @@ async fn dial_policy_endpoint(
     Ok((stream, remote))
 }
 
-pub(crate) async fn dial_endpoint(
-    endpoint: &Target,
-    config: &Config,
-    resolver: Option<&Resolver>,
-) -> io::Result<TcpStream> {
-    dial_endpoint_with(endpoint, config, resolver, None)
-        .await
-        .map(|(stream, _)| stream)
-}
-
 pub(crate) async fn dial_endpoint_with(
     endpoint: &Target,
     config: &Config,
