@@ -33,7 +33,7 @@ use crate::{
     tunnel::{Target, check_dialer_cycle, statistics::make_id},
 };
 
-use super::{HealthHistory, datagram::DatagramTransport, group::invalid};
+use super::{Dialing, HealthHistory, datagram::DatagramTransport, group::invalid};
 
 const QUEUE_SIZE: usize = 128;
 const MAX_PACKET: usize = u16::MAX as usize;
@@ -88,6 +88,8 @@ pub(super) struct WireGuardOptions {
     dns: Vec<String>,
     #[serde(flatten)]
     endpoint: PeerOptions,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 struct Peer {
@@ -123,6 +125,7 @@ pub(crate) struct WireGuard {
     pub health: HealthHistory,
     pub udp: bool,
     pub dialer_proxy: String,
+    pub dialing: Dialing,
     pub server: Target,
     local_addresses: Vec<IpNet>,
     private_key: Vec<u8>,
@@ -213,6 +216,7 @@ impl WireGuard {
             health: HealthHistory::default(),
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing.datagram(),
             server: peers[0].endpoint.clone(),
             local_addresses,
             peers,
@@ -329,8 +333,14 @@ impl WireGuard {
         for (peer, current) in self.peers.iter().zip(&session.peers) {
             let endpoint = peer.resolve(config, resolver).await?;
             if *current.endpoint.borrow() != endpoint {
-                let transport =
-                    DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
+                let transport = DatagramTransport::open_with(
+                    endpoint,
+                    &self.dialer_proxy,
+                    config,
+                    resolver,
+                    self.dialing.socket_options(),
+                )
+                .await?;
                 updates.push((
                     current,
                     PeerUpdate {
@@ -419,8 +429,14 @@ impl WireGuard {
                 routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
             }
             let endpoint = peer.resolve(config, resolver).await?;
-            let transport =
-                DatagramTransport::open(endpoint, &self.dialer_proxy, config, resolver).await?;
+            let transport = DatagramTransport::open_with(
+                endpoint,
+                &self.dialer_proxy,
+                config,
+                resolver,
+                self.dialing.socket_options(),
+            )
+            .await?;
             let codec = amnezia
                 .as_ref()
                 .zip(local_public.as_ref())

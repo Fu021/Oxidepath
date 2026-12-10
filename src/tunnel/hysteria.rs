@@ -24,6 +24,7 @@ use tokio::{
     time::timeout,
 };
 
+use crate::outbound::Dialing;
 use crate::tunnel::{
     Target,
     hysteria2::brutal,
@@ -73,6 +74,7 @@ pub(crate) struct Options {
     pub connection_window: i64,
     pub disable_mtu: bool,
     pub fast_open: bool,
+    pub dialing: Dialing,
 }
 
 pub(crate) struct Dialer {
@@ -85,6 +87,7 @@ pub(crate) struct Dialer {
     default_windows: bool,
     disable_mtu: bool,
     fast_open: bool,
+    dialing: Dialing,
 }
 
 impl Dialer {
@@ -117,7 +120,12 @@ impl Dialer {
             default_windows,
             disable_mtu: options.disable_mtu,
             fast_open: options.fast_open,
+            dialing: options.dialing,
         }
+    }
+
+    pub(crate) fn dialing(&self) -> &Dialing {
+        &self.dialing
     }
 
     pub(crate) async fn connect(
@@ -161,7 +169,7 @@ impl Dialer {
         let mut socket = match relay {
             Some(socket) => socket,
             None => {
-                let socket = quic::udp_socket(address, None)?;
+                let socket = quic::udp_socket_with(address, self.dialing.socket_options())?;
                 socket.set_nonblocking(true)?;
                 TokioRuntime.wrap_udp_socket(socket)?
             }

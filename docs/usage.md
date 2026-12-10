@@ -129,7 +129,7 @@ VMess 和 VLESS 的 TCP、WebSocket、gRPC，以及 VLESS 的 XHTTP HTTP/1.1 和
 XHTTP HTTP/3 将网卡和路由标记应用到 QUIC 的 UDP 套接字。
 
 Snell 的 TCP 和 UDP 承载同样将节点选项用于上游 TCP 套接字。
-Hysteria2 和 TUIC 将节点的 `interface-name` 和 `routing-mark` 应用到 QUIC 的 UDP 套接字，不使用 `tfo` 和 `mptcp`。
+Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `routing-mark` 应用到外层 UDP 套接字，不使用 `tfo` 和 `mptcp`。
 
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 

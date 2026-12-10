@@ -86,16 +86,6 @@ pub(crate) fn client_endpoint_with(
     )
 }
 
-pub(super) fn udp_socket(address: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
-    udp_socket_with(
-        address,
-        egress::SocketOptions {
-            interface,
-            ..egress::SocketOptions::default()
-        },
-    )
-}
-
 pub(super) fn udp_socket_with(
     address: SocketAddr,
     options: egress::SocketOptions<'_>,

@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    HealthHistory,
+    Dialing, HealthHistory,
     datagram::{quic_datagram, quic_socket},
     group::invalid,
     hysteria2::{bandwidth, range_argument},
@@ -30,7 +30,7 @@ use super::{
 };
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct HysteriaOptions {
     name: String,
     server: String,
@@ -64,6 +64,8 @@ pub(crate) struct HysteriaOptions {
     #[serde(rename = "udp")]
     _udp: bool,
     dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
 }
 
 pub(crate) struct Hysteria {
@@ -87,6 +89,10 @@ enum Tls {
 }
 
 impl Hysteria {
+    pub(crate) fn dialing(&self) -> &Dialing {
+        self.dialer.dialing()
+    }
+
     pub(crate) fn new(options: HysteriaOptions, directory: &Path) -> io::Result<Self> {
         if options.name.is_empty() || options.server.is_empty() {
             return Err(invalid("Hysteria nodes require a name and server"));
@@ -167,6 +173,7 @@ impl Hysteria {
                 connection_window: options.recv_window,
                 disable_mtu: options.disable_mtu_discovery,
                 fast_open: options.fast_open,
+                dialing: options.dialing.datagram(),
             }),
             client: Client::new(),
         })
@@ -197,13 +204,16 @@ impl Hysteria {
     ) -> io::Result<Arc<Session>> {
         self.client
             .session(async {
-                let addresses = config
+                let mut addresses = config
                     .lookup_proxy(
                         &self.server.host,
                         self.server.port,
                         resolver.map(Arc::as_ref),
                     )
                     .await?;
+                if self.dialer_proxy.is_empty() {
+                    self.dialer.dialing().order_addresses(&mut addresses);
+                }
                 let tls = match &self.tls {
                     Tls::Standard(tls) => tls.clone(),
                     Tls::Ech(ech) => {
