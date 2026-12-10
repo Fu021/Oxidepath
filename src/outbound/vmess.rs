@@ -388,7 +388,7 @@ impl VmessAssociation {
             }
             PacketEncoding::Xudp => {
                 let mut frame = Vec::with_capacity(payload.len() + 28);
-                xudp::encode(address, payload, self.first, &mut frame)?;
+                xudp::encode(address, payload, self.first, None, &mut frame)?;
                 self.stream.write_all(&frame).await?;
                 self.stream.flush().await?;
                 self.first = false;

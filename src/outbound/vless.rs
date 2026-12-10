@@ -110,6 +110,7 @@ pub(crate) struct VlessAssociation {
     stream: VlessStream,
     xudp: bool,
     first: bool,
+    global_id: [u8; 8],
     destination: SocketAddr,
     received: Vec<u8>,
 }
@@ -285,6 +286,7 @@ impl Vless {
             stream,
             xudp: self.xudp,
             first: true,
+            global_id: xudp::global_id(),
             destination,
             received: Vec::new(),
         })
@@ -694,7 +696,13 @@ impl VlessAssociation {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(payload.len() + 32);
         if self.xudp {
-            xudp::encode(address, payload, self.first, &mut frame)?;
+            xudp::encode(
+                address,
+                payload,
+                self.first,
+                Some(&self.global_id),
+                &mut frame,
+            )?;
         } else {
             let length = payload.len() + if address.is_ipv4() { 7 } else { 19 };
             let length =

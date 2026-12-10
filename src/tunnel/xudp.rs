@@ -5,10 +5,21 @@ use std::{
 
 use super::vless::encode_ip;
 
+/// Session identifier sent in the first XUDP frame, nonzero like mihomo's per-source ID.
+pub(crate) fn global_id() -> [u8; 8] {
+    loop {
+        let id: [u8; 8] = rand::random();
+        if id != [0; 8] {
+            return id;
+        }
+    }
+}
+
 pub(crate) fn encode(
     address: SocketAddr,
     payload: &[u8],
     first: bool,
+    global_id: Option<&[u8; 8]>,
     output: &mut Vec<u8>,
 ) -> io::Result<()> {
     let payload_len = u16::try_from(payload.len())
@@ -17,6 +28,9 @@ pub(crate) fn encode(
     output.extend_from_slice(&[0, 0, 0, 0, if first { 1 } else { 2 }, 1, 2]);
     output.extend_from_slice(&address.port().to_be_bytes());
     encode_ip(address.ip(), output);
+    if let Some(global_id) = global_id.filter(|_| first) {
+        output.extend_from_slice(global_id);
+    }
     let header_len = (output.len() - start - 2) as u16;
     output[start..start + 2].copy_from_slice(&header_len.to_be_bytes());
     output.extend_from_slice(&payload_len.to_be_bytes());
