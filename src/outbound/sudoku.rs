@@ -1,0 +1,268 @@
+use std::{io, net::IpAddr, net::SocketAddr, sync::Arc};
+
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{
+        BoxedProxyStream, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        statistics::make_id,
+        sudoku::{
+            self, Aead, Client, KIP_OPEN_TCP, KIP_START_UOT, Settings, Stream, http_mask, table,
+        },
+    },
+};
+
+use super::{Dialing, HealthHistory, group::invalid};
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct HttpMaskOptions {
+    disable: bool,
+    mode: String,
+    tls: bool,
+    host: String,
+    path_root: String,
+    multiplex: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct SudokuOptions {
+    name: String,
+    server: String,
+    port: i64,
+    key: String,
+    aead_method: String,
+    padding_min: Option<i64>,
+    padding_max: Option<i64>,
+    table_type: String,
+    enable_pure_downlink: Option<bool>,
+    http_mask: Option<bool>,
+    http_mask_mode: String,
+    #[serde(rename = "http-mask-tls")]
+    _http_mask_tls: bool,
+    #[serde(rename = "http-mask-host")]
+    _http_mask_host: String,
+    path_root: String,
+    multiplex: String,
+    http_mask_multiplex: String,
+    httpmask: Option<HttpMaskOptions>,
+    custom_table: String,
+    custom_tables: Vec<String>,
+    dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
+}
+
+/// `NormalizeMultiplexMode`.
+fn multiplex_mode(mode: &str) -> io::Result<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => Ok("off"),
+        "auto" => Ok("auto"),
+        "on" => Ok("on"),
+        _ => Err(invalid(format!(
+            "invalid multiplex: {mode:?}, must be one of: off, auto, on"
+        ))),
+    }
+}
+
+pub(crate) struct Sudoku {
+    pub name: String,
+    pub id: String,
+    pub health: HealthHistory,
+    pub server: Target,
+    pub dialer_proxy: String,
+    pub dialing: Dialing,
+    client: Client,
+    /// The legacy HTTP mask's Host and path root, when the mask is enabled.
+    mask: Option<(String, String)>,
+    /// Set when the configuration needs an HTTP tunnel mode or session mux.
+    unsupported: Option<&'static str>,
+}
+
+impl Sudoku {
+    pub fn new(options: SudokuOptions) -> io::Result<Self> {
+        if options.server.is_empty() {
+            return Err(invalid("server is required"));
+        }
+        let port = u16::try_from(options.port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid(format!("invalid port: {}", options.port)))?;
+        if options.key.is_empty() {
+            return Err(invalid("key is required"));
+        }
+        if options.name.is_empty() {
+            return Err(invalid("Sudoku outbounds require a name"));
+        }
+        table::normalize_table_type(&options.table_type)?;
+        let padding = (options.padding_min, options.padding_max);
+        let mut mask_enabled = options.http_mask.unwrap_or(true);
+        let mut mode = if options.http_mask_mode.is_empty() {
+            "legacy".to_owned()
+        } else {
+            options.http_mask_mode
+        };
+        let mut path_root = options.path_root.trim().to_owned();
+        let mut multiplex = "off".to_owned();
+        for value in [&options.multiplex, &options.http_mask_multiplex] {
+            if !value.trim().is_empty() {
+                multiplex = value.trim().to_owned();
+            }
+        }
+        if let Some(nested) = options.httpmask {
+            mask_enabled = !nested.disable;
+            if !nested.mode.is_empty() {
+                mode = nested.mode;
+            }
+            let _ = (nested.tls, nested.host);
+            if !nested.path_root.trim().is_empty() {
+                path_root = nested.path_root.trim().to_owned();
+            }
+            if !nested.multiplex.trim().is_empty() {
+                multiplex = nested.multiplex.trim().to_owned();
+            }
+        }
+        let seed = sudoku::client_seed(&options.key);
+        let tables = table::tables(
+            &seed,
+            &options.table_type,
+            &options.custom_table,
+            &options.custom_tables,
+        )
+        .map_err(|error| invalid(format!("build table(s) failed: {error}")))?;
+        let aead = Aead::parse(&options.aead_method)?;
+        let padding = sudoku::padding(padding.0, padding.1)?;
+        let tunnel = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "legacy" => false,
+            "stream" | "poll" | "auto" | "ws" => true,
+            _ => {
+                return Err(invalid(format!(
+                    "invalid http-mask-mode: {mode}, must be one of: legacy, stream, poll, auto, ws"
+                )));
+            }
+        };
+        http_mask::validate_path_root(&path_root).map_err(|error| invalid(error.to_string()))?;
+        let multiplex = multiplex_mode(&multiplex)?;
+        let server = Target {
+            host: options.server,
+            port,
+        };
+        let address = match server.host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+            _ => format!("{}:{port}", server.host),
+        };
+        let unsupported = if mask_enabled && tunnel {
+            Some("Sudoku HTTP tunnel modes are not supported")
+        } else if multiplex == "on" {
+            Some("Sudoku session multiplexing is not supported")
+        } else {
+            None
+        };
+        Ok(Self {
+            name: options.name,
+            id: make_id(),
+            health: HealthHistory::default(),
+            server,
+            dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
+            client: Client {
+                key: options.key,
+                seed,
+                tables,
+                settings: Settings {
+                    aead,
+                    padding,
+                    pure_downlink: options.enable_pure_downlink.unwrap_or(true),
+                },
+            },
+            mask: (mask_enabled && !tunnel).then_some((address, path_root)),
+            unsupported,
+        })
+    }
+
+    async fn open(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(Stream<BoxedProxyStream>, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
+        if let Some(reason) = self.unsupported {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
+        }
+        let (mut socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
+            let (socket, remote) = dial_endpoint_with(
+                &self.server,
+                config,
+                resolver.map(Arc::as_ref),
+                Some(&self.dialing),
+            )
+            .await?;
+            (Box::new(socket), remote)
+        } else {
+            dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
+        };
+        if let Some((host, root)) = &self.mask {
+            socket
+                .write_all(&http_mask::request_header(host, root))
+                .await?;
+        }
+        Ok((self.client.handshake(socket).await?, remote))
+    }
+
+    pub async fn connect(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        let (mut stream, remote) = self.open(config, resolver).await?;
+        let mut address = Vec::new();
+        sudoku::encode_address(target, &mut address)?;
+        stream.write_message(KIP_OPEN_TCP, &address).await?;
+        Ok((Box::new(stream), remote))
+    }
+
+    pub async fn associate(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Association> {
+        let (mut stream, _) = self.open(config, resolver).await?;
+        stream.write_message(KIP_START_UOT, &[]).await?;
+        Ok(Association {
+            stream,
+            received: Vec::new(),
+        })
+    }
+}
+
+pub(crate) struct Association {
+    stream: Stream<BoxedProxyStream>,
+    received: Vec<u8>,
+}
+
+impl Association {
+    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        let frame = sudoku::datagram(address, payload)?;
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await
+    }
+
+    pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
+        loop {
+            while let Some((source, payload)) = sudoku::take_datagram(&mut self.received)? {
+                // Datagrams from a domain that is not an IP literal are dropped.
+                if let Ok(ip) = source.host.parse::<IpAddr>() {
+                    return Ok((SocketAddr::new(ip.to_canonical(), source.port), payload));
+                }
+            }
+            if self.stream.read_buf(&mut self.received).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+}

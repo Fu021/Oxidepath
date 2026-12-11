@@ -34,6 +34,7 @@ pub(crate) mod quic;
 pub(crate) mod shadowsocks;
 mod snell;
 pub(crate) mod socks5_udp;
+mod sudoku;
 pub(crate) mod tcp;
 pub(crate) mod tcp_options;
 pub(crate) mod tls;
@@ -75,6 +76,7 @@ pub enum Protocol {
     Hysteria2Realm,
     Tuic,
     TrustTunnel,
+    Sudoku,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -108,6 +110,7 @@ impl Protocol {
             Self::Hysteria2Realm => "DEFAULT-HYSTERIA2-REALM",
             Self::Tuic => "DEFAULT-TUIC",
             Self::TrustTunnel => "DEFAULT-TRUSTTUNNEL",
+            Self::Sudoku => "DEFAULT-SUDOKU",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]

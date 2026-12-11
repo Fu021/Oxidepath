@@ -20,7 +20,7 @@ use crate::{
     dns, egress,
     outbound::{
         AnyTlsAssociation, Entry, MuxAssociation, Policy, ShadowsocksAssociation,
-        Socks5Association, Socks5Controls, Socks5Datagrams, TrojanAssociation,
+        Socks5Association, Socks5Controls, Socks5Datagrams, SudokuAssociation, TrojanAssociation,
         TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
         WireGuardAssociation,
     },
@@ -138,6 +138,7 @@ enum Destination {
 enum FramedAssociation {
     Mux(Box<MuxAssociation>),
     Snell(Box<crate::tunnel::snell::Association>),
+    Sudoku(Box<SudokuAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Vless(VlessAssociation),
     Vmess(Box<VmessAssociation>),
@@ -148,6 +149,7 @@ impl FramedAssociation {
         match self {
             Self::Mux(association) => association.send(address, payload).await,
             Self::Snell(association) => association.send(address, payload).await,
+            Self::Sudoku(association) => association.send(address, payload).await,
             Self::TrustTunnel(association) => association.send(address, payload).await,
             Self::Vless(association) => association.send(address, payload).await,
             Self::Vmess(association) => association.send(address, payload).await,
@@ -158,6 +160,7 @@ impl FramedAssociation {
         match self {
             Self::Mux(association) => association.receive().await,
             Self::Snell(association) => association.receive().await,
+            Self::Sudoku(association) => association.receive().await,
             Self::TrustTunnel(association) => association.receive().await,
             Self::Vless(association) => association.receive().await,
             Self::Vmess(association) => association.receive().await,
@@ -708,7 +711,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Mux(_) | Entry::Snell(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
+                    && matches!(entry.udp_adapter(), Entry::Mux(_) | Entry::Snell(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
@@ -717,6 +720,7 @@ pub(super) async fn run_session(
                                 Box::pin(proxy.associate(config, snapshot.resolver.as_ref()))
                                     .await.map(Box::new).map(FramedAssociation::Snell)
                             }
+                            Entry::Sudoku(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Sudoku),
                             Entry::TrustTunnel(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::TrustTunnel),
                             Entry::Vless(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless),
                             Entry::Vmess(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Vmess),

@@ -13,6 +13,7 @@ pub(crate) mod shaped_tls;
 pub(crate) mod snell;
 pub(crate) mod sniffer;
 pub(crate) mod statistics;
+pub(crate) mod sudoku;
 pub(crate) mod tcp_relay;
 pub(crate) mod trusttunnel;
 pub(crate) mod tuic;
@@ -393,6 +394,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Sudoku(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) =
@@ -444,6 +449,7 @@ async fn dial_policy_endpoint(
             | Entry::Hysteria2(_)
             | Entry::Snell(_)
             | Entry::Ssh(_)
+            | Entry::Sudoku(_)
             | Entry::Trojan(_)
             | Entry::TrustTunnel(_)
             | Entry::Tuic(_)

@@ -645,6 +645,41 @@ SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通�
 
 省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的密钥，格式与 `authorized_keys` 中的一行相同。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥，服务器同时提供 RSA 和 Ed25519 时会收到 RSA 密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
 
+## 配置 Sudoku 入站
+
+```yaml
+listeners:
+  - name: sudoku-server
+    type: sudoku
+    listen: 0.0.0.0
+    port: 8443
+    key: your-shared-key
+    # fallback: 127.0.0.1:80
+rules:
+  - IN-NAME,sudoku-server,DIRECT
+  - MATCH,REJECT
+```
+
+`key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。客户端可在同一连接上发起 TCP 或 UoT。`handshake-timeout` 默认 5 秒。
+
+## 配置 Sudoku 出站
+
+```yaml
+proxies:
+  - name: sudoku-relay
+    type: sudoku
+    server: proxy.example
+    port: 8443
+    key: your-shared-key
+    # table-type: prefer_ascii
+    # aead-method: aes-128-gcm
+rules:
+  - DOMAIN-SUFFIX,via.example,sudoku-relay
+  - MATCH,DIRECT
+```
+
+Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。`padding-min` 和 `padding-max` 设置填充比例（0–100，默认 10–30）。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。UDP 经同一连接以 UoT 转发。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto` 或 `ws`）和 `multiplex: on` 暂不支持，配置可通过但连接会失败。
+
 ## 配置 Hysteria v1 出站
 
 ```yaml

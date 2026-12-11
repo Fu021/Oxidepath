@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, tls, trojan, trusttunnel, tuic,
+    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, sudoku, tls, trojan, trusttunnel, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -36,6 +36,7 @@ enum Kind {
     Tuic,
     #[serde(rename = "trusttunnel")]
     TrustTunnel,
+    Sudoku,
     Tunnel,
     Redir,
     Tproxy,
@@ -150,6 +151,20 @@ pub(crate) struct RawListener {
     rule: String,
     network: Option<Vec<String>>,
     target: Option<String>,
+    key: Option<String>,
+    aead_method: Option<String>,
+    padding_min: Option<i64>,
+    padding_max: Option<i64>,
+    table_type: Option<String>,
+    handshake_timeout: Option<i64>,
+    enable_pure_downlink: Option<bool>,
+    custom_table: Option<String>,
+    custom_tables: Option<Vec<String>>,
+    disable_http_mask: Option<bool>,
+    http_mask_mode: Option<String>,
+    path_root: Option<String>,
+    fallback: Option<String>,
+    httpmask: Option<sudoku::HttpMaskOptions>,
 }
 
 pub(super) enum Server {
@@ -163,6 +178,7 @@ pub(super) enum Server {
     Hysteria2Realm(Box<hysteria2_realm::Server>),
     Tuic(Box<tuic::Server>),
     TrustTunnel(Box<trusttunnel::Server>),
+    Sudoku(Box<sudoku::Server>),
 }
 
 pub(crate) struct NamedListener {
@@ -222,6 +238,7 @@ impl NamedListener {
             Kind::Hysteria2Realm => Protocol::Hysteria2Realm,
             Kind::Tuic => Protocol::Tuic,
             Kind::TrustTunnel => Protocol::TrustTunnel,
+            Kind::Sudoku => Protocol::Sudoku,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -419,6 +436,37 @@ impl NamedListener {
             if server.is_none() || !tcp && !udp {
                 ports.clear();
             }
+            (None, server, None)
+        } else if protocol == Protocol::Sudoku {
+            let key = raw.key.unwrap_or_default();
+            if key.is_empty() {
+                return Err("sudoku inbound requires key".into());
+            }
+            let options = sudoku::Options {
+                key,
+                aead_method: raw.aead_method.unwrap_or_default(),
+                padding_min: raw.padding_min,
+                padding_max: raw.padding_max,
+                table_type: raw.table_type.unwrap_or_default(),
+                handshake_timeout: raw.handshake_timeout,
+                enable_pure_downlink: raw.enable_pure_downlink,
+                custom_table: raw.custom_table.unwrap_or_default(),
+                custom_tables: raw.custom_tables.unwrap_or_default(),
+                disable_http_mask: raw.disable_http_mask.unwrap_or_default(),
+                http_mask_mode: raw.http_mask_mode.unwrap_or_default(),
+                path_root: raw.path_root.unwrap_or_default(),
+                fallback: raw.fallback.unwrap_or_default(),
+                httpmask: raw.httpmask,
+            };
+            // mihomo builds the tables when the listener starts, after the config is accepted.
+            let server = match sudoku::Server::new(options) {
+                Ok(server) => Some(Server::Sudoku(Box::new(server))),
+                Err(error) => {
+                    eprintln!("oxidepath: Sudoku listener {:?}: {error}", raw.name);
+                    ports.clear();
+                    None
+                }
+            };
             (None, server, None)
         } else if protocol == Protocol::Snell {
             let server = snell::Server::new(

@@ -9,8 +9,9 @@ use crate::{
     egress,
     outbound::{
         AnyTlsAssociation, Entry, LocalKind, MuxAssociation, ShadowsocksAssociation,
-        Socks5Association, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
-        VlessAssociation, VmessAssociation, WireGuardAssociation, encode_socks_address,
+        Socks5Association, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
+        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
+        encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -40,6 +41,7 @@ enum Transport {
     Snell(Box<snell::Association>),
     Socks5(Box<Socks>),
     Trojan(Box<TrojanAssociation>),
+    Sudoku(Box<SudokuAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Tuic(Box<TuicAssociation>),
     Vless(Box<VlessAssociation>),
@@ -137,6 +139,9 @@ impl Datagram {
             Entry::WireGuard(proxy) => Transport::WireGuard(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
+            Entry::Sudoku(proxy) => Transport::Sudoku(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
             Entry::TrustTunnel(proxy) => Transport::TrustTunnel(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
@@ -159,6 +164,7 @@ impl Datagram {
             Transport::Snell(proxy) => proxy.send(address, packet).await,
             Transport::Socks5(proxy) => proxy.send(packet).await,
             Transport::Trojan(proxy) => proxy.send(address, packet).await,
+            Transport::Sudoku(proxy) => proxy.send(address, packet).await,
             Transport::TrustTunnel(proxy) => proxy.send(address, packet).await,
             Transport::Tuic(proxy) => proxy.send(address, packet).await,
             Transport::Vless(proxy) => proxy.send(address, packet).await,
@@ -184,6 +190,7 @@ impl Datagram {
                 Transport::Snell(proxy) => proxy.receive().await?,
                 Transport::Socks5(proxy) => return proxy.receive().await,
                 Transport::Trojan(proxy) => proxy.receive().await?,
+                Transport::Sudoku(proxy) => proxy.receive().await?,
                 Transport::TrustTunnel(proxy) => proxy.receive().await?,
                 Transport::Tuic(proxy) => proxy.receive().await?,
                 Transport::Vless(proxy) => proxy.receive().await?,
