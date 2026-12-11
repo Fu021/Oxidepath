@@ -680,6 +680,46 @@ rules:
 
 Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。`padding-min` 和 `padding-max` 设置填充比例（0–100，默认 10–30）。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。UDP 经同一连接以 UoT 转发。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto` 或 `ws`）和 `multiplex: on` 暂不支持，配置可通过但连接会失败。
 
+## 配置 Mieru 入站
+
+```yaml
+listeners:
+  - name: mieru-server
+    type: mieru
+    listen: 0.0.0.0
+    port: 9443
+    transport: TCP
+    users:
+      alice: replace-with-a-password
+rules:
+  - IN-NAME,mieru-server,DIRECT
+  - MATCH,REJECT
+```
+
+`users` 是用户名到密码的映射，至少一项。`transport` 为 `TCP` 或 `UDP`，一个监听器只提供其中一种，需要两种时建两个监听器。`traffic-pattern` 是 Base64 编码的 mieru 流量模式，客户端和服务端需填写相同的值。`user-hint-is-mandatory: true` 时只接受携带用户提示的客户端。`IN-USER` 匹配用户名。密钥按两分钟时间片派生，两端时钟相差应小于一分钟。解密失败或重放的数据不会得到响应，连接保持一段随机时间后关闭。`tcp-idle-timeout` 最小为 60，只做校验，暂不生效。
+
+## 配置 Mieru 出站
+
+```yaml
+proxies:
+  - name: mieru-relay
+    type: mieru
+    server: proxy.example
+    port: 9443
+    # port-range: 9443-9450
+    transport: TCP
+    username: alice
+    password: replace-with-a-password
+    udp: true
+    # multiplexing: MULTIPLEXING_HIGH
+    # handshake-mode: HANDSHAKE_NO_WAIT
+rules:
+  - DOMAIN-SUFFIX,via.example,mieru-relay
+  - MATCH,DIRECT
+```
+
+`port` 和 `port-range` 二选一，使用端口区间时每条底层连接随机选一个端口。`multiplexing` 可选 `MULTIPLEXING_OFF`、`MULTIPLEXING_LOW`、`MULTIPLEXING_MIDDLE` 和 `MULTIPLEXING_HIGH`，级别越高越倾向在已有底层连接上复用会话，`MULTIPLEXING_OFF` 时每个会话独占一条底层连接。`handshake-mode: HANDSHAKE_NO_WAIT` 把代理请求与首段数据一起发送，省去一次往返。`udp: true` 时 UDP 流量经 mieru 会话转发，否则继续匹配后续规则。`traffic-pattern` 需与服务端一致。`transport: UDP` 时底层连接经 UDP 收发，不支持 `dialer-proxy`。
+
 ## 配置 Hysteria v1 出站
 
 ```yaml

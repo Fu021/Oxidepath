@@ -20,8 +20,8 @@ use crate::{
     controller::{server::Servers, storage::Store},
     dns::{self, Resolver},
     inbound::{
-        Binding, Protocol, quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp,
-        tcp,
+        Binding, Protocol, mieru as mieru_inbound, quic as quic_inbound,
+        shadowsocks as shadowsocks_inbound, socks5_udp, tcp,
         tcp_options::TcpOptions,
         transparent,
         tunnel::{self, Bound, Tunnel},
@@ -787,6 +787,8 @@ impl Runtime {
                 let result =
                     if binding.protocol.is_quic() || binding.protocol == Protocol::TrustTunnel {
                         quic_inbound::listen(udp, binding, runtime, manager, stop).await
+                    } else if binding.protocol == Protocol::Mieru {
+                        mieru_inbound::listen_udp(udp, binding, runtime, manager, stop).await
                     } else if binding.protocol == Protocol::Shadowsocks {
                         shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
                     } else {

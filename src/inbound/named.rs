@@ -11,7 +11,8 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, hysteria2_realm, shadowsocks, snell, sudoku, tls, trojan, trusttunnel, tuic,
+    anytls, hysteria2, hysteria2_realm, mieru, shadowsocks, snell, sudoku, tls, trojan,
+    trusttunnel, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -37,6 +38,7 @@ enum Kind {
     #[serde(rename = "trusttunnel")]
     TrustTunnel,
     Sudoku,
+    Mieru,
     Tunnel,
     Redir,
     Tproxy,
@@ -165,6 +167,10 @@ pub(crate) struct RawListener {
     path_root: Option<String>,
     fallback: Option<String>,
     httpmask: Option<sudoku::HttpMaskOptions>,
+    transport: Option<String>,
+    traffic_pattern: Option<String>,
+    user_hint_is_mandatory: Option<bool>,
+    tcp_idle_timeout: Option<i64>,
 }
 
 pub(super) enum Server {
@@ -179,6 +185,7 @@ pub(super) enum Server {
     Tuic(Box<tuic::Server>),
     TrustTunnel(Box<trusttunnel::Server>),
     Sudoku(Box<sudoku::Server>),
+    Mieru(Box<mieru::Server>),
 }
 
 pub(crate) struct NamedListener {
@@ -239,6 +246,7 @@ impl NamedListener {
             Kind::Tuic => Protocol::Tuic,
             Kind::TrustTunnel => Protocol::TrustTunnel,
             Kind::Sudoku => Protocol::Sudoku,
+            Kind::Mieru => Protocol::Mieru,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
@@ -272,6 +280,7 @@ impl NamedListener {
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
         };
         let mut trusttunnel_udp = false;
+        let mut mieru_udp = false;
         let (users, server, tls) = if protocol == Protocol::Shadowsocks {
             if raw.allow_insecure.is_some()
                 || raw.ws_path.is_some()
@@ -437,6 +446,25 @@ impl NamedListener {
                 ports.clear();
             }
             (None, server, None)
+        } else if protocol == Protocol::Mieru {
+            let users = match raw.users {
+                Some(Users::Map(users)) => users,
+                Some(Users::List(_)) => {
+                    return Err(
+                        "mieru listener users must be a username-to-password mapping".into(),
+                    );
+                }
+                None => BTreeMap::new(),
+            };
+            let server = mieru::Server::new(mieru::Options {
+                transport: raw.transport.unwrap_or_default(),
+                users,
+                traffic_pattern: raw.traffic_pattern.unwrap_or_default(),
+                user_hint_is_mandatory: raw.user_hint_is_mandatory.unwrap_or_default(),
+                tcp_idle_timeout: raw.tcp_idle_timeout.unwrap_or_default(),
+            })?;
+            mieru_udp = server.udp;
+            (None, Some(Server::Mieru(Box::new(server))), None)
         } else if protocol == Protocol::Sudoku {
             let key = raw.key.unwrap_or_default();
             if key.is_empty() {
@@ -659,6 +687,7 @@ impl NamedListener {
             protocol,
             udp: protocol.is_quic()
                 || trusttunnel_udp
+                || mieru_udp
                 || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
         })
@@ -711,7 +740,8 @@ impl NamedListener {
         self.addresses.iter().map(|&address| Binding {
             address,
             protocol: self.protocol,
-            tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp),
+            tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp)
+                && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp),
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
             revision: match &self.server {

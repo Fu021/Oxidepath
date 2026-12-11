@@ -4,6 +4,7 @@ pub(crate) mod http;
 pub(crate) mod hysteria;
 pub(crate) mod hysteria2;
 pub(crate) mod inner;
+pub(crate) mod mieru;
 pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;
@@ -398,6 +399,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Mieru(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) =
@@ -449,6 +454,7 @@ async fn dial_policy_endpoint(
             | Entry::Hysteria2(_)
             | Entry::Snell(_)
             | Entry::Ssh(_)
+            | Entry::Mieru(_)
             | Entry::Sudoku(_)
             | Entry::Trojan(_)
             | Entry::TrustTunnel(_)

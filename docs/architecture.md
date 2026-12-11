@@ -31,6 +31,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |
 | `adapter/outbound/ssh.go` | `outbound/ssh.rs`（基于 russh） |
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs`，共用 `tunnel/sudoku/`（混淆表、编解码、记录层与握手） |
+| `adapter/outbound/mieru.go`、`listener/mieru/`、mieru 协议库 | `outbound/mieru.rs`、`inbound/mieru.rs`，共用 `tunnel/mieru/`（流量模式、密钥与元数据、TCP 流和 UDP 可靠传输底层） |
 | `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
 | `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs` |
 | `listener/sing_tun/` | `inbound/tun.rs` |

@@ -28,6 +28,7 @@ mod anytls;
 mod http;
 mod hysteria2;
 mod hysteria2_realm;
+pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod quic;
@@ -77,6 +78,7 @@ pub enum Protocol {
     Tuic,
     TrustTunnel,
     Sudoku,
+    Mieru,
     Redir,
     Tproxy,
     #[cfg(target_os = "linux")]
@@ -111,6 +113,7 @@ impl Protocol {
             Self::Tuic => "DEFAULT-TUIC",
             Self::TrustTunnel => "DEFAULT-TRUSTTUNNEL",
             Self::Sudoku => "DEFAULT-SUDOKU",
+            Self::Mieru => "DEFAULT-MIERU",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
             #[cfg(target_os = "linux")]
