@@ -19,6 +19,7 @@ mod shadowsocks2022;
 pub(crate) mod shadowtls;
 mod snell;
 mod socks5;
+mod ssh;
 mod subscription;
 mod tls;
 mod tls_fingerprint;
@@ -75,6 +76,7 @@ pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
 use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association, Socks5Controls, Socks5Datagrams};
+use ssh::{Ssh, SshOptions};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{
     CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
@@ -132,6 +134,7 @@ enum RawAdapter {
     #[serde(rename = "ss")]
     Shadowsocks(ShadowsocksOptions),
     Snell(SnellOptions),
+    Ssh(SshOptions),
     #[serde(rename = "trusttunnel")]
     TrustTunnel(TrustTunnelOptions),
     Vless(VlessOptions),
@@ -178,6 +181,7 @@ pub(crate) enum Entry {
     Tuic(Tuic),
     Shadowsocks(Shadowsocks),
     Snell(Snell),
+    Ssh(Ssh),
     TrustTunnel(TrustTunnel),
     Vless(Vless),
     Vmess(Box<Vmess>),
@@ -199,6 +203,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
             Self::Snell(proxy) => &proxy.name,
+            Self::Ssh(proxy) => &proxy.name,
             Self::TrustTunnel(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
@@ -220,6 +225,7 @@ impl Entry {
             Self::Tuic(_) => "Tuic",
             Self::Shadowsocks(_) => "Shadowsocks",
             Self::Snell(_) => "Snell",
+            Self::Ssh(_) => "Ssh",
             Self::TrustTunnel(_) => "TrustTunnel",
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
@@ -239,6 +245,7 @@ impl Entry {
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
             Self::Snell(proxy) => proxy.udp,
+            Self::Ssh(_) => false,
             Self::TrustTunnel(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
@@ -260,6 +267,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
             Self::Snell(proxy) => &proxy.server,
+            Self::Ssh(proxy) => &proxy.server,
             Self::TrustTunnel(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
@@ -277,6 +285,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.dialer_proxy,
             Self::AnyTls(proxy) => &proxy.dialer_proxy,
             Self::Snell(proxy) => &proxy.dialer_proxy,
+            Self::Ssh(proxy) => &proxy.dialer_proxy,
             Self::TrustTunnel(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
             Self::WireGuard(proxy) => &proxy.dialer_proxy,
@@ -305,6 +314,7 @@ impl Entry {
             Self::Vless(node) => Some(&node.dialing),
             Self::Vmess(node) => Some(&node.dialing),
             Self::Snell(node) => Some(&node.dialing),
+            Self::Ssh(node) => Some(&node.dialing),
             Self::TrustTunnel(node) => Some(&node.dialing),
             Self::Tuic(node) => Some(&node.dialing),
             Self::Hysteria2(node) => Some(node.dialing()),
@@ -327,6 +337,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
             Self::Snell(proxy) => &proxy.id,
+            Self::Ssh(proxy) => &proxy.id,
             Self::TrustTunnel(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
@@ -348,6 +359,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
             Self::Snell(proxy) => &proxy.health,
+            Self::Ssh(proxy) => &proxy.health,
             Self::TrustTunnel(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
@@ -388,6 +400,7 @@ impl Entry {
                 Self::Shadowsocks(Shadowsocks::new(options, directory)?)
             }
             RawAdapter::Snell(options) => Self::Snell(Snell::new(options, directory)?),
+            RawAdapter::Ssh(options) => Self::Ssh(Ssh::new(options, directory)?),
             RawAdapter::TrustTunnel(options) => {
                 Self::TrustTunnel(TrustTunnel::new(options, directory)?)
             }

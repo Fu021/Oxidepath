@@ -389,6 +389,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Ssh(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) =
@@ -439,6 +443,7 @@ async fn dial_policy_endpoint(
             | Entry::Hysteria(_)
             | Entry::Hysteria2(_)
             | Entry::Snell(_)
+            | Entry::Ssh(_)
             | Entry::Trojan(_)
             | Entry::TrustTunnel(_)
             | Entry::Tuic(_)

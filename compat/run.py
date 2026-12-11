@@ -125,6 +125,7 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
+from ssh_cases import exercise_ssh
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
 from trusttunnel_wire_cases import exercise_trusttunnel_wire
@@ -1166,6 +1167,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
     ))
     results.update(exercise_udp_dual_stack(binary, running_service, socks_address))
+    results.update(exercise_ssh(binary, running_service, check_config, socks_address))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))

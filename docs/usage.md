@@ -622,6 +622,29 @@ ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS
 
 验证实际节点时，可用[独立节点探测](../compat/README.md#linux-日用验证)检查 HTTP、SOCKS5 和 UDP。
 
+## 配置 SSH 出站
+
+```yaml
+proxies:
+  - name: ssh-relay
+    type: ssh
+    server: ssh.example
+    port: 22
+    username: your-name
+    private-key: ssh/id_ed25519
+    # private-key-passphrase: your-passphrase
+    # password: your-password
+    host-key:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+rules:
+  - DOMAIN-SUFFIX,via.example,ssh-relay
+  - MATCH,DIRECT
+```
+
+SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通道，连接关闭后再次使用时会重新建立。`private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。认证先尝试私钥，再尝试 `password`。私钥、口令或 `host-key` 无效时配置加载失败。
+
+省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的密钥，格式与 `authorized_keys` 中的一行相同。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥，服务器同时提供 RSA 和 Ed25519 时会收到 RSA 密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
+
 ## 配置 Hysteria v1 出站
 
 ```yaml
