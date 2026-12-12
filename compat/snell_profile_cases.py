@@ -27,8 +27,9 @@ def exercise_snell_profiles(binary, reference, running_service, socks_address):
     results = {}
     with stream_origin(handler=SnellOrigin) as origin, stream_origin() as ready:
         for index, psk in enumerate(PASSWORDS):
-            upstream, proxy = available_ports(2, udp=True)
+            upstream, proxy, mixed = available_ports(3, udp=True)
             server = {
+                "mixed-port": mixed,
                 "listeners": [{
                     "type": "snell", "name": "Server", "listen": LOOPBACK, "port": upstream,
                     "version": 6, "udp": True, "psk": psk,
@@ -44,11 +45,13 @@ def exercise_snell_profiles(binary, reference, running_service, socks_address):
                 "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
             }
             with (
-                running_service(reference, json.dumps(server), upstream),
+                running_service(reference, json.dumps(server), mixed),
                 running_service(binary, json.dumps(config), proxy),
                 udp_socket(timeout=START_TIMEOUT) as sender,
                 udp_socket(timeout=START_TIMEOUT) as destination,
             ):
+                # Check forwarding separately to leave the first Snell handshake untouched.
+                wait_for_stream(mixed, ready)
                 wait_for_stream(proxy, ready)
                 prefix = f"snell-v6-profile-{index}"
                 results[f"{prefix}-tcp"] = snell_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD)
