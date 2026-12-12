@@ -37,6 +37,7 @@ pub(super) struct Client {
     transport: Transport,
     networks: Vec<IpNet>,
     mtu: usize,
+    first_udp_port: u16,
     handshake_timeout: Duration,
     remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
@@ -105,6 +106,7 @@ impl Client {
             transport,
             networks,
             mtu,
+            first_udp_port: options.ip_stack.first_udp_port(),
             handshake_timeout: if options.handshake_timeout == 0 {
                 Duration::from_secs(10)
             } else {
@@ -217,9 +219,13 @@ impl Client {
         }
         let (carrier, remote) =
             timeout(self.handshake_timeout, self.dial(proxy, config, resolver)).await??;
-        let session = Session::start(&self.networks, self.mtu, remote, move |input, packets| {
-            transfer(carrier, input, packets)
-        })
+        let session = Session::start(
+            &self.networks,
+            self.mtu,
+            self.first_udp_port,
+            remote,
+            move |input, packets| transfer(carrier, input, packets),
+        )
         .await?;
         *shared = Some(Arc::clone(&session));
         Ok(session)

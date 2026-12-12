@@ -2,6 +2,7 @@
 use super::{
     Dialing,
     ip_dns::{RemoteDns, Stack, Tunnel},
+    ip_udp::{UdpPorts, UdpSockets},
 };
 use crate::{
     config::Config,
@@ -19,7 +20,6 @@ use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet},
 };
-use tokio_smoltcp::UdpSocket;
 pub(super) type IpPacketSender = (bool, mpsc::Sender<Vec<u8>>);
 pub(super) type IpPacketReceiver = mpsc::Receiver<Vec<u8>>;
 
@@ -43,6 +43,7 @@ impl Session {
     pub(super) async fn start<F, Fut>(
         networks: &[IpNet],
         mtu: usize,
+        first_udp_port: u16,
         remote: IpAddr,
         transfer: F,
     ) -> io::Result<Arc<Self>>
@@ -53,11 +54,13 @@ impl Session {
         let mut stacks = Vec::with_capacity(networks.len());
         let mut input = Vec::with_capacity(networks.len());
         let mut sources = Vec::with_capacity(networks.len());
+        let udp_ports = UdpPorts::new(first_udp_port);
         for local in networks {
             let (net, to_stack, from_stack) = ip_device::stack(*local, mtu).await?;
             stacks.push(Stack {
                 net,
                 address: local.addr(),
+                udp_ports: udp_ports.clone(),
             });
             input.push((local.addr().is_ipv4(), to_stack));
             sources.push(from_stack);
@@ -126,32 +129,12 @@ impl Session {
         config: &Arc<Config>,
     ) -> io::Result<Association> {
         let session = self;
-        let ipv4 = match session.stacks.iter().find(|stack| stack.address.is_ipv4()) {
-            Some(stack) => Some(
-                stack
-                    .net
-                    .udp_bind(SocketAddr::new(stack.address, 0))
-                    .await?,
-            ),
-            None => None,
-        };
-        let port = ipv4
-            .as_ref()
-            .map(UdpSocket::local_addr)
-            .transpose()?
-            .map_or(0, |address| address.port());
-        let ipv6 = match session.stacks.iter().find(|stack| stack.address.is_ipv6()) {
-            Some(stack) => Some(
-                stack
-                    .net
-                    .udp_bind(SocketAddr::new(stack.address, port))
-                    .await?,
-            ),
-            None => None,
-        };
         Ok(Association {
-            ipv4,
-            ipv6,
+            sockets: UdpSockets::bind(
+                session.stacks.iter().find(|stack| stack.address.is_ipv4()),
+                session.stacks.iter().find(|stack| stack.address.is_ipv6()),
+            )
+            .await?,
             remote_dns: remote_dns.cloned(),
             families: query_families(dialing, config),
             session,
@@ -201,8 +184,7 @@ impl Drop for Session {
 }
 
 pub(crate) struct Association {
-    ipv4: Option<UdpSocket>,
-    ipv6: Option<UdpSocket>,
+    sockets: UdpSockets,
     remote_dns: Option<Arc<RemoteDns>>,
     families: (bool, bool),
     session: Arc<Session>,
@@ -227,13 +209,8 @@ impl Association {
     }
 
     pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let socket = if address.is_ipv4() {
-            &self.ipv4
-        } else {
-            &self.ipv6
-        };
-        socket
-            .as_ref()
+        self.sockets
+            .socket(address.ip())
             .ok_or(io::ErrorKind::InvalidInput)?
             .send_to(payload, address)
             .await?;
@@ -241,19 +218,7 @@ impl Association {
     }
 
     pub async fn receive(&self) -> io::Result<(SocketAddr, Vec<u8>)> {
-        async fn receive(socket: Option<&UdpSocket>) -> io::Result<(SocketAddr, Vec<u8>)> {
-            let Some(socket) = socket else {
-                return std::future::pending().await;
-            };
-            let mut packet = vec![0; usize::from(u16::MAX)];
-            let (length, address) = socket.recv_from(&mut packet).await?;
-            packet.truncate(length);
-            Ok((address, packet))
-        }
-        tokio::select! {
-            packet = receive(self.ipv4.as_ref()) => packet,
-            packet = receive(self.ipv6.as_ref()) => packet,
-        }
+        self.sockets.receive().await
     }
 }
 

@@ -44,7 +44,7 @@
 | Mieru 出站 | `type: mieru` 的 TCP 与 UDP 传输，`port` 或 `port-range`，`multiplexing` 各级别下的底层连接复用，`handshake-mode` 的 `HANDSHAKE_STANDARD` 与 `HANDSHAKE_NO_WAIT`，`traffic-pattern` 的随机 nonce、固定 nonce、低熵编码、填充与 UDP nonce 选项；TCP 域名与 IPv4/IPv6，UDP 关联的同一会话、空数据报与关闭复用时的隔离；密码或用户名错误时拒绝；线缆观测核对可打印 nonce 前缀、固定 nonce 与用户提示；配置校验与控制器字段；TCP 经 HTTP 或 SOCKS5、UDP 经一至两层 SOCKS5 拨号，逐跳核对目标端口，删除 UDP 内层连接后重新拨号 | 其他 UDP 前置协议、未显式给出种子时的隐式模式与 mihomo 逐字节一致、长连接的空闲回收时序 |
 | Hysteria v1 出站 | `type: hysteria`，QUIC 二进制协商，普通 UDP、XPlus 和 WeChat UDP 封装，`auth-str` 和 Base64 `auth`、TLS 名称验证、TCP IPv4/IPv6/域名、并行流和 Fast Open、UDP IPv6、会话隔离、分片上行和空载荷、普通 UDP 与 XPlus 的本地及服务端端口跳跃 | FakeTCP、下载分片差分、测速节奏、ECH、经代理的端口跳跃和更多拨号组合 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、流和连接的初始接收窗口及自动增长上限、低窗口下的双流丢包恢复、`cwnd` 初始拥塞窗口、三档 `bbr-profile` 的配置与转发、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、Realm 出站的 HTTP/HTTPS 信令及 IPv4/IPv6 STUN、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 各 BBR 档位的带宽采样、ACK 聚合与丢包恢复细节、极小 `cwnd` 下的初始发包细节、Realm 经 UDP 拨号代理及实网 NAT 差分、持续丢包和多流争用时的窗口调整、更多重连边界 |
-| WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、预共享密钥、单对端与多对端的保留字节、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、内容填充、随机尾部、I 模板、握手重试和重协商计时、UDP 开关及配置校验 | AmneziaWG v3 的密钥过期与重试耗尽边界、空保活包的随机填充及 Cookie 边界、隧道内 DNS 缓存与重连边界、多对端与经代理拨号的对端刷新边界、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
+| WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、双栈 UDP 源端口复用和客户端隔离、预共享密钥、单对端与多对端的保留字节、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、内容填充、随机尾部、I 模板、握手重试和重协商计时、UDP 开关及配置校验 | AmneziaWG v3 的密钥过期与重试耗尽边界、空保活包的随机填充及 Cookie 边界、隧道内 DNS 缓存与重连边界、多对端与经代理拨号的对端刷新边界、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
 | TUIC 出站 | TUIC v4（`token` 认证、`request-timeout`）与 v5（UUID 和密码认证），QUIC/TLS、`ip` 覆盖拨号地址、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | 0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，普通 TLS 浏览器指纹及其与 ECH 的组合，ECH 内联配置和 DNS HTTPS 记录，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），JLS（v4）、控制器列表 | v6 `reuse` 与连接池异常和过期边界 |
@@ -137,7 +137,7 @@ fake-IP 规则用例检查域名条件的优先级、IPv4 与 IPv6、真实地�
 
 DNS 上游路由用例记录 HTTP CONNECT 的目标、引导 DNS 查询和代理节点 DNS 查询。覆盖显式代理及含空格的代理组、域名及 IP 规则、主上游、策略和回退、直连覆写与拒绝，以及回环地址跳过网卡绑定。AnyTLS 和 SOCKS5 用例通过固定版上游验证 UDP DNS，另检查 SOCKS5 截断后改走 TCP，以及 AnyTLS 鉴权失败时源站收到的查询数为零。
 
-QUIC DNS 路由用例通过固定版的九种入站验证普通 UDP DNS。DoQ 和 HTTP/3 DoH 使用 AnyTLS、SOCKS5、Hysteria2 和 VLESS 上游，覆盖指定节点、代理组、规则、IPv6、连接复用、拒绝及认证失败，并检查数据确实经代理到达 DNS 上游。
+QUIC DNS 路由用例通过固定版的九种入站验证普通 UDP DNS。DoQ 和 HTTP/3 DoH 使用 AnyTLS、SOCKS5、Hysteria2 和 VLESS 上游，覆盖指定节点、代理组、规则、IPv6、连接复用、拒绝及认证失败，并检查数据确实经代理到达 DNS 上游。普通 UDP DNS 路由失败时，日志显示测试前是否已记录中继监听、路由匹配次数、上游实际收包次数、DNS 响应标志和用时。
 
 DoQ 用例使用基于 Quinn 的回环夹具（ALPN `doq`），覆盖默认端口、IPv4/IPv6 与域名上游、IP 地址的 DoQ 引导上游、引导缓存、连接复用与重连、RFC 9250 线缆零消息 ID 与响应 ID 还原、`#DIRECT` 及证书校验选项。
 
@@ -324,6 +324,10 @@ VLESS Reality 入站用例覆盖 Chrome、Firefox、普通及混合密钥交换�
 VLESS Vision 入站用例以固定版作为客户端，验证 Vision 与普通用户的请求流模式、内层 TLS 1.2 和 1.3、非对称大流量和 XUDP 多目标。线缆夹具对比两段回环传输中的 TLS 记录，核对内层 TLS 1.3 是否双向直传。
 
 运行 `python3 compat/run.py --wireguard-only --candidate target/debug/oxidepath` 可单独复验 WireGuard 和 AmneziaWG。默认、预共享密钥、显式对端和保留字节四组配置各自启动新进程，首次 IPv4 TCP 回显前只用直连规则探测服务就绪。若首连超时，日志会标出配置名和代理、对端、回显端口。
+
+双栈 UDP 用例读取回环对端解封装后的源地址和端口，覆盖先发 IPv4、先发 IPv6、跨对端转发和 AmneziaWG 旧版固定头与范围头。更换夹具源码后需重新构建 `wireguard_fixture`。`ip-stack.mode` 分别设为 `auto`、`mips` 和 `gvisor` 时，每组保持 16 个客户端并交替访问两个地址族，检查端口复用、隔离和下限。前两种模式按 49152 检查，`gvisor` 按 16000 检查。样本不能证明随机分布或端口耗尽行为一致。AmneziaWG 回显失败时，日志记录异常类型、外层数据报方向和长度，以及对端 UDP 收发结果。
+
+单独观察普通 WireGuard 冷启动时，混合端口可连接后立即或等待 150 毫秒发送 IPv4 UDP，随后同一客户端发送 IPv6 UDP。首包等待 1.5 秒，固定版两组各 12 次均有 11 次超时，Rust 共 24 次均收到回显。另在等待 150 毫秒后将观察窗口延长到 6 秒，分别测试默认保活和 3 秒保活。固定版 8 次中 5 次首包超时，其中 3 次未见握手，2 次仅见握手和保活，Rust 8 次均收到回显。这些比例受启动时序影响，单独记录，未加入固定断言。AmneziaWG 旧版用例发送 UDP 前已完成 TCP 回显，冷启动结果无法解释其偶发超时。
 
 WireGuard、MASQUE CONNECT-IP 与 OpenVPN 共用的用户态 IP 栈在进入首次收包等待后才接受拨号，避免启动时漏掉首次发送通知。单测检查在没有入站数据和其他连接的情况下能否发出首个 TCP SYN。回环测试未覆盖实网丢包或长时间高负载。
 

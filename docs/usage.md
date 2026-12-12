@@ -1228,6 +1228,10 @@ proxies:
 
 `ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://`、`tcp://`、`tls://`、`quic://` 或 `https://` 上游地址通过 WireGuard 隧道访问。HTTPS 地址可加 `#h3=true` 使用 HTTP/3。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。
 
+同时设置 `ip` 和 `ipv6` 时，同一 UDP 关联访问 IPv4 和 IPv6 目标共用隧道内源端口，即使两个目标由不同对端转发也一样。不同客户端的活动关联使用独立端口。隧道内的 UDP DNS、DoQ 和 HTTP/3 DoH 也会避开占用中的端口。这里的端口是对端解封装后看到的源端口，由隧道自动分配。节点的 `port` 仍指定外层 WireGuard 服务器端口。
+
+`ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。
+
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。解析失败时保留旧对端。
 
 使用旧版 AmneziaWG 对端时，在 WireGuard 节点下添加 `amnezia-wg-option`。以下配置字段应与对端一致。

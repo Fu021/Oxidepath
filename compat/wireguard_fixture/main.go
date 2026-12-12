@@ -239,12 +239,19 @@ func echoTCP(listener net.Listener) {
 }
 
 func echoUDP(socket net.PacketConn) {
+	trace := os.Getenv("OXIDEPATH_FIXTURE_UDP_TRACE") == "1"
 	buffer := make([]byte, 65535)
 	for {
 		count, address, err := socket.ReadFrom(buffer)
 		if err != nil {
 			return
 		}
-		_, _ = socket.WriteTo(buffer[:count], address)
+		if trace {
+			fmt.Println("udp-read", address, count)
+		}
+		written, err := socket.WriteTo(buffer[:count], address)
+		if trace {
+			fmt.Println("udp-write", address, written, err == nil)
+		}
 	}
 }

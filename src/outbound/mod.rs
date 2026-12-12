@@ -12,6 +12,7 @@ mod hysteria;
 pub(crate) mod hysteria2;
 mod ip_dns;
 mod ip_session;
+mod ip_udp;
 mod jls;
 mod load_balance;
 mod local;

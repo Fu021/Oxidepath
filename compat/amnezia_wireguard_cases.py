@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import struct
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -12,7 +13,7 @@ from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from udp_cases import udp_socket
 from wireguard_cases import (
     FIXTURE_PRIVATE, IPV4, IPV6, PRIVATE, PUBLIC, b64, capture_datagrams,
-    echo_udp, wait_for_wireguard, wireguard_process,
+    echo_udp, probe_udp, shared_udp_port, udp_sources, wait_for_wireguard, wireguard_process,
 )
 
 
@@ -30,7 +31,7 @@ LEGACY_HEADERS = (
 
 
 @contextmanager
-def amnezia_echo(fixture, options, *, cookie=False):
+def amnezia_echo(fixture, options, *, cookie=False, udp_trace=None):
     port, = available_ports(1)
     with TemporaryDirectory() as temporary:
         setup = Path(temporary) / 'awg.ipc'
@@ -48,7 +49,7 @@ def amnezia_echo(fixture, options, *, cookie=False):
         command = [fixture, variant, str(port), FIXTURE_PRIVATE.hex(), setup]
         if cookie:
             command.extend([str(options['s1']), str(options['s3']), str(tag(options['h3']).start)])
-        with wireguard_process(command) as endpoint:
+        with wireguard_process(command, udp_trace=udp_trace) as endpoint:
             yield endpoint, port
 
 
@@ -100,7 +101,12 @@ def exercise_amnezia_wireguard(binary, fixture, running_service, check_config, s
             results[f'wireguard-amnezia-config-{label}'] = check_config(binary, json.dumps({'proxies': [node]}))
         for label, tags in LEGACY_HEADERS:
             options = common | tags
-            with amnezia_echo(fixture, options) as (upstream, echo), capture_datagrams(upstream) as (ingress, wire):
+            trace = []
+            misses = {}
+            with (
+                amnezia_echo(fixture, options, udp_trace=trace) as (upstream, echo),
+                capture_datagrams(upstream) as (ingress, wire),
+            ):
                 proxy, = available_ports(1, udp=True)
                 config = {
                     'mixed-port': proxy, 'proxies': [LEGACY_NODE | {'port': ingress, 'amnezia-wg-option': options}],
@@ -116,8 +122,21 @@ def exercise_amnezia_wireguard(binary, fixture, running_service, check_config, s
                         except (ConnectionError, TimeoutError) as error:
                             error.add_note(f'{prefix}-tcp-{name}: {[(direction, len(packet)) for direction, packet in wire]}')
                             raise
-                        results[f'{prefix}-udp-{name}'] = echo_udp(sender, proxy, socks_address(host, echo), b'amnezia udp')
+                        start = len(wire)
+                        status = probe_udp(sender, proxy, socks_address(host, echo), b'amnezia udp')
+                        results[f'{prefix}-udp-{name}'] = status == 'ok'
+                        if status != 'ok':
+                            misses[name] = {
+                                'status': status,
+                                'wire': [(side, len(frame)) for side, frame in wire[start:]],
+                            }
                 results[f'{prefix}-wire'] = wire_shape(wire, options)
+            if misses:
+                print(f'{prefix}: {misses}, peer={trace}', file=sys.stderr)
+            sources = udp_sources(trace)
+            if not sources and not misses:
+                raise AssertionError('Rebuild wireguard_fixture with UDP tracing enabled')
+            results[f'{prefix}-udp-shared-port'] = shared_udp_port(sources)
     return results
 
 

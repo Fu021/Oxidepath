@@ -1,7 +1,8 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import select
 import socket
@@ -38,21 +39,23 @@ def b64(data):
 
 
 @contextmanager
-def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=()):
+def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=(), udp_trace=None):
     echo, = available_ports(1)
     while echo in (DNS_PORT, DOT_PORT, DOH_PORT, DOQ_PORT, DOH3_PORT):
         echo, = available_ports(1)
-    with wireguard_process([fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls]) as port:
+    command = [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls]
+    with wireguard_process(command, udp_trace=udp_trace) as port:
         yield port, echo
 
 
 @contextmanager
-def wireguard_process(command):
+def wireguard_process(command, *, udp_trace=None):
     with TemporaryDirectory() as temp:
         log = Path(temp) / "wireguard.log"
         with log.open("w") as output:
             process = subprocess.Popen(
                 command,
+                env=None if udp_trace is None else {**os.environ, "OXIDEPATH_FIXTURE_UDP_TRACE": "1"},
                 stdout=output, stderr=output, stdin=subprocess.DEVNULL,
             )
             try:
@@ -77,6 +80,8 @@ def wireguard_process(command):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                if udp_trace is not None:
+                    udp_trace.extend(line for line in log.read_text().splitlines() if line.startswith("udp-"))
 
 
 @contextmanager
@@ -125,13 +130,66 @@ def wait_for_wireguard(proxy, port):
     raise RuntimeError("WireGuard tunnel did not become ready")
 
 
-def echo_udp(sender, proxy, address, payload):
+def udp_sources(trace):
+    sources = []
+    for line in trace:
+        if line.startswith("udp-read "):
+            host, port = line.split()[1].rsplit(":", 1)
+            sources.append((host.strip("[]"), int(port)))
+    return sources
+
+
+def shared_udp_port(sources):
+    hosts = {host for host, _ in sources}
+    return hosts == {"10.88.0.2", "fd88::2"} and len({port for _, port in sources}) == 1
+
+
+def probe_udp(sender, proxy, address, payload):
     packet = b"\0\0\0" + address + payload
     sender.sendto(packet, (LOOPBACK, proxy))
     try:
-        return sender.recvfrom(65535) == (packet, (LOOPBACK, proxy))
+        reply, source = sender.recvfrom(65535)
     except TimeoutError:
-        return False
+        return "timeout"
+    if source != (LOOPBACK, proxy):
+        return "unexpected source"
+    if reply != packet:
+        return "unexpected datagram"
+    return "ok"
+
+
+def echo_udp(sender, proxy, address, payload):
+    return probe_udp(sender, proxy, address, payload) == "ok"
+
+
+def exercise_udp_ports(binary, fixture, running_service, socks_address, basic):
+    results = {}
+    count = 16
+    for mode, first in (("auto", 49152), ("mips", 49152), ("gvisor", 16000)):
+        trace = []
+        with wireguard_echo(fixture, udp_trace=trace) as (port, echo), ExitStack() as clients:
+            proxy, = available_ports(1, udp=True)
+            node = basic | {"port": port, "ip-stack": {"mode": mode}}
+            config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,Relay"]}
+            with running_service(binary, json.dumps(config), proxy):
+                wait_for_wireguard(proxy, echo)
+                senders = [clients.enter_context(udp_socket(timeout=3)) for _ in range(count)]
+                for turn in range(2):
+                    for index, sender in enumerate(senders):
+                        host = (IPV4, IPV6)[(index + turn) % 2]
+                        payload = b"session-" + bytes([index, turn])
+                        status = probe_udp(sender, proxy, socks_address(host, echo), payload)
+                        if status != "ok":
+                            raise AssertionError(f"WireGuard {mode} UDP {index=} {turn=}: {status}")
+        sources = udp_sources(trace)
+        prefix = f"wireguard-stack-{mode}-udp"
+        results[f"{prefix}-shared-port"] = len(sources) == count * 2 and all(
+            shared_udp_port(pair) for pair in zip(sources[:count], sources[count:])
+        )
+        ports = {port for _, port in sources}
+        results[f"{prefix}-isolated"] = len(ports) == count
+        results[f"{prefix}-range"] = bool(ports) and min(ports) >= first
+    return results
 
 
 def exercise_wireguard(binary, reference, fixture, running_service, check_config, socks_address):
@@ -172,7 +230,11 @@ def exercise_wireguard(binary, reference, fixture, running_service, check_config
         ):
             prefix = f"wireguard-{label}"
             reserved = RESERVED if label == "reserved" else bytes(3)
-            with wireguard_echo(fixture, preshared, reserved=reserved) as (port, echo), udp_socket(timeout=3) as sender:
+            trace = []
+            with (
+                wireguard_echo(fixture, preshared, reserved=reserved, udp_trace=trace) as (port, echo),
+                udp_socket(timeout=3) as sender,
+            ):
                 proxy, controller = available_ports(2)
                 node = basic | {"port": port, "persistent-keepalive": 3, "mtu": 1380}
                 if preshared:
@@ -213,9 +275,26 @@ def exercise_wireguard(binary, reference, fixture, running_service, check_config
                         address = socks_address(host, echo)
                         results[f"{prefix}-udp-ipv{version}"] = echo_udp(sender, proxy, address, b"wireguard-udp")
                         results[f"{prefix}-udp-empty-ipv{version}"] = echo_udp(sender, proxy, address, b"")
+                    if label == "default":
+                        with udp_socket(timeout=3) as alternate:
+                            for version, host in ((6, IPV6), (4, IPV4)):
+                                results[f"{prefix}-udp-second-ipv{version}"] = echo_udp(
+                                    alternate, proxy, socks_address(host, echo), b"other client"
+                                )
+            sources = udp_sources(trace)
+            if not sources and results[f"{prefix}-udp-ipv4"]:
+                raise AssertionError("Rebuild wireguard_fixture to record tunnel UDP source ports")
+            results[f"{prefix}-udp-shared-port"] = shared_udp_port(sources[:4])
+            if label == "default":
+                results[f"{prefix}-udp-reverse-shared-port"] = shared_udp_port(sources[4:])
+                results[f"{prefix}-udp-isolated"] = (
+                    len(sources) == 6 and sources[0][1] != sources[4][1]
+                )
+
+        trace = []
         with (
-            wireguard_echo(fixture) as (first, echo4),
-            wireguard_echo(fixture, private=SECOND_PRIVATE) as (second, echo6),
+            wireguard_echo(fixture, udp_trace=trace) as (first, echo4),
+            wireguard_echo(fixture, private=SECOND_PRIVATE, udp_trace=trace) as (second, echo6),
             udp_socket(timeout=3) as sender,
         ):
             proxy, = available_ports(1, udp=True)
@@ -242,6 +321,8 @@ def exercise_wireguard(binary, reference, fixture, running_service, check_config
                         error.add_note(f"WireGuard multi-peer {host}:{port}")
                         raise
                     results[f"wireguard-multi-peer-udp-ipv{version}"] = echo_udp(sender, proxy, socks_address(host, port), b"wg-peer")
+
+        results["wireguard-multi-peer-udp-shared-port"] = shared_udp_port(udp_sources(trace))
 
         with (
             wireguard_echo(fixture) as (server, echo),
@@ -280,4 +361,5 @@ def exercise_wireguard(binary, reference, fixture, running_service, check_config
 
                 wait_snapshot(controller, relayed)
                 results["wireguard-dialer-relayed"] = True
+    results.update(exercise_udp_ports(binary, fixture, running_service, socks_address, basic))
     return results

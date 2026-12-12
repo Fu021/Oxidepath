@@ -71,6 +71,7 @@ pub(crate) struct OpenVpn {
     pub dialing: Dialing,
     settings: Arc<Settings>,
     mtu: i64,
+    first_udp_port: u16,
     remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
     handshake_timeout: Duration,
@@ -188,6 +189,7 @@ impl OpenVpn {
             dialing: o.dialing,
             settings: Arc::new(settings),
             remote_dns,
+            first_udp_port: o.ip_stack.first_udp_port(),
             mtu: if o.mtu == 0 { 1500 } else { o.mtu },
             handshake_timeout: Duration::from_secs(o.handshake_timeout as u64),
             session: Mutex::default(),
@@ -267,6 +269,7 @@ impl OpenVpn {
         Session::start(
             &networks,
             self.mtu as usize,
+            self.first_udp_port,
             remote,
             move |inputs, packets| control.transfer(data, exchange, inputs, packets),
         )

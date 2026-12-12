@@ -38,7 +38,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |
 | `adapter/outbound/openvpn.go`、`transport/openvpn/` | `outbound/openvpn.rs` 解析内联配置、选择 TCP 或 UDP 并复用隧道。`outbound/openvpn/` 下的 `control.rs` 负责控制包确认、排序、重传和新旧数据密钥切换，`exchange.rs` 验证 TLS 证书并处理初次握手、地址下发、服务端软重置与令牌更新，`crypto.rs` 与 `data.rs` 分别处理控制保护和数据加解密。与 MASQUE CONNECT-IP 共用 `outbound/ip_session.rs` 的双栈会话、UDP 关联与 DNS 调度 |
-| `adapter/outbound/masque.go`、`transport/masque/l4proxy.go` | `outbound/masque.rs` 负责 TLS 公钥验证、QUIC 连接复用与目标解析，和 TrustTunnel 共用 `outbound/http3_connect.rs`。CONNECT-IP 的 HTTP/2 胶囊和 IP 转发在 `outbound/masque/ip.rs`，HTTP/3 控制交换和 QUIC 数据报在 `outbound/masque/ip/quic.rs`。两个模式均和 WireGuard 共用 `tunnel/ip_device.rs` 的用户态 IP 设备和 `outbound/ip_dns.rs` 的隧道内 DNS |
+| `adapter/outbound/masque.go`、`transport/masque/l4proxy.go` | `outbound/masque.rs` 负责 TLS 公钥验证、QUIC 连接复用与目标解析，和 TrustTunnel 共用 `outbound/http3_connect.rs`。CONNECT-IP 的 HTTP/2 胶囊和 IP 转发在 `outbound/masque/ip.rs`，HTTP/3 控制交换和 QUIC 数据报在 `outbound/masque/ip/quic.rs`。两个模式均和 WireGuard 共用 `tunnel/ip_device.rs` 的用户态 IP 设备和 `outbound/ip_dns.rs` 的隧道内 DNS。WireGuard、CONNECT-IP 和 OpenVPN 通过 `outbound/ip_udp.rs` 为每条隧道管理 UDP 源端口。两个地址族共用一个端口预留表，套接字释放后归还端口 |
 | `transport/gost/websocket.go` | `outbound/v2ray_plugin.rs` 为 Shadowsocks 的 `gost-plugin` 建立 WebSocket 或 WSS 连接。与 GOST Relay 共用 `outbound/mux/smux.rs` 中的单流会话。 |
 | `adapter/outbound/gost_relay.go`、`transport/gost/relay.go` | `outbound/gost_relay.rs` 复用 TLS 客户端、smux 和拨号选项，处理 Relay 请求及定长前缀 UDP 帧 |
 | `adapter/outbound/shadowsocksr.go`、`transport/ssr/` | `outbound/ssr.rs` 负责节点拨号和 UDP 关联，`tunnel/ssr/` 负责流加密、混淆和认证帧 |

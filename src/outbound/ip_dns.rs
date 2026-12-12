@@ -17,13 +17,17 @@ use crate::{
     tunnel::{Target, quic},
 };
 
-use super::group::invalid;
+use super::{
+    group::invalid,
+    ip_udp::{UdpPort, UdpPorts},
+};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 
 pub(super) struct Stack {
     pub(super) address: IpAddr,
     pub(super) net: Net,
+    pub(super) udp_ports: UdpPorts,
 }
 
 pub(super) trait Tunnel: Send + Sync + 'static {
@@ -204,8 +208,8 @@ impl Endpoint {
             _ => {}
         }
         if matches!(self.transport, Transport::Udp) {
-            let local = SocketAddr::new(stack.address, 0);
-            let socket = stack.net.udp_bind(local).await?;
+            let port = stack.udp_ports.reserve()?;
+            let socket = port.bind(stack).await?;
             socket.send_to(packet, address).await?;
             let mut buffer = vec![0; MAX_PACKET];
             loop {
@@ -232,18 +236,17 @@ impl Endpoint {
 
 struct VirtualDatagram {
     socket: tokio_smoltcp::UdpSocket,
+    _port: UdpPort,
     address: SocketAddr,
     buffer: Vec<u8>,
 }
 
 impl VirtualDatagram {
     async fn open(stack: &Stack, address: SocketAddr) -> io::Result<Self> {
-        let socket = stack
-            .net
-            .udp_bind(SocketAddr::new(stack.address, 0))
-            .await?;
+        let port = stack.udp_ports.reserve()?;
         Ok(Self {
-            socket,
+            socket: port.bind(stack).await?,
+            _port: port,
             address,
             buffer: vec![0; MAX_PACKET],
         })

@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import sys
 import tempfile
+import time
 
 from dns_cases import LOOPBACK, dns_query, dns_upstream
 from doh_cases import http_upstream
@@ -95,6 +97,36 @@ def observe(binary, running_service, trust, nodes, relay_log, upstream, route, r
     return result
 
 
+def observe_datagram(binary, running_service, trust, nodes, relay_log, plain, route):
+    plain_port = plain.server_address[1]
+    key = ("udp", "forward.test.", 1)
+    before = plain.queries[key]
+    offset = relay_log.stat().st_size
+    started = time.monotonic()
+    result = None
+    try:
+        result = observe(
+            binary, running_service, trust, nodes, relay_log,
+            f"{LOOPBACK}:{plain_port}#{route}", route, ["MATCH,REJECT"], plain_port,
+        )
+        return result
+    finally:
+        flags = result["answers"][0]["flags"] if result else None
+        if flags != "8580" or not result["relayed"]:
+            listener = "shadowsocks" if route == "ss-uot" else route
+            with relay_log.open("rb") as log:
+                startup = log.read(offset).decode(errors="replace")
+                events = log.read().decode(errors="replace")
+            ready = f"[{listener}] proxy listening" in startup
+            matches = events.count(f":{plain_port} match ")
+            print(
+                f"dns-datagram-{route}: listener_logged_before_start={ready} "
+                f"relay_matches={matches} upstream_queries={plain.queries[key] - before} "
+                f"flags={flags} elapsed={time.monotonic() - started:.3f}s",
+                file=sys.stderr,
+            )
+
+
 def exercise_dns_quic_routes(binary, reference, doq_fixture, h3_fixture, running_service):
     results = {}
     with (
@@ -116,13 +148,11 @@ def exercise_dns_quic_routes(binary, reference, doq_fixture, h3_fixture, running
             doq_upstream(doq_fixture, plain.server_address[1], cert, key, "::1") as doq6,
             forwarder(h3_fixture, http.server_address[1], cert, key, capture=capture) as h3_port,
         ):
-            plain_port = plain.server_address[1]
             doq_port = doq.server_address[1]
             doq6_port = doq6.server_address[1]
             for route in ("shadowsocks", "ss-uot", "trojan", "vless", "vmess", "snell", "hysteria2", "tuic"):
-                results[f"dns-datagram-{route}"] = observe(
-                    binary, running_service, trust, nodes, relay_log,
-                    f"{LOOPBACK}:{plain_port}#{route}", route, ["MATCH,REJECT"], plain_port,
+                results[f"dns-datagram-{route}"] = observe_datagram(
+                    binary, running_service, trust, nodes, relay_log, plain, route,
                 )
 
             def h3_connections():

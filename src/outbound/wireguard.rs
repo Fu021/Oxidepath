@@ -20,7 +20,6 @@ use tokio::{
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
-use tokio_smoltcp::UdpSocket;
 
 use crate::{
     config::{Config, LogLevel},
@@ -33,6 +32,7 @@ use super::{
     datagram::DatagramTransport,
     group::invalid,
     ip_dns::{RemoteDns, Stack, Tunnel},
+    ip_udp::{UdpPorts, UdpSockets},
 };
 
 const QUEUE_SIZE: usize = 128;
@@ -58,6 +58,14 @@ pub(super) struct StackOptions {
 }
 
 impl StackOptions {
+    pub(super) fn first_udp_port(&self) -> u16 {
+        if self.mode.eq_ignore_ascii_case("gvisor") {
+            16_000
+        } else {
+            49_152
+        }
+    }
+
     pub(super) fn valid_mode(&self) -> bool {
         matches!(
             self.mode.to_ascii_lowercase().as_str(),
@@ -149,6 +157,7 @@ pub(crate) struct WireGuard {
     default_reserved: [u8; 3],
     amnezia: Option<amnezia::Options>,
     mtu: i64,
+    first_udp_port: u16,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
     remote_dns: Option<Arc<RemoteDns>>,
@@ -230,6 +239,7 @@ impl WireGuard {
             default_reserved: default_reserved.unwrap_or_default(),
             amnezia: options.amnezia_wg_option,
             mtu: options.mtu,
+            first_udp_port: options.ip_stack.first_udp_port(),
             persistent_keepalive: options.persistent_keepalive,
             refresh_server_ip_interval: options.refresh_server_ip_interval,
             remote_dns,
@@ -278,8 +288,8 @@ impl WireGuard {
     ) -> io::Result<Association> {
         let session = self.session(config, resolver).await?;
         Ok(Association {
-            ipv4: bind(&session.stacks.ipv4).await?,
-            ipv6: bind(&session.stacks.ipv6).await?,
+            sockets: UdpSockets::bind(session.stacks.ipv4.as_ref(), session.stacks.ipv6.as_ref())
+                .await?,
             remote_dns: self.remote_dns.clone(),
             session,
         })
@@ -462,10 +472,12 @@ impl WireGuard {
         let mut stacks = Families::default();
         let mut incoming = Families::default();
         let mut outgoing = Families::default();
+        let udp_ports = UdpPorts::new(self.first_udp_port);
         for local in &self.local_addresses {
             let (net, input, output) = ip_device::stack(*local, mtu).await?;
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
+                udp_ports: udp_ports.clone(),
                 net,
             });
             *incoming.for_ip_mut(local.addr()) = Some(input);
@@ -637,17 +649,6 @@ impl Drop for Session {
         for task in &self.tasks {
             task.abort();
         }
-    }
-}
-
-async fn bind(stack: &Option<Stack>) -> io::Result<Option<UdpSocket>> {
-    match stack {
-        Some(stack) => stack
-            .net
-            .udp_bind(SocketAddr::new(stack.address, 0))
-            .await
-            .map(Some),
-        None => Ok(None),
     }
 }
 
@@ -871,8 +872,7 @@ fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
 }
 
 pub(crate) struct Association {
-    ipv4: Option<UdpSocket>,
-    ipv6: Option<UdpSocket>,
+    sockets: UdpSockets,
     remote_dns: Option<Arc<RemoteDns>>,
     session: Arc<Session>,
 }
@@ -898,13 +898,8 @@ impl Association {
         if self.session.routes.peer(address.ip()).is_none() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
-        let socket = if address.is_ipv4() {
-            &self.ipv4
-        } else {
-            &self.ipv6
-        };
-        socket
-            .as_ref()
+        self.sockets
+            .socket(address.ip())
             .ok_or(io::ErrorKind::AddrNotAvailable)?
             .send_to(payload, address)
             .await?;
@@ -912,19 +907,6 @@ impl Association {
     }
 
     pub async fn receive(&self) -> io::Result<(SocketAddr, Vec<u8>)> {
-        tokio::select! {
-            result = receive(&self.ipv4) => result,
-            result = receive(&self.ipv6) => result,
-        }
+        self.sockets.receive().await
     }
-}
-
-async fn receive(socket: &Option<UdpSocket>) -> io::Result<(SocketAddr, Vec<u8>)> {
-    let Some(socket) = socket else {
-        return future::pending().await;
-    };
-    let mut buffer = vec![0; MAX_PACKET];
-    let (size, source) = socket.recv_from(&mut buffer).await?;
-    buffer.truncate(size);
-    Ok((source, buffer))
 }
