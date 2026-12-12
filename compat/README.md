@@ -168,7 +168,7 @@ MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate ta
 
 运行 `python3 compat/run.py --kcptun-only --candidate target/debug/oxidepath` 可复验 260 项 KcpTun 行为。双向用例分别让候选端连接固定版、让固定版连接候选端。覆盖 `aes`、`aes-128`、`aes-192`、`aes-128-gcm`、`cast5`、`blowfish`、`twofish`、`3des`、`tea`、`xtea`、`salsa20`、`xor`、`none`、`null` 和未知名称。回环中继记录源端口变化，在 Linux 上读取双向 IPv4 TOS。配置校验和实际建连分别验证，例如超大 `framesize` 通过配置检查后仍无法传输。
 
-运行 `python3 compat/run.py --restls-only --candidate target/debug/oxidepath` 可复验 336 项 ResTLS 行为。固定版先跑两轮，候选版分别与固定版的客户端和服务端互通。Shadowsocks 基础用例使用默认脚本，另测短分片、零长度项和多次回应。其余协议的基础用例以及传输和拨号链组合使用 `250?100,350~100,600~100,300~200,300~100`，保留默认长度分布并去掉前两项的回应请求。
+运行 `python3 compat/run.py --restls-only --candidate target/debug/oxidepath` 可复验 342 项 ResTLS 行为。固定版先跑两轮，候选版分别与固定版的客户端和服务端互通。Shadowsocks 基础用例使用默认脚本，另测短分片、零长度项和多次回应。回环中继记录 TLS 1.2 和 1.3 的客户端记录长度，在对端请求零次、一次和两次回应时，检查中断的长地址是否先于填充记录发出。其余协议的基础用例以及传输和拨号链组合使用 `250?100,350~100,600~100,300~200,300~100`，保留默认长度分布并去掉前两项的回应请求。
 
 加上 `--restls-default-script` 可用默认回应请求复测这些组合。固定版在 Trojan、VMess 和 VLESS 的 WebSocket 或 gRPC 组合中出现过回显超时，两轮结果不完全一致。去掉回应请求后，VMess WebSocket 仍有零星波动。该选项只用于排查，未另外冻结一套结果。
 

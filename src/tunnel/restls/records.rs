@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, ops::Range, sync::Arc};
 
 use futures_util::StreamExt;
 use rand::RngCore;
@@ -161,6 +161,28 @@ impl Direction {
         self.advance();
         (frame, n, response.is_some_and(|count| count > 0))
     }
+
+    // One scripted command can stop a write halfway through the buffer.
+    // A forced reply uses queued data if available, otherwise a padding record.
+    async fn send<T: AsyncWrite + Unpin>(
+        &mut self,
+        socket: &mut T,
+        buffer: &[u8],
+        pending: &mut Range<usize>,
+        mut forced: bool,
+    ) -> io::Result<bool> {
+        while forced || pending.start < pending.end {
+            let (record, n, wait) = self.seal(&buffer[pending.clone()]);
+            socket.write_all(&record).await?;
+            socket.flush().await?;
+            pending.start += n;
+            if wait && !forced {
+                return Ok(true);
+            }
+            forced = false;
+        }
+        Ok(false)
+    }
 }
 
 pub(super) enum Peer {
@@ -231,12 +253,22 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                         continue;
                     }
                 };
-                waiting = false;
-                for _ in 0..replies {
-                    let (frame, _, _) = write.seal(&[]);
-                    socket.get_mut().write_all(&frame).await?;
+                if write.server {
+                    // The server answers commands independently of application writes.
+                    waiting = false;
+                    for _ in 0..replies {
+                        let (frame, _, _) = write.seal(&[]);
+                        socket.get_mut().write_all(&frame).await?;
+                    }
+                    if replies > 0 { socket.get_mut().flush().await?; }
+                } else {
+                    // The client resumes its interrupted write before processing
+                    // the peer's command, including when both sides requested replies.
+                    waiting = write.send(socket.get_mut(), &buffer, &mut pending, false).await?;
+                    for _ in 0..replies {
+                        waiting = write.send(socket.get_mut(), &buffer, &mut pending, true).await?;
+                    }
                 }
-                if replies > 0 { socket.get_mut().flush().await?; }
                 pipe.write_all(data).await?;
             }
             result = async { next(origin.as_mut().unwrap()).await }, if origin.is_some() => {
@@ -262,12 +294,10 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 pending = 0..n;
             }
         }
-        while !waiting && !pending.is_empty() {
-            let (frame, n, wait) = write.seal(&buffer[pending.clone()]);
-            socket.get_mut().write_all(&frame).await?;
-            socket.get_mut().flush().await?;
-            pending.start += n;
-            waiting = wait;
+        if !waiting && !pending.is_empty() {
+            waiting = write
+                .send(socket.get_mut(), &buffer, &mut pending, false)
+                .await?;
         }
     }
 }
@@ -315,6 +345,35 @@ mod tests {
             assert!(!wait);
             assert_eq!(receiver.open(&mut next).unwrap(), (&b"more"[..], 0));
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_write_resumes_before_padding() -> io::Result<()> {
+        let config = Config::new("test", "3<1,2<1,1<1,40,60", 15)?;
+        for gcm in [false, true] {
+            let hs = handshake(gcm);
+            let mut sender = Direction::new(&config, &hs, false);
+            let mut receiver = Direction::new(&config, &hs, false);
+            let mut records = Vec::new();
+            let data = b"abcdefgh";
+            let mut pending = 0..data.len();
+            assert!(sender.send(&mut records, data, &mut pending, false).await?);
+            assert_eq!(pending, 3..8);
+            assert!(sender.send(&mut records, data, &mut pending, false).await?);
+            assert_eq!(pending, 5..8);
+            // A forced response can carry more of the blocked write. The
+            // response itself must not block on its own command.
+            assert!(!sender.send(&mut records, data, &mut pending, true).await?);
+            assert_eq!(pending, 8..8);
+            assert!(!sender.send(&mut records, data, &mut pending, true).await?);
+            let mut frames = wire(records.as_slice());
+            for part in [b"abc".as_slice(), b"de", b"f", b"gh", b""] {
+                let mut frame = next(&mut frames).await?;
+                assert_eq!(receiver.open(&mut frame)?.0, part);
+            }
+            assert!(frames.next().await.is_none());
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,8 +1,12 @@
 """ResTLS 的配置、双向回环互通和原始流回退。"""
+from contextlib import contextmanager
 import json
-import ssl
 from pathlib import Path
+import select
+import socket
+import ssl
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
 from anytls_shadowtls_cases import OUTER_PASSWORD, SERVER_NAME, handshake_origin
 from controller_cases import LOOPBACK
@@ -160,6 +164,84 @@ def datagrams(proxy, socks_address):
             return False
 
 
+@contextmanager
+def client_record_sizes(upstream):
+    """透明转发一条连接，按 TLS 记录头统计客户端的应用记录长度。"""
+    stop = Event()
+    sizes = []
+    with socket.create_server((LOOPBACK, 0)) as listener:
+        def forward():
+            while not stop.is_set():
+                if select.select([listener], [], [], 0.1)[0]:
+                    break
+            else:
+                return
+            client, _ = listener.accept()
+            with client, socket.create_connection((LOOPBACK, upstream), timeout=3) as server:
+                buffer = bytearray()
+                try:
+                    while not stop.is_set():
+                        for source in select.select([client, server], [], [], 0.1)[0]:
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            if source == client:
+                                buffer.extend(data)
+                                while len(buffer) >= 5:
+                                    size = int.from_bytes(buffer[3:5], "big")
+                                    if len(buffer) < size + 5:
+                                        break
+                                    if buffer[0] == 23:
+                                        sizes.append(size)
+                                    del buffer[:size + 5]
+                                server.sendall(data)
+                            else:
+                                client.sendall(data)
+                except (ConnectionError, TimeoutError):
+                    pass
+
+        worker = Thread(target=forward, daemon=True)
+        worker.start()
+        try:
+            yield listener.getsockname()[1], sizes
+        finally:
+            stop.set()
+            worker.join()
+
+
+def response_order(binary, reference, running_service, ready, origin, cover, trust, label):
+    # 首条记录只发送 32 字节。长域名使剩余应用数据超过 150 字节，
+    # 单独的随机回应即使算上 TLS 1.2 显式 nonce 也不会达到这一长度。
+    host = ".".join(["x" * 55] * 3 + ["test"])
+    results = {}
+    for replies in (0, 1, 2):
+        port, proxy, mixed = available_ports(3, udp=True)
+        outer = SERVER | {"dest": f"{LOOPBACK}:{cover}", "restls-script": f"181<{replies},1200"}
+        entry = listener("ss", port) | SS | {"res-tls": outer}
+        server = {
+            "mixed-port": mixed, "listeners": [entry], "hosts": {host: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+        }
+        with running_service(reference, json.dumps(server), mixed), client_record_sizes(port) as (gateway, sizes):
+            wait_for_stream(mixed, ready)
+            options = OPTIONS | {"restls-script": "32<1", "version-hint": label}
+            node = {
+                "name": "Relay", "type": "ss", "server": LOOPBACK, "port": gateway,
+            } | SS | client_options("ss", options)
+            config = {
+                "mixed-port": proxy, "proxies": [node],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+            }
+            with running_service(binary, json.dumps(config), proxy, environment=trust):
+                wait_for_stream(proxy, ready)
+                echoed = stream_probe(proxy, host, origin, b"reply-order", timeout=3)
+                overhead = 12 if label == "tls13" else 20
+                first = sizes.index(32 + overhead)
+                results[f"restls-{label}-pending-{replies}"] = {
+                    "echo": echoed, "data-first": sizes[first + 1] > 150,
+                }
+    return results
+
+
 def exercise_restls(binary, reference, running_service, check_config, socks_address, *, default_script=False):
     results = config_cases(binary, check_config)
     with (
@@ -174,6 +256,7 @@ def exercise_restls(binary, reference, running_service, check_config, socks_addr
         results.update(handshake_cases(binary, reference, running_service, ready, origin, cert, key, trust))
         for label, version in (("tls13", ssl.TLSVersion.TLSv1_3), ("tls12", ssl.TLSVersion.TLSv1_2)):
             with handshake_origin(cert, key, version) as cover:
+                results.update(response_order(binary, reference, running_service, ready, origin, cover, trust, label))
                 for name, proto, fields, opts, outgoing, incoming, env, udp in cases(
                     label, trust, default_script=default_script,
                 ):
