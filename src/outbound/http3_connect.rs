@@ -349,7 +349,7 @@ fn encode_string(output: &mut Vec<u8>, prefix: u8, flags: u8, value: &[u8]) {
     output.extend_from_slice(value);
 }
 
-fn encode_varint(output: &mut Vec<u8>, value: u64) {
+pub(super) fn encode_varint(output: &mut Vec<u8>, value: u64) {
     match value {
         0..=0x3f => output.push(value as u8),
         0x40..=0x3fff => output.extend_from_slice(&(value as u16 | 0x4000).to_be_bytes()),

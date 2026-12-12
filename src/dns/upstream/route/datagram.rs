@@ -8,10 +8,11 @@ use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, GostRelayAssociation, LocalKind, MieruAssociation,
-        MuxAssociation, ShadowsocksAssociation, Socks5Association, SsrAssociation,
-        SudokuAssociation, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
-        VlessAssociation, VmessAssociation, WireGuardAssociation, encode_socks_address,
+        AnyTlsAssociation, Entry, GostRelayAssociation, LocalKind, MasqueAssociation,
+        MieruAssociation, MuxAssociation, ShadowsocksAssociation, Socks5Association,
+        SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
+        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
+        encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -45,6 +46,7 @@ enum Transport {
     Sudoku(Box<SudokuAssociation>),
     Ssr(Box<SsrAssociation>),
     GostRelay(Box<GostRelayAssociation>),
+    Masque(Box<MasqueAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Tuic(Box<TuicAssociation>),
     Vless(Box<VlessAssociation>),
@@ -150,6 +152,9 @@ impl Datagram {
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
+            Entry::Masque(proxy) => Transport::Masque(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
             Entry::Ssr(proxy) => Transport::Ssr(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
@@ -159,11 +164,7 @@ impl Datagram {
             Entry::TrustTunnel(proxy) => Transport::TrustTunnel(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
-            Entry::Http(_)
-            | Entry::Masque(_)
-            | Entry::Ssh(_)
-            | Entry::Rematch(_)
-            | Entry::Local(_) => {
+            Entry::Http(_) | Entry::Ssh(_) | Entry::Rematch(_) | Entry::Local(_) => {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         };
@@ -185,6 +186,7 @@ impl Datagram {
             Transport::Mieru(proxy) => proxy.send(address, packet).await,
             Transport::Ssr(proxy) => proxy.send(address, packet).await,
             Transport::GostRelay(proxy) => proxy.send(address, packet).await,
+            Transport::Masque(proxy) => proxy.send(address, packet).await,
             Transport::Sudoku(proxy) => proxy.send(address, packet).await,
             Transport::TrustTunnel(proxy) => proxy.send(address, packet).await,
             Transport::Tuic(proxy) => proxy.send(address, packet).await,
@@ -214,6 +216,7 @@ impl Datagram {
                 Transport::Mieru(proxy) => proxy.receive().await?,
                 Transport::Ssr(proxy) => proxy.receive().await?,
                 Transport::GostRelay(proxy) => proxy.receive().await?,
+                Transport::Masque(proxy) => proxy.receive().await?,
                 Transport::Sudoku(proxy) => proxy.receive().await?,
                 Transport::TrustTunnel(proxy) => proxy.receive().await?,
                 Transport::Tuic(proxy) => proxy.receive().await?,

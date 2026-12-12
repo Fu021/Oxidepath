@@ -18,9 +18,9 @@ use tokio_smoltcp::{
 };
 use tokio_util::sync::PollSender;
 
-use super::QUEUE_SIZE;
+const QUEUE_SIZE: usize = 128;
 
-pub(super) fn stack(
+pub(crate) fn stack(
     local: IpNet,
     mtu: usize,
 ) -> (Net, mpsc::Sender<Packet>, mpsc::Receiver<Packet>) {
@@ -37,7 +37,7 @@ pub(super) fn stack(
     };
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = rand::random();
-    // A raw-IP interface can pass every destination to WireGuard directly.
+    // A raw-IP interface can pass every destination to its tunnel directly.
     let config = NetConfig::new(
         config,
         IpCidr::new(address, local.prefix_len()),

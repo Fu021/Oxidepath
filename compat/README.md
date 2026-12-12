@@ -6,7 +6,7 @@
 
 行为基准为 mihomo `v1.19.34`，提交 `0455d0d28c4526937380505153e65a843d8612e8`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
-使用 Python 3.11 或更高版本及 OpenSSL。ShadowsocksR 回环夹具另需 Python 的 `cryptography`（Ubuntu 软件包 `python3-cryptography`）。运行 `cargo +1.89.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard、AmneziaWG 对端和 VMess Mux 客户端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径；`trusttunnel_fixture` 需与 `doh_h2_fixture` 位于同一目录。SSH 用例需要 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`，以当前用户在回环端口启动无特权 sshd。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
+使用 Python 3.11 或更高版本及 OpenSSL。ShadowsocksR 回环夹具另需 Python 的 `cryptography`（Ubuntu 软件包 `python3-cryptography`）。运行 `cargo +1.89.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard、AmneziaWG 对端和 VMess Mux 客户端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径；`trusttunnel_fixture` 和 `masque_ip_fixture` 需与 `doh_h2_fixture` 位于同一目录。SSH 用例需要 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`，以当前用户在回环端口启动无特权 sshd。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
 
 固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
@@ -61,7 +61,7 @@
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC、`ss-opts`（Trojan-Go Shadowsocks AEAD 加密层），支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`，TCP/TLS、WebSocket 和 gRPC 的 ECH 及其与浏览器指纹组合，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality 的更多指纹边界、复用扩展和更多证书校验用例 |
-| MASQUE 出站 | `network: h3-l4proxy`，覆盖 HTTP/3 CONNECT、客户端证书、公钥校验与跳过、目标域名解析、IPv4/IPv6 TCP、QUIC 连接复用、控制器字段及配置校验。 | HTTP/2 和 HTTP/3 CONNECT-IP、远端 DNS、拨号链和拥塞控制差分 |
+| MASQUE 出站 | `network: h3-l4proxy`，覆盖 HTTP/3 CONNECT、客户端证书、公钥校验与跳过、目标域名解析、IPv4/IPv6 TCP、QUIC 连接复用、控制器字段及配置校验。`network: h2` 的 CONNECT-IP 胶囊覆盖 IPv4、IPv6、TCP 半关闭、空 UDP、本地源地址和多次转发共用同一隧道。 | HTTP/3 CONNECT-IP、远端 DNS、拨号链、断线重连和拥塞控制差分 |
 | GOST Relay 出站 | `type: gost-relay`、明文/TLS 与 smux v1 组合、域名 TCP 目标、IPv6 与空 UDP 数据报、`forward` 省略目标、认证拒绝、控制器字段及配置校验。用例检查请求 TLV 顺序、命令和网络类型。 | 失败后的通用拨号重试、其他 TLS 证书和指纹组合、更多 UDP 关联边界与拨号链差分 |
 | ShadowsocksR 出站 | `type: ssr` 的十种流加密、`none` 与 `dummy`，六种认证选项，HTTP GET/POST、随机头及 TLS 票据混淆。回环差分覆盖 IPv4/IPv6、TCP 域名、服务端先发、半关闭、原生 UDP、错误认证和配置校验，并观测 HTTP 头、TLS 扩展和认证元数据。验证明文和 Base64 订阅的 `ssr://` 链接、重名、协议参数及 TCP/UDP 转发。通过 SOCKS5 拨号链验证 TCP 和原生 UDP 转发。 | 更多拨号链组合、更多认证和混淆边界、失败握手的时序 |
 | Shadowsocks 出站 | `type: ss`，覆盖 Linux 节点级 TCP Fast Open、MPTCP、网卡和路由标记，以及原生 UDP、UoT 和拨号链的选项继承。支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS）、`v2ray-plugin`（WebSocket/WSS、HTTP Upgrade/Fast Open、ECH、TLS 校验及 Mux）与 ShadowTLS v1–v3 插件（含浏览器指纹）。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件、gost-plugin 及其他插件 |
@@ -145,7 +145,7 @@ HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证�
 
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
-MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate target/debug/oxidepath` 复验，依赖 `trusttunnel_fixture` 的 HTTP/3 回环服务。
+MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate target/debug/oxidepath` 复验，依赖 `trusttunnel_fixture` 的 HTTP/3 回环服务。HTTP/2 CONNECT-IP 使用 `python3 compat/run.py --masque-ip-only --candidate target/debug/oxidepath`，依赖 `masque_ip_fixture`。
 
 GOST Relay 可单独使用 `python3 compat/run.py --gost-relay-only --candidate target/debug/oxidepath` 复验。
 

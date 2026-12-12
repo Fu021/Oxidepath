@@ -1,0 +1,189 @@
+//! Loopback MASQUE CONNECT-IP fixture with an isolated userspace IP stack.
+
+use std::{error::Error, io, net::SocketAddr, sync::Arc};
+
+use futures_util::{TryStreamExt, stream};
+use hyper::{Request, Response};
+use ipnet::IpNet;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinSet,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
+use tokio_util::{bytes::Bytes, io::StreamReader};
+
+#[path = "../src/tunnel/ip_device.rs"]
+mod device;
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Failure> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [certificate, key, address] = args.as_slice() else {
+        return Err("usage: masque_ip_fixture CERTIFICATE KEY CIDR".into());
+    };
+    let local: IpNet = address.parse()?;
+    let chain = CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, PrivateKeyDer::from_pem_file(key)?)?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    println!("{}", listener.local_addr()?.port());
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let outcome: Result<(), Failure> = async {
+                let stream = acceptor.accept(stream).await?;
+                let mut h2 = h2::server::handshake(stream).await?;
+                while let Some(request) = h2.accept().await {
+                    let (request, response) = request?;
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_capsules(request, response, local).await {
+                            eprintln!("MASQUE CONNECT-IP fixture stream: {error}");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = outcome {
+                eprintln!("MASQUE CONNECT-IP fixture connection: {error}");
+            }
+        });
+    }
+}
+
+async fn serve_capsules(
+    request: Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    local: IpNet,
+) -> Result<(), Failure> {
+    let headers: serde_json::Map<_, _> = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                serde_json::json!(value.to_str().unwrap_or_default()),
+            )
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({
+            "method": request.method().as_str(),
+            "authority": request.uri().authority().map(|authority| authority.as_str()),
+            "headers": headers,
+        })
+    );
+    let (net, incoming, mut outgoing) = device::stack(local, 1280);
+    let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
+    let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
+    let mut services = JoinSet::new();
+    services.spawn(async move {
+        let mut buffer = [0; 2048];
+        loop {
+            let (size, source) = udp.recv_from(&mut buffer).await?;
+            println!(
+                "{}",
+                serde_json::json!({"udp-source": source.ip(), "payload-size": size})
+            );
+            let mut reply = b"echo".to_vec();
+            reply.extend_from_slice(&buffer[..size]);
+            udp.send_to(&reply, source).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    services.spawn(async move {
+        let mut streams = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = streams.join_next() => {}
+                result = tcp.accept() => {
+                    let (mut socket, peer) = result?;
+                    println!("{}", serde_json::json!({"tcp-source": peer.ip()}));
+                    streams.spawn(async move {
+                        socket.write_all(b"connect-ip").await?;
+                        let (mut read, mut write) = tokio::io::split(socket);
+                        tokio::io::copy(&mut read, &mut write).await?;
+                        write.shutdown().await
+                    });
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    let mut send = respond.send_response(Response::builder().status(200).body(())?, false)?;
+    send.send_data(Bytes::from_static(&[0x3f, 2, 0x00, 0x01]), false)?;
+    let body = request.into_body();
+    let data = stream::try_unfold(body, |mut body| async move {
+        match body.data().await {
+            Some(chunk) => {
+                let chunk = chunk?;
+                body.flow_control().release_capacity(chunk.len())?;
+                Ok::<_, h2::Error>(Some((chunk, body)))
+            }
+            None => Ok(None),
+        }
+    })
+    .map_err(io::Error::other);
+    let mut read = StreamReader::new(Box::pin(data));
+    let receive = async move {
+        while let Ok(kind) = varint(&mut read).await {
+            let length = varint(&mut read).await?;
+            if length > 65_535 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut packet = vec![0; length];
+            read.read_exact(&mut packet).await?;
+            if kind == 0 && incoming.send(packet).await.is_err() {
+                return Ok::<(), io::Error>(());
+            }
+        }
+        Ok(())
+    };
+    let transmit = async move {
+        while let Some(packet) = outgoing.recv().await {
+            let mut capsule = vec![0];
+            let size = packet.len() as u16;
+            if size < 64 {
+                capsule.push(size as u8);
+            } else {
+                capsule.extend_from_slice(&(size | 0x4000).to_be_bytes());
+            }
+            capsule.extend_from_slice(&packet);
+            send.send_data(Bytes::from(capsule), false)?;
+        }
+        send.send_data(Bytes::new(), true)
+    };
+    tokio::select! {
+        result = receive => result?,
+        result = transmit => result?,
+        result = services.join_next() => if let Some(result) = result { result??; },
+    }
+    Ok(())
+}
+
+async fn varint(read: &mut (impl AsyncRead + Unpin)) -> io::Result<usize> {
+    let first = read.read_u8().await?;
+    let mut value = usize::from(first & 0x3f);
+    for _ in 1..(1 << (first >> 6)) {
+        value = (value << 8) | usize::from(read.read_u8().await?);
+    }
+    Ok(value)
+}

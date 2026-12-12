@@ -1,14 +1,11 @@
 mod amnezia;
-mod device;
 mod dns;
 
 use std::{
     collections::VecDeque,
     future, io,
     net::{IpAddr, SocketAddr},
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -20,17 +17,16 @@ use boringtun::{
 use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
-use tokio_smoltcp::{Net, TcpStream, UdpSocket};
+use tokio_smoltcp::{Net, UdpSocket};
 
 use crate::{
     config::{Config, LogLevel},
     dns::Resolver,
-    tunnel::{Target, check_dialer_cycle, statistics::make_id},
+    tunnel::{Target, check_dialer_cycle, ip_device, ip_stream::TunnelStream, statistics::make_id},
 };
 
 use super::{Dialing, HealthHistory, datagram::DatagramTransport, group::invalid};
@@ -242,7 +238,7 @@ impl WireGuard {
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(Stream, IpAddr)> {
+    ) -> io::Result<(TunnelStream, IpAddr)> {
         let session = self.session(config, resolver).await?;
         let addresses = resolve(
             self.remote_dns.as_deref(),
@@ -263,13 +259,7 @@ impl WireGuard {
             match stack.net.tcp_connect(address).await {
                 Ok(stream) => {
                     let endpoint = *session.peers[index].endpoint.borrow();
-                    return Ok((
-                        Stream {
-                            stream,
-                            _session: session,
-                        },
-                        endpoint.ip(),
-                    ));
+                    return Ok((TunnelStream::new(stream, session), endpoint.ip()));
                 }
                 Err(error) => last_error = error,
             }
@@ -469,7 +459,7 @@ impl WireGuard {
         let mut incoming = Families::default();
         let mut outgoing = Families::default();
         for local in &self.local_addresses {
-            let (net, input, output) = device::stack(*local, mtu);
+            let (net, input, output) = ip_device::stack(*local, mtu);
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
                 net,
@@ -861,39 +851,6 @@ fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
             TunnResult::Done | TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..),
         ) => true,
         _ => false,
-    }
-}
-
-pub(crate) struct Stream {
-    stream: TcpStream,
-    _session: Arc<Session>,
-}
-
-impl AsyncRead for Stream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Stream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

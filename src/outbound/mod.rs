@@ -77,6 +77,7 @@ pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
 use http::{Http, HttpOptions};
 use hysteria::{Hysteria, HysteriaOptions};
 use hysteria2::{Hysteria2, Hysteria2Options};
+pub(crate) use masque::Association as MasqueAssociation;
 use masque::{Masque, MasqueOptions};
 pub(crate) use mieru::Association as MieruAssociation;
 use mieru::{Mieru, MieruOptions};
@@ -276,7 +277,8 @@ impl Entry {
             Self::Local(_) => true,
             Self::AnyTls(proxy) => proxy.udp,
             Self::Socks5(proxy) => proxy.udp,
-            Self::Http(_) | Self::Masque(_) => false,
+            Self::Http(_) => false,
+            Self::Masque(proxy) => proxy.udp,
             Self::Hysteria(_) | Self::Hysteria2(_) | Self::Tuic(_) => true,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,

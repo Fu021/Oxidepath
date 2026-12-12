@@ -1,4 +1,7 @@
-//! MASQUE's HTTP/3 L4 mode. It sends a plain CONNECT to an IP socket address.
+//! MASQUE HTTP/3 L4 proxying and HTTP/2 CONNECT-IP.
+mod ip;
+
+pub(crate) use ip::Association;
 
 use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
@@ -15,7 +18,7 @@ use tokio_rustls::rustls::{
     },
     pki_types::{CertificateDer, PrivateKeyDer, PrivateSec1KeyDer, ServerName, UnixTime},
     server::ParsedCertificate,
-    version::TLS13,
+    version::{TLS12, TLS13},
 };
 
 use crate::{
@@ -30,6 +33,7 @@ use super::{
 };
 
 const L4_SNI: &str = "consumer-masque-proxy.cloudflareclient.com";
+const CONNECT_IP_SNI: &str = "consumer-masque.cloudflareclient.com";
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -41,6 +45,11 @@ pub(crate) struct MasqueOptions {
     public_key: String,
     sni: String,
     network: String,
+    ip: String,
+    ipv6: String,
+    uri: String,
+    mtu: i64,
+    udp: bool,
     skip_cert_verify: bool,
     handshake_timeout: i64,
     ip_stack: StackOptions,
@@ -56,7 +65,17 @@ pub(crate) struct Masque {
     pub server: Target,
     pub dialer_proxy: String,
     pub dialing: Dialing,
+    pub udp: bool,
     server_name: String,
+    transport: Transport,
+}
+
+enum Transport {
+    L4(L4),
+    H2(Box<ip::Client>),
+}
+
+struct L4 {
     quic_config: quinn::ClientConfig,
     session: Mutex<Option<Arc<Session>>>,
 }
@@ -77,18 +96,21 @@ impl Drop for Session {
 }
 
 impl Masque {
-    pub fn new(options: MasqueOptions) -> io::Result<Self> {
+    pub fn new(mut options: MasqueOptions) -> io::Result<Self> {
         if options.handshake_timeout < 0 {
             return Err(invalid("masque handshake timeout must be non-negative"));
         }
         if !options.ip_stack.valid_mode() || !options.ip_stack.valid_congestion() {
             return Err(invalid("invalid MASQUE IP stack configuration"));
         }
-        if options.network != "h3-l4proxy" {
-            return Err(invalid("unsupported MASQUE CONNECT-IP network"));
-        }
+        let h2 = match options.network.as_str() {
+            "h2" => true,
+            "h3-l4proxy" => false,
+            _ => return Err(invalid("unsupported MASQUE CONNECT-IP network")),
+        };
         let port = options
             .port
+            .take()
             .and_then(Scalar::integer)
             .and_then(|port| u16::try_from(port).ok())
             .ok_or_else(|| invalid("invalid or missing port"))?;
@@ -96,15 +118,26 @@ impl Masque {
             &options.private_key,
             &options.public_key,
             options.skip_cert_verify,
+            h2,
         )?;
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .initial_mtu(1242)
-            .keep_alive_interval(Some(Duration::from_secs(30)));
-        let mut quic_config =
-            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
-        quic_config.transport_config(Arc::new(transport));
+        let transport = if h2 {
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            Transport::H2(Box::new(ip::Client::new(&options, tls)?))
+        } else {
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let mut transport = quinn::TransportConfig::default();
+            transport
+                .initial_mtu(1242)
+                .keep_alive_interval(Some(Duration::from_secs(30)));
+            let mut quic_config = quinn::ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from(tls).map_err(invalid)?,
+            ));
+            quic_config.transport_config(Arc::new(transport));
+            Transport::L4(L4 {
+                quic_config,
+                session: Mutex::default(),
+            })
+        };
 
         Ok(Self {
             name: options.name,
@@ -116,22 +149,27 @@ impl Masque {
             },
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing,
+            udp: options.udp && h2,
             server_name: if options.sni.is_empty() {
-                L4_SNI.into()
+                if h2 {
+                    CONNECT_IP_SNI.into()
+                } else {
+                    L4_SNI.into()
+                }
             } else {
                 options.sni
             },
-            quic_config,
-            session: Mutex::default(),
+            transport,
         })
     }
 
-    async fn dial(
+    async fn dial_l4(
         &self,
+        l4: &L4,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
-        let mut shared = self.session.lock().await;
+        let mut shared = l4.session.lock().await;
         if let Some(session) = &*shared
             && session.connection.close_reason().is_none()
         {
@@ -164,7 +202,7 @@ impl Masque {
                     Endpoint::new(endpoint_config, None, socket, runtime)?
                 };
                 let (endpoint, connection) =
-                    quic::connect_endpoint(endpoint, &self.quic_config, address, &self.server_name)
+                    quic::connect_endpoint(endpoint, &l4.quic_config, address, &self.server_name)
                         .await?;
                 let (control, driver) = h3::start(&connection).await?;
                 Ok::<_, io::Error>(Arc::new(Session {
@@ -192,15 +230,29 @@ impl Masque {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        timeout(
-            Duration::from_secs(10),
-            self.connect_request(target, config, resolver),
-        )
-        .await?
+        let connect = async {
+            match &self.transport {
+                Transport::L4(l4) => self.connect_l4(l4, target, config, resolver).await,
+                Transport::H2(ip) => ip.connect(self, target, config, resolver).await,
+            }
+        };
+        timeout(Duration::from_secs(10), connect).await?
     }
 
-    async fn connect_request(
+    pub async fn associate(
         &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Association> {
+        match &self.transport {
+            Transport::H2(ip) => ip.associate(self, config, resolver).await,
+            Transport::L4(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    async fn connect_l4(
+        &self,
+        l4: &L4,
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
@@ -209,7 +261,7 @@ impl Masque {
             .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
             .await?;
         self.dialing.order_addresses(&mut targets);
-        let session = self.dial(config, resolver).await?;
+        let session = self.dial_l4(l4, config, resolver).await?;
         let remote = session.remote;
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for target in targets {
@@ -240,7 +292,7 @@ impl Masque {
     }
 }
 
-fn tls_config(private: &str, public: &str, insecure: bool) -> io::Result<ClientConfig> {
+fn tls_config(private: &str, public: &str, insecure: bool, h2: bool) -> io::Result<ClientConfig> {
     let private = PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(
         STANDARD.decode(private).map_err(invalid)?,
     ));
@@ -271,8 +323,13 @@ fn tls_config(private: &str, public: &str, insecure: bool) -> io::Result<ClientC
         public: (!insecure).then_some(public),
         signatures: provider.signature_verification_algorithms,
     });
+    let versions = if h2 {
+        &[&TLS13, &TLS12][..]
+    } else {
+        &[&TLS13][..]
+    };
     ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])
+        .with_protocol_versions(versions)
         .map_err(invalid)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)

@@ -531,7 +531,7 @@ GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP �
 
 上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
 
-## 配置 MASQUE HTTP/3 L4 出站
+## 配置 MASQUE 出站
 
 ```yaml
 proxies:
@@ -550,6 +550,8 @@ rules:
 `private-key` 使用 Base64 编码的 SEC1 DER 椭圆曲线私钥，用于生成客户端证书。`public-key` 使用服务器椭圆曲线公钥的 Base64 SPKI DER。默认以公钥校验服务器，可用 `skip-cert-verify: true` 关闭公钥校验。SNI 默认为 `consumer-masque-proxy.cloudflareclient.com`，也可用 `sni` 指定。
 
 `h3-l4proxy` 在共用的 QUIC 连接上对解析后的 IPv4 或 IPv6 目标发起 HTTP/3 CONNECT。该模式只承载 TCP，UDP 继续匹配后续规则。
+
+需要双栈 IP 隧道或 UDP 转发时，设为 `network: h2`，用 `ip` 和 `ipv6` 指定本地地址，可附带 CIDR 前缀。至少提供一个地址。省略前缀时分别按 `/32` 和 `/128` 处理。设置 `udp: true` 启用 UDP。`uri` 默认使用 `https://cloudflareaccess.com`，连接时提取其中的主机名与端口。该模式的默认 SNI 为 `consumer-masque.cloudflareclient.com`，`mtu` 默认 1280。仅 IPv4 时最小为 68，配置 IPv6 时最小为 1280。
 
 ## 配置 Snell 入站
 
