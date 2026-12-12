@@ -129,6 +129,7 @@ from ssh_cases import exercise_ssh
 from mieru_cases import exercise_mieru
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
+from restls_cases import exercise_restls
 from tlsmirror_cases import exercise_tlsmirror
 from tlsmirror_extra_cases import exercise_tlsmirror_extra
 from mkcp_cases import exercise_mkcp
@@ -1188,6 +1189,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_restls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
@@ -1383,6 +1385,8 @@ def main():
                           help="Run only the VMess TLSMirror configuration and interoperability cases.")
     protocol.add_argument("--shadowtls-inbound-only", dest="subset", action="store_const", const="shadowtls-inbound",
                           help="Run only the named listener ShadowTLS cases.")
+    protocol.add_argument("--restls-only", dest="subset", action="store_const", const="restls",
+                          help="Run only ResTLS interoperability, validation and fallback cases.")
     protocol.add_argument("--jls-only", dest="subset", action="store_const", const="jls",
                           help="Run only the TCP JLS interoperability and fallback cases.")
     protocol.add_argument("--shadowquic-only", dest="subset", action="store_const", const="shadowquic",
@@ -1391,7 +1395,11 @@ def main():
                           help="Run only the ShadowQUIC extension cases.")
     protocol.add_argument("--shadowquic-resumption-only", dest="subset", action="store_const", const="shadowquic-resumption",
                           help="Run only the ShadowQUIC 0-RTT and idle timeout cases.")
+    parser.add_argument("--restls-default-script", action="store_true",
+                        help="With --restls-only, also use default response commands in transport and dialer tests.")
     args = parser.parse_args()
+    if args.restls_default_script and args.subset != "restls":
+        parser.error("--restls-default-script requires --restls-only")
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
@@ -1418,6 +1426,11 @@ def main():
                     )
                 if args.subset == "shadowtls-inbound":
                     return exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "restls":
+                    return exercise_restls(
+                        binary, reference, running_service, check_config, socks_address,
+                        default_script=args.restls_default_script,
+                    )
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "ssr":

@@ -48,7 +48,7 @@ use super::{jls, reality, shadowtls, tls_fingerprint};
 pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
 pub(crate) type Stream<Io = TcpStream> =
     Either<Io, Box<Either<SecuredStream<Io>, TcpStreamWrapper<Io>>>>;
-type TcpStreamWrapper<Io> = Either<shadowtls::Stream<Io>, Box<crate::tunnel::jls::Stream<Io>>>;
+type TcpStreamWrapper<Io> = Either<shadowtls::Stream<Io>, crate::tunnel::WrappedStream<Io>>;
 
 pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
@@ -158,7 +158,14 @@ pub(crate) struct Client {
     server_name: ServerName<'static>,
 }
 
+pub(super) struct SecurityOptions<'a> {
+    pub shadow: &'a shadowtls::ConfigOptions,
+    pub jls: Option<&'a jls::Credentials>,
+    pub restls: &'a super::restls::Settings,
+}
+
 pub(super) enum TcpSecurity {
+    ResTls(crate::tunnel::restls::Client),
     ShadowTls(Box<shadowtls::Client>),
     Jls {
         client: jls::Client,
@@ -168,16 +175,26 @@ pub(super) enum TcpSecurity {
 
 impl TcpSecurity {
     pub(super) fn new(
-        shadow: &shadowtls::ConfigOptions,
-        credentials: Option<&jls::Credentials>,
+        security: SecurityOptions<'_>,
         server: &str,
         directory: &Path,
         options: Options<'_>,
         fingerprint: &str,
         enabled: bool,
     ) -> io::Result<Option<Self>> {
-        let shadow = shadow.client(server, directory, options, fingerprint, enabled)?;
-        let jls = jls::client(credentials, server, options.alpn, enabled)?;
+        let shadow = security
+            .shadow
+            .client(server, directory, options, fingerprint, enabled)?;
+        let jls = jls::client(security.jls, server, options.alpn, enabled)?;
+        if let Some(client) = security
+            .restls
+            .client(server, fingerprint, options, enabled)?
+        {
+            if shadow.is_some() || jls.is_some() {
+                return Err(invalid("security modes are mutually exclusive"));
+            }
+            return Ok(Some(Self::ResTls(client)));
+        }
         match (shadow, jls) {
             (Some(_), Some(_)) => Err(invalid("security modes are mutually exclusive")),
             (Some(client), None) => Ok(Some(Self::ShadowTls(Box::new(client)))),
@@ -234,7 +251,7 @@ impl TransportClient {
         }
     }
 
-    pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn connect<Io: crate::tunnel::ProxyIo + 'static>(
         &self,
         stream: Io,
         config: &Config,
@@ -243,7 +260,12 @@ impl TransportClient {
         if let Self::Tcp(security) = self {
             let wrapped = match security {
                 TcpSecurity::ShadowTls(client) => Either::Left(client.connect(stream).await?),
-                TcpSecurity::Jls { client, .. } => Either::Right(client.connect(stream).await?),
+                TcpSecurity::Jls { client, .. } => {
+                    Either::Right(Either::Left(client.connect(stream).await?))
+                }
+                TcpSecurity::ResTls(client) => {
+                    Either::Right(Either::Right(client.connect(stream).await?))
+                }
             };
             return Ok(Either::Right(Box::new(Either::Right(wrapped))));
         }

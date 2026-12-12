@@ -40,6 +40,7 @@ pub(crate) struct AnyTlsOptions {
     ech_opts: tls::EchOptions,
     shadow_tls_opts: ShadowTlsOptions,
     jls_opts: Option<super::jls::Credentials>,
+    restls_opts: super::restls::Settings,
     udp: bool,
     client_metadata: String,
     idle_session_check_interval: i64,
@@ -64,6 +65,7 @@ enum Transport {
     Ech(Box<tls::EchClient>),
     ShadowTls(Box<shadowtls::Client>),
     Jls(super::jls::Client),
+    ResTls(crate::tunnel::restls::Client),
 }
 
 pub(crate) struct AnyTls {
@@ -192,15 +194,27 @@ impl Transport {
             private_key: &options.private_key,
             alpn: options.alpn.as_deref(),
         };
+        let restls =
+            options
+                .restls_opts
+                .client(server, &options.client_fingerprint, tls_options, true)?;
         if let Some(client) =
             super::jls::client(options.jls_opts.as_ref(), server, tls_options.alpn, true)?
         {
-            if version != 0 {
+            if version != 0 || restls.is_some() {
                 return Err(super::group::invalid(
                     "security modes are mutually exclusive",
                 ));
             }
             return Ok(Self::Jls(client));
+        }
+        if let Some(client) = restls {
+            if version != 0 {
+                return Err(super::group::invalid(
+                    "security modes are mutually exclusive",
+                ));
+            }
+            return Ok(Self::ResTls(client));
         }
         if version != 0 {
             return Ok(Self::ShadowTls(Box::new(shadowtls::Client::new(
@@ -240,7 +254,7 @@ impl Transport {
         }
     }
 
-    async fn connect<Io: ProxyIo>(
+    async fn connect<Io: ProxyIo + 'static>(
         &self,
         socket: Io,
         config: &Config,
@@ -252,7 +266,10 @@ impl Transport {
                 client.connect(socket, config, resolver).await?,
             )),
             Self::Jls(client) => Ok(Either::Right(Either::Right(Either::Right(Either::Right(
-                client.connect(socket).await?,
+                Either::Left(client.connect(socket).await?),
+            ))))),
+            Self::ResTls(client) => Ok(Either::Right(Either::Right(Either::Right(Either::Right(
+                Either::Right(client.connect(socket).await?),
             ))))),
             Self::Fingerprint(client) => {
                 Ok(Either::Right(Either::Right(Either::Right(Either::Left(

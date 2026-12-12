@@ -15,6 +15,7 @@ mod protobuf;
 pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;
+pub(crate) mod restls;
 pub(crate) mod shadowaead;
 pub(crate) mod shadowquic;
 pub(crate) mod shadowtls;
@@ -127,6 +128,7 @@ pub(crate) trait ProxyIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<Io: AsyncRead + AsyncWrite + Unpin + Send> ProxyIo for Io {}
 
+pub(crate) type WrappedStream<Io> = Either<Box<jls::Stream<Io>>, tokio::io::DuplexStream>;
 pub(crate) type BoxedProxyStream = Box<dyn ProxyIo>;
 
 tokio::task_local! {

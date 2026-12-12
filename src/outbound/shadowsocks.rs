@@ -81,6 +81,7 @@ enum Plugin {
     None,
     Obfs(obfs::Mode),
     Jls(super::jls::Client),
+    ResTls(crate::tunnel::restls::Client),
     ShadowTls(Box<shadowtls::Client>),
     V2ray(Box<v2ray_plugin::Client>),
 }
@@ -104,6 +105,10 @@ impl Plugin {
                     options.port,
                 )?))
             }
+            "restls" => Ok(Self::ResTls(super::restls::plugin(
+                raw,
+                &options.client_fingerprint,
+            )?)),
             "jls" => Ok(Self::Jls(super::jls::Client::parse(raw)?)),
             "shadow-tls" => {
                 let parsed: ShadowTlsPluginOptions =
@@ -156,6 +161,11 @@ impl Plugin {
         let wrapped = match self {
             Self::None => return Ok(Either::Left(socket)),
             Self::Obfs(mode) => Either::Left(obfs::Socket::new(socket, mode.clone())),
+            Self::ResTls(client) => {
+                return Ok(Either::Right(Box::new(Either::Right(Box::new(
+                    client.connect(socket).await?,
+                )))));
+            }
             Self::Jls(client) => {
                 return Ok(Either::Right(Box::new(Either::Right(
                     client.connect(socket).await?,
@@ -276,6 +286,7 @@ impl Shadowsocks {
         let stream = match &self.plugin {
             Plugin::None => stream,
             Plugin::Obfs(mode) => Box::new(obfs::Socket::new(stream, mode.clone())),
+            Plugin::ResTls(client) => Box::new(client.connect(stream).await?),
             Plugin::Jls(client) => client.connect(stream).await?,
             Plugin::ShadowTls(client) => Box::new(client.connect(stream).await?),
             Plugin::V2ray(client) => client.connect_chained(stream, config, resolver).await?,

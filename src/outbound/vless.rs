@@ -54,6 +54,7 @@ pub(crate) struct VlessOptions {
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
     jls_opts: Option<super::jls::Credentials>,
+    restls_opts: super::restls::Settings,
     network: String,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
@@ -207,8 +208,11 @@ impl Vless {
             alpn: alpn_slice,
         };
         let security = tls::TcpSecurity::new(
-            &options.shadow_tls_opts,
-            options.jls_opts.as_ref(),
+            tls::SecurityOptions {
+                shadow: &options.shadow_tls_opts,
+                jls: options.jls_opts.as_ref(),
+                restls: &options.restls_opts,
+            },
             server_name,
             directory,
             tls_options,
@@ -601,11 +605,14 @@ impl VlessOptions {
             )?))
         } else {
             let security = tls::TcpSecurity::new(
-                settings
-                    .shadow_tls_opts
-                    .as_ref()
-                    .unwrap_or(&self.shadow_tls_opts),
-                settings.jls_opts.as_ref().or(self.jls_opts.as_ref()),
+                tls::SecurityOptions {
+                    shadow: settings
+                        .shadow_tls_opts
+                        .as_ref()
+                        .unwrap_or(&self.shadow_tls_opts),
+                    jls: settings.jls_opts.as_ref().or(self.jls_opts.as_ref()),
+                    restls: settings.restls_opts.as_ref().unwrap_or(&self.restls_opts),
+                },
                 servername,
                 directory,
                 tls_options,

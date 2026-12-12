@@ -33,6 +33,7 @@ pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod quic;
+mod restls;
 mod shadowquic;
 pub(crate) mod shadowsocks;
 mod shadowtls;

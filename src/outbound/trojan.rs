@@ -67,6 +67,7 @@ pub(crate) struct TrojanOptions {
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
     jls_opts: Option<super::jls::Credentials>,
+    restls_opts: super::restls::Settings,
     ss_opts: shadowaead::TrojanOptions,
     udp: bool,
     dialer_proxy: String,
@@ -161,8 +162,11 @@ impl Trojan {
             alpn: Some(alpn),
         };
         let security = tls::TcpSecurity::new(
-            &options.shadow_tls_opts,
-            options.jls_opts.as_ref(),
+            tls::SecurityOptions {
+                shadow: &options.shadow_tls_opts,
+                jls: options.jls_opts.as_ref(),
+                restls: &options.restls_opts,
+            },
             server_name,
             directory,
             tls_options,
@@ -321,7 +325,7 @@ impl Trojan {
         Ok(Either::Right(Either::Left(Either::Right(Box::new(stream)))))
     }
 
-    async fn open_stream<Io: ProxyIo>(
+    async fn open_stream<Io: ProxyIo + 'static>(
         &self,
         stream: Stream<Io>,
         header: &[u8],

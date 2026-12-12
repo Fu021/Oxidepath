@@ -219,7 +219,7 @@ impl Client {
     }
 }
 
-pub(super) async fn secure_stream<Io: ProxyIo>(
+pub(super) async fn secure_stream<Io: ProxyIo + 'static>(
     socket: Io,
     tls: Option<&tls::TransportClient>,
     config: &Config,
@@ -235,7 +235,7 @@ pub(super) async fn secure_stream<Io: ProxyIo>(
             Either::Left(Either::Left(standard)) => {
                 standard.get_ref().1.alpn_protocol() == Some(b"h2")
             }
-            Either::Right(Either::Right(jls)) => {
+            Either::Right(Either::Right(Either::Left(jls))) => {
                 matches!(
                     tls,
                     Some(tls::TransportClient::Tcp(tls::TcpSecurity::Jls {

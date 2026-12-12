@@ -19,6 +19,7 @@ mod mieru;
 pub(crate) mod mux;
 mod provider;
 mod reality;
+mod restls;
 mod scalar;
 mod shadowquic;
 mod shadowsocks;

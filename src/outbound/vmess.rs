@@ -55,6 +55,7 @@ pub(crate) struct VmessOptions {
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
     jls_opts: Option<super::jls::Credentials>,
+    restls_opts: super::restls::Settings,
     tlsmirror_opts: tlsmirror::Options,
     mkcp_opts: mkcp::Config,
     mekya_opts: crate::tunnel::mekya::Options,
@@ -199,8 +200,11 @@ impl Vmess {
             alpn: alpn_slice,
         };
         let security = tls::TcpSecurity::new(
-            &options.shadow_tls_opts,
-            options.jls_opts.as_ref(),
+            tls::SecurityOptions {
+                shadow: &options.shadow_tls_opts,
+                jls: options.jls_opts.as_ref(),
+                restls: &options.restls_opts,
+            },
             server_name,
             directory,
             tls_options,
@@ -420,7 +424,9 @@ impl Vmess {
                 Either::Left(Either::Left(standard)) => {
                     standard.get_ref().1.alpn_protocol() == Some(b"h2")
                 }
-                Either::Right(Either::Right(jls)) => jls.get_ref().1.alpn_protocol() == Some(b"h2"),
+                Either::Right(Either::Right(Either::Left(jls))) => {
+                    jls.get_ref().1.alpn_protocol() == Some(b"h2")
+                }
                 _ => true,
             },
             Either::Left(_) => true,

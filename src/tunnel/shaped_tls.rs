@@ -51,6 +51,23 @@ impl ClientSettings {
         }
     }
 
+    pub(crate) fn tls12(
+        &self,
+        groups: &[&'static dyn rustls_shaped::crypto::SupportedKxGroup],
+    ) -> io::Result<ClientConfig> {
+        let mut provider = (*self.provider).clone();
+        provider.kx_groups = groups.to_vec();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls_shaped::version::TLS12])
+            .map_err(invalid)?
+            .dangerous()
+            .with_custom_certificate_verifier(self.verifier.clone())
+            .with_no_client_auth();
+        config.resumption = Resumption::disabled();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(config)
+    }
+
     pub(crate) fn config(&self, ech: Option<&[u8]>) -> io::Result<ClientConfig> {
         let builder = ClientConfig::builder_with_provider(Arc::clone(&self.provider));
         let builder = match ech {

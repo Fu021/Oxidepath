@@ -619,6 +619,53 @@ shadow-tls:
 
 `handshake.dest` 为默认握手目标，省略 `proxy` 时按规则选路。v2 和 v3 可在 `handshake-for-server-name` 下按服务名设置独立的 `dest` 和 `proxy`。v3 外层认证未通过时，连接转给握手目标。Shadowsocks 与 Snell 可在控制器中显示外层用户，另四种监听器显示内层认证用户。
 
+## 配置 ResTLS
+
+Shadowsocks、Snell、AnyTLS、Trojan、VMess 和 VLESS 都可使用 ResTLS。客户端通过监听器与 `dest` 完成 TLS 握手，监听器校验连接后将数据交给内层协议。ResTLS 给后续记录添加认证和填充，**不加密内层数据**。需要保密时应使用带加密的内层协议，例如下面的 Shadowsocks AEAD。
+
+```yaml
+listeners:
+  - name: restls-in
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 9443
+    cipher: aes-128-gcm
+    password: replace-inner-password
+    res-tls:
+      enable: true
+      dest: cover.example:443
+      password: replace-outer-password
+      proxy: DIRECT
+
+proxies:
+  - name: restls-out
+    type: ss
+    server: 127.0.0.1
+    port: 9443
+    cipher: aes-128-gcm
+    password: replace-inner-password
+    udp: true
+    udp-over-tcp: true
+    plugin: restls
+    plugin-opts:
+      host: cover.example
+      password: replace-outer-password
+      version-hint: tls13
+```
+
+请将 `cover.example` 换成可访问且证书可信的 TLS 主机，并分别替换内外两层密码。监听器使用 `res-tls`，普通连接会转发到 `dest`。可用 `proxy` 指定拨号策略，`rate-limit` 按位每秒限制回退流量，`min-record-len` 调整服务端脚本结束后的最小记录长度。出站 `version-hint` 应与握手目标实际使用的 TLS 版本匹配，可填 `tls13` 或 `tls12`。
+
+Snell 节点把示例中的 `plugin-opts` 换成 `obfs-opts`，在其中增加 `mode: restls` 并去掉 `plugin`。AnyTLS、Trojan 使用 `sni`，VMess、VLESS 使用 `servername` 并开启 `tls: true`。这四种出站把外层密码和版本写入 `restls-opts`，不要同时启用 JLS 或 ShadowTLS。
+
+```yaml
+restls-opts:
+  password: replace-outer-password
+  version-hint: tls13
+  restls-script: "250?100<1,350~100<1,600~100,300~200,300~100"
+```
+
+`restls-script` 可在各自的出站选项和入站 `res-tls` 下分别设置。上面是默认脚本，每项指定一个记录的数据与填充目标字节数。`250?100` 在解析时从 250–349 中选一次，`350~100` 在使用时从 350–449 中选取。`<1` 请求对端回应一个记录。脚本格式错误时，出站会在配置检查时报错，入站可能通过配置检查但无法建立连接。
+
 ## 配置 TCP JLS 认证与回退
 
 以下回环示例将 Shadowsocks 的 TCP 连接包在 JLS 中。请分别替换内层 Shadowsocks 密码与外层 JLS 凭据，并在回退地址提供独立服务。

@@ -50,6 +50,7 @@ struct ShadowTlsObfsOptions {
 enum SnellTransport {
     Obfs(obfs::Mode),
     Jls(super::jls::Client),
+    ResTls(crate::tunnel::restls::Client),
     ShadowTls(Box<shadowtls::Client>),
 }
 
@@ -63,6 +64,12 @@ impl SnellTransport {
             .get("mode")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        if mode == "restls" {
+            return Ok(Self::ResTls(super::restls::plugin(
+                options.obfs_opts.clone(),
+                &options.client_fingerprint,
+            )?));
+        }
         if mode == "jls" {
             return Ok(Self::Jls(super::jls::Client::parse(
                 options.obfs_opts.clone(),
@@ -100,13 +107,21 @@ impl SnellTransport {
         ))
     }
 
-    async fn wrap<Io: ProxyIo>(&self, socket: Io) -> io::Result<snell::SecuredSocket<Io>> {
+    async fn wrap<Io: ProxyIo + 'static>(
+        &self,
+        socket: Io,
+    ) -> io::Result<snell::SecuredSocket<Io>> {
         match self {
             Self::Obfs(mode) => Ok(Either::Left(obfs::Socket::new(socket, mode.clone()))),
             Self::ShadowTls(client) => {
                 Ok(Either::Right(Either::Left(client.connect(socket).await?)))
             }
-            Self::Jls(client) => Ok(Either::Right(Either::Right(client.connect(socket).await?))),
+            Self::Jls(client) => Ok(Either::Right(Either::Right(Either::Left(
+                client.connect(socket).await?,
+            )))),
+            Self::ResTls(client) => Ok(Either::Right(Either::Right(Either::Right(
+                client.connect(socket).await?,
+            )))),
         }
     }
 }

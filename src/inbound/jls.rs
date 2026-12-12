@@ -172,7 +172,7 @@ impl Server {
     }
 }
 
-async fn relay(
+pub(super) async fn relay(
     mut read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
     rate: u64,

@@ -74,6 +74,7 @@ pub(super) struct DownloadSettings {
     pub alpn: Option<Vec<String>>,
     pub ech_opts: Option<tls::EchOptions>,
     pub reality_opts: Option<reality::Options>,
+    pub restls_opts: Option<super::restls::Settings>,
     pub jls_opts: Option<super::jls::Credentials>,
     pub shadow_tls_opts: Option<super::shadowtls::ConfigOptions>,
     pub skip_cert_verify: Option<bool>,

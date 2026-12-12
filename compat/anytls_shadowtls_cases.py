@@ -68,14 +68,14 @@ def request_hello_retry(wire, proxy, socks_address):
 
 
 @contextmanager
-def handshake_origin(certificate, key, version, *, retry=False):
+def handshake_origin(certificate, key, version, *, retry=False, tickets=False):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
     context.minimum_version = version
     context.maximum_version = version
     context.set_alpn_protocols(["h2", "http/1.1"])
     if version == ssl.TLSVersion.TLSv1_3:
-        context.num_tickets = 2 if retry else 0
+        context.num_tickets = 2 if retry or tickets else 0
     if retry:
         context.set_ecdh_curve("secp384r1")
 

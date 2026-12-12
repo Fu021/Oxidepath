@@ -289,6 +289,20 @@ async fn handle(
                 ))
                 .await;
             }
+            if let Some(restls) = &listener.restls {
+                let Some(stream) = Box::pin(restls.accept(stream, &snapshot)).await? else {
+                    return Ok(());
+                };
+                return Box::pin(serve_wrapped(
+                    server,
+                    stream,
+                    String::new(),
+                    &peer,
+                    &snapshot,
+                    &manager,
+                ))
+                .await;
+            }
             if let Some(shadow) = &listener.shadow_tls {
                 let Some((stream, user)) = Box::pin(shadow.accept(stream, &snapshot)).await? else {
                     return Ok(());
