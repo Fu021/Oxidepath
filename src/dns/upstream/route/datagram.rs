@@ -8,11 +8,11 @@ use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, GostRelayAssociation, LocalKind, MasqueAssociation,
-        MieruAssociation, MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation,
-        Socks5Association, SsrAssociation, SudokuAssociation, TrojanAssociation,
-        TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
-        WireGuardAssociation, encode_socks_address,
+        AnyTlsAssociation, Entry, GostRelayAssociation, IpAssociation, LocalKind, MieruAssociation,
+        MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation, Socks5Association,
+        SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
+        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
+        encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -46,7 +46,7 @@ enum Transport {
     Sudoku(Box<SudokuAssociation>),
     Ssr(Box<SsrAssociation>),
     GostRelay(Box<GostRelayAssociation>),
-    Masque(Box<MasqueAssociation>),
+    Ip(Box<IpAssociation>),
     ShadowQuic(Box<ShadowQuicAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Tuic(Box<TuicAssociation>),
@@ -153,7 +153,10 @@ impl Datagram {
                     .associate(address, config, Some(dialer.resolver))
                     .await?,
             )),
-            Entry::Masque(proxy) => Transport::Masque(Box::new(
+            Entry::Masque(proxy) => Transport::Ip(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
+            Entry::OpenVpn(proxy) => Transport::Ip(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
             Entry::ShadowQuic(proxy) => Transport::ShadowQuic(Box::new(
@@ -190,7 +193,7 @@ impl Datagram {
             Transport::Mieru(proxy) => proxy.send(address, packet).await,
             Transport::Ssr(proxy) => proxy.send(address, packet).await,
             Transport::GostRelay(proxy) => proxy.send(address, packet).await,
-            Transport::Masque(proxy) => proxy.send(address, packet).await,
+            Transport::Ip(proxy) => proxy.send(address, packet).await,
             Transport::ShadowQuic(proxy) => proxy.send(address, packet).await,
             Transport::Sudoku(proxy) => proxy.send(address, packet).await,
             Transport::TrustTunnel(proxy) => proxy.send(address, packet).await,
@@ -221,7 +224,7 @@ impl Datagram {
                 Transport::Mieru(proxy) => proxy.receive().await?,
                 Transport::Ssr(proxy) => proxy.receive().await?,
                 Transport::GostRelay(proxy) => proxy.receive().await?,
-                Transport::Masque(proxy) => proxy.receive().await?,
+                Transport::Ip(proxy) => proxy.receive().await?,
                 Transport::ShadowQuic(proxy) => proxy.receive().await?,
                 Transport::Sudoku(proxy) => proxy.receive().await?,
                 Transport::TrustTunnel(proxy) => proxy.receive().await?,

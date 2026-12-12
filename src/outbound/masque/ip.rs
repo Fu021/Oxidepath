@@ -1,41 +1,32 @@
 //! CONNECT-IP transports carry the userspace stack's raw IP packets.
 mod quic;
 
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use hyper::{Method, Request, StatusCode, Uri, header};
 use ipnet::IpNet;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, mpsc},
-    task::{JoinHandle, JoinSet},
+    sync::Mutex,
+    task::JoinHandle,
     time::timeout,
 };
 use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, pki_types::ServerName},
 };
-use tokio_smoltcp::UdpSocket;
 
 use super::{Masque, MasqueOptions, invalid, quic_config};
 use crate::outbound::{
     http3_connect,
-    ip_dns::{RemoteDns, Stack, Tunnel},
+    ip_dns::RemoteDns,
+    ip_session::{Association, IpPacketReceiver, IpPacketSender, Session, deliver, ip_version},
     v2ray_h2,
 };
 use crate::{
     config::Config,
     dns::Resolver,
-    egress::AddressFamily,
-    tunnel::{
-        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, ip_device,
-        ip_stream::TunnelStream,
-    },
+    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy},
 };
 
 const CONNECT_IP_MTU: usize = 1280;
@@ -63,9 +54,6 @@ enum Carrier {
     },
     H3(Box<quic::Carrier>),
 }
-
-type IpPacketSender = (bool, mpsc::Sender<Vec<u8>>);
-type IpPacketReceiver = mpsc::Receiver<Vec<u8>>;
 
 impl Client {
     pub(super) fn new(options: &MasqueOptions, tls: ClientConfig, h2: bool) -> io::Result<Self> {
@@ -223,29 +211,14 @@ impl Client {
     ) -> io::Result<Arc<Session>> {
         let mut shared = self.session.lock().await;
         if let Some(session) = &*shared
-            && !session.worker.is_finished()
+            && session.running()
         {
             return Ok(Arc::clone(session));
         }
         let (carrier, remote) =
             timeout(self.handshake_timeout, self.dial(proxy, config, resolver)).await??;
-        let mut stacks = Vec::with_capacity(self.networks.len());
-        let mut input = Vec::with_capacity(self.networks.len());
-        let mut sources = Vec::with_capacity(self.networks.len());
-        for local in &self.networks {
-            let (net, to_stack, from_stack) = ip_device::stack(*local, self.mtu);
-            stacks.push(Stack {
-                net,
-                address: local.addr(),
-            });
-            input.push((local.addr().is_ipv4(), to_stack));
-            sources.push(from_stack);
-        }
-        let worker = tokio::spawn(transfer(carrier, input, sources));
-        let session = Arc::new(Session {
-            stacks,
-            worker,
-            remote,
+        let session = Session::start(&self.networks, self.mtu, remote, move |input, packets| {
+            transfer(carrier, input, packets)
         });
         *shared = Some(Arc::clone(&session));
         Ok(session)
@@ -258,31 +231,16 @@ impl Client {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        let session = self.session(proxy, config, resolver).await?;
-        let mut addresses = resolve(
-            self.remote_dns.as_deref(),
-            target,
-            &session,
-            query_families(proxy, config),
-            config,
-            resolver,
-        )
-        .await?;
-        proxy.dialing.order_addresses(&mut addresses);
-        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in addresses {
-            let Some(stack) = session.stack(address.ip()) else {
-                continue;
-            };
-            match stack.net.tcp_connect(address).await {
-                Ok(stream) => {
-                    let remote = session.remote;
-                    return Ok((Box::new(TunnelStream::new(stream, session)), remote));
-                }
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        self.session(proxy, config, resolver)
+            .await?
+            .connect(
+                &proxy.dialing,
+                self.remote_dns.as_ref(),
+                target,
+                config,
+                resolver,
+            )
+            .await
     }
 
     pub(super) async fn associate(
@@ -291,66 +249,10 @@ impl Client {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
-        let session = self.session(proxy, config, resolver).await?;
-        let ipv4 = match session.stacks.iter().find(|stack| stack.address.is_ipv4()) {
-            Some(stack) => Some(
-                stack
-                    .net
-                    .udp_bind(SocketAddr::new(stack.address, 0))
-                    .await?,
-            ),
-            None => None,
-        };
-        let port = ipv4
-            .as_ref()
-            .map(UdpSocket::local_addr)
-            .transpose()?
-            .map_or(0, |address| address.port());
-        let ipv6 = match session.stacks.iter().find(|stack| stack.address.is_ipv6()) {
-            Some(stack) => Some(
-                stack
-                    .net
-                    .udp_bind(SocketAddr::new(stack.address, port))
-                    .await?,
-            ),
-            None => None,
-        };
-        Ok(Association {
-            ipv4,
-            ipv6,
-            remote_dns: self.remote_dns.clone(),
-            families: query_families(proxy, config),
-            session,
-        })
-    }
-}
-
-fn query_families(proxy: &Masque, config: &Config) -> (bool, bool) {
-    match proxy.dialing.address_family() {
-        Some(AddressFamily::Ipv4) => (true, false),
-        Some(AddressFamily::Ipv6) => (false, config.settings().ipv6),
-        None => (true, config.settings().ipv6),
-    }
-}
-
-async fn resolve(
-    dns: Option<&RemoteDns>,
-    target: &Target,
-    session: &Arc<Session>,
-    families: (bool, bool),
-    config: &Arc<Config>,
-    resolver: Option<&Arc<Resolver>>,
-) -> io::Result<Vec<SocketAddr>> {
-    match dns {
-        Some(dns) => {
-            dns.resolve(target, session, families, config, resolver)
-                .await
-        }
-        None => {
-            config
-                .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
-                .await
-        }
+        self.session(proxy, config, resolver)
+            .await?
+            .associate(&proxy.dialing, self.remote_dns.as_ref(), config)
+            .await
     }
 }
 
@@ -362,107 +264,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct Session {
-    stacks: Vec<Stack>,
-    worker: JoinHandle<io::Result<()>>,
-    remote: IpAddr,
-}
-
-impl Session {
-    fn stack(&self, address: IpAddr) -> Option<&Stack> {
-        self.stacks
-            .iter()
-            .find(|stack| stack.address.is_ipv4() == address.is_ipv4())
-    }
-}
-
-impl Tunnel for Session {
-    fn dns_stack(&self, address: IpAddr) -> Option<&Stack> {
-        self.stack(address)
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.worker.abort();
-    }
-}
-
-pub(crate) struct Association {
-    ipv4: Option<UdpSocket>,
-    ipv6: Option<UdpSocket>,
-    remote_dns: Option<Arc<RemoteDns>>,
-    families: (bool, bool),
-    session: Arc<Session>,
-}
-
-impl Association {
-    pub(crate) async fn resolve(
-        &self,
-        target: &Target,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<Vec<SocketAddr>> {
-        resolve(
-            self.remote_dns.as_deref(),
-            target,
-            &self.session,
-            self.families,
-            config,
-            resolver,
-        )
-        .await
-    }
-
-    pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let socket = if address.is_ipv4() {
-            &self.ipv4
-        } else {
-            &self.ipv6
-        };
-        socket
-            .as_ref()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .send_to(payload, address)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn receive(&self) -> io::Result<(SocketAddr, Vec<u8>)> {
-        async fn receive(socket: Option<&UdpSocket>) -> io::Result<(SocketAddr, Vec<u8>)> {
-            let Some(socket) = socket else {
-                return std::future::pending().await;
-            };
-            let mut packet = vec![0; usize::from(u16::MAX)];
-            let (length, address) = socket.recv_from(&mut packet).await?;
-            packet.truncate(length);
-            Ok((address, packet))
-        }
-        tokio::select! {
-            packet = receive(self.ipv4.as_ref()) => packet,
-            packet = receive(self.ipv6.as_ref()) => packet,
-        }
-    }
-}
-
 async fn transfer(
     carrier: Carrier,
     inputs: Vec<IpPacketSender>,
-    sources: Vec<IpPacketReceiver>,
+    packets: IpPacketReceiver,
 ) -> io::Result<()> {
-    let (output, packets) = mpsc::channel::<Vec<u8>>(128);
-    let mut tasks = JoinSet::new();
-    for mut source in sources {
-        let output = output.clone();
-        tasks.spawn(async move {
-            while let Some(packet) = source.recv().await {
-                if output.send(packet).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(output);
     match carrier {
         Carrier::H2 { stream, _driver } => transfer_h2(stream, &inputs, packets).await,
         Carrier::H3(quic) => quic.transfer(&inputs, packets).await,
@@ -492,23 +298,6 @@ async fn transfer_h2(
     tokio::select! {
         result = incoming => result,
         result = outgoing => result,
-    }
-}
-
-fn deliver(inputs: &[IpPacketSender], packet: Vec<u8>) {
-    let Some(version) = ip_version(&packet) else {
-        return;
-    };
-    if let Some((_, input)) = inputs.iter().find(|(ipv4, _)| *ipv4 == (version == 4)) {
-        let _ = input.try_send(packet);
-    }
-}
-
-fn ip_version(packet: &[u8]) -> Option<u8> {
-    match (packet.first()? >> 4, packet.len()) {
-        (4, 20..) => Some(4),
-        (6, 40..) => Some(6),
-        _ => None,
     }
 }
 

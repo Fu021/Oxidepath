@@ -562,6 +562,7 @@ impl ClientSettings {
 #[derive(Debug)]
 enum Check {
     Trusted,
+    ChainOnly(RootCertStore),
     Pinned([u8; 32]),
     Skip,
 }
@@ -597,6 +598,7 @@ impl CertificateCheck {
     ) -> Result<(), Error> {
         let (roots, chain, name) = match self.check {
             Check::Skip => return Ok(()),
+            Check::ChainOnly(ref roots) => (Cow::Borrowed(roots), intermediates, None),
             Check::Trusted => (
                 Cow::Borrowed(&*NATIVE_ROOTS),
                 intermediates,
@@ -625,6 +627,20 @@ impl CertificateCheck {
         }
         Ok(())
     }
+}
+
+/// OpenVPN verifies the server-auth chain against its inline CA without a DNS name.
+pub(super) fn chain_verifier(
+    roots: RootCertStore,
+    signatures: WebPkiSupportedAlgorithms,
+) -> Arc<dyn ServerCertVerifier> {
+    Arc::new(Verifier {
+        certificates: CertificateCheck {
+            check: Check::ChainOnly(roots),
+            name: None,
+        },
+        signatures,
+    })
 }
 
 #[derive(Debug)]

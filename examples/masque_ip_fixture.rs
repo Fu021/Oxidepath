@@ -34,6 +34,11 @@ type Failure = Box<dyn Error + Send + Sync>;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, port, address] = args.as_slice()
+        && flag == "--ip-peer"
+    {
+        return serve_ip_peer(port.parse()?, address.parse()?).await;
+    }
     let [certificate, key, address] = args.as_slice() else {
         return Err("usage: masque_ip_fixture CERTIFICATE KEY CIDR".into());
     };
@@ -75,6 +80,24 @@ async fn main() -> Result<(), Failure> {
                 eprintln!("MASQUE CONNECT-IP fixture connection: {error}");
             }
         });
+    }
+}
+
+// Reuse the same isolated TCP, UDP and DNS endpoints behind the OpenVPN fixture.
+async fn serve_ip_peer(port: u16, local: IpNet) -> Result<(), Failure> {
+    let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await?;
+    socket.connect(("127.0.0.1", port)).await?;
+    let (incoming, mut outgoing, _services) = stack(local).await?;
+    println!("{}", socket.local_addr()?.port());
+    let mut packet = vec![0; 65535];
+    loop {
+        tokio::select! {
+            size = socket.recv(&mut packet) => incoming.send(packet[..size?].to_vec()).await?,
+            packet = outgoing.recv() => {
+                let Some(packet) = packet else { return Ok(()) };
+                socket.send(&packet).await?;
+            }
+        }
     }
 }
 

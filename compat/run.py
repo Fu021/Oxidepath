@@ -141,6 +141,7 @@ from gost_relay_cases import exercise_gost_relay
 from shadowsocks_gost_plugin_cases import exercise_gost_plugin
 from masque_l4_cases import exercise_masque_l4
 from masque_ip_cases import exercise_masque_ip
+from openvpn_cases import exercise_openvpn
 from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
 from masque_dialer_cases import exercise_masque_dialer
@@ -1208,6 +1209,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_gost_plugin(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_gost_relay(binary, running_service, check_config, socks_address))
+    results.update(exercise_openvpn(
+        binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
+    ))
     results.update(exercise_masque_ip(
         binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
@@ -1379,6 +1383,8 @@ def main():
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
                           help="Run only the MASQUE HTTP/3 L4 cases.")
+    protocol.add_argument("--openvpn-only", dest="subset", action="store_const", const="openvpn",
+                          help="Run only OpenVPN outbound and tunnel cases.")
     protocol.add_argument("--masque-ip-only", dest="subset", action="store_const", const="masque-ip",
                           help="Run only the MASQUE HTTP/2 CONNECT-IP cases.")
     protocol.add_argument("--masque-quic-only", dest="subset", action="store_const", const="masque-quic",
@@ -1419,7 +1425,7 @@ def main():
         shadowquic_fixture = doh_h2_fixture.with_name("shadowquic_fixture").resolve()
         if args.subset in {"shadowquic", "shadowquic-extension"} and not shadowquic_fixture.is_file():
             parser.error("build the shadowquic_fixture example next to doh_h2_fixture")
-        if args.subset in {"masque-ip", "masque-quic", "masque-dns", "masque-dialer"} and not masque_ip_fixture.is_file():
+        if args.subset in {"openvpn", "masque-ip", "masque-quic", "masque-dns", "masque-dialer"} and not masque_ip_fixture.is_file():
             parser.error("build the masque_ip_fixture example next to doh_h2_fixture")
         if args.subset in {"masque-l4", "masque-dialer"} and not trusttunnel_fixture.is_file():
             parser.error("build the trusttunnel_fixture example next to doh_h2_fixture")
@@ -1466,6 +1472,8 @@ def main():
                     return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
+                if args.subset == "openvpn":
+                    return exercise_openvpn(binary, reference, masque_ip_fixture, running_service, check_config, socks_address)
                 if args.subset == "masque-ip":
                     return exercise_masque_ip(binary, masque_ip_fixture, running_service, check_config, socks_address)
                 if args.subset == "masque-quic":

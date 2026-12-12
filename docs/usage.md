@@ -594,6 +594,37 @@ GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP �
 
 上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
 
+## 配置 OpenVPN 出站
+
+```yaml
+proxies:
+  - name: vpn
+    type: openvpn
+    server: vpn.example
+    port: 1194
+    proto: udp
+    dev: tun
+    username: example
+    password: replace-me
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      在这里填入签发服务端证书的 CA 证书正文
+      -----END CERTIFICATE-----
+    data-ciphers: [AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305]
+    handshake-timeout: 10
+rules:
+  - DOMAIN-SUFFIX,via.example,vpn
+  - MATCH,DIRECT
+```
+
+使用前替换服务器、凭据和完整的内联 PEM 证书。也可同时设置内联 `cert` 和 `key` 使用客户端证书认证。客户端验证服务端证书链和服务端认证用途，按固定版行为不校验服务器域名。请使用该 VPN 专用的可信 CA。
+
+`proto` 指定隧道外层承载，默认为 UDP，也接受 `udp4`、`tcp`、`tcp4`、`tcp-client`、`tcp4-client`。隧道内 TCP 和 UDP 共享服务端分配的地址，外层使用 TCP 或显式设置 `udp: false` 时仍能转发 UDP。仅支持 `dev: tun`，使用用户态 IP 协议栈，无需创建主机 TUN 设备。需要在隧道内解析域名时设置 `remote-dns-resolve: true` 和 `dns` 服务器列表。通过 `dialer-proxy` 指定前置代理时，TCP 可经 HTTP CONNECT 或 SOCKS5，UDP 需要支持 UDP 的 SOCKS5。
+
+`cipher` 默认为 `AES-128-GCM`，支持 AES-128/192/256 的 GCM 和 CBC 模式及 `CHACHA20-POLY1305`。`data-ciphers` 使用 YAML 列表，按服务端顺序选择共同算法，可用 `data-ciphers-fallback` 指定回退算法。`auth` 默认 SHA256。控制通道可选 `tls-auth`、`tls-crypt`、`tls-crypt-v2` 中的一种，使用内联密钥。`tls-auth` 的 `key-direction` 可为 0、1 或留空。`ping`、`ping-restart` 和 `handshake-timeout` 以秒计。
+
+设置 `comp-lzo: 'yes'` 或 `comp-lzo: adaptive` 时，客户端发送带未压缩标记的数据帧，可接收 LZO1X 压缩帧。当前版本尚未覆盖服务端主动换钥。长时间连接、真实 VPN 服务和网络波动下的限制见[兼容性矩阵](../compat/README.md)。
+
 ## 配置 MASQUE 出站
 
 ```yaml

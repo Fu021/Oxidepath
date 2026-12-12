@@ -425,6 +425,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::OpenVpn(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::ShadowQuic(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -498,6 +502,7 @@ async fn dial_policy_endpoint(
             | Entry::Ssh(_)
             | Entry::Mieru(_)
             | Entry::Masque(_)
+            | Entry::OpenVpn(_)
             | Entry::ShadowQuic(_)
             | Entry::GostRelay(_)
             | Entry::Ssr(_)

@@ -19,7 +19,7 @@ use crate::{
     config::Config,
     dns, egress,
     outbound::{
-        AnyTlsAssociation, Entry, GostRelayAssociation, MasqueAssociation, MieruAssociation,
+        AnyTlsAssociation, Entry, GostRelayAssociation, IpAssociation, MieruAssociation,
         MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation, Socks5Association,
         Socks5Controls, Socks5Datagrams, SsrAssociation, SudokuAssociation, TrojanAssociation,
         TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
@@ -181,16 +181,16 @@ impl FramedAssociation {
 enum PacketAssociation {
     Hysteria(Box<hysteria::Association>),
     Hysteria2(hysteria2::Association),
-    Masque(Box<MasqueAssociation>),
+    Ip(Box<IpAssociation>),
     ShadowQuic(Box<ShadowQuicAssociation>),
     Tuic(TuicAssociation),
     WireGuard(Box<WireGuardAssociation>),
 }
 
 impl PacketAssociation {
-    fn ip_tunnel(&self) -> Option<Either<&MasqueAssociation, &WireGuardAssociation>> {
+    fn ip_tunnel(&self) -> Option<Either<&IpAssociation, &WireGuardAssociation>> {
         match self {
-            Self::Masque(association) => Some(Either::Left(association)),
+            Self::Ip(association) => Some(Either::Left(association)),
             Self::WireGuard(association) => Some(Either::Right(association)),
             _ => None,
         }
@@ -200,7 +200,7 @@ impl PacketAssociation {
         match self {
             Self::Hysteria(association) => association.send(address, payload).await,
             Self::Hysteria2(association) => association.send(address, payload).await,
-            Self::Masque(association) => association.send(address, payload).await,
+            Self::Ip(association) => association.send(address, payload).await,
             Self::ShadowQuic(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
             Self::WireGuard(association) => association.send(address, payload).await,
@@ -211,7 +211,7 @@ impl PacketAssociation {
         match self {
             Self::Hysteria(association) => association.receive().await,
             Self::Hysteria2(association) => association.receive().await,
-            Self::Masque(association) => association.receive().await,
+            Self::Ip(association) => association.receive().await,
             Self::ShadowQuic(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
             Self::WireGuard(association) => association.receive().await,
@@ -625,11 +625,12 @@ pub(super) async fn run_session(
                 }
                 let ip_tunnel = if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::WireGuard(_))
+                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::OpenVpn(_) | Entry::WireGuard(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
-                            Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Masque),
+                            Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
+                            Entry::OpenVpn(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
                             _ => unreachable!(),
                         }

@@ -1,7 +1,7 @@
 //! MASQUE HTTP/3 L4 proxying and CONNECT-IP over HTTP/2 or HTTP/3.
 mod ip;
 
-pub(crate) use ip::Association;
+use super::ip_session::Association;
 
 use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
