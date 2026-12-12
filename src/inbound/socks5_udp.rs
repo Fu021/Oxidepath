@@ -27,7 +27,7 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, hysteria, hysteria2, route_target,
+        Network, Route, Target, hysteria, hysteria2, retry_proxy_handshake, route_target,
         sniffer::{Detected, UdpProbe},
         statistics::{Guard, Manager, Metadata},
     },
@@ -699,9 +699,11 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Socks5(proxy) = entry.udp_adapter()
+                    && let adapter @ Entry::Socks5(proxy) = entry.udp_adapter()
                 {
-                    let open = proxy.associate(config, snapshot.resolver.as_ref());
+                    let open = retry_proxy_handshake(adapter, || {
+                        proxy.associate(config, snapshot.resolver.as_ref())
+                    });
                     let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
                         break;
                     };
@@ -748,7 +750,9 @@ pub(super) async fn run_session(
                                     .await.map(Box::new).map(FramedAssociation::Snell)
                             }
                             Entry::Mieru(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mieru),
-                            Entry::GostRelay(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::GostRelay),
+                            adapter @ Entry::GostRelay(proxy) => retry_proxy_handshake(adapter, || {
+                                proxy.associate(address, config, snapshot.resolver.as_ref())
+                            }).await.map(Box::new).map(FramedAssociation::GostRelay),
                             Entry::Ssr(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Ssr),
                             Entry::Sudoku(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Sudoku),
                             Entry::TrustTunnel(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::TrustTunnel),

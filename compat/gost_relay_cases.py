@@ -1,6 +1,7 @@
 """Black-box GOST relay v1 over a loopback TCP server."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import ipaddress
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from controller_cases import LOOPBACK, SECRET, request
+from http_inbound_cases import ForwardHttpRelay, ForwardSocksRelay, forward_relay
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
@@ -73,8 +75,9 @@ class SmuxStream:
 
 
 @contextmanager
-def relay_server(*, tls=None, mux=False, auth=None):
+def relay_server(*, tls=None, mux=False, auth=None, udp_errors=()):
     requests = []
+    replies = iter(udp_errors)
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -109,7 +112,11 @@ def relay_server(*, tls=None, mux=False, auth=None):
                 elif type_id == 4:
                     network = struct.unpack(">H", data)[0]
             status = 0 if auth is None or auth == creds else 2
+            if command == 0x81 and status == 0:
+                status = next(replies, 0)
             requests.append((command, kinds, target, network, status))
+            if status == "eof":
+                return
             if status:
                 stream.sendall(bytes((1, status, 0, 0)))
                 return
@@ -139,6 +146,17 @@ def relay_server(*, tls=None, mux=False, auth=None):
             worker.join()
 
 
+@dataclass(frozen=True)
+class Scenario:
+    label: str
+    tls: bool = False
+    mux: bool = False
+    forward: bool = False
+    auth: tuple | None = None
+    via: str | None = None
+    udp_errors: tuple = ()
+
+
 def exercise_gost_relay(binary, running_service, check_config, socks_address):
     results = {}
 
@@ -161,36 +179,57 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
         cert, key = issue_certificate(directory, authority, TLS_NAME, f"subjectAltName=DNS:{TLS_NAME}\n")
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
-        for label, secure, mux, forward, auth in (
-            ("plain", False, False, False, None),
-            ("forward", False, False, True, CREDS),
-            ("tls", True, False, False, CREDS),
-            ("mux", False, True, False, None),
-            ("tls-mux", True, True, False, CREDS),
-            ("wrong-password", False, False, False, CREDS),
+        for case in (
+            Scenario("plain"),
+            Scenario("forward", forward=True, auth=CREDS),
+            Scenario("tls", tls=True, auth=CREDS),
+            Scenario("mux", mux=True),
+            Scenario("tls-mux", tls=True, mux=True, auth=CREDS),
+            Scenario("wrong-password", auth=CREDS),
+            Scenario("udp-retry", auth=CREDS, udp_errors=(2, 2)),
+            Scenario("udp-last", udp_errors=(2,) * 9),
+            Scenario("udp-eof", udp_errors=("eof",)),
+            Scenario("via-http", auth=CREDS, via="http"),
+            Scenario("via-socks5", tls=True, mux=True, auth=CREDS, via="socks5"),
+            Scenario("retry-via-http", tls=True, mux=True, auth=CREDS, via="http", udp_errors=(2, 2)),
+            Scenario("retry-via-socks5", forward=True, auth=CREDS, via="socks5", udp_errors=(2,)),
         ):
-            with relay_server(tls=tls if secure else None, mux=mux, auth=auth) as (port, requests):
+            handler = ForwardHttpRelay if case.via == "http" else ForwardSocksRelay
+            with (
+                relay_server(tls=tls if case.tls else None, mux=case.mux,
+                             auth=case.auth, udp_errors=case.udp_errors) as (port, requests),
+                forward_relay(handler) if case.via else nullcontext() as dialer,
+            ):
                 proxy, controller = available_ports(2, udp=True)
-                options = {"tls": secure, "sni": TLS_NAME, "mux": mux, "forward": forward}
-                if auth:
-                    options |= {"username": CREDS[0], "password": "wrong" if label == "wrong-password" else CREDS[1]}
+                options = {"tls": case.tls, "sni": TLS_NAME, "mux": case.mux, "forward": case.forward}
+                if case.auth:
+                    username, password = case.auth
+                    if case.label == "wrong-password":
+                        password = "wrong"
+                    options |= {"username": username, "password": password}
                 config = {
                     "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
                     "proxies": [node(port, **options)],
                     "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
                 }
+                if dialer:
+                    first = {"name": "First", "type": case.via, "server": LOOPBACK, "port": dialer.server_address[1]}
+                    config["proxies"][0]["dialer-proxy"] = "First"
+                    config["proxies"].append(first)
                 with running_service(binary, json.dumps(config), proxy, environment={"SSL_CERT_FILE": str(authority[0])}):
                     wait_for_controller(controller)
                     wait_for_stream(proxy, ready)
-                    key = f"gost-relay-{label}"
+                    key = f"gost-relay-{case.label}"
                     view = request(controller, "/proxies/Relay")["body"]
                     results[key + "-view"] = {field: view.get(field) for field in ("type", "udp", "uot", "smux")}
+                    if dialer:
+                        results[key + "-view"]["dialer-proxy"] = view.get("dialer-proxy")
                     try:
                         results[key + "-tcp"] = stream_probe(proxy, TARGET, 12345, b"payload" * 2000, greeting=GREETING)
                     except (ConnectionError, TimeoutError):
                         results[key + "-tcp"] = False
-                    if label != "wrong-password":
-                        with udp_socket(timeout=3) as sender:
+                    if case.label != "wrong-password":
+                        with udp_socket(timeout=6 if case.udp_errors else 3) as sender:
                             address = socks_address("::1", 12346)
                             for payload in (b"abc", b"", bytes(1200)):
                                 sender.sendto(b"\0\0\0" + address + payload, (LOOPBACK, proxy))
@@ -198,8 +237,13 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
                                 assert peer == (LOOPBACK, proxy)
                                 assert received == b"\0\0\0" + address + b"echo" + payload
                         results[key + "-udp"] = True
+                    if dialer:
+                        hops = [dialer.requests.get_nowait() for _ in range(dialer.requests.qsize())]
+                        results[key + "-hops"] = [
+                            [op, host, dest == port] for op, host, dest, *_ in hops
+                        ]
                     wire = [list(record) for record in requests]
-                    if label == "wrong-password":
+                    if case.label == "wrong-password":
                         # Compare the rejection on the wire. mihomo also retries the
                         # dial across all adapters, independently of the relay.
                         assert wire and all(record == wire[0] for record in wire)

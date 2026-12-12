@@ -171,10 +171,10 @@ impl GostRelay {
             ));
         }
         if header[1] != 0 {
-            return Err(io::Error::other(format!(
-                "gost relay connect failed with status 0x{:02x}",
-                header[1]
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("gost relay connect failed with status 0x{:02x}", header[1]),
+            ));
         }
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         stream.read_exact(&mut vec![0; length]).await?;

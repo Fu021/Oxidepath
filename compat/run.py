@@ -30,6 +30,7 @@ from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
 from datagram_socket_cases import exercise_datagram_socket_options
 from dial_families_cases import exercise_dial_families
+from dial_retry_cases import exercise_dial_retry
 from dialer_proxy_cases import (
     exercise_dialer_provider, exercise_dialer_proxy, exercise_dialer_proxy_metadata,
     exercise_dialer_proxy_udp,
@@ -1070,6 +1071,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_outbound_tls(
         binary, running_service, echo_origin, wait_for_forwarding, probe, socks_address, check_config,
     ))
+    results.update(exercise_dial_retry(binary, running_service, socks_address))
     results.update(exercise_dialer_proxy(binary, running_service, check_config))
     results.update(exercise_dialer_proxy_metadata(binary, running_service))
     results.update(exercise_dialer_proxy_udp(binary, reference, running_service, socks_address))
@@ -1382,6 +1384,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--dial-retry-only", dest="subset", action="store_const", const="dial-retry",
+                          help="Run TCP and UDP proxy handshake retry and recovery cases.")
     protocol.add_argument("--smux-only", dest="subset", action="store_const", const="smux",
                           help="Run the sing-mux carrier and interoperability cases.")
     protocol.add_argument("--hysteria2-inbound-only", dest="subset", action="store_const", const="hysteria2-inbound",
@@ -1472,6 +1476,8 @@ def main():
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "dial-retry":
+                    return exercise_dial_retry(binary, running_service, socks_address)
                 if args.subset == "smux":
                     return exercise_smux(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "hysteria2-inbound":

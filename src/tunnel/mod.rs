@@ -172,17 +172,42 @@ pub(crate) async fn dial(
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let policy = &route.selection.policy;
     let attempt = || dial_policy(policy, &route.target, config, resolver);
-    if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Hysteria2(_))) {
-        hysteria2::retry_handshake(attempt).await
-    } else if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Mux(mux) if mux.uses_brutal()))
-    {
-        retry_dial(attempt, |error| {
-            error.kind() == io::ErrorKind::ConnectionRefused
-        })
-        .await
-    } else {
-        attempt().await
-    }
+    let Policy::Proxy(proxy) = policy else {
+        return attempt().await;
+    };
+    retry_proxy_handshake(proxy, attempt).await
+}
+
+pub(crate) async fn retry_proxy_handshake<Value, Attempt>(
+    proxy: &Entry,
+    attempt: impl Fn() -> Attempt,
+) -> io::Result<Value>
+where
+    Attempt: Future<Output = io::Result<Value>>,
+{
+    let retryable: fn(&io::Error) -> bool = match proxy {
+        Entry::Hysteria2(_) => return hysteria2::retry_handshake(attempt).await,
+        Entry::Mux(mux) if mux.uses_brutal() => {
+            |error| error.kind() == io::ErrorKind::ConnectionRefused
+        }
+        Entry::Http(_) | Entry::GostRelay(_) | Entry::Socks5(_) => retryable_handshake_error,
+        _ => return attempt().await,
+    };
+    retry_dial(attempt, retryable).await
+}
+
+fn retryable_handshake_error(error: &io::Error) -> bool {
+    // A complete SOCKS5 refusal ends this dial. Truncated or malformed replies can recover.
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+    )
 }
 
 async fn retry_dial<Value, Attempt>(

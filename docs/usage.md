@@ -133,6 +133,14 @@ Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `rou
 
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
+### 代理握手重试
+
+TCP 连接经规则选中 HTTP CONNECT、SOCKS5 或 GOST Relay 出站时，如果上游在握手完成前断开，Oxidepath 会在拨号超时范围内重试，含首次拨号最多尝试 10 次。HTTP 503 和 GOST Relay 的拒绝响应也会触发重试。收到完整的 SOCKS5 连接拒绝回复后，当前拨号结束。
+
+SOCKS5 出站建立 UDP 关联时，如果方法协商中断、回复被截断或地址类型无效，客户端也会重试。关联建立后，首个数据报才会发给上游，后续发往其他目标的数据报可复用该关联。
+
+握手成功后，即使对端收到应用数据后立刻断开，也不会自动重发这些数据。
+
 ### 出站拨号链
 
 在 HTTP CONNECT 或 SOCKS5 节点上设置 `dialer-proxy`，让该节点通过指定出站或代理组建立连接。规则继续引用提供最终转发的节点。下面的配置通过 `Pick` 选择的 HTTP CONNECT 节点连接 SOCKS5 节点。
@@ -147,7 +155,7 @@ rules:
   - MATCH,Last
 ```
 
-串联 UDP 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
+串联 SOCKS5 的 UDP ASSOCIATE 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
 
 Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
@@ -597,6 +605,8 @@ rules:
 ```
 
 GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP 关联也使用 TCP 连接，每条关联绑定首个目标地址。上游配置了固定转发目标时，设置 `forward: true` 省略请求中的目标地址。用户名和密码按上游要求填写，任一字段非空时发送认证信息。
+
+可用 `dialer-proxy` 指定 HTTP CONNECT 或 SOCKS5 前置代理。两种前置代理都只需支持 TCP。UDP 关联握手被拒绝或上游提前断开时，客户端会重新连接前置代理并再次请求关联，含首次拨号最多尝试 10 次。首个数据报会等到关联建立后再发送。
 
 上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
 
