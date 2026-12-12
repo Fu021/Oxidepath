@@ -19,7 +19,9 @@ use tokio::{
     sync::mpsc,
     time::sleep_until,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{either::Either, sync::CancellationToken};
+
+use crate::outbound::{Socks5Association, Socks5Datagrams};
 
 use super::{
     Pattern, Session, Users, is_replay,
@@ -48,7 +50,7 @@ struct Entry {
 
 pub(crate) struct Underlay {
     client: bool,
-    socket: Arc<UdpSocket>,
+    socket: Either<UdpSocket, Box<Socks5Datagrams>>,
     /// The server, for client underlays.
     server: Option<SocketAddr>,
     mtu: usize,
@@ -153,21 +155,31 @@ impl Underlay {
         };
         self.traffic
             .fetch_add(packet.len() as u64, Ordering::Relaxed);
-        let _ = self.socket.try_send_to(&packet, to);
+        let _ = match &self.socket {
+            Either::Left(socket) => socket.try_send_to(&packet, to),
+            Either::Right(relay) => relay.try_send(&packet),
+        };
     }
 }
 
-/// A client underlay on its own UDP socket towards `server`.
+/// Each client underlay owns its direct UDP socket or its entire SOCKS5 chain.
 pub(crate) fn client(
-    socket: UdpSocket,
+    socket: Either<UdpSocket, Box<Socks5Association>>,
     server: SocketAddr,
     cipher: Cipher,
     pattern: Pattern,
 ) -> Arc<Underlay> {
+    let (socket, control) = match socket {
+        Either::Left(socket) => (Either::Left(socket), None),
+        Either::Right(association) => {
+            let Socks5Association { datagrams, control } = *association;
+            (Either::Right(Box::new(datagrams)), Some(control))
+        }
+    };
     let cipher = cipher.fresh(Some(pattern.nonce.clone()));
     let underlay = Arc::new(Underlay {
         client: true,
-        socket: Arc::new(socket),
+        socket,
         server: Some(server),
         mtu: wire::DEFAULT_MTU,
         pattern,
@@ -185,6 +197,12 @@ pub(crate) fn client(
         tokio::select! {
             () = closed.cancelled() => {}
             () = read_loop(&reader, None, None) => {}
+            () = async {
+                match control {
+                    Some(mut control) => control.closed().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
         reader.closed.cancel();
         reader.sessions.lock().expect("sessions").clear();
@@ -202,7 +220,7 @@ pub(crate) async fn serve(
 ) {
     let underlay = Arc::new(Underlay {
         client: false,
-        socket: Arc::new(socket),
+        socket: Either::Left(socket),
         server: None,
         mtu: wire::DEFAULT_MTU,
         pattern,
@@ -277,7 +295,14 @@ async fn read_loop(
 ) {
     let mut buffer = vec![0; 65536];
     loop {
-        let Ok((length, source)) = underlay.socket.recv_from(&mut buffer).await else {
+        let received = match &underlay.socket {
+            Either::Left(socket) => socket.recv_from(&mut buffer).await,
+            Either::Right(relay) => relay
+                .recv(&mut buffer)
+                .await
+                .map(|size| (size, underlay.server.expect("relay has a fixed peer"))),
+        };
+        let Ok((length, source)) = received else {
             if underlay.client {
                 return;
             }

@@ -13,6 +13,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::timeout,
 };
+use tokio_util::either::Either;
 
 use crate::{
     config::Config,
@@ -29,7 +30,7 @@ use crate::{
     },
 };
 
-use super::{Dialing, HealthHistory, group::invalid};
+use super::{Dialing, HealthHistory, group::invalid, socks5::chained_datagrams};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// mieru stops scheduling sessions on an idle underlay after about this long…
@@ -294,12 +295,6 @@ impl Mieru {
         };
         let cipher = wire::Cipher::new(wire::keys(&self.hashed)[1], self.user.clone(), None);
         let underlay = if self.datagram {
-            if !self.dialer_proxy.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "mieru UDP transport through dialer-proxy is not supported",
-                ));
-            }
             let mut addresses = config
                 .lookup_proxy(&endpoint.host, port, resolver.map(Arc::as_ref))
                 .await?;
@@ -307,7 +302,21 @@ impl Mieru {
             let address = *addresses
                 .first()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "can't resolve ip"))?;
-            let socket = egress::udp_with(address, self.dialing.socket_options()).await?;
+            let socket = if self.dialer_proxy.is_empty() {
+                Either::Left(egress::udp_with(address, self.dialing.socket_options()).await?)
+            } else {
+                let relay =
+                    chained_datagrams(config, resolver, address, &self.dialer_proxy, None).await?;
+                Either::Right(Box::new(relay))
+            };
+            // The ARQ loop uses try_send. Without initial write readiness it can
+            // drop the opening segment and wait 4.5 seconds for retransmission.
+            match &socket {
+                Either::Left(direct) => direct,
+                Either::Right(relay) => relay.datagrams.socket(),
+            }
+            .writable()
+            .await?;
             Underlay::Packet(
                 packet::client(socket, address, cipher, Arc::clone(&self.pattern)),
                 address.ip(),

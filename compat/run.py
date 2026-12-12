@@ -126,7 +126,7 @@ from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh
-from mieru_cases import exercise_mieru
+from mieru_cases import exercise_mieru, exercise_mieru_dialer
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
 from kcptun_cases import exercise_kcptun
@@ -1192,6 +1192,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_ssh(binary, running_service, check_config, socks_address))
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_mieru_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_restls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_kcptun(binary, reference, running_service, check_config, socks_address))
@@ -1373,6 +1374,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--mieru-only", dest="subset", action="store_const", const="mieru",
+                          help="Run only Mieru inbound, outbound and dialer cases.")
     protocol.add_argument("--ss-early-only", dest="subset", action="store_const", const="ss-early",
                           help="Run only Shadowsocks first-write and server greeting cases.")
     protocol.add_argument("--ssr-only", dest="subset", action="store_const", const="ssr",
@@ -1453,6 +1456,11 @@ def main():
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "mieru":
+                    return (
+                        exercise_mieru(binary, reference, running_service, check_config, socks_address)
+                        | exercise_mieru_dialer(binary, reference, running_service, socks_address)
+                    )
                 if args.subset == "ss-early":
                     return exercise_shadowsocks_early(binary, reference, running_service)
                 if args.subset == "ssr":

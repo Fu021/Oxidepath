@@ -6,6 +6,7 @@ import socket
 from threading import Event
 import time
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
@@ -174,6 +175,7 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
         ):
             wait_for_controller(controller)
             wait_for_controller(server_controller)
+            wait_for_stream(server_ready, ready)
             wait_for_stream(proxy, ready)
             view = request(controller, "/proxies/tcp")["body"]
             results[prefix + "view"] = {
@@ -305,4 +307,128 @@ def exercise_mieru(binary, reference, running_service, check_config, socks_addre
     exercise_pairs(results, "mieru-", binary, reference, running_service, socks_address)
     exercise_pairs(results, "mieru-inbound-", reference, binary, running_service, socks_address)
     exercise_probes(results, binary, reference, running_service)
+    return results
+
+
+def exercise_mieru_dialer(binary, reference, running_service, socks_address):
+    results = {}
+    with stream_origin() as origin, stream_origin() as ready, udp_socket(timeout=4) as echo:
+        for label, transport, kind, options in (
+            ("udp-socks", "UDP", "socks5", {}),
+            ("udp-pattern", "UDP", "socks5", {"traffic-pattern": UDP_PATTERN, "handshake-mode": "HANDSHAKE_STANDARD"}),
+            ("udp-chain", "UDP", "socks5", {}),
+            ("tcp-http", "TCP", "http", {}),
+            ("tcp-socks", "TCP", "socks5", {}),
+        ):
+            upstream, mixed, first, api, second, api2, proxy, controller = available_ports(8, udp=True)
+            server = {
+                "mixed-port": mixed, "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                "listeners": [listener("Server", transport, upstream)],
+            }
+            client = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxies": [
+                    {"name": "First", "type": kind, "server": LOOPBACK, "port": first, "udp": True},
+                    node("Relay", transport, upstream, **options) | {"dialer-proxy": "Hop"},
+                ],
+                "proxy-groups": [{"name": "Hop", "type": "select", "proxies": ["First"]}],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+            }
+            hops = [(first, api, upstream)]
+            if label == "udp-chain":
+                client["proxies"].append({
+                    "name": "Second", "type": "socks5", "server": LOOPBACK, "port": second,
+                    "udp": True, "dialer-proxy": "First",
+                })
+                client["proxy-groups"][0]["proxies"] = ["Second"]
+                hops = [(first, api, second), (second, api2, upstream)]
+            with ExitStack() as stack:
+                stack.enter_context(running_service(reference, json.dumps(server), mixed))
+                for port, control, _ in hops:
+                    config = {
+                        "mixed-port": port, "external-controller": f"{LOOPBACK}:{control}",
+                        "secret": SECRET, "rules": ["MATCH,DIRECT"],
+                    }
+                    stack.enter_context(running_service(reference, json.dumps(config), port))
+                    wait_for_controller(control)
+                    wait_for_stream(port, ready)
+                stack.enter_context(running_service(binary, json.dumps(client), proxy))
+                sender = stack.enter_context(udp_socket(timeout=4))
+                wait_for_controller(controller)
+                wait_for_stream(mixed, ready)
+                wait_for_stream(proxy, ready)
+                case = f"mieru-dialer-{label}-"
+                results[case + "dialer"] = request(controller, "/proxies/Relay")["body"].get("dialer-proxy")
+                results[case + "tcp"] = [
+                    stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD),
+                    stream_probe(proxy, TARGET, origin, b"mieru-domain"),
+                ]
+                address = socks_address(*echo.getsockname())
+                peer = round_trip(sender, proxy, echo, address, address)
+                results[case + "udp"] = [
+                    round_trip(sender, proxy, echo, address, address, data) == peer for data in (bytes(1024), b"")
+                ]
+
+                def used(state, destination):
+                    return any(
+                        entry["metadata"]["network"] == transport.lower()
+                        and entry["metadata"]["destinationPort"] == str(destination)
+                        for entry in state["connections"] or []
+                    )
+
+                for _, control, destination in hops:
+                    wait_snapshot(control, lambda state: used(state, destination))
+                results[case + "outer"] = transport
+                if transport == "UDP":
+                    def inner(state):
+                        return [entry for entry in state["connections"] or []
+                                if entry["metadata"]["network"] == "udp" and entry["metadata"]["type"] == "Inner"
+                                and entry["metadata"]["destinationPort"] == str(upstream)]
+
+                    entries = inner(wait_snapshot(controller, inner))
+                    chains = {tuple(entry["chains"]) for entry in entries}
+                    results[case + "chains"] = [list(chain) for chain in sorted(chains)]
+                    results[case + "close"] = sorted(set(
+                        request(controller, "/connections/" + entry["id"], "DELETE")["status"] for entry in entries
+                    ))
+                    wait_snapshot(controller, lambda state: not inner(state))
+                    results[case + "reopen"] = stream_probe(proxy, TARGET, origin, b"reopen")
+    results.update(exercise_mieru_cold_udp(binary, reference, running_service, socks_address))
+    return results
+
+
+def exercise_mieru_cold_udp(binary, reference, running_service, socks_address):
+    """每次使用新源端口，关闭复用后每个首包都要走新建的 UDP 底层连接。"""
+    results = {}
+    with stream_origin() as ready, udp_socket(timeout=3) as echo:
+        upstream, mixed, first, proxy = available_ports(4, udp=True)
+        server = {
+            "mixed-port": mixed, "rules": ["MATCH,DIRECT"],
+            "listeners": [listener("Server", "UDP", upstream)],
+        }
+        hop = {"mixed-port": first, "rules": ["MATCH,DIRECT"]}
+        with (
+            running_service(reference, json.dumps(server), mixed),
+            running_service(reference, json.dumps(hop), first),
+        ):
+            wait_for_stream(mixed, ready)
+            wait_for_stream(first, ready)
+            for label, options in (("direct", {}), ("socks", {"dialer-proxy": "First"})):
+                config = {
+                    "mixed-port": proxy,
+                    "proxies": [
+                        {"name": "First", "type": "socks5", "server": LOOPBACK, "port": first, "udp": True},
+                        node("Relay", "UDP", upstream, multiplexing="MULTIPLEXING_OFF") | options,
+                    ],
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                }
+                with running_service(binary, json.dumps(config), proxy), ExitStack() as clients:
+                    wait_for_stream(proxy, ready)
+                    address = socks_address(*echo.getsockname())
+                    peers = set()
+                    for index in range(6):
+                        sender = clients.enter_context(udp_socket(timeout=3))
+                        payload = f"mieru-cold-{label}-{index}".encode()
+                        peers.add(round_trip(sender, proxy, echo, address, address, payload))
+                    results[f"mieru-cold-udp-{label}"] = len(peers)
     return results

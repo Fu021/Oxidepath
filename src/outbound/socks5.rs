@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -93,17 +94,31 @@ impl Socks5Datagrams {
         &self.socket
     }
 
-    pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+    fn frame<'a>(&self, packet: &'a [u8]) -> Cow<'a, [u8]> {
         if self.relay_headers.is_empty() {
-            return self.socket.send(packet).await;
+            return Cow::Borrowed(packet);
         }
         let mut frame = Vec::with_capacity(self.relay_headers.len() + packet.len());
         frame.extend_from_slice(&self.relay_headers);
         frame.extend_from_slice(packet);
-        let size = self.socket.send(&frame).await?;
+        Cow::Owned(frame)
+    }
+
+    fn uploaded(&self, size: usize) {
         for relay in &self.accounting {
             relay.guard.uploaded(size.saturating_sub(relay.header_size));
         }
+    }
+
+    pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        let size = self.socket.send(&self.frame(packet)).await?;
+        self.uploaded(size);
+        Ok(size)
+    }
+
+    pub(crate) fn try_send(&self, packet: &[u8]) -> io::Result<usize> {
+        let size = self.socket.try_send(&self.frame(packet))?;
+        self.uploaded(size);
         Ok(size)
     }
 

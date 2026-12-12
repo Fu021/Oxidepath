@@ -1129,7 +1129,9 @@ rules:
   - MATCH,DIRECT
 ```
 
-`port` 和 `port-range` 二选一，使用端口区间时每条底层连接随机选一个端口。`multiplexing` 可选 `MULTIPLEXING_OFF`、`MULTIPLEXING_LOW`、`MULTIPLEXING_MIDDLE` 和 `MULTIPLEXING_HIGH`，级别越高越倾向在已有底层连接上复用会话，`MULTIPLEXING_OFF` 时每个会话独占一条底层连接。`handshake-mode: HANDSHAKE_NO_WAIT` 把代理请求与首段数据一起发送，省去一次往返。`udp: true` 时 UDP 流量经 mieru 会话转发，否则继续匹配后续规则。`traffic-pattern` 需与服务端一致。`transport: UDP` 时底层连接经 UDP 收发，不支持 `dialer-proxy`。
+`port` 和 `port-range` 二选一，使用端口区间时每条底层连接随机选一个端口。`multiplexing` 可选 `MULTIPLEXING_OFF`、`MULTIPLEXING_LOW`、`MULTIPLEXING_MIDDLE` 和 `MULTIPLEXING_HIGH`，级别越高越倾向在已有底层连接上复用会话，`MULTIPLEXING_OFF` 时每个会话独占一条底层连接。`handshake-mode: HANDSHAKE_NO_WAIT` 把代理请求与首段数据一起发送，省去一次往返。`udp: true` 时 UDP 流量经 mieru 会话转发，否则继续匹配后续规则。`traffic-pattern` 需与服务端一致。
+
+`dialer-proxy` 指定连接 Mieru 服务端的前置代理或代理组。`transport: TCP` 可经 HTTP 或 SOCKS5 转发。`transport: UDP` 可使用启用了 `udp: true` 的 SOCKS5 节点，也可串联多个这样的节点。Mieru 节点自身的 `udp` 开关只控制是否接收应用的 UDP 流量。
 
 ## 配置 Hysteria v1 出站
 
