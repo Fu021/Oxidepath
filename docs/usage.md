@@ -485,6 +485,30 @@ AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密�
 
 `udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）、`plugin: v2ray-plugin`（`plugin-opts.mode: websocket`，默认 `host: bing.com` 和 `mux: true`，支持 `path`、`headers`、`tls`、`ech-opts`、`skip-cert-verify`、`name-cert-verify`、`fingerprint`、`certificate`/`private-key`、`v2ray-http-upgrade`、`v2ray-http-upgrade-fast-open`，同样适用于 `ss://` 链接中的 `v2ray-plugin` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。AEAD-2022 的 AES-CCM 及其他插件待实现。
 
+## 配置 ShadowsocksR 出站
+
+```yaml
+proxies:
+  - name: ssr-relay
+    type: ssr
+    server: proxy.example
+    port: 8388
+    password: your-password
+    cipher: aes-256-cfb
+    protocol: auth_aes128_sha1
+    protocol-param: "1234:user-key"
+    obfs: tls1.2_ticket_auth
+    obfs-param: www.example.com
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,ssr-relay
+  - MATCH,DIRECT
+```
+
+`cipher` 使用 AES-128/192/256 的 CTR 或 CFB、`chacha20`、`chacha20-ietf`、`xchacha20`、`rc4-md5`，也可用 `none` 或 `dummy` 省略加密。SSR 仅接受这些流加密配置。协议可选 `origin`、`auth_sha1_v4`、`auth_aes128_md5`、`auth_aes128_sha1`、`auth_chain_a` 和 `auth_chain_b`。AES128 认证和 auth chain 可用 `protocol-param` 指定 `用户 ID:用户密钥`。
+
+TCP 混淆可选 `plain`、`http_simple`、`http_post`、`random_head`、`tls1.2_ticket_auth` 或 `tls1.2_ticket_fastauth`。HTTP 混淆的 `obfs-param` 接受逗号分隔的主机名，也可在主机名后用 `#` 附加以 `\n` 分隔的自定义请求头。TLS 混淆的参数指定主机名。开启 `udp` 时使用原生数据报，混淆只应用于 TCP。
+
 ## 配置 Snell 入站
 
 ```yaml
@@ -1033,7 +1057,7 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess 和 TUIC v4/v5 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
+文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess 和 TUIC v4/v5 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
 
 Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 

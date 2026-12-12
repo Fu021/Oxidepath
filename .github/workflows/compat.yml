@@ -41,9 +41,9 @@ jobs:
       - name: Prepare Linux network fixtures
         id: network
         run: |
-          if ! command -v nft >/dev/null || ! test -x /usr/sbin/sshd; then
+          if ! command -v nft >/dev/null || ! test -x /usr/sbin/sshd || ! python3 -c "import cryptography"; then
             sudo apt-get update
-            sudo apt-get install -y nftables openssh-server
+            sudo apt-get install -y nftables openssh-server python3-cryptography
           fi
           for module in dummy tun nft_tproxy nf_tproxy_ipv4 nf_tproxy_ipv6 nft_redir veth nft_chain_nat nft_nat nft_ct; do
             sudo modprobe "$module"

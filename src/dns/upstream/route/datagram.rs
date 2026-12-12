@@ -9,9 +9,9 @@ use crate::{
     egress,
     outbound::{
         AnyTlsAssociation, Entry, LocalKind, MieruAssociation, MuxAssociation,
-        ShadowsocksAssociation, Socks5Association, SudokuAssociation, TrojanAssociation,
-        TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
-        WireGuardAssociation, encode_socks_address,
+        ShadowsocksAssociation, Socks5Association, SsrAssociation, SudokuAssociation,
+        TrojanAssociation, TrustTunnelAssociation, TuicAssociation, VlessAssociation,
+        VmessAssociation, WireGuardAssociation, encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -43,6 +43,7 @@ enum Transport {
     Trojan(Box<TrojanAssociation>),
     Mieru(Box<MieruAssociation>),
     Sudoku(Box<SudokuAssociation>),
+    Ssr(Box<SsrAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Tuic(Box<TuicAssociation>),
     Vless(Box<VlessAssociation>),
@@ -143,6 +144,9 @@ impl Datagram {
             Entry::Mieru(proxy) => Transport::Mieru(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
+            Entry::Ssr(proxy) => Transport::Ssr(Box::new(
+                proxy.associate(config, Some(dialer.resolver)).await?,
+            )),
             Entry::Sudoku(proxy) => Transport::Sudoku(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
@@ -169,6 +173,7 @@ impl Datagram {
             Transport::Socks5(proxy) => proxy.send(packet).await,
             Transport::Trojan(proxy) => proxy.send(address, packet).await,
             Transport::Mieru(proxy) => proxy.send(address, packet).await,
+            Transport::Ssr(proxy) => proxy.send(address, packet).await,
             Transport::Sudoku(proxy) => proxy.send(address, packet).await,
             Transport::TrustTunnel(proxy) => proxy.send(address, packet).await,
             Transport::Tuic(proxy) => proxy.send(address, packet).await,
@@ -196,6 +201,7 @@ impl Datagram {
                 Transport::Socks5(proxy) => return proxy.receive().await,
                 Transport::Trojan(proxy) => proxy.receive().await?,
                 Transport::Mieru(proxy) => proxy.receive().await?,
+                Transport::Ssr(proxy) => proxy.receive().await?,
                 Transport::Sudoku(proxy) => proxy.receive().await?,
                 Transport::TrustTunnel(proxy) => proxy.receive().await?,
                 Transport::Tuic(proxy) => proxy.receive().await?,

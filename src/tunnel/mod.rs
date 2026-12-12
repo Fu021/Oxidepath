@@ -13,6 +13,7 @@ pub(crate) mod shadowtls;
 pub(crate) mod shaped_tls;
 pub(crate) mod snell;
 pub(crate) mod sniffer;
+pub(crate) mod ssr;
 pub(crate) mod statistics;
 pub(crate) mod sudoku;
 pub(crate) mod tcp_relay;
@@ -229,6 +230,7 @@ async fn dial_chain(
         stream = match proxy.as_ref() {
             Entry::Http(proxy) => proxy.connect_chained(stream, &target).await?,
             Entry::Socks5(proxy) => proxy.connect_chained(stream, &target).await?,
+            Entry::Ssr(proxy) => proxy.connect_chained(stream, &target).await?,
             Entry::Shadowsocks(proxy) => Box::new(
                 proxy
                     .connect_chained(stream, &target, config, resolver.map(Arc::as_ref))
@@ -395,6 +397,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Ssr(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::Sudoku(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -455,6 +461,7 @@ async fn dial_policy_endpoint(
             | Entry::Snell(_)
             | Entry::Ssh(_)
             | Entry::Mieru(_)
+            | Entry::Ssr(_)
             | Entry::Sudoku(_)
             | Entry::Trojan(_)
             | Entry::TrustTunnel(_)

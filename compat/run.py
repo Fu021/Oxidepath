@@ -127,6 +127,7 @@ from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh
 from mieru_cases import exercise_mieru
+from ssr_cases import exercise_ssr
 from sudoku_cases import exercise_sudoku
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
@@ -1172,6 +1173,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_ssh(binary, running_service, check_config, socks_address))
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
@@ -1315,7 +1317,27 @@ def main():
     parser.add_argument("--hysteria-v1-server", type=Path)
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
+    parser.add_argument("--ssr-only", action="store_true", help="Run only the ShadowsocksR cases.")
     args = parser.parse_args()
+    if args.ssr_only:
+        with tempfile.TemporaryDirectory() as directory:
+            reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
+
+            def observe(binary):
+                return exercise_ssr(binary, reference, running_service, check_config, socks_address)
+
+            observed = observe(reference)
+            compare(observed, observe(reference), "reference repeat")
+            if args.observe:
+                print(json.dumps(observed, ensure_ascii=False, indent=2))
+            else:
+                golden = json.loads((ROOT / "expected.json").read_text(encoding="utf-8"))
+                compare({key: value for key, value in golden.items() if key.startswith("ssr-")}, observed, "reference")
+                print(f"Reference repeated consistently on {len(observed)} SSR scenarios.")
+            if args.candidate:
+                compare(observed, observe(args.candidate.resolve()), "candidate")
+                print(f"Candidate matches reference on {len(observed)} SSR scenarios.")
+        return
     fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
     if not fixture.is_file():
         parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")

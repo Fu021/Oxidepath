@@ -55,7 +55,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
             continue;
         };
         let scheme = scheme.to_ascii_lowercase();
-        if matches!(scheme.as_str(), "ssr" | "mierus") {
+        if scheme == "mierus" {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported subscription link scheme {scheme:?}"),
@@ -88,6 +88,9 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
 }
 
 fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
+    if scheme == "ssr" {
+        return parse_ssr(body);
+    }
     if scheme == "vmess"
         && let Some(decoded) = decode(body, false)
     {
@@ -220,6 +223,56 @@ fn query_value<'url>(url: &'url Url, name: &str) -> Cow<'url, str> {
 
 fn query_bool(value: &str) -> bool {
     matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn parse_ssr(body: &str) -> Option<Map<String, Value>> {
+    let decoded = decode(body, true)?;
+    let (authority, query) = decoded.split_once("/?")?;
+    let [server, port, protocol, cipher, obfs, password]: [&str; 6] =
+        authority.split(':').collect::<Vec<_>>().try_into().ok()?;
+    let port = port.parse::<u16>().ok()?;
+
+    fn decode_param(value: &str) -> String {
+        let normalized = value
+            .replace(['\r', '\n'], "")
+            .replace('+', "-")
+            .replace('/', "_");
+        URL_SAFE_NO_PAD
+            .decode(normalized)
+            .ok()
+            .and_then(|data| String::from_utf8(data).ok())
+            .unwrap_or_default()
+    }
+
+    let query = query.replace('+', "-").replace('/', "_");
+    let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let parameter = |name| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or_else(String::new, |(_, value)| decode_param(value))
+    };
+    let mut node = Map::from_iter([
+        ("name".into(), parameter("remarks").into()),
+        ("type".into(), "ssr".into()),
+        ("server".into(), server.into()),
+        ("port".into(), port.into()),
+        ("protocol".into(), protocol.into()),
+        ("cipher".into(), cipher.into()),
+        ("obfs".into(), obfs.into()),
+        ("password".into(), decode_param(password).into()),
+        ("udp".into(), true.into()),
+    ]);
+    for (argument, field) in [
+        ("obfsparam", "obfs-param"),
+        ("protoparam", "protocol-param"),
+    ] {
+        let value = parameter(argument);
+        if !value.is_empty() {
+            node.insert(field.into(), value.into());
+        }
+    }
+    Some(node)
 }
 
 fn parse_shadowsocks_plugin(plugin: &str, node: &mut Map<String, Value>) {

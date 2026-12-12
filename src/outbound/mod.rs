@@ -21,6 +21,7 @@ pub(crate) mod shadowtls;
 mod snell;
 mod socks5;
 mod ssh;
+mod ssr;
 mod subscription;
 mod sudoku;
 mod tls;
@@ -81,6 +82,8 @@ use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
 pub(crate) use socks5::{Socks5, Socks5Association, Socks5Controls, Socks5Datagrams};
 use ssh::{Ssh, SshOptions};
+pub(crate) use ssr::Association as SsrAssociation;
+use ssr::{Ssr, SsrOptions};
 pub(crate) use sudoku::Association as SudokuAssociation;
 use sudoku::{Sudoku, SudokuOptions};
 pub(crate) use tls::material as tls_material;
@@ -141,6 +144,7 @@ enum RawAdapter {
     Shadowsocks(ShadowsocksOptions),
     Snell(SnellOptions),
     Ssh(SshOptions),
+    Ssr(SsrOptions),
     Mieru(MieruOptions),
     Sudoku(SudokuOptions),
     #[serde(rename = "trusttunnel")]
@@ -190,6 +194,7 @@ pub(crate) enum Entry {
     Shadowsocks(Shadowsocks),
     Snell(Snell),
     Ssh(Ssh),
+    Ssr(Box<Ssr>),
     Mieru(Box<Mieru>),
     Sudoku(Box<Sudoku>),
     TrustTunnel(TrustTunnel),
@@ -212,6 +217,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.name,
             Self::Tuic(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
+            Self::Ssr(proxy) => &proxy.name,
             Self::Snell(proxy) => &proxy.name,
             Self::Ssh(proxy) => &proxy.name,
             Self::Mieru(proxy) => &proxy.name,
@@ -236,6 +242,7 @@ impl Entry {
             Self::Trojan(_) => "Trojan",
             Self::Tuic(_) => "Tuic",
             Self::Shadowsocks(_) => "Shadowsocks",
+            Self::Ssr(_) => "ShadowsocksR",
             Self::Snell(_) => "Snell",
             Self::Ssh(_) => "Ssh",
             Self::Mieru(_) => "Mieru",
@@ -258,6 +265,7 @@ impl Entry {
             Self::Hysteria(_) | Self::Hysteria2(_) | Self::Tuic(_) => true,
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
+            Self::Ssr(proxy) => proxy.udp,
             Self::Snell(proxy) => proxy.udp,
             Self::Ssh(_) => false,
             Self::Mieru(proxy) => proxy.udp,
@@ -282,6 +290,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.server,
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
+            Self::Ssr(proxy) => return proxy.server.as_ref(),
             Self::Snell(proxy) => &proxy.server,
             Self::Ssh(proxy) => &proxy.server,
             Self::Mieru(proxy) => &proxy.server,
@@ -300,6 +309,7 @@ impl Entry {
             Self::Http(proxy) => &proxy.dialer_proxy,
             Self::Socks5(proxy) => &proxy.dialer_proxy,
             Self::Shadowsocks(proxy) => &proxy.dialer_proxy,
+            Self::Ssr(proxy) => &proxy.dialer_proxy,
             Self::Trojan(proxy) => &proxy.dialer_proxy,
             Self::AnyTls(proxy) => &proxy.dialer_proxy,
             Self::Snell(proxy) => &proxy.dialer_proxy,
@@ -319,8 +329,10 @@ impl Entry {
     }
 
     pub(crate) fn wraps_dialer_stream(&self) -> bool {
-        matches!(self, Self::Http(_) | Self::Socks5(_) | Self::Shadowsocks(_))
-            && !self.dialer_proxy().is_empty()
+        matches!(
+            self,
+            Self::Http(_) | Self::Socks5(_) | Self::Shadowsocks(_) | Self::Ssr(_)
+        ) && !self.dialer_proxy().is_empty()
     }
 
     pub(crate) fn dialing(&self) -> Option<&Dialing> {
@@ -329,6 +341,7 @@ impl Entry {
             Self::Http(node) => Some(&node.dialing),
             Self::Socks5(node) => Some(&node.dialing),
             Self::Shadowsocks(node) => Some(&node.dialing),
+            Self::Ssr(node) => Some(&node.dialing),
             Self::Trojan(node) => Some(&node.dialing),
             Self::AnyTls(node) => Some(&node.dialing),
             Self::Vless(node) => Some(&node.dialing),
@@ -358,6 +371,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.id,
             Self::Tuic(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
+            Self::Ssr(proxy) => &proxy.id,
             Self::Snell(proxy) => &proxy.id,
             Self::Ssh(proxy) => &proxy.id,
             Self::Mieru(proxy) => &proxy.id,
@@ -382,6 +396,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.health,
             Self::Tuic(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
+            Self::Ssr(proxy) => &proxy.health,
             Self::Snell(proxy) => &proxy.health,
             Self::Ssh(proxy) => &proxy.health,
             Self::Mieru(proxy) => &proxy.health,
@@ -422,6 +437,7 @@ impl Entry {
             }
             RawAdapter::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawAdapter::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
+            RawAdapter::Ssr(options) => Self::Ssr(Box::new(Ssr::new(options)?)),
             RawAdapter::Shadowsocks(options) => {
                 Self::Shadowsocks(Shadowsocks::new(options, directory)?)
             }
