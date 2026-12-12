@@ -11,6 +11,7 @@ import struct
 from tempfile import TemporaryDirectory
 from threading import Thread
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, request
 from http_inbound_cases import ForwardHttpRelay, ForwardSocksRelay, forward_relay
 from reload_cases import available_ports, wait_for_controller
@@ -253,6 +254,7 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
                         wire = wire[:1]
                     results[key + "-wire"] = wire
     results.update(exercise_gost_udp_targets(binary, running_service, socks_address))
+    results.update(exercise_gost_switch(binary, running_service, socks_address))
     return results
 
 
@@ -318,4 +320,90 @@ def exercise_gost_udp_targets(binary, running_service, socks_address):
                         results[f"{key}-hop-{i}"] = [
                             [op, host, dest_port == nodes[i + 1]["port"]] for op, host, dest_port, *_ in records
                         ]
+    return results
+
+
+def exercise_gost_switch(binary, running_service, socks_address):
+    results = {}
+    with stream_origin() as ready:
+        for via in (False, True):
+            with ExitStack() as stack:
+                nodes, paths, records = [], [], []
+                for name, handler in (("Left", ForwardHttpRelay), ("Right", ForwardSocksRelay)):
+                    if via:
+                        hop = stack.enter_context(forward_relay(handler))
+                        records.append(hop.requests)
+                        port = hop.server_address[1]
+                        kind = "http" if name == "Left" else "socks5"
+                    else:
+                        paths.append([])
+                        port, _ = stack.enter_context(relay_server(datagrams=paths[-1]))
+                        kind = "gost-relay"
+                    nodes.append({"name": name, "type": kind, "server": LOOPBACK, "port": port, "udp": not via})
+                if via:
+                    paths.append([])
+                    port, _ = stack.enter_context(relay_server(datagrams=paths[-1]))
+                    nodes.append({
+                        "name": "Relay", "type": "gost-relay", "server": LOOPBACK,
+                        "port": port, "udp": True, "dialer-proxy": "Pick",
+                    })
+                proxy, controller = available_ports(2, udp=True)
+                config = {
+                    "mixed-port": proxy, "secret": SECRET,
+                    "external-controller": f"{LOOPBACK}:{controller}", "proxies": nodes,
+                    "proxy-groups": [{"type": "select", "name": "Pick", "proxies": ["Left", "Right"]}],
+                    "rules": [
+                        f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT",
+                        "MATCH,Relay" if via else "MATCH,Pick",
+                    ],
+                }
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_controller(controller)
+                    wait_for_stream(proxy, ready)
+                    dest = (LOOPBACK, proxy)
+                    addr = b"\0\0\0" + socks_address(LOOPBACK, 12346)
+                    key = "gost-relay-switch-" + ("dialer" if via else "node")
+                    clients = [stack.enter_context(udp_socket(timeout=3)) for _ in range(3)]
+
+                    def send(index, data):
+                        client = clients[index]
+                        client.sendto(addr + data, dest)
+                        assert client.recvfrom(65535) == (addr + b"echo" + data, dest)
+
+                    def find(state, index):
+                        source_port = str(clients[index].getsockname()[1])
+                        for item in state["connections"] or []:
+                            meta = item["metadata"]
+                            if meta["network"] == "udp" and meta["sourcePort"] == source_port:
+                                return item
+                        return None
+
+                    def select(name):
+                        return request(controller, "/proxies/Pick", "PUT", value={"name": name})["status"]
+
+                    send(0, b"first")
+                    initial = find(wait_snapshot(controller, lambda state: find(state, 0)), 0)
+                    results[key + "-select"] = select("Right")
+                    send(0, b"retained")
+                    send(1, b"new")
+                    results[key + "-restore"] = select("Left")
+                    send(1, b"again")
+                    send(2, b"restored")
+                    state = wait_snapshot(controller, lambda state: all(find(state, i) for i in range(3)))
+                    results[key + "-stable"] = initial["id"] == find(state, 0)["id"]
+                    results[key + "-chains"] = [find(state, i)["chains"] for i in range(3)]
+                    # 同一来源在原连接关闭后应使用最新选择，其他来源保留原路径。
+                    closed = find(state, 1)["id"]
+                    results[key + "-close"] = request(controller, "/connections/" + closed, "DELETE")["status"]
+                    wait_snapshot(controller, lambda snapshot: find(snapshot, 1) is None)
+                    send(1, b"reopened")
+                    state = wait_snapshot(controller, lambda snapshot: find(snapshot, 1))
+                    results[key + "-reopened"] = {
+                        "different": find(state, 1)["id"] != closed,
+                        "chains": find(state, 1)["chains"],
+                        "other-unaffected": find(state, 0)["id"] == initial["id"],
+                    }
+                    results[key + "-paths"] = [[data.decode() for data in path] for path in paths]
+                    if via:
+                        results[key + "-hops"] = [queue.qsize() for queue in records]
     return results

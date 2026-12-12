@@ -610,6 +610,8 @@ GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP �
 
 可用 `dialer-proxy` 指定 HTTP CONNECT 或 SOCKS5 前置代理。两种前置代理都只需支持 TCP。在 5 秒的重试期限内，UDP 关联握手被拒绝或上游提前断开时，客户端会重新连接前置代理并再次请求关联，含首次拨号最多尝试 10 次。首个数据报会等到关联建立后再发送。
 
+通过 `select` 组切换 GOST Relay 节点或前置代理时，已建立的 UDP 关联仍沿原路径转发，新关联使用当前选择。若要让现有来源立即改走新路径，可用控制器的 `DELETE /connections/{id}` 关闭该关联。下一份数据报会重新建立关联。
+
 上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
 
 ## 配置 OpenVPN 出站
