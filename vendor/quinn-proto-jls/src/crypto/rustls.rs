@@ -196,7 +196,9 @@ impl crypto::Session for TlsSession {
 
         let (nonce, key) = match self.version {
             Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            Version::V2 => (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2),
+            Version::V2 | Version::V2LegacyKeyUpdate => {
+                (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2)
+            }
             Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
             _ => unreachable!(),
         };
@@ -595,7 +597,9 @@ impl crypto::ServerConfig for QuicServerConfig {
         let version = interpret_version(version).unwrap();
         let (nonce, key) = match version {
             Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            Version::V2 => (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2),
+            Version::V2 | Version::V2LegacyKeyUpdate => {
+                (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2)
+            }
             Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
             _ => unreachable!(),
         };
@@ -709,7 +713,7 @@ fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
     match version {
         0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
         0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
-        crate::VERSION_2 => Ok(Version::V2),
+        crate::VERSION_2 => Ok(Version::V2LegacyKeyUpdate),
         _ => Err(UnsupportedVersion),
     }
 }

@@ -1011,6 +1011,8 @@ listeners:
 
 UDP 默认通过 QUIC 数据报传输。出站设置 `udp-over-stream: true` 后改用 QUIC 流，可转发超过单个 QUIC 数据报上限的 UDP 包。出站可通过 `dialer-proxy` 使用支持 UDP 的 SOCKS5 节点。
 
+两端均可通过 `max-datagram-frame-size` 设置接收的 QUIC 数据报帧上限，默认 1400 字节。设为 `-1` 进入 QUIC 数据报仅发送模式。可用 UDP 载荷要扣除 QUIC 帧和 ShadowQUIC 上下文 ID 的开销，并受路径 MTU 限制。
+
 ## 配置 VMess 出站
 
 ```yaml

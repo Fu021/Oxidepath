@@ -44,6 +44,7 @@ pub(crate) struct Options {
     recv_window_conn: i64,
     recv_window: i64,
     max_open_streams: i64,
+    max_datagram_frame_size: i64,
     disable_mtu_discovery: bool,
     congestion_controller: String,
     dialer_proxy: String,
@@ -113,8 +114,8 @@ impl ShadowQuic {
             .keep_alive_interval(
                 (options.keep_alive_interval > 0)
                     .then(|| Duration::from_millis(options.keep_alive_interval as u64)),
-            )
-            .datagram_receive_buffer_size(Some(1024 * 1024));
+            );
+        shadowquic::configure_datagrams(&mut transport, options.max_datagram_frame_size)?;
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }

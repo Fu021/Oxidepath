@@ -48,6 +48,7 @@ pub(super) struct Options {
     pub(super) max_idle_time: u64,
     pub(super) recv_window_conn: u64,
     pub(super) recv_window: u64,
+    pub(super) max_datagram_frame_size: i64,
     pub(super) disable_mtu_discovery: bool,
     pub(super) congestion: String,
 }
@@ -132,8 +133,8 @@ impl Server {
                 })
                 .try_into()
                 .map_err(io::Error::other)?,
-            ))
-            .datagram_receive_buffer_size(Some(1024 * 1024));
+            ));
+        shadowquic::configure_datagrams(&mut transport, options.max_datagram_frame_size)?;
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
@@ -273,6 +274,22 @@ async fn forward_udp(
     manager: &Arc<Manager>,
     user: &str,
 ) -> io::Result<()> {
+    loop {
+        match relay_udp(&mut association, peer, snapshot, manager, user).await {
+            // An oversized reply ends the target-side relay session in mihomo.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+            result => return result,
+        }
+    }
+}
+
+async fn relay_udp(
+    association: &mut Association,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+    user: &str,
+) -> io::Result<()> {
     let (forward, packets) = mpsc::channel(128);
     let (reply, mut replies) = mpsc::channel(128);
     let relay = socks5_udp::run_session(
@@ -295,10 +312,7 @@ async fn forward_udp(
                 response = replies.recv() => {
                     let Some((source, payload)) = response else { return Ok(()); };
                     let target = Target { host: source.ip().to_string(), port: source.port() };
-                    match association.send(&target, &payload).await {
-                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
-                        result => result?,
-                    }
+                    association.send(&target, &payload).await?;
                 }
             }
         }

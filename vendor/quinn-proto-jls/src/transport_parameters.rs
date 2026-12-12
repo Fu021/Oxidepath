@@ -169,7 +169,12 @@ impl TransportParameters {
             .into(),
             max_datagram_frame_size: config
                 .datagram_receive_buffer_size
-                .map(|x| (x.min(u16::MAX.into()) as u16).into()),
+                .map(|budget| {
+                    config
+                        .max_datagram_frame_size
+                        .unwrap_or_else(|| (budget.min(u16::MAX.into()) as u16).into())
+                })
+                .filter(|frame_size| frame_size.into_inner() != 0),
             grease_quic_bit: endpoint_config.grease_quic_bit,
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),

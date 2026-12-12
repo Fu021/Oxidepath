@@ -137,8 +137,7 @@ pub(crate) struct RawListener {
     recv_window_conn: Option<u64>,
     recv_window: Option<u64>,
     disable_mtu_discovery: Option<bool>,
-    #[serde(rename = "max-datagram-frame-size")]
-    _max_datagram_frame_size: Option<usize>,
+    max_datagram_frame_size: Option<i64>,
     cwnd: Option<i64>,
     bbr_profile: Option<String>,
     initial_stream_receive_window: Option<u64>,
@@ -369,6 +368,7 @@ impl NamedListener {
                 max_idle_time: raw.max_idle_time.unwrap_or_default(),
                 recv_window_conn: raw.recv_window_conn.unwrap_or_default(),
                 recv_window: raw.recv_window.unwrap_or_default(),
+                max_datagram_frame_size: raw.max_datagram_frame_size.unwrap_or_default(),
                 disable_mtu_discovery: raw.disable_mtu_discovery.unwrap_or_default(),
                 congestion: raw.congestion_controller.unwrap_or_default(),
             })

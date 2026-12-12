@@ -32,6 +32,32 @@ class ReplyAfterEof(socketserver.BaseRequestHandler):
             pass
 
 
+def observe_frame_limit(results, prefix, limit, sender, proxy, origin, address):
+    if limit is None:
+        payload = b"shadowquic send only"
+        sender.sendto(b"\0\0\0" + address + payload, (LOOPBACK, proxy))
+        received, peer = origin.recvfrom(65535)
+        results[prefix + "request"] = received == payload
+        origin.sendto(received, peer)
+        try:
+            sender.recvfrom(65535)
+            results[prefix + "reply"] = True
+        except TimeoutError:
+            results[prefix + "reply"] = False
+        sender.sendto(b"\0\0\0" + address + payload, (LOOPBACK, proxy))
+        received, new_peer = origin.recvfrom(65535)
+        results[prefix + "next-request"] = received == payload and new_peer != peer
+        return
+
+    peer = wait_for_udp(sender, proxy, origin, address)
+    for size in (limit, limit + 1):
+        try:
+            results[prefix + str(size)] = round_trip(sender, proxy, origin, address, address, bytes(size)) == peer
+        except TimeoutError:
+            results[prefix + str(size)] = False
+    results[prefix + "reuse-target-socket"] = round_trip(sender, proxy, origin, address, address) == peer
+
+
 def exercise_shadowquic(binary, reference, running_service, check_config, socks_address, *, server_binary=None):
     results = {}
     node = {
@@ -57,7 +83,12 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
             ("stream", {"udp-over-stream": True, "udp": False}, {}),
             ("dialer", {"dialer-proxy": "Hop"}, {}),
             ("v2", {"quic-versions": ["v2"], "alpn": ["test"]}, {"quic-versions": ["v2"], "alpn": ["test"]}),
+            ("frame-limit-server", {}, {"max-datagram-frame-size": 512}),
+            ("frame-limit-client", {"max-datagram-frame-size": 512}, {}),
+            ("frame-limit-send-only", {"max-datagram-frame-size": -1}, {}),
         )
+        # Frame overhead is 3 bytes, the context ID takes 2 and the echo adds 5.
+        frame_limit_probes = {"frame-limit-server": 507, "frame-limit-client": 502, "frame-limit-send-only": None}
         for label, client_options, server_options in modes:
             upstream, listener, proxy, controller, listener_api = available_ports(5, udp=True)
             relay = node | client_options | {"port": upstream}
@@ -99,6 +130,10 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
                 wait_for_controller(listener_api)
                 wait_for_stream(proxy, ready)
                 prefix = f"shadowquic-{label}-"
+                addr4 = socks_address(*target4.getsockname())
+                if label in frame_limit_probes:
+                    observe_frame_limit(results, prefix, frame_limit_probes[label], first, proxy, target4, addr4)
+                    continue
                 view = request(controller, "/proxies/Relay")["body"]
                 results[prefix + "view"] = {field: view.get(field) for field in ("type", "udp", "uot")}
                 results[prefix + "tcp-domain"] = stream_probe(proxy, TARGET, origin, STREAM_PAYLOAD)
@@ -107,7 +142,6 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
                 with ThreadPoolExecutor(max_workers=3) as workers:
                     parallel = [workers.submit(stream_probe, proxy, LOOPBACK, origin, bytes([i]) * 8192) for i in range(3)]
                     results[prefix + "tcp-concurrent"] = all(future.result() for future in parallel)
-                addr4 = socks_address(*target4.getsockname())
                 addr6 = socks_address(*target6.getsockname()[:2])
                 peer = wait_for_udp(first, proxy, target4, addr4)
                 results[prefix + "udp-ipv6"] = round_trip(first, proxy, target6, addr6, addr6)[0] == "::1"
@@ -134,6 +168,15 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
                         results[prefix + "unauthenticated-forward"] = len(packet) >= 1200 and bool(packet[0] & 0x80)
                     except TimeoutError:
                         results[prefix + "unauthenticated-forward"] = False
+                if label == "v2":
+                    # quic-go rotates its first 1-RTT keys after 100 packets.
+                    try:
+                        results[prefix + "key-update"] = all(
+                            stream_probe(proxy, LOOPBACK, origin, b"quic-v2-key-update", timeout=2)
+                            for _ in range(128)
+                        )
+                    except (ConnectionError, TimeoutError):
+                        results[prefix + "key-update"] = False
     return results
 
 

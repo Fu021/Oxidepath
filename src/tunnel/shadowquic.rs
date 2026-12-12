@@ -10,7 +10,7 @@ use std::{
 };
 
 use hyper::body::Bytes;
-use quinn_jls::{Connection, RecvStream, SendDatagramError, SendStream};
+use quinn_jls::{Connection, RecvStream, SendDatagramError, SendStream, TransportConfig, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Notify, mpsc},
@@ -24,11 +24,28 @@ use super::{Target, sudoku};
 pub(crate) const CONNECT: u8 = 1;
 pub(crate) const ASSOCIATE_DATAGRAM: u8 = 3;
 pub(crate) const ASSOCIATE_STREAM: u8 = 4;
+const DEFAULT_DATAGRAM_FRAME_SIZE: u32 = 1400;
 const PENDING_PER_CONTEXT: usize = 32;
 const MAX_PENDING_CONTEXTS: usize = 1024;
 const UDP_QUEUE: usize = 128;
 
 type Sender = mpsc::Sender<(Target, Vec<u8>)>;
+
+pub(crate) fn configure_datagrams(
+    transport: &mut TransportConfig,
+    frame_size: i64,
+) -> io::Result<()> {
+    let frame_size = match frame_size {
+        0 => DEFAULT_DATAGRAM_FRAME_SIZE.into(),
+        -1 => 0u32.into(),
+        value => VarInt::from_u64(u64::try_from(value).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?,
+    };
+    transport
+        .datagram_receive_buffer_size(Some(1024 * 1024))
+        .max_datagram_frame_size(Some(frame_size));
+    Ok(())
+}
 
 pub(crate) struct ClientStream {
     send: SendStream,
@@ -223,7 +240,9 @@ impl Association {
             packet.extend_from_slice(&id.to_be_bytes());
             packet.extend_from_slice(payload);
             match self.session.connection.send_datagram(Bytes::from(packet)) {
-                Err(SendDatagramError::TooLarge) => Err(io::ErrorKind::InvalidInput.into()),
+                Err(SendDatagramError::TooLarge | SendDatagramError::UnsupportedByPeer) => {
+                    Err(io::ErrorKind::InvalidInput.into())
+                }
                 result => result.map_err(io::Error::other),
             }
         }

@@ -6,7 +6,7 @@ use tracing::{debug, trace};
 
 use super::{Connection, Event};
 use crate::{
-    TransportError,
+    TransportError, VarInt,
     frame::{Datagram, FrameStruct},
 };
 
@@ -83,12 +83,13 @@ impl Datagrams<'_> {
         let max_size = self.conn.path.current_mtu() as usize
             - self.conn.predict_1rtt_overhead(None)
             - Datagram::SIZE_BOUND;
-        let limit = self
+        let frame_size = self
             .conn
             .peer_params
             .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
+            .into_inner();
+        let encoded_length = VarInt(frame_size.saturating_sub(2)).size() as u64;
+        let limit = frame_size.saturating_sub(1 + encoded_length);
         Some(limit.min(max_size as u64) as usize)
     }
 
