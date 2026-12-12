@@ -1,7 +1,10 @@
 //! Sudoku obfuscation tables: each plaintext byte maps to 4×4 Sudoku puzzles whose four
 //! hints are spread over wire bytes by a byte layout.
 
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{Arc, LazyLock},
+};
 
 use aws_lc_rs::digest::{SHA256, digest};
 
@@ -36,6 +39,47 @@ fn all_grids() -> Vec<Grid> {
     backtrack(&mut [0; 16], 0, &mut grids);
     grids
 }
+
+struct Puzzles {
+    grid: Grid,
+    positions: Vec<[u8; 4]>,
+}
+
+// Clue uniqueness depends on the Sudoku solutions alone. Key shuffling and
+// wire layouts only determine which byte and hint encoding a solution uses.
+static PUZZLES: LazyLock<Vec<Puzzles>> = LazyLock::new(|| {
+    const EMPTY: usize = GRIDS;
+    const AMBIGUOUS: usize = GRIDS + 1;
+
+    let mut puzzles: Vec<_> = all_grids()
+        .into_iter()
+        .map(|grid| Puzzles {
+            grid,
+            positions: Vec::new(),
+        })
+        .collect();
+    for a in 0..16u8 {
+        for b in a + 1..16 {
+            for c in b + 1..16 {
+                for d in c + 1..16 {
+                    let positions = [a, b, c, d];
+                    let mut owners = [EMPTY; 256];
+                    for (index, puzzle) in puzzles.iter().enumerate() {
+                        let [w, x, y, z] = positions.map(|pos| puzzle.grid[usize::from(pos)] - 1);
+                        let owner = &mut owners[usize::from((w << 6) | (x << 4) | (y << 2) | z)];
+                        *owner = if *owner == EMPTY { index } else { AMBIGUOUS };
+                    }
+                    for index in owners {
+                        if let Some(puzzle) = puzzles.get_mut(index) {
+                            puzzle.positions.push(positions);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    puzzles
+});
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
@@ -260,49 +304,37 @@ pub(crate) struct Direction {
 
 impl Direction {
     fn new(key: &str, layout: Layout) -> Self {
-        let mut grids = all_grids();
+        let mut grids: Vec<_> = PUZZLES.iter().collect();
         let sum = digest(&SHA256, key.as_bytes());
         let seed = i64::from_be_bytes(sum.as_ref()[..8].try_into().expect("8 bytes"));
         GoRand::new(seed).shuffle(&mut grids);
 
         let mut hint_sets = Box::new([[0u64; 5]; 128]);
-        for (rank, grid) in grids.iter().enumerate() {
-            for (position, &value) in grid.iter().enumerate() {
+        for (rank, puzzle) in grids.iter().enumerate() {
+            for (position, &value) in puzzle.grid.iter().enumerate() {
                 hint_sets[position << 2 | usize::from(value - 1)][rank >> 6] |= 1 << (rank & 63);
             }
         }
-        let mut direction = Self {
-            layout,
-            puzzles: Vec::with_capacity(256),
-            hint_sets,
-        };
-        let mut combinations = Vec::with_capacity(1820);
-        for a in 0..16u8 {
-            for b in a + 1..16 {
-                for c in b + 1..16 {
-                    for d in c + 1..16 {
-                        combinations.push([a, b, c, d]);
-                    }
-                }
-            }
-        }
-        for grid in &grids[..256] {
-            let mut puzzles = Vec::new();
-            for positions in &combinations {
-                let hints =
-                    positions.map(|position| position << 2 | (grid[usize::from(position)] - 1));
-                if direction.decode(hints).is_none() {
-                    continue;
-                }
-                let bytes = positions.map(|position| {
-                    direction.layout.encode_hint[usize::from(grid[usize::from(position)] - 1)]
-                        [usize::from(position)]
+        let puzzles = grids[..256]
+            .iter()
+            .map(|puzzle| {
+                let wire: [u8; 16] = std::array::from_fn(|pos| {
+                    layout.encode_hint[usize::from(puzzle.grid[pos] - 1)][pos]
                 });
-                puzzles.push(u32::from_le_bytes(bytes));
-            }
-            direction.puzzles.push(puzzles);
+                puzzle
+                    .positions
+                    .iter()
+                    .map(|positions| {
+                        u32::from_le_bytes(positions.map(|pos| wire[usize::from(pos)]))
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            layout,
+            puzzles,
+            hint_sets,
         }
-        direction
     }
 
     /// The plaintext byte whose puzzle is exactly these four hint indexes.
