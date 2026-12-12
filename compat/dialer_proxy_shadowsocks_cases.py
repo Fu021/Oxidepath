@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import ssl
@@ -16,6 +17,15 @@ from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
 
 
+@contextmanager
+def ready_server(reference, running_service, config, mixed, ready, environment=None):
+    # The reference binds its listeners before enabling non-internal traffic.
+    # Check forwarding on a separate port without consuming a plugin request.
+    with running_service(reference, json.dumps(config | {"mixed-port": mixed}), mixed, environment=environment):
+        wait_for_stream(mixed, ready)
+        yield
+
+
 def exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address):
     results = {}
     for cipher, key in (("aes-128-gcm", PASSWORD), ("2022-blake3-aes-128-gcm", password(16, 1))):
@@ -24,7 +34,7 @@ def exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_
                 stream_origin() as origin, stream_origin() as ready, health_relay(LOOPBACK) as relay,
                 udp_socket(timeout=3) as target, udp_socket(timeout=3) as client,
             ):
-                upstream, proxy, controller = available_ports(3, udp=True)
+                upstream, proxy, controller, mixed = available_ports(4, udp=True)
                 listener = {
                     "name": "Server", "type": "shadowsocks", "listen": LOOPBACK,
                     "port": upstream, "cipher": cipher, "password": key, "udp": False,
@@ -46,7 +56,7 @@ def exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_
                     "rules": ["MATCH,DIRECT"],
                 }
                 with (
-                    running_service(reference, json.dumps(server), upstream),
+                    ready_server(reference, running_service, server, mixed, ready),
                     running_service(binary, json.dumps(config), proxy),
                 ):
                     wait_for_controller(controller)
@@ -80,7 +90,7 @@ def exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_a
         tls = make_tls_context(certificate, key)
         for version, fingerprint in ((1, ""), (2, "chrome"), (3, "firefox")):
             tls_version = ssl.TLSVersion.TLSv1_2 if version == 1 else ssl.TLSVersion.TLSv1_3
-            upstream, = available_ports(1, udp=True)
+            upstream, mixed = available_ports(2, udp=True)
             node = base_node(upstream) | {
                 "plugin": "shadow-tls", "client-fingerprint": fingerprint,
                 "plugin-opts": {"version": version, "host": SERVER_NAME, "password": OUTER_PASSWORD},
@@ -93,12 +103,12 @@ def exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_a
                 if version == 3:
                     listener["users"] = [{"name": "user", "password": OUTER_PASSWORD}]
                 server = server_config(upstream, {"shadow-tls": listener})
-                with running_service(reference, json.dumps(server), upstream, environment=trust):
+                with ready_server(reference, running_service, server, mixed, ready, trust):
                     results[f"dialer-proxy-ss-shadowtls-{version}"] = exercise_plugin(
                         binary, running_service, socks_address, node, origin, ready, trust,
                     )
-        upstream, = available_ports(1, udp=True)
-        with running_service(reference, json.dumps(server_config(upstream, {})), upstream):
+        upstream, mixed = available_ports(2, udp=True)
+        with ready_server(reference, running_service, server_config(upstream, {}), mixed, ready):
             for label, mux, secured, fast in (
                 ("ws-mux", True, False, False), ("wss", False, True, False), ("upgrade-fast", False, False, True),
             ):
@@ -166,7 +176,7 @@ def exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_addre
             ("2022-blake3-aes-128-gcm", password(16, 1)),
             ("2022-blake3-chacha8-poly1305", password(32, 1)),
         ):
-            upstream, first, controller, proxy = available_ports(4, udp=True)
+            upstream, first, controller, proxy, mixed = available_ports(5, udp=True)
             server = server_config(upstream, {"cipher": cipher, "password": key, "udp": True})
             first_config = {
                 "mixed-port": first, "external-controller": f"{LOOPBACK}:{controller}",
@@ -183,7 +193,7 @@ def exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_addre
                 "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,SS"],
             }
             with (
-                running_service(reference, json.dumps(server), upstream),
+                ready_server(reference, running_service, server, mixed, ready),
                 running_service(reference, json.dumps(first_config), first),
                 running_service(binary, json.dumps(config), proxy),
                 udp_socket(timeout=3) as client, udp_socket(timeout=3) as target,
