@@ -49,6 +49,7 @@ use futures_util::future::BoxFuture;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     net::TcpStream,
+    time::{Duration, Instant, sleep, timeout, timeout_at},
 };
 use tokio_util::either::Either;
 
@@ -165,17 +166,50 @@ fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
     )))))
 }
 
+const DIAL_BUDGET: Duration = Duration::from_secs(5);
+
 pub(crate) async fn dial(
     route: &Route,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
+    limit: Option<Duration>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let policy = &route.selection.policy;
-    let attempt = || dial_policy(policy, &route.target, config, resolver);
-    let Policy::Proxy(proxy) = policy else {
-        return attempt().await;
+    if let Policy::Proxy(proxy) = policy
+        && let Entry::GostRelay(relay) = proxy.as_ref()
+    {
+        let (stream, remote) = retry_gost_handshake(|deadline| {
+            relay.connect_routed(&route.target, config, resolver, deadline)
+        })
+        .await?;
+        return Ok((chained_stream(stream), remote));
+    }
+    let open = async {
+        let attempt = || dial_policy(policy, &route.target, config, resolver);
+        match policy {
+            Policy::Proxy(proxy) => retry_proxy_handshake(proxy, attempt).await,
+            _ => attempt().await,
+        }
     };
-    retry_proxy_handshake(proxy, attempt).await
+    match limit {
+        Some(limit) => timeout(limit, open).await?,
+        None => open.await,
+    }
+}
+
+pub(crate) async fn retry_gost_handshake<Value, Attempt>(
+    attempt: impl Fn(Instant) -> Attempt,
+) -> io::Result<Value>
+where
+    Attempt: Future<Output = io::Result<Value>>,
+{
+    let deadline = Instant::now() + DIAL_BUDGET;
+    retry_dial(
+        || attempt(deadline),
+        retryable_handshake_error,
+        Some(deadline),
+    )
+    .await
 }
 
 pub(crate) async fn retry_proxy_handshake<Value, Attempt>(
@@ -185,15 +219,25 @@ pub(crate) async fn retry_proxy_handshake<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
-    let retryable: fn(&io::Error) -> bool = match proxy {
-        Entry::Hysteria2(_) => return hysteria2::retry_handshake(attempt).await,
+    match proxy {
+        Entry::Hysteria2(_) => hysteria2::retry_handshake(attempt).await,
         Entry::Mux(mux) if mux.uses_brutal() => {
-            |error| error.kind() == io::ErrorKind::ConnectionRefused
+            retry_dial(
+                attempt,
+                |error| error.kind() == io::ErrorKind::ConnectionRefused,
+                None,
+            )
+            .await
         }
-        Entry::Http(_) | Entry::GostRelay(_) | Entry::Socks5(_) => retryable_handshake_error,
-        _ => return attempt().await,
-    };
-    retry_dial(attempt, retryable).await
+        Entry::Http(_) | Entry::Socks5(_) => {
+            timeout(
+                DIAL_BUDGET,
+                retry_dial(attempt, retryable_handshake_error, None),
+            )
+            .await?
+        }
+        _ => attempt().await,
+    }
 }
 
 fn retryable_handshake_error(error: &io::Error) -> bool {
@@ -213,12 +257,12 @@ fn retryable_handshake_error(error: &io::Error) -> bool {
 async fn retry_dial<Value, Attempt>(
     attempt: impl Fn() -> Attempt,
     retryable: impl Fn(&io::Error) -> bool,
+    retry_until: Option<Instant>,
 ) -> io::Result<Value>
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
     use rand::Rng;
-    use tokio::time::{Duration, sleep};
 
     let mut result = attempt().await;
     for exponent in 0..9 {
@@ -226,7 +270,14 @@ where
             break;
         }
         let delay = rand::rng().random_range(10..=(10u64 << exponent).min(1000));
-        sleep(Duration::from_millis(delay)).await;
+        let wait = sleep(Duration::from_millis(delay));
+        if let Some(deadline) = retry_until {
+            if timeout_at(deadline, wait).await.is_err() || Instant::now() >= deadline {
+                break;
+            }
+        } else {
+            wait.await;
+        }
         result = attempt().await;
     }
     result

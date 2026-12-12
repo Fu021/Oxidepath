@@ -27,7 +27,8 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, hysteria, hysteria2, retry_proxy_handshake, route_target,
+        Network, Route, Target, hysteria, hysteria2, retry_gost_handshake, retry_proxy_handshake,
+        route_target,
         sniffer::{Detected, UdpProbe},
         statistics::{Guard, Manager, Metadata},
     },
@@ -740,7 +741,19 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::GostRelay(_) | Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
+                    && let Entry::GostRelay(proxy) = entry.udp_adapter()
+                {
+                    let open = retry_gost_handshake(|deadline| {
+                        proxy.associate(address, config, snapshot.resolver.as_ref(), Some(deadline))
+                    });
+                    let Ok(Ok(opened)) = timeout_at(expires, open).await else {
+                        break;
+                    };
+                    framed = Some(FramedAssociation::GostRelay(Box::new(opened)));
+                }
+                if let Some((selection, ..)) = &route_info
+                    && let Policy::Proxy(entry) = &selection.policy
+                    && matches!(entry.udp_adapter(), Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
@@ -750,9 +763,6 @@ pub(super) async fn run_session(
                                     .await.map(Box::new).map(FramedAssociation::Snell)
                             }
                             Entry::Mieru(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mieru),
-                            adapter @ Entry::GostRelay(proxy) => retry_proxy_handshake(adapter, || {
-                                proxy.associate(address, config, snapshot.resolver.as_ref())
-                            }).await.map(Box::new).map(FramedAssociation::GostRelay),
                             Entry::Ssr(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Ssr),
                             Entry::Sudoku(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Sudoku),
                             Entry::TrustTunnel(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::TrustTunnel),

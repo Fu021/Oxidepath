@@ -238,7 +238,7 @@ pub(crate) async fn retry_handshake<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
-    super::retry_dial(attempt, is_handshake_timeout).await
+    super::retry_dial(attempt, is_handshake_timeout, None).await
 }
 
 impl Dialer {

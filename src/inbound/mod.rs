@@ -9,7 +9,6 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional},
     net::TcpStream,
-    time::timeout,
 };
 use tokio_rustls::server::TlsStream;
 
@@ -442,12 +441,13 @@ impl Peer {
                 (rejected(false), String::new())
             }
             _ => {
-                let (stream, remote) = timeout(
-                    DIAL_TIMEOUT,
-                    dial(&route, config, snapshot.resolver.as_ref()),
+                let (stream, remote) = dial(
+                    &route,
+                    config,
+                    snapshot.resolver.as_ref(),
+                    Some(DIAL_TIMEOUT),
                 )
                 .await
-                .unwrap_or_else(|elapsed| Err(elapsed.into()))
                 .inspect_err(|error| manager.dial_failed(&route, self.source, error))?;
                 (stream, remote.to_string())
             }

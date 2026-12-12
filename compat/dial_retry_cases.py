@@ -6,6 +6,7 @@ import struct
 from queue import Queue
 
 from controller_cases import LOOPBACK, TIMEOUT
+from dial_time_cases import exercise_dial_time
 from http_inbound_cases import forward_relay
 from reload_cases import available_ports
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
@@ -165,4 +166,8 @@ def exercise_socks_retry(binary, running_service, socks_address):
 
 
 def exercise_dial_retry(binary, running_service, socks_address):
-    return exercise_tcp_retry(binary, running_service) | exercise_socks_retry(binary, running_service, socks_address)
+    return (
+        exercise_tcp_retry(binary, running_service)
+        | exercise_socks_retry(binary, running_service, socks_address)
+        | exercise_dial_time(binary, running_service, socks_address)
+    )

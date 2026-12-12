@@ -150,7 +150,7 @@ impl Datagram {
             )),
             Entry::GostRelay(proxy) => Transport::GostRelay(Box::new(
                 proxy
-                    .associate(address, config, Some(dialer.resolver))
+                    .associate(address, config, Some(dialer.resolver), None)
                     .await?,
             )),
             Entry::Masque(proxy) => Transport::Ip(Box::new(

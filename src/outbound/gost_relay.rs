@@ -9,7 +9,7 @@ use std::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
 use crate::{
@@ -123,7 +123,7 @@ impl GostRelay {
         })
     }
 
-    async fn open(
+    async fn send_request(
         &self,
         target: &Target,
         config: &Arc<Config>,
@@ -162,6 +162,23 @@ impl GostRelay {
         let request = self.request(target, udp)?;
         stream.write_all(&request).await?;
         stream.flush().await?;
+        Ok((stream, remote))
+    }
+
+    async fn open(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        udp: bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        let send = self.send_request(target, config, resolver, udp);
+        let (mut stream, remote) = match deadline {
+            Some(limit) => timeout_at(limit, send).await??,
+            None => send.await?,
+        };
+        // The relay reads its response outside the dial context.
         let mut header = [0; 4];
         stream.read_exact(&mut header).await?;
         if header[0] != VERSION {
@@ -213,9 +230,20 @@ impl GostRelay {
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         timeout(
             Duration::from_secs(10),
-            self.open(target, config, resolver, false),
+            self.open(target, config, resolver, false, None),
         )
         .await?
+    }
+
+    pub async fn connect_routed(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        deadline: Instant,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        self.open(target, config, resolver, false, Some(deadline))
+            .await
     }
 
     pub async fn associate(
@@ -223,12 +251,13 @@ impl GostRelay {
         address: SocketAddr,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
+        deadline: Option<Instant>,
     ) -> io::Result<Association> {
         let target = Target {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        let (stream, _) = self.open(&target, config, resolver, true).await?;
+        let (stream, _) = self.open(&target, config, resolver, true, deadline).await?;
         let (read, write) = tokio::io::split(stream);
         let framed = LengthDelimitedCodec::builder()
             .length_field_type::<u16>()
