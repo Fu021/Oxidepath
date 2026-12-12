@@ -22,6 +22,9 @@ pub(crate) async fn listen(
     let Listener::Named(named) = &listener else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
+    if let Some(Server::ShadowQuic(server)) = &named.server {
+        return server.listen(socket, binding, runtime, manager, stop).await;
+    }
     let (endpoint, registration) = match &named.server {
         Some(Server::Hysteria2(server)) => {
             if let Some(control) = &server.realm {

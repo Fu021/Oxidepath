@@ -980,6 +980,37 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
+## 配置 ShadowQUIC 出入站
+
+```yaml
+proxies:
+  - name: shadowquic-exit
+    type: shadowquic
+    server: proxy.example.com
+    port: 8443
+    username: example-user
+    password: replace-with-a-shared-password
+    sni: origin.example.com
+    quic-versions: [v1]
+
+listeners:
+  - name: shadowquic-in
+    type: shadowquic
+    listen: 127.0.0.1
+    port: 8443
+    users:
+      - username: example-user
+        password: replace-with-a-shared-password
+    jls-upstream:
+      addr: origin.example.com:443
+      sni: origin.example.com
+    quic-versions: [v1]
+```
+
+客户端用户名、密码和 SNI 需与监听器对应配置一致。监听器通过 JLS 认证连接，将未认证的 QUIC 流量转给 `jls-upstream.addr`。默认 ALPN 为 `h3`，可在两端设置相同的 `alpn`。默认使用 QUIC v1，也可在两端指定 `quic-versions: [v2]`。
+
+UDP 默认通过 QUIC 数据报传输。出站设置 `udp-over-stream: true` 后改用 QUIC 流，可转发超过单个 QUIC 数据报上限的 UDP 包。出站可通过 `dialer-proxy` 使用支持 UDP 的 SOCKS5 节点。
+
 ## 配置 VMess 出站
 
 ```yaml

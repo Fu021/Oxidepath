@@ -109,16 +109,16 @@ pub(crate) async fn connect_endpoint(
     Ok((endpoint, connection))
 }
 
-pub(crate) struct Stream {
-    send: SendStream,
+pub(crate) struct Stream<Writer = SendStream> {
+    send: Writer,
     receive: Box<dyn AsyncRead + Unpin + Send>,
     _session: Arc<dyn Send + Sync>,
     pub(super) download_buffer: usize,
 }
 
-impl Stream {
+impl<Writer> Stream<Writer> {
     pub fn new(
-        send: SendStream,
+        send: Writer,
         receive: impl AsyncRead + Unpin + Send + 'static,
         session: Arc<dyn Send + Sync>,
         download_buffer: usize,
@@ -132,7 +132,7 @@ impl Stream {
     }
 }
 
-impl AsyncRead for Stream {
+impl<Writer: Unpin> AsyncRead for Stream<Writer> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -142,7 +142,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl<Writer: AsyncWrite + Unpin> AsyncWrite for Stream<Writer> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,

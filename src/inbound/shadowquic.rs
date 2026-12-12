@@ -1,0 +1,310 @@
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    io,
+    net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket},
+    sync::Arc,
+    time::Duration,
+};
+
+use quinn_jls::{
+    Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt,
+    crypto::rustls::QuicServerConfig, rustls,
+};
+use serde::Deserialize;
+use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    outbound::shadowquic_versions,
+    runtime::{Runtime, Snapshot},
+    tunnel::{
+        Target, quic,
+        shadowquic::{self, Association, Session},
+        statistics::Manager,
+    },
+};
+
+use super::{Binding, HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, uot};
+
+const INBOUND_TYPE: &str = "ShadowQuic";
+
+#[derive(Default, Deserialize, Hash)]
+#[serde(default, rename_all = "kebab-case")]
+pub(super) struct Upstream {
+    addr: String,
+    sni: String,
+    proxy: String,
+    rate_limit: u64,
+}
+
+#[derive(Hash)]
+pub(super) struct Options {
+    pub(super) users: Vec<(String, String)>,
+    pub(super) upstream: Upstream,
+    pub(super) alpn: Vec<String>,
+    pub(super) versions: Vec<String>,
+    pub(super) zero_rtt: bool,
+    pub(super) max_idle_time: u64,
+    pub(super) recv_window_conn: u64,
+    pub(super) recv_window: u64,
+    pub(super) disable_mtu_discovery: bool,
+    pub(super) congestion: String,
+}
+
+pub(super) struct Server {
+    pub(super) revision: u64,
+    versions: Vec<String>,
+    config: ServerConfig,
+}
+
+impl Server {
+    pub(super) fn new(options: Options) -> io::Result<Self> {
+        let mut revision = DefaultHasher::new();
+        options.hash(&mut revision);
+        let revision = revision.finish();
+        let upstream = options.upstream.addr.trim();
+        if upstream.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shadowquic: jls-upstream.addr is required",
+            ));
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key_pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .map_err(io::Error::other)?;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(vec![key_pair.cert.der().clone()], key.into())
+            .map_err(io::Error::other)?;
+        tls.alpn_protocols = if options.alpn.is_empty() {
+            vec![b"h3".to_vec()]
+        } else {
+            options.alpn.into_iter().map(String::into_bytes).collect()
+        };
+        if options.zero_rtt {
+            tls.max_early_data_size = u32::MAX;
+        }
+        let server_name = (!options.upstream.sni.is_empty())
+            .then_some(options.upstream.sni)
+            .or_else(|| {
+                let host = upstream.rsplit_once(':').map_or(upstream, |(host, _)| host);
+                let host = host.trim_matches(['[', ']']);
+                (!host.is_empty() && !host.contains(':') && host.parse::<IpAddr>().is_err())
+                    .then(|| host.to_owned())
+            });
+        tls.jls_config = rustls::jls::JlsServerConfig {
+            enable: true,
+            users: options
+                .users
+                .into_iter()
+                .map(|(username, password)| rustls::jls::JlsUser::new(&password, &username))
+                .collect(),
+            upstream_addr: options
+                .upstream
+                .proxy
+                .is_empty()
+                .then(|| upstream.to_owned()),
+            upstream_sni: server_name,
+            rate_limit: if options.upstream.rate_limit == 0 {
+                u64::MAX
+            } else {
+                options.upstream.rate_limit
+            },
+        }
+        .into();
+        let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+        let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(1024u32.into())
+            .max_concurrent_uni_streams(1024u32.into())
+            .stream_receive_window(window(options.recv_window_conn, 15 * 1024 * 1024 / 10)?)
+            .receive_window(window(options.recv_window, 64 * 1024 * 1024 / 10)?)
+            .max_idle_timeout(Some(
+                Duration::from_millis(if options.max_idle_time == 0 {
+                    30_000
+                } else {
+                    options.max_idle_time
+                })
+                .try_into()
+                .map_err(io::Error::other)?,
+            ))
+            .datagram_receive_buffer_size(Some(1024 * 1024));
+        if options.disable_mtu_discovery {
+            transport.mtu_discovery_config(None);
+        }
+        match options.congestion.as_str() {
+            "new_reno" => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn_jls::congestion::NewRenoConfig::default(),
+                ));
+            }
+            "bbr" => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn_jls::congestion::BbrConfig::default(),
+                ));
+            }
+            _ => {}
+        }
+        config.transport_config(Arc::new(transport));
+        Ok(Self {
+            revision,
+            versions: options.versions,
+            config,
+        })
+    }
+
+    fn endpoint(&self, socket: StdUdpSocket) -> io::Result<Endpoint> {
+        let mut endpoint = EndpointConfig::default();
+        endpoint.supported_versions(shadowquic_versions(&self.versions)?);
+        Endpoint::new(
+            endpoint,
+            Some(self.config.clone()),
+            socket,
+            Arc::new(TokioRuntime),
+        )
+    }
+
+    pub(super) async fn listen(
+        &self,
+        socket: UdpSocket,
+        binding: Binding,
+        runtime: Arc<Runtime>,
+        manager: Arc<Manager>,
+        stop: CancellationToken,
+    ) -> io::Result<()> {
+        let endpoint = self.endpoint(socket.into_std()?)?;
+        let local = endpoint.local_addr()?;
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                Some(incoming) = endpoint.accept() => {
+                    let snapshot = runtime.snapshot();
+                    let Some(listener) = binding.listener(&snapshot) else { continue; };
+                    let manager = Arc::clone(&manager);
+                    tasks.spawn(async move {
+                        let Ok(connection) = incoming.await else { return; };
+                        let Some(user) = connection.jls_chosen_user() else {
+                            connection.close(0u32.into(), b"");
+                            return;
+                        };
+                        let peer = Peer { source: connection.remote_address(), inbound: local, dscp: 0, listener };
+                        let _ = serve(Arc::new(Session::new(connection)), peer, snapshot, manager, user.into()).await;
+                    });
+                }
+                Some(_) = tasks.join_next() => {}
+            }
+        }
+        endpoint.close(0u32.into(), b"");
+        tasks.shutdown().await;
+        endpoint.wait_idle().await;
+        Ok(())
+    }
+}
+
+fn window(value: u64, default: u32) -> io::Result<VarInt> {
+    if value == 0 {
+        return Ok(default.into());
+    }
+    VarInt::from_u64(value).map_err(io::Error::other)
+}
+
+async fn serve(
+    session: Arc<Session>,
+    peer: Peer,
+    snapshot: Arc<Snapshot>,
+    manager: Arc<Manager>,
+    user: Arc<str>,
+) -> io::Result<()> {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = tasks.join_next() => {}
+            incoming = session.connection.accept_bi() => {
+                let (send, mut receive) = incoming.map_err(io::Error::other)?;
+                let session = Arc::clone(&session);
+                let peer = peer.clone();
+                let snapshot = Arc::clone(&snapshot);
+                let manager = Arc::clone(&manager);
+                let user = Arc::clone(&user);
+                tasks.spawn(async move {
+                    let (command, target) = timeout(HANDSHAKE_TIMEOUT, async {
+                        Ok::<_, io::Error>((receive.read_u8().await?, shadowquic::read_target(&mut receive).await?))
+                    }).await??;
+                    match command {
+                        shadowquic::CONNECT => {
+                            let mut stream = quic::Stream::new(send, receive, session, 32 * 1024);
+                            if crate::tunnel::uot::Version::for_host(&target.host).is_some() || peer.mux_padding(&target).is_some() {
+                                return uot::dispatch(stream, target, &peer, &snapshot, &manager, (INBOUND_TYPE, &user)).await;
+                            }
+                            let mut prefix = Vec::new();
+                            let origin = peer.sniff_and_open(&mut stream, target, &snapshot, &manager, (INBOUND_TYPE, &user), &mut prefix).await?;
+                            relay_opened(&mut stream, origin, &prefix).await
+                        }
+                        shadowquic::ASSOCIATE_DATAGRAM | shadowquic::ASSOCIATE_STREAM => {
+                            let association = session.accept_association(send, receive, command == shadowquic::ASSOCIATE_STREAM);
+                            forward_udp(association, &peer, &snapshot, &manager, &user).await
+                        }
+                        _ => Err(io::ErrorKind::Unsupported.into()),
+                    }
+                });
+            }
+        }
+    }
+}
+
+struct Reply(mpsc::Sender<(SocketAddr, Vec<u8>)>);
+
+impl socks5_udp::DatagramReply for Reply {
+    async fn send(&mut self, _: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+        let _ = self.0.send((source, payload.to_vec())).await;
+    }
+}
+
+async fn forward_udp(
+    mut association: Association,
+    peer: &Peer,
+    snapshot: &Snapshot,
+    manager: &Arc<Manager>,
+    user: &str,
+) -> io::Result<()> {
+    let (forward, packets) = mpsc::channel(128);
+    let (reply, mut replies) = mpsc::channel(128);
+    let relay = socks5_udp::run_session(
+        packets,
+        Reply(reply),
+        snapshot,
+        peer,
+        manager,
+        (INBOUND_TYPE, user),
+    );
+    let exchange = async {
+        loop {
+            tokio::select! {
+                packet = association.receive() => {
+                    let (target, payload) = packet?;
+                    if forward.send(socks5_udp::Packet { target, payload }).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                response = replies.recv() => {
+                    let Some((source, payload)) = response else { return Ok(()); };
+                    let target = Target { host: source.ip().to_string(), port: source.port() };
+                    match association.send(&target, &payload).await {
+                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                        result => result?,
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = relay => Ok(()),
+        result = exchange => result,
+    }
+}

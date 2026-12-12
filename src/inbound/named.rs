@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, hysteria2_realm, mieru, shadowsocks, snell, sudoku, tls, trojan,
+    anytls, hysteria2, hysteria2_realm, mieru, shadowquic, shadowsocks, snell, sudoku, tls, trojan,
     trusttunnel, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
@@ -35,6 +35,7 @@ enum Kind {
     #[serde(rename = "hysteria2-realm")]
     Hysteria2Realm,
     Tuic,
+    ShadowQuic,
     #[serde(rename = "trusttunnel")]
     TrustTunnel,
     Sudoku,
@@ -130,6 +131,14 @@ pub(crate) struct RawListener {
     authentication_timeout: Option<u64>,
     congestion_controller: Option<String>,
     max_udp_relay_packet_size: Option<usize>,
+    jls_upstream: Option<shadowquic::Upstream>,
+    quic_versions: Option<Vec<String>>,
+    zero_rtt: Option<bool>,
+    recv_window_conn: Option<u64>,
+    recv_window: Option<u64>,
+    disable_mtu_discovery: Option<bool>,
+    #[serde(rename = "max-datagram-frame-size")]
+    _max_datagram_frame_size: Option<usize>,
     cwnd: Option<i64>,
     bbr_profile: Option<String>,
     initial_stream_receive_window: Option<u64>,
@@ -183,6 +192,7 @@ pub(super) enum Server {
     Hysteria2(Box<hysteria2::Server>),
     Hysteria2Realm(Box<hysteria2_realm::Server>),
     Tuic(Box<tuic::Server>),
+    ShadowQuic(Box<shadowquic::Server>),
     TrustTunnel(Box<trusttunnel::Server>),
     Sudoku(Box<sudoku::Server>),
     Mieru(Box<mieru::Server>),
@@ -244,6 +254,7 @@ impl NamedListener {
             Kind::Hysteria2 => Protocol::Hysteria2,
             Kind::Hysteria2Realm => Protocol::Hysteria2Realm,
             Kind::Tuic => Protocol::Tuic,
+            Kind::ShadowQuic => Protocol::ShadowQuic,
             Kind::TrustTunnel => Protocol::TrustTunnel,
             Kind::Sudoku => Protocol::Sudoku,
             Kind::Mieru => Protocol::Mieru,
@@ -333,6 +344,36 @@ impl NamedListener {
                 ports.clear();
             }
             (None, Some(Server::Hysteria2Realm(Box::new(server))), None)
+        } else if protocol == Protocol::ShadowQuic {
+            let users = match raw.users {
+                Some(Users::List(users)) => users,
+                Some(Users::Map(_)) => {
+                    return Err("ShadowQUIC listener users must be a list".into());
+                }
+                None => Vec::new(),
+            }
+            .into_iter()
+            .map(|user| match user {
+                User::Password { username, password } => {
+                    Ok((username.unwrap_or_default(), password))
+                }
+                _ => Err("ShadowQUIC listener users require a password"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+            let server = shadowquic::Server::new(shadowquic::Options {
+                users,
+                upstream: raw.jls_upstream.unwrap_or_default(),
+                alpn: raw.alpn.unwrap_or_default(),
+                versions: raw.quic_versions.unwrap_or_default(),
+                zero_rtt: raw.zero_rtt.unwrap_or_default(),
+                max_idle_time: raw.max_idle_time.unwrap_or_default(),
+                recv_window_conn: raw.recv_window_conn.unwrap_or_default(),
+                recv_window: raw.recv_window.unwrap_or_default(),
+                disable_mtu_discovery: raw.disable_mtu_discovery.unwrap_or_default(),
+                congestion: raw.congestion_controller.unwrap_or_default(),
+            })
+            .map_err(|error| error.to_string())?;
+            (None, Some(Server::ShadowQuic(Box::new(server))), None)
         } else if protocol == Protocol::Tuic {
             let users = match raw.users {
                 Some(Users::Map(users)) => users,
@@ -747,6 +788,7 @@ impl NamedListener {
             revision: match &self.server {
                 Some(Server::Hysteria2(server)) => Some(server.revision),
                 Some(Server::Tuic(server)) => Some(server.revision),
+                Some(Server::ShadowQuic(server)) => Some(server.revision),
                 _ => None,
             },
         })

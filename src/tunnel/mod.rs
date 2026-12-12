@@ -11,6 +11,7 @@ pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;
 pub(crate) mod shadowaead;
+pub(crate) mod shadowquic;
 pub(crate) mod shadowtls;
 pub(crate) mod shaped_tls;
 pub(crate) mod snell;
@@ -403,6 +404,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::ShadowQuic(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::GostRelay(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -472,6 +477,7 @@ async fn dial_policy_endpoint(
             | Entry::Ssh(_)
             | Entry::Mieru(_)
             | Entry::Masque(_)
+            | Entry::ShadowQuic(_)
             | Entry::GostRelay(_)
             | Entry::Ssr(_)
             | Entry::Sudoku(_)

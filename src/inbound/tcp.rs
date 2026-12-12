@@ -255,7 +255,9 @@ async fn handle(
                 Server::Sudoku(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Mieru(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Hysteria2Realm(server) => server.serve(stream, peer.source.ip()).await,
-                Server::Hysteria2(_) | Server::Tuic(_) => Err(io::ErrorKind::Unsupported.into()),
+                Server::Hysteria2(_) | Server::Tuic(_) | Server::ShadowQuic(_) => {
+                    Err(io::ErrorKind::Unsupported.into())
+                }
             };
         }
         if let Some(tls) = &listener.tls {

@@ -49,7 +49,7 @@ pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>
 pub(crate) type Stream<Io = TcpStream> =
     Either<Io, Box<Either<SecuredStream<Io>, shadowtls::Stream<Io>>>>;
 
-static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
+pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     roots

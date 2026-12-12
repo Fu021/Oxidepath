@@ -1,0 +1,160 @@
+"""Fixed-reference ShadowQUIC TCP, UDP and JLS authentication observations."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import json
+import socketserver
+
+from connection_cases import wait_snapshot
+from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from hysteria2_cases import rejects
+from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
+from udp_cases import round_trip, udp_socket, wait_for_udp
+
+
+USERNAME = "shadowquic-fixture"
+PASSWORD = "shadowquic-loopback-secret"
+NAME = "upstream.shadowquic.invalid"
+TARGET = "target.shadowquic.invalid"
+REJECT = "wrong-credential.shadowquic.invalid"
+
+
+class ReplyAfterEof(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(TIMEOUT)
+        received = bytearray()
+        try:
+            while packet := self.request.recv(4096):
+                received.extend(packet)
+            self.request.sendall(received)
+        except OSError:
+            pass
+
+
+def exercise_shadowquic(binary, reference, running_service, check_config, socks_address, *, server_binary=None):
+    results = {}
+    node = {
+        "name": "Relay", "type": "shadowquic", "server": LOOPBACK, "port": 443,
+        "username": USERNAME, "password": PASSWORD, "sni": NAME,
+    }
+    if server_binary is None:
+        for label, options in (
+            ("default", {}), ("empty-credentials", {"username": "", "password": ""}),
+            ("v1", {"quic-versions": ["v1"]}), ("v2", {"quic-versions": ["v2"]}),
+            ("unknown-version", {"quic-versions": ["v7"]}),
+            ("versions-alias", {"quic-versions": ["1", "2"]}),
+            ("disabled-udp", {"udp": False}),
+        ):
+            results[f"shadowquic-config-{label}"] = check_config(binary, json.dumps({"proxies": [node | options]}))
+    with (
+        stream_origin() as origin, stream_origin("::1") as origin6, stream_origin() as ready,
+        stream_origin(handler=ReplyAfterEof) as half_close,
+        udp_socket(timeout=2) as target4, udp_socket("::1", timeout=2) as target6, udp_socket(timeout=1) as fallback,
+    ):
+        modes = (
+            ("native", {}, {}),
+            ("stream", {"udp-over-stream": True, "udp": False}, {}),
+            ("dialer", {"dialer-proxy": "Hop"}, {}),
+            ("v2", {"quic-versions": ["v2"], "alpn": ["test"]}, {"quic-versions": ["v2"], "alpn": ["test"]}),
+        )
+        for label, client_options, server_options in modes:
+            upstream, listener, proxy, controller, listener_api = available_ports(5, udp=True)
+            relay = node | client_options | {"port": upstream}
+            server = {
+                "mixed-port": listener, "external-controller": f"{LOOPBACK}:{listener_api}", "secret": SECRET,
+                "listeners": [{
+                    "name": "ShadowIngress", "type": "shadowquic", "listen": LOOPBACK, "port": upstream,
+                    "users": [{"username": USERNAME, "password": PASSWORD}],
+                    "jls-upstream": {"addr": f"{LOOPBACK}:{fallback.getsockname()[1]}", "sni": NAME},
+                } | server_options],
+                "hosts": {TARGET: LOOPBACK, REJECT: LOOPBACK},
+                "rules": [
+                    f"DST-PORT,{fallback.getsockname()[1]},DIRECT",
+                    f"AND,((IN-NAME,ShadowIngress),(IN-TYPE,SHADOWQUIC),(IN-USER,{USERNAME})),DIRECT",
+                    "MATCH,REJECT",
+                ],
+            }
+            client = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxies": [relay, relay | {"name": "Wrong", "password": "incorrect"}],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", f"DOMAIN,{REJECT},Wrong", "MATCH,Relay"],
+            }
+            hop = nullcontext()
+            if label == "dialer":
+                first, first_api = available_ports(2, udp=True)
+                first_config = {
+                    "mixed-port": first, "external-controller": f"{LOOPBACK}:{first_api}",
+                    "secret": SECRET, "rules": ["MATCH,DIRECT"],
+                }
+                hop = running_service(reference, json.dumps(first_config), first)
+                client["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": first, "udp": True})
+            with (
+                hop,
+                running_service(server_binary or reference, json.dumps(server), listener),
+                running_service(binary, json.dumps(client), proxy),
+                udp_socket(timeout=3) as first, udp_socket(timeout=3) as second,
+            ):
+                wait_for_controller(controller)
+                wait_for_controller(listener_api)
+                wait_for_stream(proxy, ready)
+                prefix = f"shadowquic-{label}-"
+                view = request(controller, "/proxies/Relay")["body"]
+                results[prefix + "view"] = {field: view.get(field) for field in ("type", "udp", "uot")}
+                results[prefix + "tcp-domain"] = stream_probe(proxy, TARGET, origin, STREAM_PAYLOAD)
+                results[prefix + "tcp-ipv6"] = stream_probe(proxy, "::1", origin6, b"shadowquic-v6")
+                results[prefix + "tcp-half-close"] = stream_probe(proxy, LOOPBACK, half_close, b"reply-after-eof", half_close=True)
+                with ThreadPoolExecutor(max_workers=3) as workers:
+                    parallel = [workers.submit(stream_probe, proxy, LOOPBACK, origin, bytes([i]) * 8192) for i in range(3)]
+                    results[prefix + "tcp-concurrent"] = all(future.result() for future in parallel)
+                addr4 = socks_address(*target4.getsockname())
+                addr6 = socks_address(*target6.getsockname()[:2])
+                peer = wait_for_udp(first, proxy, target4, addr4)
+                results[prefix + "udp-ipv6"] = round_trip(first, proxy, target6, addr6, addr6)[0] == "::1"
+                results[prefix + "udp-empty"] = round_trip(first, proxy, target4, addr4, addr4, b"") == peer
+                try:
+                    results[prefix + "udp-large"] = round_trip(first, proxy, target4, addr4, addr4, bytes(3000)) == peer
+                except TimeoutError:
+                    results[prefix + "udp-large"] = False
+                results[prefix + "udp-isolated"] = wait_for_udp(second, proxy, target4, addr4) != peer
+                if label == "dialer":
+                    def uses_dialer(state):
+                        return any(
+                            item["metadata"]["network"] == "udp"
+                            and item["metadata"]["destinationPort"] == str(upstream)
+                            for item in state["connections"] or []
+                        )
+
+                    wait_snapshot(first_api, uses_dialer)
+                    results[prefix + "uses-dialer"] = view.get("dialer-proxy") == "Hop"
+                if label == "native":
+                    results[prefix + "reject-password"] = rejects(proxy, REJECT, origin)
+                    try:
+                        packet, _ = fallback.recvfrom(65535)
+                        results[prefix + "unauthenticated-forward"] = len(packet) >= 1200 and bool(packet[0] & 0x80)
+                    except TimeoutError:
+                        results[prefix + "unauthenticated-forward"] = False
+    return results
+
+
+def exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address):
+    observed = exercise_shadowquic(
+        reference, reference, running_service, check_config, socks_address, server_binary=binary,
+    )
+    results = {
+        "shadowquic-inbound-" + key.removeprefix("shadowquic-"): value
+        for key, value in observed.items()
+    }
+    listener = {
+        "name": "ShadowIngress", "type": "shadowquic", "listen": LOOPBACK, "port": 8443,
+        "users": [{"username": USERNAME, "password": PASSWORD}],
+        "jls-upstream": {"addr": f"{LOOPBACK}:9"},
+    }
+    for label, options in (
+        ("default", {}), ("missing-upstream", {"jls-upstream": {}}),
+        ("unknown-version", {"quic-versions": ["v7"]}), ("empty-users", {"users": []}),
+    ):
+        results[f"shadowquic-inbound-config-{label}"] = check_config(
+            binary, json.dumps({"listeners": [listener | options]}),
+        )
+    return results

@@ -128,6 +128,7 @@ from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh
 from mieru_cases import exercise_mieru
 from ssr_cases import exercise_ssr
+from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_inbound
 from gost_relay_cases import exercise_gost_relay
 from masque_l4_cases import exercise_masque_l4
 from masque_ip_cases import exercise_masque_ip
@@ -1180,6 +1181,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowquic(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_gost_relay(binary, running_service, check_config, socks_address))
     results.update(exercise_masque_ip(
         binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
@@ -1355,6 +1358,8 @@ def main():
                           help="Run only the MASQUE CONNECT-IP remote DNS cases.")
     protocol.add_argument("--masque-dialer-only", dest="subset", action="store_const", const="masque-dialer",
                           help="Run only the MASQUE dialer-proxy cases.")
+    protocol.add_argument("--shadowquic-only", dest="subset", action="store_const", const="shadowquic",
+                          help="Run only the ShadowQUIC outbound and inbound cases.")
     args = parser.parse_args()
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
@@ -1370,6 +1375,11 @@ def main():
             def observe(binary):
                 if args.subset == "ssr":
                     return exercise_ssr(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "shadowquic":
+                    return (
+                        exercise_shadowquic(binary, reference, running_service, check_config, socks_address)
+                        | exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address)
+                    )
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
                 if args.subset == "masque-ip":

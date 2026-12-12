@@ -32,6 +32,7 @@ pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod quic;
+mod shadowquic;
 pub(crate) mod shadowsocks;
 mod snell;
 pub(crate) mod socks5_udp;
@@ -76,6 +77,7 @@ pub enum Protocol {
     Hysteria2,
     Hysteria2Realm,
     Tuic,
+    ShadowQuic,
     TrustTunnel,
     Sudoku,
     Mieru,
@@ -94,7 +96,7 @@ impl Protocol {
     }
 
     pub(crate) fn is_quic(self) -> bool {
-        matches!(self, Self::Hysteria2 | Self::Tuic)
+        matches!(self, Self::Hysteria2 | Self::Tuic | Self::ShadowQuic)
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -111,6 +113,7 @@ impl Protocol {
             Self::Hysteria2 => "DEFAULT-HYSTERIA2",
             Self::Hysteria2Realm => "DEFAULT-HYSTERIA2-REALM",
             Self::Tuic => "DEFAULT-TUIC",
+            Self::ShadowQuic => "DEFAULT-SHADOWQUIC",
             Self::TrustTunnel => "DEFAULT-TRUSTTUNNEL",
             Self::Sudoku => "DEFAULT-SUDOKU",
             Self::Mieru => "DEFAULT-MIERU",

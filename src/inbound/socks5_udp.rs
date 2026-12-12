@@ -20,8 +20,8 @@ use crate::{
     dns, egress,
     outbound::{
         AnyTlsAssociation, Entry, GostRelayAssociation, MasqueAssociation, MieruAssociation,
-        MuxAssociation, Policy, ShadowsocksAssociation, Socks5Association, Socks5Controls,
-        Socks5Datagrams, SsrAssociation, SudokuAssociation, TrojanAssociation,
+        MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation, Socks5Association,
+        Socks5Controls, Socks5Datagrams, SsrAssociation, SudokuAssociation, TrojanAssociation,
         TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
         WireGuardAssociation,
     },
@@ -182,6 +182,7 @@ enum PacketAssociation {
     Hysteria(Box<hysteria::Association>),
     Hysteria2(hysteria2::Association),
     Masque(Box<MasqueAssociation>),
+    ShadowQuic(Box<ShadowQuicAssociation>),
     Tuic(TuicAssociation),
     WireGuard(Box<WireGuardAssociation>),
 }
@@ -200,6 +201,7 @@ impl PacketAssociation {
             Self::Hysteria(association) => association.send(address, payload).await,
             Self::Hysteria2(association) => association.send(address, payload).await,
             Self::Masque(association) => association.send(address, payload).await,
+            Self::ShadowQuic(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
             Self::WireGuard(association) => association.send(address, payload).await,
         }
@@ -210,6 +212,7 @@ impl PacketAssociation {
             Self::Hysteria(association) => association.receive().await,
             Self::Hysteria2(association) => association.receive().await,
             Self::Masque(association) => association.receive().await,
+            Self::ShadowQuic(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
             Self::WireGuard(association) => association.receive().await,
         }
@@ -770,7 +773,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_))
+                    && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_) | Entry::ShadowQuic(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
@@ -779,6 +782,7 @@ pub(super) async fn run_session(
                                 proxy.associate(config, snapshot.resolver.as_ref())
                             }).await.map(PacketAssociation::Hysteria2),
                             Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(PacketAssociation::Tuic),
+                            Entry::ShadowQuic(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::ShadowQuic),
                             _ => unreachable!(),
                         }
                     };
