@@ -175,3 +175,72 @@ pub(crate) async fn serve(
         }
     }
 }
+
+/// An mKCP conversation with a packet transport supplied by the caller.
+pub(crate) struct PacketStream {
+    pub app: DuplexStream,
+    pub incoming: mpsc::Sender<Vec<u8>>,
+    pub outgoing: mpsc::Receiver<Vec<u8>>,
+}
+
+pub(crate) fn over_packets(
+    cfg: Arc<Config>,
+    server: bool,
+    capacity: usize,
+) -> io::Result<PacketStream> {
+    let codec = Arc::new(Codec::new(&cfg.header, &cfg.seed)?);
+    let (app, stream) = cfg.stream();
+    let (incoming, mut packets) = mpsc::channel::<Vec<u8>>(256);
+    let (writer, outgoing) = mpsc::channel(capacity.clamp(1, 65536));
+    tokio::spawn(async move {
+        // The HTTP session ID scopes the mKCP conversation. Only a valid
+        // first packet may supply the server's conversation number.
+        let mut decode = async || {
+            while let Some(mut packet) = packets.recv().await {
+                if let Some(data) = codec.open(&mut packet)
+                    && let Some((first, _)) = wire::read(data)
+                {
+                    return Some((first.id, first.command, data.to_vec()));
+                }
+            }
+            None
+        };
+        let (tx, rx) = mpsc::channel(256);
+        let id = if server {
+            let Ok(Some((id, cmd, data))) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), decode()).await
+            else {
+                return;
+            };
+            if cmd == wire::TERMINATE {
+                return;
+            }
+            let _ = tx.try_send(data);
+            id
+        } else {
+            CONVERSATION.fetch_add(1, Ordering::Relaxed)
+        };
+        let session = Session {
+            endpoint: Endpoint::Packets(writer),
+            codec: codec.clone(),
+            cfg,
+            id,
+        };
+        let input = async {
+            while let Some((conv, _, data)) = decode().await {
+                if conv == id {
+                    let _ = tx.try_send(data);
+                }
+            }
+        };
+        tokio::select! {
+            () = input => {}
+            _ = session.run(stream, rx) => {}
+        }
+    });
+    Ok(PacketStream {
+        app,
+        incoming,
+        outgoing,
+    })
+}

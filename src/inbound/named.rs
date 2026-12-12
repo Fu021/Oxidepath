@@ -105,6 +105,7 @@ pub(crate) struct RawListener {
     jls_config: Option<super::jls::Options>,
     tlsmirror_config: Option<serde_json::Value>,
     mkcp_config: Option<serde_json::Value>,
+    mekya_config: Option<serde_json::Value>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
@@ -737,14 +738,30 @@ impl NamedListener {
             if udp_only && jls.is_some() {
                 ports.clear();
             }
+            let mekya = raw
+                .mekya_config
+                .map(serde_json::from_value::<crate::tunnel::mekya::Options>)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .filter(|cfg| cfg.enable);
+            let websocket_path = raw.ws_path.unwrap_or_default();
+            let grpc_service = raw.grpc_service_name.unwrap_or_default();
+            if mekya.is_some()
+                && (udp_only || !websocket_path.is_empty() || !grpc_service.is_empty())
+            {
+                ports.clear();
+            }
             let server = vmess::Server::new(
                 users,
-                mkcp,
-                mirror,
                 directory,
                 tls_options,
-                raw.ws_path.unwrap_or_default(),
-                raw.grpc_service_name.unwrap_or_default(),
+                vmess::TransportOptions {
+                    mkcp,
+                    mekya,
+                    mirror,
+                    websocket_path,
+                    grpc_service,
+                },
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Vmess(server)), None)

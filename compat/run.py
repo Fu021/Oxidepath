@@ -131,6 +131,7 @@ from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
 from tlsmirror_cases import exercise_tlsmirror
 from mkcp_cases import exercise_mkcp
+from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
 from gost_relay_cases import exercise_gost_relay
@@ -1188,6 +1189,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mkcp(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_mekya(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic_resumption(binary, reference, running_service))
@@ -1369,6 +1371,8 @@ def main():
                           help="Run only the MASQUE CONNECT-IP remote DNS cases.")
     protocol.add_argument("--masque-dialer-only", dest="subset", action="store_const", const="masque-dialer",
                           help="Run only the MASQUE dialer-proxy cases.")
+    protocol.add_argument("--mekya-only", dest="subset", action="store_const", const="mekya",
+                          help="Run only the VMess Mekya configuration and interoperability cases.")
     protocol.add_argument("--mkcp-only", dest="subset", action="store_const", const="mkcp",
                           help="Run only the VMess mKCP configuration and interoperability cases.")
     protocol.add_argument("--tlsmirror-only", dest="subset", action="store_const", const="tlsmirror",
@@ -1397,6 +1401,8 @@ def main():
             reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
 
             def observe(binary):
+                if args.subset == "mekya":
+                    return exercise_mekya(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "mkcp":
                     return exercise_mkcp(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "tlsmirror":

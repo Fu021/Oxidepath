@@ -281,6 +281,7 @@ fn before(a: u32, b: u32) -> bool {
 pub(super) enum Endpoint {
     Listener(Arc<UdpSocket>, SocketAddr),
     Client(Arc<crate::outbound::Socks5Datagrams>),
+    Packets(mpsc::Sender<Vec<u8>>),
 }
 
 pub(super) struct Session {
@@ -296,6 +297,12 @@ impl Session {
         match &self.endpoint {
             Endpoint::Listener(socket, remote) => socket.send_to(&packet, *remote).await?,
             Endpoint::Client(datagrams) => datagrams.send(&packet).await?,
+            Endpoint::Packets(sender) => {
+                return sender
+                    .send(packet)
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into());
+            }
         };
         Ok(())
     }

@@ -1,3 +1,5 @@
+mod mekya;
+
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 
 use axum::body::Bytes;
@@ -33,7 +35,16 @@ use super::{
 
 const INBOUND_TYPE: &str = "Vmess";
 
+pub(super) struct TransportOptions {
+    pub mkcp: Option<mkcp::Config>,
+    pub mekya: Option<crate::tunnel::mekya::Options>,
+    pub mirror: Option<tlsmirror::Options>,
+    pub websocket_path: String,
+    pub grpc_service: String,
+}
+
 pub(super) struct Server {
+    mekya: Option<Arc<mekya::Server>>,
     vmess: Arc<vmess::Server>,
     pub(super) mkcp: Option<Arc<mkcp::Config>>,
     tls: Option<TlsAcceptor>,
@@ -45,13 +56,17 @@ pub(super) struct Server {
 impl Server {
     pub fn new(
         users: Vec<ServerUser>,
-        mkcp: Option<mkcp::Config>,
-        mirror: Option<tlsmirror::Options>,
         directory: &Path,
         tls_options: tls::Options<'_>,
-        websocket_path: String,
-        grpc_service: String,
+        transport: TransportOptions,
     ) -> io::Result<Self> {
+        let TransportOptions {
+            mkcp,
+            mekya,
+            mirror,
+            websocket_path,
+            grpc_service,
+        } = transport;
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -59,18 +74,19 @@ impl Server {
             ));
         }
         let mut alpn = Vec::new();
-        if !websocket_path.is_empty() {
+        if !websocket_path.is_empty() || mekya.is_some() {
             alpn.push(b"http/1.1".to_vec());
         }
         let grpc_path =
             (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
-        if grpc_path.is_some() {
+        if grpc_path.is_some() || mekya.is_some() {
             alpn.insert(0, b"h2".to_vec());
         }
         Ok(Self {
             vmess: Arc::new(vmess::Server::new(users)?),
             tls: tls_options.acceptor(directory, alpn)?,
             mirror: mirror.map(Arc::new),
+            mekya: mekya.map(|opts| Arc::new(mekya::Server::new(opts))),
             mkcp: mkcp.map(Arc::new),
             websocket_path,
             grpc_path,
@@ -117,6 +133,9 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
+        if let Some(mekya) = &self.mekya {
+            return Box::pin(mekya.serve(stream, &self.vmess, peer, snapshot, manager)).await;
+        }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             if self.websocket_path.is_empty() {

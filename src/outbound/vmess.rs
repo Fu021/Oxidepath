@@ -1,3 +1,5 @@
+mod mekya;
+
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -55,6 +57,7 @@ pub(crate) struct VmessOptions {
     jls_opts: Option<super::jls::Credentials>,
     tlsmirror_opts: tlsmirror::Options,
     mkcp_opts: mkcp::Config,
+    mekya_opts: crate::tunnel::mekya::Options,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
@@ -98,6 +101,7 @@ pub(crate) struct Vmess {
     tls: Option<tls::TransportClient>,
     mirror: Option<Arc<tlsmirror::Options>>,
     mkcp: Option<Arc<mkcp::Config>>,
+    mekya: Option<Arc<mekya::Client>>,
     transport: Transport,
     encoding: PacketEncoding,
 }
@@ -153,11 +157,12 @@ impl Vmess {
             )?),
             "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
             "h2" => Transport::H2(v2ray_h2::Client::new(options.h2_opts)?),
-            "mekya" => {
-                return Err(invalid("VMess transport is not yet supported"));
-            }
             _ => Transport::Tcp,
         };
+        let mekya = (options.network == "mekya")
+            .then(|| mekya::Client::new(&options.server, options.port, options.mekya_opts))
+            .transpose()?
+            .map(Arc::new);
         let (host_override, alpn) = match &transport {
             Transport::Websocket(client) => (client.host_override(), Some(["http/1.1".into()])),
             Transport::Grpc(_) | Transport::H2(_) => (None, Some(["h2".into()])),
@@ -179,6 +184,12 @@ impl Vmess {
             .as_ref()
             .map(|values| values.as_slice())
             .or(options.alpn.as_deref());
+        let mekya_alpn = ["h2".to_string(), "http/1.1".to_string()];
+        let alpn_slice = if mekya.is_some() && alpn_slice.is_none_or(<[String]>::is_empty) {
+            Some(mekya_alpn.as_slice())
+        } else {
+            alpn_slice
+        };
         let tls_options = tls::Options {
             skip_cert_verify: options.skip_cert_verify,
             name_cert_verify: &options.name_cert_verify,
@@ -255,6 +266,7 @@ impl Vmess {
             tls,
             mirror,
             mkcp,
+            mekya,
             transport,
             encoding,
         })
@@ -317,6 +329,13 @@ impl Vmess {
     ) -> io::Result<(VmessStream, IpAddr)> {
         check_dialer_cycle(&self.id)?;
         let handshake = self.client.handshake(command)?;
+        if let Some(client) = &self.mekya {
+            let (mut stream, remote) =
+                Box::pin(client.connect(|| self.dial_http(config, resolver))).await?;
+            stream.write_all(&handshake.request).await?;
+            stream.flush().await?;
+            return Ok((handshake.bind(Either::Right(Box::new(stream))), remote));
+        }
         if let Some(mirror) = &self.mirror {
             return Box::pin(self.open_mirror(mirror, handshake, config, resolver)).await;
         }
@@ -372,6 +391,40 @@ impl Vmess {
         }
     }
 
+    async fn dial_http(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, bool, IpAddr)> {
+        let dns = resolver.map(Arc::as_ref);
+        let (socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
+            let (socket, remote) =
+                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+            (Box::new(socket), remote)
+        } else {
+            dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
+        };
+        let Some(tls) = &self.tls else {
+            return Ok((socket, true, remote));
+        };
+        if let Some(mirror) = &self.mirror {
+            let stream = self.mirror_stream(socket, mirror, config, dns).await?;
+            return Ok((Box::new(stream), true, remote));
+        }
+        let stream = tls.connect(socket, config, dns).await?;
+        let h2 = match &stream {
+            Either::Right(layer) => match layer.as_ref() {
+                Either::Left(Either::Left(standard)) => {
+                    standard.get_ref().1.alpn_protocol() == Some(b"h2")
+                }
+                Either::Right(Either::Right(jls)) => jls.get_ref().1.alpn_protocol() == Some(b"h2"),
+                _ => true,
+            },
+            Either::Left(_) => true,
+        };
+        Ok((Box::new(stream), h2, remote))
+    }
+
     async fn dial_datagram(
         &self,
         config: &Arc<Config>,
@@ -408,6 +461,25 @@ impl Vmess {
         ))
     }
 
+    async fn mirror_stream(
+        &self,
+        socket: BoxedProxyStream,
+        mirror: &Arc<tlsmirror::Options>,
+        config: &Config,
+        dns: Option<&Resolver>,
+    ) -> io::Result<tokio::io::DuplexStream> {
+        let (app, carrier) = tlsmirror::client(socket, mirror)?;
+        let tls = self
+            .tls
+            .as_ref()
+            .ok_or_else(|| invalid("missing TLSMirror client"))?;
+        let mut session = tls.connect_stream(carrier, config, dns).await?;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut session, &mut tokio::io::sink()).await;
+        });
+        Ok(app)
+    }
+
     async fn open_mirror(
         &self,
         mirror: &Arc<tlsmirror::Options>,
@@ -426,15 +498,7 @@ impl Vmess {
             } else {
                 dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
             };
-            let (app, carrier) = tlsmirror::client(socket, mirror)?;
-            let tls = self
-                .tls
-                .as_ref()
-                .ok_or_else(|| invalid("missing TLSMirror client"))?;
-            let mut session = tls.connect_stream(carrier, config, dns).await?;
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut session, &mut tokio::io::sink()).await;
-            });
+            let app = self.mirror_stream(socket, mirror, config, dns).await?;
             Ok((app, remote))
         };
         let (stream, remote): (BoxedProxyStream, IpAddr) =

@@ -61,6 +61,7 @@
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC、`ss-opts`（Trojan-Go Shadowsocks AEAD 加密层），支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`，TCP/TLS、WebSocket 和 gRPC 的 ECH 及其与浏览器指纹组合，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality 的更多指纹边界、复用扩展和更多证书校验用例 |
+| VMess Mekya | 双向 TCP/UDP 回显、HTTP/1.1、HTTP/2、明文、普通 TLS、JLS、TLSMirror、DIRECT 拨号、嵌套 KCP 参数、请求路径与 Host、会话标识复用、分包及截断错误响应 | 连接池跨会话复用、断链恢复、精确轮询时序和高并发写入。Rust 每个会话单独建池，HTTP/2 最多 16 条连接，轮询间隔至少 1 毫秒，服务端单次请求最多 16 MiB |
 | VMess mKCP | `mkcp` 与 `kcp`、监听器 UDP 绑定、双向 TCP/UDP 回显、默认校验及带 `seed` 的 AES-GCM、错误密钥、五种包头和未知值、普通 TLS、TLSMirror、DIRECT 和 SOCKS5 拨号链、四路并发。双向丢包、乱序和重复包下验证回显与最大载荷 | 极端 MTU 和缓冲区、拥塞控制时序、长时间丢包、关闭重传和重载边界。Rust 对接收队列、窗口和并发连接数设有上限 |
 | VMess TLSMirror | TCP、WebSocket、gRPC 两个方向的 TCP 和 UDP 回显，填充、序列水印、大载荷、首写延迟、出站及监听器指定 DIRECT 拨号、证书指纹、拒绝不受信任的证书和错误指纹、Chrome 握手，普通 TLS 透传和密钥错误时的目标端记录认证失败。VLESS 忽略对应字段，无安全层且未允许明文时通过配置检查但无法回显 | 连接登记和内置流量生成步骤未实现。未验证 TLS 1.2 显式 nonce、跨记录的 Hello、精确写入时序、长连接和半关闭 |
 | TCP JLS | Shadowsocks AES-128-GCM、AEAD-2022 AES-128-GCM、Snell v4、AnyTLS、Trojan、VMess、VLESS 双向互通，验证双用户、SNI 和 ALPN、凭据错误、控制器用户名、原生 UDP 与 UoT、明文与普通 TLS 前缀回放、回退选路、无效配置的监听行为、经 `DIRECT` 拨号。Trojan、VMess 和 VLESS 的 WebSocket 互通，gRPC 在默认指纹下失败，使用 Chrome 指纹时成功 | 浏览器指纹与扩展顺序、回退限速精度、长握手与超时、Vision、XHTTP 及多级拨号链 |
@@ -150,6 +151,8 @@ HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证�
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
 MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate target/debug/oxidepath` 复验，依赖 `trusttunnel_fixture` 的 HTTP/3 回环服务。HTTP/2 和 HTTP/3 CONNECT-IP 共用 `masque_ip_fixture`，分别使用 `python3 compat/run.py --masque-ip-only --candidate target/debug/oxidepath` 和 `python3 compat/run.py --masque-quic-only --candidate target/debug/oxidepath` 复验。隧道内 DNS 使用 `python3 compat/run.py --masque-dns-only --candidate target/debug/oxidepath`。拨号链使用 `python3 compat/run.py --masque-dialer-only --candidate target/debug/oxidepath`，需要两种回环夹具。
+
+运行 `python3 compat/run.py --mekya-only --candidate target/debug/oxidepath` 可复验 66 项 VMess Mekya 场景，包括 23 项配置、9 项监听器 HTTP 响应、6 项客户端请求和 28 项双向互通。
 
 运行 `python3 compat/run.py --mkcp-only --candidate target/debug/oxidepath` 可复验 99 项 VMess mKCP 场景。SOCKS5 拨号链通过中继控制器核对 UDP 连接，丢包重传场景由回环中继分别在两个方向丢弃、乱序和复制数据报。
 

@@ -168,7 +168,7 @@ enum RawAdapter {
     #[serde(rename = "trusttunnel")]
     TrustTunnel(TrustTunnelOptions),
     Vless(VlessOptions),
-    Vmess(VmessOptions),
+    Vmess(Box<VmessOptions>),
     WireGuard(WireGuardOptions),
     Rematch(RematchOptions),
 }
@@ -501,7 +501,7 @@ impl Entry {
                 Self::TrustTunnel(TrustTunnel::new(options, directory)?)
             }
             RawAdapter::Vless(options) => Self::Vless(Vless::new(options, directory)?),
-            RawAdapter::Vmess(options) => Self::Vmess(Box::new(Vmess::new(options, directory)?)),
+            RawAdapter::Vmess(options) => Self::Vmess(Box::new(Vmess::new(*options, directory)?)),
             RawAdapter::WireGuard(options) => Self::WireGuard(Box::new(WireGuard::new(options)?)),
             RawAdapter::Rematch(options) => {
                 if options.name.is_empty()

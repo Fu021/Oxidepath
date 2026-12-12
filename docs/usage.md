@@ -670,9 +670,43 @@ mkcp-opts:
   tti: 50
 ```
 
-`udp: true` 允许客户端转发应用的 UDP 流量。mKCP 的下层传输始终使用 UDP。节点可通过 `dialer-proxy` 指定支持 UDP 的 SOCKS5 代理。普通 TLS 和 TLSMirror 都可与 mKCP 组合。JLS 和 ShadowTLS 需要 TCP 传输。
+`udp: true` 允许客户端转发应用的 UDP 流量。独立的 mKCP 监听器和节点使用 UDP 传输。节点可通过 `dialer-proxy` 指定支持 UDP 的 SOCKS5 代理。普通 TLS 和 TLSMirror 都可与 mKCP 组合。JLS 和 ShadowTLS 需要 TCP 传输。
 
 `header` 支持 `none`、`srtp`、`utp`、`wechat-video`、`dtls` 和 `wireguard` 等包头格式。指定 `seed` 时数据报使用 AES-GCM，未指定时仅进行校验。默认 `mtu` 为 1350 字节，`tti` 为 50 毫秒。固定版计算分段长度时没有计入 12 字节的随机数，实测 `seed` 非空且 `mtu: 960` 时 UDP 载荷最大为 972 字节。路径有长度限制时应预留这部分空间。
+
+## 为 VMess 配置 Mekya
+
+Mekya 将 mKCP 报文装入 HTTP 请求和响应。外层走 TCP，监听器可以提供 HTTP/1.1 和 HTTP/2。以下字段分别加入已有的 VMess 监听器和节点。请为监听器配置证书和私钥，并替换节点的域名、端口及证书校验名称。
+
+```yaml
+# listeners 中的 VMess 监听器
+mekya-config:
+  enable: true
+  max-write-duration-ms: 120
+  max-write-size: 65536
+  max-simultaneous-write-connection: 8
+  packet-writing-buffer: 256
+  kcp: {tti: 20}
+```
+
+```yaml
+# proxies 中的 VMess 节点
+network: mekya
+tls: true
+servername: relay.example.org
+udp: true
+mekya-opts:
+  url: https://relay.example.org:8443/transport
+  h2-pool-size: 2
+  max-write-delay: 10
+  max-request-size: 32000
+  polling-interval-initial: 95
+  kcp: {tti: 20}
+```
+
+节点仍向 `server` 和 `port` 拨号。`url` 控制请求的主机、路径和查询参数，省略时使用节点地址构造 HTTPS URL。客户端用 `max-write-delay` 控制首包后的合并时间，用 `polling-interval-initial` 控制没有新数据时的轮询间隔，两者均以毫秒计。服务端的 `max-write-duration-ms` 限制单次响应持续时间。请求和响应的大小以字节计。
+
+两端把 mKCP 参数写在各自的 `kcp` 下。监听器不要同时启用独立的 `mkcp-config`、`ws-path` 或 `grpc-service-name`。已测试普通 TLS、JLS 和 TLSMirror 组合。使用 JLS 或 TLSMirror 时请按对应章节设置外层认证，移除监听器本地证书和私钥。
 
 ## 为 VMess 配置 TLSMirror
 
