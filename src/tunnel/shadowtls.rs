@@ -1,3 +1,4 @@
+pub(crate) mod server;
 pub(crate) mod v3;
 
 use std::{

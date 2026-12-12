@@ -103,6 +103,7 @@ pub(crate) struct RawListener {
     cipher: Option<String>,
     password: Option<String>,
     jls_config: Option<super::jls::Options>,
+    shadow_tls: Option<serde_json::Value>,
     tlsmirror_config: Option<serde_json::Value>,
     mkcp_config: Option<serde_json::Value>,
     mekya_config: Option<serde_json::Value>,
@@ -206,6 +207,7 @@ pub(crate) struct NamedListener {
     pub users: Option<Credentials>,
     pub(super) server: Option<Server>,
     pub(super) jls: Option<super::jls::Server>,
+    pub(super) shadow_tls: Option<Box<super::shadowtls::Options>>,
     pub(super) tls: Option<TlsAcceptor>,
     pub(super) mux_padding: bool,
     pub proxy: String,
@@ -297,17 +299,38 @@ impl NamedListener {
         let mut trusttunnel_udp = false;
         let mut udp_only = false;
         let jls_options = raw.jls_config.filter(|options| options.enable);
-        let inner_plaintext = raw.allow_insecure.unwrap_or_default() || jls_options.is_some();
+        let supports_wrapper = matches!(
+            protocol,
+            Protocol::Shadowsocks
+                | Protocol::Snell
+                | Protocol::AnyTls
+                | Protocol::Trojan
+                | Protocol::Vmess
+                | Protocol::Vless
+        );
+        let shadow_tls = raw
+            .shadow_tls
+            .filter(|_| supports_wrapper)
+            .map(serde_json::from_value::<super::shadowtls::Options>)
+            .transpose()
+            .map_err(|err| err.to_string())?
+            .filter(|options| options.enable)
+            .map(Box::new);
+        let inner_plaintext =
+            raw.allow_insecure.unwrap_or_default() || jls_options.is_some() || shadow_tls.is_some();
+        if let Some(options) = &shadow_tls
+            && (!options.valid()
+                || jls_options.is_some()
+                || !tls_options.certificate.is_empty()
+                || raw
+                    .reality_config
+                    .as_ref()
+                    .is_some_and(|opts| opts.enabled()))
+        {
+            ports.clear();
+        }
         let jls = if let Some(options) = jls_options {
-            if !matches!(
-                protocol,
-                Protocol::Shadowsocks
-                    | Protocol::Snell
-                    | Protocol::AnyTls
-                    | Protocol::Trojan
-                    | Protocol::Vmess
-                    | Protocol::Vless
-            ) {
+            if !supports_wrapper {
                 return Err("unsupported JLS listener type".into());
             }
             if (!tls_options.certificate.is_empty() && !tls_options.private_key.is_empty())
@@ -615,7 +638,10 @@ impl NamedListener {
                 inner_plaintext,
             )
             .map_err(|error| error.to_string())?;
-            (None, Some(Server::AnyTls(server)), None)
+            if server.is_none() {
+                ports.clear();
+            }
+            (None, server.map(Server::AnyTls), None)
         } else if protocol == Protocol::Vless {
             let raw_users = match raw.users {
                 Some(Users::List(list)) => list,
@@ -685,7 +711,10 @@ impl NamedListener {
                 ss_cipher,
             )
             .map_err(|error| error.to_string())?;
-            (None, Some(Server::Trojan(server)), None)
+            if server.is_none() {
+                ports.clear();
+            }
+            (None, server.map(Server::Trojan), None)
         } else if protocol == Protocol::Vmess {
             let raw_users = match raw.users {
                 Some(Users::List(list)) => list,
@@ -726,6 +755,7 @@ impl NamedListener {
                 .filter(|cfg| cfg.enabled());
             if mirror.is_some()
                 && (jls.is_some()
+                    || shadow_tls.is_some()
                     || !tls_options.certificate.is_empty()
                     || raw
                         .reality_config
@@ -741,7 +771,7 @@ impl NamedListener {
                 .map_err(|error| error.to_string())?
                 .filter(|cfg| cfg.enable);
             udp_only = mkcp.is_some();
-            if udp_only && jls.is_some() {
+            if udp_only && (jls.is_some() || shadow_tls.is_some()) {
                 ports.clear();
             }
             let mekya = raw
@@ -813,6 +843,7 @@ impl NamedListener {
             users,
             server,
             jls,
+            shadow_tls,
             tls,
             mux_padding: raw.mux_option.is_some_and(|options| options.padding),
             proxy: raw.proxy,
@@ -863,6 +894,7 @@ impl NamedListener {
             users: None,
             server: None,
             jls: None,
+            shadow_tls: None,
             tls: None,
             mux_padding: false,
             proxy: raw.proxy,

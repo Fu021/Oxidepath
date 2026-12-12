@@ -35,6 +35,7 @@ pub(crate) mod named;
 pub(crate) mod quic;
 mod shadowquic;
 pub(crate) mod shadowsocks;
+mod shadowtls;
 mod snell;
 pub(crate) mod socks5_udp;
 mod sudoku;

@@ -7,15 +7,13 @@ use tokio::{
     net::TcpStream,
     time::{Instant, sleep_until, timeout},
 };
-use tokio_util::either::Either;
 
-use super::{HANDSHAKE_TIMEOUT, Peer, named, tunnel::parse_target};
+use super::{HANDSHAKE_TIMEOUT, tunnel::parse_target};
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target, inner,
+        BoxedProxyStream, Target, inner,
         jls::{self, Stream},
-        statistics::Manager,
     },
 };
 
@@ -147,58 +145,12 @@ async fn client_hello(
     Ok(matches!(tls.jls_authed, JlsState::AuthSuccess(_)))
 }
 
-pub(super) type Socket = Either<TcpStream, Box<Stream<TcpStream>>>;
-
 impl Server {
-    pub(super) async fn serve(
-        &self,
-        socket: TcpStream,
-        server: &named::Server,
-        peer: &Peer,
-        snapshot: &Arc<Snapshot>,
-        manager: &Arc<Manager>,
-    ) -> io::Result<()> {
-        let Some((stream, user)) = self.accept(socket, snapshot).await? else {
-            return Ok(());
-        };
-        // SS and Snell can use the outer identity. The other protocols
-        // authenticate the inner request and expose that user's name.
-        match server {
-            named::Server::Shadowsocks(server) => {
-                server.serve(stream, user, peer, snapshot, manager).await
-            }
-            named::Server::Snell(server) => {
-                server.serve(stream, user, peer, snapshot, manager).await
-            }
-            named::Server::Trojan(server) => {
-                server
-                    .serve_transport(stream, peer, snapshot, manager)
-                    .await
-            }
-            named::Server::Vless(server) => {
-                server
-                    .serve_transport(stream, peer, snapshot, manager)
-                    .await
-            }
-            named::Server::Vmess(server) => {
-                server
-                    .serve_transport(stream, peer, snapshot, manager)
-                    .await
-            }
-            named::Server::AnyTls(server) => {
-                server
-                    .serve_transport(stream, peer, snapshot, manager)
-                    .await
-            }
-            _ => Err(io::ErrorKind::Unsupported.into()),
-        }
-    }
-
-    async fn accept(
+    pub(super) async fn accept(
         &self,
         mut socket: TcpStream,
         snapshot: &Snapshot,
-    ) -> io::Result<Option<(Socket, String)>> {
+    ) -> io::Result<Option<(BoxedProxyStream, String)>> {
         let mut tls = rustls::ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
         let mut prefix = Vec::new();
         if !timeout(
@@ -216,7 +168,7 @@ impl Server {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         let name = user.user_iv.clone();
-        Ok(Some((Either::Right(Box::new(stream)), name)))
+        Ok(Some((Box::new(stream), name)))
     }
 }
 

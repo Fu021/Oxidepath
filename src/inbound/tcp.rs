@@ -21,6 +21,46 @@ use super::{
     named::Server, transparent,
 };
 
+pub(super) type Socket = tokio_util::either::Either<TcpStream, crate::tunnel::BoxedProxyStream>;
+
+async fn serve_wrapped(
+    server: &Server,
+    stream: crate::tunnel::BoxedProxyStream,
+    user: String,
+    peer: &Peer,
+    snapshot: &Arc<Snapshot>,
+    manager: &Arc<Manager>,
+) -> io::Result<()> {
+    let stream = Socket::Right(stream);
+    // SS and Snell can use the outer identity. The other protocols
+    // authenticate the inner request and expose that user's name.
+    match server {
+        Server::Shadowsocks(server) => server.serve(stream, user, peer, snapshot, manager).await,
+        Server::Snell(server) => server.serve(stream, user, peer, snapshot, manager).await,
+        Server::Trojan(server) => {
+            server
+                .serve_transport(stream, peer, snapshot, manager)
+                .await
+        }
+        Server::Vless(server) => {
+            server
+                .serve_transport(stream, peer, snapshot, manager)
+                .await
+        }
+        Server::Vmess(server) => {
+            server
+                .serve_transport(stream, peer, snapshot, manager)
+                .await
+        }
+        Server::AnyTls(server) => {
+            server
+                .serve_transport(stream, peer, snapshot, manager)
+                .await
+        }
+        _ => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
 const MAX_SOCKS4_FIELD: u64 = 256;
 
 enum Request {
@@ -241,15 +281,28 @@ async fn handle(
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
             if let Some(jls) = &listener.jls {
-                // Isolate the JLS protocol futures from the ordinary TCP
-                // dispatcher, especially the deeply nested Reality paths.
-                return Box::pin(jls.serve(stream, server, &peer, &snapshot, &manager)).await;
+                let Some((stream, user)) = Box::pin(jls.accept(stream, &snapshot)).await? else {
+                    return Ok(());
+                };
+                return Box::pin(serve_wrapped(
+                    server, stream, user, &peer, &snapshot, &manager,
+                ))
+                .await;
+            }
+            if let Some(shadow) = &listener.shadow_tls {
+                let Some((stream, user)) = Box::pin(shadow.accept(stream, &snapshot)).await? else {
+                    return Ok(());
+                };
+                return Box::pin(serve_wrapped(
+                    server, stream, user, &peer, &snapshot, &manager,
+                ))
+                .await;
             }
             return match server {
                 Server::Shadowsocks(server) => {
                     server
                         .serve(
-                            super::jls::Socket::Left(stream),
+                            Socket::Left(stream),
                             String::new(),
                             &peer,
                             &snapshot,
@@ -260,7 +313,7 @@ async fn handle(
                 Server::Snell(server) => {
                     server
                         .serve(
-                            super::jls::Socket::Left(stream),
+                            Socket::Left(stream),
                             String::new(),
                             &peer,
                             &snapshot,

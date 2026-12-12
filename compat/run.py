@@ -184,6 +184,7 @@ from snell_dialer_cases import exercise_dialer_proxy_snell
 from snell_inbound_cases import exercise_snell_inbound
 from snell_obfs_cases import exercise_snell_obfs
 from snell_profile_cases import exercise_snell_profiles
+from shadowtls_inbound_cases import exercise_shadowtls_inbound
 from snell_shadowtls_cases import exercise_snell_shadowtls
 from snell_socket_cases import exercise_snell_socket_options
 from ss_socket_cases import exercise_ss_socket_options
@@ -1188,6 +1189,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror_extra(binary, reference, running_service, check_config))
     results.update(exercise_mkcp(binary, reference, running_service, check_config, socks_address))
@@ -1379,6 +1381,8 @@ def main():
                           help="Run only the VMess mKCP configuration and interoperability cases.")
     protocol.add_argument("--tlsmirror-only", dest="subset", action="store_const", const="tlsmirror",
                           help="Run only the VMess TLSMirror configuration and interoperability cases.")
+    protocol.add_argument("--shadowtls-inbound-only", dest="subset", action="store_const", const="shadowtls-inbound",
+                          help="Run only the named listener ShadowTLS cases.")
     protocol.add_argument("--jls-only", dest="subset", action="store_const", const="jls",
                           help="Run only the TCP JLS interoperability and fallback cases.")
     protocol.add_argument("--shadowquic-only", dest="subset", action="store_const", const="shadowquic",
@@ -1412,6 +1416,8 @@ def main():
                         exercise_tlsmirror(binary, reference, running_service, check_config, socks_address)
                         | exercise_tlsmirror_extra(binary, reference, running_service, check_config)
                     )
+                if args.subset == "shadowtls-inbound":
+                    return exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "ssr":

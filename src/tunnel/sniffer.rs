@@ -577,7 +577,7 @@ fn http2_host(prefix: &[u8]) -> Result<Option<String>, ()> {
     parse.now_or_never().transpose()
 }
 
-fn tls_host(prefix: &[u8]) -> Result<Option<String>, ()> {
+pub(crate) fn tls_host(prefix: &[u8]) -> Result<Option<String>, ()> {
     let mut acceptor = Acceptor::default();
     let mut input = Cursor::new(prefix);
     while input.position() < prefix.len() as u64 {

@@ -41,7 +41,7 @@ impl Server {
         websocket_path: String,
         grpc_service: String,
         ss_cipher: Option<shadowaead::Cipher>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Option<Self>> {
         if !websocket_path.is_empty() && !websocket_path.starts_with('/') {
             return Err(invalid("Trojan ws-path must start with a slash"));
         }
@@ -56,22 +56,20 @@ impl Server {
         }
         let tls = options.acceptor(directory, alpn)?;
         if tls.is_none() && !allow_insecure && ss_cipher.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Trojan listener requires TLS, ss-option or allow-insecure",
-            ));
+            // The reference accepts the configuration but leaves this listener unbound.
+            return Ok(None);
         }
         let users = users
             .into_iter()
             .map(|(user, password)| (trojan_password_key(&password), user))
             .collect();
-        Ok(Self {
+        Ok(Some(Self {
             users: Arc::new(users),
             tls,
             websocket_path,
             grpc_path,
             ss_cipher,
-        })
+        }))
     }
 
     pub async fn serve(

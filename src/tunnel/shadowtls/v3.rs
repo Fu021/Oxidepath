@@ -347,3 +347,86 @@ fn parse_name(value: &str) -> io::Result<ServerName<'static>> {
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
+
+pub(super) fn verify_hello(frame: &[u8], password: &[u8]) -> bool {
+    let Some(hello) = frame.get(RECORD_HEADER..) else {
+        return false;
+    };
+    if frame[0] != TLS_HANDSHAKE
+        || hello.len() < SESSION_END
+        || hello[0] != CLIENT_HELLO
+        || hello[SESSION_START - 1] != 32
+    {
+        return false;
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password);
+    let mut proof = hmac::Context::with_key(&key);
+    proof.update(&hello[..AUTH_START]);
+    proof.update(&[0; AUTH_LENGTH]);
+    proof.update(&hello[SESSION_END..]);
+    matches_tag(&hello[AUTH_START..SESSION_END], &proof)
+}
+
+pub(super) struct ServerHandshake {
+    mask: Digest,
+    handshake: hmac::Context,
+    records: Records,
+}
+
+impl ServerHandshake {
+    pub(super) fn new(password: &[u8], random: &[u8]) -> Self {
+        let mut mask = Context::new(&SHA256);
+        mask.update(password);
+        mask.update(random);
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password);
+        Self {
+            mask: mask.finish(),
+            handshake: chain(&key, random, b""),
+            records: Records {
+                send: Box::new(chain(&key, random, b"S")),
+                receive: Box::new(chain(&key, random, b"C")),
+                handshake: None,
+            },
+        }
+    }
+
+    pub(super) fn wrap(&mut self, record: &mut Vec<u8>) -> io::Result<()> {
+        if record[0] == APPLICATION_DATA {
+            let len = u16::try_from(record.len() - RECORD_HEADER + AUTH_LENGTH)
+                .map_err(|_| invalid("oversized ShadowTLS handshake record"))?;
+            for (byte, key) in record[RECORD_HEADER..]
+                .iter_mut()
+                .zip(self.mask.as_ref().iter().cycle())
+            {
+                *byte ^= key;
+            }
+            self.handshake.update(&record[RECORD_HEADER..]);
+            record[3..RECORD_HEADER].copy_from_slice(&len.to_be_bytes());
+            record.splice(RECORD_HEADER..RECORD_HEADER, tag(&self.handshake));
+        }
+        Ok(())
+    }
+
+    pub(super) fn accept(&mut self, frame: &[u8]) -> Option<Bytes> {
+        if frame[0] != APPLICATION_DATA || frame.len() <= RECORD_HEADER + AUTH_LENGTH {
+            return None;
+        }
+        let mut trial = (*self.records.receive).clone();
+        let payload = &frame[RECORD_HEADER + AUTH_LENGTH..];
+        let proof = &frame[RECORD_HEADER..RECORD_HEADER + AUTH_LENGTH];
+        trial.update(payload);
+        if !matches_tag(proof, &trial) {
+            return None;
+        }
+        trial.update(proof);
+        *self.records.receive = trial;
+        Some(Bytes::copy_from_slice(payload))
+    }
+
+    pub(super) fn finish(self, socket: TcpStream, received: Bytes) -> Stream {
+        RecordStream {
+            framed: Framed::new(socket, self.records),
+            received,
+        }
+    }
+}

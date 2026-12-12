@@ -166,8 +166,8 @@ impl Server {
 
     pub async fn serve(
         &self,
-        stream: super::jls::Socket,
-        jls_user: String,
+        stream: super::tcp::Socket,
+        outer_user: String,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -184,7 +184,7 @@ impl Server {
                     read_socks_target(&mut client, address_type).await
                 })
                 .await??;
-                dispatch_stream(client, target, peer, snapshot, manager, jls_user).await
+                dispatch_stream(client, target, peer, snapshot, manager, outer_user).await
             }
             CipherMode::Aead2022 {
                 method,
@@ -224,7 +224,7 @@ impl Server {
                     .user_key()
                     .and_then(|key| user_names.get(key))
                     .cloned()
-                    .unwrap_or(jls_user);
+                    .unwrap_or(outer_user);
                 dispatch_stream(client, target, peer, snapshot, manager, user).await
             }
         }

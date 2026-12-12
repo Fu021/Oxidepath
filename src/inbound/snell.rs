@@ -76,8 +76,8 @@ impl Server {
 
     pub(super) async fn serve(
         &self,
-        connection: super::jls::Socket,
-        jls_user: String,
+        connection: super::tcp::Socket,
+        outer_user: String,
         peer: &Peer,
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
@@ -96,7 +96,7 @@ impl Server {
                     user,
                     reuse,
                 } => {
-                    let user = if user.is_empty() { &jls_user } else { &user };
+                    let user = if user.is_empty() { &outer_user } else { &user };
                     let mut stream = session.tcp(reuse);
                     let result = peer
                         .forward_framed(&mut stream, target, snapshot, manager, ("Snell", user))
@@ -107,7 +107,7 @@ impl Server {
                     }
                 }
                 Command::Udp { user } if self.udp => {
-                    let user = if user.is_empty() { &jls_user } else { &user };
+                    let user = if user.is_empty() { &outer_user } else { &user };
                     return serve_udp(session, peer, snapshot, manager, user).await;
                 }
                 Command::Udp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),

@@ -27,18 +27,16 @@ impl Server {
         directory: &Path,
         tls: tls::Options<'_>,
         allow_insecure: bool,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Option<Self>> {
         let tls = tls.acceptor(directory, Vec::new())?;
         if tls.is_none() && !allow_insecure {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AnyTLS without certificates requires allow-insecure",
-            ));
+            // The reference accepts the configuration but leaves this listener unbound.
+            return Ok(None);
         }
-        Ok(Self {
+        Ok(Some(Self {
             tls,
             session: anytls::Server::new(users, padding)?,
-        })
+        }))
     }
 
     pub(super) async fn serve(

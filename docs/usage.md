@@ -596,6 +596,29 @@ rules:
 
 v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。各版本（含 v6）均可将 `obfs-opts.mode` 设为 `shadow-tls`，通过 `obfs-opts.version`（1–3，默认 2）、`obfs-opts.host`、`obfs-opts.password` 以及节点级 `client-fingerprint` 配置 ShadowTLS。
 
+## 为命名监听器配置 ShadowTLS
+
+Shadowsocks、Snell、AnyTLS、Trojan、VMess 和 VLESS 监听器可配置 `shadow-tls`。以下片段放在相应监听器内。将握手目标换成监听器能访问的 TLS 服务，把外层密码换成客户端使用的值。内层用户和密码仍按各自协议配置。
+
+```yaml
+shadow-tls:
+  enable: true
+  version: 3
+  users:
+    - name: example
+      password: your-shadowtls-password
+  handshake:
+    dest: 127.0.0.1:8443
+    proxy: DIRECT
+  strict-mode: true
+```
+
+请明确指定版本。v1 使用 TLS 1.2 握手。v2 将外层密码写到 `shadow-tls.password`。v3 使用 `users`，开启 `strict-mode` 时握手目标需支持 TLS 1.3。v3 没有用户或版本无效时，配置检查可能通过，但相应端口不会开始监听。
+
+关闭 ShadowTLS 后，如果没有证书或其他安全层，且未设置 `allow-insecure: true`，AnyTLS、Trojan 和 VLESS 仍能通过配置检查，但不会保留监听端口。VMess 在相同条件下会监听明文端口。
+
+`handshake.dest` 为默认握手目标，省略 `proxy` 时按规则选路。v2 和 v3 可在 `handshake-for-server-name` 下按服务名设置独立的 `dest` 和 `proxy`。v3 外层认证未通过时，连接转给握手目标。Shadowsocks 与 Snell 可在控制器中显示外层用户，另四种监听器显示内层认证用户。
+
 ## 配置 TCP JLS 认证与回退
 
 以下回环示例将 Shadowsocks 的 TCP 连接包在 JLS 中。请分别替换内层 Shadowsocks 密码与外层 JLS 凭据，并在回退地址提供独立服务。
