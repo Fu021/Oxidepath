@@ -3,12 +3,13 @@ from contextlib import ExitStack
 import hashlib
 import json
 import socket
+from threading import Event
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
-from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
+from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
 from sudoku_cases import tap
 from udp_cases import round_trip, udp_socket
 
@@ -213,24 +214,30 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                 results[f"{prefix}{label}-rejected"] = rejects(proxy, LOOPBACK, origins[label])
 
 
-def silent(port, payload, wait=1.0):
-    """Sends bytes and reports whether the server neither answers nor closes within the wait."""
+def silent(port, payload, wait=1.0, *, allow_close=False):
+    """A complete replay may fill the server's random drain budget before the timeout."""
     with socket.create_connection((LOOPBACK, port), TIMEOUT) as client:
         client.sendall(payload)
         client.settimeout(wait)
         try:
-            client.recv(65536)
-            return False
+            return not client.recv(65536) and allow_close
         except TimeoutError:
             return True
-        except OSError:
-            return False
+        except ConnectionResetError:
+            return allow_close
 
 
 def exercise_probes(results, binary, reference, running_service):
     """Replayed and garbage underlays against the given server binary."""
+    forwarded = Event()
+
+    class Origin(StreamingOrigin):
+        def handle(self):
+            forwarded.set()
+            super().handle()
+
     with ExitStack() as stack:
-        origin = stack.enter_context(stream_origin())
+        origin = stack.enter_context(stream_origin(handler=Origin))
         listen_port, server_ready, proxy = available_ports(3)
         server = {
             "mixed-port": server_ready,
@@ -247,13 +254,21 @@ def exercise_probes(results, binary, reference, running_service):
         with running_service(reference, json.dumps(client), proxy):
             wait_for_stream(proxy, origin)
             time.sleep(0.2)
+        assert forwarded.is_set()
+        forwarded.clear()
         with recorder.lock:
-            first = bytes(recorder.connections[0]["up"])
+            first = next(bytes(record["up"]) for record in recorder.connections if record["up"] and record["down"])
+        assert len(first) > 72
+        # The reference reads a random number of extra bytes on authentication
+        # failure. Check the full replay for a reply or a second dial, and the
+        # isolated metadata header separately for the one-second quiet period.
         results["mieru-inbound-probes"] = {
-            "replay": silent(listen_port, first),
+            "replay": silent(listen_port, first, allow_close=True),
+            "replay-header": silent(listen_port, first[:72]),
             # Exactly one encrypted metadata header: the server fails to decrypt it and then
             # drains for a random while instead of closing.
             "garbage": silent(listen_port, bytes(range(72))),
+            "forwarded": forwarded.is_set(),
         }
 
 
