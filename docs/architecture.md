@@ -30,7 +30,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `transport/mekya/` | `outbound/vmess/mekya.rs` 轮询、合并请求并读取响应。`inbound/vmess/mekya.rs` 按 HTTP 会话标识分流。两端共用 `tunnel/mekya.rs` 的包长编码及 `tunnel/mkcp/` 的可靠传输。 |
 | `transport/mkcp/` | `tunnel/mkcp/` 解析数据报、维护会话、处理确认和重传。客户端从 `outbound/vmess.rs` 接入直接或 SOCKS5 拨号，服务端由 `inbound/vmess.rs` 按来源地址和会话编号分发到同一套 VMess 握手。 |
-| `listener/tlsmirror/`、`transport/tlsmirror/` | `inbound/vmess.rs` 连接 TLS 目标，`outbound/vmess.rs` 负责 TLS 握手与内层传输。两端共用 `tunnel/tlsmirror/` 的记录分流、认证、填充和序列水印。 |
+| `listener/tlsmirror/`、`transport/tlsmirror/` | `inbound/vmess.rs` 连接 TLS 目标，`outbound/vmess.rs` 负责 TLS 握手与内层传输。两端共用 `tunnel/tlsmirror/` 的记录分流、认证、填充和序列水印。`traffic.rs` 在外层 TLS 连接上执行 HTTP 步骤。`enrollment.rs` 管理握手登记和 HTTP/2 确认，VMess 认证通过后按控制域名和端口分流。 |
 | `listener/jls/`、`transport/jls/` | `inbound/jls.rs` 处理 TCP 认证、用户名和回退，`outbound/jls.rs` 配置客户端。两端经 `tunnel/jls.rs` 复用 `tunnel/shaped_tls.rs` 的异步 TLS 读写 |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |

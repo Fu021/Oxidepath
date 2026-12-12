@@ -1,5 +1,9 @@
 //! TLSMirror carrier and application record multiplexing for VMess.
 mod crypto;
+mod enrollment;
+mod traffic;
+
+pub(crate) use enrollment::Verification;
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -27,8 +31,8 @@ pub(crate) struct Options {
     sequence_watermarking_enabled: bool,
     transport_layer_padding: Padding,
     defer_instance_derived_write_time: Delay,
-    connection_enrolment: Option<serde_json::Value>,
-    embedded_traffic_generator: Option<serde_json::Value>,
+    connection_enrolment: Option<enrollment::Config>,
+    embedded_traffic_generator: Option<traffic::Generator>,
 }
 
 #[derive(Default, Deserialize)]
@@ -40,8 +44,19 @@ struct Padding {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct Delay {
+    #[serde(deserialize_with = "nanoseconds")]
     base_nanoseconds: i64,
+    #[serde(deserialize_with = "nanoseconds")]
     uniform_random_multiplier_nanoseconds: i64,
+}
+
+fn nanoseconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    match serde_json::Value::deserialize(input)? {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|v| v as i64)),
+        serde_json::Value::String(n) => n.parse::<u64>().ok().map(|v| v as i64),
+        _ => None,
+    }
+    .ok_or_else(|| serde::de::Error::custom("invalid TLSMirror duration"))
 }
 
 impl Delay {
@@ -62,18 +77,6 @@ impl Options {
     }
 
     fn key(&self) -> io::Result<[u8; 32]> {
-        if self.connection_enrolment.is_some()
-            || self
-                .embedded_traffic_generator
-                .as_ref()
-                .and_then(|cfg| cfg["steps"].as_array())
-                .is_some_and(|steps| !steps.is_empty())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TLSMirror enrolment or traffic generator",
-            ));
-        }
         STANDARD
             .decode(self.primary_key.as_bytes())
             .ok()
@@ -82,19 +85,44 @@ impl Options {
     }
 }
 
-/// Returns the application stream and the stream for the regular TLS client.
-pub(crate) fn client(
-    socket: BoxedProxyStream,
-    options: &Arc<Options>,
-) -> io::Result<(DuplexStream, DuplexStream)> {
+enum Side {
+    Client(oneshot::Sender<[u8; 64]>),
+    Server(oneshot::Sender<()>),
+}
+
+pub(crate) struct Client {
+    pub app: DuplexStream,
+    pub carrier: DuplexStream,
+    pub randoms: oneshot::Receiver<[u8; 64]>,
+    pub closed: tokio_util::sync::CancellationToken,
+}
+
+pub(crate) fn client(socket: BoxedProxyStream, options: &Arc<Options>) -> io::Result<Client> {
     let key = options.key()?;
     let (app, transport) = duplex(64 * 1024);
     let (tls, carrier) = duplex(64 * 1024);
+    let (sender, randoms) = oneshot::channel();
+    let closed = tokio_util::sync::CancellationToken::new();
+    let close = closed.clone().drop_guard();
     let options = options.clone();
     tokio::spawn(async move {
-        let _ = run(socket, carrier, transport, &options, key, None).await;
+        let _ = run(
+            socket,
+            carrier,
+            transport,
+            &options,
+            key,
+            Side::Client(sender),
+        )
+        .await;
+        drop(close);
     });
-    Ok((app, tls))
+    Ok(Client {
+        app,
+        carrier: tls,
+        randoms,
+        closed,
+    })
 }
 
 pub(crate) async fn server(
@@ -107,7 +135,15 @@ pub(crate) async fn server(
     let (ready, accepted) = oneshot::channel();
     let options = options.clone();
     tokio::spawn(async move {
-        let _ = run(socket, carrier, transport, &options, key, Some(ready)).await;
+        let _ = run(
+            socket,
+            carrier,
+            transport,
+            &options,
+            key,
+            Side::Server(ready),
+        )
+        .await;
     });
     accepted
         .await
@@ -140,9 +176,9 @@ async fn run(
     app: DuplexStream,
     options: &Options,
     key: [u8; 32],
-    ready: Option<oneshot::Sender<()>>,
+    side: Side,
 ) -> io::Result<()> {
-    let server = ready.is_some();
+    let server = matches!(side, Side::Server(_));
     let handshake = async {
         let (client, origin): (&mut dyn ProxyIo, &mut dyn ProxyIo) = if server {
             (&mut socket, &mut carrier)
@@ -171,6 +207,20 @@ async fn run(
     let Some((material, suite)) = timeout(Duration::from_secs(10), handshake).await?? else {
         tokio::io::copy_bidirectional(&mut socket, &mut carrier).await?;
         return Ok(());
+    };
+    let (ready, _registration) = match side {
+        Side::Client(sender) => {
+            let _ = sender.send(material[32..].try_into().unwrap());
+            (None, None)
+        }
+        Side::Server(sender) => {
+            let registration = options
+                .connection_enrolment
+                .as_ref()
+                .map(|_| enrollment::Registration::new(&material))
+                .transpose()?;
+            (Some(sender), registration)
+        }
     };
     let c2s = Direction::new(&material, "c2s", options, suite)?;
     let s2c = Direction::new(&material, "s2c", options, suite)?;

@@ -743,7 +743,29 @@ proxies:
 
 普通 TLS 连接会转给 `dest`。两端密钥不匹配时，目标 TLS 服务会收到无法通过认证的记录，VMess 连接失败。启用 TLSMirror 时，监听器不要同时配置本地证书、Reality、JLS 或 ShadowTLS。可配合 TCP、mKCP、WebSocket 或 gRPC 使用，WebSocket 路径和 gRPC 服务名需两端对应。
 
-可在两端的 TLSMirror 配置中加入 `transport-layer-padding: {enabled: true}` 和 `sequence-watermarking-enabled: true`。首条业务记录的写入延迟由 `defer-instance-derived-write-time` 下的 `base-nanoseconds` 和 `uniform-random-multiplier-nanoseconds` 控制，单位为纳秒。暂不支持连接登记（`connection-enrolment`）和内置流量生成步骤（`embedded-traffic-generator.steps`）。
+可在两端的 TLSMirror 配置中加入 `transport-layer-padding: {enabled: true}` 和 `sequence-watermarking-enabled: true`。首条业务记录的写入延迟由 `defer-instance-derived-write-time` 下的 `base-nanoseconds` 和 `uniform-random-multiplier-nanoseconds` 控制，单位为纳秒。
+
+使用 TCP、mKCP 或 WebSocket 时，可在两端分别加入 `connection-enrolment: {}`。节点会另开一条 VMess 连接，用 HTTP/2 向监听器确认原连接的 TLS 握手。只有监听器开启登记时，普通节点仍可连接。只有节点开启登记时，确认会失败。实测 gRPC、Mekya 或设置了 `primary-egress-outbound: DIRECT` 的节点在开启登记后未能完成回显。
+
+要在外层 TLS 服务上执行 HTTP 请求，把下面的片段放在节点的 `tlsmirror-opts` 中。将 `host` 替换为该服务的主机名，并确保相应路径允许访问。请求沿用当前 TLS 连接，按协商结果使用 HTTP/1.1 或 HTTP/2。
+
+```yaml
+embedded-traffic-generator:
+  steps:
+    - host: example.com
+      path: /status
+      connection-ready: true
+    - host: example.com
+      path: /status
+      wait-time:
+        base-nanoseconds: 30000000000
+      connection-recall-exit: true
+      next-step:
+        - weight: 1
+          goto-location: 1
+```
+
+默认方法为 GET。设有 `connection-ready` 的步骤完成后才开始传输业务数据。如果跳过所有就绪步骤并退出，连接会失败。`goto-location` 从 0 计数，示例中的第二步会重复执行，等待时间包含请求耗时。HTTP/2 下设置 `h2-do-not-wait-for-download-finish: true` 可以收到响应头后继续执行，响应体在后台读取。`path` 中的问号会编码成 `%3F`。
 
 VLESS 会忽略 TLSMirror 字段。未配置证书或其他安全层时，VLESS 监听器可以通过 `-t` 检查，但不会提供明文服务。只有明确允许明文时才设置 `allow-insecure: true`。
 

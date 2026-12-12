@@ -213,6 +213,13 @@ async fn serve_request(
     let (user, request, client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
     match request {
         Request::Connect(target) => {
+            if let Listener::Named(named) = &peer.listener
+                && let Some(NamedServer::Vmess(server)) = &named.server
+                && let Some(mirror) = &server.mirror
+                && let Some(control) = mirror.control_for(&target)
+            {
+                return Box::pin(control.serve(client)).await;
+            }
             peer.relay_framed(client, target, snapshot, manager, (INBOUND_TYPE, user))
                 .await
         }

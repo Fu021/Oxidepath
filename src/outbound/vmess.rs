@@ -408,7 +408,10 @@ impl Vmess {
             return Ok((socket, true, remote));
         };
         if let Some(mirror) = &self.mirror {
-            let stream = self.mirror_stream(socket, mirror, config, dns).await?;
+            let (stream, randoms) = self.mirror_stream(socket, mirror, config, dns).await?;
+            if mirror.verification(randoms).await?.is_some() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
             return Ok((Box::new(stream), true, remote));
         }
         let stream = tls.connect(socket, config, dns).await?;
@@ -467,17 +470,78 @@ impl Vmess {
         mirror: &Arc<tlsmirror::Options>,
         config: &Config,
         dns: Option<&Resolver>,
-    ) -> io::Result<tokio::io::DuplexStream> {
-        let (app, carrier) = tlsmirror::client(socket, mirror)?;
+    ) -> io::Result<(
+        tokio::io::DuplexStream,
+        tokio::sync::oneshot::Receiver<[u8; 64]>,
+    )> {
+        let client = tlsmirror::client(socket, mirror)?;
         let tls = self
             .tls
             .as_ref()
             .ok_or_else(|| invalid("missing TLSMirror client"))?;
-        let mut session = tls.connect_stream(carrier, config, dns).await?;
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut session, &mut tokio::io::sink()).await;
-        });
-        Ok(app)
+        let session = tls.connect_stream(client.carrier, config, dns).await?;
+        let alpn = match &session {
+            Either::Left(tls) => tls.get_ref().1.alpn_protocol(),
+            Either::Right(tls) => tls.get_ref().1.alpn_protocol(),
+        }
+        .unwrap_or_default()
+        .to_owned();
+        mirror.start_traffic(session, &alpn, client.closed).await?;
+        Ok((client.app, client.randoms))
+    }
+
+    async fn dial_mirror(
+        &self,
+        mirror: &Arc<tlsmirror::Options>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        primary: bool,
+    ) -> io::Result<(
+        tokio::io::DuplexStream,
+        IpAddr,
+        Option<tlsmirror::Verification>,
+    )> {
+        let dns = resolver.map(Arc::as_ref);
+        let (socket, remote): (BoxedProxyStream, IpAddr) = if self.mkcp.is_some() {
+            self.dial_datagram(config, resolver).await?
+        } else if self.dialer_proxy.is_empty() {
+            let (socket, remote) =
+                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+            (Box::new(socket), remote)
+        } else {
+            dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
+        };
+        let (app, randoms) = self.mirror_stream(socket, mirror, config, dns).await?;
+        let verification = if primary {
+            mirror.verification(randoms).await?
+        } else {
+            None
+        };
+        Ok((app, remote, verification))
+    }
+
+    async fn confirm_mirror(
+        &self,
+        mirror: &Arc<tlsmirror::Options>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        verification: tlsmirror::Verification,
+    ) -> io::Result<()> {
+        // The primary gRPC dial owns its pool slot until it returns. Do not
+        // wait on the same slot for a nested control stream.
+        if matches!(self.transport, Transport::Grpc(_)) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        let handshake = self
+            .client
+            .handshake(Command::Connect(&verification.target))?;
+        let (app, _, _) = self.dial_mirror(mirror, config, resolver, false).await?;
+        let socket: BoxedProxyStream = Box::new(app);
+        let transport = self
+            .finish_transport(Stream::Left(socket), &handshake.request)
+            .await?;
+        let stream: VmessStream = handshake.bind(Either::Right(Box::new(transport)));
+        verification.confirm(stream).await
     }
 
     async fn open_mirror(
@@ -488,17 +552,15 @@ impl Vmess {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VmessStream, IpAddr)> {
         let dial = || async {
-            let dns = resolver.map(Arc::as_ref);
-            let (socket, remote): (BoxedProxyStream, IpAddr) = if self.mkcp.is_some() {
-                self.dial_datagram(config, resolver).await?
-            } else if self.dialer_proxy.is_empty() {
-                let (socket, remote) =
-                    dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
-                (Box::new(socket), remote)
-            } else {
-                dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
-            };
-            let app = self.mirror_stream(socket, mirror, config, dns).await?;
+            let (app, remote, verification) =
+                self.dial_mirror(mirror, config, resolver, true).await?;
+            if let Some(verification) = verification {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    Box::pin(self.confirm_mirror(mirror, config, resolver, verification)),
+                )
+                .await??;
+            }
             Ok((app, remote))
         };
         let (stream, remote): (BoxedProxyStream, IpAddr) =

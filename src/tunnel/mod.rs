@@ -11,6 +11,7 @@ pub(crate) mod jls;
 pub(crate) mod mekya;
 pub(crate) mod mieru;
 pub(crate) mod mkcp;
+mod protobuf;
 pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;

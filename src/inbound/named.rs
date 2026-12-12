@@ -714,7 +714,13 @@ impl NamedListener {
                 .collect::<Result<Vec<_>, _>>()?;
             let mirror = raw
                 .tlsmirror_config
-                .map(serde_json::from_value::<crate::tunnel::tlsmirror::Options>)
+                .map(|mut config| {
+                    // Traffic generation is a client-only option.
+                    if let Some(fields) = config.as_object_mut() {
+                        fields.remove("embedded-traffic-generator");
+                    }
+                    serde_json::from_value::<crate::tunnel::tlsmirror::Options>(config)
+                })
                 .transpose()
                 .map_err(|error| error.to_string())?
                 .filter(|cfg| cfg.enabled());

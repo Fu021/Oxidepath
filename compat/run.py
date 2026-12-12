@@ -130,6 +130,7 @@ from mieru_cases import exercise_mieru
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
 from tlsmirror_cases import exercise_tlsmirror
+from tlsmirror_extra_cases import exercise_tlsmirror_extra
 from mkcp_cases import exercise_mkcp
 from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
@@ -1188,6 +1189,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_tlsmirror_extra(binary, reference, running_service, check_config))
     results.update(exercise_mkcp(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mekya(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic(binary, reference, running_service, check_config, socks_address))
@@ -1406,7 +1408,10 @@ def main():
                 if args.subset == "mkcp":
                     return exercise_mkcp(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "tlsmirror":
-                    return exercise_tlsmirror(binary, reference, running_service, check_config, socks_address)
+                    return (
+                        exercise_tlsmirror(binary, reference, running_service, check_config, socks_address)
+                        | exercise_tlsmirror_extra(binary, reference, running_service, check_config)
+                    )
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "ssr":
