@@ -77,9 +77,10 @@ def exercise_wire(client, server, running_service, socks_address, prefix):
             ("yamux", "yamux", {"max-connections": 1}),
         ):
             with forward_relay(ConnectionTap) as tap, udp_socket(timeout=3) as first, udp_socket("::1", timeout=3) as second:
-                upstream, proxy, controller = available_ports(3, udp=True)
+                upstream, proxy, controller, mixed = available_ports(4, udp=True)
                 tap.upstream = upstream
                 server_config = {
+                    "mixed-port": mixed,
                     "listeners": [{
                         "name": "Upstream", "type": "shadowsocks", "listen": LOOPBACK, "port": upstream,
                         "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
@@ -94,11 +95,14 @@ def exercise_wire(client, server, running_service, socks_address, prefix):
                     "secret": SECRET, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay", "MATCH,REJECT"],
                 }
                 with (
-                    running_service(server, json.dumps(server_config), upstream),
+                    running_service(server, json.dumps(server_config), mixed),
                     running_service(client, json.dumps(config), proxy),
                     ExitStack() as flows,
                 ):
                     wait_for_controller(controller)
+                    # Named listeners can bind before the server starts forwarding.
+                    # Probe a separate DIRECT connection without warming up the mux.
+                    wait_for_stream(mixed, ready)
                     wait_for_stream(proxy, ready)
                     view = request(controller, "/proxies/Relay")["body"]
                     result = {"inventory": {field: view[field] for field in ("smux", "udp", "uot")}}
@@ -139,7 +143,7 @@ def exercise_smux_carriers(binary, reference, running_service, socks_address):
             }),
         ):
             for label, client, server in (("outbound", binary, reference), ("inbound", reference, binary)):
-                upstream, proxy = available_ports(2)
+                upstream, proxy, mixed = available_ports(3)
                 target = "mux-carrier.invalid"
                 listener = {
                     "type": carrier, "name": "Upstream", "listen": LOOPBACK, "port": upstream,
@@ -152,13 +156,15 @@ def exercise_smux_carriers(binary, reference, running_service, socks_address):
                     "mixed-port": proxy, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
                 }
                 server_config = {
+                    "mixed-port": mixed,
                     "listeners": [listener], "hosts": {target: LOOPBACK}, "rules": ["MATCH,DIRECT"],
                 }
                 with (
-                    running_service(server, json.dumps(server_config), upstream),
+                    running_service(server, json.dumps(server_config), mixed),
                     running_service(client, json.dumps(client_config), proxy, environment={"SSL_CERT_FILE": str(authority[0])}),
                     udp_socket(timeout=3) as echo, udp_socket(timeout=3) as sender,
                 ):
+                    wait_for_stream(mixed, ready)
                     wait_for_stream(proxy, ready)
                     tcp = stream_probe(proxy, target, origin, b"carrier" * 9)
                     address = socks_address(*echo.getsockname())
