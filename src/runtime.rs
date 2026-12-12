@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -22,8 +22,9 @@ use crate::{
     inbound::{
         Binding, Protocol,
         access::ListenerPatch,
-        mieru as mieru_inbound, quic as quic_inbound, shadowsocks as shadowsocks_inbound,
-        socks5_udp, tcp,
+        mieru as mieru_inbound,
+        named::NamedListener,
+        quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp, tcp,
         tcp_options::TcpOptions,
         transparent,
         tunnel::{self, Bound, Tunnel},
@@ -65,7 +66,7 @@ pub async fn run(
     let tcp_controller = Servers::bind_tcp(&config, startup_tcp).await;
     let manager = Arc::new(Manager::default());
     let (runtime, mut events) =
-        Runtime::start(config, Arc::clone(&manager), directory, config_path).await?;
+        Runtime::start(config, Arc::clone(&manager), directory, config_path).await;
     let snapshot = runtime.snapshot();
     let mut controllers = Servers::default();
     controllers
@@ -183,6 +184,7 @@ impl Snapshot {
 }
 
 struct Services {
+    named: HashMap<Arc<str>, Arc<NamedListener>>,
     inbounds: HashMap<Binding, InboundService>,
     tunnels: HashMap<Tunnel, TunnelService>,
     #[cfg(target_os = "linux")]
@@ -220,7 +222,6 @@ impl TunnelService {
 }
 
 struct InboundService {
-    tcp_options: TcpOptions,
     stop_udp: CancellationToken,
     tcp: Option<JoinHandle<()>>,
     udp: Option<JoinHandle<()>>,
@@ -262,7 +263,7 @@ impl Runtime {
         manager: Arc<Manager>,
         directory: PathBuf,
         config_path: PathBuf,
-    ) -> io::Result<(Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>)> {
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
         let snapshot = Snapshot::new(config, &manager);
         snapshot.initialize_providers().await;
@@ -270,6 +271,7 @@ impl Runtime {
         let runtime = Arc::new(Self {
             current: RwLock::new(Arc::new(snapshot)),
             services: Arc::new(Mutex::new(Services {
+                named: HashMap::new(),
                 inbounds: HashMap::new(),
                 tunnels: HashMap::new(),
                 #[cfg(target_os = "linux")]
@@ -286,8 +288,12 @@ impl Runtime {
             config_path,
         });
         let snapshot = runtime.snapshot();
-        runtime.install(&snapshot.config).await?;
-        Ok((runtime, receiver))
+        {
+            let mut services = runtime.services.lock().await;
+            let pending = bind_listeners(&mut services, &snapshot.config, true).await;
+            runtime.replace(&mut services, pending).await;
+        }
+        (runtime, receiver)
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -342,7 +348,7 @@ impl Runtime {
                 bind_defaults(&mut services, config, std::mem::take(&mut patch.listeners)).await;
             config.patch(patch);
             for (key, bound) in pending {
-                runtime.spawn_inbound(&mut services, key, bound, config.inbound_tcp);
+                runtime.spawn_inbound(&mut services, key, bound);
             }
         });
         update.await.map_err(io::Error::other)
@@ -490,7 +496,6 @@ impl Runtime {
                 .clone_from(&previous.config.controller_doh);
             config.secret.clone_from(&previous.config.secret);
         }
-        let prepared = prepare(&config, &services).map_err(|error| error.to_string())?;
         let previous_resolver = previous.resolver.clone();
         let runtime = Arc::clone(self);
         let updates = Arc::clone(&self.provider_updates);
@@ -499,19 +504,7 @@ impl Runtime {
             let provider_updates = updates.write_owned().await;
             let snapshot = Snapshot::new(config, &runtime.manager);
             snapshot.initialize_providers().await;
-            let mut prepared = match runtime.rebind(&mut services, prepared).await {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    runtime.current.read().unwrap().config.configure_egress();
-                    let _ = result.send(Err(error.to_string()));
-                    return;
-                }
-            };
-            if force {
-                prepared.inbounds.extend(
-                    bind_defaults(&mut services, &snapshot.config, ListenerPatch::default()).await,
-                );
-            }
+            let pending = bind_listeners(&mut services, &snapshot.config, force).await;
             if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous_resolver) {
                 resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
             }
@@ -521,25 +514,15 @@ impl Runtime {
                 snapshot.config.restore_proxy_selection();
                 *current = Arc::new(snapshot);
             }
-            runtime.replace(&mut services, prepared).await;
+            runtime.replace(&mut services, pending).await;
             drop(services);
             drop(provider_updates);
             if !replace_controller {
                 runtime.initialize_ui().await;
             }
-            let _ = result.send(Ok(()));
+            let _ = result.send(());
         });
-        receive.await.map_err(|error| error.to_string())?
-    }
-
-    async fn install(self: &Arc<Self>, config: &Config) -> io::Result<()> {
-        let mut services = self.services.lock().await;
-        let mut prepared = prepare(config, &services)?;
-        prepared
-            .inbounds
-            .extend(bind_defaults(&mut services, config, ListenerPatch::default()).await);
-        self.replace(&mut services, prepared).await;
-        Ok(())
+        receive.await.map_err(|error| error.to_string())
     }
 
     fn supervise<F>(&self, task: F) -> JoinHandle<()>
@@ -556,69 +539,13 @@ impl Runtime {
         })
     }
 
-    async fn rebind(
+    async fn replace(
         self: &Arc<Self>,
         services: &mut Services,
-        mut prepared: Prepared,
-    ) -> io::Result<Prepared> {
-        let replaced = services
-            .inbounds
-            .iter()
-            .filter(|(key, _)| {
-                !prepared.inbound_keys.contains(key)
-                    && prepared
-                        .deferred
-                        .iter()
-                        .any(|replacement| overlaps(key.address, replacement.address))
-            })
-            .map(|(key, service)| (key.clone(), service.tcp_options))
-            .collect::<Vec<_>>();
-        for (key, _) in &replaced {
-            services.inbounds.remove(key).unwrap().stop().await;
-        }
-        let result = prepared
-            .deferred
-            .iter()
-            .map(|key| bind_inbound(key, prepared.tcp_options).map(|bound| (key.clone(), bound)))
-            .collect::<io::Result<Vec<_>>>();
-        match result {
-            Ok(inbounds) => {
-                prepared.inbounds.extend(inbounds);
-                Ok(prepared)
-            }
-            Err(error) => {
-                drop(prepared);
-                let mut restore_errors = Vec::new();
-                for (key, tcp_options) in replaced {
-                    match bind_inbound(&key, tcp_options) {
-                        Ok(bound) => self.spawn_inbound(services, key, bound, tcp_options),
-                        Err(error) => restore_errors.push(error.to_string()),
-                    }
-                }
-                if restore_errors.is_empty() {
-                    Err(error)
-                } else {
-                    Err(io::Error::other(format!(
-                        "{error}; restore previous listeners: {}",
-                        restore_errors.join(", ")
-                    )))
-                }
-            }
-        }
-    }
-
-    async fn replace(self: &Arc<Self>, services: &mut Services, prepared: Prepared) {
-        let removed = services
-            .inbounds
-            .keys()
-            .filter(|key| key.name.is_some() && !prepared.inbound_keys.contains(key))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in removed {
-            services.inbounds.remove(&key).unwrap().stop().await;
-        }
-        for (key, bound) in prepared.inbounds {
-            self.spawn_inbound(services, key, bound, prepared.tcp_options);
+        pending: Vec<(Binding, BoundInbound)>,
+    ) {
+        for (key, bound) in pending {
+            self.spawn_inbound(services, key, bound);
         }
         let snapshot = self.snapshot();
         let config = &snapshot.config;
@@ -785,13 +712,7 @@ impl Runtime {
         }
     }
 
-    fn spawn_inbound(
-        self: &Arc<Self>,
-        services: &mut Services,
-        key: Binding,
-        bound: BoundInbound,
-        tcp_options: TcpOptions,
-    ) {
+    fn spawn_inbound(self: &Arc<Self>, services: &mut Services, key: Binding, bound: BoundInbound) {
         let stop_udp = CancellationToken::new();
         let (tcp, udp) = match bound {
             BoundInbound::Tcp(tcp, udp) => (
@@ -830,16 +751,103 @@ impl Runtime {
                 }
             })
         });
-        services.inbounds.insert(
-            key,
-            InboundService {
-                tcp_options,
-                stop_udp,
-                tcp,
-                udp,
-            },
-        );
+        services
+            .inbounds
+            .insert(key, InboundService { stop_udp, tcp, udp });
     }
+}
+
+async fn stop_named(services: &mut Services, name: &str) {
+    let keys = services
+        .inbounds
+        .keys()
+        .filter(|key| key.name.as_deref() == Some(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in keys {
+        services.inbounds.remove(&key).unwrap().stop().await;
+    }
+}
+
+async fn bind_listeners(
+    services: &mut Services,
+    config: &Config,
+    force: bool,
+) -> Vec<(Binding, BoundInbound)> {
+    let mut pending = Vec::new();
+    // A replacement closes only its own name. Removed names and default
+    // listeners still own their sockets while new names try to bind.
+    for (name, listener) in &config.named_listeners {
+        if let Some(previous) = services.named.get(name) {
+            if previous.same_binding(listener) {
+                continue;
+            }
+            stop_named(services, name).await;
+        }
+        let before = pending.len();
+        for key in listener.bindings() {
+            if let Err(error) = bind_named(key, config.inbound_tcp, &mut pending) {
+                eprintln!("oxidepath: listener {name}: {error}");
+                break;
+            }
+        }
+        // A failed replacement leaves the previous registration closed.
+        // Keep ownership of partial starts so explicit removal closes them.
+        if pending.len() > before {
+            services
+                .named
+                .insert(Arc::clone(name), Arc::clone(listener));
+        }
+    }
+    let removed = services
+        .named
+        .keys()
+        .filter(|name| !config.named_listeners.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in removed {
+        stop_named(services, &name).await;
+        services.named.remove(&name);
+    }
+    let active = services
+        .inbounds
+        .keys()
+        .filter(|key| key.name.is_some())
+        .cloned()
+        .chain(pending.iter().map(|(key, _)| key.clone()))
+        .collect();
+    assert!(config.active_named.set(active).is_ok());
+    if force {
+        pending.extend(bind_defaults(services, config, ListenerPatch::default()).await);
+    }
+    pending
+}
+
+fn bind_named(
+    mut key: Binding,
+    tcp_options: TcpOptions,
+    pending: &mut Vec<(Binding, BoundInbound)>,
+) -> io::Result<()> {
+    let bound = if key.protocol.is_quic() || !key.tcp {
+        let udp = bind_inbound_udp(&key)?;
+        key.tcp = false;
+        BoundInbound::Quic(udp)
+    } else {
+        let tcp = bind_inbound_tcp(&key, tcp_options)?;
+        let udp = match key.udp.then(|| bind_inbound_udp(&key)).transpose() {
+            Ok(udp) => udp,
+            Err(error) => {
+                if matches!(key.protocol, Protocol::Mixed | Protocol::Socks5) {
+                    key.udp = false;
+                    pending.push((key, BoundInbound::Tcp(tcp, None)));
+                }
+                return Err(error);
+            }
+        };
+        BoundInbound::Tcp(tcp, udp)
+    };
+    pending.push((key, bound));
+    Ok(())
 }
 
 async fn bind_defaults(
@@ -910,62 +918,6 @@ async fn bind_defaults(
     pending
 }
 
-struct Prepared {
-    tcp_options: TcpOptions,
-    inbound_keys: HashSet<Binding>,
-    inbounds: Vec<(Binding, BoundInbound)>,
-    deferred: Vec<Binding>,
-}
-
-fn prepare(config: &Config, services: &Services) -> io::Result<Prepared> {
-    let listeners = config
-        .named_listeners
-        .values()
-        .flat_map(|listener| listener.bindings())
-        .collect::<Vec<_>>();
-    let mut inbound_keys = listeners.iter().cloned().collect::<HashSet<_>>();
-    inbound_keys.extend(
-        config
-            .inbound
-            .defaults
-            .read()
-            .unwrap()
-            .active
-            .iter()
-            .cloned(),
-    );
-    let mut inbounds = Vec::new();
-    let mut deferred = Vec::new();
-    for key in listeners {
-        if services.inbounds.contains_key(&key) {
-            continue;
-        }
-        if services
-            .inbounds
-            .keys()
-            .any(|old| !inbound_keys.contains(old) && overlaps(old.address, key.address))
-        {
-            deferred.push(key);
-            continue;
-        }
-        let bound = bind_inbound(&key, config.inbound_tcp)?;
-        inbounds.push((key, bound));
-    }
-    Ok(Prepared {
-        tcp_options: config.inbound_tcp,
-        inbound_keys,
-        inbounds,
-        deferred,
-    })
-}
-
-fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
-    left.port() == right.port()
-        && (left.ip() == right.ip()
-            || (left.ip().is_unspecified() && (left.is_ipv6() || right.is_ipv4()))
-            || (right.ip().is_unspecified() && (right.is_ipv6() || left.is_ipv4())))
-}
-
 fn listener_socket(address: SocketAddr, kind: Type, tcp_options: TcpOptions) -> io::Result<Socket> {
     let socket = tcp_options.socket(Domain::for_address(address), kind)?;
     if address.is_ipv6() && address.ip().is_unspecified() {
@@ -1024,15 +976,6 @@ fn bind_socket(
 enum BoundInbound {
     Tcp(TcpListener, Option<UdpSocket>),
     Quic(UdpSocket),
-}
-
-fn bind_inbound(key: &Binding, tcp_options: TcpOptions) -> io::Result<BoundInbound> {
-    if key.protocol.is_quic() || !key.tcp {
-        return bind_inbound_udp(key).map(BoundInbound::Quic);
-    }
-    let tcp = bind_inbound_tcp(key, tcp_options)?;
-    let udp = key.udp.then(|| bind_inbound_udp(key)).transpose()?;
-    Ok(BoundInbound::Tcp(tcp, udp))
 }
 
 fn bind_inbound_tcp(key: &Binding, tcp_options: TcpOptions) -> io::Result<TcpListener> {

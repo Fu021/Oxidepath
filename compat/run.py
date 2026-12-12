@@ -109,6 +109,7 @@ from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
+from named_switch_cases import exercise_named_switch, verify_partial_removal
 from named_listener_cases import exercise_named_listeners
 from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
@@ -955,6 +956,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
     results.update(exercise_signal_reload(binary, running_process))
     results.update(exercise_inbound_patch(binary, running_process, socks_address))
+    results.update(exercise_named_switch(binary, running_process))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
@@ -1414,6 +1416,8 @@ def main():
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
                           help="Run only the MASQUE HTTP/3 L4 cases.")
+    protocol.add_argument("--named-switch-only", dest="subset", action="store_const", const="named-switch",
+                          help="Run only named listener replacement and port conflict cases.")
     protocol.add_argument("--inbound-patch-only", dest="subset", action="store_const", const="inbound-patch",
                           help="Run only default listener PATCH, forced reload and SIGHUP cases.")
     protocol.add_argument("--wireguard-only", dest="subset", action="store_const", const="wireguard",
@@ -1540,6 +1544,8 @@ def main():
                     return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
+                if args.subset == "named-switch":
+                    return exercise_named_switch(binary, running_process)
                 if args.subset == "inbound-patch":
                     return exercise_inbound_patch(binary, running_process, socks_address)
                 if args.subset == "wireguard":
@@ -1569,6 +1575,9 @@ def main():
             if args.candidate:
                 compare(observed, observe(args.candidate.resolve()), "candidate")
                 print(f"Candidate matches reference on {len(observed)} {args.subset} scenarios.")
+                if args.subset == "named-switch":
+                    verify_partial_removal(args.candidate.resolve(), reference, running_process)
+                    print("Confirmed both partial listeners close on removal in the candidate only.")
         return
     fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
     if not fixture.is_file():

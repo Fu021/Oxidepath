@@ -48,6 +48,7 @@ impl Lan {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Credentials(HashMap<String, String>);
 
 impl Credentials {

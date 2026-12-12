@@ -4,7 +4,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use ipnet::IpNet;
@@ -17,7 +17,7 @@ use crate::{
     },
     egress,
     inbound::{
-        Protocol,
+        Binding, Protocol,
         access::{Access, DefaultListeners, Lan, ListenerPatch},
         named::{NamedListener, RawListener},
         tcp_options::TcpOptions,
@@ -175,6 +175,7 @@ struct RawProfile {
 }
 
 pub struct Config {
+    pub(crate) active_named: OnceLock<Vec<Binding>>,
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
@@ -378,6 +379,7 @@ impl Config {
         #[cfg(target_os = "linux")]
         let tun = raw.tun.parse(&raw.dns, ipv6)?;
         Ok(Self {
+            active_named: OnceLock::new(),
             named_listeners,
             tunnels,
             #[cfg(target_os = "linux")]
@@ -453,10 +455,18 @@ impl Config {
             .active
             .iter()
             .any(|key| key.address == address && (!udp || key.udp))
-            || self
-                .named_listeners
-                .values()
-                .any(|listener| listener.binds(address, udp))
+            || self.active_named.get().map_or_else(
+                || {
+                    self.named_listeners
+                        .values()
+                        .any(|listener| listener.binds(address, udp))
+                },
+                |active| {
+                    active
+                        .iter()
+                        .any(|key| key.address == address && if udp { key.udp } else { key.tcp })
+                },
+            )
             || self
                 .dns
                 .as_ref()

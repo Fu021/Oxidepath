@@ -968,6 +968,14 @@ impl NamedListener {
         (!udp || self.udp) && self.addresses.contains(&address)
     }
 
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.bindings().eq(other.bindings())
+            && self.proxy == other.proxy
+            && self.rule == other.rule
+            && self.users == other.users
+            && self.tls.is_some() == other.tls.is_some()
+    }
+
     pub(crate) fn same_realm(&self, previous: &Self) -> bool {
         self.addresses == previous.addresses
             && matches!(
