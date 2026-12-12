@@ -998,6 +998,8 @@ rules:
 
 AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server`。可指定 `alpn`、`name-cert-verify`、证书 `fingerprint` 及客户端 `certificate` 和 `private-key`。`udp: true` 启用 UoT v2。
 
+默认复用会话。单条流的握手失败后，下一次请求仍可使用同一连接。设置 `disable-reuse: true` 可为每次请求建立新连接。服务端协商版本 2 时，从同一连接的第二条流开始，若三秒内没有收到开流确认，客户端会关闭该连接，即使这条流已结束。
+
 ## 配置 TrustTunnel 入站
 
 ```yaml

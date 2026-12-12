@@ -266,6 +266,7 @@ impl Client {
                 buffered: Vec::with_capacity(BUFFER_LEN),
                 offset: 0,
                 version: 0,
+                deadline: None,
                 padding: Arc::clone(&self.pool.padding),
             },
             outgoing: Outgoing {
@@ -345,8 +346,11 @@ impl Session {
         let mut packet = Vec::new();
         append_frame(&mut packet, SETTINGS, 0, settings.as_bytes());
         loop {
-            let deadline = (id > 1 && self.incoming.version >= 2)
-                .then(|| Instant::now() + Duration::from_secs(3));
+            // The acknowledgement timer belongs to the session. A stream
+            // can finish before the server acknowledges it.
+            if id > 1 && self.incoming.version >= 2 {
+                self.incoming.deadline = Some(Instant::now() + Duration::from_secs(3));
+            }
             append_frame(&mut packet, SYN, id, &[]);
             append_frame(&mut packet, PUSH, id, &open.destination);
             let result = self.outgoing.control(&mut packet).await;
@@ -370,13 +374,13 @@ impl Session {
                         biased;
                         _ = cancelled.changed() => return,
                         _ = complete.closed() => return,
-                        result = self.relay(id, client, deadline, Some(&guard)) => result,
+                        result = self.relay(id, client, Some(&guard)) => result,
                     };
                     let reusable = result.is_ok();
                     let _ = complete.send(result);
                     reusable
                 }
-                None => self.relay(id, open.local, deadline, None).await.is_ok(),
+                None => self.relay(id, open.local, None).await.is_ok(),
             };
             if !reusable {
                 return;
@@ -397,15 +401,13 @@ impl Session {
         &mut self,
         id: u32,
         local: impl AsyncRead + AsyncWrite + Unpin,
-        deadline: Option<Instant>,
         guard: Option<&Guard>,
     ) -> io::Result<()> {
         let finished = CancellationToken::new();
         let (read, write) = split(local);
-        let (heartbeat, responses) = mpsc::channel(4);
+        let (controls, responses) = mpsc::channel(4);
         tokio::try_join!(
-            self.incoming
-                .relay(id, write, &finished, heartbeat, deadline, guard),
+            self.incoming.relay(id, write, &finished, controls, guard),
             self.outgoing.relay(id, read, &finished, responses, guard)
         )?;
         Ok(())
@@ -430,13 +432,13 @@ impl Session {
         drop(pool);
         let result = loop {
             tokio::select! {
+                _ = wait_deadline(self.incoming.deadline) => break Err(io::ErrorKind::TimedOut.into()),
                 request = &mut opened => break Ok(request.ok()),
                 frame = self.incoming.read() => {
                     let effect = async {
                         let frame = frame?;
-                        self.incoming.control(&frame)?;
-                        if frame.command == HEART_REQUEST {
-                            self.outgoing.send_control(HEART_RESPONSE, frame.id).await?;
+                        if let Some(reply) = self.incoming.control(&frame, None)? {
+                            self.outgoing.send_control(reply, frame.id).await?;
                         }
                         Ok(())
                     }.await;
@@ -458,6 +460,7 @@ struct Incoming {
     buffered: Vec<u8>,
     offset: usize,
     version: u8,
+    deadline: Option<Instant>,
     padding: Padding,
 }
 
@@ -492,7 +495,7 @@ impl Incoming {
         }
     }
 
-    fn control(&mut self, frame: &Frame) -> io::Result<()> {
+    fn control(&mut self, frame: &Frame, active: Option<u32>) -> io::Result<Option<u8>> {
         let data = &self.buffered[frame.payload.clone()];
         match frame.command {
             ALERT if !data.is_empty() => {
@@ -504,16 +507,23 @@ impl Incoming {
                 }
             }
             SERVER_SETTINGS => {
-                if let Ok(settings) = std::str::from_utf8(data)
-                    && let Some(version) = settings.lines().find_map(|line| line.strip_prefix("v="))
-                    && let Ok(version) = version.parse()
-                {
-                    self.version = version;
+                if let Some(version) = settings_version(data) {
+                    self.version = version as u8;
+                }
+            }
+            HEART_REQUEST => return Ok(Some(HEART_RESPONSE)),
+            SYN if active != Some(frame.id) => return Ok(Some(FIN)),
+            SYN_ACK => {
+                // Any acknowledgement clears the session timer. Only the
+                // addressed stream is closed by a non-empty error response.
+                self.deadline = None;
+                if !data.is_empty() && active == Some(frame.id) {
+                    return Ok(Some(FIN));
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn relay(
@@ -521,8 +531,7 @@ impl Incoming {
         id: u32,
         local: impl AsyncWrite + Unpin,
         finished: &CancellationToken,
-        heartbeat: mpsc::Sender<u32>,
-        mut deadline: Option<Instant>,
+        controls: mpsc::Sender<(u8, u32)>,
         guard: Option<&Guard>,
     ) -> io::Result<()> {
         let mut local = Some(local);
@@ -530,10 +539,19 @@ impl Incoming {
             let frame = tokio::select! {
                 biased;
                 _ = finished.cancelled() => return Ok(()),
-                _ = wait_deadline(deadline) => return Err(io::ErrorKind::TimedOut.into()),
+                _ = wait_deadline(self.deadline) => return Err(io::ErrorKind::TimedOut.into()),
                 frame = self.read() => frame?,
             };
-            self.control(&frame)?;
+            if let Some(reply) = self.control(&frame, Some(id))? {
+                tokio::select! {
+                    _ = finished.cancelled() => return Ok(()),
+                    _ = controls.send((reply, frame.id)) => {}
+                }
+                if reply == FIN && frame.id == id {
+                    return Ok(());
+                }
+                continue;
+            }
             match frame.command {
                 PUSH if frame.id == id => {
                     let Some(writer) = &mut local else {
@@ -572,18 +590,6 @@ impl Incoming {
                     finished.cancel();
                     return Ok(());
                 }
-                SYN_ACK if frame.id == id => {
-                    deadline = None;
-                    if !frame.payload.is_empty() {
-                        return Err(remote_error(&self.buffered[frame.payload]));
-                    }
-                }
-                HEART_REQUEST => {
-                    tokio::select! {
-                        _ = finished.cancelled() => return Ok(()),
-                        _ = heartbeat.send(frame.id) => {}
-                    }
-                }
                 _ => {}
             }
         }
@@ -602,7 +608,7 @@ impl Outgoing {
         id: u32,
         local: impl AsyncRead + Unpin,
         finished: &CancellationToken,
-        mut heartbeats: mpsc::Receiver<u32>,
+        mut controls: mpsc::Receiver<(u8, u32)>,
         guard: Option<&Guard>,
     ) -> io::Result<()> {
         let mut packet = Vec::with_capacity(HEADER_LEN + BUFFER_LEN);
@@ -613,8 +619,11 @@ impl Outgoing {
             tokio::select! {
                 biased;
                 _ = finished.cancelled() => return Ok(()),
-                Some(heartbeat) = heartbeats.recv() => {
-                    self.send_control(HEART_RESPONSE, heartbeat).await?;
+                Some((command, stream)) = controls.recv() => {
+                    self.send_control(command, stream).await?;
+                    if command == FIN && stream == id {
+                        return Ok(());
+                    }
                 }
                 read = local.read_buf(&mut packet) => {
                     let count = read?;
@@ -654,6 +663,15 @@ impl Outgoing {
     }
 }
 
+fn setting<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    data.rsplit(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(b"="))
+}
+
+fn settings_version(data: &[u8]) -> Option<i64> {
+    std::str::from_utf8(setting(data, b"v")?).ok()?.parse().ok()
+}
+
 async fn wait_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline).await,
@@ -678,4 +696,19 @@ fn remote_error(data: &[u8]) -> io::Error {
         "AnyTLS upstream: {}",
         String::from_utf8_lossy(data)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{setting, settings_version};
+
+    #[test]
+    fn settings_use_last_exact_key_and_preserve_raw_values() {
+        let settings = b"v=1\nclient=\xff\nv=258\nv\nversion=3\npadding-md5=a=b";
+        assert_eq!(settings_version(settings), Some(258));
+        assert_eq!(setting(settings, b"padding-md5"), Some(&b"a=b"[..]));
+        assert_eq!(settings_version(b"v=2\nv="), None);
+        assert_eq!(settings_version(b"v=2\r\n"), None);
+        assert_eq!(settings_version(b"version=2"), None);
+    }
 }

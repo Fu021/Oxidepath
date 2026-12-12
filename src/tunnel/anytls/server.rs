@@ -23,7 +23,7 @@ use tokio::{
 use super::{
     ALERT, BUFFER_LEN, CONTROL_TIMEOUT, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH,
     SERVER_SETTINGS, SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE,
-    frame_header, padding::Scheme,
+    frame_header, padding::Scheme, setting, settings_version,
 };
 
 struct Frame {
@@ -140,23 +140,11 @@ impl Server {
             let Frame { command, id, data } = frame;
             match command {
                 SETTINGS if !data.is_empty() => {
-                    let settings: HashMap<_, _> = data
-                        .split(|byte| *byte == b'\n')
-                        .filter_map(|line| {
-                            let equals = line.iter().position(|byte| *byte == b'=')?;
-                            Some((&line[..equals], &line[equals + 1..]))
-                        })
-                        .collect();
-                    if settings.get(b"padding-md5".as_slice()).copied()
-                        != Some(self.checksum.as_bytes())
-                    {
+                    if setting(&data, b"padding-md5") != Some(self.checksum.as_bytes()) {
                         queue(&outgoing, UPDATE_PADDING, 0, self.padding.clone()).await?;
                     }
-                    let peer = settings
-                        .get(b"v".as_slice())
-                        .and_then(|version| std::str::from_utf8(version).ok()?.parse::<i64>().ok());
                     let version = peer_version.get_or_insert_with(|| Arc::new(AtomicU8::new(1)));
-                    if let Some(peer) = peer.filter(|version| *version >= 2) {
+                    if let Some(peer) = settings_version(&data).filter(|version| *version >= 2) {
                         version.store(peer as u8, Ordering::Relaxed);
                         queue(&outgoing, SERVER_SETTINGS, 0, b"v=2".to_vec()).await?;
                     }

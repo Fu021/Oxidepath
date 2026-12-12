@@ -20,7 +20,7 @@ from amnezia_wireguard_cases import exercise_amnezia_wireguard, exercise_amnezia
 from amnezia_wireguard_handshake_cases import exercise_amnezia_wireguard_handshake
 from amnezia_wireguard_timing_cases import exercise_amnezia_wireguard_timing
 from amnezia_wireguard_v3_cases import exercise_amnezia_wireguard_v3
-from anytls_cases import exercise_anytls
+from anytls_cases import exercise_anytls, exercise_anytls_wire
 from anytls_dialer_cases import exercise_dialer_proxy_anytls
 from anytls_ech_cases import exercise_anytls_ech
 from anytls_fingerprint_cases import exercise_anytls_fingerprints
@@ -1444,6 +1444,8 @@ def main():
                           help="Run only the VMess TLSMirror configuration and interoperability cases.")
     protocol.add_argument("--shadowtls-inbound-only", dest="subset", action="store_const", const="shadowtls-inbound",
                           help="Run only the named listener ShadowTLS cases.")
+    protocol.add_argument("--anytls-wire-only", dest="subset", action="store_const", const="anytls-wire",
+                          help="Run only AnyTLS client session control and reuse checks.")
     protocol.add_argument("--restls-only", dest="subset", action="store_const", const="restls",
                           help="Run only ResTLS interoperability, validation and fallback cases.")
     protocol.add_argument("--kcptun-only", dest="subset", action="store_const", const="kcptun",
@@ -1495,6 +1497,8 @@ def main():
                     )
                 if args.subset == "shadowtls-inbound":
                     return exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "anytls-wire":
+                    return exercise_anytls_wire(binary, running_service)
                 if args.subset == "restls":
                     return exercise_restls(
                         binary, reference, running_service, check_config, socks_address,
