@@ -102,6 +102,7 @@ pub(crate) struct RawListener {
     users: Option<Users>,
     cipher: Option<String>,
     password: Option<String>,
+    jls_config: Option<super::jls::Options>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
@@ -201,6 +202,7 @@ pub(crate) struct NamedListener {
     pub name: Arc<str>,
     pub users: Option<Credentials>,
     pub(super) server: Option<Server>,
+    pub(super) jls: Option<super::jls::Server>,
     pub(super) tls: Option<TlsAcceptor>,
     pub(super) mux_padding: bool,
     pub proxy: String,
@@ -291,6 +293,22 @@ impl NamedListener {
         };
         let mut trusttunnel_udp = false;
         let mut mieru_udp = false;
+        let jls = if let Some(options) = raw.jls_config.filter(|options| options.enable) {
+            if !matches!(protocol, Protocol::Shadowsocks | Protocol::Snell) {
+                return Err("unsupported JLS listener type".into());
+            }
+            match super::jls::Server::new(options) {
+                Ok(server) => Some(server),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    // mihomo accepts the configuration but skips this listener at startup.
+                    ports.clear();
+                    None
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            None
+        };
         let (users, server, tls) = if protocol == Protocol::Shadowsocks {
             if raw.allow_insecure.is_some()
                 || raw.ws_path.is_some()
@@ -723,6 +741,7 @@ impl NamedListener {
             name: raw.name.into(),
             users,
             server,
+            jls,
             tls,
             mux_padding: raw.mux_option.is_some_and(|options| options.padding),
             proxy: raw.proxy,
@@ -772,6 +791,7 @@ impl NamedListener {
             name,
             users: None,
             server: None,
+            jls: None,
             tls: None,
             mux_padding: false,
             proxy: raw.proxy,

@@ -27,7 +27,7 @@ use shadowsocks::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::mpsc,
     time::timeout,
 };
@@ -166,7 +166,8 @@ impl Server {
 
     pub async fn serve(
         &self,
-        stream: TcpStream,
+        stream: super::jls::Socket,
+        jls_user: String,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -183,7 +184,7 @@ impl Server {
                     read_socks_target(&mut client, address_type).await
                 })
                 .await??;
-                dispatch_stream(client, target, peer, snapshot, manager, String::new()).await
+                dispatch_stream(client, target, peer, snapshot, manager, jls_user).await
             }
             CipherMode::Aead2022 {
                 method,
@@ -223,7 +224,7 @@ impl Server {
                     .user_key()
                     .and_then(|key| user_names.get(key))
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or(jls_user);
                 dispatch_stream(client, target, peer, snapshot, manager, user).await
             }
         }

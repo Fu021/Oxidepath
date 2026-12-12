@@ -78,9 +78,56 @@ impl ClientSettings {
     }
 }
 
-pub(crate) struct Stream<Io = TcpStream> {
+// The fingerprint and JLS forks expose the same record I/O through distinct types.
+// Keep backpressure, EOF and close_notify handling shared between them.
+pub(crate) trait Session: Unpin {
+    fn handshaking(&self) -> bool;
+    fn pending_write(&self) -> bool;
+    fn receive(&mut self, io: &mut dyn Read) -> io::Result<usize>;
+    fn process(&mut self) -> io::Result<()>;
+    fn send(&mut self, io: &mut dyn Write) -> io::Result<usize>;
+    fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize>;
+    fn close(&mut self);
+}
+
+macro_rules! session {
+    ($ty:ty) => {
+        impl Session for $ty {
+            fn handshaking(&self) -> bool {
+                self.is_handshaking()
+            }
+            fn pending_write(&self) -> bool {
+                self.wants_write()
+            }
+            fn receive(&mut self, io: &mut dyn Read) -> io::Result<usize> {
+                self.read_tls(io)
+            }
+            fn process(&mut self) -> io::Result<()> {
+                self.process_new_packets().map(|_| ()).map_err(invalid)
+            }
+            fn send(&mut self, io: &mut dyn Write) -> io::Result<usize> {
+                self.write_tls(io)
+            }
+            fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reader().read(buf)
+            }
+            fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writer().write(buf)
+            }
+            fn close(&mut self) {
+                self.send_close_notify()
+            }
+        }
+    };
+}
+
+session!(ClientConnection);
+session!(quinn_jls::rustls::Connection);
+
+pub(crate) struct Stream<Io = TcpStream, T = ClientConnection> {
     socket: Io,
-    tls: ClientConnection,
+    tls: T,
     shutdown: bool,
 }
 
@@ -91,13 +138,19 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         name: ServerName<'static>,
     ) -> io::Result<Self> {
         let tls = ClientConnection::new(config, name).map_err(invalid)?;
+        Self::handshake(socket, tls).await
+    }
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
+    pub(crate) async fn handshake(socket: Io, tls: T) -> io::Result<Self> {
         let mut stream = Self {
             socket,
             tls,
             shutdown: false,
         };
         poll_fn(|context| {
-            while stream.tls.is_handshaking() {
+            while stream.tls.handshaking() {
                 ready!(stream.flush_tls(context))?;
                 if ready!(stream.read_tls(context))? == 0 {
                     return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
@@ -109,15 +162,15 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         Ok(stream)
     }
 
-    pub(crate) fn into_inner(self) -> (Io, ClientConnection) {
+    pub(crate) fn into_inner(self) -> (Io, T) {
         (self.socket, self.tls)
     }
 
-    pub(crate) fn get_ref(&self) -> (&Io, &ClientConnection) {
+    pub(crate) fn get_ref(&self) -> (&Io, &T) {
         (&self.socket, &self.tls)
     }
 
-    pub(crate) fn get_mut(&mut self) -> (&mut Io, &mut ClientConnection) {
+    pub(crate) fn get_mut(&mut self) -> (&mut Io, &mut T) {
         (&mut self.socket, &mut self.tls)
     }
 
@@ -126,11 +179,11 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             socket: &mut self.socket,
             context,
         };
-        match self.tls.read_tls(&mut socket) {
+        match self.tls.receive(&mut socket) {
             Ok(length) => {
-                if let Err(error) = self.tls.process_new_packets() {
+                if let Err(error) = self.tls.process() {
                     let _ = self.flush_tls(context);
-                    return Poll::Ready(Err(invalid(error)));
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(length))
             }
@@ -144,8 +197,8 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             socket: &mut self.socket,
             context,
         };
-        while self.tls.wants_write() {
-            match self.tls.write_tls(&mut socket) {
+        while self.tls.pending_write() {
+            match self.tls.send(&mut socket) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
@@ -172,7 +225,7 @@ impl Stream {
     }
 }
 
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
+impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> AsyncRead for Stream<Io, T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -182,7 +235,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
             return Poll::Ready(Ok(()));
         }
         loop {
-            match self.tls.reader().read(buffer.initialize_unfilled()) {
+            match self.tls.read_plain(buffer.initialize_unfilled()) {
                 Ok(length) => {
                     buffer.advance(length);
                     return Poll::Ready(Ok(()));
@@ -195,7 +248,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
     }
 }
 
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
+impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> AsyncWrite for Stream<Io, T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -205,7 +258,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(self.flush_tls(context))?;
-        let length = self.tls.writer().write(buffer)?;
+        let length = self.tls.write_plain(buffer)?;
         match self.flush_tls(context) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             _ => Poll::Ready(Ok(length)),
@@ -218,7 +271,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown {
-            self.tls.send_close_notify();
+            self.tls.close();
             self.shutdown = true;
         }
         ready!(self.flush_tls(context))?;

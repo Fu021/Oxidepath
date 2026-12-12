@@ -28,6 +28,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`tunnel/shadowquic/` 负责带宽协商和按连接切换拥塞控制器，和 Hysteria2 共用 `tunnel/brutal.rs` 的丢包补偿算法。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
 | `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`tunnel/hysteria2/server.rs` |
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
+| `listener/jls/`、`transport/jls/` | `inbound/jls.rs` 处理 TCP 认证、用户名和回退，`outbound/jls.rs` 配置客户端。两端经 `tunnel/jls.rs` 复用 `tunnel/shaped_tls.rs` 的异步 TLS 读写 |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |
 | `adapter/outbound/masque.go`、`transport/masque/l4proxy.go` | `outbound/masque.rs` 负责 TLS 公钥验证、QUIC 连接复用与目标解析，和 TrustTunnel 共用 `outbound/http3_connect.rs`。CONNECT-IP 的 HTTP/2 胶囊和 IP 转发在 `outbound/masque/ip.rs`，HTTP/3 控制交换和 QUIC 数据报在 `outbound/masque/ip/quic.rs`。两个模式均和 WireGuard 共用 `tunnel/ip_device.rs` 的用户态 IP 设备和 `outbound/ip_dns.rs` 的隧道内 DNS |

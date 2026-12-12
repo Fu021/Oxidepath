@@ -49,6 +49,7 @@ struct ShadowTlsObfsOptions {
 
 enum SnellTransport {
     Obfs(obfs::Mode),
+    Jls(super::jls::Client),
     ShadowTls(Box<shadowtls::Client>),
 }
 
@@ -62,6 +63,11 @@ impl SnellTransport {
             .get("mode")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        if mode == "jls" {
+            return Ok(Self::Jls(super::jls::Client::parse(
+                options.obfs_opts.clone(),
+            )?));
+        }
         if mode == "shadow-tls" {
             let parsed: ShadowTlsObfsOptions = serde_json::from_value(options.obfs_opts.clone())
                 .map_err(|error| invalid(format!("invalid Snell shadow-tls options: {error}")))?;
@@ -97,7 +103,10 @@ impl SnellTransport {
     async fn wrap<Io: ProxyIo>(&self, socket: Io) -> io::Result<snell::SecuredSocket<Io>> {
         match self {
             Self::Obfs(mode) => Ok(Either::Left(obfs::Socket::new(socket, mode.clone()))),
-            Self::ShadowTls(client) => Ok(Either::Right(client.connect(socket).await?)),
+            Self::ShadowTls(client) => {
+                Ok(Either::Right(Either::Left(client.connect(socket).await?)))
+            }
+            Self::Jls(client) => Ok(Either::Right(Either::Right(client.connect(socket).await?))),
         }
     }
 }

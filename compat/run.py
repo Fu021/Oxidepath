@@ -128,6 +128,7 @@ from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh
 from mieru_cases import exercise_mieru
 from ssr_cases import exercise_ssr
+from jls_cases import exercise_jls
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
 from gost_relay_cases import exercise_gost_relay
@@ -1182,6 +1183,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowquic_resumption(binary, reference, running_service))
@@ -1363,6 +1365,8 @@ def main():
                           help="Run only the MASQUE CONNECT-IP remote DNS cases.")
     protocol.add_argument("--masque-dialer-only", dest="subset", action="store_const", const="masque-dialer",
                           help="Run only the MASQUE dialer-proxy cases.")
+    protocol.add_argument("--jls-only", dest="subset", action="store_const", const="jls",
+                          help="Run only the TCP JLS interoperability and fallback cases.")
     protocol.add_argument("--shadowquic-only", dest="subset", action="store_const", const="shadowquic",
                           help="Run only the ShadowQUIC outbound and inbound cases.")
     protocol.add_argument("--shadowquic-extension-only", dest="subset", action="store_const", const="shadowquic-extension",
@@ -1385,6 +1389,8 @@ def main():
             reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
 
             def observe(binary):
+                if args.subset == "jls":
+                    return exercise_jls(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "ssr":
                     return exercise_ssr(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "shadowquic-extension":

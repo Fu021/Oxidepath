@@ -241,14 +241,27 @@ async fn handle(
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
             return match server {
-                Server::Shadowsocks(server) => {
-                    server.serve(stream, &peer, &snapshot, &manager).await
+                Server::Shadowsocks(_) | Server::Snell(_) => {
+                    let Some((stream, user)) =
+                        Box::pin(super::jls::accept(listener.jls.as_ref(), stream, &snapshot))
+                            .await?
+                    else {
+                        return Ok(());
+                    };
+                    match server {
+                        Server::Shadowsocks(server) => {
+                            server.serve(stream, user, &peer, &snapshot, &manager).await
+                        }
+                        Server::Snell(server) => {
+                            server.serve(stream, user, &peer, &snapshot, &manager).await
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vmess(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::AnyTls(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::Snell(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::TrustTunnel(server) => {
                     server.serve(stream, &peer, &snapshot, &manager).await
                 }

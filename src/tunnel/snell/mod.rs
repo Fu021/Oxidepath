@@ -36,8 +36,10 @@ pub(crate) enum Version {
     V6Raw,
 }
 
-pub(crate) type SecuredSocket<Io> =
-    Either<obfs::Socket<Io>, crate::outbound::shadowtls::Stream<Io>>;
+pub(crate) type SecuredSocket<Io> = Either<
+    obfs::Socket<Io>,
+    Either<crate::outbound::shadowtls::Stream<Io>, Box<super::jls::Stream<Io>>>,
+>;
 pub(crate) type Socket = Either<SecuredSocket<TcpStream>, BoxedProxyStream>;
 
 pub(crate) struct Stream {

@@ -2,7 +2,7 @@ use std::{io, net::SocketAddr, sync::Arc};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::{io::AsyncWriteExt, net::TcpStream, sync::mpsc, time::timeout};
+use tokio::{io::AsyncWriteExt, sync::mpsc, time::timeout};
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -76,7 +76,8 @@ impl Server {
 
     pub(super) async fn serve(
         &self,
-        connection: TcpStream,
+        connection: super::jls::Socket,
+        jls_user: String,
         peer: &Peer,
         snapshot: &Snapshot,
         manager: &Arc<Manager>,
@@ -95,9 +96,10 @@ impl Server {
                     user,
                     reuse,
                 } => {
+                    let user = if user.is_empty() { &jls_user } else { &user };
                     let mut stream = session.tcp(reuse);
                     let result = peer
-                        .forward_framed(&mut stream, target, snapshot, manager, ("Snell", &user))
+                        .forward_framed(&mut stream, target, snapshot, manager, ("Snell", user))
                         .await;
                     stream.shutdown().await?;
                     if !reuse {
@@ -105,7 +107,8 @@ impl Server {
                     }
                 }
                 Command::Udp { user } if self.udp => {
-                    return serve_udp(session, peer, snapshot, manager, &user).await;
+                    let user = if user.is_empty() { &jls_user } else { &user };
+                    return serve_udp(session, peer, snapshot, manager, user).await;
                 }
                 Command::Udp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
             }

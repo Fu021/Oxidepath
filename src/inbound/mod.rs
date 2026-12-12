@@ -28,6 +28,7 @@ mod anytls;
 mod http;
 mod hysteria2;
 mod hysteria2_realm;
+mod jls;
 pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;

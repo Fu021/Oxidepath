@@ -352,8 +352,8 @@ enum TlsAfterLength {
     RecordPayload,
 }
 
-pub(crate) struct ServerSocket {
-    socket: TcpStream,
+pub(crate) struct ServerSocket<Io> {
+    socket: Io,
     mode: ServerMode,
     read_state: ServerReadState,
     buffered: BytesMut,
@@ -362,8 +362,8 @@ pub(crate) struct ServerSocket {
     written: usize,
 }
 
-impl ServerSocket {
-    pub fn new(socket: TcpStream, mode: ServerMode) -> Self {
+impl<Io: AsyncRead + AsyncWrite + Unpin> ServerSocket<Io> {
+    pub fn new(socket: Io, mode: ServerMode) -> Self {
         let read_state = match mode {
             ServerMode::Http => ServerReadState::HttpHeader,
             ServerMode::Tls => ServerReadState::TlsDiscard {
@@ -421,7 +421,7 @@ impl ServerSocket {
     }
 }
 
-impl AsyncRead for ServerSocket {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for ServerSocket<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -590,7 +590,7 @@ impl AsyncRead for ServerSocket {
     }
 }
 
-impl AsyncWrite for ServerSocket {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerSocket<Io> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
