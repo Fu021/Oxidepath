@@ -1,4 +1,4 @@
-//! MASQUE HTTP/3 L4 proxying and HTTP/2 CONNECT-IP.
+//! MASQUE HTTP/3 L4 proxying and CONNECT-IP over HTTP/2 or HTTP/3.
 mod ip;
 
 pub(crate) use ip::Association;
@@ -72,7 +72,7 @@ pub(crate) struct Masque {
 
 enum Transport {
     L4(L4),
-    H2(Box<ip::Client>),
+    ConnectIp(Box<ip::Client>),
 }
 
 struct L4 {
@@ -103,11 +103,8 @@ impl Masque {
         if !options.ip_stack.valid_mode() || !options.ip_stack.valid_congestion() {
             return Err(invalid("invalid MASQUE IP stack configuration"));
         }
-        let h2 = match options.network.as_str() {
-            "h2" => true,
-            "h3-l4proxy" => false,
-            _ => return Err(invalid("unsupported MASQUE CONNECT-IP network")),
-        };
+        let h2 = options.network == "h2";
+        let l4 = options.network == "h3-l4proxy";
         let port = options
             .port
             .take()
@@ -120,23 +117,14 @@ impl Masque {
             options.skip_cert_verify,
             h2,
         )?;
-        let transport = if h2 {
-            tls.alpn_protocols = vec![b"h2".to_vec()];
-            Transport::H2(Box::new(ip::Client::new(&options, tls)?))
-        } else {
-            tls.alpn_protocols = vec![b"h3".to_vec()];
-            let mut transport = quinn::TransportConfig::default();
-            transport
-                .initial_mtu(1242)
-                .keep_alive_interval(Some(Duration::from_secs(30)));
-            let mut quic_config = quinn::ClientConfig::new(Arc::new(
-                QuicClientConfig::try_from(tls).map_err(invalid)?,
-            ));
-            quic_config.transport_config(Arc::new(transport));
+        tls.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"h3".to_vec() }];
+        let transport = if l4 {
             Transport::L4(L4 {
-                quic_config,
+                quic_config: quic_config(tls)?,
                 session: Mutex::default(),
             })
+        } else {
+            Transport::ConnectIp(Box::new(ip::Client::new(&options, tls, h2)?))
         };
 
         Ok(Self {
@@ -149,12 +137,12 @@ impl Masque {
             },
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing,
-            udp: options.udp && h2,
+            udp: options.udp && !l4,
             server_name: if options.sni.is_empty() {
-                if h2 {
-                    CONNECT_IP_SNI.into()
-                } else {
+                if l4 {
                     L4_SNI.into()
+                } else {
+                    CONNECT_IP_SNI.into()
                 }
             } else {
                 options.sni
@@ -175,6 +163,26 @@ impl Masque {
         {
             return Ok(Arc::clone(session));
         }
+        let (endpoint, connection, remote) =
+            self.dial_quic(&l4.quic_config, config, resolver).await?;
+        let (control, driver) = h3::start(&connection).await?;
+        let session = Arc::new(Session {
+            _endpoint: endpoint,
+            connection,
+            _control: control,
+            driver,
+            remote,
+        });
+        *shared = Some(Arc::clone(&session));
+        Ok(session)
+    }
+
+    async fn dial_quic(
+        &self,
+        quic: &quinn::ClientConfig,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(Endpoint, Connection, IpAddr)> {
         let mut addresses = config
             .lookup_proxy(
                 &self.server.host,
@@ -202,22 +210,11 @@ impl Masque {
                     Endpoint::new(endpoint_config, None, socket, runtime)?
                 };
                 let (endpoint, connection) =
-                    quic::connect_endpoint(endpoint, &l4.quic_config, address, &self.server_name)
-                        .await?;
-                let (control, driver) = h3::start(&connection).await?;
-                Ok::<_, io::Error>(Arc::new(Session {
-                    _endpoint: endpoint,
-                    connection,
-                    _control: control,
-                    driver,
-                    remote: address.ip().to_canonical(),
-                }))
+                    quic::connect_endpoint(endpoint, quic, address, &self.server_name).await?;
+                Ok::<_, io::Error>((endpoint, connection, address.ip().to_canonical()))
             };
             match attempt.await {
-                Ok(session) => {
-                    *shared = Some(Arc::clone(&session));
-                    return Ok(session);
-                }
+                Ok(connection) => return Ok(connection),
                 Err(error) => failure = error,
             }
         }
@@ -233,7 +230,7 @@ impl Masque {
         let connect = async {
             match &self.transport {
                 Transport::L4(l4) => self.connect_l4(l4, target, config, resolver).await,
-                Transport::H2(ip) => ip.connect(self, target, config, resolver).await,
+                Transport::ConnectIp(ip) => ip.connect(self, target, config, resolver).await,
             }
         };
         timeout(Duration::from_secs(10), connect).await?
@@ -245,7 +242,7 @@ impl Masque {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
         match &self.transport {
-            Transport::H2(ip) => ip.associate(self, config, resolver).await,
+            Transport::ConnectIp(ip) => ip.associate(self, config, resolver).await,
             Transport::L4(_) => Err(io::ErrorKind::Unsupported.into()),
         }
     }
@@ -290,6 +287,17 @@ impl Masque {
         }
         Err(failure)
     }
+}
+
+fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .initial_mtu(1242)
+        .keep_alive_interval(Some(Duration::from_secs(30)));
+    let mut config =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn tls_config(private: &str, public: &str, insecure: bool, h2: bool) -> io::Result<ClientConfig> {

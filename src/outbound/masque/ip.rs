@@ -1,4 +1,5 @@
 //! CONNECT-IP transports carry the userspace stack's raw IP packets.
+mod quic;
 
 use std::{
     io,
@@ -21,7 +22,7 @@ use tokio_rustls::{
 };
 use tokio_smoltcp::{Net, UdpSocket};
 
-use super::{Masque, MasqueOptions, invalid};
+use super::{Masque, MasqueOptions, invalid, quic_config};
 use crate::outbound::{http3_connect, v2ray_h2};
 use crate::{
     config::Config,
@@ -36,16 +37,32 @@ const CONNECT_IP_MTU: usize = 1280;
 const CONNECT_IP_URI: &str = "https://cloudflareaccess.com";
 
 pub(super) struct Client {
-    authority: Uri,
-    tls: TlsConnector,
+    uri: url::Url,
+    transport: Transport,
     networks: Vec<IpNet>,
     mtu: usize,
     handshake_timeout: Duration,
     session: Mutex<Option<Arc<Session>>>,
 }
 
+enum Transport {
+    H2(TlsConnector),
+    H3(quinn::ClientConfig),
+}
+
+enum Carrier {
+    H2 {
+        stream: v2ray_h2::Stream,
+        _driver: AbortOnDrop,
+    },
+    H3(Box<quic::Carrier>),
+}
+
+type IpPacketSender = (bool, mpsc::Sender<Vec<u8>>);
+type IpPacketReceiver = mpsc::Receiver<Vec<u8>>;
+
 impl Client {
-    pub(super) fn new(options: &MasqueOptions, tls: ClientConfig) -> io::Result<Self> {
+    pub(super) fn new(options: &MasqueOptions, tls: ClientConfig, h2: bool) -> io::Result<Self> {
         let mut networks = Vec::new();
         for (input, default_prefix) in [(&options.ip, 32), (&options.ipv6, 128)] {
             if !input.is_empty() {
@@ -81,19 +98,14 @@ impl Client {
             &options.uri
         };
         let uri = url::Url::parse(uri).map_err(invalid)?;
-        let mut authority = uri
-            .host()
-            .ok_or_else(|| invalid("CONNECT-IP URI has no host"))?
-            .to_string();
-        authority.push(':');
-        authority.push_str(&uri.port().unwrap_or(443).to_string());
-        let authority = Uri::builder()
-            .authority(authority)
-            .build()
-            .map_err(invalid)?;
+        let transport = if h2 {
+            Transport::H2(TlsConnector::from(Arc::new(tls)))
+        } else {
+            Transport::H3(quic_config(tls)?)
+        };
         Ok(Self {
-            authority,
-            tls: TlsConnector::from(Arc::new(tls)),
+            uri,
+            transport,
             networks,
             mtu,
             handshake_timeout: if options.handshake_timeout == 0 {
@@ -105,12 +117,13 @@ impl Client {
         })
     }
 
-    async fn dial(
+    async fn dial_h2(
         &self,
+        tls: &TlsConnector,
         proxy: &Masque,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(v2ray_h2::Stream, JoinHandle<()>, IpAddr)> {
+    ) -> io::Result<(Carrier, IpAddr)> {
         let (socket, remote) = if proxy.dialer_proxy.is_empty() {
             let (socket, remote) = dial_endpoint_with(
                 &proxy.server,
@@ -131,17 +144,25 @@ impl Client {
             .await?
         };
         let name = ServerName::try_from(proxy.server_name.clone()).map_err(invalid)?;
-        let stream = self.tls.connect(name, socket).await?;
+        let stream = tls.connect(name, socket).await?;
         let (sender, connection) = h2::client::handshake(stream)
             .await
             .map_err(io::Error::other)?;
         let driver = tokio::spawn(async move {
             let _ = connection.await;
         });
-        let mut driver_guard = AbortOnDrop(Some(driver));
+        let driver = AbortOnDrop(driver);
+        let host = self
+            .uri
+            .host()
+            .ok_or_else(|| invalid("CONNECT-IP URI has no host"))?;
+        let authority = Uri::builder()
+            .authority(format!("{host}:{}", self.uri.port().unwrap_or(443)))
+            .build()
+            .map_err(invalid)?;
         let request = Request::builder()
             .method(Method::CONNECT)
-            .uri(self.authority.clone())
+            .uri(authority)
             .header(header::ACCEPT_ENCODING, "gzip")
             .header("cf-connect-proto", "cf-connect-ip")
             .header("pq-enabled", "false")
@@ -160,10 +181,28 @@ impl Client {
             )));
         }
         Ok((
-            v2ray_h2::Stream::from_streams(response.into_body(), send),
-            driver_guard.0.take().expect("HTTP/2 driver"),
+            Carrier::H2 {
+                stream: v2ray_h2::Stream::from_streams(response.into_body(), send),
+                _driver: driver,
+            },
             remote,
         ))
+    }
+
+    async fn dial(
+        &self,
+        proxy: &Masque,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(Carrier, IpAddr)> {
+        match &self.transport {
+            Transport::H2(tls) => self.dial_h2(tls, proxy, config, resolver).await,
+            Transport::H3(quic) => {
+                let (carrier, remote) =
+                    quic::connect(proxy, &self.uri, quic, config, resolver).await?;
+                Ok((Carrier::H3(Box::new(carrier)), remote))
+            }
+        }
     }
 
     async fn session(
@@ -175,11 +214,10 @@ impl Client {
         let mut shared = self.session.lock().await;
         if let Some(session) = &*shared
             && !session.worker.is_finished()
-            && !session.driver.is_finished()
         {
             return Ok(Arc::clone(session));
         }
-        let (stream, driver, remote) =
+        let (carrier, remote) =
             timeout(self.handshake_timeout, self.dial(proxy, config, resolver)).await??;
         let mut stacks = Vec::with_capacity(self.networks.len());
         let mut input = Vec::with_capacity(self.networks.len());
@@ -193,11 +231,10 @@ impl Client {
             input.push((local.addr().is_ipv4(), to_stack));
             sources.push(from_stack);
         }
-        let worker = tokio::spawn(transfer(stream, input, sources));
+        let worker = tokio::spawn(transfer(carrier, input, sources));
         let session = Arc::new(Session {
             stacks,
             worker,
-            driver,
             remote,
         });
         *shared = Some(Arc::clone(&session));
@@ -270,13 +307,11 @@ impl Client {
     }
 }
 
-struct AbortOnDrop(Option<JoinHandle<()>>);
+struct AbortOnDrop(JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(driver) = &self.0 {
-            driver.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -288,7 +323,6 @@ struct Stack {
 struct Session {
     stacks: Vec<Stack>,
     worker: JoinHandle<io::Result<()>>,
-    driver: JoinHandle<()>,
     remote: IpAddr,
 }
 
@@ -303,7 +337,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.worker.abort();
-        self.driver.abort();
     }
 }
 
@@ -346,12 +379,11 @@ impl Association {
 }
 
 async fn transfer(
-    stream: v2ray_h2::Stream,
-    inputs: Vec<(bool, mpsc::Sender<Vec<u8>>)>,
-    sources: Vec<mpsc::Receiver<Vec<u8>>>,
+    carrier: Carrier,
+    inputs: Vec<IpPacketSender>,
+    sources: Vec<IpPacketReceiver>,
 ) -> io::Result<()> {
-    let (mut receive, mut send) = tokio::io::split(stream);
-    let (output, mut packets) = mpsc::channel::<Vec<u8>>(128);
+    let (output, packets) = mpsc::channel::<Vec<u8>>(128);
     let mut tasks = JoinSet::new();
     for mut source in sources {
         let output = output.clone();
@@ -364,14 +396,21 @@ async fn transfer(
         });
     }
     drop(output);
+    match carrier {
+        Carrier::H2 { stream, _driver } => transfer_h2(stream, &inputs, packets).await,
+        Carrier::H3(quic) => quic.transfer(&inputs, packets).await,
+    }
+}
+
+async fn transfer_h2(
+    stream: v2ray_h2::Stream,
+    inputs: &[IpPacketSender],
+    mut packets: IpPacketReceiver,
+) -> io::Result<()> {
+    let (mut receive, mut send) = tokio::io::split(stream);
     let incoming = async {
         while let Some(packet) = read_packet(&mut receive).await? {
-            let Some(version) = ip_version(&packet) else {
-                continue;
-            };
-            if let Some((_, input)) = inputs.iter().find(|(ipv4, _)| *ipv4 == (version == 4)) {
-                let _ = input.try_send(packet);
-            }
+            deliver(inputs, packet);
         }
         Ok(())
     };
@@ -386,6 +425,15 @@ async fn transfer(
     tokio::select! {
         result = incoming => result,
         result = outgoing => result,
+    }
+}
+
+fn deliver(inputs: &[IpPacketSender], packet: Vec<u8>) {
+    let Some(version) = ip_version(&packet) else {
+        return;
+    };
+    if let Some((_, input)) = inputs.iter().find(|(ipv4, _)| *ipv4 == (version == 4)) {
+        let _ = input.try_send(packet);
     }
 }
 

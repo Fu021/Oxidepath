@@ -2,9 +2,13 @@
 
 use std::{error::Error, io, net::SocketAddr, sync::Arc};
 
+#[path = "masque_ip_fixture/qpack.rs"]
+mod qpack;
+
 use futures_util::{TryStreamExt, stream};
 use hyper::{Request, Response};
 use ipnet::IpNet;
+use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -38,9 +42,15 @@ async fn main() -> Result<(), Failure> {
         .with_no_client_auth()
         .with_single_cert(chain, PrivateKeyDer::from_pem_file(key)?)?;
     config.alpn_protocols = vec![b"h2".to_vec()];
+    let mut quic_tls = config.clone();
+    quic_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = QuicServerConfig::try_from(quic_tls)?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    println!("{}", listener.local_addr()?.port());
+    let address = listener.local_addr()?;
+    let endpoint = Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), address)?;
+    println!("{}", address.port());
+    tokio::spawn(serve_quic(endpoint, local));
     loop {
         let (stream, _) = listener.accept().await?;
         let acceptor = acceptor.clone();
@@ -89,45 +99,7 @@ async fn serve_capsules(
             "headers": headers,
         })
     );
-    let (net, incoming, mut outgoing) = device::stack(local, 1280);
-    let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
-    let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
-    let mut services = JoinSet::new();
-    services.spawn(async move {
-        let mut buffer = [0; 2048];
-        loop {
-            let (size, source) = udp.recv_from(&mut buffer).await?;
-            println!(
-                "{}",
-                serde_json::json!({"udp-source": source.ip(), "payload-size": size})
-            );
-            let mut reply = b"echo".to_vec();
-            reply.extend_from_slice(&buffer[..size]);
-            udp.send_to(&reply, source).await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), io::Error>(())
-    });
-    services.spawn(async move {
-        let mut streams = JoinSet::new();
-        loop {
-            tokio::select! {
-                Some(_) = streams.join_next() => {}
-                result = tcp.accept() => {
-                    let (mut socket, peer) = result?;
-                    println!("{}", serde_json::json!({"tcp-source": peer.ip()}));
-                    streams.spawn(async move {
-                        socket.write_all(b"connect-ip").await?;
-                        let (mut read, mut write) = tokio::io::split(socket);
-                        tokio::io::copy(&mut read, &mut write).await?;
-                        write.shutdown().await
-                    });
-                }
-            }
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), io::Error>(())
-    });
+    let (incoming, mut outgoing, mut services) = stack(local).await?;
     let mut send = respond.send_response(Response::builder().status(200).body(())?, false)?;
     send.send_data(Bytes::from_static(&[0x3f, 2, 0x00, 0x01]), false)?;
     let body = request.into_body();
@@ -174,6 +146,158 @@ async fn serve_capsules(
     tokio::select! {
         result = receive => result?,
         result = transmit => result?,
+        result = services.join_next() => if let Some(result) = result { result??; },
+    }
+    Ok(())
+}
+
+async fn stack(
+    local: IpNet,
+) -> io::Result<(
+    tokio::sync::mpsc::Sender<Vec<u8>>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+    JoinSet<io::Result<()>>,
+)> {
+    let (net, incoming, outgoing) = device::stack(local, 1280);
+    let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
+    let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
+    let mut services = JoinSet::new();
+    services.spawn(async move {
+        let mut buffer = [0; 2048];
+        loop {
+            let (size, source) = udp.recv_from(&mut buffer).await?;
+            println!(
+                "{}",
+                serde_json::json!({"udp-source": source.ip(), "payload-size": size})
+            );
+            let mut reply = b"echo".to_vec();
+            reply.extend_from_slice(&buffer[..size]);
+            udp.send_to(&reply, source).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    services.spawn(async move {
+        let mut streams = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = streams.join_next() => {}
+                result = tcp.accept() => {
+                    let (mut socket, peer) = result?;
+                    println!("{}", serde_json::json!({"tcp-source": peer.ip()}));
+                    streams.spawn(async move {
+                        socket.write_all(b"connect-ip").await?;
+                        let (mut read, mut write) = tokio::io::split(socket);
+                        tokio::io::copy(&mut read, &mut write).await?;
+                        write.shutdown().await
+                    });
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    Ok((incoming, outgoing, services))
+}
+
+async fn serve_quic(endpoint: Endpoint, local: IpNet) {
+    while let Some(incoming) = endpoint.accept().await {
+        tokio::spawn(async move {
+            let result: Result<(), Failure> =
+                async { serve_datagrams(incoming.await?, local).await }.await;
+            if let Err(error) = result {
+                eprintln!("MASQUE CONNECT-IP QUIC fixture: {error}");
+            }
+        });
+    }
+}
+
+async fn serve_datagrams(connection: Connection, local: IpNet) -> Result<(), Failure> {
+    let (incoming, mut outgoing, mut services) = stack(local).await?;
+    let mut control = connection.open_uni().await?;
+    // HTTP/3 control stream, SETTINGS_ENABLE_CONNECT_PROTOCOL, H3_DATAGRAM.
+    control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
+    let settings = loop {
+        let mut stream = connection.accept_uni().await?;
+        if varint(&mut stream).await? != 0 {
+            continue;
+        }
+        assert_eq!(varint(&mut stream).await?, 4);
+        let length = varint(&mut stream).await?;
+        assert!(length <= 4096);
+        let mut data = vec![0; length];
+        stream.read_exact(&mut data).await?;
+        break data;
+    };
+    let mut settings = std::io::Cursor::new(settings);
+    let mut datagrams = false;
+    let mut legacy_datagrams = false;
+    while let Ok(kind) = varint(&mut settings).await {
+        let value = varint(&mut settings).await?;
+        match kind {
+            0x33 => datagrams = value == 1,
+            0x276 => legacy_datagrams = value == 1,
+            _ => {}
+        }
+    }
+    let (mut send, mut read) = connection.accept_bi().await?;
+    let typ = varint(&mut read).await?;
+    let len = varint(&mut read).await?;
+    if typ != 1 || !(2..=65_535).contains(&len) {
+        return Err("invalid HTTP/3 HEADERS frame".into());
+    }
+    let mut headers = vec![0; len];
+    read.read_exact(&mut headers).await?;
+    let headers = qpack::headers(&headers).ok_or("invalid CONNECT-IP QPACK field section")?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "frame": "HEADERS", "headers": headers,
+            "datagrams": datagrams, "legacy-datagrams": legacy_datagrams,
+        })
+    );
+    // HTTP/3 HEADERS with a static-table 200 status.
+    send.write_all(&[1, 3, 0, 0, 0xd9]).await?;
+    let capsule_type = varint(&mut read).await?;
+    let capsule_size = varint(&mut read).await?;
+    assert!(capsule_size <= 4096);
+    let mut route = vec![0; capsule_size];
+    read.read_exact(&mut route).await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "frame": "route-capsule", "type": capsule_type, "bytes": route,
+        })
+    );
+    let quarter = send.id().index();
+    // The fixture uses the client's first request stream.
+    assert!(quarter < 64);
+    let header = [quarter as u8, 0];
+    let receive = async {
+        while let Ok(packet) = connection.read_datagram().await {
+            if let Some(packet) = packet.strip_prefix(&header)
+                && incoming.send(packet.to_vec()).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+    let transmit = async {
+        while let Some(packet) = outgoing.recv().await {
+            let mut datagram = header.to_vec();
+            datagram.extend_from_slice(&packet);
+            connection.send_datagram_wait(Bytes::from(datagram)).await?;
+        }
+        Ok::<(), quinn::SendDatagramError>(())
+    };
+    let receive_capsules = async {
+        // The wire stream also carries route advertisements.
+        let _ = read.read_to_end(4096).await;
+    };
+    tokio::select! {
+        () = receive => {}
+        outcome = transmit => outcome?,
+        () = receive_capsules => {}
         result = services.join_next() => if let Some(result) = result { result??; },
     }
     Ok(())

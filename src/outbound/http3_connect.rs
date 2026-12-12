@@ -61,12 +61,56 @@ pub(super) async fn connect(
         block.extend_from_slice(name.as_bytes());
         encode_string(&mut block, 7, 0, value);
     }
-    let mut frame = Vec::with_capacity(block.len() + 16);
-    encode_varint(&mut frame, FRAME_HEADERS);
-    encode_varint(&mut frame, block.len() as u64);
-    frame.extend_from_slice(&block);
-    send.write_all(&frame).await.map_err(io::Error::other)?;
+    write_frame(&mut send, FRAME_HEADERS, &block, &[]).await?;
     Ok((send, receive))
+}
+
+pub(super) async fn connect_ip(
+    connection: &quinn::Connection,
+    uri: &url::Url,
+) -> io::Result<(quinn::SendStream, quinn::RecvStream)> {
+    let host = uri
+        .host()
+        .ok_or_else(|| invalid("CONNECT-IP URI has no host"))?;
+    let authority = match uri.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let mut path = uri.path().to_owned();
+    if let Some(query) = uri.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let (mut send, receive) = connection.open_bi().await.map_err(io::Error::other)?;
+    let mut block = vec![0, 0];
+    encode_integer(&mut block, 6, 0xc0, STATIC_METHOD_CONNECT);
+    encode_integer(&mut block, 4, 0x50, STATIC_AUTHORITY);
+    encode_string(&mut block, 7, 0, authority.as_bytes());
+    encode_integer(&mut block, 4, 0x50, 22); // :scheme
+    encode_string(&mut block, 7, 0, uri.scheme().as_bytes());
+    encode_integer(&mut block, 4, 0x50, 1); // :path
+    encode_string(&mut block, 7, 0, path.as_bytes());
+    for (name, value) in [(":protocol", "cf-connect-ip"), ("capsule-protocol", "?1")] {
+        encode_integer(&mut block, 3, 0x20, name.len() as u64);
+        block.extend_from_slice(name.as_bytes());
+        encode_string(&mut block, 7, 0, value.as_bytes());
+    }
+    write_frame(&mut send, FRAME_HEADERS, &block, &[]).await?;
+    Ok((send, receive))
+}
+
+pub(super) async fn write_frame(
+    stream: &mut quinn::SendStream,
+    kind: u64,
+    body: &[u8],
+    prefix: &[u8],
+) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(prefix.len() + body.len() + 16);
+    frame.extend_from_slice(prefix);
+    encode_varint(&mut frame, kind);
+    encode_varint(&mut frame, body.len() as u64);
+    frame.extend_from_slice(body);
+    stream.write_all(&frame).await.map_err(io::Error::other)
 }
 
 /// Sends a bodiless request and returns the response status, as mihomo's health check does.
@@ -360,7 +404,7 @@ pub(super) fn encode_varint(output: &mut Vec<u8>, value: u64) {
     }
 }
 
-async fn read_varint(receive: &mut quinn::RecvStream) -> io::Result<Option<u64>> {
+pub(super) async fn read_varint(receive: &mut quinn::RecvStream) -> io::Result<Option<u64>> {
     let mut first = [0];
     if receive.read(&mut first).await.map_err(io::Error::other)? != Some(1) {
         return Ok(None);
