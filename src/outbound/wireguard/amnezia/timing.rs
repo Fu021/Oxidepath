@@ -38,17 +38,14 @@ impl Options {
         .any(|value| !value.is_empty())
     }
 
-    pub(super) fn compile(&self) -> io::Result<Option<Profile>> {
-        if !self.configured() {
-            return Ok(None);
-        }
-        Ok(Some(Profile {
+    pub(super) fn compile(&self) -> io::Result<Profile> {
+        Ok(Profile {
             rekey_after_time: configured_range(&self.rekey_after_time, 120)?,
             rekey_timeout: configured_range(&self.rekey_timeout, 5)?,
             reject_after_time: configured_range(&self.reject_after_time, 180)?,
             keepalive_timeout: configured_range(&self.keepalive_timeout, 10)?,
             max_handshake_attempts: configured_range(&self.max_handshake_attempts, 18)?,
-        }))
+        })
     }
 }
 
@@ -137,11 +134,16 @@ impl Timers {
             .is_some_and(|session| Instant::now() >= session.expiry)
     }
 
+    // Before a handshake, encapsulate() queues its input as application data.
+    pub(in crate::outbound::wireguard) fn can_send_keepalive(&self) -> bool {
+        self.session.is_some() && !self.session_expired()
+    }
+
     pub(in crate::outbound::wireguard) fn request_refresh(&mut self) {
         self.refresh = true;
     }
 
-    pub(in crate::outbound::wireguard) fn sent(&mut self, packet: &[u8]) {
+    pub(in crate::outbound::wireguard) fn sent(&mut self, packet: &[u8], keepalive: bool) {
         let kind = packet[0];
         if kind == super::COOKIE {
             return;
@@ -160,7 +162,7 @@ impl Timers {
                 self.refresh = false;
             }
             super::RESPONSE => self.session_established(false, now, index_at(packet, 4)),
-            super::TRANSPORT if packet.len() > super::PACKET_SIZES[3] => {
+            super::TRANSPORT if !keepalive && packet.len() > super::PACKET_SIZES[3] => {
                 let rekey = seconds(choose_value(&self.profile.rekey_after_time, true));
                 self.refresh |= self.session.as_ref().is_some_and(|session| {
                     session.initiator && now.duration_since(session.since) > rekey
@@ -298,4 +300,25 @@ fn seconds(value: u32) -> Duration {
 
 fn jitter() -> Duration {
     Duration::from_millis(rand::rng().random_range(0..334))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, Timers};
+
+    #[test]
+    fn padded_keepalive_does_not_start_a_data_timeout() {
+        let mut timers = Timers::new(Options::default().compile().unwrap(), 1);
+        assert!(!timers.can_send_keepalive());
+        timers.session_established(true, std::time::Instant::now(), 1);
+        assert!(timers.can_send_keepalive());
+        let mut frame = [0; 49];
+        frame[0] = super::super::TRANSPORT;
+        timers.sent(&frame, true);
+        assert!(timers.unanswered.is_none());
+        timers.sent(&frame, false);
+        let deadline = timers.unanswered.unwrap();
+        timers.sent(&frame, true);
+        assert_eq!(timers.unanswered, Some(deadline));
+    }
 }

@@ -60,12 +60,18 @@ impl Options {
         let addition = range(&self.content_padding_addition, 0)?;
         let content_padding =
             (*addition.end() != 0).then(|| *addition.start() as usize..=*addition.end() as usize);
+        // BoringTun's own keepalive timer seals an empty payload internally.
+        // Use the v3 timers when padding must be applied before encryption.
+        let timings =
+            (self.timings.configured() || content_padding.is_some() || self.random_trailers)
+                .then(|| self.timings.compile())
+                .transpose()?;
         Ok(Profile {
             key,
             content_padding,
             random_trailers: self.random_trailers,
             disable_cookies: self.disable_cookies,
-            timings: self.timings.compile()?,
+            timings,
         })
     }
 }

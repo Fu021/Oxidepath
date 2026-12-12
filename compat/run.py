@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+from amnezia_keepalive_cases import exercise_amnezia_keepalive
 from amnezia_wireguard_cases import exercise_amnezia_wireguard, exercise_amnezia_wireguard_cookie
 from amnezia_wireguard_handshake_cases import exercise_amnezia_wireguard_handshake
 from amnezia_wireguard_timing_cases import exercise_amnezia_wireguard_timing
@@ -915,6 +916,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
     results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_amnezia_keepalive(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))

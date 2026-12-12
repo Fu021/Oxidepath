@@ -1263,13 +1263,15 @@ proxies:
 
 AmneziaWG v3 在同一配置下使用 `version: 3`。可继续使用 `h1` 至 `h4` 和 `s1` 至 `s4`。v3 发送时可取范围的上下界。填入 Base64 编码的 32 字节 `header-protection-key` 后，四种报文的前置填充都至少需要 12 字节。
 
-- `content-padding-addition` 为 IP 数据帧设置额外填充长度，可填写整数或区间。
+- `content-padding-addition` 为 IP 数据帧和定时保活包设置额外填充长度，可填写整数或区间。
 - `random-trailers` 随机改变握手和数据帧的长度。握手随机尾部独立于内容填充。
 - `i1` 至 `i5` 可独立配置。v3 模板支持字节、Unix 时间戳和随机字段，可用 `<dz 1>` 插入一个零字节长度字段。
 
 v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-timeout` 分别设置握手重试、密钥刷新、密钥接收有效期和保活的秒数。用 `max-handshake-attempts` 调整握手尝试次数。可以填写固定整数或闭区间，例如 `"1-2"`。
 
-v3 的重试耗尽与密钥过期边界、随机填充的空保活包及 Cookie 边界仍待验证。
+隧道建立后，`keepalive-timeout` 和 `persistent-keepalive` 触发的空保活包也应用内容填充。例如 `content-padding-addition: 17` 在窗口足够时将 32 字节的保活包填到 49 字节。若还设了 `s4: 9`，加上前缀共 58 字节。配置了非零内容填充范围时，`random-trailers` 不会再给保活包叠加随机长度。
+
+v3 的握手确认包、重试耗尽与密钥过期边界、Cookie 边界仍待验证。
 
 ## 配置 Hysteria2 入站
 

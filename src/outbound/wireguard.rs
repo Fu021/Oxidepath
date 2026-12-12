@@ -774,12 +774,14 @@ impl PeerSession {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
         let mut queued_on_expiry = VecDeque::new();
+        let mut keepalive_payload = Vec::new();
         let milliseconds = if self.timers.is_some() { 50 } else { 250 };
         let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ready.store(true, Ordering::Release);
         loop {
             let mut flush = false;
+            let mut keepalive = false;
             let result = tokio::select! {
                 update = updates.recv() => {
                     let Some(update) = update else { return Ok(()); };
@@ -855,7 +857,14 @@ impl PeerSession {
                         match timers.tick() {
                             Some(Action::Handshake) => self.tunnel.format_handshake_initiation(&mut send_buffer, false),
                             Some(Action::Retry) => self.tunnel.format_handshake_initiation(&mut send_buffer, true),
-                            Some(Action::Keepalive) if !timers.session_expired() => self.tunnel.encapsulate(&[], &mut send_buffer),
+                            Some(Action::Keepalive) if timers.can_send_keepalive() => {
+                                keepalive = true;
+                                keepalive_payload.clear();
+                                if let Some(codec) = &mut self.amnezia {
+                                    codec.pad_transport(&mut keepalive_payload, self.mtu);
+                                }
+                                self.tunnel.encapsulate(&keepalive_payload, &mut send_buffer)
+                            }
                             Some(Action::Keepalive) => {
                                 timers.request_refresh();
                                 TunnResult::Done
@@ -866,14 +875,14 @@ impl PeerSession {
                     None => self.tunnel.update_timers(&mut send_buffer),
                 },
             };
-            self.handle(result).await?;
+            self.handle(result, keepalive).await?;
             if flush {
                 loop {
                     let result = self.tunnel.decapsulate(None, &[], &mut send_buffer);
                     if !matches!(result, TunnResult::WriteToNetwork(_)) {
                         break;
                     }
-                    self.handle(result).await?;
+                    self.handle(result, false).await?;
                 }
                 if self
                     .timers
@@ -885,14 +894,14 @@ impl PeerSession {
                             codec.pad_transport(&mut packet, self.mtu);
                         }
                         let result = self.tunnel.encapsulate(&packet, &mut send_buffer);
-                        self.handle(result).await?;
+                        self.handle(result, false).await?;
                     }
                 }
             }
         }
     }
 
-    async fn handle(&mut self, result: TunnResult<'_>) -> io::Result<()> {
+    async fn handle(&mut self, result: TunnResult<'_>, keepalive: bool) -> io::Result<()> {
         match result {
             TunnResult::Done | TunnResult::Err(_) => {}
             TunnResult::WriteToNetwork(packet) => {
@@ -905,7 +914,7 @@ impl PeerSession {
                 if result.is_ok()
                     && let Some(timers) = &mut self.timers
                 {
-                    timers.sent(packet);
+                    timers.sent(packet, keepalive);
                 }
                 if let Err(error) = result
                     && error.kind() != io::ErrorKind::ConnectionRefused
