@@ -24,6 +24,17 @@ pub(crate) mod ring_like;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 pub mod rustls;
 
+/// Processing stage for a server-side JLS fallback datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JlsDatagram {
+    /// Check for an existing route or an unsupported protocol version.
+    Received,
+    /// No local connection matched this short header.
+    UnknownPath,
+    /// Replay the original datagrams after authentication failed.
+    Rejected,
+}
+
 /// A cryptographic session (commonly TLS)
 pub trait Session: Send + Sync + 'static {
     /// Create the initial set of keys given the client's initial destination ConnectionId

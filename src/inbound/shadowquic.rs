@@ -1,8 +1,10 @@
+mod fallback;
+
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io,
-    net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -56,6 +58,7 @@ pub(super) struct Options {
 pub(super) struct Server {
     pub(super) revision: u64,
     versions: Vec<String>,
+    upstream: Upstream,
     config: ServerConfig,
 }
 
@@ -90,7 +93,7 @@ impl Server {
             tls.max_early_data_size = u32::MAX;
         }
         let server_name = (!options.upstream.sni.is_empty())
-            .then_some(options.upstream.sni)
+            .then(|| options.upstream.sni.clone())
             .or_else(|| {
                 let host = upstream.rsplit_once(':').map_or(upstream, |(host, _)| host);
                 let host = host.trim_matches(['[', ']']);
@@ -104,11 +107,7 @@ impl Server {
                 .into_iter()
                 .map(|(username, password)| rustls::jls::JlsUser::new(&password, &username))
                 .collect(),
-            upstream_addr: options
-                .upstream
-                .proxy
-                .is_empty()
-                .then(|| upstream.to_owned()),
+            upstream_addr: Some(upstream.to_owned()),
             upstream_sni: server_name,
             rate_limit: if options.upstream.rate_limit == 0 {
                 u64::MAX
@@ -155,19 +154,9 @@ impl Server {
         Ok(Self {
             revision,
             versions: options.versions,
+            upstream: options.upstream,
             config,
         })
-    }
-
-    fn endpoint(&self, socket: StdUdpSocket) -> io::Result<Endpoint> {
-        let mut endpoint = EndpointConfig::default();
-        endpoint.supported_versions(shadowquic_versions(&self.versions)?);
-        Endpoint::new(
-            endpoint,
-            Some(self.config.clone()),
-            socket,
-            Arc::new(TokioRuntime),
-        )
     }
 
     pub(super) async fn listen(
@@ -178,12 +167,26 @@ impl Server {
         manager: Arc<Manager>,
         stop: CancellationToken,
     ) -> io::Result<()> {
-        let endpoint = self.endpoint(socket.into_std()?)?;
+        let mut protocol = EndpointConfig::default();
+        let versions = shadowquic_versions(&self.versions)?;
+        protocol.supported_versions(versions.clone());
+        let socket = socket.into_std()?;
+        let replies = Arc::new(UdpSocket::from_std(socket.try_clone()?)?);
+        let mut forwards = fallback::install(&mut protocol, versions, &self.upstream, replies);
+        let endpoint = Endpoint::new(
+            protocol,
+            Some(self.config.clone()),
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
         let local = endpoint.local_addr()?;
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
+                Some(forward) = forwards.recv() => {
+                    tasks.spawn(forward.run(runtime.snapshot(), manager.clone()));
+                }
                 Some(incoming) = endpoint.accept() => {
                     let snapshot = runtime.snapshot();
                     let Some(listener) = binding.listener(&snapshot) else { continue; };

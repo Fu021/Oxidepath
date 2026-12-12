@@ -7,3 +7,5 @@ Oxidepath 为 ShadowQUIC 补充了 QUIC v2 的长包头类型和 Retry 完整性
 另外导出并注明了公开错误类型中使用的 `JlsAuthInner`。
 
 ShadowQUIC 可独立设置通告的 DATAGRAM 帧长和接收队列预算。计算对端帧长允许的负载时使用实际范围对应的长度字段，保留路径 MTU 的保守估算。
+
+版本协商包不计入已认证包数。客户端在握手初期按本地偏好选择共同版本，通过 `ConnectionError::VersionNegotiated` 通知调用方在原端点重连。服务端新增可选的 `EndpointConfig::jls_forward` 回调，在解码前分流版本探测，在查找本地连接后交付未知路径的短包，并在 JLS 认证失败时交付缓存的原始数据报。Oxidepath 的监听器负责回退选路，未设置回调时保留原有的服务端行为。

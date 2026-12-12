@@ -10,7 +10,7 @@ use std::{
 };
 
 use quinn_jls::{
-    ClientConfig, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
+    ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
     crypto::rustls::QuicClientConfig, rustls,
 };
 use serde::Deserialize;
@@ -61,6 +61,7 @@ pub(crate) struct ShadowQuic {
     pub(crate) dialing: Dialing,
     server_name: String,
     client: ClientConfig,
+    versions: Vec<u32>,
     over_stream: bool,
     session: Mutex<Option<Arc<Live>>>,
 }
@@ -78,7 +79,7 @@ impl ShadowQuic {
             .and_then(Scalar::integer)
             .and_then(|port| u16::try_from(port).ok())
             .ok_or_else(|| invalid("invalid or missing port"))?;
-        let version = versions(&options.quic_versions)?[0];
+        let versions = versions(&options.quic_versions)?;
         let roots = rustls::RootCertStore {
             roots: super::tls::NATIVE_ROOTS.roots.clone(),
         };
@@ -135,7 +136,7 @@ impl ShadowQuic {
         let mut client = ClientConfig::new(Arc::new(crypto));
         client
             .transport_config(Arc::new(transport))
-            .version(version);
+            .version(versions[0]);
         Ok(Self {
             name: options.name,
             id: make_id(),
@@ -152,6 +153,7 @@ impl ShadowQuic {
             dialing: options.dialing.datagram(),
             dialer_proxy: options.dialer_proxy,
             client,
+            versions,
             over_stream: options.udp_over_stream,
             session: Mutex::default(),
         })
@@ -182,13 +184,30 @@ impl ShadowQuic {
             .filter(|address| !config.listens_on(*address, true))
         {
             let attempt = async {
-                let endpoint =
-                    endpoint(address, &self.dialer_proxy, &self.dialing, config, resolver).await?;
-                let connection = endpoint
+                let endpoint = endpoint(
+                    address,
+                    &self.dialer_proxy,
+                    &self.dialing,
+                    config,
+                    resolver,
+                    self.versions.clone(),
+                )
+                .await?;
+                let connecting = endpoint
                     .connect_with(self.client.clone(), address, &self.server_name)
-                    .map_err(io::Error::other)?
-                    .await
                     .map_err(io::Error::other)?;
+                let connection = match connecting.await {
+                    Err(ConnectionError::VersionNegotiated(version)) => {
+                        let mut client = self.client.clone();
+                        client.version(version);
+                        endpoint
+                            .connect_with(client, address, &self.server_name)
+                            .map_err(io::Error::other)?
+                            .await
+                    }
+                    result => result,
+                }
+                .map_err(io::Error::other)?;
                 if connection.is_jls() != Some(true) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -304,16 +323,19 @@ async fn endpoint(
     dialing: &Dialing,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
+    versions: Vec<u32>,
 ) -> io::Result<Endpoint> {
     let runtime = Arc::new(TokioRuntime);
+    let mut protocol = EndpointConfig::default();
+    protocol.supported_versions(versions);
     if let Some(relay) = quic_socket(address, dialer, config, resolver).await? {
         return Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
+            protocol,
             None,
             Box::new(socket::Relay(relay)),
             runtime,
         );
     }
     let socket = quic::udp_socket_with(address, dialing.socket_options())?;
-    Endpoint::new(EndpointConfig::default(), None, socket, runtime)
+    Endpoint::new(protocol, None, socket, runtime)
 }

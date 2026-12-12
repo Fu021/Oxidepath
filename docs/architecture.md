@@ -25,7 +25,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`outbound/wireguard/device.rs` 连接用户态 TCP/UDP 栈 |
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
-| `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文 |
+| `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
 | `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`tunnel/hysteria2/server.rs` |
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |

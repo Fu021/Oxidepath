@@ -1009,6 +1009,10 @@ listeners:
 
 客户端用户名、密码和 SNI 需与监听器对应配置一致。监听器通过 JLS 认证连接，将未认证的 QUIC 流量转给 `jls-upstream.addr`。默认 ALPN 为 `h3`，可在两端设置相同的 `alpn`。默认使用 QUIC v1，也可在两端指定 `quic-versions: [v2]`。
 
+出站按 `quic-versions` 的顺序选择版本。例如设置 `[v2, v1]` 时，先用 v2 发起握手。监听器将本地不支持的版本转给 `jls-upstream.addr`。上游回复的版本列表包含 v1 且不含 v2 时，客户端在原 UDP 套接字上用 v1 重连。上游保持静默时，客户端不会仅因超时切换版本。
+
+回退上游的 UDP 请求默认以 `Inner` 类型匹配规则，控制器把这类请求的进程名显示为 `mihomo`。可在 `jls-upstream` 下用 `proxy` 指定支持 UDP 的出站，或用 `rate-limit` 按每秒比特数分别限制两个方向，默认值 0 表示不限速。初次转发时已缓存的请求包不扣减发送额度。
+
 UDP 默认通过 QUIC 数据报传输。出站设置 `udp-over-stream: true` 后改用 QUIC 流，可转发超过单个 QUIC 数据报上限的 UDP 包。出站可通过 `dialer-proxy` 使用支持 UDP 的 SOCKS5 节点。
 
 两端均可通过 `max-datagram-frame-size` 设置接收的 QUIC 数据报帧上限，默认 1400 字节。设为 `-1` 进入 QUIC 数据报仅发送模式。可用 UDP 载荷要扣除 QUIC 帧和 ShadowQUIC 上下文 ID 的开销，并受路径 MTU 限制。

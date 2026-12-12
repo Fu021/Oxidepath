@@ -148,6 +148,12 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
+        if self.server_config.is_some()
+            && let Some(route) = &self.config.jls_forward
+            && route(remote, &data, crypto::JlsDatagram::Received)
+        {
+            return None;
+        }
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let event = match PartialDecode::new(
@@ -249,6 +255,10 @@ impl Endpoint {
                 "ignoring non-initial long header packet for unknown connection {}",
                 dst_cid
             );
+            None
+        } else if self.server_config.is_some() && let Some(route) = &self.config.jls_forward {
+            // A short header always consumes the remainder of the datagram.
+            route(remote, event.first_decode.data(), crypto::JlsDatagram::UnknownPath);
             None
         } else if !event.first_decode.is_initial()
             && self.local_cid_generator.validate(dst_cid).is_err()
@@ -858,11 +868,22 @@ impl Endpoint {
                     let conn_meta = self.connections.remove(ch.0);
                     self.index.remove(&conn_meta);
 
-                    buf.extend_from_slice(&fwd_buf);
+                    let upstream_addr = if let Some(route) = &self.config.jls_forward {
+                        let mut offset = 0;
+                        for packet in &trans_vec {
+                            let end = offset + packet.size;
+                            route(addresses.remote, &fwd_buf[offset..end], crypto::JlsDatagram::Rejected);
+                            offset = end;
+                        }
+                        None
+                    } else {
+                        buf.extend_from_slice(&fwd_buf);
+                        conn.crypto_session().jls_upstream_addr()
+                    };
 
                     return Err(Box::new(AcceptError {
                         cause: ConnectionError::JlsAuthFailed(crate::connection::JlsAuthInner {
-                            upstream_addr: conn.crypto_session().jls_upstream_addr(),
+                            upstream_addr,
                             remote_addr: addresses.remote,
                         }),
                         response: trans_vec,

@@ -175,6 +175,7 @@ impl Binding {
 #[derive(Clone)]
 enum Listener {
     Default(Protocol),
+    Inner(Arc<str>),
     Named(Arc<NamedListener>),
     Tunnel(Arc<Tunnel>),
 }
@@ -190,6 +191,17 @@ impl Listener {
         user: &'a str,
     ) -> RouteSource<'a> {
         match self {
+            Self::Inner(proxy) => RouteSource {
+                address,
+                inbound_port,
+                inbound_type,
+                dscp,
+                name: "",
+                proxy,
+                rule: "",
+                user,
+                sniff_host: "",
+            },
             Self::Default(protocol) => RouteSource {
                 address,
                 inbound_port,
@@ -228,6 +240,7 @@ impl Listener {
 
     fn metadata_name(&self, network: Network) -> Cow<'static, str> {
         match self {
+            Self::Inner(_) => Cow::Borrowed(""),
             Self::Default(protocol) => Cow::Borrowed(protocol.route_name(network)),
             Self::Named(listener) => Cow::Owned(listener.name.to_string()),
             Self::Tunnel(tunnel) => Cow::Owned(tunnel.name.to_string()),
@@ -236,7 +249,7 @@ impl Listener {
 
     fn users(&self) -> Option<&Credentials> {
         match self {
-            Self::Default(_) | Self::Tunnel(_) => None,
+            Self::Default(_) | Self::Inner(_) | Self::Tunnel(_) => None,
             Self::Named(listener) => listener.users.as_ref(),
         }
     }

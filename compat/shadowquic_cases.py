@@ -1,7 +1,8 @@
 """Fixed-reference ShadowQUIC TCP, UDP and JLS authentication observations."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from threading import Thread
 import json
 import socketserver
 
@@ -18,6 +19,242 @@ PASSWORD = "shadowquic-loopback-secret"
 NAME = "upstream.shadowquic.invalid"
 TARGET = "target.shadowquic.invalid"
 REJECT = "wrong-credential.shadowquic.invalid"
+
+
+VERSIONS = {"v1": 1, "v2": 0x6B3343CF}
+
+
+class Negotiation(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, udp = self.request
+        if len(data) < 1200 or not data[0] & 0x80:
+            return
+        version = int.from_bytes(data[1:5], "big")
+        if version not in VERSIONS.values():
+            return
+        destination_end = 6 + data[5]
+        source_end = destination_end + 1 + data[destination_end]
+        self.server.received.add(version)
+        if self.server.label == "silent-upstream":
+            return
+        header = b"\xc0\0\0\0\0" + data[destination_end:source_end] + data[5:destination_end]
+        offered = VERSIONS[self.server.supported].to_bytes(4, "big")
+        if self.server.label in ("invalid-first", "partial-list"):
+            udp.sendto(header + offered + b"\xff", self.client_address)
+        if self.server.label in ("invalid-first", "original-listed"):
+            udp.sendto(header + offered + data[1:5], self.client_address)
+        if self.server.label not in ("partial-list", "original-listed"):
+            udp.sendto(header + offered, self.client_address)
+
+
+@contextmanager
+def negotiation_upstream(label, supported):
+    with socketserver.UDPServer((LOOPBACK, 0), Negotiation) as server:
+        server.label = label
+        server.supported = supported
+        server.received = set()
+        worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def observe_versions(binary, server_binary, running_service, node, origin, ready):
+    results = {}
+    for label, first, supported in (
+        ("switch-v1", "v2", "v1"),
+        ("switch-v2", "v1", "v2"),
+        ("silent-upstream", "v2", "v1"),
+        ("no-common", "v1", "v2"),
+        ("partial-list", "v2", "v1"),
+        ("original-listed", "v1", "v2"),
+        ("invalid-first", "v2", "v1"),
+    ):
+        with negotiation_upstream(label, supported) as upstream:
+            listen, proxy, controller, listener_api, listener_ready = available_ports(5, udp=True)
+            server = {
+                "mixed-port": listener_ready, "external-controller": f"{LOOPBACK}:{listener_api}", "secret": SECRET,
+                "listeners": [{
+                    "name": "Ingress", "type": "shadowquic", "listen": LOOPBACK, "port": listen,
+                    "users": [{"username": USERNAME, "password": PASSWORD}], "quic-versions": [supported],
+                    "jls-upstream": {"addr": f"{LOOPBACK}:{upstream.server_address[1]}", "sni": NAME},
+                }],
+                "rules": ["MATCH,DIRECT"],
+            }
+            versions = [first] if label == "no-common" else [first, supported]
+            client = {
+                "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                "proxies": [node | {"port": listen, "quic-versions": versions}],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+            }
+            with (
+                running_service(server_binary, json.dumps(server), listener_ready),
+                running_service(binary, json.dumps(client), proxy),
+            ):
+                wait_for_controller(listener_api)
+                wait_for_controller(controller)
+                wait_for_stream(proxy, ready)
+                prefix = f"shadowquic-version-{label}-"
+                silent = label in ("silent-upstream", "partial-list", "original-listed")
+                try:
+                    results[prefix + "connected"] = stream_probe(
+                        proxy, LOOPBACK, origin, b"quic version", timeout=1 if silent else 5,
+                    )
+                except (ConnectionError, TimeoutError):
+                    results[prefix + "connected"] = False
+                results[prefix + "forwarded"] = VERSIONS[first] in upstream.received
+    return results
+
+
+def confirm_forwarding(upstream, peer, client, address):
+    # mihomo writes the triggering reply before it promotes the mapping.
+    # The same reader must finish that transition before relaying another reply.
+    upstream.sendto(b"forward-ready", peer)
+    assert client.recvfrom(65535) == (b"forward-ready", address)
+
+
+def observe_paths(binary, running_service, listener):
+    results = {}
+    with udp_socket(timeout=1) as upstream, udp_socket(timeout=1) as client:
+        port, mixed, api = available_ports(3, udp=True)
+        server = {
+            "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+            "listeners": [listener | {
+                "port": port, "jls-upstream": {"addr": f"{LOOPBACK}:{upstream.getsockname()[1]}", "sni": NAME},
+            }],
+            "rules": ["MATCH,DIRECT"],
+        }
+        with running_service(binary, json.dumps(server), mixed):
+            wait_for_controller(api)
+            address = (LOOPBACK, port)
+            prefix = "shadowquic-inbound-path-"
+            short = b"\x40unknown-short-header"
+            other = b"\x00short-header"
+            probe = b"\xc0\x1a\x2a\x3a\x4a\x08targetid\x08sourceid"
+            client.sendto(short, address)
+            try:
+                payload, peer = upstream.recvfrom(65535)
+            except TimeoutError:
+                results[prefix + "forwarded"] = False
+                return results
+            results[prefix + "forwarded"] = payload == short
+            upstream.sendto(b"first", peer)
+            results[prefix + "first-reply"] = client.recvfrom(65535) == (b"first", address)
+            client.sendto(probe, address)
+            packet, tentative = upstream.recvfrom(65535)
+            results[prefix + "tentative"] = packet == probe and tentative != peer
+            client.sendto(other, address)
+            results[prefix + "reused"] = upstream.recvfrom(65535) == (other, peer)
+            upstream.sendto(b"second", peer)
+            results[prefix + "second-reply"] = client.recvfrom(65535) == (b"second", address)
+            confirm_forwarding(upstream, peer, client, address)
+            client.sendto(probe, address)
+            results[prefix + "promoted"] = upstream.recvfrom(65535) == (probe, peer)
+    return results
+
+
+def observe_fallback(binary, reference, running_service, listener):
+    results = {}
+    # Arbitrary version with length-prefixed destination and source connection IDs.
+    packet = b"\xc0\x1a\x2a\x3a\x4a\x08targetid\x08sourceid"
+    negotiation = b"\xc0\0\0\0\0\x08sourceid\x08targetid\0\0\0\1"
+    with udp_socket(timeout=1) as upstream, udp_socket(timeout=1) as client:
+        hop, hop_api = available_ports(2, udp=True)
+        hop_config = {
+            "mixed-port": hop, "external-controller": f"{LOOPBACK}:{hop_api}",
+            "secret": SECRET, "rules": ["MATCH,DIRECT"],
+        }
+        with running_service(reference, json.dumps(hop_config), hop):
+            wait_for_controller(hop_api)
+            for label, options, policy in (
+                ("rule", {}, "REJECT"),
+                ("inner", {}, "REJECT"),
+                ("proxy", {"proxy": "Hop"}, "REJECT"),
+                ("limited", {"rate-limit": 8}, "DIRECT"),
+                ("reject", {"proxy": "REJECT"}, "DIRECT"),
+            ):
+                port, mixed, api = available_ports(3, udp=True)
+                server = {
+                    "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+                    "listeners": [listener | {
+                        "port": port,
+                        "jls-upstream": {"addr": f"{LOOPBACK}:{upstream.getsockname()[1]}", "sni": NAME} | options,
+                    }],
+                    "proxies": [{"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop, "udp": True}],
+                    "rules": (["AND,((IN-TYPE,INNER),(PROCESS-NAME,mihomo)),DIRECT"] if label == "inner" else [])
+                    + [f"MATCH,{policy}"],
+                }
+                with running_service(binary, json.dumps(server), mixed):
+                    wait_for_controller(api)
+                    address = (LOOPBACK, port)
+                    prefix = f"shadowquic-inbound-fallback-{label}-"
+                    if label == "inner":
+                        for kind, header in (("fixed-bit-clear", b"\x80\0\0\0\1"), ("version-zero", b"\xc0\0\0\0\0")):
+                            client.sendto(header + packet[5:], address)
+                            try:
+                                results[prefix + kind] = upstream.recvfrom(65535)[0] == header + packet[5:]
+                            except TimeoutError:
+                                results[prefix + kind] = False
+                    initial = packet.ljust(1200, b"\0")
+                    client.sendto(initial, address)
+                    try:
+                        received, peer = upstream.recvfrom(65535)
+                    except TimeoutError:
+                        results[prefix + "forwarded"] = False
+                        continue
+                    results[prefix + "forwarded"] = received == initial
+                    if label in ("inner", "proxy"):
+                        state = wait_snapshot(api, lambda state: any(
+                            item["upload"] == len(initial) for item in state["connections"] or []
+                        ))
+                        item = next(item for item in state["connections"] if item["upload"] == len(initial))
+                        results[prefix + "metadata"] = {
+                            key: item["metadata"][key] for key in (
+                                "network", "type", "sourceIP", "sourcePort", "inboundIP", "inboundPort",
+                                "inboundName", "process", "specialProxy",
+                            )
+                        }
+                    upstream.sendto(negotiation, peer)
+                    results[prefix + "returned"] = client.recvfrom(65535) == (negotiation, address)
+                    client.sendto(initial, address)
+                    try:
+                        results[prefix + "reused"] = upstream.recvfrom(65535) == (initial, peer)
+                    except TimeoutError:
+                        results[prefix + "reused"] = False
+                    if label == "limited":
+                        client.sendto(initial, address)
+                        try:
+                            upstream.recvfrom(65535)
+                            results[prefix + "third"] = True
+                        except TimeoutError:
+                            results[prefix + "third"] = False
+                        upstream.sendto(negotiation.ljust(1452, b"\0"), peer)
+                        try:
+                            client.recvfrom(65535)
+                            results[prefix + "large-reply"] = True
+                        except TimeoutError:
+                            results[prefix + "large-reply"] = False
+                    if label == "proxy":
+                        def uses_hop(state):
+                            return any(
+                                item["metadata"]["destinationPort"] == str(upstream.getsockname()[1])
+                                for item in state["connections"] or []
+                            )
+
+                        results[prefix + "uses-hop"] = uses_hop(wait_snapshot(hop_api, uses_hop))
+                        client.sendto(packet[:-1] + b"2", address)
+                        other, other_peer = upstream.recvfrom(65535)
+                        results[prefix + "isolated"] = other == packet[:-1] + b"2" and other_peer != peer
+                        # A non-negotiation reply promotes the original mapping.
+                        upstream.sendto(b"upstream", peer)
+                        results[prefix + "response"] = client.recvfrom(65535) == (b"upstream", address)
+                        confirm_forwarding(upstream, peer, client, address)
+                        client.sendto(b"\x40follow-up", address)
+                        results[prefix + "promoted"] = upstream.recvfrom(65535) == (b"\x40follow-up", peer)
+    return results
 
 
 class ReplyAfterEof(socketserver.BaseRequestHandler):
@@ -78,6 +315,7 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
         stream_origin(handler=ReplyAfterEof) as half_close,
         udp_socket(timeout=2) as target4, udp_socket("::1", timeout=2) as target6, udp_socket(timeout=1) as fallback,
     ):
+        results.update(observe_versions(binary, server_binary or reference, running_service, node, origin, ready))
         modes = (
             ("native", {}, {}),
             ("stream", {"udp-over-stream": True, "udp": False}, {}),
@@ -193,6 +431,8 @@ def exercise_shadowquic_inbound(binary, reference, running_service, check_config
         "users": [{"username": USERNAME, "password": PASSWORD}],
         "jls-upstream": {"addr": f"{LOOPBACK}:9"},
     }
+    results.update(observe_paths(binary, running_service, listener))
+    results.update(observe_fallback(binary, reference, running_service, listener))
     for label, options in (
         ("default", {}), ("missing-upstream", {"jls-upstream": {}}),
         ("unknown-version", {"quic-versions": ["v7"]}), ("empty-users", {"users": []}),

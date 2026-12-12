@@ -11,10 +11,22 @@ use crate::tunnel::Network;
 pub(crate) struct Owner {
     pub uid: u32,
     pub path: String,
+    name_override: Option<&'static str>,
 }
 
 impl Owner {
+    pub(crate) fn inner() -> Self {
+        Self {
+            uid: 0,
+            path: String::new(),
+            name_override: Some("mihomo"),
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
+        if let Some(name) = self.name_override {
+            return name;
+        }
         Path::new(&self.path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -75,7 +87,11 @@ mod platform {
     pub(super) fn find(network: Network, source: SocketAddr) -> Option<Owner> {
         let (uid, inode) = socket_owner(network, source).ok()?;
         let path = process_path(inode, uid)?;
-        Some(Owner { uid, path })
+        Some(Owner {
+            uid,
+            path,
+            name_override: None,
+        })
     }
 
     /// Dumps the family's sockets and picks the one bound to `source`. Like

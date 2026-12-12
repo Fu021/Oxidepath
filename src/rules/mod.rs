@@ -888,7 +888,7 @@ impl RuleTable {
             destination_asn: String::new(),
             find_process: settings.find_process_mode != FindMode::Off
                 && !source.address.ip().is_unspecified(),
-            process: None,
+            process: source.inner_process(network).map(Some),
             rematch_name: String::new(),
             special_rules: source.rule.to_owned(),
         };

@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    net::{SocketAddrV4, SocketAddrV6},
+    net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     num::TryFromIntError,
     sync::Arc,
 };
@@ -30,6 +30,8 @@ mod transport;
 pub use transport::QlogConfig;
 pub use transport::{AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, TransportConfig};
 
+type JlsForward = dyn Fn(SocketAddr, &[u8], crypto::JlsDatagram) -> bool + Send + Sync;
+
 /// Global configuration for the endpoint, affecting all connections
 ///
 /// Default values should be suitable for most internet applications.
@@ -43,6 +45,7 @@ pub struct EndpointConfig {
     pub(crate) connection_id_generator_factory:
         Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
     pub(crate) supported_versions: Vec<u32>,
+    pub(crate) jls_forward: Option<Arc<JlsForward>>,
     pub(crate) grease_quic_bit: bool,
     /// Minimum interval between outgoing stateless reset packets
     pub(crate) min_reset_interval: Duration,
@@ -60,10 +63,23 @@ impl EndpointConfig {
             max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
             connection_id_generator_factory: Arc::new(cid_factory),
             supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
+            jls_forward: None,
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
         }
+    }
+
+    /// Install a nonblocking server-side JLS datagram router. Return true to
+    /// consume a datagram before QUIC decoding. Unmatched short headers and
+    /// datagrams captured on authentication failure are always handed off to
+    /// the router, replacing the runtime's direct upstream socket.
+    pub fn jls_forward(
+        &mut self,
+        route: impl Fn(SocketAddr, &[u8], crypto::JlsDatagram) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.jls_forward = Some(Arc::new(route));
+        self
     }
 
     /// Supply a custom connection ID generator factory

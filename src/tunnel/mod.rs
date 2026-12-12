@@ -76,6 +76,11 @@ pub(crate) struct RouteSource<'a> {
 }
 
 impl<'a> RouteSource<'a> {
+    pub(crate) fn inner_process(self, network: Network) -> Option<Arc<Owner>> {
+        (self.inbound_type == "Inner" && matches!(network, Network::Udp))
+            .then(|| Arc::new(Owner::inner()))
+    }
+
     pub fn selection_context(
         self,
         host: &'a str,
@@ -594,7 +599,7 @@ pub(crate) async fn route_target(
             destination,
             source_asn: String::new(),
             destination_asn: String::new(),
-            process: None,
+            process: source.inner_process(network),
             rematch_name: String::new(),
             special_rules: source.rule.to_owned(),
         }
