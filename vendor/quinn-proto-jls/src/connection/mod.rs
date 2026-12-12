@@ -41,6 +41,7 @@ mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
 mod assembler;
+pub(crate) mod jls;
 pub use assembler::Chunk;
 
 mod cid_state;
@@ -136,6 +137,7 @@ pub struct Connection {
     config: Arc<TransportConfig>,
     rng: StdRng,
     crypto: Box<dyn crypto::Session>,
+    pending_jls: Option<Box<jls::Capture>>,
     /// The CID we initially chose, for use during the handshake
     handshake_cid: ConnectionId,
     /// The CID the peer initially chose, for use during the handshake
@@ -286,6 +288,7 @@ impl Connection {
         let mut this = Self {
             endpoint_config,
             crypto,
+            pending_jls: None,
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
             local_cid_state: CidState::new(
@@ -470,6 +473,11 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        // A partial ClientHello may still be forwarded. Do not acknowledge
+        // individual fragments locally before the JLS decision.
+        if self.pending_jls.is_some() {
+            return None;
+        }
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -490,6 +498,24 @@ impl Connection {
         // If we need to send a probe, make sure we have something to send.
         for space in SpaceId::iter() {
             if space != SpaceId::Data {
+                // quic-go retires the original handshake packet when queuing
+                // its probe. A delayed ACK for that copy is not an RTT sample.
+                if self.config.shadowquic
+                    && self.spaces[space].loss_probes != 0
+                    && self.spaces[space].pending.is_empty(&self.streams)
+                {
+                    let oldest = self.spaces[space]
+                        .sent_packets
+                        .range(..)
+                        .find(|(_, packet)| !packet.retransmits.is_empty(&self.streams))
+                        .map(|(pn, _)| pn);
+                    if let Some(pn) = oldest {
+                        let packet = self.spaces[space].take(pn).unwrap();
+                        self.remove_in_flight(&packet);
+                        self.spaces[space].pending |= packet.retransmits;
+                        continue;
+                    }
+                }
                 self.spaces[space].maybe_queue_probe(false, false, &self.streams);
                 continue;
             }
@@ -755,7 +781,13 @@ impl Connection {
                         // Clamp the datagram to at most the minimum MTU to ensure that loss probes
                         // can get through and enable recovery even if the path MTU has shrank
                         // unexpectedly.
-                        cmp::min(segment_size, usize::from(min_mtu))
+                        if self.config.shadowquic && space_id == SpaceId::Initial {
+                            // ShadowQUIC uses the initial path MTU for ClientHello
+                            // and ServerHello retransmissions too.
+                            segment_size
+                        } else {
+                            cmp::min(segment_size, usize::from(min_mtu))
+                        }
                     }
                 };
                 buf_capacity += next_datagram_size_limit;
@@ -773,6 +805,9 @@ impl Connection {
                 num_datagrams += 1;
                 coalesce = true;
                 pad_datagram = false;
+                if self.config.shadowquic {
+                    pad_datagram_to_mtu = space_id == SpaceId::Data && self.config.pad_to_mtu;
+                }
                 datagram_start = buf.len();
 
                 debug_assert_eq!(
@@ -827,6 +862,9 @@ impl Connection {
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
             pad_datagram |=
                 space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+            if self.config.shadowquic && space_id == SpaceId::Initial && pad_datagram {
+                pad_datagram_to_mtu = true;
+            }
 
             if close {
                 trace!("sending CONNECTION_CLOSE");
@@ -988,6 +1026,18 @@ impl Connection {
         // anti-amplification check above, and until a migrated path is validated, its budget is
         // needed for PATH_CHALLENGE.
         if buf.is_empty() && self.state.is_established() && self.path.validated {
+            // ShadowQUIC starts discovery on handshake confirmation and
+            // re-evaluates the five-RTT interval using each new RTT sample.
+            if self.config.shadowquic
+                // The driver polls sends before expiring timers. Never let an
+                // MTU probe reset a connection whose idle deadline has passed.
+                && (self.timers.is_expired(Timer::Idle, now)
+                    || self.spaces[SpaceId::Handshake].crypto.is_some()
+                    || now.saturating_duration_since(self.path.last_mtu_probe)
+                        < 5 * self.path.rtt.get())
+            {
+                return None;
+            }
             let space_id = SpaceId::Data;
             let probe_size = self
                 .path
@@ -1025,6 +1075,7 @@ impl Connection {
             };
             builder.finish_and_track(now, self, Some(sent_frames), buf);
 
+            self.path.last_mtu_probe = now;
             self.stats.path.sent_plpmtud_probes += 1;
             num_datagrams = 1;
 
@@ -1173,6 +1224,19 @@ impl Connection {
                     return;
                 }
 
+                if let Some(capture) = &mut self.pending_jls {
+                    if remote != self.path.remote {
+                        return;
+                    }
+                    if !capture.push(
+                        first_decode.data(),
+                        remaining.as_deref().unwrap_or_default(),
+                    ) {
+                        self.pending_jls = None;
+                        self.kill(ConnectionError::LocallyClosed);
+                        return;
+                    }
+                }
                 let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
 
                 self.stats.udp_rx.datagrams += 1;
@@ -1189,6 +1253,9 @@ impl Connection {
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
                     self.handle_coalesced(now, remote, ecn, data);
+                }
+                if self.pending_jls.is_some() {
+                    self.finish_jls_capture();
                 }
 
                 self.config.qlog_sink.emit_recovery_metrics(
@@ -1547,8 +1614,12 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut sample_send = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                if packet == ack.largest {
+                    sample_send = Some(info.time_sent);
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1581,7 +1652,14 @@ impl Connection {
             self.spaces[space].largest_acked_packet,
         );
 
-        if new_largest && ack_eliciting_acked {
+        // Across packet number spaces a later ACK can cover an older
+        // transmission. quic-go ignores that sample after a retransmission.
+        let sample = if self.config.shadowquic {
+            sample_send.filter(|&sent| self.path.last_sampled_send.is_none_or(|last| sent >= last))
+        } else {
+            new_largest.then_some(self.spaces[space].largest_acked_packet_sent)
+        };
+        if let Some(sent) = sample.filter(|_| ack_eliciting_acked) {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -1590,8 +1668,14 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
+            let rtt = now.saturating_duration_since(sent);
             self.path.rtt.update(ack_delay, rtt);
+            if self.config.shadowquic {
+                self.path.last_sampled_send = Some(sent);
+                // quic-go recomputes the three-PTO idle floor after
+                // processing the ACK, including the latest RTT sample.
+                self.reset_idle_timeout(now, SpaceId::Data);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
@@ -1930,7 +2014,7 @@ impl Connection {
 
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        let mut duration = self.pto(SpaceId::Initial) * backoff;
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -1952,7 +2036,7 @@ impl Connection {
                     return result;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
-                duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
+                duration = self.pto(SpaceId::Data) * backoff;
             }
             let Some(last_ack_eliciting) = self.spaces[space].time_of_last_ack_eliciting_packet
             else {
@@ -2018,6 +2102,11 @@ impl Connection {
 
     /// Probe Timeout
     fn pto(&self, space: SpaceId) -> Duration {
+        // jls-quic-go uses twice the initial RTT, without ACK delay,
+        // until the first RTT sample is available.
+        if self.config.shadowquic && !self.path.rtt.has_measurement() {
+            return self.config.initial_rtt * 2;
+        }
         let max_ack_delay = match space {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
@@ -2310,6 +2399,9 @@ impl Connection {
     fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
         debug_assert!(space_id != SpaceId::Data);
         trace!("discarding {:?} keys", space_id);
+        if space_id == SpaceId::Handshake {
+            self.path.last_mtu_probe = now;
+        }
         if space_id == SpaceId::Initial {
             // No longer needed
             if let ConnectionSide::Client { token, .. } = &mut self.side {
@@ -2928,7 +3020,7 @@ impl Connection {
                 debug!("JLS authenticated");
             }
             (Some(false), true) => {
-                warn!("JLS authentication falied");
+                warn!("JLS authentication failed");
                 if self.side() == Side::Server {
                     return Ok(());
                 }

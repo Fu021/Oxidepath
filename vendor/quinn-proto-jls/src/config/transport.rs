@@ -40,6 +40,7 @@ pub struct TransportConfig {
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
+    pub(crate) shadowquic: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) max_outgoing_bytes_per_second: Option<u64>,
 
@@ -191,6 +192,13 @@ impl TransportConfig {
     /// it down to [`TransportConfig::min_mtu`].
     pub fn initial_mtu(&mut self, value: u16) -> &mut Self {
         self.initial_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    /// Match ShadowQUIC's Initial padding, pacing burst, probe timeout and MTU discovery.
+    /// Disabled by default so other users retain the standard transport behavior.
+    pub fn shadowquic(&mut self, enabled: bool) -> &mut Self {
+        self.shadowquic = enabled;
         self
     }
 
@@ -403,6 +411,7 @@ impl Default for TransportConfig {
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
+            shadowquic: false,
             ack_frequency_config: None,
             max_outgoing_bytes_per_second: None,
 
@@ -442,6 +451,7 @@ impl fmt::Debug for TransportConfig {
             min_mtu,
             mtu_discovery_config,
             pad_to_mtu,
+            shadowquic,
             ack_frequency_config,
             max_outgoing_bytes_per_second,
             persistent_congestion_threshold,
@@ -473,6 +483,7 @@ impl fmt::Debug for TransportConfig {
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
+            .field("shadowquic", shadowquic)
             .field("ack_frequency_config", ack_frequency_config)
             .field(
                 "max_outgoing_bytes_per_second",

@@ -124,7 +124,9 @@ impl PacketBuilder {
             }),
         };
         let partial_encode = header.encode(buffer);
-        if conn.peer_params.grease_quic_bit && conn.rng.random() {
+        // ShadowQUIC reserves packets with the fixed bit clear for fallback,
+        // even when a peer advertises RFC 9287 support.
+        if !conn.config.shadowquic && conn.peer_params.grease_quic_bit && conn.rng.random() {
             buffer[partial_encode.start] ^= FIXED_BIT;
         }
 

@@ -33,7 +33,9 @@ use crate::{
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner, IssuedCid,
-    }, token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload}, transport_parameters::{PreferredAddress, TransportParameters},
+    },
+    token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
+    transport_parameters::{PreferredAddress, TransportParameters},
 };
 
 /// The main entry point to the library
@@ -256,9 +258,15 @@ impl Endpoint {
                 dst_cid
             );
             None
-        } else if self.server_config.is_some() && let Some(route) = &self.config.jls_forward {
+        } else if self.server_config.is_some()
+            && let Some(route) = &self.config.jls_forward
+        {
             // A short header always consumes the remainder of the datagram.
-            route(remote, event.first_decode.data(), crypto::JlsDatagram::UnknownPath);
+            route(
+                remote,
+                event.first_decode.data(),
+                crypto::JlsDatagram::UnknownPath,
+            );
             None
         } else if !event.first_decode.is_initial()
             && self.local_cid_generator.validate(dst_cid).is_err()
@@ -267,7 +275,6 @@ impl Endpoint {
             // connection. Send a stateless reset if possible.
 
             warn!("dropping packet with invalid CID");
-
 
             buf.extend_from_slice(event.first_decode.data());
             buf.extend_from_slice(event.remaining.unwrap_or_default().as_ref());
@@ -755,19 +762,6 @@ impl Endpoint {
                 src_ip: None,
             };
             trans_vec.push(trans);
-            for event in &self.incoming_buffers[incoming.incoming_idx].datagrams {
-                let pos = fwd_buf.len();
-                fwd_buf.extend_from_slice(event.first_decode.data());
-                fwd_buf.extend_from_slice(event.remaining.as_ref().unwrap_or(&BytesMut::new()));
-                let trans = Transmit {
-                    destination: event.remote, // Will be replaced later by jls upstream address
-                    ecn: event.ecn,
-                    size: fwd_buf.len() - pos,
-                    segment_size: None,
-                    src_ip: None,
-                };
-                trans_vec.push(trans);
-            }
             (fwd_buf, trans_vec)
         };
         // End of JLS forward preparation
@@ -853,43 +847,62 @@ impl Endpoint {
         );
         trace!(id = ch.0, icid = %init_cid, "new connection");
 
+        // Datagrams can arrive while the TLS session is created outside the
+        // endpoint lock. Include them in the same ordered fallback capture.
+        let (mut captured, mut packets) = jls_buf;
         for event in incoming_buffer.datagrams {
+            if conn.crypto_session().is_jls_enabled()
+                && conn.crypto_session().is_jls() != Some(true)
+            {
+                let start = captured.len();
+                captured.extend_from_slice(event.first_decode.data());
+                if let Some(rest) = &event.remaining {
+                    captured.extend_from_slice(rest);
+                }
+                packets.push(Transmit {
+                    destination: event.remote,
+                    ecn: event.ecn,
+                    size: captured.len() - start,
+                    segment_size: None,
+                    src_ip: None,
+                });
+            }
             conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
         }
 
-                debug!("jls state:{:?}", conn.crypto_session().is_jls());
-                // JLS Check
-                // This requires the client hello must be fully received in the first packet
-                // Or the connection will be forwarded
-                if conn.crypto_session().is_jls_enabled() &&
-                conn.crypto_session().is_jls() == Some(false) {
-                    let (fwd_buf,trans_vec) = jls_buf;
-                    debug!("Accept JLS connection failed");
+        if conn.crypto_session().is_jls_enabled() {
+            match conn.crypto_session().is_jls() {
+                Some(false) => {
                     let conn_meta = self.connections.remove(ch.0);
                     self.index.remove(&conn_meta);
-
                     let upstream_addr = if let Some(route) = &self.config.jls_forward {
                         let mut offset = 0;
-                        for packet in &trans_vec {
+                        for packet in &packets {
                             let end = offset + packet.size;
-                            route(addresses.remote, &fwd_buf[offset..end], crypto::JlsDatagram::Rejected);
+                            route(
+                                addresses.remote,
+                                &captured[offset..end],
+                                crypto::JlsDatagram::Rejected,
+                            );
                             offset = end;
                         }
                         None
                     } else {
-                        buf.extend_from_slice(&fwd_buf);
+                        buf.extend_from_slice(&captured);
                         conn.crypto_session().jls_upstream_addr()
                     };
-
                     return Err(Box::new(AcceptError {
                         cause: ConnectionError::JlsAuthFailed(crate::connection::JlsAuthInner {
                             upstream_addr,
                             remote_addr: addresses.remote,
                         }),
-                        response: trans_vec,
+                        response: packets,
                     }));
                 }
-                // JLS Check End
+                None if self.config.jls_forward.is_some() => conn.defer_jls(&captured, &packets),
+                _ => {}
+            }
+        }
 
         Ok((ch, conn))
     }
@@ -1657,7 +1670,7 @@ pub struct Accepted {
     result: Result<Connection, ConnectionError>,
     guard: AcceptDropGuard,
     // JLS
-    jls_buf: (Vec<u8>, Vec<Transmit>)
+    jls_buf: (Vec<u8>, Vec<Transmit>),
 }
 
 impl fmt::Debug for Accepted {

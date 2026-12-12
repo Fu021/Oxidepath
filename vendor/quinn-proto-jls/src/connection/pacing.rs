@@ -14,6 +14,7 @@ use tracing::warn;
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
 pub(super) struct Pacer {
     capacity: u64,
+    pub(super) shadowquic: bool,
     last_window: u64,
     last_mtu: u16,
     tokens: u64,
@@ -34,12 +35,24 @@ impl Pacer {
         let capacity = optimal_capacity(smoothed_rtt, window, mtu);
         Self {
             capacity,
+            shadowquic: false,
             last_window: window,
             last_mtu: mtu,
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
         }
+    }
+
+    // quic-go allows a ten-datagram burst even when the pacing interval
+    // would otherwise limit the initial flight to one datagram.
+    pub(super) fn with_shadowquic(mut self, enabled: bool) -> Self {
+        self.shadowquic = enabled && self.max_bytes_per_second.is_none();
+        if self.shadowquic {
+            self.capacity = self.capacity.max(MIN_BURST_SIZE * u64::from(self.last_mtu));
+            self.tokens = self.capacity;
+        }
+        self
     }
 
     /// Obtains the `max_bytes_per_second` used when this [`Pacer`] was constructed.
@@ -75,6 +88,9 @@ impl Pacer {
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
+            if self.shadowquic {
+                self.capacity = self.capacity.max(MIN_BURST_SIZE * u64::from(mtu));
+            }
 
             // Clamp the tokens
             self.tokens = self.capacity.min(self.tokens);
@@ -118,8 +134,13 @@ impl Pacer {
             return None;
         }
 
+        let target = if self.shadowquic {
+            bytes_to_send
+        } else {
+            bytes_to_send.max(self.capacity)
+        };
         let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
+            .checked_mul((target - self.tokens) as _)
             .unwrap_or(Duration::MAX)
             / window;
 

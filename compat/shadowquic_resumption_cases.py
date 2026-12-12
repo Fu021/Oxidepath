@@ -1,17 +1,17 @@
 """ShadowQUIC ticket reuse and peer idle timeouts on loopback."""
 
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
-from select import select
 import socket
-from threading import Event, Thread
+from threading import Event
 import time
 
 from controller_cases import LOOPBACK
 from reload_cases import available_ports
 from shadowquic_cases import NAME, PASSWORD, USERNAME, VERSIONS
+from shadowquic_relay import relay
 from shadowsocks_cases import StreamingOrigin, stream_origin, stream_probe, wait_for_stream
-from udp_cases import udp_socket
 
 
 def varint(data, offset):
@@ -61,6 +61,10 @@ class Flight:
                 self.release = time.monotonic() + self.hold
             if kind == 1 and self.release is not None:
                 self.early_bytes += length
+        return True
+
+    def capture_reply(self, packet):
+        pass
 
     def origin(self):
         delivered = self.delivered
@@ -76,53 +80,6 @@ class Flight:
                     pass
 
         return stream_origin(handler=Origin)
-
-
-@contextmanager
-def relay(flight):
-    with udp_socket() as sock:
-        stop = Event()
-        upstream_ports = set()
-
-        def forward():
-            peer = None
-            pending = []
-            while not stop.is_set():
-                # Hold only server replies. Both the client and the origin can
-                # send data while the client is still waiting for ServerHello.
-                wait = 0.04
-                if flight.release is not None:
-                    left = flight.release - time.monotonic()
-                    if left <= 0:
-                        flight.before_reply = flight.delivered.is_set()
-                        flight.release = None
-                        for reply in pending:
-                            sock.sendto(reply, peer)
-                        pending.clear()
-                    else:
-                        wait = min(wait, left)
-                if not select([sock], [], [], wait)[0]:
-                    continue
-                data, source = sock.recvfrom(65535)
-                if source[1] in upstream_ports:
-                    if source[1] == flight.upstream:
-                        if flight.release is not None:
-                            pending.append(data)
-                        else:
-                            sock.sendto(data, peer)
-                    continue
-                peer = source
-                flight.capture(data)
-                upstream_ports.add(flight.upstream)
-                sock.sendto(data, (LOOPBACK, flight.upstream))
-
-        worker = Thread(target=forward, daemon=True)
-        worker.start()
-        try:
-            yield sock.getsockname()[1]
-        finally:
-            stop.set()
-            worker.join()
 
 
 def probe(proxy, origin, flight, timeout=4):
@@ -157,9 +114,12 @@ def observe(client_binary, server_binary, running_service, direction):
             ("both", True, upstream), ("client", True, disabled), ("server", False, upstream),
             ("neither", False, disabled), ("v2", True, upstream), ("rotate", True, upstream),
             ("v2-rotate", True, upstream), ("disable", True, upstream), ("v2-disable", True, upstream),
-            ("short-idle", False, disabled),
+            ("delayed-idle", False, disabled), ("short-idle", False, disabled),
         ):
             flight = Flight(remote, "v2" if label.startswith("v2") else "v1")
+            if label == "delayed-idle":
+                # Let the first handshake PTO expire before delivering replies.
+                flight.hold = 0.28
             port = stack.enter_context(relay(flight))
             origin = stack.enter_context(flight.origin())
             nodes.append({
@@ -178,8 +138,18 @@ def observe(client_binary, server_binary, running_service, direction):
         # The listener expires after 450 ms. The client applies a 5 s floor
         # to the advertised timeout and still uses the old connection at 1 s.
         deadline = time.monotonic() + 5.7
-        time.sleep(1.15)
-        results[prefix + "short-idle-retry"] = probe(proxy, *probes.pop("short-idle"), timeout=1.5)
+        # At 280 ms the three-PTO floor can straddle the short probe
+        # even on the reference. Sample later, still below the client floor.
+        def retry(label, delay):
+            time.sleep(delay)
+            return probe(proxy, *probes[label], timeout=1.5)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            short = pool.submit(retry, "short-idle", 1.15)
+            delayed = pool.submit(retry, "delayed-idle", 2.1)
+            results[prefix + "short-idle-retry"] = short.result()
+            results[prefix + "delayed-idle-retry"] = delayed.result()
+        del probes["short-idle"], probes["delayed-idle"]
         time.sleep(max(0, deadline - time.monotonic()))
         for label, (origin, flight) in probes.items():
             if label in replacements:
@@ -203,8 +173,109 @@ def observe(client_binary, server_binary, running_service, direction):
     return results
 
 
+class Burst(Flight):
+    def __init__(self, upstream, version):
+        super().__init__(upstream, version)
+        self.hold = 0.15
+        self.initial_sizes = []
+        self.largest = 0
+
+    def capture(self, packet):
+        super().capture(packet)
+        if self.release is not None:
+            self.initial_sizes.append(len(packet))
+        self.largest = max(self.largest, len(packet))
+        return True
+
+
+class ProbeTimeout(Flight):
+    """Withhold replies until after the first PTO in both directions."""
+
+    def __init__(self, upstream, version):
+        super().__init__(upstream, version)
+        self.hold = 0.42
+        self.client_retry = 0
+        self.server_retry = 0
+        self.server_initial = 0
+
+    def retry_window(self):
+        return self.release is not None and time.monotonic() >= self.release - self.hold + 0.1
+
+    def capture(self, packet):
+        super().capture(packet)
+        # A second ClientHello must not trigger the server's retransmission.
+        if self.retry_window():
+            self.client_retry = max(self.client_retry, len(packet))
+            return False
+        return True
+
+    def capture_reply(self, packet):
+        if self.release is None:
+            return
+        if self.retry_window():
+            self.server_retry = max(self.server_retry, len(packet))
+        else:
+            self.server_initial = max(self.server_initial, len(packet))
+
+
+def observe_flights(client_binary, server_binary, running_service, direction):
+    results = {}
+    with ExitStack() as stack:
+        upstream, mixed, proxy = available_ports(3, udp=True)
+        listener = {
+            "type": "shadowquic", "name": "Relay", "listen": LOOPBACK, "port": upstream,
+            "users": [{"username": USERNAME, "password": PASSWORD}], "quic-versions": ["v1", "v2"],
+            "jls-upstream": {"addr": f"{LOOPBACK}:9", "sni": NAME},
+        }
+        server = {"listeners": [listener], "mixed-port": mixed, "rules": ["MATCH,DIRECT"]}
+        stack.enter_context(running_service(server_binary, json.dumps(server), mixed))
+        ready = stack.enter_context(stream_origin())
+        wait_for_stream(mixed, ready)
+        nodes, rules, probes = [], [f"DST-PORT,{ready},DIRECT"], {}
+        for version in ("v1", "v2"):
+            modes = ("discovery", "fixed", "pto") if direction == "out" else ("pto",)
+            for mode in modes:
+                label = f"{version}-{mode}"
+                flight = ProbeTimeout(upstream, version) if mode == "pto" else Burst(upstream, version)
+                port = stack.enter_context(relay(flight))
+                origin = stack.enter_context(flight.origin())
+                nodes.append({
+                    "type": "shadowquic", "name": label, "server": LOOPBACK, "port": port,
+                    "sni": NAME, "username": USERNAME, "password": PASSWORD,
+                    "quic-versions": [version], "disable-mtu-discovery": mode == "fixed",
+                })
+                rules.append(f"DST-PORT,{origin},{label}")
+                probes[label] = (origin, flight)
+        client = {"proxies": nodes, "mixed-port": proxy, "rules": rules + ["MATCH,REJECT"]}
+        stack.enter_context(running_service(client_binary, json.dumps(client), proxy))
+        wait_for_stream(proxy, ready)
+        for label, (origin, flight) in probes.items():
+            echoed = stream_probe(proxy, LOOPBACK, origin, bytes(range(256)) * 32)
+            if isinstance(flight, ProbeTimeout):
+                results[f"shadowquic-resumption-{direction}-{label}"] = {
+                    "retransmit-max": flight.client_retry if direction == "out" else flight.server_retry,
+                    "server-initial": flight.server_initial,
+                    "echo": echoed,
+                }
+                continue
+            results[f"shadowquic-resumption-burst-{label}"] = {
+                "initial": flight.initial_sizes,
+                "largest": flight.largest,
+                "echo": echoed,
+            }
+    return results
+
+
+def exercise_burst(binary, reference, running_service):
+    return (
+        observe_flights(binary, reference, running_service, "out")
+        | observe_flights(reference, binary, running_service, "in")
+    )
+
+
 def exercise_shadowquic_resumption(binary, reference, running_service):
     return (
         observe(binary, reference, running_service, "out")
         | observe(reference, binary, running_service, "in")
+        | exercise_burst(binary, reference, running_service)
     )

@@ -35,6 +35,10 @@ pub(super) struct PathData {
     pub(super) total_recvd: u64,
     /// The state of the MTU discovery process
     pub(super) mtud: MtuDiscovery,
+    /// Handshake confirmation, path reset, or latest MTU probe.
+    pub(super) last_mtu_probe: Instant,
+    /// Send time of the latest packet used for a ShadowQUIC RTT sample.
+    pub(super) last_sampled_send: Option<Instant>,
     /// Packet number of the first packet sent after an RTT sample was collected on this path
     ///
     /// Used in persistent congestion determination.
@@ -77,13 +81,16 @@ impl PathData {
                 config.get_initial_mtu(),
                 config.max_outgoing_bytes_per_second,
                 now,
-            ),
+            )
+            .with_shadowquic(config.shadowquic),
             congestion,
             challenge: None,
             challenge_pending: false,
             validated: false,
             total_sent: 0,
             total_recvd: 0,
+            last_mtu_probe: now,
+            last_sampled_send: None,
             mtud: config
                 .mtu_discovery_config
                 .as_ref()
@@ -125,7 +132,8 @@ impl PathData {
                 prev.current_mtu(),
                 prev.pacing.max_bytes_per_second(),
                 now,
-            ),
+            )
+            .with_shadowquic(prev.pacing.shadowquic),
             sending_ecn: true,
             congestion,
             challenge: None,
@@ -133,6 +141,8 @@ impl PathData {
             validated: false,
             total_sent: 0,
             total_recvd: 0,
+            last_mtu_probe: now,
+            last_sampled_send: None,
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
@@ -152,6 +162,8 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
+        self.last_mtu_probe = now;
+        self.last_sampled_send = None;
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
@@ -159,7 +171,8 @@ impl PathData {
             self.current_mtu(),
             config.max_outgoing_bytes_per_second,
             now,
-        );
+        )
+        .with_shadowquic(config.shadowquic);
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
@@ -330,6 +343,10 @@ impl RttEstimator {
             var: initial_rtt / 2,
             min: initial_rtt,
         }
+    }
+
+    pub(super) fn has_measurement(&self) -> bool {
+        self.smoothed.is_some()
     }
 
     /// The current best RTT estimation.

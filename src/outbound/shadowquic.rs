@@ -154,6 +154,8 @@ impl ShadowQuic {
         transport
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(streams)
+            .shadowquic(true)
+            .initial_rtt(Duration::from_millis(100))
             .initial_mtu(1280)
             .stream_receive_window(limit(options.recv_window_conn, 15 * 1024 * 1024 / 10)?)
             .receive_window(limit(options.recv_window, 64 * 1024 * 1024 / 10)?)
@@ -368,7 +370,7 @@ async fn endpoint(
 ) -> io::Result<Endpoint> {
     let runtime = Arc::new(TokioRuntime);
     let mut protocol = EndpointConfig::default();
-    protocol.supported_versions(versions);
+    protocol.grease_quic_bit(false).supported_versions(versions);
     if let Some(relay) = quic_socket(address, dialer, config, resolver).await? {
         return Endpoint::new_with_abstract_socket(
             protocol,

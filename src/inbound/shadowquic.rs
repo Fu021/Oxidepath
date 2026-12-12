@@ -130,6 +130,8 @@ impl Server {
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = TransportConfig::default();
         transport
+            .shadowquic(true)
+            .initial_rtt(Duration::from_millis(100))
             .initial_mtu(1280)
             .max_concurrent_bidi_streams(1024u32.into())
             .max_concurrent_uni_streams(1024u32.into())
@@ -170,7 +172,9 @@ impl Server {
     ) -> io::Result<()> {
         let mut protocol = EndpointConfig::default();
         let versions = shadowquic_versions(&self.versions)?;
-        protocol.supported_versions(versions.clone());
+        protocol
+            .grease_quic_bit(false)
+            .supported_versions(versions.clone());
         let socket = socket.into_std()?;
         let replies = Arc::new(UdpSocket::from_std(socket.try_clone()?)?);
         let mut forwards = fallback::install(&mut protocol, versions, &self.upstream, replies);

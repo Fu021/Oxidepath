@@ -13,6 +13,7 @@ from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
+from shadowquic_relay import FixedBit, relay
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from udp_cases import round_trip, udp_socket, wait_for_udp
 
@@ -156,6 +157,71 @@ def observe_paths(binary, running_service, listener):
             confirm_forwarding(upstream, peer, client, address)
             client.sendto(probe, address)
             results[prefix + "promoted"] = upstream.recvfrom(65535) == (probe, peer)
+    return results
+
+
+class SplitHello:
+    release = None
+
+    def __init__(self, upstream):
+        self.upstream = upstream
+        self.packets = []
+        self.replied = False
+
+    def capture(self, packet):
+        if len(self.packets) == 1:
+            time.sleep(0.08)
+        if len(self.packets) < 2:
+            self.packets.append(packet)
+        return True
+
+    def capture_reply(self, packet):
+        self.replied = True
+
+
+def observe_split_hello(binary, reference, running_service):
+    results = {}
+    for version in ("v1", "v2"):
+        upstream, mixed, proxy = available_ports(3, udp=True)
+        with udp_socket(timeout=0.5) as fallback, stream_origin() as ready:
+            flight = SplitHello(upstream)
+            valid = SplitHello(upstream)
+            listener = {
+                "type": "shadowquic", "name": "Ingress", "listen": LOOPBACK, "port": upstream,
+                "users": [{"username": USERNAME, "password": PASSWORD}], "quic-versions": [version],
+                "jls-upstream": {"addr": f"{LOOPBACK}:{fallback.getsockname()[1]}", "sni": NAME},
+            }
+            server = {"listeners": [listener], "mixed-port": mixed, "rules": ["MATCH,DIRECT"]}
+            with (
+                running_service(binary, json.dumps(server), mixed),
+                relay(flight) as via, relay(valid) as accepted, stream_origin() as origin,
+            ):
+                wait_for_stream(mixed, ready)
+                node = {
+                    "type": "shadowquic", "name": "Relay", "server": LOOPBACK, "port": accepted,
+                    "sni": NAME, "username": USERNAME, "password": PASSWORD, "quic-versions": [version],
+                }
+                client = {
+                    "mixed-port": proxy,
+                    "proxies": [node, node | {"name": "Wrong", "port": via, "password": "incorrect"}],
+                    "rules": [f"DST-PORT,{ready},DIRECT", f"DOMAIN,{REJECT},Wrong", "MATCH,Relay"],
+                }
+                with running_service(reference, json.dumps(client), proxy):
+                    wait_for_stream(proxy, ready)
+                    echoed = stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD)
+                    rejected = rejects(proxy, REJECT, origin)
+                    packets = []
+                    try:
+                        for _ in range(2):
+                            packets.append(fallback.recvfrom(65535)[0])
+                    except TimeoutError:
+                        pass
+                    results[f"shadowquic-inbound-split-{version}"] = {
+                        "echo": echoed and len(valid.packets) == 2,
+                        "rejected": rejected,
+                        "forwarded": len(packets) == 2 and packets == flight.packets,
+                        "silent": not flight.replied,
+                    }
     return results
 
 
@@ -498,6 +564,7 @@ def exercise_shadowquic_inbound(binary, reference, running_service, check_config
         "jls-upstream": {"addr": f"{LOOPBACK}:9"},
     }
     results.update(observe_paths(binary, running_service, listener))
+    results.update(observe_split_hello(binary, reference, running_service))
     results.update(observe_fallback(binary, reference, running_service, listener))
     for label, options in (
         ("default", {}), ("missing-upstream", {"jls-upstream": {}}),
@@ -548,7 +615,11 @@ def exercise_shadowquic_extension(binary, fixture, running_service):
         with running_service(binary, json.dumps(server), mixed):
             wait_for_controller(api)
             probes = {"stats": requests["stats"]} if fixed_mtu else requests
-            replies = extension_requests(fixture, port, version, probes)
+            bits = FixedBit(port)
+            with relay(bits) as via:
+                replies = extension_requests(fixture, via, version, probes)
+            if not fixed_mtu:
+                results[f"shadowquic-extension-{version}-fixed-bit"] = bits.observed()
         prefix = f"shadowquic-extension-{version}-" + ("fixed-mtu-" if fixed_mtu else "")
         previous = None
         for key, response in replies.items():
@@ -636,14 +707,18 @@ def observe_client_bandwidth(binary, fixture, running_service):
                         "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
                     }
                     prefix = f"shadowquic-extension-client-bandwidth-{label}-"
-                    with running_service(binary, json.dumps(client), proxy):
-                        wait_for_controller(api)
-                        wait_for_stream(proxy, ready)
-                        for index in range(2):
-                            results[prefix + f"stream-{index}"] = stream_probe(proxy, LOOPBACK, 443, b"echo")
-                        peer.wait(timeout=5)
-                        assert peer.returncode == 0
-                        results[prefix + "requests"] = [bytes(frame).hex() for frame in json.loads(peer.stdout.readline())]
+                    bits = FixedBit(port)
+                    with relay(bits) as via:
+                        client["proxies"][0]["port"] = via
+                        with running_service(binary, json.dumps(client), proxy):
+                            wait_for_controller(api)
+                            wait_for_stream(proxy, ready)
+                            for index in range(2):
+                                results[prefix + f"stream-{index}"] = stream_probe(proxy, LOOPBACK, 443, b"echo")
+                            peer.wait(timeout=5)
+                            assert peer.returncode == 0
+                            results[prefix + "requests"] = [bytes(frame).hex() for frame in json.loads(peer.stdout.readline())]
+                    results[prefix + "fixed-bit"] = bits.observed()
                 finally:
                     if peer.poll() is None:
                         peer.kill()
