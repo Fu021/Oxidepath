@@ -14,7 +14,13 @@ use quinn_jls::{
     crypto::rustls::QuicServerConfig, rustls,
 };
 use serde::Deserialize;
-use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    net::UdpSocket,
+    sync::mpsc,
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -120,6 +126,7 @@ impl Server {
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = TransportConfig::default();
         transport
+            .initial_mtu(1280)
             .max_concurrent_bidi_streams(1024u32.into())
             .max_concurrent_uni_streams(1024u32.into())
             .stream_receive_window(window(options.recv_window_conn, 15 * 1024 * 1024 / 10)?)
@@ -237,11 +244,14 @@ async fn serve(
                 let manager = Arc::clone(&manager);
                 let user = Arc::clone(&user);
                 tasks.spawn(async move {
-                    let (command, target) = timeout(HANDSHAKE_TIMEOUT, async {
-                        Ok::<_, io::Error>((receive.read_u8().await?, shadowquic::read_target(&mut receive).await?))
-                    }).await??;
+                    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                    let command = timeout_at(deadline, receive.read_u8()).await??;
+                    if command == shadowquic::EXTENSION {
+                        return timeout_at(deadline, shadowquic::serve_extension(&session.connection, send, receive)).await?;
+                    }
                     match command {
                         shadowquic::CONNECT => {
+                            let target = timeout_at(deadline, shadowquic::read_target(&mut receive)).await??;
                             let mut stream = quic::Stream::new(send, receive, session, 32 * 1024);
                             if crate::tunnel::uot::Version::for_host(&target.host).is_some() || peer.mux_padding(&target).is_some() {
                                 return uot::dispatch(stream, target, &peer, &snapshot, &manager, (INBOUND_TYPE, &user)).await;
@@ -251,6 +261,7 @@ async fn serve(
                             relay_opened(&mut stream, origin, &prefix).await
                         }
                         shadowquic::ASSOCIATE_DATAGRAM | shadowquic::ASSOCIATE_STREAM => {
+                            timeout_at(deadline, shadowquic::read_target(&mut receive)).await??;
                             let association = session.accept_association(send, receive, command == shadowquic::ASSOCIATE_STREAM);
                             forward_udp(association, &peer, &snapshot, &manager, &user).await
                         }

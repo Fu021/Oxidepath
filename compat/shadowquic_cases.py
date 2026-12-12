@@ -5,6 +5,8 @@ from contextlib import contextmanager, nullcontext
 from threading import Thread
 import json
 import socketserver
+import struct
+import subprocess
 
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -440,4 +442,62 @@ def exercise_shadowquic_inbound(binary, reference, running_service, check_config
         results[f"shadowquic-inbound-config-{label}"] = check_config(
             binary, json.dumps({"listeners": [listener | options]}),
         )
+    return results
+
+
+def extension_requests(fixture, port, version, requests):
+    result = subprocess.run(
+        [fixture, str(port), str(VERSIONS[version]), NAME, USERNAME, PASSWORD],
+        input=json.dumps([list(packet) for packet in requests.values()]),
+        text=True, stdout=subprocess.PIPE, timeout=10, check=True,
+    )
+    return dict(zip(requests, map(bytes, json.loads(result.stdout)), strict=True))
+
+
+def exercise_shadowquic_extension(binary, fixture, running_service):
+    results = {}
+    conn = b"\xff" + (1).to_bytes(8, "big")
+    user = b"\xff" + (2).to_bytes(8, "big")
+    requests = {
+        "stats": conn + b"\0",
+        "unknown-command": b"\xfe",
+        "short-opcode": conn[:-1],
+        "missing-subcommand": conn,
+        "unknown-subcommand": conn + b"\xff",
+        "user": user + b"\0",
+        "user-missing-subcommand": user,
+        "unknown-opcode": b"\xff" + (0x12345678).to_bytes(8, "big"),
+        "stats-again": conn + b"\0",
+    }
+    for version, fixed_mtu in (("v1", False), ("v2", False), ("v1", True)):
+        port, mixed, api = available_ports(3, udp=True)
+        server = {
+            "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+            "listeners": [{
+                "name": "Ingress", "type": "shadowquic", "listen": LOOPBACK, "port": port,
+                "users": [{"username": USERNAME, "password": PASSWORD}], "quic-versions": [version],
+                "disable-mtu-discovery": fixed_mtu,
+                "jls-upstream": {"addr": f"{LOOPBACK}:9", "sni": NAME},
+            }],
+            "rules": ["MATCH,REJECT"],
+        }
+        with running_service(binary, json.dumps(server), mixed):
+            wait_for_controller(api)
+            probes = {"stats": requests["stats"]} if fixed_mtu else requests
+            replies = extension_requests(fixture, port, version, probes)
+        prefix = f"shadowquic-extension-{version}-" + ("fixed-mtu-" if fixed_mtu else "")
+        previous = None
+        for key, response in replies.items():
+            if key not in ("stats", "stats-again") or len(response) != 31:
+                results[prefix + key] = response.hex()
+                continue
+            status, length, lost, sent, rtt_ms, mtu = struct.unpack(">BIQQdH", response)
+            # Compare invariants, not host-dependent packet counts and timing.
+            results[prefix + key] = {
+                "status": status, "length": length, "counters": 0 <= lost <= sent and sent > 0,
+                "rtt-ms": 0 < rtt_ms < 3000, "mtu": mtu if fixed_mtu else 1200 <= mtu <= 65527,
+            }
+            if previous is not None:
+                results[prefix + "counters-advance"] = sent > previous[0] and lost >= previous[1]
+            previous = sent, lost
     return results

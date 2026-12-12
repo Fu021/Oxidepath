@@ -24,12 +24,50 @@ use super::{Target, sudoku};
 pub(crate) const CONNECT: u8 = 1;
 pub(crate) const ASSOCIATE_DATAGRAM: u8 = 3;
 pub(crate) const ASSOCIATE_STREAM: u8 = 4;
+pub(crate) const EXTENSION: u8 = 0xff;
 const DEFAULT_DATAGRAM_FRAME_SIZE: u32 = 1400;
 const PENDING_PER_CONTEXT: usize = 32;
 const MAX_PENDING_CONTEXTS: usize = 1024;
 const UDP_QUEUE: usize = 128;
 
 type Sender = mpsc::Sender<(Target, Vec<u8>)>;
+
+/// Extensions carry a big-endian opcode in place of the usual SOCKS address.
+pub(crate) async fn serve_extension(
+    connection: &Connection,
+    mut send: SendStream,
+    mut receive: RecvStream,
+) -> io::Result<()> {
+    const CONNECTION: u64 = 1;
+    const USER: u64 = 2;
+    const GET_STATS: u8 = 0;
+    const NOT_AVAILABLE: [u8; 2] = [1, 0];
+
+    match receive.read_u64().await? {
+        CONNECTION if receive.read_u8().await? == GET_STATS => {
+            let path = connection.stats().path;
+            send.write_all(&stats_response(&path)).await?;
+        }
+        USER => {
+            // The reference requires the subcommand but exposes no user operations.
+            receive.read_u8().await?;
+            send.write_all(&NOT_AVAILABLE).await?;
+        }
+        _ => send.write_all(&NOT_AVAILABLE).await?,
+    }
+    send.finish().map_err(io::Error::other)
+}
+
+fn stats_response(path: &quinn_jls::PathStats) -> [u8; 31] {
+    let mut result = [0; 31];
+    // Success byte, payload length, lost packets, sent packets, RTT in ms and MTU.
+    result[1..5].copy_from_slice(&26u32.to_be_bytes());
+    result[5..13].copy_from_slice(&path.lost_packets.to_be_bytes());
+    result[13..21].copy_from_slice(&path.sent_packets.to_be_bytes());
+    result[21..29].copy_from_slice(&(path.rtt.as_secs_f64() * 1000.0).to_be_bytes());
+    result[29..].copy_from_slice(&path.current_mtu.to_be_bytes());
+    result
+}
 
 pub(crate) fn configure_datagrams(
     transport: &mut TransportConfig,
@@ -415,4 +453,25 @@ async fn read_stream(mut stream: RecvStream, routes: Arc<Routes>) -> io::Result<
         route.deliver(&payload);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_stats_encode_full_counters_and_fractional_milliseconds() {
+        let mut path = quinn_jls::PathStats::default();
+        path.lost_packets = 1 << 33;
+        path.sent_packets = (1 << 40) + 1;
+        path.rtt = Duration::from_micros(1250);
+        path.current_mtu = 1280;
+        assert_eq!(
+            stats_response(&path),
+            [
+                0, 0, 0, 0, 26, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0x3f, 0xf4, 0, 0,
+                0, 0, 0, 0, 5, 0,
+            ]
+        );
+    }
 }
