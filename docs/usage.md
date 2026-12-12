@@ -555,6 +555,8 @@ rules:
 
 CONNECT-IP 支持隧道内域名解析。设置 `remote-dns-resolve: true`，并在 `dns` 中填写可通过隧道访问的解析器，例如 `udp://192.0.2.53:53` 或 `tcp://192.0.2.53:53`。若 UDP 应答标记为截断，会对同一解析器重试 TCP。静态 `hosts` 条目优先。
 
+MASQUE 的 `dialer-proxy` 指定用于访问节点服务器的代理或代理组。HTTP/2 可经 HTTP CONNECT 或 SOCKS5 拨号。HTTP/3 CONNECT-IP 和 L4 均可经支持 UDP 的 SOCKS5 节点建立 QUIC 连接。
+
 ## 配置 Snell 入站
 
 ```yaml

@@ -133,6 +133,7 @@ from masque_l4_cases import exercise_masque_l4
 from masque_ip_cases import exercise_masque_ip
 from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
+from masque_dialer_cases import exercise_masque_dialer
 from sudoku_cases import exercise_sudoku
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
@@ -1189,6 +1190,10 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_masque_dns(
         binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
+    results.update(exercise_masque_dialer(
+        binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"),
+        Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
+    ))
     results.update(exercise_masque_l4(
         binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
@@ -1348,14 +1353,16 @@ def main():
                           help="Run only the MASQUE HTTP/3 CONNECT-IP cases.")
     protocol.add_argument("--masque-dns-only", dest="subset", action="store_const", const="masque-dns",
                           help="Run only the MASQUE CONNECT-IP remote DNS cases.")
+    protocol.add_argument("--masque-dialer-only", dest="subset", action="store_const", const="masque-dialer",
+                          help="Run only the MASQUE dialer-proxy cases.")
     args = parser.parse_args()
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
         masque_ip_fixture = doh_h2_fixture.with_name("masque_ip_fixture").resolve()
-        if args.subset in {"masque-ip", "masque-quic", "masque-dns"} and not masque_ip_fixture.is_file():
+        if args.subset in {"masque-ip", "masque-quic", "masque-dns", "masque-dialer"} and not masque_ip_fixture.is_file():
             parser.error("build the masque_ip_fixture example next to doh_h2_fixture")
-        if args.subset == "masque-l4" and not trusttunnel_fixture.is_file():
+        if args.subset in {"masque-l4", "masque-dialer"} and not trusttunnel_fixture.is_file():
             parser.error("build the trusttunnel_fixture example next to doh_h2_fixture")
         with tempfile.TemporaryDirectory() as directory:
             reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
@@ -1371,6 +1378,10 @@ def main():
                     return exercise_masque_quic(binary, masque_ip_fixture, running_service, check_config, socks_address)
                 if args.subset == "masque-dns":
                     return exercise_masque_dns(binary, masque_ip_fixture, running_service, check_config, socks_address)
+                if args.subset == "masque-dialer":
+                    return exercise_masque_dialer(
+                        binary, reference, masque_ip_fixture, trusttunnel_fixture, running_service, socks_address,
+                    )
                 return exercise_masque_l4(binary, trusttunnel_fixture, running_service, check_config)
 
             observed = observe(reference)
