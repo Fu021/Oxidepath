@@ -305,7 +305,7 @@ Hysteria2 拥塞窗口用例在 HTTP/3 认证后暂时阻断上游确认包，�
 
 Hysteria2 上行用例以固定版为上游，用 192 KiB 的 TCP 回显验证客户端限速、服务端限速、服务端要求 `auto`、省略 `up` 和 `down` 为零时的实际转发节奏。分片 UDP 用例在同一已启用限速的连接上验证数据报转发。Oxidepath 用 Quinn 的丢失字节数和当前 MTU 估算丢包数，丢包补偿及 QUIC 控制包的发送节奏仍需逐包差分。
 
-Hysteria2 端口跳跃用例验证 `ports` 列表和区间、`hop-interval` 配置，以及同一客户端 UDP 地址切换上游端口后保持原 TCP 流和 UDP 关联。覆盖普通 QUIC、IPv4 上的 Salamander 和 IPv6 上的 Gecko。
+Hysteria2 端口跳跃用例验证 `ports` 列表和区间、`hop-interval` 配置，以及同一客户端 UDP 地址切换上游端口后保持原 TCP 流和 UDP 关联。覆盖普通 QUIC、IPv4 上的 Salamander 和 IPv6 上的 Gecko。用独立混合端口分别确认上下游已能转发，再测首个 UDP 数据报。首包不重发，仍需跟踪间歇性超时。
 
 QUIC ECH 用例使用固定版 Hysteria2 和 TUIC 服务端。Hysteria2 在内联配置和 DNS HTTPS 记录下验证 TCP 转发，在内联模式下验证 UDP，并检查错误密钥和畸形列表被拒绝。固定版 TUIC 解析 `ech-opts`，握手仍使用普通 TLS。差分覆盖该行为及非法 Base64 的配置拒绝。
 

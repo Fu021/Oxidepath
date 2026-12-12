@@ -124,6 +124,8 @@ def exercise_hysteria2_hop(binary, reference, running_service, check_config, soc
                     udp_socket(timeout=TIMEOUT) as client_udp,
                     udp_socket(timeout=TIMEOUT) as origin_udp,
                 ):
+                    # Wait on the separate control path. Never retry the measured UDP packet.
+                    wait_for_stream(ready, ready_origin)
                     wait_for_stream(proxy, ready_origin)
                     prefix = f"hysteria2-hop-{mode}"
                     address = socks_address(*origin_udp.getsockname())
