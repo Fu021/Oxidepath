@@ -69,7 +69,7 @@ pub(crate) struct OpenVpn {
     pub server: Target,
     pub dialer_proxy: String,
     pub dialing: Dialing,
-    settings: Settings,
+    settings: Arc<Settings>,
     mtu: i64,
     remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
@@ -92,6 +92,7 @@ struct Settings {
     protection: Option<Arc<Protection>>,
     ping: Duration,
     restart: Duration,
+    transition: Duration,
 }
 
 impl OpenVpn {
@@ -176,6 +177,7 @@ impl OpenVpn {
             password: o.password,
             ping: Duration::from_secs(o.ping as u64),
             restart: Duration::from_secs(o.ping_restart as u64),
+            transition: Duration::from_secs(o.tran_window.unwrap_or(3600) as u64),
         };
         Ok(Self {
             name: o.name,
@@ -184,7 +186,7 @@ impl OpenVpn {
             server: Target { host, port },
             dialer_proxy: o.dialer_proxy,
             dialing: o.dialing,
-            settings,
+            settings: Arc::new(settings),
             remote_dns,
             mtu: if o.mtu == 0 { 1500 } else { o.mtu },
             handshake_timeout: Duration::from_secs(o.handshake_timeout as u64),
@@ -252,7 +254,8 @@ impl OpenVpn {
     ) -> io::Result<Arc<Session>> {
         let (link, remote) = self.dial(config, resolver).await?;
         let mut control = Control::new(link, &self.settings);
-        let (networks, data) = exchange::handshake(&mut control, &self.settings).await?;
+        let (networks, data, exchange) =
+            exchange::handshake(&mut control, self.settings.clone()).await?;
         let minimum = if networks.iter().any(|n| n.addr().is_ipv6()) {
             1280
         } else {
@@ -265,7 +268,7 @@ impl OpenVpn {
             &networks,
             self.mtu as usize,
             remote,
-            move |inputs, packets| control.transfer(data, inputs, packets),
+            move |inputs, packets| control.transfer(data, exchange, inputs, packets),
         ))
     }
 

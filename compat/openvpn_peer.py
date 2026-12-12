@@ -84,8 +84,9 @@ class Protection:
 
 
 class Data:
-    def __init__(self, keys, cipher, protection, v1, lzo):
+    def __init__(self, keys, cipher, protection, v1, lzo, epoch=0):
         self.header = b"\x30" if v1 else b"\x48\x01\x02\x03"
+        self.header = bytes([self.header[0] | epoch]) + self.header[1:]
         self.aad = b"" if v1 else self.header
         self.lzo = b"\xfa" if lzo else b""
         self.auth, self.size = protection.auth, protection.size
@@ -131,8 +132,20 @@ class Data:
         return self.header + pid + sealed[-16:] + sealed[:-16]
 
 
+class Rekey:
+    def __init__(self):
+        self.start = threading.Event()
+        self.release = threading.Event()
+        self.done = [threading.Event(), threading.Event()]
+        self.pending = threading.Event()
+
+
 class Peer:
     def __init__(self, context, options, cipher, push, v1, scenario):
+        self.context = context
+        self.epoch = 0
+        self.rekeyed = Rekey()
+        self.channels = {}
         self.scenario = scenario
         self.held = None
         self.protection = Protection(options)
@@ -157,7 +170,7 @@ class Peer:
             self.socket.sendto(packet, self.source)
 
     def control(self, opcode, payload=b"", ack=None):
-        header = bytes([opcode << 3]) + self.session
+        header = bytes([opcode << 3 | self.epoch]) + self.session
         body = b"\0" if ack is None else b"\1" + u32(ack) + self.client
         if opcode != 5:
             body += u32(self.sent) + payload
@@ -183,6 +196,9 @@ class Peer:
             offset += 2 + size
         assert offset == len(data)
         options, username, password, info = fields
+        if self.epoch:
+            self.observed["token"] = [username, password == f"token-{self.epoch}"]
+            self.observed.setdefault("credentials", []).append(self.observed["token"])
         self.observed.update({
             "options": options, "peer": info.splitlines(), "username": username,
             "password": password == self.options.get("password", "pass"),
@@ -193,9 +209,20 @@ class Peer:
         self.keys = prf(master, b"OpenVPN key expansion" + data[85:117] + random[32:] + self.client + self.session, 256)
         self.tls.write(data[:5] + random + b"\x00\x03V4\0" + bytes(6))
 
+    def reset(self):
+        self.epoch += 1
+        self.sent = self.received = 0
+        self.established = False
+        self.keys = None
+        self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = self.context.wrap_bio(self.incoming, self.outgoing, server_side=True)
+        self.control(3)
+
     def handshake(self, packet):
         opcode = packet[0] >> 3
         body = self.protection.decode(packet)
+        if packet[0] & 7 != self.epoch:
+            return
         if opcode == 5:
             return
         offset = 1 + (body[0] * 4 + 8 if body[0] else 0)
@@ -206,8 +233,18 @@ class Peer:
         if self.scenario == "retry" and number == 0 and "dropped" not in self.observed:
             self.observed["dropped"] = True
             return
+        if self.scenario == "rekey-loss" and self.epoch and number >= 1 and self.received == 1:
+            if not self.observed.get("dropped"):
+                self.observed["dropped"] = True
+                return
+            if number > 1:
+                return
         assert number == self.received
         self.received += 1
+        if opcode == 3:
+            self.observed["soft"] = [self.epoch, number, packet[1:9] == self.client]
+            self.control(5, ack=number)
+            return
         if opcode in (7, 10):
             assert opcode == (10 if self.protection.v2 else 7)
             self.observed["reset"] = opcode
@@ -227,6 +264,9 @@ class Peer:
                     break
                 if self.keys is None:
                     self.key_method(data)
+                    if self.epoch:
+                        self.channels[self.epoch] = Data(self.keys, self.cipher, self.protection, self.v1, False, self.epoch)
+                        self.tls.write(f"PUSH_REPLY,auth-token token-{self.epoch+1}\0".encode())
                 else:
                     assert data == b"PUSH_REQUEST\x00"
                     self.observed["push"] = True
@@ -235,8 +275,17 @@ class Peer:
                                      self.options.get("comp-lzo") in ("yes", "adaptive"))
         except ssl.SSLWantReadError:
             pass
+        if self.scenario in ("rekey-busy", "rekey-cutoff") and self.epoch and self.keys and not self.rekeyed.pending.is_set():
+            self.rekeyed.pending.set()
+            return
+        self.flush()
+
+    def flush(self):
         while self.outgoing.pending:
             self.control(4, self.outgoing.read(950))
+
+        if self.epoch and self.keys:
+            self.rekeyed.done[self.epoch-1].set()
 
     def run(self, listener, inner):
         self.socket = listener
@@ -248,13 +297,24 @@ class Peer:
                         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         break
             while not self.stop.is_set():
+                if self.rekeyed.release.is_set():
+                    self.rekeyed.release.clear()
+                    self.flush()
+                if self.rekeyed.start.is_set():
+                    self.rekeyed.start.clear()
+                    self.channels[self.epoch] = self.data
+                    self.reset()
                 for source in select.select([self.socket, inner], [], [], 0.05)[0]:
                     if source == inner:
+                        if self.scenario != "rekey-timeout" and self.epoch and self.rekeyed.done[self.epoch-1].is_set():
+                            self.data = self.channels[self.epoch]
                         frame = self.data.encrypt(inner.recv(65535), self.scenario == "compressed")
                         if self.scenario == "replay":
                             self.send(frame[:-1] + bytes([frame[-1] ^ 1]))
                             self.send(frame)
                         self.send(frame)
+                        if self.scenario == "rekey-busy" and self.rekeyed.pending.is_set():
+                            self.flush()
                         continue
                     chunk, self.source = self.socket.recvfrom(65535)
                     if not chunk:
@@ -282,6 +342,10 @@ class Peer:
 
     def receive(self, packet, inner):
         if packet[0] >> 3 in (6, 9):
+            if self.scenario.startswith("rekey"):
+                key_id = packet[0] & 7
+                self.observed.setdefault("epochs", []).append(key_id)
+                self.data = self.channels.get(key_id, self.data)
             ip = self.data.decrypt(packet)
             if ip and ip[0] >> 4 in (4, 6):
                 inner.send(ip)
@@ -304,7 +368,7 @@ def openvpn_peer(fixture, context, options, cipher, push, v1, remote, scenario="
             worker = threading.Thread(target=peer.run, args=(listener, inner), daemon=True)
             worker.start()
             try:
-                yield listener.getsockname()[1], peer.observed, records
+                yield listener.getsockname()[1], peer.observed, records, peer.rekeyed
             finally:
                 peer.stop.set()
                 worker.join(timeout=2)

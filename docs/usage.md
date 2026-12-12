@@ -623,7 +623,9 @@ rules:
 
 `cipher` 默认为 `AES-128-GCM`，支持 AES-128/192/256 的 GCM 和 CBC 模式及 `CHACHA20-POLY1305`。`data-ciphers` 使用 YAML 列表，按服务端顺序选择共同算法，可用 `data-ciphers-fallback` 指定回退算法。`auth` 默认 SHA256。控制通道可选 `tls-auth`、`tls-crypt`、`tls-crypt-v2` 中的一种，使用内联密钥。`tls-auth` 的 `key-direction` 可为 0、1 或留空。`ping`、`ping-restart` 和 `handshake-timeout` 以秒计。
 
-设置 `comp-lzo: 'yes'` 或 `comp-lzo: adaptive` 时，客户端发送带未压缩标记的数据帧，可接收 LZO1X 压缩帧。当前版本尚未覆盖服务端主动换钥。长时间连接、真实 VPN 服务和网络波动下的限制见[兼容性矩阵](../compat/README.md)。
+设置 `comp-lzo: 'yes'` 或 `comp-lzo: adaptive` 时，客户端发送带未压缩标记的数据帧，可接收 LZO1X 压缩帧。
+
+服务端发起软重置换钥时，客户端保留原有隧道地址，通过新 TLS 会话重新交换密钥。服务端下发的 `auth-token` 和 `auth-token-user` 用于后续认证。`tran-window` 设置旧密钥的有效秒数，从收到软重置时开始计算，默认 3600。过渡期间客户端继续用旧密钥发送，收到经新密钥认证的数据、旧密钥过期或达到 60 秒发送切换期限时改用新密钥。设置为 0 时，换钥期间等待新密钥就绪后再发送。长时间连接、真实 VPN 服务和网络波动下的限制见[兼容性矩阵](../compat/README.md)。
 
 ## 配置 MASQUE 出站
 

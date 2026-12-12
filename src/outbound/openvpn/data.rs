@@ -131,6 +131,14 @@ impl Data {
         })
     }
 
+    pub(super) fn key_id(&self) -> u8 {
+        self.header[0] & 7
+    }
+
+    pub(super) fn set_key_id(&mut self, key: u8) {
+        self.header[0] = (self.header[0] & !7) | (key & 7);
+    }
+
     pub(super) fn seal(&mut self, packet: &[u8]) -> io::Result<Vec<u8>> {
         if self.counter >= 0xff000000 {
             return Err(invalid("OpenVPN data key exhausted"));
@@ -174,7 +182,10 @@ impl Data {
     }
 
     pub(super) fn open(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
-        let offset = match frame.first()? {
+        if frame.first()? & 7 != self.key_id() {
+            return None;
+        }
+        let offset = match frame[0] & !7 {
             0x30 => 1,
             0x48 => 4,
             _ => return None,

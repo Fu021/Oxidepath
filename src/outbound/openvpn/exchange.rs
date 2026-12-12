@@ -1,4 +1,5 @@
 //! TLS control records, key method 2 and PUSH_REPLY negotiation.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
 use std::{
     fmt::Write as _,
@@ -61,7 +62,7 @@ fn field(out: &mut Vec<u8>, value: &str) {
 }
 
 impl Settings {
-    fn client_record(&self, source: &[u8; 112]) -> Vec<u8> {
+    fn client_record(&self, source: &[u8; 112], user: &str, password: &str) -> Vec<u8> {
         let primary = self.offered.first().unwrap_or(&self.cipher);
         let proto = if self.tcp { "TCPv4_CLIENT" } else { "UDPv4" };
         let (mtu, comp) = if self.lzo {
@@ -102,7 +103,7 @@ impl Settings {
         }
         let mut record = vec![0, 0, 0, 0, 2];
         record.extend_from_slice(source);
-        for value in [&options, &self.username, &self.password, &info] {
+        for value in [options.as_str(), user, password, &info] {
             field(&mut record, value)
         }
         record
@@ -143,6 +144,8 @@ impl Settings {
 
 #[derive(Default)]
 struct Push {
+    user: Option<String>,
+    token: Option<String>,
     networks: Vec<IpNet>,
     peer: Option<u32>,
     cipher: Option<String>,
@@ -185,6 +188,13 @@ impl Push {
                     }
                     self.peer = Some(id);
                 }
+                ["auth-token", value, ..] => self.token = Some(value.to_string()),
+                ["auth-token-user", value, ..] => {
+                    self.user = Some(
+                        String::from_utf8(STANDARD.decode(value).map_err(invalid)?)
+                            .map_err(invalid)?,
+                    )
+                }
                 ["cipher", value, ..] => self.cipher = Some(data::normalize(value)),
                 ["data-ciphers" | "ncp-ciphers", value, ..] => self.ciphers.extend(
                     value
@@ -212,9 +222,9 @@ async fn receive(
     control: &mut Control,
     tls: &mut ClientConnection,
     buffer: &mut Vec<u8>,
+    packet: &[u8],
 ) -> io::Result<()> {
-    let packet = control.read_tls().await?;
-    let mut wire = &packet[..];
+    let mut wire = packet;
     while !wire.is_empty() {
         if tls.read_tls(&mut wire)? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -264,52 +274,137 @@ fn server_record(bytes: &[u8]) -> io::Result<Option<usize>> {
     Ok(Some(pos))
 }
 
+// Keep the TLS reader alive after PUSH_REPLY. Servers can rotate credentials
+// independently of a soft reset and can revoke authentication at any time.
+pub(super) struct Exchange {
+    settings: Arc<Settings>,
+    tls: ClientConnection,
+    buffer: Vec<u8>,
+    push: Push,
+    credentials: (String, String),
+    stage: Stage,
+}
+
+enum Stage {
+    Tls,
+    Method([u8; 112]),
+    WaitingForPush(Box<[u8; 256]>),
+    Established,
+}
+
+impl Exchange {
+    pub(super) fn established(&self) -> bool {
+        matches!(self.stage, Stage::Established)
+    }
+
+    pub(super) fn transition(&self) -> std::time::Duration {
+        self.settings.transition
+    }
+
+    pub(super) async fn restart(&mut self, control: &mut Control) -> io::Result<()> {
+        self.buffer.clear();
+        self.tls = tls(&self.settings)?;
+        self.stage = Stage::Tls;
+        flush(control, &mut self.tls).await
+    }
+
+    fn channel(&self, material: &[u8; 256], key_id: u8) -> io::Result<Data> {
+        let cipher = self
+            .settings
+            .negotiate(&self.push.ciphers, self.push.cipher.as_ref())?;
+        let mut channel = Data::new(
+            material,
+            &cipher,
+            self.settings.digest,
+            self.push.peer.unwrap_or(0xffffff),
+            self.settings.lzo,
+        )?;
+        channel.set_key_id(key_id);
+        Ok(channel)
+    }
+
+    pub(super) async fn advance(
+        &mut self,
+        control: &mut Control,
+        packet: &[u8],
+    ) -> io::Result<Option<Data>> {
+        receive(control, &mut self.tls, &mut self.buffer, packet).await?;
+        if matches!(self.stage, Stage::Tls) && !self.tls.is_handshaking() {
+            let mut source = [0; 112];
+            aws_lc_rs::rand::fill(&mut source).map_err(invalid)?;
+            let (user, password) = &self.credentials;
+            self.tls
+                .writer()
+                .write_all(&self.settings.client_record(&source, user, password))?;
+            flush(control, &mut self.tls).await?;
+            self.stage = Stage::Method(source);
+        }
+        let mut channel = None;
+        if let Stage::Method(source) = &self.stage {
+            let Some(consumed) = server_record(&self.buffer)? else {
+                return Ok(None);
+            };
+            let material = derive(source, &self.buffer[5..69], &control.local, &control.remote);
+            self.buffer.drain(..consumed);
+            if control.key_id == 0 {
+                self.tls.writer().write_all(b"PUSH_REQUEST\0")?;
+                flush(control, &mut self.tls).await?;
+                self.stage = Stage::WaitingForPush(Box::new(material));
+            } else {
+                // A rekey retains the original assignment and needs no PUSH_REQUEST.
+                channel = Some(self.channel(&material, control.key_id)?);
+                self.stage = Stage::Established;
+            }
+        }
+        while let Some(pos) = self.buffer.iter().position(|&b| b == 0) {
+            let mut followup = Push::default();
+            let push = if self.established() {
+                &mut followup
+            } else {
+                &mut self.push
+            };
+            let complete = push.parse(&self.buffer[..pos])?;
+            self.buffer.drain(..=pos);
+            if let Some(token) = push.token.take() {
+                if let Some(user) = push.user.take().filter(|value| !value.is_empty()) {
+                    self.credentials.0 = user;
+                }
+                self.credentials.1 = token;
+            }
+            if complete && let Stage::WaitingForPush(material) = &self.stage {
+                if self.push.networks.is_empty() {
+                    return Err(invalid("OpenVPN server did not assign an IP address"));
+                }
+                channel = Some(self.channel(material, 0)?);
+                self.stage = Stage::Established;
+            }
+        }
+        Ok(channel)
+    }
+}
+
 pub(super) async fn handshake(
     control: &mut Control,
-    settings: &Settings,
-) -> io::Result<(Vec<IpNet>, Data)> {
+    settings: Arc<Settings>,
+) -> io::Result<(Vec<IpNet>, Data, Exchange)> {
     control.reset().await?;
-    let mut tls = tls(settings)?;
-    let mut buffer = Vec::new();
-    flush(control, &mut tls).await?;
-    while tls.is_handshaking() {
-        receive(control, &mut tls, &mut buffer).await?
-    }
-    let mut source = [0u8; 112];
-    aws_lc_rs::rand::fill(&mut source).map_err(invalid)?;
-    tls.writer().write_all(&settings.client_record(&source))?;
-    flush(control, &mut tls).await?;
-    let consumed = loop {
-        if let Some(consumed) = server_record(&buffer)? {
-            break consumed;
-        }
-        receive(control, &mut tls, &mut buffer).await?;
+    let mut exchange = Exchange {
+        tls: tls(&settings)?,
+        buffer: Vec::new(),
+        push: Push::default(),
+        credentials: (settings.username.clone(), settings.password.clone()),
+        stage: Stage::Tls,
+        settings,
     };
-    let material = derive(&source, &buffer[5..69], &control.local, &control.remote);
-    buffer.drain(..consumed);
-    tls.writer().write_all(b"PUSH_REQUEST\0")?;
-    flush(control, &mut tls).await?;
-    let mut push = Push::default();
+    flush(control, &mut exchange.tls).await?;
     loop {
-        if let Some(pos) = buffer.iter().position(|&b| b == 0) {
-            if push.parse(&buffer[..pos])? {
-                break;
-            }
-            buffer.drain(..=pos);
-        } else {
-            receive(control, &mut tls, &mut buffer).await?;
+        let packet = control.read_tls().await?;
+        if let Some(channel) = exchange.advance(control, &packet).await? {
+            return Ok((
+                std::mem::take(&mut exchange.push.networks),
+                channel,
+                exchange,
+            ));
         }
     }
-    if push.networks.is_empty() {
-        return Err(invalid("OpenVPN server did not assign an IP address"));
-    }
-    let cipher = settings.negotiate(&push.ciphers, push.cipher.as_ref())?;
-    let channel = Data::new(
-        &material,
-        &cipher,
-        settings.digest,
-        push.peer.unwrap_or(0xffffff),
-        settings.lzo,
-    )?;
-    Ok((push.networks, channel))
 }

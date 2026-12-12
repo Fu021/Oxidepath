@@ -3,6 +3,7 @@
 import base64
 import json
 import ssl
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -138,7 +139,7 @@ def exercise_wire(binary, fixture, running_service, socks_address):
             prefix = "ifconfig-ipv6 2001:db8::1/64 2001:db8::2" if name == "ipv6" else "ifconfig 192.0.2.1 255.255.255.0"
             push = "PUSH_REPLY," + prefix + ("" if v1 else ",peer-id 66051") + pushed
             with (
-                openvpn_peer(fixture, ctx, options, cipher, push, v1, remote) as (port, view, records),
+                openvpn_peer(fixture, ctx, options, cipher, push, v1, remote) as (port, view, records, _),
                 udp_socket(timeout=3) as sender,
             ):
                 proxy, = available_ports(1, udp=True)
@@ -188,7 +189,7 @@ def exercise_routes(binary, reference, fixture, running_service, socks_address):
                 "remote-dns-resolve": True, "dns": [f"{dns}://{remote}:15353"],
             }
             with (
-                openvpn_peer(fixture, ctx, options, "AES-128-GCM", push, False, remote) as (port, view, records),
+                openvpn_peer(fixture, ctx, options, "AES-128-GCM", push, False, remote) as (port, view, records, _),
                 udp_socket(timeout=3) as sender,
             ):
                 first, api, proxy, controller = available_ports(4, udp=True)
@@ -271,7 +272,7 @@ def exercise_edges(binary, fixture, running_service, socks_address):
             ca = wrong_ca if name == "untrusted" else authority[0].read_text()
             label = f"openvpn-edge-{name}-"
             with (
-                openvpn_peer(fixture, ctx, options, "AES-128-GCM", reply, False, remote, name) as (port, view, _),
+                openvpn_peer(fixture, ctx, options, "AES-128-GCM", reply, False, remote, name) as (port, view, _, _),
                 udp_socket(timeout=3) as sender,
             ):
                 proxy, = available_ports(1, udp=True)
@@ -311,7 +312,7 @@ def exercise_compressed(binary, fixture, running_service, socks_address):
         for mode, cipher in (("yes", "AES-128-GCM"), ("adaptive", "AES-256-CBC")):
             options = {"comp-lzo": mode, "cipher": cipher}
             with (
-                openvpn_peer(fixture, ctx, options, cipher, push, False, remote, "compressed") as (port, _, _),
+                openvpn_peer(fixture, ctx, options, cipher, push, False, remote, "compressed") as (port, _, _, _),
                 udp_socket(timeout=3) as sender,
             ):
                 proxy, = available_ports(1, udp=True)
@@ -333,10 +334,95 @@ def exercise_compressed(binary, fixture, running_service, socks_address):
     return results
 
 
+def exercise_rekey(binary, fixture, running_service, socks_address):
+    results = {}
+    with TemporaryDirectory() as temp, stream_origin() as ready:
+        directory = Path(temp)
+        authority = certificate_authority(directory)
+        cert, key = issue_certificate(directory, authority, "server", "extendedKeyUsage=serverAuth\n")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        remote = "192.0.2.2"
+        push = "PUSH_REPLY,ifconfig 192.0.2.1 255.255.255.0,peer-id 66051,auth-token token-1,auth-token-user dG9rZW4tdXNlcg=="
+        for name, options in (
+            ("udp", {}), ("tcp", {"proto": "tcp", "tls-crypt": STATIC.hex(), "cipher": "AES-256-CBC"}),
+            ("twice", {"proto": "tcp", "tls-auth": STATIC.hex()}),
+            ("loss", {"tls-crypt": STATIC.hex()}),
+            ("busy", {"cipher": "AES-192-GCM"}),
+            ("cutoff", {"tran-window": 1}),
+            ("timeout", {"tls-crypt": STATIC.hex()}),
+            ("zero", {"tran-window": 0, "tls-auth": STATIC.hex(), "key-direction": 1}),
+        ):
+            cipher = options.get("cipher", "AES-128-GCM")
+            with (
+                openvpn_peer(fixture, ctx, options, cipher, push, False, remote, "rekey-" + name) as (port, view, _, events),
+                udp_socket(timeout=3) as sender,
+            ):
+                proxy, = available_ports(1, udp=True)
+                config = {
+                    "mixed-port": proxy, "proxies": [node(authority[0].read_text(), port, **options)],
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,VPN"],
+                }
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_stream(proxy, ready)
+                    address = b"\0\0\0" + socks_address(remote, 8767)
+
+                    def echo(payload):
+                        sender.sendto(address + payload, (LOOPBACK, proxy))
+                        return sender.recvfrom(65535)[0] == address + b"echo" + payload
+
+                    case = f"openvpn-rekey-{name}-"
+                    results[case + "first"] = echo(b"before")
+                    # 首个回显到达后再换钥，避免零过渡窗口抢先淘汰尚在途中的首包。
+                    started = time.monotonic()
+                    events.start.set()
+                    if name == "cutoff":
+                        # 确认过渡期结束后，到达的报文仍在等待新密钥。
+                        assert events.pending.wait(4)
+                        time.sleep(1.15)
+                        sender.sendto(address + b"wait", (LOOPBACK, proxy))
+                        time.sleep(0.2)
+                        results[case + "waiting"] = view["epochs"] == [0]
+                        events.release.set()
+                        assert events.done[0].wait(4)
+                        results[case + "echo"] = sender.recvfrom(65535)[0] == address + b"echowait"
+                        results[case + "epochs"] = view["epochs"]
+                        continue
+                    if name == "timeout":
+                        # 对端只回送客户端已经使用的密钥。在切换期限前后取样。
+                        assert events.done[0].wait(5)
+                        for second in (2, 12, 22, 32, 42, 52, 58, 62):
+                            time.sleep(max(0, started + second - time.monotonic()))
+                            assert echo(f"sample-{second}".encode())
+                        results[case + "epochs"] = view["epochs"]
+                        continue
+                    if name == "busy":
+                        assert events.pending.wait(4)
+                        results[case + "during"] = echo(b"during exchange")
+                    results[case + "handshake"] = events.done[0].wait(5)
+                    if events.done[0].is_set():
+                        time.sleep(0.45)
+                        results[case + "switch"] = echo(b"transition")
+                        results[case + "last"] = echo(b"after")
+                    if name == "twice":
+                        events.start.set()
+                        assert events.done[1].wait(5)
+                        time.sleep(0.45)
+                        results[case + "next"] = echo(b"second reset")
+                        results[case + "final"] = echo(b"second promotion")
+                        results[case + "credentials"] = view["credentials"]
+                    if name == "loss":
+                        results[case + "dropped"] = view.get("dropped")
+                    for item in ("token", "soft", "epochs"):
+                        results[case+item] = view.get(item)
+    return results
+
+
 def exercise_openvpn(binary, reference, masque_ip_fixture, running_service, check_config, socks_address):
     results = exercise_openvpn_config(binary, check_config, running_service)
     results.update(exercise_wire(binary, masque_ip_fixture, running_service, socks_address))
     results.update(exercise_routes(binary, reference, masque_ip_fixture, running_service, socks_address))
     results.update(exercise_compressed(binary, masque_ip_fixture, running_service, socks_address))
+    results.update(exercise_rekey(binary, masque_ip_fixture, running_service, socks_address))
     results.update(exercise_edges(binary, masque_ip_fixture, running_service, socks_address))
     return results
