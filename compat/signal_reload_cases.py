@@ -9,6 +9,7 @@ import time
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from controller_unix_cases import request_unix
 from reload_cases import available_ports, is_closed
+from shadowsocks_cases import stream_origin, wait_for_stream
 
 
 def wait_for(observe, expected, *, process=None):
@@ -72,6 +73,10 @@ def exercise_signal_reload(binary, running_process):
         target.settimeout(TIMEOUT)
         old_socket, new_socket = directory / 'before.sock', directory / 'after.sock'
         results['before'] = wait_for(lambda: mode_on_socket(old_socket), 'rule')
+        # The controller can answer before the mixed listener forwards traffic.
+        # Keep this probe separate from the connection held across SIGHUP.
+        with stream_origin() as ready:
+            wait_for_stream(mixed, ready)
         # Mihomo starts listening before registering its signal handler.
         time.sleep(0.1)
         with socket.create_connection((LOOPBACK, mixed), timeout=TIMEOUT) as client:
@@ -132,6 +137,8 @@ def exercise_signal_reload(binary, running_process):
             stdin_config=source == 'stdin',
         ) as (directory, process), closing(HTTPConnection(LOOPBACK, controller, timeout=TIMEOUT)) as connection:
             wait_for(lambda: mode_at(controller), 'rule')
+            with stream_origin() as ready:
+                wait_for_stream(mixed, ready)
             time.sleep(0.1)
             connection.request('GET', '/version', headers={'Authorization': f'Bearer {SECRET}'})
             response = connection.getresponse()
