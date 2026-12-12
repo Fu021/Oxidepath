@@ -145,7 +145,7 @@ from openvpn_cases import exercise_openvpn
 from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
 from masque_dialer_cases import exercise_masque_dialer
-from sudoku_cases import exercise_sudoku
+from sudoku_cases import exercise_sudoku, exercise_sudoku_mux
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
 from trusttunnel_wire_cases import exercise_trusttunnel_wire
@@ -1192,6 +1192,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_ssh(binary, running_service, check_config, socks_address))
     results.update(exercise_ssh_dialer(binary, reference, running_service))
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_sudoku_mux(binary, reference, running_service, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
@@ -1375,6 +1376,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--sudoku-only", dest="subset", action="store_const", const="sudoku",
+                          help="Run only Sudoku inbound, outbound and multiplexing cases.")
     protocol.add_argument("--ssh-only", dest="subset", action="store_const", const="ssh",
                           help="Run only SSH outbound and dialer cases.")
     protocol.add_argument("--mieru-only", dest="subset", action="store_const", const="mieru",
@@ -1459,6 +1462,11 @@ def main():
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "sudoku":
+                    return (
+                        exercise_sudoku(binary, reference, running_service, check_config, socks_address)
+                        | exercise_sudoku_mux(binary, reference, running_service, socks_address)
+                    )
                 if args.subset == "ssh":
                     return (
                         exercise_ssh(binary, running_service, check_config, socks_address)

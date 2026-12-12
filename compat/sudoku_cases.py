@@ -4,10 +4,13 @@ import socket
 import socketserver
 from threading import Lock, Thread
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
+from shadowsocks_early_cases import Greeting
+from smux_cases import HalfCloseOrigin
 from udp_cases import round_trip, udp_socket
 
 
@@ -194,6 +197,7 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
         ):
             wait_for_controller(controller)
             wait_for_controller(server_controller)
+            wait_for_stream(server_ready, ready)
             wait_for_stream(proxy, ready)
             view = request(controller, "/proxies/default")["body"]
             results[prefix + "view"] = {
@@ -277,4 +281,108 @@ def exercise_sudoku(binary, reference, running_service, check_config, socks_addr
             except OSError:
                 listening[name] = False
         results["sudoku-inbound-listening"] = listening
+    return results
+
+
+@contextmanager
+def mux_stream(proxy, host, port):
+    endpoint = f"{host}:{port}"
+    with socket.create_connection((LOOPBACK, proxy), TIMEOUT) as client, client.makefile("rb") as reader:
+        client.sendall(f"CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\nopen".encode())
+        assert reader.readline().split()[1:2] == [b"200"]
+        while reader.readline() not in (b"\r\n", b""):
+            pass
+        assert reader.read(4) == b"open"
+        yield client, reader
+
+
+def exercise_sudoku_mux(binary, reference, running_service, socks_address):
+    results = {}
+    with (
+        stream_origin() as ready, stream_origin() as origin, stream_origin("::1") as ipv6,
+        stream_origin(handler=Greeting) as greeting,
+        stream_origin(handler=HalfCloseOrigin) as half, udp_socket(timeout=4) as echo,
+    ):
+        for side, client, server in (("out", binary, reference), ("in", reference, binary)):
+            for label, opts, listener_opts, hop in (
+                ("legacy", {"multiplex": "on"}, {}, None),
+                ("raw", {"http-mask": False, "multiplex": "on"}, {"disable-http-mask": True}, "socks5"),
+                ("nested", {"multiplex": "off", "httpmask": {"multiplex": "on", "path-root": "edge"}},
+                 {"path-root": "edge"}, "http"),
+                ("packed", {"http-mask-multiplex": "on", "enable-pure-downlink": False},
+                 {"enable-pure-downlink": False}, None),
+                ("auto", {"multiplex": "auto"}, {}, None),
+            ):
+                upstream, mixed, proxy, controller, first, api = available_ports(6)
+                prefix = f"sudoku-mux-{side}-{label}-"
+                with ExitStack() as stack:
+                    relay = stack.enter_context(tap(upstream))
+                    port = relay.server_address[1]
+                    server_config = {
+                        "mixed-port": mixed, "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                        "listeners": [listener("Ingress", upstream, **listener_opts)],
+                    }
+                    relay_node = node("Relay", port, **opts)
+                    config = {
+                        "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                        "proxies": [relay_node],
+                        "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                    }
+                    if hop:
+                        first_config = {
+                            "mixed-port": first, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+                            "rules": ["MATCH,DIRECT"],
+                        }
+                        stack.enter_context(running_service(reference, json.dumps(first_config), first))
+                        wait_for_controller(api)
+                        wait_for_stream(first, ready)
+                        config["proxies"].append({"name": "First", "type": hop, "server": LOOPBACK, "port": first})
+                        relay_node["dialer-proxy"] = "First"
+                    stack.enter_context(running_service(server, json.dumps(server_config), mixed))
+                    stack.enter_context(running_service(client, json.dumps(config), proxy))
+                    wait_for_controller(controller)
+                    wait_for_stream(mixed, ready)
+                    wait_for_stream(proxy, ready)
+                    a, ar = stack.enter_context(mux_stream(proxy, TARGET, origin))
+                    b, br = stack.enter_context(mux_stream(proxy, LOOPBACK, origin))
+                    results[prefix + "held"] = len(relay.connections)
+                    if hop:
+                        wait_snapshot(api, lambda state: any(
+                            item["metadata"]["destinationPort"] == str(port) for item in state["connections"] or []
+                        ))
+                        results[prefix + "dialer"] = request(controller, "/proxies/Relay")["body"].get("dialer-proxy")
+                    a.sendall(STREAM_PAYLOAD)
+                    b.sendall(b"second")
+                    results[prefix + "parallel"] = [br.read(6) == b"second", ar.read(len(STREAM_PAYLOAD)) == STREAM_PAYLOAD]
+                    results[prefix + "ipv6"] = stream_probe(proxy, "::1", ipv6, b"ipv6")
+                    results[prefix + "half"] = stream_probe(proxy, TARGET, half, b"shutdown", half_close=True)
+                    results[prefix + "tcp-count"] = len(relay.connections)
+                    if hop:
+                        def inner(state):
+                            return [
+                                entry for entry in state["connections"] or []
+                                if entry["metadata"]["type"] == "Inner"
+                                and entry["metadata"]["destinationPort"] == str(port)
+                            ]
+
+                        before, = inner(wait_snapshot(controller, inner))
+                    with udp_socket(timeout=4) as sender:
+                        addr = socks_address(*echo.getsockname())
+                        peer = round_trip(sender, proxy, echo, addr, addr)
+                        results[prefix + "uot"] = round_trip(sender, proxy, echo, addr, addr, b"") == peer
+                    results[prefix + "udp-count"] = len(relay.connections)
+                    a.sendall(b"still open")
+                    results[prefix + "survived"] = ar.read(10) == b"still open"
+                    results[prefix + "greeting"] = stream_probe(
+                        proxy, TARGET, greeting, b"after greeting", greeting=Greeting.greeting,
+                    )
+                    if hop:
+                        path = "/connections/" + before["id"]
+                        results[prefix + "close"] = request(controller, path, "DELETE")["status"]
+                        wait_snapshot(controller, lambda state: all(entry["id"] != before["id"] for entry in inner(state)))
+                        wait_snapshot(api, lambda state: len(relay.connections) >= 3 and any(
+                            item["metadata"]["destinationPort"] == str(port) for item in state["connections"] or []
+                        ))
+                        results[prefix + "maintained"] = len(relay.connections)
+                        results[prefix + "reopened"] = stream_probe(proxy, TARGET, origin, b"new stream")
     return results

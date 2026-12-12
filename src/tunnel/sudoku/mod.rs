@@ -4,6 +4,7 @@
 mod codec;
 mod go_rand;
 pub(crate) mod http_mask;
+pub(crate) mod mux;
 pub(crate) mod table;
 
 use std::{
@@ -41,6 +42,7 @@ const KIP_MAGIC: &[u8; 3] = b"kip";
 pub(crate) const KIP_CLIENT_HELLO: u8 = 0x01;
 pub(crate) const KIP_SERVER_HELLO: u8 = 0x02;
 pub(crate) const KIP_OPEN_TCP: u8 = 0x10;
+pub(crate) const KIP_START_MUX: u8 = 0x11;
 pub(crate) const KIP_START_UOT: u8 = 0x12;
 pub(crate) const KIP_KEEP_ALIVE: u8 = 0x14;
 const KIP_FEATURES: u32 = 1 | 1 << 1 | 1 << 2 | 1 << 4;

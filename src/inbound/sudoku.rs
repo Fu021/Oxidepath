@@ -14,7 +14,8 @@ use crate::{
         inner,
         statistics::Manager,
         sudoku::{
-            self, Aead, KIP_OPEN_TCP, KIP_START_UOT, Settings, http_mask, server_seed, table,
+            self, Aead, KIP_OPEN_TCP, KIP_START_MUX, KIP_START_UOT, Settings, http_mask,
+            server_seed, table,
         },
     },
 };
@@ -189,6 +190,27 @@ impl Server {
                 let (target, _) = sudoku::decode_address(&payload)
                     .ok_or_else(|| invalid("decode target address failed"))?;
                 uot::dispatch(session, target, peer, snapshot, manager, (INBOUND_TYPE, "")).await
+            }
+            KIP_START_MUX => {
+                let (accept, mut incoming) = mpsc::channel(256);
+                let _session = sudoku::mux::Session::new(session, Some(accept));
+                while let Some((target, channel)) = incoming.recv().await {
+                    let peer = peer.clone();
+                    let snapshot = Arc::clone(snapshot);
+                    let manager = Arc::clone(manager);
+                    tokio::spawn(async move {
+                        let _ = uot::dispatch(
+                            channel,
+                            target,
+                            &peer,
+                            &snapshot,
+                            &manager,
+                            (INBOUND_TYPE, ""),
+                        )
+                        .await;
+                    });
+                }
+                Ok(())
             }
             KIP_START_UOT => datagrams(session, peer, snapshot, manager).await,
             _ => Err(invalid(format!("unknown kip message: {kind}"))),

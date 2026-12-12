@@ -1,7 +1,16 @@
-use std::{io, net::IpAddr, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::IpAddr,
+    net::SocketAddr,
+    sync::{Arc, Once},
+    time::Duration,
+};
 
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{Mutex, MutexGuard},
+};
 
 use crate::{
     config::Config,
@@ -10,7 +19,8 @@ use crate::{
         BoxedProxyStream, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         statistics::make_id,
         sudoku::{
-            self, Aead, Client, KIP_OPEN_TCP, KIP_START_UOT, Settings, Stream, http_mask, table,
+            self, Aead, Client, KIP_OPEN_TCP, KIP_START_MUX, KIP_START_UOT, Settings, Stream,
+            http_mask, table,
         },
     },
 };
@@ -69,6 +79,11 @@ fn multiplex_mode(mode: &str) -> io::Result<&'static str> {
     }
 }
 
+struct Pool {
+    session: Mutex<Option<(sudoku::mux::Session, IpAddr)>>,
+    maintain: Once,
+}
+
 pub(crate) struct Sudoku {
     pub name: String,
     pub id: String,
@@ -79,7 +94,7 @@ pub(crate) struct Sudoku {
     client: Client,
     /// The legacy HTTP mask's Host and path root, when the mask is enabled.
     mask: Option<(String, String)>,
-    /// Set when the configuration needs an HTTP tunnel mode or session mux.
+    pool: Option<Pool>,
     unsupported: Option<&'static str>,
 }
 
@@ -157,8 +172,6 @@ impl Sudoku {
         };
         let unsupported = if mask_enabled && tunnel {
             Some("Sudoku HTTP tunnel modes are not supported")
-        } else if multiplex == "on" {
-            Some("Sudoku session multiplexing is not supported")
         } else {
             None
         };
@@ -180,6 +193,10 @@ impl Sudoku {
                 },
             },
             mask: (mask_enabled && !tunnel).then_some((address, path_root)),
+            pool: (multiplex == "on").then(|| Pool {
+                session: Mutex::new(None),
+                maintain: Once::new(),
+            }),
             unsupported,
         })
     }
@@ -213,15 +230,89 @@ impl Sudoku {
         Ok((self.client.handshake(socket).await?, remote))
     }
 
-    pub async fn connect(
+    async fn mux_session<'a>(
         &self,
+        pool: &'a Pool,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<MutexGuard<'a, Option<(sudoku::mux::Session, IpAddr)>>> {
+        check_dialer_cycle(&self.id)?;
+        let mut session = pool.session.lock().await;
+        if session
+            .as_ref()
+            .is_none_or(|(mux, _)| mux.done().is_cancelled())
+        {
+            let (mut stream, remote) = self.open(config, resolver).await?;
+            stream.write_message(KIP_START_MUX, &[]).await?;
+            *session = Some((sudoku::mux::Session::new(stream, None), remote));
+        }
+        Ok(session)
+    }
+
+    /// Start only after the first successful OPEN. Waiting for a disconnect
+    /// must not keep a retired configuration or its session alive.
+    fn maintain(
+        self: &Arc<Self>,
+        pool: &Pool,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) {
+        pool.maintain.call_once(|| {
+            let owner = Arc::downgrade(self);
+            let config = Arc::downgrade(config);
+            let resolver = resolver.map(Arc::downgrade);
+            tokio::spawn(async move {
+                const MIN: Duration = Duration::from_millis(250);
+                let mut delay = MIN;
+                loop {
+                    let done = {
+                        let (Some(node), Some(config)) = (owner.upgrade(), config.upgrade()) else {
+                            return;
+                        };
+                        let resolver = resolver.as_ref().and_then(std::sync::Weak::upgrade);
+                        let pool = node.pool.as_ref().expect("mux pool");
+                        node.mux_session(pool, &config, resolver.as_ref())
+                            .await
+                            .ok()
+                            .map(|session| session.as_ref().expect("active mux session").0.done())
+                    };
+                    if let Some(done) = done {
+                        done.cancelled().await;
+                        delay = MIN;
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    }
+                }
+            });
+        });
+    }
+
+    pub async fn connect(
+        self: &Arc<Self>,
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        let (mut stream, remote) = self.open(config, resolver).await?;
         let mut address = Vec::new();
         sudoku::encode_address(target, &mut address)?;
+        if let Some(pool) = &self.pool {
+            for attempt in 0..2 {
+                let mut session = self.mux_session(pool, config, resolver).await?;
+                let (mux, remote) = session.as_mut().expect("active mux session");
+                match mux.open(&address).await {
+                    Ok(channel) => {
+                        self.maintain(pool, config, resolver);
+                        return Ok((Box::new(channel), *remote));
+                    }
+                    Err(_) if attempt == 0 && mux.done().is_cancelled() => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let (mut stream, remote) = self.open(config, resolver).await?;
         stream.write_message(KIP_OPEN_TCP, &address).await?;
         Ok((Box::new(stream), remote))
     }

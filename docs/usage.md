@@ -1073,7 +1073,7 @@ rules:
   - MATCH,REJECT
 ```
 
-`key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。客户端可在同一连接上发起 TCP 或 UoT。`handshake-timeout` 默认 5 秒。
+`key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。监听器能自动接受普通 TCP、复用 TCP 和 UoT 会话，每条 TCP 流按各自的目标匹配规则。`handshake-timeout` 默认 5 秒。
 
 ## 配置 Sudoku 出站
 
@@ -1084,6 +1084,7 @@ proxies:
     server: proxy.example
     port: 8443
     key: your-shared-key
+    # multiplex: "on"
     # table-type: prefer_ascii
     # aead-method: aes-128-gcm
 rules:
@@ -1091,7 +1092,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。`padding-min` 和 `padding-max` 设置填充比例（0–100，默认 10–30）。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。UDP 经同一连接以 UoT 转发。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto` 或 `ws`）和 `multiplex: on` 暂不支持，配置可通过但连接会失败。
+Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。`padding-min` 和 `padding-max` 设置填充比例（0–100，默认 10–30）。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。
+
+设置 `multiplex: "on"` 后，同一节点的多条 TCP 流共用一条 Sudoku 连接。首次成功打开数据流后，客户端会在共享连接断开时尝试重建。UDP 关联仍单独建立 UoT 连接。使用传统 HTTP 伪装或关闭伪装时，`multiplex: "auto"` 与默认的 `"off"` 都为每条 TCP 流单独拨号。可通过 `dialer-proxy` 指定 HTTP 或 SOCKS5 前置代理。
+
+HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto` 或 `ws`）暂不支持，配置可通过但连接会失败。
 
 ## 配置 Mieru 入站
 

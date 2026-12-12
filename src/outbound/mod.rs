@@ -224,7 +224,7 @@ pub(crate) enum Entry {
     OpenVpn(Box<OpenVpn>),
     ShadowQuic(Box<ShadowQuic>),
     Mieru(Box<Mieru>),
-    Sudoku(Box<Sudoku>),
+    Sudoku(Arc<Sudoku>),
     TrustTunnel(TrustTunnel),
     Vless(Vless),
     Vmess(Box<Vmess>),
@@ -513,7 +513,7 @@ impl Entry {
             RawAdapter::Snell(options) => Self::Snell(Snell::new(options, directory)?),
             RawAdapter::Ssh(options) => Self::Ssh(Ssh::new(options, directory)?),
             RawAdapter::Mieru(options) => Self::Mieru(Box::new(Mieru::new(options)?)),
-            RawAdapter::Sudoku(options) => Self::Sudoku(Box::new(Sudoku::new(options)?)),
+            RawAdapter::Sudoku(options) => Self::Sudoku(Arc::new(Sudoku::new(options)?)),
             RawAdapter::TrustTunnel(options) => {
                 Self::TrustTunnel(TrustTunnel::new(options, directory)?)
             }
