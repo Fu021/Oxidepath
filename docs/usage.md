@@ -1075,7 +1075,7 @@ rules:
 
 `key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。监听器能自动接受普通 TCP、复用 TCP 和 UoT 会话，每条 TCP 流按各自的目标匹配规则。`handshake-timeout` 默认 5 秒。
 
-入站可设置 `http-mask-mode: ws` 在同一监听端口接受 WebSocket 隧道，`auto` 也能接收这种升级请求。若设置 `path-root: edge`，升级路径是 `/edge/ws`。配置 `fallback` 后，拒绝的升级请求会连同预读到的后续数据一起转发。使用 WSS 时，需要在监听器前终止 TLS。
+入站 `http-mask-mode` 可选 `ws`、`stream` 或 `poll`。设为 `auto` 时，同一监听端口接受这三种隧道。若设置 `path-root: edge`，WebSocket 升级路径是 `/edge/ws`，HTTP 会话、上传和下行路径分别为 `/edge/session`、`/edge/api/v1/upload` 和 `/edge/stream`。反向代理需要把同一会话的所有请求送到同一个监听器，并允许分块响应。配置 `fallback` 后，被拒绝的握手或未知令牌请求会连同预读到的后续数据一起转发。使用 WSS 或 HTTPS 时，需要在监听器前终止 TLS。
 
 ## 配置 Sudoku 出站
 
@@ -1108,7 +1108,19 @@ path-root: edge
 multiplex: "on"
 ```
 
-WebSocket 升级请求与响应携带握手数据。TCP 多路复用和独立的 UoT 关联均可经 WebSocket 传输。出站 `http-mask-mode` 为 `stream`、`poll` 或 `auto` 时，配置可通过但尚不能建立 HTTP 隧道。
+WebSocket 升级请求与响应携带握手数据。TCP 多路复用和独立的 UoT 关联均可经 WebSocket 传输。
+
+使用分离上下行的 HTTP 隧道时，`stream` 发送二进制数据，`poll` 按行发送 Base64 数据。出站 `auto` 先用 `stream` 建立会话，失败后尝试 `poll`。两端应配置相同的 `path-root`。下面的嵌套选项可替代上面的 WebSocket 配置。
+
+```yaml
+httpmask:
+  mode: auto
+  host: edge.example
+  tls: true
+  path-root: edge
+```
+
+`httpmask.mode` 决定传输方式。`multiplex` 决定 TCP 流如何共享连接。使用 `multiplex: "auto"` 时，HTTP 会话建立后再交换 Sudoku 握手消息。
 
 ## 配置 Mieru 入站
 

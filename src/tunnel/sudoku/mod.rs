@@ -5,6 +5,7 @@ mod codec;
 mod go_rand;
 pub(crate) mod http_mask;
 pub(crate) mod mux;
+pub(crate) mod split;
 pub(crate) mod table;
 pub(crate) mod websocket;
 

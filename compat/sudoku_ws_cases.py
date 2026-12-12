@@ -5,19 +5,14 @@ import hashlib
 import hmac
 import http.client
 import json
-from pathlib import Path
 import socket
-import ssl
-import tempfile
-from threading import Thread
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from controller_cases import LOOPBACK
 from reload_cases import available_ports
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
-from sudoku_cases import KEY, PUBLIC_KEY, SPLIT_KEY, TARGET, Tap, fallback_echo, listener, node, tap
-from tls_fixtures import certificate_authority, issue_certificate
+from sudoku_cases import KEY, PUBLIC_KEY, SPLIT_KEY, TARGET, fallback_echo, listener, node, tap, tls_tap
 from udp_cases import round_trip, udp_socket
 
 
@@ -154,51 +149,29 @@ def exercise_sudoku_ws_upgrade(binary, running_service):
 
 def exercise_sudoku_wss(binary, reference, running_service):
     results = {}
-    with tempfile.TemporaryDirectory() as temporary, stream_origin() as ready, stream_origin() as origin:
-        directory = Path(temporary)
-        ca = certificate_authority(directory)
-        cert, key = issue_certificate(
-            directory, ca, "sudoku-ws", "subjectAltName=DNS:edge.test\nextendedKeyUsage=serverAuth\n",
-        )
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        names = []
-        context.set_servername_callback(lambda _, name, __: names.append(name))
-
-        class TlsTap(Tap):
-            def get_request(self):
-                raw, peer = super().get_request()
-                raw.settimeout(4)
-                return context.wrap_socket(raw, server_side=True), peer
-
+    with stream_origin() as ready, stream_origin() as origin:
         listen, mixed, proxy = available_ports(3)
         server = {
             "mixed-port": mixed, "rules": ["MATCH,DIRECT"],
             "listeners": [listener("Ingress", listen, **{"http-mask-mode": "ws"})],
         }
-        with running_service(reference, json.dumps(server), mixed), TlsTap(listen) as relay:
+        with running_service(reference, json.dumps(server), mixed), tls_tap(listen) as (relay, names, environment):
             wait_for_stream(mixed, ready)
-            worker = Thread(target=relay.serve_forever, args=(0.02,), daemon=True)
-            worker.start()
             port = relay.server_address[1]
-            try:
-                for label, options in (
-                    ("flat", {"http-mask-mode": "ws", "http-mask-host": "edge.test", "http-mask-tls": True}),
-                    ("nested", {"httpmask": {"mode": "ws", "host": f"edge.test:{port}", "tls": True}}),
-                ):
-                    config = {
-                        "mixed-port": proxy, "proxies": [node("Relay", port, **options)],
-                        "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
-                    }
-                    with running_service(binary, json.dumps(config), proxy, environment={"SSL_CERT_FILE": str(ca[0])}):
-                        wait_for_stream(proxy, ready)
-                        prefix = "sudoku-wss-" + label + "-"
-                        results[prefix + "relay"] = stream_probe(proxy, LOOPBACK, origin, b"secure")
-                        results[prefix + "sni"] = names[-1]
-                        results[prefix + "wire"] = upgrade_trace(relay.connections[-1], port)
-            finally:
-                relay.shutdown()
-                worker.join()
+            for label, options in (
+                ("flat", {"http-mask-mode": "ws", "http-mask-host": "edge.test", "http-mask-tls": True}),
+                ("nested", {"httpmask": {"mode": "ws", "host": f"edge.test:{port}", "tls": True}}),
+            ):
+                config = {
+                    "mixed-port": proxy, "proxies": [node("Relay", port, **options)],
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
+                with running_service(binary, json.dumps(config), proxy, environment=environment):
+                    wait_for_stream(proxy, ready)
+                    prefix = "sudoku-wss-" + label + "-"
+                    results[prefix + "relay"] = stream_probe(proxy, LOOPBACK, origin, b"secure")
+                    results[prefix + "sni"] = names[-1]
+                    results[prefix + "wire"] = upgrade_trace(relay.connections[-1], port)
     return results
 
 

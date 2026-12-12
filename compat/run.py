@@ -146,6 +146,7 @@ from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
 from masque_dialer_cases import exercise_masque_dialer
 from sudoku_cases import exercise_sudoku, exercise_sudoku_mux
+from sudoku_split_cases import exercise_sudoku_http
 from sudoku_ws_cases import exercise_sudoku_websocket
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
@@ -1195,6 +1196,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_sudoku_mux(binary, reference, running_service, socks_address))
     results.update(exercise_sudoku_websocket(binary, reference, running_service, socks_address))
+    results.update(exercise_sudoku_http(binary, reference, running_service, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru_dialer(binary, reference, running_service, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
@@ -1469,6 +1471,7 @@ def main():
                         exercise_sudoku(binary, reference, running_service, check_config, socks_address)
                         | exercise_sudoku_mux(binary, reference, running_service, socks_address)
                         | exercise_sudoku_websocket(binary, reference, running_service, socks_address)
+                        | exercise_sudoku_http(binary, reference, running_service, socks_address)
                     )
                 if args.subset == "ssh":
                     return (

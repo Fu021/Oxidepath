@@ -90,12 +90,13 @@ enum Mask {
         host: String,
         root: String,
     },
-    WebSocket {
+    Tunnel {
+        mode: String,
+        early: bool,
         host: String,
         root: String,
         tls: bool,
     },
-    Unsupported,
 }
 
 pub(crate) struct Sudoku {
@@ -192,14 +193,14 @@ impl Sudoku {
                 host: address,
                 root: path_root,
             }
-        } else if mode.trim().eq_ignore_ascii_case("ws") {
-            Mask::WebSocket {
+        } else {
+            Mask::Tunnel {
+                mode: mode.trim().to_ascii_lowercase(),
+                early: multiplex != "auto",
                 host,
                 root: path_root,
                 tls,
             }
-        } else {
-            Mask::Unsupported
         };
         Ok(Self {
             name: options.name,
@@ -226,37 +227,16 @@ impl Sudoku {
         })
     }
 
-    async fn open(
+    async fn dial(
         &self,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(Stream<BoxedProxyStream>, IpAddr)> {
-        check_dialer_cycle(&self.id)?;
-        let mut endpoint = self.server.clone();
-        let mut name = self.server.host.as_str();
-        if let Mask::WebSocket { host, .. } = &self.mask {
-            if !host.is_empty() {
-                let authority = host
-                    .parse::<axum::http::uri::Authority>()
-                    .map_err(io::Error::other)?;
-                if let Some(port) = authority.port_u16() {
-                    endpoint.port = port;
-                }
-                name = if let Some(port) = authority.port() {
-                    &host[..host.len() - port.as_str().len() - 1]
-                } else {
-                    host
-                };
-            }
-        } else if matches!(self.mask, Mask::Unsupported) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Sudoku HTTP stream and polling tunnels are not supported",
-            ));
-        }
+        endpoint: &Target,
+        tls_name: Option<&str>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let (mut socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
             let (socket, remote) = dial_endpoint_with(
-                &endpoint,
+                endpoint,
                 config,
                 resolver.map(Arc::as_ref),
                 Some(&self.dialing),
@@ -264,37 +244,92 @@ impl Sudoku {
             .await?;
             (Box::new(socket), remote)
         } else {
-            dial_via_proxy(&self.id, &self.dialer_proxy, &endpoint, config, resolver).await?
+            dial_via_proxy(&self.id, &self.dialer_proxy, endpoint, config, resolver).await?
         };
-        match &self.mask {
-            Mask::Legacy { host, root } => {
-                socket
-                    .write_all(&http_mask::request_header(host, root))
-                    .await?
+        if let Some(name) = tls_name {
+            socket = Box::new(super::tls::connect_origin(socket, name).await?);
+        }
+        Ok((socket, remote))
+    }
+
+    async fn open(
+        self: &Arc<Self>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(Stream<BoxedProxyStream>, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
+        if let Mask::Tunnel {
+            host,
+            root,
+            tls,
+            mode,
+            early,
+        } = &self.mask
+        {
+            let mut endpoint = self.server.clone();
+            let override_host = (!host.is_empty())
+                .then(|| host.parse::<axum::http::uri::Authority>())
+                .transpose()
+                .map_err(io::Error::other)?;
+            if let Some(port) = override_host
+                .as_ref()
+                .and_then(|authority| authority.port_u16())
+            {
+                endpoint.port = port;
             }
-            Mask::WebSocket { root, tls, .. } => {
-                let name = name.trim_matches(['[', ']']);
-                if *tls {
-                    socket = Box::new(super::tls::connect_origin(socket, name).await?);
-                }
-                let mut host = if name.contains(':') {
-                    format!("[{name}]")
-                } else {
-                    name.to_owned()
-                };
-                if endpoint.port != if *tls { 443 } else { 80 } {
-                    host.push_str(&format!(":{}", endpoint.port));
-                }
+            let name = override_host
+                .as_ref()
+                .map(|authority| authority.host())
+                .unwrap_or(&self.server.host)
+                .trim_matches(['[', ']']);
+            let mut host = if name.contains(':') {
+                format!("[{name}]")
+            } else {
+                name.to_owned()
+            };
+            if endpoint.port != if *tls { 443 } else { 80 } {
+                host.push_str(&format!(":{}", endpoint.port));
+            }
+            let tls_name = tls.then(|| name.to_owned());
+            if mode == "ws" {
+                let (socket, remote) = self
+                    .dial(config, resolver, &endpoint, tls_name.as_deref())
+                    .await?;
                 let stream = sudoku::websocket::connect(&self.client, socket, &host, root).await?;
                 return Ok((stream, remote));
             }
-            Mask::None | Mask::Unsupported => (),
+            // Each new HTTP connection must follow the original node's dialer
+            // chain. A pooled session must never own the configuration itself.
+            let owner = Arc::downgrade(self);
+            let config = Arc::downgrade(config);
+            let resolver = resolver.map(Arc::downgrade);
+            let dial = Arc::new(move || -> futures_util::future::BoxFuture<'static, _> {
+                let owner = owner.upgrade();
+                let config = config.upgrade();
+                let resolver = resolver.as_ref().and_then(std::sync::Weak::upgrade);
+                let endpoint = endpoint.clone();
+                let tls_name = tls_name.clone();
+                Box::pin(async move {
+                    let (Some(node), Some(config)) = (owner, config) else {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    };
+                    node.dial(&config, resolver.as_ref(), &endpoint, tls_name.as_deref())
+                        .await
+                })
+            });
+            return sudoku::split::connect(&self.client, dial, host, root, mode, *early).await;
+        }
+        let (mut socket, remote) = self.dial(config, resolver, &self.server, None).await?;
+        if let Mask::Legacy { host, root } = &self.mask {
+            socket
+                .write_all(&http_mask::request_header(host, root))
+                .await?;
         }
         Ok((self.client.handshake(socket).await?, remote))
     }
 
     async fn mux_session<'a>(
-        &self,
+        self: &Arc<Self>,
         pool: &'a Pool,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
@@ -381,7 +416,7 @@ impl Sudoku {
     }
 
     pub async fn associate(
-        &self,
+        self: &Arc<Self>,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {

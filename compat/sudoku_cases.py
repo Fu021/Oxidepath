@@ -2,6 +2,9 @@ from contextlib import ExitStack, contextmanager
 import json
 import socket
 import socketserver
+import ssl
+import tempfile
+from pathlib import Path
 from threading import Lock, Thread
 
 from connection_cases import wait_snapshot
@@ -11,6 +14,7 @@ from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from shadowsocks_early_cases import Greeting
 from smux_cases import HalfCloseOrigin
+from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
 
 
@@ -101,6 +105,35 @@ def tap(upstream):
         finally:
             server.shutdown()
             worker.join()
+
+
+@contextmanager
+def tls_tap(listen):
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        ca = certificate_authority(directory)
+        cert, key = issue_certificate(
+            directory, ca, "sudoku", "subjectAltName=DNS:edge.test\nextendedKeyUsage=serverAuth\n",
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        names = []
+        context.set_servername_callback(lambda _, name, __: names.append(name))
+
+        class TlsTap(Tap):
+            def get_request(self):
+                raw, peer = super().get_request()
+                raw.settimeout(4)
+                return context.wrap_socket(raw, server_side=True), peer
+
+        with TlsTap(listen) as relay:
+            worker = Thread(target=relay.serve_forever, args=(0.02,), daemon=True)
+            worker.start()
+            try:
+                yield relay, names, {"SSL_CERT_FILE": str(ca[0])}
+            finally:
+                relay.shutdown()
+                worker.join()
 
 
 def printable(data):

@@ -61,7 +61,7 @@ pub(crate) struct Server {
     timeout: Duration,
     /// Skips a leading HTTP/1.x request header written by legacy clients.
     mask: bool,
-    websocket_root: Option<String>,
+    tunnels: Option<sudoku::split::Tunnels>,
     fallback: String,
     /// mihomo validates the remaining options per connection and drops every one.
     rejected: Option<String>,
@@ -130,8 +130,15 @@ impl Server {
         Ok(Self {
             inner: sudoku::Server::new(seed, tables, settings),
             timeout: Duration::from_secs(if timeout <= 0 { 5 } else { timeout as u64 }),
-            websocket_root: (!options.disable_http_mask && matches!(mode.as_str(), "ws" | "auto"))
-                .then_some(options.path_root),
+            tunnels: (!options.disable_http_mask
+                && matches!(mode.as_str(), "ws" | "stream" | "poll" | "auto"))
+            .then(|| {
+                sudoku::split::Tunnels::new(
+                    mode.clone(),
+                    &options.path_root,
+                    !options.fallback.trim().is_empty(),
+                )
+            }),
             mask: !options.disable_http_mask && matches!(mode.as_str(), "" | "legacy"),
             fallback: options.fallback.trim().to_owned(),
             rejected,
@@ -151,7 +158,7 @@ impl Server {
         let deadline = Instant::now() + self.timeout;
         let mut prefix = Vec::new();
         let mut buffered = Vec::new();
-        if self.mask || self.websocket_root.is_some() {
+        if self.mask || self.tunnels.is_some() {
             // bufio's Peek(4): wait for four bytes, but tolerate errors here.
             let mut chunk = [0; 4096];
             while buffered.len() < 4 {
@@ -166,16 +173,12 @@ impl Server {
                     .unwrap_or_else(|_| Err((Vec::new(), io::ErrorKind::TimedOut.into())));
                 match consumed {
                     Ok((mut header, rest)) => {
-                        if let Some(root) = &self.websocket_root {
-                            let upgrade = match sudoku::websocket::prepare(
-                                &self.inner,
-                                &header,
-                                root,
-                                deadline,
-                            )
-                            .await
+                        if let Some(tunnels) = &self.tunnels {
+                            let prepared = match tunnels
+                                .prepare(&self.inner, &header, deadline)
+                                .await
                             {
-                                Ok(upgrade) => upgrade,
+                                Ok(prepared) => prepared,
                                 Err(rejection) => {
                                     if !self.fallback.is_empty() {
                                         header.extend_from_slice(&rest);
@@ -184,13 +187,15 @@ impl Server {
                                     return stream.write_all(rejection.response().as_bytes()).await;
                                 }
                             };
-                            stream.write_all(&upgrade.response).await?;
                             let deadline =
                                 Instant::now() + self.timeout.max(Duration::from_secs(15));
-                            let session = upgrade
-                                .accept(&self.inner, Box::new(stream), rest, deadline)
-                                .await?;
-                            return Self::dispatch(session, peer, snapshot, manager).await;
+                            if let Some(session) = tunnels
+                                .accept(&self.inner, prepared, stream, rest, deadline)
+                                .await?
+                            {
+                                return Self::dispatch(session, peer, snapshot, manager).await;
+                            }
+                            return Ok(());
                         }
                         prefix = header;
                         buffered = rest;

@@ -17,24 +17,12 @@ use tokio_tungstenite::tungstenite::{
     protocol::Role,
 };
 
-use super::{Client, Server, Stream, http_mask, invalid_data, unix_now};
+use super::{
+    Client, Server, Stream,
+    http_mask::{self, Early, Rejection, contains, header},
+    invalid_data, unix_now,
+};
 use crate::tunnel::{BoxedProxyStream, http::read_header, websocket::Websocket};
-
-type Early = Stream<Cursor<Vec<u8>>>;
-
-impl Early {
-    fn attach(self, socket: BoxedProxyStream) -> Stream<BoxedProxyStream> {
-        Stream::new(
-            socket,
-            self.encoder,
-            self.decoder,
-            self.sealer.keys.aead,
-            self.sealer.keys.base,
-            self.opener.keys.base,
-            None,
-        )
-    }
-}
 
 fn token(seed: &str, when: u64) -> [u8; 24] {
     let key = digest(
@@ -68,21 +56,6 @@ fn authenticated(seed: &str, value: &str) -> bool {
     }
     let when = u64::from_be_bytes(data[..8].try_into().expect("timestamp"));
     unix_now().abs_diff(when) <= 60 && bool::from(token(seed, when).ct_eq(&data))
-}
-
-fn header<'a>(fields: &[httparse::Header<'a>], name: &str) -> &'a str {
-    fields
-        .iter()
-        .find(|f| f.name.eq_ignore_ascii_case(name))
-        .and_then(|f| std::str::from_utf8(f.value).ok())
-        .unwrap_or_default()
-        .trim()
-}
-
-fn contains(value: &str, token: &str) -> bool {
-    value
-        .split(',')
-        .any(|item| item.trim().eq_ignore_ascii_case(token))
 }
 
 pub(crate) async fn connect(
@@ -154,37 +127,13 @@ impl Upgrade {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Rejection {
-    BadRequest,
-    NotFound,
-}
-
-impl Rejection {
-    pub fn response(self) -> String {
-        let (status, body) = match self {
-            Self::BadRequest => ("400 Bad Request", "bad request"),
-            Self::NotFound => ("404 Not Found", "not found"),
-        };
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    }
-}
-
 pub(crate) async fn prepare(
     server: &Server,
-    raw: &[u8],
+    request: httparse::Request<'_, '_>,
     root: &str,
     deadline: Instant,
 ) -> Result<Upgrade, Rejection> {
     use Rejection::{BadRequest, NotFound};
-    let mut fields = [httparse::EMPTY_HEADER; 128];
-    let mut request = httparse::Request::new(&mut fields);
-    if request.parse(raw).map_err(|_| BadRequest)?.is_partial() {
-        return Err(BadRequest);
-    }
     let uri = request
         .path
         .ok_or(BadRequest)?

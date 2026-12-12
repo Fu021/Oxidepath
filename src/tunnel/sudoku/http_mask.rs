@@ -1,13 +1,15 @@
 //! The legacy HTTP mask: a plausible HTTP/1.1 request header written before the
 //! obfuscated stream and skipped by the server.
 
-use std::io;
+use super::Stream;
+use crate::tunnel::BoxedProxyStream;
+use std::io::{self, Cursor};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::{Rng, seq::IndexedRandom};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-const USER_AGENTS: &[&str] = &[
+pub(super) const USER_AGENTS: &[&str] = &[
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
@@ -17,13 +19,13 @@ const USER_AGENTS: &[&str] = &[
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
     "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Mobile Safari/537.36",
 ];
-const ACCEPTS: &[&str] = &[
+pub(super) const ACCEPTS: &[&str] = &[
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "application/json, text/plain, */*",
     "application/octet-stream",
     "*/*",
 ];
-const LANGUAGES: &[&str] = &[
+pub(super) const LANGUAGES: &[&str] = &[
     "en-US,en;q=0.9",
     "en-GB,en;q=0.9",
     "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -31,7 +33,7 @@ const LANGUAGES: &[&str] = &[
     "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
 ];
 const ENCODINGS: &[&str] = &["gzip, deflate, br", "gzip, deflate", "br, gzip, deflate"];
-const PATHS: &[&str] = &[
+pub(super) const PATHS: &[&str] = &[
     "/api/v1/upload",
     "/data/sync",
     "/uploads/raw",
@@ -211,6 +213,56 @@ pub(crate) async fn consume<Io: AsyncRead + Unpin>(
 
 fn invalid(error: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+pub(super) type Early = Stream<Cursor<Vec<u8>>>;
+
+impl Early {
+    pub(super) fn attach(self, socket: BoxedProxyStream) -> Stream<BoxedProxyStream> {
+        Stream::new(
+            socket,
+            self.encoder,
+            self.decoder,
+            self.sealer.keys.aead,
+            self.sealer.keys.base,
+            self.opener.keys.base,
+            None,
+        )
+    }
+}
+
+pub(super) fn header<'a>(fields: &[httparse::Header<'a>], name: &str) -> &'a str {
+    fields
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(name))
+        .and_then(|f| std::str::from_utf8(f.value).ok())
+        .unwrap_or_default()
+        .trim()
+}
+
+pub(super) fn contains(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case(token))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Rejection {
+    BadRequest,
+    NotFound,
+}
+
+impl Rejection {
+    pub fn response(self) -> String {
+        let (status, body) = match self {
+            Self::BadRequest => ("400 Bad Request", "bad request"),
+            Self::NotFound => ("404 Not Found", "not found"),
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
 }
 
 #[cfg(test)]
