@@ -596,7 +596,7 @@ rules:
 
 v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。各版本（含 v6）均可将 `obfs-opts.mode` 设为 `shadow-tls`，通过 `obfs-opts.version`（1–3，默认 2）、`obfs-opts.host`、`obfs-opts.password` 以及节点级 `client-fingerprint` 配置 ShadowTLS。
 
-## 为 Shadowsocks 和 Snell 启用 TCP JLS
+## 配置 TCP JLS 认证与回退
 
 以下回环示例将 Shadowsocks 的 TCP 连接包在 JLS 中。请分别替换内层 Shadowsocks 密码与外层 JLS 凭据，并在回退地址提供独立服务。
 
@@ -630,6 +630,20 @@ proxies:
 Snell 监听器使用相同的 `jls-config`。Snell 节点在 `obfs-opts` 中设置 `mode: jls`，并填写与上例 `plugin-opts` 相同的字段。两端可用 `alpn` 列表约定协议，默认提供 `h2` 和 `http/1.1`。Shadowsocks 原生 UDP 单独传输，UDP over TCP 和 Snell 的 UDP 会话随 TCP 使用 JLS。
 
 监听器要求 `dest` 为主机和端口，且至少提供一组非空用户名与密码。省略 `sni` 时取 `dest` 的主机名。服务端发出握手响应前认证失败时，已读取的数据和后续流量一起转发到 `dest`。省略 `proxy` 时按内部连接选路。回退的 `rate-limit` 单位为 bit/s，收发分别计速，默认值 0 表示不限速。已开始应答的握手失败后直接关闭连接。
+
+### 为 AnyTLS、Trojan、VMess 和 VLESS 配置 JLS
+
+这四种命名监听器也使用上面的 `jls-config`。内层的 `users` 仍须按各协议单独配置。连接元数据和 `IN-USER` 使用内层用户名。出站节点用 `jls-opts` 填写外层凭据，AnyTLS 和 Trojan 用 `sni` 指定主机名，VMess 和 VLESS 用 `servername` 并开启 `tls`。例如可在 VLESS 节点中添加以下字段。
+
+```yaml
+tls: true
+servername: cover.example
+jls-opts:
+  username: alice
+  password: replace-jls-password
+```
+
+`jls-opts` 的两个字段都要提供。两者同时为空字符串时关闭 JLS。请从 JLS、ShadowTLS 和 Reality 中选择一种。使用 Trojan、VMess 或 VLESS 的 gRPC 时，固定版的默认 JLS 客户端无法向 gRPC 提供协商出的 ALPN，连接会失败。已验证在节点设置 `client-fingerprint: chrome` 后可以互通。此处验证了连接结果，未验证浏览器握手指纹逐字节一致。
 
 ## 配置 AnyTLS 入站
 

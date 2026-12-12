@@ -240,23 +240,33 @@ async fn handle(
     }
     if let Listener::Named(listener) = &peer.listener {
         if let Some(server) = &listener.server {
+            if let Some(jls) = &listener.jls {
+                // Isolate the JLS protocol futures from the ordinary TCP
+                // dispatcher, especially the deeply nested Reality paths.
+                return Box::pin(jls.serve(stream, server, &peer, &snapshot, &manager)).await;
+            }
             return match server {
-                Server::Shadowsocks(_) | Server::Snell(_) => {
-                    let Some((stream, user)) =
-                        Box::pin(super::jls::accept(listener.jls.as_ref(), stream, &snapshot))
-                            .await?
-                    else {
-                        return Ok(());
-                    };
-                    match server {
-                        Server::Shadowsocks(server) => {
-                            server.serve(stream, user, &peer, &snapshot, &manager).await
-                        }
-                        Server::Snell(server) => {
-                            server.serve(stream, user, &peer, &snapshot, &manager).await
-                        }
-                        _ => unreachable!(),
-                    }
+                Server::Shadowsocks(server) => {
+                    server
+                        .serve(
+                            super::jls::Socket::Left(stream),
+                            String::new(),
+                            &peer,
+                            &snapshot,
+                            &manager,
+                        )
+                        .await
+                }
+                Server::Snell(server) => {
+                    server
+                        .serve(
+                            super::jls::Socket::Left(stream),
+                            String::new(),
+                            &peer,
+                            &snapshot,
+                            &manager,
+                        )
+                        .await
                 }
                 Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
                 Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,

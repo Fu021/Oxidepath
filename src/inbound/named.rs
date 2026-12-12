@@ -293,9 +293,27 @@ impl NamedListener {
         };
         let mut trusttunnel_udp = false;
         let mut mieru_udp = false;
-        let jls = if let Some(options) = raw.jls_config.filter(|options| options.enable) {
-            if !matches!(protocol, Protocol::Shadowsocks | Protocol::Snell) {
+        let jls_options = raw.jls_config.filter(|options| options.enable);
+        let inner_plaintext = raw.allow_insecure.unwrap_or_default() || jls_options.is_some();
+        let jls = if let Some(options) = jls_options {
+            if !matches!(
+                protocol,
+                Protocol::Shadowsocks
+                    | Protocol::Snell
+                    | Protocol::AnyTls
+                    | Protocol::Trojan
+                    | Protocol::Vmess
+                    | Protocol::Vless
+            ) {
                 return Err("unsupported JLS listener type".into());
+            }
+            if (!tls_options.certificate.is_empty() && !tls_options.private_key.is_empty())
+                || raw
+                    .reality_config
+                    .as_ref()
+                    .is_some_and(|opts| opts.enabled())
+            {
+                ports.clear();
             }
             match super::jls::Server::new(options) {
                 Ok(server) => Some(server),
@@ -591,7 +609,7 @@ impl NamedListener {
                 raw.padding_scheme.as_deref(),
                 directory,
                 tls_options,
-                raw.allow_insecure.unwrap_or_default(),
+                inner_plaintext,
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::AnyTls(server)), None)
@@ -617,7 +635,7 @@ impl NamedListener {
                 users,
                 directory,
                 tls_options,
-                raw.allow_insecure.unwrap_or_default(),
+                inner_plaintext,
                 vless::TransportOptions {
                     websocket_path: raw.ws_path.unwrap_or_default(),
                     grpc_service: raw.grpc_service_name.unwrap_or_default(),
@@ -658,7 +676,7 @@ impl NamedListener {
                 users,
                 directory,
                 tls_options,
-                raw.allow_insecure.unwrap_or_default(),
+                inner_plaintext,
                 raw.ws_path.unwrap_or_default(),
                 raw.grpc_service_name.unwrap_or_default(),
                 ss_cipher,

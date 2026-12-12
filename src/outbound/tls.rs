@@ -43,11 +43,12 @@ use crate::{
     tunnel::shaped_tls,
 };
 
-use super::{reality, shadowtls, tls_fingerprint};
+use super::{jls, reality, shadowtls, tls_fingerprint};
 
 pub(crate) type SecuredStream<Io> = Either<TlsStream<Io>, shaped_tls::Stream<Io>>;
 pub(crate) type Stream<Io = TcpStream> =
-    Either<Io, Box<Either<SecuredStream<Io>, shadowtls::Stream<Io>>>>;
+    Either<Io, Box<Either<SecuredStream<Io>, TcpStreamWrapper<Io>>>>;
+type TcpStreamWrapper<Io> = Either<shadowtls::Stream<Io>, Box<crate::tunnel::jls::Stream<Io>>>;
 
 pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
@@ -142,6 +143,7 @@ fn dns_client_config(
     )
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Options<'a> {
     pub skip_cert_verify: bool,
     pub name_cert_verify: &'a str,
@@ -156,12 +158,46 @@ pub(crate) struct Client {
     server_name: ServerName<'static>,
 }
 
+pub(super) enum TcpSecurity {
+    ShadowTls(Box<shadowtls::Client>),
+    Jls {
+        client: jls::Client,
+        exposes_alpn: bool,
+    },
+}
+
+impl TcpSecurity {
+    pub(super) fn new(
+        shadow: &shadowtls::ConfigOptions,
+        credentials: Option<&jls::Credentials>,
+        server: &str,
+        directory: &Path,
+        options: Options<'_>,
+        fingerprint: &str,
+        enabled: bool,
+    ) -> io::Result<Option<Self>> {
+        let shadow = shadow.client(server, directory, options, fingerprint, enabled)?;
+        let jls = jls::client(credentials, server, options.alpn, enabled)?;
+        match (shadow, jls) {
+            (Some(_), Some(_)) => Err(invalid("security modes are mutually exclusive")),
+            (Some(client), None) => Ok(Some(Self::ShadowTls(Box::new(client)))),
+            (None, Some(client)) => Ok(Some(Self::Jls {
+                client,
+                // The reference gRPC adapter can inspect uTLS state but does
+                // not recognize the ConnectionState type of the JLS TLS fork.
+                exposes_alpn: !matches!(tls_fingerprint::Profile::parse(fingerprint), Ok(None)),
+            })),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 pub(super) enum TransportClient {
     Standard(Client),
     Fingerprint(Box<tls_fingerprint::Client>),
     Ech(Box<EchClient>),
     Reality(Box<reality::Client>),
-    ShadowTls(Box<shadowtls::Client>),
+    Tcp(TcpSecurity),
 }
 
 impl TransportClient {
@@ -174,16 +210,16 @@ impl TransportClient {
         http1_only: bool,
         ech: Option<EchSource>,
         reality: Option<reality::Client>,
-        shadow_tls: Option<shadowtls::Client>,
+        security: Option<TcpSecurity>,
     ) -> io::Result<Self> {
-        if reality.is_some() && shadow_tls.is_some() {
+        if reality.is_some() && security.is_some() {
             return Err(invalid("security modes are mutually exclusive"));
         }
         if let Some(client) = reality {
             return Ok(Self::Reality(Box::new(client)));
         }
-        if let Some(client) = shadow_tls {
-            return Ok(Self::ShadowTls(Box::new(client)));
+        if let Some(client) = security {
+            return Ok(Self::Tcp(client));
         }
         if let Some(profile) = tls_fingerprint::Profile::parse(client_fingerprint)? {
             return Ok(Self::Fingerprint(Box::new(tls_fingerprint::Client::new(
@@ -204,10 +240,12 @@ impl TransportClient {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<Stream<Io>> {
-        if let Self::ShadowTls(client) = self {
-            return Ok(Either::Right(Box::new(Either::Right(
-                client.connect(stream).await?,
-            ))));
+        if let Self::Tcp(security) = self {
+            let wrapped = match security {
+                TcpSecurity::ShadowTls(client) => Either::Left(client.connect(stream).await?),
+                TcpSecurity::Jls { client, .. } => Either::Right(client.connect(stream).await?),
+            };
+            return Ok(Either::Right(Box::new(Either::Right(wrapped))));
         }
         Ok(Either::Right(Box::new(Either::Left(
             self.connect_stream(stream, config, resolver).await?,
@@ -234,7 +272,9 @@ impl TransportClient {
                 .await
                 .map(Either::Left),
             Self::Reality(client) => client.connect(stream).await.map(Either::Right),
-            Self::ShadowTls(_) => Err(invalid("ShadowTLS does not support nested stream wrapping")),
+            Self::Tcp(_) => Err(invalid(
+                "TCP security mode does not support nested stream wrapping",
+            )),
         }
     }
 }

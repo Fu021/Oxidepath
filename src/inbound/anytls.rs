@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
 use tokio::{
-    io::{AsyncReadExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     net::TcpStream,
     time::timeout,
 };
@@ -52,6 +52,17 @@ impl Server {
             Some(tls) => Either::Left(timeout(HANDSHAKE_TIMEOUT, tls.accept(connection)).await??),
             None => Either::Right(connection),
         };
+        self.serve_transport(connection, peer, snapshot, manager)
+            .await
+    }
+
+    pub(super) async fn serve_transport(
+        &self,
+        connection: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
         let mut connection = BufReader::with_capacity(16 * 1024, connection);
         let user = timeout(
             HANDSHAKE_TIMEOUT,

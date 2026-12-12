@@ -229,10 +229,25 @@ pub(super) async fn secure_stream<Io: ProxyIo>(
         Some(tls) => tls.connect(socket, config, resolver).await?,
         None => Stream::Left(socket),
     };
-    if let Either::Right(tls) = &stream
-        && let Either::Left(Either::Left(tls)) = tls.as_ref()
-        && tls.get_ref().1.alpn_protocol() != Some(b"h2")
-    {
+    let negotiated_h2 = match &stream {
+        Either::Left(_) => true,
+        Either::Right(secure) => match secure.as_ref() {
+            Either::Left(Either::Left(standard)) => {
+                standard.get_ref().1.alpn_protocol() == Some(b"h2")
+            }
+            Either::Right(Either::Right(jls)) => {
+                matches!(
+                    tls,
+                    Some(tls::TransportClient::Tcp(tls::TcpSecurity::Jls {
+                        exposes_alpn: true,
+                        ..
+                    }))
+                ) && jls.get_ref().1.alpn_protocol() == Some(b"h2")
+            }
+            _ => true,
+        },
+    };
+    if !negotiated_h2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "gRPC upstream did not negotiate HTTP/2",

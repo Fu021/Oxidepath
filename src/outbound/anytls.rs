@@ -39,6 +39,7 @@ pub(crate) struct AnyTlsOptions {
     private_key: String,
     ech_opts: tls::EchOptions,
     shadow_tls_opts: ShadowTlsOptions,
+    jls_opts: Option<super::jls::Credentials>,
     udp: bool,
     client_metadata: String,
     idle_session_check_interval: i64,
@@ -62,6 +63,7 @@ enum Transport {
     Fingerprint(tls_fingerprint::Client),
     Ech(Box<tls::EchClient>),
     ShadowTls(Box<shadowtls::Client>),
+    Jls(super::jls::Client),
 }
 
 pub(crate) struct AnyTls {
@@ -190,6 +192,16 @@ impl Transport {
             private_key: &options.private_key,
             alpn: options.alpn.as_deref(),
         };
+        if let Some(client) =
+            super::jls::client(options.jls_opts.as_ref(), server, tls_options.alpn, true)?
+        {
+            if version != 0 {
+                return Err(super::group::invalid(
+                    "security modes are mutually exclusive",
+                ));
+            }
+            return Ok(Self::Jls(client));
+        }
         if version != 0 {
             return Ok(Self::ShadowTls(Box::new(shadowtls::Client::new(
                 shadowtls::Options {
@@ -239,9 +251,14 @@ impl Transport {
             Self::Ech(client) => Ok(Either::Left(
                 client.connect(socket, config, resolver).await?,
             )),
-            Self::Fingerprint(client) => Ok(Either::Right(Either::Right(Either::Right(Box::new(
-                client.connect_stream(socket, config, resolver).await?,
+            Self::Jls(client) => Ok(Either::Right(Either::Right(Either::Right(Either::Right(
+                client.connect(socket).await?,
             ))))),
+            Self::Fingerprint(client) => {
+                Ok(Either::Right(Either::Right(Either::Right(Either::Left(
+                    Box::new(client.connect_stream(socket, config, resolver).await?),
+                )))))
+            }
             Self::ShadowTls(client) => match client.connect(socket).await? {
                 Either::Left(socket) => Ok(Either::Left(Either::Left(socket))),
                 Either::Right(Either::Left(stream)) => Ok(Either::Right(Either::Left(stream))),

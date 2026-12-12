@@ -60,7 +60,7 @@ pub(in crate::inbound) struct Options {
 }
 
 impl Options {
-    pub(super) fn enabled(&self) -> bool {
+    pub(in crate::inbound) fn enabled(&self) -> bool {
         !self.private_key.is_empty()
     }
 }

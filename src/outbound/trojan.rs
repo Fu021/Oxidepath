@@ -66,6 +66,7 @@ pub(crate) struct TrojanOptions {
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
+    jls_opts: Option<super::jls::Credentials>,
     ss_opts: shadowaead::TrojanOptions,
     udp: bool,
     dialer_proxy: String,
@@ -159,17 +160,12 @@ impl Trojan {
             private_key: &options.private_key,
             alpn: Some(alpn),
         };
-        let shadow_tls = options.shadow_tls_opts.client(
+        let security = tls::TcpSecurity::new(
+            &options.shadow_tls_opts,
+            options.jls_opts.as_ref(),
             server_name,
             directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: Some(alpn),
-            },
+            tls_options,
             &options.client_fingerprint,
             true,
         )?;
@@ -186,7 +182,7 @@ impl Trojan {
                 true,
                 &options.network,
             )?,
-            shadow_tls,
+            security,
         )?;
         let ss_cipher = options.ss_opts.cipher()?;
         Ok(Self {

@@ -50,6 +50,7 @@ pub(crate) struct VmessOptions {
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
+    jls_opts: Option<super::jls::Credentials>,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
@@ -172,17 +173,20 @@ impl Vmess {
             .as_ref()
             .map(|values| values.as_slice())
             .or(options.alpn.as_deref());
-        let shadow_tls = options.shadow_tls_opts.client(
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: alpn_slice,
+        };
+        let security = tls::TcpSecurity::new(
+            &options.shadow_tls_opts,
+            options.jls_opts.as_ref(),
             server_name,
             directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: alpn_slice,
-            },
+            tls_options,
             &options.client_fingerprint,
             options.tls,
         )?;
@@ -192,19 +196,12 @@ impl Vmess {
                 tls::TransportClient::new(
                     server_name,
                     directory,
-                    tls::Options {
-                        skip_cert_verify: options.skip_cert_verify,
-                        name_cert_verify: &options.name_cert_verify,
-                        fingerprint: &options.fingerprint,
-                        certificate: &options.certificate,
-                        private_key: &options.private_key,
-                        alpn: alpn_slice,
-                    },
+                    tls_options,
                     &options.client_fingerprint,
                     matches!(transport, Transport::Websocket(_)),
                     ech,
                     reality,
-                    shadow_tls,
+                    security,
                 )
             })
             .transpose()?;

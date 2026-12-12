@@ -1,13 +1,11 @@
 use std::{io, sync::Arc};
 
 use quinn_jls::rustls::{self, pki_types::ServerName};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{group::invalid, scalar::Scalar};
-use crate::tunnel::{
-    ProxyIo,
-    jls::{self, Stream},
-};
+use crate::tunnel::jls::{self, Stream};
 
 #[derive(Deserialize)]
 struct Options {
@@ -15,6 +13,42 @@ struct Options {
     username: Scalar,
     password: Scalar,
     alpn: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Credentials {
+    #[serde(deserialize_with = "text")]
+    username: String,
+    #[serde(deserialize_with = "text")]
+    password: String,
+}
+
+fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Scalar::deserialize(input)?.text().map_err(D::Error::custom)
+}
+
+pub(super) fn client(
+    credentials: Option<&Credentials>,
+    host: &str,
+    alpn: Option<&[String]>,
+    tls_enabled: bool,
+) -> io::Result<Option<Client>> {
+    let Some(c) = credentials else {
+        return Ok(None);
+    };
+    if c.username.is_empty() && c.password.is_empty() {
+        return Ok(None);
+    }
+    if !tls_enabled {
+        return Err(invalid("JLS requires TLS"));
+    }
+    Client::new(
+        host.to_owned(),
+        c.username.clone(),
+        c.password.clone(),
+        alpn.map(<[_]>::to_vec),
+    )
+    .map(Some)
 }
 
 pub(super) struct Client {
@@ -65,7 +99,10 @@ impl Client {
         })
     }
 
-    pub(super) async fn connect<Io: ProxyIo>(&self, socket: Io) -> io::Result<Box<Stream<Io>>> {
+    pub(super) async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        socket: Io,
+    ) -> io::Result<Box<Stream<Io>>> {
         let name = ServerName::try_from(self.host.clone()).map_err(invalid)?;
         let tls = rustls::ClientConnection::new(self.config.clone(), name).map_err(invalid)?;
         let stream = Box::new(Stream::handshake(socket, tls.into()).await?);

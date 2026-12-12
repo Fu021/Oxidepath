@@ -166,7 +166,7 @@ impl Server {
         self.serve_transport(stream, peer, snapshot, manager).await
     }
 
-    async fn serve_transport(
+    pub(super) async fn serve_transport(
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         peer: &Peer,

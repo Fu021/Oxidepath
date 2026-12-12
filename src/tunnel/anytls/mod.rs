@@ -57,7 +57,10 @@ pub(crate) type SecureStream<Io> = Either<
     crate::outbound::Stream<Io>,
     Either<
         Box<shadowtls::V2Stream<Io>>,
-        Either<Box<shadowtls::v3::Stream<Io>>, Box<shaped_tls::Stream<Io>>>,
+        Either<
+            Box<shadowtls::v3::Stream<Io>>,
+            Either<Box<shaped_tls::Stream<Io>>, Box<super::jls::Stream<Io>>>,
+        >,
     >,
 >;
 

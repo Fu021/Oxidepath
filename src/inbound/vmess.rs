@@ -75,12 +75,22 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut stream = match &self.tls {
+        let stream = match &self.tls {
             Some(tls) => Either::Right(Box::new(
                 timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
             )),
             None => Either::Left(stream),
         };
+        self.serve_transport(stream, peer, snapshot, manager).await
+    }
+
+    pub(super) async fn serve_transport(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             if self.websocket_path.is_empty() {

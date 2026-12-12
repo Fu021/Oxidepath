@@ -53,6 +53,7 @@ pub(crate) struct VlessOptions {
     ech_opts: tls::EchOptions,
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
+    jls_opts: Option<super::jls::Credentials>,
     network: String,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
@@ -197,17 +198,20 @@ impl Vless {
             .as_ref()
             .map(|values| values.as_slice())
             .or(options.alpn.as_deref());
-        let shadow_tls = options.shadow_tls_opts.client(
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: alpn_slice,
+        };
+        let security = tls::TcpSecurity::new(
+            &options.shadow_tls_opts,
+            options.jls_opts.as_ref(),
             server_name,
             directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: alpn_slice,
-            },
+            tls_options,
             &options.client_fingerprint,
             options.tls,
         )?;
@@ -217,19 +221,12 @@ impl Vless {
                 tls::TransportClient::new(
                     server_name,
                     directory,
-                    tls::Options {
-                        skip_cert_verify: options.skip_cert_verify,
-                        name_cert_verify: &options.name_cert_verify,
-                        fingerprint: &options.fingerprint,
-                        certificate: &options.certificate,
-                        private_key: &options.private_key,
-                        alpn: alpn_slice,
-                    },
+                    tls_options,
                     &options.client_fingerprint,
                     matches!(transport, Transport::WebSocket(_)),
                     ech,
                     reality,
-                    shadow_tls,
+                    security,
                 )
             })
             .transpose()?
@@ -603,24 +600,18 @@ impl VlessOptions {
                 ech,
             )?))
         } else {
-            let shadow_tls = settings
-                .shadow_tls_opts
-                .as_ref()
-                .unwrap_or(&self.shadow_tls_opts)
-                .client(
-                    servername,
-                    directory,
-                    tls::Options {
-                        skip_cert_verify: tls_options.skip_cert_verify,
-                        name_cert_verify: tls_options.name_cert_verify,
-                        fingerprint: tls_options.fingerprint,
-                        certificate: tls_options.certificate,
-                        private_key: tls_options.private_key,
-                        alpn: tls_options.alpn,
-                    },
-                    fingerprint,
-                    use_tls,
-                )?;
+            let security = tls::TcpSecurity::new(
+                settings
+                    .shadow_tls_opts
+                    .as_ref()
+                    .unwrap_or(&self.shadow_tls_opts),
+                settings.jls_opts.as_ref().or(self.jls_opts.as_ref()),
+                servername,
+                directory,
+                tls_options,
+                fingerprint,
+                use_tls,
+            )?;
             let tls = use_tls
                 .then(|| {
                     tls::TransportClient::new(
@@ -631,7 +622,7 @@ impl VlessOptions {
                         false,
                         ech,
                         reality,
-                        shadow_tls,
+                        security,
                     )
                 })
                 .transpose()?;
