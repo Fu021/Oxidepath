@@ -901,6 +901,21 @@ def exercise_redir_host(binary):
     return results
 
 
+def wireguard_suite(binary, reference, wireguard_fixture):
+    results = {}
+    results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_amnezia_wireguard(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_amnezia_wireguard_cookie(binary, wireguard_fixture, running_service, socks_address))
+    results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
+    results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
+    results.update(exercise_wireguard_refresh(binary, wireguard_fixture, running_service, socks_address))
+    return results
+
+
 def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
@@ -1152,16 +1167,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(exercise_hysteria_v1_hop(binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(exercise_hysteria_v1_links(binary, hysteria_v1, running_service, socks_address))
-    results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard_cookie(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
-    results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_refresh(binary, wireguard_fixture, running_service, socks_address))
+    results.update(wireguard_suite(binary, reference, wireguard_fixture))
     results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
@@ -1406,6 +1412,8 @@ def main():
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
                           help="Run only the MASQUE HTTP/3 L4 cases.")
+    protocol.add_argument("--wireguard-only", dest="subset", action="store_const", const="wireguard",
+                          help="Run only WireGuard and AmneziaWG cases.")
     protocol.add_argument("--openvpn-only", dest="subset", action="store_const", const="openvpn",
                           help="Run only OpenVPN outbound and tunnel cases.")
     protocol.add_argument("--masque-ip-only", dest="subset", action="store_const", const="masque-ip",
@@ -1445,6 +1453,10 @@ def main():
         parser.error("--restls-default-script requires --restls-only")
     if args.restls_direct_ws and args.subset != "restls":
         parser.error("--restls-direct-ws requires --restls-only")
+    wireguard_fixture = args.wireguard_fixture or ROOT.parent / "target/debug/wireguard_fixture"
+    if args.subset in (None, "wireguard") and not wireguard_fixture.is_file():
+        parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
+    wireguard_fixture = wireguard_fixture.resolve()
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
@@ -1524,6 +1536,8 @@ def main():
                     return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
+                if args.subset == "wireguard":
+                    return wireguard_suite(binary, reference, wireguard_fixture)
                 if args.subset == "openvpn":
                     return exercise_openvpn(binary, reference, masque_ip_fixture, running_service, check_config, socks_address)
                 if args.subset == "masque-ip":
@@ -1568,10 +1582,6 @@ def main():
         parser.error("build the masque_ip_fixture example next to doh_h2_fixture")
     if not doh_h2_fixture.with_name("shadowquic_fixture").is_file():
         parser.error("build the shadowquic_fixture example next to doh_h2_fixture")
-    wireguard_fixture = args.wireguard_fixture or ROOT.parent / "target/debug/wireguard_fixture"
-    if not wireguard_fixture.is_file():
-        parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
-    wireguard_fixture = wireguard_fixture.resolve()
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory), loopback_fixture=True)
         mrs = mrs_fixtures(reference, Path(directory))

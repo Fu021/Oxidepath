@@ -183,7 +183,7 @@ async fn stack(
     tokio::sync::mpsc::Receiver<Vec<u8>>,
     JoinSet<io::Result<()>>,
 )> {
-    let (net, incoming, outgoing) = device::stack(local, 1280);
+    let (net, incoming, outgoing) = device::stack(local, 1280).await?;
     let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
     let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
     let mut services = JoinSet::new();
@@ -204,6 +204,9 @@ async fn stack(
         Ok::<(), io::Error>(())
     });
     services.spawn(async move {
+        // Dropping Net stops the reactor even while the sockets are alive.
+        // Keep it with the listener until this peer's services are stopped.
+        let _net = net;
         let mut streams = JoinSet::new();
         loop {
             tokio::select! {

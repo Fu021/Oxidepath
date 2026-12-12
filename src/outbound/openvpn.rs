@@ -264,12 +264,13 @@ impl OpenVpn {
         if !(minimum..=65535).contains(&self.mtu) {
             return Err(invalid("invalid OpenVPN MTU"));
         }
-        Ok(Session::start(
+        Session::start(
             &networks,
             self.mtu as usize,
             remote,
             move |inputs, packets| control.transfer(data, exchange, inputs, packets),
-        ))
+        )
+        .await
     }
 
     async fn session(

@@ -195,7 +195,11 @@ def exercise_wireguard(binary, reference, fixture, running_service, check_config
                     results[f"{prefix}-inventory"] = {key: inventory[key] for key in ("name", "type", "udp", "uot")}
                     no_udp = request(controller, "/proxies/NoUdp")["body"]
                     results[f"{prefix}-udp-disabled-option"] = no_udp["udp"]
-                    results[f"{prefix}-tcp-ipv4"] = stream_probe(proxy, IPV4, echo, b"wireguard-ipv4")
+                    try:
+                        results[f"{prefix}-tcp-ipv4"] = stream_probe(proxy, IPV4, echo, b"wireguard-ipv4")
+                    except OSError as error:
+                        error.add_note(f"{prefix}-tcp-ipv4: proxy={proxy}, endpoint={port}, echo={echo}")
+                        raise
                     results[f"{prefix}-tcp-ipv6"] = stream_probe(proxy, IPV6, echo, b"wireguard-ipv6")
                     results[f"{prefix}-tcp-domain"] = stream_probe(proxy, "wireguard-target.invalid", echo, b"wireguard-domain")
                     results[f"{prefix}-tcp-half-close"] = stream_probe(

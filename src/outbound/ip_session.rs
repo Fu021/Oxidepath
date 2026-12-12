@@ -40,12 +40,12 @@ impl Session {
         !self.worker.is_finished()
     }
 
-    pub(super) fn start<F, Fut>(
+    pub(super) async fn start<F, Fut>(
         networks: &[IpNet],
         mtu: usize,
         remote: IpAddr,
         transfer: F,
-    ) -> Arc<Self>
+    ) -> io::Result<Arc<Self>>
     where
         F: FnOnce(Vec<IpPacketSender>, IpPacketReceiver) -> Fut + Send + 'static,
         Fut: Future<Output = io::Result<()>> + Send + 'static,
@@ -54,7 +54,7 @@ impl Session {
         let mut input = Vec::with_capacity(networks.len());
         let mut sources = Vec::with_capacity(networks.len());
         for local in networks {
-            let (net, to_stack, from_stack) = ip_device::stack(*local, mtu);
+            let (net, to_stack, from_stack) = ip_device::stack(*local, mtu).await?;
             stacks.push(Stack {
                 net,
                 address: local.addr(),
@@ -78,11 +78,11 @@ impl Session {
             drop(output);
             transfer(input, packets).await
         });
-        Arc::new(Session {
+        Ok(Arc::new(Session {
             stacks,
             worker,
             remote,
-        })
+        }))
     }
     pub(super) async fn connect(
         self: Arc<Self>,

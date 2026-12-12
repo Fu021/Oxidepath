@@ -219,7 +219,8 @@ impl Client {
             timeout(self.handshake_timeout, self.dial(proxy, config, resolver)).await??;
         let session = Session::start(&self.networks, self.mtu, remote, move |input, packets| {
             transfer(carrier, input, packets)
-        });
+        })
+        .await?;
         *shared = Some(Arc::clone(&session));
         Ok(session)
     }

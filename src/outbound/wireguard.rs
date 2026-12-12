@@ -463,7 +463,7 @@ impl WireGuard {
         let mut incoming = Families::default();
         let mut outgoing = Families::default();
         for local in &self.local_addresses {
-            let (net, input, output) = ip_device::stack(*local, mtu);
+            let (net, input, output) = ip_device::stack(*local, mtu).await?;
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
                 net,
