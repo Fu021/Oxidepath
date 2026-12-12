@@ -12,9 +12,19 @@ import wireguard_cases as wg
 
 
 MODES = ("immediate", "wait", "tcp")
+EVENTS = {
+    "Routine: TUN reader - started": "reader",
+    "Interface up requested": "up",
+    "UDP bind has been updated": "bind",
+    " - Starting": "start",
+    "Interface state was Down, requested Up, now Up": "ready",
+    "Sending handshake initiation": "init",
+    "[UDP]": "udp",
+    "[TCP]": "tcp",
+}
 
 
-def attempt(binary, fixture, mode, delay):
+def attempt(binary, fixture, mode, delay, *, debug=False, udp_ready=False):
     trace = []
     with wg.wireguard_echo(fixture, udp_trace=trace) as (peer, echo), wg.capture_datagrams(peer) as (port, wire):
         proxy, = wg.available_ports(1, udp=True)
@@ -24,7 +34,16 @@ def attempt(binary, fixture, mode, delay):
             "ip": "10.88.0.2", "ipv6": "fd88::2", "udp": True,
         }
         config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,Relay"]}
-        with running_service(binary, json.dumps(config), proxy), wg.udp_socket(timeout=1.5) as client:
+        if debug:
+            config["log-level"] = "debug"
+        if udp_ready:
+            config["rules"].insert(0, f"IP-CIDR,{wg.LOOPBACK}/32,DIRECT,no-resolve")
+        with running_service(binary, json.dumps(config), proxy) as root, wg.udp_socket(timeout=1.5) as client:
+            if udp_ready:
+                # 用独立源端口检查混合监听器，不触发隧道的首次拨号。
+                with wg.udp_socket() as check, wg.udp_socket() as origin:
+                    wg.wait_for_udp(check, proxy, origin, socks_address(*origin.getsockname()))
+                assert not wire, "UDP readiness traffic reached the WireGuard peer"
             begin = time.monotonic()
             if mode == "tcp":
                 wg.wait_for_wireguard(proxy, echo)
@@ -43,6 +62,13 @@ def attempt(binary, fixture, mode, delay):
                     "elapsed_ms": round((time.monotonic() - start) * 1000, 2),
                     "datagrams": [[direction, len(frame)] for direction, frame in wire[first:]],
                 })
+                if debug:
+                    # 在下一次发送前截取已写入的事件，保留顺序，省略节点信息。
+                    lines = (root / "proxy.log").read_text(encoding="utf-8").splitlines()
+                    observations[-1]["events"] = [
+                        tag for line in lines if "using DIRECT" not in line
+                        for marker, tag in EVENTS.items() if marker in line
+                    ]
     return {"mode": mode, "delay_ms": round(elapsed * 1000, 2), "probes": observations, "peer": trace}
 
 
@@ -51,7 +77,8 @@ def observe(label, binary, args):
     for index in range(args.samples):
         offset = index % len(MODES)
         for mode in MODES[offset:] + MODES[:offset]:
-            row = attempt(binary, args.wireguard_fixture, mode, args.delay)
+            row = attempt(binary, args.wireguard_fixture, mode, args.delay,
+                          debug=args.debug, udp_ready=args.udp_ready)
             for counter, result in zip(counts[mode], row["probes"]):
                 counter[result["status"]] += 1
             print(json.dumps({"run": label, "sample": index + 1, **row}), flush=True)
@@ -66,6 +93,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path, default=default)
     parser.add_argument("--samples", type=int, default=6, help="每轮每组的独立启动次数")
     parser.add_argument("--delay", type=float, default=1.2, help="等待组和预热组首次发包前的最短秒数")
+    parser.add_argument("--debug", action="store_true", help="开启调试日志，记录每次探测结束时已出现的固定版事件")
+    parser.add_argument("--udp-ready", action="store_true", help="先用独立套接字直连回环，确认混合端口可转发 UDP")
     args = parser.parse_args()
     if args.samples < 1 or not 0 <= args.delay < float("inf"):
         parser.error("采样次数必须为正数，等待时长必须是有限的非负数")

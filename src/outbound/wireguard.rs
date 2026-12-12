@@ -4,7 +4,10 @@ use std::{
     collections::VecDeque,
     future, io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -491,7 +494,13 @@ impl WireGuard {
             transports.into_iter().enumerate()
         {
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
-            senders.push(sender);
+            // Amnezia uses a separate device implementation. Preserve its
+            // existing startup queue until its ordering is verified separately.
+            let ready = Arc::new(AtomicBool::new(codec.is_some()));
+            senders.push(PeerQueue {
+                sender,
+                ready: Arc::clone(&ready),
+            });
             let (updates, changes) = mpsc::channel(1);
             let (bound, endpoint) = watch::channel(endpoint);
             peers.push(PeerHandle { updates, endpoint });
@@ -512,7 +521,7 @@ impl WireGuard {
                 incoming: incoming.clone(),
                 routes: Arc::clone(&routes),
             };
-            tasks.push(tokio::spawn(peer.run(packets, changes)));
+            tasks.push(tokio::spawn(peer.run(packets, changes, ready)));
         }
         tasks.push(tokio::spawn(forward(
             outgoing,
@@ -652,9 +661,14 @@ impl Drop for Session {
     }
 }
 
+struct PeerQueue {
+    sender: mpsc::Sender<Vec<u8>>,
+    ready: Arc<AtomicBool>,
+}
+
 async fn forward(
     mut outputs: Families<mpsc::Receiver<Vec<u8>>>,
-    peers: Vec<mpsc::Sender<Vec<u8>>>,
+    peers: Vec<PeerQueue>,
     routes: Arc<Routes>,
 ) -> io::Result<()> {
     while outputs.ipv4.is_some() || outputs.ipv6.is_some() {
@@ -664,8 +678,11 @@ async fn forward(
         };
         if let Some(packet) = packet
             && let Some(index) = Tunn::dst_address(&packet).and_then(|ip| routes.peer(ip))
+            // WireGuard checks the selected peer when reading from the
+            // interface. A packet read before startup is never staged.
+            && peers[index].ready.load(Ordering::Acquire)
         {
-            let _ = peers[index].try_send(packet);
+            let _ = peers[index].sender.try_send(packet);
         }
     }
     Ok(())
@@ -703,6 +720,7 @@ impl PeerSession {
         mut self,
         mut outgoing: mpsc::Receiver<Vec<u8>>,
         mut updates: mpsc::Receiver<PeerUpdate>,
+        ready: Arc<AtomicBool>,
     ) -> io::Result<()> {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
@@ -710,6 +728,7 @@ impl PeerSession {
         let milliseconds = if self.timers.is_some() { 50 } else { 250 };
         let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ready.store(true, Ordering::Release);
         loop {
             let mut flush = false;
             let result = tokio::select! {
@@ -908,5 +927,59 @@ impl Association {
 
     pub async fn receive(&self) -> io::Result<(SocketAddr, Vec<u8>)> {
         self.sockets.receive().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn packets_are_admitted_only_after_the_selected_peer_starts() {
+        let routes = Routes(vec![
+            ("0.0.0.0/0".parse().unwrap(), 0),
+            ("10.88.0.1/32".parse().unwrap(), 1),
+        ]);
+        let (input, output) = mpsc::channel(4);
+        let (default, mut active) = mpsc::channel(4);
+        let (specific, mut starting) = mpsc::channel(4);
+        let ready = Arc::new(AtomicBool::new(false));
+        let worker = tokio::spawn(forward(
+            Families {
+                ipv4: Some(output),
+                ipv6: None,
+            },
+            vec![
+                PeerQueue {
+                    sender: default,
+                    ready: Arc::new(AtomicBool::new(true)),
+                },
+                PeerQueue {
+                    sender: specific,
+                    ready: Arc::clone(&ready),
+                },
+            ],
+            Arc::new(routes),
+        ));
+        let packet = |last| {
+            let mut bytes = vec![0; 20];
+            bytes[0] = 0x45;
+            bytes[16..].copy_from_slice(&[10, 88, 0, last]);
+            bytes
+        };
+        input.send(packet(1)).await.unwrap();
+        // This packet crosses the same FIFO, so the first dispatch is complete.
+        input.send(packet(2)).await.unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), active.recv())
+            .await
+            .unwrap();
+        assert_eq!(delivered, Some(packet(2)));
+        ready.store(true, Ordering::Release);
+        input.send(packet(1)).await.unwrap();
+        drop(input);
+        worker.await.unwrap().unwrap();
+        assert_eq!(starting.recv().await, Some(packet(1)));
+        assert_eq!(starting.recv().await, None);
+        assert_eq!(active.recv().await, None);
     }
 }
