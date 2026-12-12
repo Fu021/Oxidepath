@@ -50,6 +50,8 @@ pub(crate) struct MasqueOptions {
     uri: String,
     mtu: i64,
     udp: bool,
+    remote_dns_resolve: bool,
+    dns: Vec<String>,
     skip_cert_verify: bool,
     handshake_timeout: i64,
     ip_stack: StackOptions,

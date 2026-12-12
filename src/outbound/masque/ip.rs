@@ -20,13 +20,18 @@ use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, pki_types::ServerName},
 };
-use tokio_smoltcp::{Net, UdpSocket};
+use tokio_smoltcp::UdpSocket;
 
 use super::{Masque, MasqueOptions, invalid, quic_config};
-use crate::outbound::{http3_connect, v2ray_h2};
+use crate::outbound::{
+    http3_connect,
+    ip_dns::{RemoteDns, Stack, Tunnel},
+    v2ray_h2,
+};
 use crate::{
     config::Config,
     dns::Resolver,
+    egress::AddressFamily,
     tunnel::{
         BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, ip_device,
         ip_stream::TunnelStream,
@@ -42,6 +47,7 @@ pub(super) struct Client {
     networks: Vec<IpNet>,
     mtu: usize,
     handshake_timeout: Duration,
+    remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
 }
 
@@ -103,6 +109,9 @@ impl Client {
         } else {
             Transport::H3(quic_config(tls)?)
         };
+        let remote_dns = (options.remote_dns_resolve && !options.dns.is_empty())
+            .then(|| RemoteDns::new(&options.dns).map(Arc::new))
+            .transpose()?;
         Ok(Self {
             uri,
             transport,
@@ -113,6 +122,7 @@ impl Client {
             } else {
                 Duration::from_secs(options.handshake_timeout as u64)
             },
+            remote_dns,
             session: Mutex::default(),
         })
     }
@@ -249,9 +259,15 @@ impl Client {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let session = self.session(proxy, config, resolver).await?;
-        let mut addresses = config
-            .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
-            .await?;
+        let mut addresses = resolve(
+            self.remote_dns.as_deref(),
+            target,
+            &session,
+            query_families(proxy, config),
+            config,
+            resolver,
+        )
+        .await?;
         proxy.dialing.order_addresses(&mut addresses);
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
@@ -302,8 +318,39 @@ impl Client {
         Ok(Association {
             ipv4,
             ipv6,
-            _session: session,
+            remote_dns: self.remote_dns.clone(),
+            families: query_families(proxy, config),
+            session,
         })
+    }
+}
+
+fn query_families(proxy: &Masque, config: &Config) -> (bool, bool) {
+    match proxy.dialing.address_family() {
+        Some(AddressFamily::Ipv4) => (true, false),
+        Some(AddressFamily::Ipv6) => (false, config.settings().ipv6),
+        None => (true, config.settings().ipv6),
+    }
+}
+
+async fn resolve(
+    dns: Option<&RemoteDns>,
+    target: &Target,
+    session: &Arc<Session>,
+    families: (bool, bool),
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<Vec<SocketAddr>> {
+    match dns {
+        Some(dns) => {
+            dns.resolve(target, session, families, config, resolver)
+                .await
+        }
+        None => {
+            config
+                .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
+                .await
+        }
     }
 }
 
@@ -313,11 +360,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-struct Stack {
-    net: Net,
-    address: IpAddr,
 }
 
 struct Session {
@@ -334,6 +376,12 @@ impl Session {
     }
 }
 
+impl Tunnel for Session {
+    fn dns_stack(&self, address: IpAddr) -> Option<&Stack> {
+        self.stack(address)
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.worker.abort();
@@ -343,10 +391,29 @@ impl Drop for Session {
 pub(crate) struct Association {
     ipv4: Option<UdpSocket>,
     ipv6: Option<UdpSocket>,
-    _session: Arc<Session>,
+    remote_dns: Option<Arc<RemoteDns>>,
+    families: (bool, bool),
+    session: Arc<Session>,
 }
 
 impl Association {
+    pub(crate) async fn resolve(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        resolve(
+            self.remote_dns.as_deref(),
+            target,
+            &self.session,
+            self.families,
+            config,
+            resolver,
+        )
+        .await
+    }
+
     pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         let socket = if address.is_ipv4() {
             &self.ipv4

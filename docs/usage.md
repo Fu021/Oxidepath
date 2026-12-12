@@ -553,6 +553,8 @@ rules:
 
 双栈 IP 隧道使用 CONNECT-IP。默认使用 HTTP/3，通过 QUIC 数据报传输 IP 包。设为 `network: h2` 可通过 HTTP/2 在 TCP 连接上发送数据报胶囊。两种模式都用 `ip` 和 `ipv6` 指定本地地址，可附带 CIDR 前缀。至少提供一个地址。省略前缀时分别按 `/32` 和 `/128` 处理。设置 `udp: true` 启用 UDP。`uri` 默认使用 `https://cloudflareaccess.com`。HTTP/2 请求使用其中的主机名与端口，HTTP/3 请求还使用路径与查询字符串。CONNECT-IP 的默认 SNI 为 `consumer-masque.cloudflareclient.com`，`mtu` 默认 1280。仅 IPv4 时最小为 68，配置 IPv6 时最小为 1280。
 
+CONNECT-IP 支持隧道内域名解析。设置 `remote-dns-resolve: true`，并在 `dns` 中填写可通过隧道访问的解析器，例如 `udp://192.0.2.53:53` 或 `tcp://192.0.2.53:53`。若 UDP 应答标记为截断，会对同一解析器重试 TCP。静态 `hosts` 条目优先。
+
 ## 配置 Snell 入站
 
 ```yaml

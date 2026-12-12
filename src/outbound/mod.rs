@@ -10,6 +10,7 @@ mod http;
 mod http3_connect;
 mod hysteria;
 pub(crate) mod hysteria2;
+mod ip_dns;
 mod load_balance;
 mod local;
 mod masque;

@@ -2,6 +2,8 @@
 
 use std::{error::Error, io, net::SocketAddr, sync::Arc};
 
+#[path = "masque_ip_fixture/dns.rs"]
+mod dns;
 #[path = "masque_ip_fixture/qpack.rs"]
 mod qpack;
 
@@ -162,6 +164,7 @@ async fn stack(
     let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
     let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
     let mut services = JoinSet::new();
+    dns::serve(&net, local.addr(), &mut services).await?;
     services.spawn(async move {
         let mut buffer = [0; 2048];
         loop {

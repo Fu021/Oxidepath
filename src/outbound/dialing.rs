@@ -53,4 +53,12 @@ impl Dialing {
             _ => {}
         }
     }
+
+    pub(super) fn address_family(&self) -> Option<AddressFamily> {
+        match self.ip_version.as_str() {
+            "ipv4" => Some(AddressFamily::Ipv4),
+            "ipv6" => Some(AddressFamily::Ipv6),
+            _ => None,
+        }
+    }
 }

@@ -5,18 +5,30 @@ use std::{
 };
 
 use hickory_proto::op::Message;
+use tokio_smoltcp::Net;
 use url::Url;
 
 use crate::{
     config::Config,
     dns::{
         DohServer, DoqServer, DotServer, Resolver, exchange_frame, first_response,
-        lookup_addresses, parse_response,
+        lookup_addresses_for, parse_response,
     },
     tunnel::{Target, quic},
 };
 
-use super::{MAX_PACKET, Session, Stack, invalid};
+use super::group::invalid;
+
+const MAX_PACKET: usize = u16::MAX as usize;
+
+pub(super) struct Stack {
+    pub(super) address: IpAddr,
+    pub(super) net: Net,
+}
+
+pub(super) trait Tunnel: Send + Sync + 'static {
+    fn dns_stack(&self, address: IpAddr) -> Option<&Stack>;
+}
 
 pub(super) struct RemoteDns(Vec<NameServer>);
 
@@ -46,7 +58,8 @@ impl RemoteDns {
     pub(super) async fn resolve(
         &self,
         target: &Target,
-        session: &Arc<Session>,
+        session: &Arc<impl Tunnel>,
+        families: (bool, bool),
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Vec<SocketAddr>> {
@@ -66,10 +79,9 @@ impl RemoteDns {
                 .lookup_proxy(&target.host, target.port, resolver.map(Arc::as_ref))
                 .await
             {
-                let usable = addresses.into_iter().filter(|address| {
-                    session.routes.peer(address.ip()).is_some()
-                        && session.stacks.for_ip(address.ip()).is_some()
-                });
+                let usable = addresses
+                    .into_iter()
+                    .filter(|address| session.dns_stack(address.ip()).is_some());
                 servers.extend(usable.map(|address| Endpoint {
                     address,
                     transport: server.transport.clone(),
@@ -77,17 +89,13 @@ impl RemoteDns {
             }
         }
         let servers = &servers;
-        let results = lookup_addresses(
-            &target.host,
-            session.stacks.ipv6.is_some(),
-            |request| async move {
-                first_response(servers, &request, |server, packet, request| {
-                    let session = Arc::clone(session);
-                    async move { server.exchange(&session, &packet, &request).await }
-                })
-                .await
-            },
-        )
+        let results = lookup_addresses_for(&target.host, families, |request| async move {
+            first_response(servers, &request, |server, packet, request| {
+                let session = Arc::clone(session);
+                async move { server.exchange(session.as_ref(), &packet, &request).await }
+            })
+            .await
+        })
         .await;
         Ok(results
             .into_iter()
@@ -130,7 +138,7 @@ impl NameServer {
                 Url::parse(server).map_err(invalid)?;
                 return Ok(None);
             }
-            _ => return Err(invalid("unsupported WireGuard DNS nameserver scheme")),
+            _ => return Err(invalid("unsupported tunnel DNS nameserver scheme")),
         };
         if input == "system" && scheme == "udp" {
             return Ok(None);
@@ -144,7 +152,7 @@ impl NameServer {
             let url = Url::parse(&format!("dns://{input}")).map_err(invalid)?;
             let host = match url
                 .host()
-                .ok_or_else(|| invalid("missing WireGuard DNS nameserver host"))?
+                .ok_or_else(|| invalid("missing tunnel DNS nameserver host"))?
             {
                 url::Host::Ipv6(address) => address.to_string(),
                 host => host.to_string(),
@@ -170,14 +178,13 @@ struct Endpoint {
 impl Endpoint {
     async fn exchange(
         self,
-        session: &Session,
+        session: &impl Tunnel,
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
         let address = self.address;
         let stack = session
-            .stacks
-            .for_ip(address.ip())
+            .dns_stack(address.ip())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         match &self.transport {
             Transport::Quic(server) => {

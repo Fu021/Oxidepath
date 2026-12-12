@@ -1,5 +1,4 @@
 mod amnezia;
-mod dns;
 
 use std::{
     collections::VecDeque,
@@ -21,7 +20,7 @@ use tokio::{
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
-use tokio_smoltcp::{Net, UdpSocket};
+use tokio_smoltcp::UdpSocket;
 
 use crate::{
     config::{Config, LogLevel},
@@ -29,7 +28,12 @@ use crate::{
     tunnel::{Target, check_dialer_cycle, ip_device, ip_stream::TunnelStream, statistics::make_id},
 };
 
-use super::{Dialing, HealthHistory, datagram::DatagramTransport, group::invalid};
+use super::{
+    Dialing, HealthHistory,
+    datagram::DatagramTransport,
+    group::invalid,
+    ip_dns::{RemoteDns, Stack, Tunnel},
+};
 
 const QUEUE_SIZE: usize = 128;
 const MAX_PACKET: usize = u16::MAX as usize;
@@ -147,7 +151,7 @@ pub(crate) struct WireGuard {
     mtu: i64,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
-    remote_dns: Option<Arc<dns::RemoteDns>>,
+    remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
 }
 
@@ -210,7 +214,7 @@ impl WireGuard {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let remote_dns = (options.remote_dns_resolve && !options.dns.is_empty())
-            .then(|| dns::RemoteDns::new(&options.dns).map(Arc::new))
+            .then(|| RemoteDns::new(&options.dns).map(Arc::new))
             .transpose()?;
         Ok(Self {
             name: options.name,
@@ -514,14 +518,24 @@ impl WireGuard {
 }
 
 async fn resolve(
-    remote_dns: Option<&dns::RemoteDns>,
+    remote_dns: Option<&RemoteDns>,
     target: &Target,
     session: &Arc<Session>,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<Vec<SocketAddr>> {
     match remote_dns {
-        Some(remote) => remote.resolve(target, session, config, resolver).await,
+        Some(remote) => {
+            remote
+                .resolve(
+                    target,
+                    session,
+                    (true, session.stacks.ipv6.is_some()),
+                    config,
+                    resolver,
+                )
+                .await
+        }
         None => {
             config
                 .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
@@ -593,17 +607,19 @@ impl Routes {
     }
 }
 
-struct Stack {
-    address: IpAddr,
-    net: Net,
-}
-
 struct Session {
     stacks: Families<Stack>,
     peers: Vec<PeerHandle>,
     refreshed: Mutex<Instant>,
     routes: Arc<Routes>,
     tasks: Vec<JoinHandle<io::Result<()>>>,
+}
+
+impl Tunnel for Session {
+    fn dns_stack(&self, address: IpAddr) -> Option<&Stack> {
+        self.routes.peer(address)?;
+        self.stacks.for_ip(address)
+    }
 }
 
 struct PeerHandle {
@@ -857,7 +873,7 @@ fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
 pub(crate) struct Association {
     ipv4: Option<UdpSocket>,
     ipv6: Option<UdpSocket>,
-    remote_dns: Option<Arc<dns::RemoteDns>>,
+    remote_dns: Option<Arc<RemoteDns>>,
     session: Arc<Session>,
 }
 

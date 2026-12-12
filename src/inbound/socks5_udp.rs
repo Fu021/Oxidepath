@@ -13,7 +13,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{either::Either, sync::CancellationToken};
 
 use crate::{
     config::Config,
@@ -143,7 +143,6 @@ enum FramedAssociation {
     Sudoku(Box<SudokuAssociation>),
     Ssr(Box<SsrAssociation>),
     GostRelay(Box<GostRelayAssociation>),
-    Masque(Box<MasqueAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Vless(VlessAssociation),
     Vmess(Box<VmessAssociation>),
@@ -158,7 +157,6 @@ impl FramedAssociation {
             Self::Sudoku(association) => association.send(address, payload).await,
             Self::Ssr(association) => association.send(address, payload).await,
             Self::GostRelay(association) => association.send(address, payload).await,
-            Self::Masque(association) => association.send(address, payload).await,
             Self::TrustTunnel(association) => association.send(address, payload).await,
             Self::Vless(association) => association.send(address, payload).await,
             Self::Vmess(association) => association.send(address, payload).await,
@@ -173,7 +171,6 @@ impl FramedAssociation {
             Self::Sudoku(association) => association.receive().await,
             Self::Ssr(association) => association.receive().await,
             Self::GostRelay(association) => association.receive().await,
-            Self::Masque(association) => association.receive().await,
             Self::TrustTunnel(association) => association.receive().await,
             Self::Vless(association) => association.receive().await,
             Self::Vmess(association) => association.receive().await,
@@ -184,15 +181,25 @@ impl FramedAssociation {
 enum PacketAssociation {
     Hysteria(Box<hysteria::Association>),
     Hysteria2(hysteria2::Association),
+    Masque(Box<MasqueAssociation>),
     Tuic(TuicAssociation),
     WireGuard(Box<WireGuardAssociation>),
 }
 
 impl PacketAssociation {
+    fn ip_tunnel(&self) -> Option<Either<&MasqueAssociation, &WireGuardAssociation>> {
+        match self {
+            Self::Masque(association) => Some(Either::Left(association)),
+            Self::WireGuard(association) => Some(Either::Right(association)),
+            _ => None,
+        }
+    }
+
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
             Self::Hysteria(association) => association.send(address, payload).await,
             Self::Hysteria2(association) => association.send(address, payload).await,
+            Self::Masque(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
             Self::WireGuard(association) => association.send(address, payload).await,
         }
@@ -202,6 +209,7 @@ impl PacketAssociation {
         match self {
             Self::Hysteria(association) => association.receive().await,
             Self::Hysteria2(association) => association.receive().await,
+            Self::Masque(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
             Self::WireGuard(association) => association.receive().await,
         }
@@ -612,15 +620,21 @@ pub(super) async fn run_session(
                         Err(_) => continue,
                     }
                 }
-                let wireguard = if let Some((selection, ..)) = &route_info
+                let ip_tunnel = if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::WireGuard(proxy) = entry.udp_adapter()
+                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::WireGuard(_))
                 {
-                    let open = proxy.associate(config, snapshot.resolver.as_ref());
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    let open = async {
+                        match entry.udp_adapter() {
+                            Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Masque),
+                            Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
+                            _ => unreachable!(),
+                        }
+                    };
+                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await else {
                         break;
                     };
-                    Some(PacketAssociation::WireGuard(Box::new(opened)))
+                    Some(opened)
                 } else {
                     None
                 };
@@ -649,17 +663,13 @@ pub(super) async fn run_session(
                     if let Some(ip) = static_ip {
                         target.host = ip.to_string();
                     }
-                    let wireguard_resolver = match wireguard.as_ref().or(packet_association.as_ref()) {
-                        Some(PacketAssociation::WireGuard(association)) => Some(association.as_ref()),
-                        _ => None,
-                    };
+                    let ip_tunnel_resolver = ip_tunnel.as_ref().or(packet_association.as_ref()).and_then(PacketAssociation::ip_tunnel);
                     let lookup = tokio::time::timeout(Duration::from_secs(10), async {
-                        if let Some(association) = wireguard_resolver {
-                            association.resolve(&target, config, snapshot.resolver.as_ref()).await
-                        } else if direct_route {
-                            config.lookup_direct(&target.host, target.port, resolver).await
-                        } else {
-                            config.lookup(&target.host, target.port, resolver).await
+                        match ip_tunnel_resolver {
+                            Some(Either::Left(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
+                            Some(Either::Right(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
+                            None if direct_route => config.lookup_direct(&target.host, target.port, resolver).await,
+                            None => config.lookup(&target.host, target.port, resolver).await,
                         }
                     });
                     let mut addresses = match tokio::select! {
@@ -680,8 +690,8 @@ pub(super) async fn run_session(
                     else { continue };
                     address
                 };
-                if let Some(wireguard) = wireguard {
-                    packet_association = Some(wireguard);
+                if let Some(ip_tunnel) = ip_tunnel {
+                    packet_association = Some(ip_tunnel);
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
@@ -724,7 +734,7 @@ pub(super) async fn run_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::GostRelay(_) | Entry::Masque(_) | Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
+                    && matches!(entry.udp_adapter(), Entry::GostRelay(_) | Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
@@ -735,7 +745,6 @@ pub(super) async fn run_session(
                             }
                             Entry::Mieru(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mieru),
                             Entry::GostRelay(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::GostRelay),
-                            Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Masque),
                             Entry::Ssr(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Ssr),
                             Entry::Sudoku(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Sudoku),
                             Entry::TrustTunnel(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::TrustTunnel),

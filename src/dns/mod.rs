@@ -1130,6 +1130,14 @@ pub(crate) async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
     ipv6: bool,
     exchange: impl Fn(Message) -> Fut,
 ) -> Vec<IpAddr> {
+    lookup_addresses_for(host, (true, ipv6), exchange).await
+}
+
+pub(crate) async fn lookup_addresses_for<Fut: Future<Output = Option<Message>>>(
+    host: &str,
+    (query_ipv4, query_ipv6): (bool, bool),
+    exchange: impl Fn(Message) -> Fut,
+) -> Vec<IpAddr> {
     let Ok(name) = Name::from_ascii(host) else {
         return Vec::new();
     };
@@ -1145,10 +1153,13 @@ pub(crate) async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
                 .collect::<Vec<_>>()
         }
     };
-    let ipv4 = query(RecordType::A);
-    if !ipv6 {
-        return ipv4.await;
+    match (query_ipv4, query_ipv6) {
+        (false, false) => return Vec::new(),
+        (false, true) => return query(RecordType::AAAA).await,
+        (true, false) => return query(RecordType::A).await,
+        (true, true) => {}
     }
+    let ipv4 = query(RecordType::A);
     let ipv6 = query(RecordType::AAAA);
     tokio::pin!(ipv4, ipv6);
     let mut addresses = tokio::select! {

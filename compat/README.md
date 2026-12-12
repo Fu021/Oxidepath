@@ -61,7 +61,7 @@
 | SOCKS5 出站 | TCP CONNECT 和 UDP ASSOCIATE、用户名密码认证、IPv4/IPv6 及域名目标、跨目标复用 UDP 关联、显式和未指定的中继地址、控制连接关闭、代理列表与配置重载、TLS 信任链与名称校验、证书指纹和双向 TLS | 内置 CA 信任库、证书文件自动刷新、双栈代理服务器的中继地址选择、连接失败与重试边界 |
 | HTTP CONNECT 出站 | IPv4/IPv6 和域名目标、静态 hosts、Basic 认证、自定义请求头、HTTP/1.0 和 1.1 应答、响应头后首包、非 200 和畸形应答处理、TLS/SNI、证书指纹和双向 TLS、代理组和连接链 | 失败重试的时序和错误文案、证书信任库与刷新、上游代理链 |
 | Trojan 出站 | TCP/TLS、WebSocket early data、HTTP Upgrade 与 Fast Open、gRPC、`ss-opts`（Trojan-Go Shadowsocks AEAD 加密层），支持 IPv4/IPv6/域名目标、密码认证、SNI/ALPN、证书信任链、名称校验与固定指纹，Chrome、Firefox、Safari、iOS、Edge、QQ 客户端指纹及 `random`，TCP/TLS、WebSocket 和 gRPC 的 ECH 及其与浏览器指纹组合，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，`udp: true` 时同一会话承载多个目标、空数据报与大数据报分块，`select` 组和控制器列表 | Reality 的更多指纹边界、复用扩展和更多证书校验用例 |
-| MASQUE 出站 | `network: h3-l4proxy`，覆盖 HTTP/3 CONNECT、客户端证书、公钥校验与跳过、目标域名解析、IPv4/IPv6 TCP、QUIC 连接复用、控制器字段及配置校验。HTTP/2 胶囊和 HTTP/3 QUIC 数据报模式均覆盖 IPv4、IPv6、TCP 半关闭、空 UDP、本地源地址和隧道复用。HTTP/3 另验证默认模式、扩展 CONNECT 请求、标准及旧版 Datagram 设置、IPv4/IPv6 路由通告。 | 动态地址与路由胶囊处理、HTTP/3 超长数据报的 ICMP Packet Too Big 反馈、远端 DNS、拨号链、断线重连和拥塞控制差分 |
+| MASQUE 出站 | `network: h3-l4proxy`，覆盖 HTTP/3 CONNECT、客户端证书、公钥校验与跳过、目标域名解析、IPv4/IPv6 TCP、QUIC 连接复用、控制器字段及配置校验。HTTP/2 胶囊和 HTTP/3 QUIC 数据报模式均覆盖 IPv4、IPv6、TCP 半关闭、空 UDP、本地源地址和隧道复用。HTTP/3 另验证默认模式、扩展 CONNECT 请求、标准及旧版 Datagram 设置、IPv4/IPv6 路由通告。CONNECT-IP 的远端 DNS 覆盖 UDP、TCP、IPv6 解析器、截断后回退 TCP、静态 hosts 与 NXDOMAIN。 | 动态地址与路由胶囊处理、HTTP/3 超长数据报的 ICMP Packet Too Big 反馈、加密 DNS 差分、L4 远端 DNS、DNS 缓存时序、拨号链、断线重连和拥塞控制差分 |
 | GOST Relay 出站 | `type: gost-relay`、明文/TLS 与 smux v1 组合、域名 TCP 目标、IPv6 与空 UDP 数据报、`forward` 省略目标、认证拒绝、控制器字段及配置校验。用例检查请求 TLV 顺序、命令和网络类型。 | 失败后的通用拨号重试、其他 TLS 证书和指纹组合、更多 UDP 关联边界与拨号链差分 |
 | ShadowsocksR 出站 | `type: ssr` 的十种流加密、`none` 与 `dummy`，六种认证选项，HTTP GET/POST、随机头及 TLS 票据混淆。回环差分覆盖 IPv4/IPv6、TCP 域名、服务端先发、半关闭、原生 UDP、错误认证和配置校验，并观测 HTTP 头、TLS 扩展和认证元数据。验证明文和 Base64 订阅的 `ssr://` 链接、重名、协议参数及 TCP/UDP 转发。通过 SOCKS5 拨号链验证 TCP 和原生 UDP 转发。 | 更多拨号链组合、更多认证和混淆边界、失败握手的时序 |
 | Shadowsocks 出站 | `type: ss`，覆盖 Linux 节点级 TCP Fast Open、MPTCP、网卡和路由标记，以及原生 UDP、UoT 和拨号链的选项继承。支持传统 AES-GCM 和 ChaCha20-Poly1305，以及 AEAD-2022 AES-128/256-GCM、ChaCha20 和 ChaCha8 的 TCP 和原生 UDP，并支持 UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS）、`v2ray-plugin`（WebSocket/WSS、HTTP Upgrade/Fast Open、ECH、TLS 校验及 Mux）与 ShadowTLS v1–v3 插件（含浏览器指纹）。覆盖 IPv4/IPv6、TCP 域名、AES-GCM 多用户身份头、内联订阅、`select` 组与控制器列表 | AEAD-2022 AES-CCM、其他密码套件、gost-plugin 及其他插件 |
@@ -145,7 +145,7 @@ HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证�
 
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
-MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate target/debug/oxidepath` 复验，依赖 `trusttunnel_fixture` 的 HTTP/3 回环服务。HTTP/2 和 HTTP/3 CONNECT-IP 共用 `masque_ip_fixture`，分别使用 `python3 compat/run.py --masque-ip-only --candidate target/debug/oxidepath` 和 `python3 compat/run.py --masque-quic-only --candidate target/debug/oxidepath` 复验。
+MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate target/debug/oxidepath` 复验，依赖 `trusttunnel_fixture` 的 HTTP/3 回环服务。HTTP/2 和 HTTP/3 CONNECT-IP 共用 `masque_ip_fixture`，分别使用 `python3 compat/run.py --masque-ip-only --candidate target/debug/oxidepath` 和 `python3 compat/run.py --masque-quic-only --candidate target/debug/oxidepath` 复验。隧道内 DNS 使用 `python3 compat/run.py --masque-dns-only --candidate target/debug/oxidepath`。
 
 GOST Relay 可单独使用 `python3 compat/run.py --gost-relay-only --candidate target/debug/oxidepath` 复验。
 

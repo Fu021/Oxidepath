@@ -215,7 +215,7 @@ pub struct Settings {
     pub(crate) mode: Mode,
     pub(crate) find_process_mode: FindMode,
     log_level: LogLevel,
-    ipv6: bool,
+    pub(crate) ipv6: bool,
     pub(crate) sniffing: bool,
 }
 
