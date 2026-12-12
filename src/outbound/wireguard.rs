@@ -774,14 +774,23 @@ impl PeerSession {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
         let mut queued_on_expiry = VecDeque::new();
-        let mut keepalive_payload = Vec::new();
         let milliseconds = if self.timers.is_some() { 50 } else { 250 };
         let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // A peer with persistent keepalive starts a handshake even if the
+        // first routed packet belongs to a different peer.
+        self.tunnel.defer_handshake_confirmation();
+        let mut startup_keepalive = self.tunnel.persistent_keepalive().is_some();
+        if startup_keepalive {
+            let result = self
+                .tunnel
+                .format_handshake_initiation(&mut send_buffer, false);
+            self.handle(result, false).await?;
+        }
         ready.store(true, Ordering::Release);
         loop {
             let mut flush = false;
-            let mut keepalive = false;
+            let mut confirm = false;
             let result = tokio::select! {
                 update = updates.recv() => {
                     let Some(update) = update else { return Ok(()); };
@@ -844,7 +853,8 @@ impl PeerSession {
                     {
                         self.active_reserved = reserved;
                     }
-                    flush = matches!(result, TunnResult::WriteToNetwork(_));
+                    confirm = packet[0] == 2 && matches!(result, TunnResult::Done);
+                    flush = confirm || matches!(result, TunnResult::WriteToNetwork(_));
                     result
                 },
                 _ = timer.tick() => match &mut self.timers {
@@ -858,12 +868,8 @@ impl PeerSession {
                             Some(Action::Handshake) => self.tunnel.format_handshake_initiation(&mut send_buffer, false),
                             Some(Action::Retry) => self.tunnel.format_handshake_initiation(&mut send_buffer, true),
                             Some(Action::Keepalive) if timers.can_send_keepalive() => {
-                                keepalive = true;
-                                keepalive_payload.clear();
-                                if let Some(codec) = &mut self.amnezia {
-                                    codec.pad_transport(&mut keepalive_payload, self.mtu);
-                                }
-                                self.tunnel.encapsulate(&keepalive_payload, &mut send_buffer)
+                                self.send_keepalive(&mut send_buffer).await?;
+                                continue;
                             }
                             Some(Action::Keepalive) => {
                                 timers.request_refresh();
@@ -875,13 +881,21 @@ impl PeerSession {
                     None => self.tunnel.update_timers(&mut send_buffer),
                 },
             };
-            self.handle(result, keepalive).await?;
+            self.handle(result, false).await?;
             if flush {
+                // Persistent keepalive was staged before any application data.
+                // Otherwise either queue can supply confirmation at counter 0.
+                if confirm && startup_keepalive {
+                    self.send_keepalive(&mut send_buffer).await?;
+                    startup_keepalive = false;
+                    confirm = false;
+                }
                 loop {
                     let result = self.tunnel.decapsulate(None, &[], &mut send_buffer);
                     if !matches!(result, TunnResult::WriteToNetwork(_)) {
                         break;
                     }
+                    confirm = false;
                     self.handle(result, false).await?;
                 }
                 if self
@@ -890,6 +904,7 @@ impl PeerSession {
                     .is_some_and(|timers| !timers.session_expired())
                 {
                     while let Some(mut packet) = queued_on_expiry.pop_front() {
+                        confirm = false;
                         if let Some(codec) = &mut self.amnezia {
                             codec.pad_transport(&mut packet, self.mtu);
                         }
@@ -897,8 +912,20 @@ impl PeerSession {
                         self.handle(result, false).await?;
                     }
                 }
+                if confirm {
+                    self.send_keepalive(&mut send_buffer).await?;
+                }
             }
         }
+    }
+
+    async fn send_keepalive(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        let mut payload = Vec::new();
+        if let Some(codec) = &mut self.amnezia {
+            codec.pad_transport(&mut payload, self.mtu);
+        }
+        let result = self.tunnel.encapsulate(&payload, buffer);
+        self.handle(result, true).await
     }
 
     async fn handle(&mut self, result: TunnResult<'_>, keepalive: bool) -> io::Result<()> {
@@ -939,7 +966,8 @@ impl PeerSession {
 
 fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
     match (kind, result) {
-        (1 | 2, TunnResult::WriteToNetwork(reply)) => matches!(reply.first(), Some(2 | 4)),
+        (1, TunnResult::WriteToNetwork(reply)) => reply.first() == Some(&2),
+        (2, TunnResult::Done) => true,
         (
             4,
             TunnResult::Done | TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..),
@@ -991,6 +1019,48 @@ impl Association {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_confirmation_preserves_counter_zero_for_queued_data() {
+        for defer in [false, true] {
+            let left = StaticSecret::from([1; 32]);
+            let right = StaticSecret::from([2; 32]);
+            let left_public = PublicKey::from(&left);
+            let mut sender = Tunn::new(left, PublicKey::from(&right), None, None, 1, None);
+            let mut peer = Tunn::new(right, left_public, None, None, 2, None);
+            if defer {
+                sender.defer_handshake_confirmation();
+            }
+            let mut tx = [0; 256];
+            let mut rx = [0; 256];
+            let mut payload = [0; 20];
+            payload[0] = 0x45;
+            payload[3] = 20;
+            let TunnResult::WriteToNetwork(init) = sender.encapsulate(&payload, &mut tx) else {
+                panic!("expected handshake initiation");
+            };
+            let TunnResult::WriteToNetwork(response) = peer.decapsulate(None, init, &mut rx) else {
+                panic!("expected handshake response");
+            };
+            let result = sender.decapsulate(None, response, &mut tx);
+            if defer {
+                assert!(matches!(result, TunnResult::Done));
+            } else {
+                assert!(matches!(result, TunnResult::WriteToNetwork(p) if p.len() == 32));
+            }
+            // A replay must never be treated as another confirmation request.
+            let replay = sender.decapsulate(None, response, &mut tx);
+            assert!(!authenticated(2, &replay));
+            let TunnResult::WriteToNetwork(data) = sender.decapsulate(None, &[], &mut tx) else {
+                panic!("expected queued packet");
+            };
+            assert_eq!(data[8..16], u64::from(!defer).to_le_bytes());
+            assert!(matches!(
+                peer.decapsulate(None, data, &mut rx),
+                TunnResult::WriteToTunnelV4(p, _) if p == payload
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn packets_are_admitted_only_after_the_selected_peer_starts() {

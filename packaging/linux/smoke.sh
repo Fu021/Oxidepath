@@ -44,6 +44,7 @@ trap cleanup EXIT
 mkdir "$test_root/bundle" "$test_root/origin"
 tar -xzf "$archive" -C "$test_root/bundle" --strip-components=1
 test -x "$test_root/bundle/oxidepath"
+test -s "$test_root/bundle/LICENSE-boringtun"
 export HOME="$test_root/home" XDG_CONFIG_HOME="$test_root/config"
 unset CLASH_HOME_DIR CLASH_CONFIG_FILE
 binary="$HOME/.local/bin/oxidepath"

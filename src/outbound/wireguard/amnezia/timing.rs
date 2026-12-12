@@ -143,6 +143,12 @@ impl Timers {
         self.refresh = true;
     }
 
+    fn may_initiate(&self, now: Instant) -> bool {
+        self.last_initiation.is_none_or(|last| {
+            now.duration_since(last) >= seconds(*self.profile.rekey_timeout.start())
+        })
+    }
+
     pub(in crate::outbound::wireguard) fn sent(&mut self, packet: &[u8], keepalive: bool) {
         let kind = packet[0];
         if kind == super::COOKIE {
@@ -201,8 +207,10 @@ impl Timers {
                     .saturating_sub(*self.profile.keepalive_timeout.start())
                     .saturating_sub(*self.profile.rekey_timeout.start());
                 if now.duration_since(session.since) > seconds(threshold) {
-                    self.refresh = true;
+                    // The receive-side refresh is a one-shot attempt. A recent
+                    // handshake suppresses it instead of scheduling it for later.
                     session.refreshed_on_receive = true;
+                    self.refresh |= self.may_initiate(now);
                 }
             }
         }
@@ -238,9 +246,7 @@ impl Timers {
         }
         if self.retry.is_none()
             && (self.refresh || self.unanswered.is_some_and(|deadline| now >= deadline))
-            && self.last_initiation.is_none_or(|last| {
-                now.duration_since(last) >= seconds(*self.profile.rekey_timeout.start())
-            })
+            && self.may_initiate(now)
         {
             self.unanswered = None;
             return Some(Action::Handshake);
@@ -304,7 +310,26 @@ fn jitter() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, Timers};
+    use super::{Action, Options, Timers};
+
+    #[test]
+    fn suppressed_receive_refresh_is_not_deferred_until_expiry() {
+        let options = Options {
+            reject_after_time: "1".into(),
+            rekey_timeout: "1".into(),
+            ..Options::default()
+        };
+        let mut timers = Timers::new(options.compile().unwrap(), 0);
+        let now = std::time::Instant::now();
+        timers.last_initiation = Some(now);
+        timers.session_established(true, now - std::time::Duration::from_millis(1), 1);
+        timers.received(&[super::super::TRANSPORT], true);
+        assert!(timers.session.as_ref().unwrap().refreshed_on_receive);
+        timers.last_initiation = None;
+        assert!(timers.tick().is_none());
+        timers.request_refresh();
+        assert!(matches!(timers.tick(), Some(Action::Handshake)));
+    }
 
     #[test]
     fn padded_keepalive_does_not_start_a_data_timeout() {

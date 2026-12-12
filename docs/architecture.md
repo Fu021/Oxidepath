@@ -22,7 +22,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/inbound/`、`listener.PatchInboundListeners` | `inbound/named.rs` 解析命名监听器。`runtime.rs` 管理按名称替换和移除的顺序，配置快照按实际绑定的 TCP、UDP 地址检查回环。 |
 | `listener/sing_vless/`、`listener/trojan/` | `inbound/vless.rs`、`inbound/trojan.rs` |
 | `listener/sing_vmess/`、`listener/sing_shadowsocks/` | `inbound/vmess.rs`（握手在 `tunnel/vmess.rs`）、`inbound/shadowsocks.rs`。VMess 与 VLESS 共用 `inbound/v2ray_mux.rs`。 |
-| `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`outbound/wireguard/device.rs` 连接用户态 TCP/UDP 栈 |
+| `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`tunnel/ip_device.rs` 连接用户态 TCP/UDP 栈 |
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
 | `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`vendor/quinn-proto-jls/` 的 `TransportConfig::shadowquic` 开关控制双向 Initial 填充、QUIC 固定位、突发发送、握手重传、往返时间采样和路径 MTU 探测间隔，默认关闭。开启时两端都不协商随机化固定位，避免有效短包进入回退路径。分包的 ClientHello 在认证完成前由 `connection/jls.rs` 按连接、来源 IP 和监听器限制缓存，成功后释放，认证失败时按原顺序回退。`tunnel/shadowquic/` 负责带宽协商和按连接切换拥塞控制器，和 Hysteria2 共用 `tunnel/brutal.rs` 的丢包补偿算法。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
@@ -55,6 +55,12 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `dns/`、`component/resolver/`、`component/fakeip/` | `dns/` |
 | `hub/route/` | `controller.rs` |
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/` |
+
+## WireGuard 会话确认
+
+`outbound/wireguard.rs` 在收到已验证的握手应答后，先检查启动时是否已安排持续保活，再处理 BoringTun 等待握手的报文和 AmneziaWG 等待新密钥的报文。若没有待发内容，才单独发送空确认。首个传输包使用新密钥的计数器 0。AmneziaWG v3 的空确认和定时保活共用加密前的填充逻辑。
+
+`vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
 ## QUIC 接收窗口
 

@@ -29,6 +29,7 @@ trap 'rm -rf -- "$staging"' EXIT
 bundle="$staging/$name"
 install -Dm 0755 -- "$binary" "$bundle/oxidepath"
 install -m 0644 -- "$packaging/config.example.yaml" "$packaging/README.md" "$repo/LICENSE" "$bundle/"
+install -m 0644 -- "$repo/vendor/boringtun/LICENSE" "$bundle/LICENSE-boringtun"
 git -C "$repo" rev-parse HEAD > "$bundle/REVISION"
 
 (

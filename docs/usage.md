@@ -1271,7 +1271,9 @@ v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-t
 
 隧道建立后，`keepalive-timeout` 和 `persistent-keepalive` 触发的空保活包也应用内容填充。例如 `content-padding-addition: 17` 在窗口足够时将 32 字节的保活包填到 49 字节。若还设了 `s4: 9`，加上前缀共 58 字节。配置了非零内容填充范围时，`random-trailers` 不会再给保活包叠加随机长度。
 
-v3 的握手确认包、重试耗尽与密钥过期边界、Cookie 边界仍待验证。
+握手完成时，有待发送的数据可以直接作为确认。启用 `persistent-keepalive` 后，隧道启动时也会主动与尚无业务流量的对端握手。v3 在没有待发数据时发送的空确认沿用保活包的填充设置。
+
+v3 的重试耗尽与密钥过期边界、冷启动时的 `s4` 前缀和 Cookie 边界仍待验证。
 
 ## 配置 Hysteria2 入站
 
