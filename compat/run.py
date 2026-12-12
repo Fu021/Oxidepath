@@ -177,6 +177,7 @@ from rule_provider_cases import exercise_rule_providers
 from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
+from shadowsocks_early_cases import exercise_shadowsocks_early
 from shadowsocks_inbound_cases import exercise_shadowsocks_inbound
 from vmess_inbound_cases import exercise_vmess_inbound
 from shadowsocks_plugin_cases import exercise_shadowsocks_plugins
@@ -1246,6 +1247,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
     results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))
+    results.update(exercise_shadowsocks_early(binary, reference, running_service))
     results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ss_socket_options(binary, reference))
     results.update(exercise_snell_socket_options(binary, reference))
@@ -1367,6 +1369,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--ss-early-only", dest="subset", action="store_const", const="ss-early",
+                          help="Run only Shadowsocks first-write and server greeting cases.")
     protocol.add_argument("--ssr-only", dest="subset", action="store_const", const="ssr",
                           help="Run only the ShadowsocksR cases.")
     protocol.add_argument("--gost-plugin-only", dest="subset", action="store_const", const="ss-gost",
@@ -1443,6 +1447,8 @@ def main():
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "ss-early":
+                    return exercise_shadowsocks_early(binary, reference, running_service)
                 if args.subset == "ssr":
                     return exercise_ssr(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "shadowquic-extension":

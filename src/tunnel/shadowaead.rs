@@ -150,6 +150,8 @@ impl Cipher {
                 frame: vec![0; self.key_len()],
                 offset: 0,
             },
+            destination: None,
+            flushing_destination: false,
             writer: StreamWriter {
                 key: None,
                 frame: Vec::new(),
@@ -174,6 +176,8 @@ pub(crate) struct Stream<S> {
     socket: S,
     cipher: Cipher,
     reader: StreamReader,
+    destination: Option<Vec<u8>>,
+    flushing_destination: bool,
     writer: StreamWriter,
 }
 
@@ -310,13 +314,49 @@ impl StreamWriter {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Stream<S> {
+impl<S: AsyncWrite + Unpin> Stream<S> {
+    /// The first write can carry the address and application data in one AEAD
+    /// chunk. A read or explicit flush must still support server-first protocols.
+    pub(crate) fn with_destination(mut self, address: Vec<u8>) -> Self {
+        self.destination = Some(address);
+        self
+    }
+
+    fn queue_payload(&mut self, payload: &[u8]) -> io::Result<usize> {
+        if let Some(mut address) = self.destination.take() {
+            let count = payload.len().min(MAX_CHUNK - address.len());
+            address.extend_from_slice(&payload[..count]);
+            self.writer.queue(&self.cipher, &address)?;
+            Ok(count)
+        } else {
+            let count = payload.len().min(MAX_CHUNK);
+            if count > 0 {
+                self.writer.queue(&self.cipher, &payload[..count])?;
+            }
+            Ok(count)
+        }
+    }
+
+    fn start_if_idle(&mut self) -> io::Result<()> {
+        if self.destination.is_some() {
+            self.queue_payload(&[])?;
+            self.flushing_destination = true;
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        if output.remaining() != 0 && (stream.destination.is_some() || stream.flushing_destination)
+        {
+            ready!(Pin::new(&mut *stream).poll_flush(context))?;
+        }
         stream
             .reader
             .poll_read(&mut stream.socket, &stream.cipher, context, output)
@@ -331,9 +371,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stream<S> {
     ) -> Poll<io::Result<usize>> {
         let stream = self.get_mut();
         ready!(stream.writer.poll_drain(&mut stream.socket, context))?;
-        let count = payload.len().min(MAX_CHUNK);
-        if count != 0 {
-            stream.writer.queue(&stream.cipher, &payload[..count])?;
+        if payload.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let count = stream.queue_payload(payload)?;
+        if !stream.writer.frame.is_empty() {
             let _ = stream.writer.poll_drain(&mut stream.socket, context)?;
         }
         Poll::Ready(Ok(count))
@@ -341,13 +383,66 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        stream.start_if_idle()?;
         ready!(stream.writer.poll_drain(&mut stream.socket, context))?;
-        Pin::new(&mut stream.socket).poll_flush(context)
+        ready!(Pin::new(&mut stream.socket).poll_flush(context))?;
+        stream.flushing_destination = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        stream.start_if_idle()?;
         ready!(stream.writer.poll_drain(&mut stream.socket, context))?;
         Pin::new(&mut stream.socket).poll_shutdown(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn first_write_reserves_address_space_and_survives_short_writes() -> io::Result<()> {
+        let cipher = Cipher::parse("aes-128-gcm", "test")?;
+        let (a, b) = duplex(31);
+        let address = vec![1, 127, 0, 0, 1, 0, 80];
+        let body = vec![0xa5; MAX_CHUNK + 100];
+        let mut writer = cipher.stream(a).with_destination(address.clone());
+        let mut reader = cipher.stream(b);
+        let send = async {
+            let n = writer.write(&body).await?;
+            assert_eq!(n + address.len(), MAX_CHUNK);
+            writer.write_all(&body[n..]).await?;
+            writer.shutdown().await
+        };
+        let mut received = Vec::new();
+        tokio::try_join!(send, reader.read_to_end(&mut received))?;
+        assert_eq!(received, [address, body].concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_first_sends_address_before_waiting_for_greeting() -> io::Result<()> {
+        let cipher = Cipher::parse("aes-128-gcm", "test")?;
+        let (a, b) = duplex(5);
+        let address = vec![1, 127, 0, 0, 1, 0, 80];
+        let mut client = cipher.stream(a).with_destination(address.clone());
+        let mut server = cipher.stream(b);
+        let greet = async {
+            let mut received = [0; 7];
+            server.read_exact(&mut received).await?;
+            assert_eq!(received.as_slice(), address);
+            server.write_all(b"hello").await?;
+            server.flush().await
+        };
+        let mut greeting = [0; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(greet, client.read_exact(&mut greeting))
+        })
+        .await??;
+        assert_eq!(&greeting, b"hello");
+        Ok(())
     }
 }

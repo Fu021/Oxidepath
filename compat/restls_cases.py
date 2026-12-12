@@ -1,12 +1,8 @@
 """ResTLS 的配置、双向回环互通和原始流回退。"""
-from contextlib import contextmanager
 import json
 from pathlib import Path
-import select
-import socket
 import ssl
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
 
 from anytls_shadowtls_cases import OUTER_PASSWORD, SERVER_NAME, handshake_origin
 from controller_cases import LOOPBACK
@@ -14,7 +10,7 @@ from jls_cases import SS, SS2022, SNELL, TLS_NODES, fallback_echo, tls_hello
 from reload_cases import available_ports
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from snell_cases import SnellOrigin, snell_probe
-from tls_fixtures import certificate_authority, issue_certificate
+from tls_fixtures import certificate_authority, client_record_sizes, issue_certificate
 from udp_cases import round_trip, udp_socket
 
 
@@ -164,58 +160,13 @@ def datagrams(proxy, socks_address):
             return False
 
 
-@contextmanager
-def client_record_sizes(upstream):
-    """透明转发一条连接，按 TLS 记录头统计客户端的应用记录长度。"""
-    stop = Event()
-    sizes = []
-    with socket.create_server((LOOPBACK, 0)) as listener:
-        def forward():
-            while not stop.is_set():
-                if select.select([listener], [], [], 0.1)[0]:
-                    break
-            else:
-                return
-            client, _ = listener.accept()
-            with client, socket.create_connection((LOOPBACK, upstream), timeout=3) as server:
-                buffer = bytearray()
-                try:
-                    while not stop.is_set():
-                        for source in select.select([client, server], [], [], 0.1)[0]:
-                            data = source.recv(65536)
-                            if not data:
-                                return
-                            if source == client:
-                                buffer.extend(data)
-                                while len(buffer) >= 5:
-                                    size = int.from_bytes(buffer[3:5], "big")
-                                    if len(buffer) < size + 5:
-                                        break
-                                    if buffer[0] == 23:
-                                        sizes.append(size)
-                                    del buffer[:size + 5]
-                                server.sendall(data)
-                            else:
-                                client.sendall(data)
-                except (ConnectionError, TimeoutError):
-                    pass
-
-        worker = Thread(target=forward, daemon=True)
-        worker.start()
-        try:
-            yield listener.getsockname()[1], sizes
-        finally:
-            stop.set()
-            worker.join()
-
-
 def response_order(binary, reference, running_service, ready, origin, cover, trust, label):
     # 首条记录只发送 32 字节。长域名使剩余应用数据超过 150 字节，
     # 单独的随机回应即使算上 TLS 1.2 显式 nonce 也不会达到这一长度。
     host = ".".join(["x" * 55] * 3 + ["test"])
     results = {}
     for replies in (0, 1, 2):
-        port, proxy, mixed = available_ports(3, udp=True)
+        port, mixed = available_ports(2, udp=True)
         outer = SERVER | {"dest": f"{LOOPBACK}:{cover}", "restls-script": f"181<{replies},1200"}
         entry = listener("ss", port) | SS | {"res-tls": outer}
         server = {
@@ -223,6 +174,7 @@ def response_order(binary, reference, running_service, ready, origin, cover, tru
         }
         with running_service(reference, json.dumps(server), mixed), client_record_sizes(port) as (gateway, sizes):
             wait_for_stream(mixed, ready)
+            proxy, = available_ports(1, udp=True)
             options = OPTIONS | {"restls-script": "32<1", "version-hint": label}
             node = {
                 "name": "Relay", "type": "ss", "server": LOOPBACK, "port": gateway,

@@ -164,6 +164,8 @@ MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate ta
 
 运行 `python3 compat/run.py --tlsmirror-only --candidate target/debug/oxidepath` 可复验 VMess TLSMirror。共 170 项，含 62 项配置、16 项监听器校验与启动观测、92 项互通和请求观测。VLESS 无证书时固定版可能在启动期间短暂绑定端口，用完整请求的回显判断服务是否可用。
 
+运行 `python3 compat/run.py --ss-early-only --candidate target/debug/oxidepath` 可复验 Shadowsocks 的 18 项首包行为。使用 AES-128-GCM，分别搭配 JLS、ShadowTLS v1 至 v3、ResTLS 的 TLS 1.2 和 1.3。回环中继检查目标地址是否与 CONNECT 中已到达的 5 字节或 1024 字节数据一起加密。等待服务端问候时先单独发送目标地址。ShadowTLS v1 统计握手后的字节总数，其余组合检查对应的 TLS 记录长度。AEAD-2022 和大首包分片时序尚未纳入这组观测。
+
 运行 `python3 compat/run.py --gost-plugin-only --candidate target/debug/oxidepath` 可复验 53 项 Shadowsocks `gost-plugin` 行为。回环中继记录 HTTP 请求和 TLS 握手，校验默认 smux v1 的首条子流编号为 3，并将解封后的字节交给固定版 Shadowsocks 监听器。原生 UDP 与分享链接另接普通 Shadowsocks 监听器验证。
 
 运行 `python3 compat/run.py --kcptun-only --candidate target/debug/oxidepath` 可复验 260 项 KcpTun 行为。双向用例分别让候选端连接固定版、让固定版连接候选端。覆盖 `aes`、`aes-128`、`aes-192`、`aes-128-gcm`、`cast5`、`blowfish`、`twofish`、`3des`、`tea`、`xtea`、`salsa20`、`xor`、`none`、`null` 和未知名称。回环中继记录源端口变化，在 Linux 上读取双向 IPv4 TOS。配置校验和实际建连分别验证，例如超大 `framesize` 通过配置检查后仍无法传输。

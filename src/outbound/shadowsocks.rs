@@ -371,6 +371,12 @@ impl Shadowsocks {
         let mut address = Vec::new();
         encode_socks_address(target, &mut address)?;
         let mut stream = credentials.stream(socket);
+        if matches!(
+            self.plugin,
+            Plugin::ResTls(_) | Plugin::ShadowTls(_) | Plugin::Jls(_)
+        ) {
+            return Ok(Either::Left(stream.with_destination(address)));
+        }
         stream.write_all(&address).await?;
         stream.flush().await?;
         Ok(Either::Left(stream))
