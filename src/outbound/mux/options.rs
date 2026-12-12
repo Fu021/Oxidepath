@@ -3,7 +3,8 @@ use std::io;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::outbound::{group::invalid, scalar::Scalar};
+use super::brutal::Rates;
+use crate::outbound::{group::invalid, hysteria2::bytes_per_second, scalar::Scalar};
 
 pub(super) struct Options {
     pub enabled: bool,
@@ -14,7 +15,7 @@ pub(super) struct Options {
     pub padding: bool,
     pub statistic: bool,
     pub only_tcp: bool,
-    pub brutal: bool,
+    pub brutal: Option<Rates>,
 }
 
 impl Options {
@@ -34,17 +35,25 @@ impl Options {
     }
 }
 
-pub(crate) fn listener_padding(options: Option<Value>) -> io::Result<bool> {
+#[derive(Default)]
+pub(crate) struct ListenerOptions {
+    pub padding: bool,
+    pub brutal: Option<Rates>,
+}
+
+pub(crate) fn listener_options(options: Option<Value>) -> io::Result<ListenerOptions> {
     let Some(options) = options else {
-        return Ok(false);
+        return Ok(ListenerOptions::default());
     };
     let fields = Fields(
         options
             .as_object()
             .ok_or_else(|| invalid("mux-option must be a mapping"))?,
     );
-    fields.brutal("brutal")?;
-    fields.flag("padding")
+    Ok(ListenerOptions {
+        brutal: fields.brutal("brutal")?,
+        padding: fields.flag("padding")?,
+    })
 }
 
 struct Fields<'a>(&'a Map<String, Value>);
@@ -94,9 +103,9 @@ impl Fields<'_> {
             .map_err(invalid)
     }
 
-    fn brutal(&self, key: &str) -> io::Result<bool> {
+    fn brutal(&self, key: &str) -> io::Result<Option<Rates>> {
         let Some(value) = self.get(key) else {
-            return Ok(false);
+            return Ok(None);
         };
         let fields = Fields(
             value
@@ -104,8 +113,8 @@ impl Fields<'_> {
                 .ok_or_else(|| invalid(format!("{key} must be a mapping")))?,
         );
         // The reference validates both rates even when Brutal is disabled.
-        fields.text("up")?;
-        fields.text("down")?;
-        fields.flag("enabled")
+        let send = bytes_per_second(&fields.text("up")?);
+        let receive = bytes_per_second(&fields.text("down")?);
+        Ok(fields.flag("enabled")?.then_some(Rates { send, receive }))
     }
 }

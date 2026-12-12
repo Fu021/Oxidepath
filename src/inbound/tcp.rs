@@ -450,7 +450,21 @@ pub async fn listen(
         let protocol = binding.protocol;
         tokio::spawn(async move {
             let debug = snapshot.config.log_level() == LogLevel::Debug;
-            if let Err(error) = handle(stream, snapshot, manager, protocol, inbound, local).await
+            let socket = match &inbound {
+                Listener::Named(listener) if listener.mux.brutal.is_some() => {
+                    socket2::SockRef::from(&stream).try_clone().ok()
+                }
+                _ => None,
+            };
+            let connection = handle(stream, snapshot, manager, protocol, inbound, local);
+            let result = if let Some(socket) = socket {
+                crate::outbound::mux::brutal::INBOUND
+                    .scope(socket, Box::pin(connection))
+                    .await
+            } else {
+                connection.await
+            };
+            if let Err(error) = result
                 && debug
             {
                 eprintln!("oxidepath: {peer}: {error}");

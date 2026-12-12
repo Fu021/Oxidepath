@@ -390,7 +390,7 @@ pub(crate) fn bandwidth<'de, Input: Deserializer<'de>>(input: Input) -> Result<u
         .map_err(Input::Error::custom)
 }
 
-fn bytes_per_second(value: &str) -> u64 {
+pub(super) fn bytes_per_second(value: &str) -> u64 {
     if let Ok(mbps) = value.parse::<i64>() {
         return u64::try_from(mbps)
             .unwrap_or_default()

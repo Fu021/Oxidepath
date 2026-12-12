@@ -286,7 +286,7 @@ impl Peer {
             && let Listener::Named(listener) = &self.listener
             && listener.server.is_some()
         {
-            return Some(listener.mux_padding);
+            return Some(listener.mux.padding);
         }
         None
     }

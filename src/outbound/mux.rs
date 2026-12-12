@@ -1,3 +1,4 @@
+pub(crate) mod brutal;
 mod options;
 pub(crate) mod padding;
 pub(crate) mod smux;
@@ -18,7 +19,7 @@ use axum::http::{Method, Request};
 use futures_util::future::BoxFuture;
 use hyper::body::Bytes;
 use options::Options;
-pub(crate) use options::listener_padding;
+pub(crate) use options::{ListenerOptions, listener_options};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Mutex,
@@ -174,6 +175,10 @@ impl Mux {
         })))
     }
 
+    pub(crate) fn uses_brutal(&self) -> bool {
+        self.options.brutal.is_some()
+    }
+
     pub fn connect<'a>(
         &'a self,
         target: &'a Target,
@@ -276,7 +281,8 @@ impl Mux {
 
     fn reuse(&self, active: usize, connections: usize) -> bool {
         let options = &self.options;
-        active == 0
+        self.options.brutal.is_some()
+            || active == 0
             || if options.max_connections > 0 {
                 connections as i64 >= options.max_connections
                     || (active as i64) < options.min_streams
@@ -290,15 +296,17 @@ impl Mux {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Session> {
-        if self.options.brutal {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         let target = Target {
             host: DESTINATION.to_owned(),
             port: PORT,
         };
         let policy = Policy::Proxy(Arc::clone(&self.inner));
-        let (stream, remote) = dial_policy(&policy, &target, config, resolver).await?;
+        let dial = dial_policy(&policy, &target, config, resolver);
+        let ((stream, remote), socket) = if self.options.brutal.is_some() {
+            Box::pin(brutal::capture(dial)).await?
+        } else {
+            (dial.await?, None)
+        };
         let mut stream: BoxedProxyStream = Box::new(stream);
         if self.options.statistic {
             let selection = Selection {
@@ -336,6 +344,9 @@ impl Mux {
             }
             Protocol::Yamux => Transport::Yamux(yamux::Client::new(stream)),
         };
+        if let Some(brutal) = self.options.brutal {
+            brutal.exchange(transport.open().await?, socket).await?;
+        }
         Ok(Session {
             transport,
             active: AtomicUsize::new(0),

@@ -28,7 +28,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
     sync::{Mutex as AsyncMutex, mpsc, watch},
     task::AbortHandle,
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 use super::{
@@ -238,16 +238,7 @@ pub(crate) async fn retry_handshake<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
-    let mut result = attempt().await;
-    for exponent in 0..9 {
-        if !result.as_ref().is_err_and(is_handshake_timeout) {
-            break;
-        }
-        let delay = rand::rng().random_range(10..=(10u64 << exponent).min(1000));
-        sleep(Duration::from_millis(delay)).await;
-        result = attempt().await;
-    }
-    result
+    super::retry_dial(attempt, is_handshake_timeout).await
 }
 
 impl Dialer {

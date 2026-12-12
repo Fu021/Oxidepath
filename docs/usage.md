@@ -172,6 +172,10 @@ proxies:
 
 `smux` 的开关接受布尔值或整数，`null` 使用默认值。`max-connections`、`min-streams` 和 `max-streams` 接受整数，也可写成整数文本，例如 `"0x10"` 表示 16。建议直接写十进制整数，带前导零的字符串会按八进制解析。选项名优先匹配原拼写，找不到时再忽略大小写。即使关闭复用，也会校验选项的类型。
 
+Linux 上可通过出站的 `smux.brutal-opts` 和命名监听器的 `mux-option.brutal` 协商 TCP Brutal 带宽。两端都设为 `enabled: true`，并用 `up` 和 `down` 指定发送和接收速率。速率数字默认按 Mbps 解释，也可写成 `"120 KBps"`。每端的发送速率取本端 `up` 与对端 `down` 的较小值。
+
+服务端需要能在底层 TCP 连接上启用 Linux 的 `tcp-brutal` 模块。未开启协商或模块不可用时，服务端会向客户端返回错误。若对端已同意协商，本地客户端即使无法启用该模块也会继续转发。实际带宽和拥塞窗口尚未在装有模块的主机上验证。
+
 ## 流量域名探测
 
 设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名、HTTP/2 的 `:authority` 或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。配置 QUIC 后，也可从 UDP Initial 数据报提取 SNI，回包保留原目标地址。

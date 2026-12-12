@@ -212,7 +212,7 @@ pub(crate) struct NamedListener {
     pub(super) restls: Option<Box<super::restls::Server>>,
     pub(super) shadow_tls: Option<Box<super::shadowtls::Options>>,
     pub(super) tls: Option<TlsAcceptor>,
-    pub(super) mux_padding: bool,
+    pub(super) mux: crate::outbound::mux::ListenerOptions,
     pub proxy: String,
     pub rule: String,
     addresses: Vec<SocketAddr>,
@@ -870,7 +870,7 @@ impl NamedListener {
             restls,
             shadow_tls,
             tls,
-            mux_padding: match protocol {
+            mux: match protocol {
                 Protocol::Shadowsocks
                 | Protocol::Trojan
                 | Protocol::Vless
@@ -878,9 +878,9 @@ impl NamedListener {
                 | Protocol::Tuic
                 | Protocol::Hysteria2
                 | Protocol::ShadowQuic
-                | Protocol::Sudoku => crate::outbound::mux::listener_padding(raw.mux_option)
+                | Protocol::Sudoku => crate::outbound::mux::listener_options(raw.mux_option)
                     .map_err(|error| error.to_string())?,
-                _ => false,
+                _ => Default::default(),
             },
             proxy: raw.proxy,
             rule: raw.rule,
@@ -933,7 +933,7 @@ impl NamedListener {
             restls: None,
             shadow_tls: None,
             tls: None,
-            mux_padding: false,
+            mux: Default::default(),
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: Vec::new(),

@@ -174,9 +174,37 @@ pub(crate) async fn dial(
     let attempt = || dial_policy(policy, &route.target, config, resolver);
     if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Hysteria2(_))) {
         hysteria2::retry_handshake(attempt).await
+    } else if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Mux(mux) if mux.uses_brutal()))
+    {
+        retry_dial(attempt, |error| {
+            error.kind() == io::ErrorKind::ConnectionRefused
+        })
+        .await
     } else {
         attempt().await
     }
+}
+
+async fn retry_dial<Value, Attempt>(
+    attempt: impl Fn() -> Attempt,
+    retryable: impl Fn(&io::Error) -> bool,
+) -> io::Result<Value>
+where
+    Attempt: Future<Output = io::Result<Value>>,
+{
+    use rand::Rng;
+    use tokio::time::{Duration, sleep};
+
+    let mut result = attempt().await;
+    for exponent in 0..9 {
+        if !result.as_ref().is_err_and(&retryable) {
+            break;
+        }
+        let delay = rand::rng().random_range(10..=(10u64 << exponent).min(1000));
+        sleep(Duration::from_millis(delay)).await;
+        result = attempt().await;
+    }
+    result
 }
 
 pub(crate) async fn dial_policy(
@@ -553,6 +581,9 @@ async fn dial_tcp(
     let options = dialing.map(Dialing::socket_options).unwrap_or_default();
     let (stream, address) = egress::connect_with(&addresses, options).await?;
     stream.set_nodelay(true)?;
+    if proxy {
+        crate::outbound::mux::brutal::connected(&stream);
+    }
     Ok((stream, address.ip().to_canonical()))
 }
 

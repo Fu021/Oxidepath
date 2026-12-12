@@ -10,6 +10,7 @@ from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from http_inbound_cases import forward_relay
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import PASSWORD, stream_origin, stream_probe, wait_for_stream
+from smux_brutal_cases import exercise_brutal_rejection, exercise_smux_brutal
 from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
 from vless_xhttp_reuse_cases import ConnectionTap
@@ -69,6 +70,8 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
     results.update(exercise_wire(binary, reference, running_service, socks_address, "smux"))
     results.update(exercise_wire(reference, binary, running_service, socks_address, "smux-inbound"))
     results.update(exercise_smux_carriers(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_smux_brutal(binary, reference, running_service))
+    results.update(exercise_brutal_rejection(binary, reference, running_service))
     return results
 
 

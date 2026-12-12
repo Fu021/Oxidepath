@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer,
+    HANDSHAKE_TIMEOUT, Listener, Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
 };
@@ -140,6 +140,13 @@ async fn relay_stream(
         stream,
         started: false,
     };
+    if flags & 1 == 0 && target.host == mux::brutal::EXCHANGE {
+        let rates = match &peer.listener {
+            Listener::Named(listener) => listener.mux.brutal,
+            _ => None,
+        };
+        return timeout(HANDSHAKE_TIMEOUT, mux::brutal::respond(stream, rates)).await?;
+    }
     if flags & 1 == 0 {
         return peer
             .forward_framed(stream, target, snapshot, manager, identity)
