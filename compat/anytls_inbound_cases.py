@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import socket
+import socketserver
 import ssl
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -66,6 +67,79 @@ def observe_connections(controller, origin):
         {field: entry["metadata"][field] for field in ("type", "network", "host", "inboundName", "inboundUser")}
         for entry in connections if entry["metadata"]["destinationPort"] == str(origin)
     ]
+
+
+def frames_until(wire, command, sid):
+    frames = []
+    while len(frames) < 8:
+        event = read_frame(wire)
+        if event is None:
+            raise AssertionError("unexpected AnyTLS session EOF")
+        op, stream, data = event
+        frames.append([op, stream, data.decode("ascii", errors="backslashreplace")])
+        if (op, stream) == (command, sid):
+            return frames
+    raise AssertionError(f"missing frame {command}/{sid}: {frames}")
+
+
+def stream_controls(port, origin, socks_address):
+    target = socks_address(LOOPBACK, origin)
+    results = {}
+    for name, initial, update in (
+        ("upgrade", 1, 2), ("repeat", 2, 2), ("legacy", 2, 1), ("wrap", 2, 256),
+    ):
+        with wire_port(port) as (sock, wire):
+            # 目标地址跨两个 PUSH，在两段之间重新协商版本。
+            sock.sendall(auth(PASSWORD) + settings(initial, PADDING) + frame(1, 21) + frame(2, 21, target[:2]))
+            if initial == 2 and read_frame(wire) != [10, 0, b"v=2"]:
+                raise AssertionError("missing initial AnyTLS server settings")
+            sock.sendall(settings(update, PADDING) + frame(8, 51))
+            controls = frames_until(wire, 9, 51)
+            sock.sendall(frame(2, 21, target[2:] + b"ready"))
+            results[f"anytls-inbound-pending-{name}"] = controls + frames_until(wire, 2, 21)
+    with wire_port(port) as (sock, wire):
+        sock.sendall(auth(PASSWORD) + settings(2, PADDING))
+        if read_frame(wire) != [10, 0, b"v=2"]:
+            raise AssertionError("missing AnyTLS server settings")
+        for sid in (31, 32):
+            sock.sendall(frame(1, sid) + frame(2, sid, target + b"open"))
+            if frames_until(wire, 2, sid) != [[7, sid, ""], [2, sid, "open"]]:
+                raise AssertionError(f"AnyTLS stream {sid} did not open")
+        # 带错误的 SYN_ACK 应在心跳前关闭对应流。检查其他流和复用同一编号的新流。
+        for name, sid, data in (
+            ("empty", 31, b""), ("unknown", 47, b"error"), ("active", 31, b"error"),
+            ("closed", 31, b"error"),
+        ):
+            sock.sendall(frame(7, sid, data) + frame(8, 52))
+            results[f"anytls-inbound-ack-{name}"] = frames_until(wire, 9, 52)
+        sock.sendall(frame(2, 31, b"late") + frame(2, 32, b"kept"))
+        results["anytls-inbound-ack-isolation"] = frames_until(wire, 2, 32)
+        sock.sendall(frame(1, 31) + frame(2, 31, target + b"again"))
+        results["anytls-inbound-ack-reopen"] = frames_until(wire, 2, 31)
+        sock.sendall(frame(1, 35) + frame(7, 35, b"cancelled") + frame(8, 53))
+        results["anytls-inbound-ack-pending"] = frames_until(wire, 9, 53)
+    with forward_relay(UploadSink) as sink, wire_port(port) as (sock, wire):
+        sock.sendall(auth(PASSWORD) + settings(2, PADDING))
+        if read_frame(wire) != [10, 0, b"v=2"]:
+            raise AssertionError("missing AnyTLS server settings")
+        address = socks_address(LOOPBACK, sink.server_address[1])
+        # 在收到确认前一次写入开流、目标、数据和 FIN，等源站读到 EOF 再检查回复。
+        for sid, size in enumerate((1, 512, 32768, 65535 - len(address)), 41):
+            payload = bytes([sid]) * size
+            sock.sendall(frame(1, sid) + frame(2, sid, address + payload) + frame(3, sid))
+            delivered = sink.requests.get(timeout=TIMEOUT)
+            sock.sendall(frame(8, sid))
+            results[f"anytls-inbound-first-fin-{size}"] = {
+                "delivered": delivered == payload, "responses": frames_until(wire, 9, sid),
+            }
+    return results
+
+
+class UploadSink(socketserver.StreamRequestHandler):
+    timeout = TIMEOUT
+
+    def handle(self):
+        self.server.requests.put(self.rfile.read())
 
 
 def final_payloads(port, controller, socks_address):
@@ -161,6 +235,7 @@ def exercise_anytls_inbound(binary, reference, running_service, socks_address):
         ):
             wait_for_controller(controller)
             wait_for_stream(proxy, ready)
+            results.update(stream_controls(clear_port, origin, socks_address))
             results.update(final_payloads(clear_port, controller, socks_address))
             with wire_port(clear_port) as (sock, wire):
                 sock.sendall(auth(PASSWORD) + settings(2, DEFAULT_PADDING) + frame(8, 41))

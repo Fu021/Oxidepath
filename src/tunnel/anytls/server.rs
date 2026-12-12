@@ -3,7 +3,10 @@ use std::{
     future::Future,
     io,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -116,7 +119,7 @@ impl Server {
     {
         let mut streams = HashMap::<u32, Connection>::new();
         let mut relays = JoinSet::new();
-        let mut version = None;
+        let mut peer_version = None;
         loop {
             let frame = {
                 let mut frame = pin!(receive(&mut reader));
@@ -152,15 +155,14 @@ impl Server {
                     let peer = settings
                         .get(b"v".as_slice())
                         .and_then(|version| std::str::from_utf8(version).ok()?.parse::<i64>().ok());
+                    let version = peer_version.get_or_insert_with(|| Arc::new(AtomicU8::new(1)));
                     if let Some(peer) = peer.filter(|version| *version >= 2) {
-                        version = Some(peer as u8);
+                        version.store(peer as u8, Ordering::Relaxed);
                         queue(&outgoing, SERVER_SETTINGS, 0, b"v=2".to_vec()).await?;
-                    } else if version.is_none() {
-                        version = Some(1);
                     }
                 }
                 SYN => {
-                    let Some(version) = version else {
+                    let Some(version) = &peer_version else {
                         queue(
                             &outgoing,
                             ALERT,
@@ -178,7 +180,8 @@ impl Server {
                         let forward = relay(Stream {
                             id,
                             pipe,
-                            ack: (version >= 2).then(|| send.clone()),
+                            peer_version: version.clone(),
+                            outgoing: send.clone(),
                         });
                         let task = relays.spawn(async move {
                             let mut forward = pin!(forward);
@@ -212,9 +215,14 @@ impl Server {
                         let _ = stream.writer.write_all(&data).await;
                     }
                 }
-                FIN => {
+                FIN | SYN_ACK if command == FIN || !data.is_empty() => {
                     if let Some(stream) = streams.remove(&id) {
                         let _ = stream.finish.send(());
+                        // A handshake error closes this stream locally. Only a
+                        // peer FIN suppresses the corresponding close frame.
+                        if command == SYN_ACK {
+                            queue(&outgoing, FIN, id, Vec::new()).await?;
+                        }
                     }
                 }
                 HEART_REQUEST => queue(&outgoing, HEART_RESPONSE, id, Vec::new()).await?,
@@ -243,13 +251,15 @@ impl Server {
 pub(crate) struct Stream {
     id: u32,
     pub(crate) pipe: DuplexStream,
-    ack: Option<Outgoing>,
+    peer_version: Arc<AtomicU8>,
+    outgoing: Outgoing,
 }
 
 impl Stream {
     pub(crate) async fn accept(self) -> io::Result<DuplexStream> {
-        if let Some(outgoing) = self.ack {
-            queue(&outgoing, SYN_ACK, self.id, Vec::new()).await?;
+        // SETTINGS can change between SYN and the last byte of the address.
+        if self.peer_version.load(Ordering::Relaxed) >= 2 {
+            queue(&self.outgoing, SYN_ACK, self.id, Vec::new()).await?;
         }
         Ok(self.pipe)
     }

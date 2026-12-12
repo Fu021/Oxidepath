@@ -54,7 +54,7 @@
 | Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4/IPv6 REDIRECT TCP、TPROXY TCP/UDP、默认 `redir-port` 的 TPROXY UDP、PATCH 交换与恢复端口、规则拒绝、fake-IP 域名还原、连接元数据、UDP DSCP 选路、空数据报、UDP 多目标和回包源地址、热重载。IPv4 另覆盖指定出站 | 来源限制、更多路由组合、长连接和高负载 |
 | Linux TUN | IPv4/IPv6 TCP/UDP、fake-IP 域名及回包地址还原、TCP/UDP DNS 劫持、TCP 半关闭、空 UDP 数据报、控制器字段和重载。自动路由覆盖默认及自定义表和优先级、网段和接口包含与排除、UID 和 UID 范围筛选、出口探测及切换、DNS 上游绕过 TUN、重载及退出清理。nftables 自动重定向覆盖本机和转发的 IPv4/IPv6 TCP、转发 DNS、规则集标记模式的双栈 TCP/UDP、规则集更新和清理。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动重定向的更多规则集组合与重载边界、各模式的协议栈差异、复杂主机路由、多 UID 实机验证、实网长测及其他平台 |
 | 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
-| AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商、子流 FIN 前的末段转发与连接释放，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ECH、证书更新及配置诊断边界 |
+| AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商、开流期间更新版本、握手错误与流号复用、首帧及末段与 FIN 连写、连接释放，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ECH、证书更新及配置诊断边界 |
 | Hysteria2 入站 | `type: hysteria2` 命名 QUIC/UDP 监听器，HTTP/3 密码认证（含 UTF-8）、TLS 和客户端证书、三种 sing-mux 协议及填充、UoT v1 与 v2 的多目标和 v2 固定目标、TCP 域名及 IPv4/IPv6、并发流、UDP 多目标与会话隔离、分片和空数据报、Salamander 与 Gecko 混淆、`IN-USER`/`IN-NAME`/`IN-TYPE` 及连接元数据，`masquerade` 支持文件索引、列表、条件请求、单范围与多范围响应、HTTP(S) 反代和认证失败回退，认证后同一连接可处理 HTTP/3 页面、重复认证和 TCP 代理流。使用 `realm-opts` 注册信令，并在同一 UDP 端口处理 STUN、Realm 与普通 QUIC | ECH、Realm 实网 NAT 与重连边界、更多文件类型和反代传输边界、复用连接的高并发与重连、带宽节奏和窗口边界 |
 | Hysteria2 Realm 信令 | `type: hysteria2-realm` 的 HTTP/TLS 监听、Bearer 鉴权、注册、注销、限额、心跳、SSE 和连接请求应答。相同配置热重载保留会话，设定新令牌后使用新的会话状态。固定版的客户端和服务端通过 Rust 信令监听器及回环 STUN 成功转发 TCP/UDP。 | 跨网络 NAT、TLS ECH 和更多超时、重载边界 |
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、0-RTT、拥塞与窗口的细节、其他配置和重连边界 |
@@ -310,6 +310,8 @@ TUIC 入站用例让固定版客户端分别使用 v4 和 v5 的原生数据报�
 Hysteria2 入站用例使用固定版客户端验证仅 UDP 的 QUIC 监听、HTTP/3 密码认证、客户端证书、IP 和域名转发、并发连接、UDP 分片与会话隔离、混淆，以及入站名称、类型和用户选路。
 
 AnyTLS 入站用例使用原始 AnyTLS 帧检查密码、v1/v2 协商、填充更新、心跳、并行子流和关闭，并使用固定版 AnyTLS 客户端验证 TLS、域名转发和 UoT v2。另测客户端证书、`IN-USER` 与 `IN-TYPE` 拦截，以及 UoT v1 和带固定目标的 v2。同一会话依次测试 128、512、8192、32768、65535 字节的 PUSH 与 FIN 连写，核对源站收到的完整末段、FIN 后旧流数据被忽略和会话心跳。首条流让源站保持连接，确认控制器中的对应连接两秒内消失。
+
+AnyTLS 入站还在目标地址的两个 PUSH 帧之间发送设置帧，检查开流确认采用读完地址时的版本。由 v1 更新为 v2 后会发送确认，重复 v2 或随后发送 v1 仍保留确认。版本 256 会收到服务端 v2 设置，但按单字节转换后不发送开流确认。带错误信息的 SYN_ACK 会使已建立或仍在等地址的对应子流返回 FIN，空确认、未知流号及已关闭流号不会触发关闭。用例继续检查另一个流的回显、旧流数据被忽略和原流号重新开流。另将 SYN、含 IPv4 目标的首个 PUSH 和 FIN 一次写入，核对 1、512、32768、65528 字节全部到达源站，以及源站读到 EOF 后的确认和心跳顺序。
 
 AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。与浏览器指纹组合时，覆盖 Chrome 和 Firefox 各两个版本的外层 SNI、ECH 密文、密钥交换、ALPN、证书压缩及实际转发，同时验证 Safari、iOS、Edge 和 QQ 组合的连接失败行为。
 
