@@ -168,7 +168,7 @@ proxies:
       max-connections: 1
 ```
 
-`padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS 和 Trojan 命名入站接收复用连接。设置监听器的 `mux-option.padding: true` 可要求客户端启用填充。
+`padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS、Trojan 和 Sudoku 命名入站接收复用连接。设置监听器的 `mux-option.padding: true` 可要求客户端启用填充。
 
 ## 流量域名探测
 
@@ -1119,6 +1119,8 @@ httpmask:
   tls: true
   path-root: edge
 ```
+
+当对端支持 [sing-mux](#流量复用) 时，可在 Sudoku 节点上使用 `smux.enabled: true`，也可与 `multiplex: "on"` 叠加。需要在 TCP 写半关闭后继续接收数据时，可使用默认的 `h2mux` 或 `yamux`。在 Sudoku 回环测试中，`smux` v1 未能收到半关闭后的回显。
 
 `httpmask.mode` 决定传输方式。`multiplex` 决定 TCP 流如何共享连接。使用 `multiplex: "auto"` 时，HTTP 会话建立后再交换 Sudoku 握手消息。
 

@@ -419,3 +419,70 @@ def exercise_sudoku_mux(binary, reference, running_service, socks_address):
                         results[prefix + "maintained"] = len(relay.connections)
                         results[prefix + "reopened"] = stream_probe(proxy, TARGET, origin, b"new stream")
     return results
+
+
+def exercise_sudoku_sing(binary, reference, running_service, socks_address):
+    results = {}
+    with (
+        stream_origin() as origin, stream_origin() as ready, stream_origin(handler=HalfCloseOrigin) as half,
+        udp_socket(timeout=4) as echo, udp_socket("::1", timeout=4) as echo6,
+    ):
+        for side, client, server in (("out", binary, reference), ("in", reference, binary)):
+            for label, protocol, transport, multiplex, padding in (
+                ("default", "", "legacy", False, False),
+                ("smux", "smux", "legacy", False, False),
+                ("yamux", "yamux", "legacy", False, False),
+                ("padded", "h2mux", "ws", False, True),
+                ("nested", "h2mux", "legacy", True, False),
+                ("stream", "h2mux", "stream", False, False),
+                ("poll", "yamux", "poll", False, False),
+            ):
+                prefix = f"sudoku-sing-{side}-{label}-"
+                with tap(0) as relay:
+                    upstream, mixed, proxy, controller = available_ports(4)
+                    relay.upstream = upstream
+                    server_config = {
+                        "mixed-port": mixed, "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                        "listeners": [listener("Ingress", upstream, **{
+                            "http-mask-mode": transport, "mux-option": {"padding": padding},
+                        })],
+                    }
+                    options = {"enabled": True, "protocol": protocol, "max-connections": 1, "padding": padding}
+                    relay_node = node("Relay", relay.server_address[1], **{
+                        "http-mask-mode": transport, "multiplex": "on" if multiplex else "off", "smux": options,
+                    })
+                    config = {
+                        "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                        "proxies": [relay_node],
+                        "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                    }
+                    with (
+                        running_service(server, json.dumps(server_config), mixed),
+                        running_service(client, json.dumps(config), proxy),
+                        udp_socket(timeout=4) as sender,
+                    ):
+                        wait_for_controller(controller)
+                        wait_for_stream(mixed, ready)
+                        wait_for_stream(proxy, ready)
+                        view = request(controller, "/proxies/Relay")["body"]
+                        results[prefix + "view"] = {field: view[field] for field in ("smux", "udp", "uot")}
+                        with mux_stream(proxy, TARGET, origin) as (a, ar), mux_stream(proxy, LOOPBACK, origin) as (b, br):
+                            a.sendall(STREAM_PAYLOAD)
+                            b.sendall(b"second")
+                            results[prefix + "parallel"] = [
+                                br.read(6) == b"second", ar.read(len(STREAM_PAYLOAD)) == STREAM_PAYLOAD,
+                            ]
+                            try:
+                                results[prefix + "half"] = stream_probe(proxy, TARGET, half, b"shutdown", half_close=True)
+                            except (ConnectionError, TimeoutError):
+                                results[prefix + "half"] = False
+                            addr = socks_address(*echo.getsockname())
+                            addr6 = socks_address(*echo6.getsockname()[:2])
+                            peer = round_trip(sender, proxy, echo, addr, addr)
+                            results[prefix + "udp6"] = round_trip(sender, proxy, echo6, addr6, addr6)[0] == "::1"
+                            results[prefix + "udp-empty"] = round_trip(sender, proxy, echo, addr, addr, b"") == peer
+                            a.sendall(b"still open")
+                            results[prefix + "survived"] = ar.read(10) == b"still open"
+                            if transport in ("legacy", "ws"):
+                                results[prefix + "connections"] = len(relay.connections)
+    return results
