@@ -1,0 +1,330 @@
+//! MASQUE's HTTP/3 L4 mode. It sends a plain CONNECT to an IP socket address.
+
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicClientConfig};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair};
+use serde::Deserialize;
+use tokio::{sync::Mutex, time::timeout};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{
+        WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
+    },
+    pki_types::{CertificateDer, PrivateKeyDer, PrivateSec1KeyDer, ServerName, UnixTime},
+    server::ParsedCertificate,
+    version::TLS13,
+};
+
+use crate::{
+    config::Config,
+    dns::Resolver,
+    tunnel::{BoxedProxyStream, Target, quic, statistics::make_id},
+};
+
+use super::{
+    Dialing, HealthHistory, datagram::quic_socket, group::invalid, http3_connect as h3,
+    scalar::Scalar, wireguard::StackOptions,
+};
+
+const L4_SNI: &str = "consumer-masque-proxy.cloudflareclient.com";
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct MasqueOptions {
+    name: String,
+    server: String,
+    port: Option<Scalar>,
+    private_key: String,
+    public_key: String,
+    sni: String,
+    network: String,
+    skip_cert_verify: bool,
+    handshake_timeout: i64,
+    ip_stack: StackOptions,
+    dialer_proxy: String,
+    #[serde(flatten)]
+    dialing: Dialing,
+}
+
+pub(crate) struct Masque {
+    pub name: String,
+    pub id: String,
+    pub health: HealthHistory,
+    pub server: Target,
+    pub dialer_proxy: String,
+    pub dialing: Dialing,
+    server_name: String,
+    quic_config: quinn::ClientConfig,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+struct Session {
+    _endpoint: Endpoint,
+    connection: Connection,
+    _control: quinn::SendStream,
+    driver: tokio::task::JoinHandle<()>,
+    remote: IpAddr,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+        self.connection.close(0u32.into(), b"client closed");
+    }
+}
+
+impl Masque {
+    pub fn new(options: MasqueOptions) -> io::Result<Self> {
+        if options.handshake_timeout < 0 {
+            return Err(invalid("masque handshake timeout must be non-negative"));
+        }
+        if !options.ip_stack.valid_mode() || !options.ip_stack.valid_congestion() {
+            return Err(invalid("invalid MASQUE IP stack configuration"));
+        }
+        if options.network != "h3-l4proxy" {
+            return Err(invalid("unsupported MASQUE CONNECT-IP network"));
+        }
+        let port = options
+            .port
+            .and_then(Scalar::integer)
+            .and_then(|port| u16::try_from(port).ok())
+            .ok_or_else(|| invalid("invalid or missing port"))?;
+        let mut tls = tls_config(
+            &options.private_key,
+            &options.public_key,
+            options.skip_cert_verify,
+        )?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .initial_mtu(1242)
+            .keep_alive_interval(Some(Duration::from_secs(30)));
+        let mut quic_config =
+            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
+        quic_config.transport_config(Arc::new(transport));
+
+        Ok(Self {
+            name: options.name,
+            id: make_id(),
+            health: HealthHistory::default(),
+            server: Target {
+                host: options.server,
+                port,
+            },
+            dialer_proxy: options.dialer_proxy,
+            dialing: options.dialing,
+            server_name: if options.sni.is_empty() {
+                L4_SNI.into()
+            } else {
+                options.sni
+            },
+            quic_config,
+            session: Mutex::default(),
+        })
+    }
+
+    async fn dial(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Arc<Session>> {
+        let mut shared = self.session.lock().await;
+        if let Some(session) = &*shared
+            && session.connection.close_reason().is_none()
+        {
+            return Ok(Arc::clone(session));
+        }
+        let mut addresses = config
+            .lookup_proxy(
+                &self.server.host,
+                self.server.port,
+                resolver.map(Arc::as_ref),
+            )
+            .await?;
+        self.dialing.order_addresses(&mut addresses);
+        let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for address in addresses
+            .into_iter()
+            .filter(|address| !config.listens_on(*address, true))
+        {
+            let attempt = async {
+                let mut endpoint_config = EndpointConfig::default();
+                endpoint_config
+                    .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
+                let runtime = Arc::new(TokioRuntime);
+                let endpoint = if let Some(socket) =
+                    quic_socket(address, &self.dialer_proxy, config, resolver).await?
+                {
+                    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)?
+                } else {
+                    let socket = quic::udp_socket_with(address, self.dialing.socket_options())?;
+                    Endpoint::new(endpoint_config, None, socket, runtime)?
+                };
+                let (endpoint, connection) =
+                    quic::connect_endpoint(endpoint, &self.quic_config, address, &self.server_name)
+                        .await?;
+                let (control, driver) = h3::start(&connection).await?;
+                Ok::<_, io::Error>(Arc::new(Session {
+                    _endpoint: endpoint,
+                    connection,
+                    _control: control,
+                    driver,
+                    remote: address.ip().to_canonical(),
+                }))
+            };
+            match attempt.await {
+                Ok(session) => {
+                    *shared = Some(Arc::clone(&session));
+                    return Ok(session);
+                }
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+
+    pub async fn connect(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        timeout(
+            Duration::from_secs(10),
+            self.connect_request(target, config, resolver),
+        )
+        .await?
+    }
+
+    async fn connect_request(
+        &self,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        let mut targets = config
+            .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
+            .await?;
+        self.dialing.order_addresses(&mut targets);
+        let session = self.dial(config, resolver).await?;
+        let remote = session.remote;
+        let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for target in targets {
+            let attempt = async {
+                let (send, mut receive) = h3::connect(
+                    &session.connection,
+                    &target.to_string(),
+                    &[
+                        ("accept-encoding", b"gzip"),
+                        ("user-agent", b"quic-go HTTP/3"),
+                    ],
+                )
+                .await?;
+                let status = h3::read_response(&mut receive).await?;
+                if !(200..300).contains(&status) {
+                    return Err(io::Error::other(format!(
+                        "CONNECT rejected with status {status}"
+                    )));
+                }
+                Ok(h3::Tunnel::new(send, receive, true, Some(session.clone())))
+            };
+            match attempt.await {
+                Ok(stream) => return Ok((Box::new(stream), remote)),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+}
+
+fn tls_config(private: &str, public: &str, insecure: bool) -> io::Result<ClientConfig> {
+    let private = PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(
+        STANDARD.decode(private).map_err(invalid)?,
+    ));
+    let key = [
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+        &rcgen::PKCS_ECDSA_P521_SHA512,
+    ]
+    .into_iter()
+    .find_map(|algorithm| KeyPair::from_der_and_sign_algo(&private, algorithm).ok())
+    .ok_or_else(|| invalid("failed to parse MASQUE EC private key"))?;
+    let public = STANDARD.decode(public).map_err(invalid)?;
+    let spki = spki::SubjectPublicKeyInfoRef::try_from(public.as_slice()).map_err(invalid)?;
+    if spki.algorithm.oid != spki::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1") {
+        return Err(invalid("expected MASQUE ECDSA public key"));
+    }
+
+    let mut params = CertificateParams::default();
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now;
+    params.not_after = now + time::Duration::days(1);
+    params.serial_number = Some(0u64.into());
+    params.distinguished_name = DistinguishedName::new();
+    let certificate = params.self_signed(&key).map_err(invalid)?;
+
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = Arc::new(PublicKeyPin {
+        public: (!insecure).then_some(public),
+        signatures: provider.signature_verification_algorithms,
+    });
+    ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(invalid)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![certificate.der().clone()], private)
+        .map_err(invalid)
+}
+
+#[derive(Debug)]
+struct PublicKeyPin {
+    public: Option<Vec<u8>>,
+    signatures: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PublicKeyPin {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if let Some(public) = &self.public {
+            for certificate in std::iter::once(certificate).chain(intermediates) {
+                let parsed = ParsedCertificate::try_from(certificate)?;
+                if parsed.subject_public_key_info().as_ref() != public.as_slice() {
+                    return Err(Error::General("MASQUE server public key mismatch".into()));
+                }
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, certificate, signature, &self.signatures)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, certificate, signature, &self.signatures)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_schemes()
+    }
+}

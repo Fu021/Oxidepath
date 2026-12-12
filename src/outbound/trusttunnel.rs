@@ -17,9 +17,9 @@ use hyper::body::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Mutex as AsyncMutex,
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
 };
 use tokio_rustls::rustls::version::TLS13;
 
@@ -34,7 +34,7 @@ use crate::{
     },
 };
 
-mod h3;
+use super::http3_connect as h3;
 
 use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, tls, v2ray_h2};
 
@@ -42,7 +42,6 @@ use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, tls, 
 const APP_NAME: &str = "mihomo";
 const APP_VERSION: &str = "v1.19.34";
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
-const BRIDGE_BUFFER: usize = 64 * 1024;
 /// mihomo's `DefaultHealthCheckTimeout`: both the idle interval and the probe deadline.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(7);
 
@@ -528,16 +527,9 @@ impl Connection {
                     .map(|(name, value)| (name.as_str(), value.as_bytes()))
                     .collect();
                 let (send, receive) = h3::connect(connection, authority, &headers).await?;
-                let (inner, bridge) = duplex(BRIDGE_BUFFER);
-                let (input, output) = tokio::io::split(bridge);
-                let mut tasks = JoinSet::new();
-                tasks.spawn(h3::upload(send, input));
-                tasks.spawn(h3::download(receive, output));
-                Ok(Inner::H3(Box::new(H3Stream {
-                    inner,
-                    tasks,
-                    closed: false,
-                })))
+                Ok(Inner::H3(Box::new(h3::Tunnel::new(
+                    send, receive, false, None,
+                ))))
             }
         }
     }
@@ -555,13 +547,7 @@ impl Pool {
 
 enum Inner {
     H2(v2ray_h2::Stream),
-    H3(Box<H3Stream>),
-}
-
-struct H3Stream {
-    inner: DuplexStream,
-    tasks: JoinSet<io::Result<()>>,
-    closed: bool,
+    H3(Box<h3::Tunnel>),
 }
 
 pub(crate) struct TunnelStream {
@@ -577,13 +563,7 @@ impl AsyncRead for TunnelStream {
     ) -> Poll<io::Result<()>> {
         match &mut self.get_mut().inner {
             Inner::H2(stream) => Pin::new(stream).poll_read(context, output),
-            Inner::H3(stream) if stream.closed => Poll::Ready(Ok(())),
-            Inner::H3(stream) => {
-                while let Poll::Ready(Some(result)) = stream.tasks.poll_join_next(context) {
-                    result.map_err(io::Error::other)??;
-                }
-                Pin::new(&mut stream.inner).poll_read(context, output)
-            }
+            Inner::H3(stream) => Pin::new(stream.as_mut()).poll_read(context, output),
         }
     }
 }
@@ -596,14 +576,14 @@ impl AsyncWrite for TunnelStream {
     ) -> Poll<io::Result<usize>> {
         match &mut self.get_mut().inner {
             Inner::H2(stream) => Pin::new(stream).poll_write(context, input),
-            Inner::H3(stream) => Pin::new(&mut stream.inner).poll_write(context, input),
+            Inner::H3(stream) => Pin::new(stream.as_mut()).poll_write(context, input),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.get_mut().inner {
             Inner::H2(stream) => Pin::new(stream).poll_flush(context),
-            Inner::H3(stream) => Pin::new(&mut stream.inner).poll_flush(context),
+            Inner::H3(stream) => Pin::new(stream.as_mut()).poll_flush(context),
         }
     }
 
@@ -613,10 +593,7 @@ impl AsyncWrite for TunnelStream {
                 stream.reset();
                 Poll::Ready(Ok(()))
             }
-            Inner::H3(stream) => {
-                stream.closed = true;
-                Pin::new(&mut stream.inner).poll_shutdown(context)
-            }
+            Inner::H3(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),
         }
     }
 }

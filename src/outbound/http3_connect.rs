@@ -1,14 +1,19 @@
-//! Minimal HTTP/3 client for TrustTunnel's plain CONNECT requests.
-//!
-//! The `h3` crate always sends `:scheme` and `:path`, which turns a CONNECT into a malformed
-//! extended CONNECT for quic-go servers. TrustTunnel needs only CONNECT with `:authority`, so
-//! requests are written directly with static-table QPACK and only `:status` is decoded.
-
-use std::io;
+//! HTTP/3 plain CONNECT with static-table QPACK for TrustTunnel and MASQUE.
+//! The h3 client normally sends :scheme and :path, which a plain CONNECT
+//! request must omit.
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
-    task::JoinHandle,
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf,
+        WriteHalf, duplex,
+    },
+    task::{JoinHandle, JoinSet},
 };
 
 const STREAM_CONTROL: u8 = 0x00;
@@ -18,6 +23,7 @@ const FRAME_SETTINGS: u8 = 0x04;
 const STATIC_METHOD_CONNECT: u64 = 15;
 const STATIC_AUTHORITY: u64 = 0;
 const MAX_HEADERS: u64 = 64 * 1024;
+const BRIDGE_BUFFER: usize = 64 * 1024;
 
 /// Opens the client control stream and drains the server's unidirectional streams.
 pub(super) async fn start(
@@ -71,8 +77,14 @@ pub(super) async fn status(
 ) -> io::Result<u16> {
     let (mut send, mut receive) = connect(connection, authority, headers).await?;
     send.finish().map_err(io::Error::other)?;
-    while let Some(kind) = read_varint(&mut receive).await? {
-        let length = read_varint(&mut receive)
+    let status = read_response(&mut receive).await?;
+    let _ = receive.stop(0u32.into());
+    Ok(status)
+}
+
+pub(super) async fn read_response(receive: &mut quinn::RecvStream) -> io::Result<u16> {
+    while let Some(kind) = read_varint(receive).await? {
+        let length = read_varint(receive)
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         if length > MAX_HEADERS {
@@ -84,17 +96,13 @@ pub(super) async fn status(
             .await
             .map_err(io::Error::other)?;
         if kind == FRAME_HEADERS {
-            let _ = receive.stop(0u32.into());
             return decode_status(&block).ok_or_else(|| invalid("missing HTTP/3 status"));
         }
     }
     Err(io::ErrorKind::UnexpectedEof.into())
 }
 
-pub(super) async fn upload(
-    mut send: quinn::SendStream,
-    mut input: ReadHalf<DuplexStream>,
-) -> io::Result<()> {
+async fn upload(mut send: quinn::SendStream, mut input: ReadHalf<DuplexStream>) -> io::Result<()> {
     let mut buffer = vec![0; 16 * 1024];
     loop {
         let length = input.read(&mut buffer).await?;
@@ -113,17 +121,17 @@ pub(super) async fn upload(
     send.reset(0u32.into()).map_err(io::Error::other)
 }
 
-pub(super) async fn download(
+async fn download(
     mut receive: quinn::RecvStream,
     mut output: WriteHalf<DuplexStream>,
+    mut established: bool,
 ) -> io::Result<()> {
-    let mut status = None;
     while let Some(kind) = read_varint(&mut receive).await? {
         let length = read_varint(&mut receive)
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         match kind {
-            FRAME_HEADERS if status.is_none() => {
+            FRAME_HEADERS if !established => {
                 if length > MAX_HEADERS {
                     return Err(invalid("oversized HTTP/3 response headers"));
                 }
@@ -136,9 +144,9 @@ pub(super) async fn download(
                 if code != 200 {
                     return Err(io::Error::other(format!("HTTP/3 CONNECT returned {code}")));
                 }
-                status = Some(code);
+                established = true;
             }
-            FRAME_DATA if status.is_some() => {
+            FRAME_DATA if established => {
                 let mut remaining = length;
                 let mut buffer = vec![0; 16 * 1024];
                 while remaining > 0 {
@@ -165,10 +173,73 @@ pub(super) async fn download(
             }
         }
     }
-    if status.is_none() {
+    if !established {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     output.shutdown().await
+}
+
+pub(super) struct Tunnel {
+    inner: DuplexStream,
+    tasks: JoinSet<io::Result<()>>,
+    closed: bool,
+    _session: Option<Arc<dyn Send + Sync>>,
+}
+
+impl Tunnel {
+    pub(super) fn new(
+        send: quinn::SendStream,
+        receive: quinn::RecvStream,
+        established: bool,
+        session: Option<Arc<dyn Send + Sync>>,
+    ) -> Self {
+        let (inner, bridge) = duplex(BRIDGE_BUFFER);
+        let (input, output) = tokio::io::split(bridge);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(upload(send, input));
+        tasks.spawn(download(receive, output, established));
+        Self {
+            inner,
+            tasks,
+            closed: false,
+            _session: session,
+        }
+    }
+}
+
+impl AsyncRead for Tunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        while let Poll::Ready(Some(result)) = self.tasks.poll_join_next(cx) {
+            result.map_err(io::Error::other)??;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Tunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.closed = true;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn decode_status(block: &[u8]) -> Option<u16> {

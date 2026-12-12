@@ -52,9 +52,25 @@ struct PeerOptions {
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
-struct StackOptions {
+pub(super) struct StackOptions {
     mode: String,
     congestion_controller: String,
+}
+
+impl StackOptions {
+    pub(super) fn valid_mode(&self) -> bool {
+        matches!(
+            self.mode.to_ascii_lowercase().as_str(),
+            "" | "auto" | "mips" | "gvisor"
+        )
+    }
+
+    pub(super) fn valid_congestion(&self) -> bool {
+        matches!(
+            self.congestion_controller.to_ascii_lowercase().as_str(),
+            "" | "cubic" | "reno" | "bbr" | "bbr3"
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -155,20 +171,10 @@ impl WireGuard {
         if local_addresses.is_empty() {
             return Err(invalid("WireGuard requires a local address"));
         }
-        if !matches!(
-            options.ip_stack.mode.to_ascii_lowercase().as_str(),
-            "" | "auto" | "mips" | "gvisor"
-        ) {
+        if !options.ip_stack.valid_mode() {
             return Err(invalid("invalid WireGuard IP stack mode"));
         }
-        if !matches!(
-            options
-                .ip_stack
-                .congestion_controller
-                .to_ascii_lowercase()
-                .as_str(),
-            "" | "cubic" | "reno" | "bbr" | "bbr3"
-        ) {
+        if !options.ip_stack.valid_congestion() {
             return Err(invalid("invalid WireGuard congestion controller"));
         }
         let default_reserved = reserved(&options.endpoint.reserved)?;

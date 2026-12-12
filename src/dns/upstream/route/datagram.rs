@@ -159,7 +159,11 @@ impl Datagram {
             Entry::TrustTunnel(proxy) => Transport::TrustTunnel(Box::new(
                 proxy.associate(config, Some(dialer.resolver)).await?,
             )),
-            Entry::Http(_) | Entry::Ssh(_) | Entry::Rematch(_) | Entry::Local(_) => {
+            Entry::Http(_)
+            | Entry::Masque(_)
+            | Entry::Ssh(_)
+            | Entry::Rematch(_)
+            | Entry::Local(_) => {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         };

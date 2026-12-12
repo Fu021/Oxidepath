@@ -14,9 +14,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        ServerConfig,
-        crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig, SignatureScheme,
+        client::danger::HandshakeSignatureValid,
+        crypto::{
+            WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
+        },
+        pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
+        server::{
+            ParsedCertificate,
+            danger::{ClientCertVerified, ClientCertVerifier},
+        },
     },
 };
 use tokio_util::bytes::{Buf, Bytes};
@@ -26,17 +33,30 @@ type Failure = Box<dyn Error + Send + Sync>;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [certificate, key] = args.as_slice() else {
-        return Err("usage: trusttunnel_fixture CERTIFICATE KEY".into());
+    let [certificate, key, extra @ ..] = args.as_slice() else {
+        return Err("usage: trusttunnel_fixture CERTIFICATE KEY [CLIENT_PUBLIC_KEY_DER]".into());
+    };
+    let client_key = match extra {
+        [] => None,
+        [path] => Some(std::fs::read(path)?),
+        _ => return Err("only one client public key may be specified".into()),
     };
     let tls = |alpn: Vec<Vec<u8>>| -> Result<ServerConfig, Failure> {
         let certificates =
             CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()?;
+        let builder = if let Some(key) = &client_key {
+            builder.with_client_cert_verifier(Arc::new(ClientKey {
+                key: key.clone(),
+                signatures: provider.signature_verification_algorithms,
+            }))
+        } else {
+            builder.with_no_client_auth()
+        };
         let mut config =
-            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_single_cert(certificates, PrivateKeyDer::from_pem_file(key)?)?;
+            builder.with_single_cert(certificates, PrivateKeyDer::from_pem_file(key)?)?;
         config.alpn_protocols = alpn;
         Ok(config)
     };
@@ -55,6 +75,55 @@ async fn main() -> Result<(), Failure> {
                 eprintln!("TrustTunnel fixture: {error}");
             }
         });
+    }
+}
+
+#[derive(Debug)]
+struct ClientKey {
+    key: Vec<u8>,
+    signatures: WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for ClientKey {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        let parsed = ParsedCertificate::try_from(end_entity)?;
+        if parsed.subject_public_key_info().as_ref() != self.key {
+            return Err(TlsError::General(
+                "fixture client public key differs".into(),
+            ));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signature, &self.signatures)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signature, &self.signatures)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_schemes()
     }
 }
 

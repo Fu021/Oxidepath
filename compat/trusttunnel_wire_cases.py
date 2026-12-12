@@ -22,9 +22,9 @@ HEALTH_WINDOW = 9.5
 
 
 @contextmanager
-def recorder(fixture, certificate, key):
+def recorder(fixture, certificate, key, *arguments):
     process = subprocess.Popen(
-        [fixture, certificate, key], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        [fixture, certificate, key, *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     try:
         port = int(process.stdout.readline())
