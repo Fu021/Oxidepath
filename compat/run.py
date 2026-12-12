@@ -1438,9 +1438,13 @@ def main():
                           help="Run only the ShadowQUIC 0-RTT and idle timeout cases.")
     parser.add_argument("--restls-default-script", action="store_true",
                         help="With --restls-only, also use default response commands in transport and dialer tests.")
+    parser.add_argument("--restls-direct-ws", action="store_true",
+                        help="With --restls-only, exercise VMess WebSocket without the loopback relay.")
     args = parser.parse_args()
     if args.restls_default_script and args.subset != "restls":
         parser.error("--restls-default-script requires --restls-only")
+    if args.restls_direct_ws and args.subset != "restls":
+        parser.error("--restls-direct-ws requires --restls-only")
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
@@ -1470,7 +1474,7 @@ def main():
                 if args.subset == "restls":
                     return exercise_restls(
                         binary, reference, running_service, check_config, socks_address,
-                        default_script=args.restls_default_script,
+                        default_script=args.restls_default_script, direct_ws=args.restls_direct_ws,
                     )
                 if args.subset == "kcptun":
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)

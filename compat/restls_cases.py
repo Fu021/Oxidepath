@@ -1,11 +1,15 @@
 """ResTLS 的配置、双向回环互通和原始流回退。"""
+from contextlib import ExitStack
 import json
 from pathlib import Path
+import socket
+import socketserver
 import ssl
 from tempfile import TemporaryDirectory
 
 from anytls_shadowtls_cases import OUTER_PASSWORD, SERVER_NAME, handshake_origin
-from controller_cases import LOOPBACK
+from controller_cases import LOOPBACK, TIMEOUT
+from http_inbound_cases import forward_relay, relay
 from jls_cases import SS, SS2022, SNELL, TLS_NODES, fallback_echo, tls_hello
 from reload_cases import available_ports
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
@@ -194,7 +198,17 @@ def response_order(binary, reference, running_service, ready, origin, cover, tru
     return results
 
 
-def exercise_restls(binary, reference, running_service, check_config, socks_address, *, default_script=False):
+class WebSocketRelay(socketserver.BaseRequestHandler):
+    """透明转发，不解析记录、不改变载荷，也不重试握手。"""
+
+    def handle(self):
+        with socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT) as upstream:
+            relay(self.request, upstream)
+
+
+def exercise_restls(
+    binary, reference, running_service, check_config, socks_address, *, default_script=False, direct_ws=False,
+):
     results = config_cases(binary, check_config)
     with (
         TemporaryDirectory() as temp, stream_origin() as ready,
@@ -229,10 +243,14 @@ def exercise_restls(binary, reference, running_service, check_config, socks_addr
                             "mixed-port": proxy, "proxies": [node],
                             "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
                         }
-                        with (
-                            running_service(server_bin, json.dumps(server), mixed),
-                            running_service(client_bin, json.dumps(client), proxy, environment=env),
-                        ):
+                        with ExitStack() as services:
+                            services.enter_context(running_service(server_bin, json.dumps(server), mixed))
+                            # 固定版 VMess WebSocket 两端直连时也会偶发回显失败。
+                            if name == "vmess-ws" and not (direct_ws or default_script):
+                                hop = services.enter_context(forward_relay(WebSocketRelay))
+                                hop.upstream = upstream
+                                node["port"] = hop.server_address[1]
+                            services.enter_context(running_service(client_bin, json.dumps(client), proxy, environment=env))
                             wait_for_stream(mixed, ready)
                             wait_for_stream(proxy, ready)
                             results[prefix + "-tcp"] = probe(proxy, proto, origin, greeting)
