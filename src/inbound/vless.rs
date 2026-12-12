@@ -92,9 +92,8 @@ impl Server {
             alpn.push(b"http/1.1".to_vec());
         }
         let tls = tls_options.acceptor(directory, alpn)?;
-        if tls.is_none() && !allow_insecure && !wants_reality {
-            return Err(invalid("VLESS listener requires TLS or allow-insecure"));
-        }
+        // mihomo accepts this configuration in -t but skips binding an unprotected listener.
+        let started = started && (tls.is_some() || allow_insecure || wants_reality);
         let flows: HashMap<_, _> = users
             .iter()
             .map(|(_, name, flow)| (name.as_str(), flow.as_bytes() == vision::FLOW))

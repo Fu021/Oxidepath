@@ -28,6 +28,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`vendor/quinn-proto-jls/` 的 `TransportConfig::shadowquic` 开关控制双向 Initial 填充、QUIC 固定位、突发发送、握手重传、往返时间采样和路径 MTU 探测间隔，默认关闭。开启时两端都不协商随机化固定位，避免有效短包进入回退路径。分包的 ClientHello 在认证完成前由 `connection/jls.rs` 按连接、来源 IP 和监听器限制缓存，成功后释放，认证失败时按原顺序回退。`tunnel/shadowquic/` 负责带宽协商和按连接切换拥塞控制器，和 Hysteria2 共用 `tunnel/brutal.rs` 的丢包补偿算法。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
 | `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`tunnel/hysteria2/server.rs` |
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
+| `listener/tlsmirror/`、`transport/tlsmirror/` | `inbound/vmess.rs` 连接 TLS 目标，`outbound/vmess.rs` 负责 TLS 握手与内层传输。两端共用 `tunnel/tlsmirror/` 的记录分流、认证、填充和序列水印。 |
 | `listener/jls/`、`transport/jls/` | `inbound/jls.rs` 处理 TCP 认证、用户名和回退，`outbound/jls.rs` 配置客户端。两端经 `tunnel/jls.rs` 复用 `tunnel/shaped_tls.rs` 的异步 TLS 读写 |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |

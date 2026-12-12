@@ -103,6 +103,7 @@ pub(crate) struct RawListener {
     cipher: Option<String>,
     password: Option<String>,
     jls_config: Option<super::jls::Options>,
+    tlsmirror_config: Option<serde_json::Value>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
@@ -709,8 +710,25 @@ impl NamedListener {
                     User::Password { .. } => Err("VMess listener users require a UUID"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let mirror = raw
+                .tlsmirror_config
+                .map(serde_json::from_value::<crate::tunnel::tlsmirror::Options>)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .filter(|cfg| cfg.enabled());
+            if mirror.is_some()
+                && (jls.is_some()
+                    || !tls_options.certificate.is_empty()
+                    || raw
+                        .reality_config
+                        .as_ref()
+                        .is_some_and(|opts| opts.enabled()))
+            {
+                ports.clear();
+            }
             let server = vmess::Server::new(
                 users,
+                mirror,
                 directory,
                 tls_options,
                 raw.ws_path.unwrap_or_default(),

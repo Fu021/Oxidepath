@@ -15,6 +15,7 @@ use crate::{
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
         statistics::make_id,
+        tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
         vmess::{self, Cipher, Command},
         xudp,
@@ -51,6 +52,7 @@ pub(crate) struct VmessOptions {
     reality_opts: reality::Options,
     shadow_tls_opts: shadowtls::ConfigOptions,
     jls_opts: Option<super::jls::Credentials>,
+    tlsmirror_opts: tlsmirror::Options,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
@@ -92,6 +94,7 @@ pub(crate) struct Vmess {
     pub dialing: Dialing,
     client: vmess::Client,
     tls: Option<tls::TransportClient>,
+    mirror: Option<Arc<tlsmirror::Options>>,
     transport: Transport,
     encoding: PacketEncoding,
 }
@@ -190,6 +193,15 @@ impl Vmess {
             &options.client_fingerprint,
             options.tls,
         )?;
+        let mirror = options
+            .tlsmirror_opts
+            .enabled()
+            .then(|| Arc::new(options.tlsmirror_opts));
+        if mirror.is_some() && (!options.tls || reality.is_some() || security.is_some()) {
+            return Err(invalid(
+                "TLSMirror requires TLS and an exclusive security mode",
+            ));
+        }
         let tls = options
             .tls
             .then(|| {
@@ -233,6 +245,7 @@ impl Vmess {
                 options.authenticated_length,
             )?,
             tls,
+            mirror,
             transport,
             encoding,
         })
@@ -295,6 +308,9 @@ impl Vmess {
     ) -> io::Result<(VmessStream, IpAddr)> {
         check_dialer_cycle(&self.id)?;
         let handshake = self.client.handshake(command)?;
+        if let Some(mirror) = &self.mirror {
+            return Box::pin(self.open_mirror(mirror, handshake, config, resolver)).await;
+        }
         let dns = resolver.map(Arc::as_ref);
         let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
         if let Transport::Grpc(client) = &self.transport {
@@ -340,6 +356,50 @@ impl Vmess {
         }
     }
 
+    async fn open_mirror(
+        &self,
+        mirror: &Arc<tlsmirror::Options>,
+        handshake: vmess::Handshake,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(VmessStream, IpAddr)> {
+        let dial = || async {
+            let dns = resolver.map(Arc::as_ref);
+            let (socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
+                let (socket, remote) =
+                    dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+                (Box::new(socket), remote)
+            } else {
+                dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
+            };
+            let (app, carrier) = tlsmirror::client(socket, mirror)?;
+            let tls = self
+                .tls
+                .as_ref()
+                .ok_or_else(|| invalid("missing TLSMirror client"))?;
+            let mut session = tls.connect_stream(carrier, config, dns).await?;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut session, &mut tokio::io::sink()).await;
+            });
+            Ok((app, remote))
+        };
+        let (stream, remote): (BoxedProxyStream, IpAddr) =
+            if let Transport::Grpc(client) = &self.transport {
+                let (mut stream, remote) = client.connect_with(dial).await?;
+                stream.write_all(&handshake.request).await?;
+                stream.flush().await?;
+                (Box::new(stream), remote)
+            } else {
+                let (stream, remote) = dial().await?;
+                let socket: BoxedProxyStream = Box::new(stream);
+                let stream = self
+                    .finish_transport(Stream::Left(socket), &handshake.request)
+                    .await?;
+                (Box::new(stream), remote)
+            };
+        Ok((handshake.bind(Either::Right(stream)), remote))
+    }
+
     async fn open_transport<Io: ProxyIo + 'static>(
         &self,
         socket: Io,
@@ -347,10 +407,18 @@ impl Vmess {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<V2rayTransport<Io>> {
-        let mut stream = match &self.tls {
+        let stream = match &self.tls {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
+        self.finish_transport(stream, request).await
+    }
+
+    async fn finish_transport<Io: ProxyIo + 'static>(
+        &self,
+        mut stream: Stream<Io>,
+        request: &[u8],
+    ) -> io::Result<V2rayTransport<Io>> {
         Ok(match &self.transport {
             Transport::Tcp => {
                 stream.write_all(request).await?;

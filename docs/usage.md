@@ -645,6 +645,45 @@ jls-opts:
 
 `jls-opts` 的两个字段都要提供。两者同时为空字符串时关闭 JLS。请从 JLS、ShadowTLS 和 Reality 中选择一种。使用 Trojan、VMess 或 VLESS 的 gRPC 时，固定版的默认 JLS 客户端无法向 gRPC 提供协商出的 ALPN，连接会失败。已验证在节点设置 `client-fingerprint: chrome` 后可以互通。此处验证了连接结果，未验证浏览器握手指纹逐字节一致。
 
+## 为 VMess 配置 TLSMirror
+
+在监听器的 `tlsmirror-config` 和节点的 `tlsmirror-opts` 中填写相同的 `primary-key`。用 `openssl rand -base64 32` 生成密钥，替换示例中的两个占位值。另请替换 UUID，并在监听器能访问的 `dest` 上提供独立的 TLS 服务。客户端会按 `servername` 校验证书。
+
+```yaml
+listeners:
+  - name: vmess-entry
+    type: vmess
+    listen: 127.0.0.1
+    port: 8443
+    users:
+      - username: example
+        uuid: 7596c347-4af5-4a22-95e8-a49d3e04750a
+    tlsmirror-config:
+      primary-key: "替换为 Base64 密钥"
+      dest: "127.0.0.1:443"
+      proxy: DIRECT
+
+proxies:
+  - name: vmess-mirror
+    type: vmess
+    server: 127.0.0.1
+    port: 8443
+    uuid: 7596c347-4af5-4a22-95e8-a49d3e04750a
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    servername: mirror.example.org
+    tlsmirror-opts:
+      primary-key: "替换为 Base64 密钥"
+```
+
+普通 TLS 连接会转给 `dest`。两端密钥不匹配时，目标 TLS 服务会收到无法通过认证的记录，VMess 连接失败。启用 TLSMirror 时，监听器不要同时配置本地证书、Reality、JLS 或 ShadowTLS。内层可使用 TCP、WebSocket 或 gRPC，WebSocket 路径和 gRPC 服务名需两端对应。
+
+可在两端的 TLSMirror 配置中加入 `transport-layer-padding: {enabled: true}` 和 `sequence-watermarking-enabled: true`。首条业务记录的写入延迟由 `defer-instance-derived-write-time` 下的 `base-nanoseconds` 和 `uniform-random-multiplier-nanoseconds` 控制，单位为纳秒。暂不支持连接登记（`connection-enrolment`）和内置流量生成步骤（`embedded-traffic-generator.steps`）。
+
+VLESS 会忽略 TLSMirror 字段。未配置证书或其他安全层时，VLESS 监听器可以通过 `-t` 检查，但不会提供明文服务。只有明确允许明文时才设置 `allow-insecure: true`。
+
 ## 配置 AnyTLS 入站
 
 ```yaml

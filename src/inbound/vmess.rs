@@ -14,8 +14,9 @@ use tokio_util::either::Either;
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target, grpc,
+        Target, grpc, inner,
         statistics::Manager,
+        tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address},
         vmess::{self, MAX_PAYLOAD, PacketSink, Request, ServerUser},
     },
@@ -33,6 +34,7 @@ const INBOUND_TYPE: &str = "Vmess";
 pub(super) struct Server {
     vmess: Arc<vmess::Server>,
     tls: Option<TlsAcceptor>,
+    mirror: Option<Arc<tlsmirror::Options>>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
 }
@@ -40,6 +42,7 @@ pub(super) struct Server {
 impl Server {
     pub fn new(
         users: Vec<ServerUser>,
+        mirror: Option<tlsmirror::Options>,
         directory: &Path,
         tls_options: tls::Options<'_>,
         websocket_path: String,
@@ -63,6 +66,7 @@ impl Server {
         Ok(Self {
             vmess: Arc::new(vmess::Server::new(users)?),
             tls: tls_options.acceptor(directory, alpn)?,
+            mirror: mirror.map(Arc::new),
             websocket_path,
             grpc_path,
         })
@@ -75,12 +79,29 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
+        if let Some(mirror) = &self.mirror {
+            return Box::pin(self.serve_mirror(mirror, stream, peer, snapshot, manager)).await;
+        }
         let stream = match &self.tls {
             Some(tls) => Either::Right(Box::new(
                 timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
             )),
             None => Either::Left(stream),
         };
+        self.serve_transport(stream, peer, snapshot, manager).await
+    }
+
+    async fn serve_mirror(
+        &self,
+        mirror: &Arc<tlsmirror::Options>,
+        stream: TcpStream,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
+        let dest = super::tunnel::parse_target(&mirror.dest).ok_or(io::ErrorKind::InvalidInput)?;
+        let carrier = inner::connect(snapshot, &mirror.proxy, dest).await?;
+        let stream = tlsmirror::server(stream, carrier, mirror).await?;
         self.serve_transport(stream, peer, snapshot, manager).await
     }
 
