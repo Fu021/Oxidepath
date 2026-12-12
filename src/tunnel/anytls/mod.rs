@@ -190,14 +190,8 @@ impl Client {
         idle_timeout: Duration,
         min_idle: usize,
         disable_reuse: bool,
-    ) -> io::Result<Self> {
-        if metadata.len() > usize::from(u16::MAX) - 64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AnyTLS client metadata is too long",
-            ));
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             pool: Arc::new(Pool {
                 padding: Arc::new(RwLock::new(Arc::new(Scheme::default()))),
                 sequence: AtomicU64::new(0),
@@ -210,7 +204,7 @@ impl Client {
                 disable_reuse,
             }),
             metadata,
-        })
+        }
     }
 
     pub(crate) async fn open(
@@ -249,16 +243,22 @@ impl Client {
         }
         let (mut stream, peer) = connect.await?;
         let scheme = self.pool.padding.read().unwrap().clone();
+        let settings = format!(
+            "v=2\nclient={}\npadding-md5={}",
+            self.metadata, scheme.checksum
+        );
+        if settings.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AnyTLS client settings exceed the frame length",
+            ));
+        }
         let padding = scheme.auth_len();
         let mut auth = Vec::with_capacity(password.len() + 2 + padding);
         auth.extend_from_slice(password);
         auth.extend_from_slice(&(padding as u16).to_be_bytes());
         auth.resize(auth.len() + padding, 0);
         timeout(CONTROL_TIMEOUT, write_record(&mut stream, &auth)).await??;
-        let settings = format!(
-            "v=2\nclient={}\npadding-md5={}",
-            self.metadata, scheme.checksum
-        );
         let sequence = self.pool.sequence.fetch_add(1, Ordering::Relaxed);
         self.pool.reap();
         let (reader, writer) = split(stream);

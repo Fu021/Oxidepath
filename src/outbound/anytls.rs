@@ -7,7 +7,7 @@ use std::{
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::DuplexStream;
 use tokio_util::either::Either;
 
@@ -20,36 +20,102 @@ use crate::{
     },
 };
 
-use super::{Dialing, encode_socks_address, shadowtls, tls, tls_fingerprint};
+use super::{Dialing, encode_socks_address, scalar::Scalar, shadowtls, tls, tls_fingerprint};
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct AnyTlsOptions {
+    #[serde(deserialize_with = "text")]
     name: String,
+    #[serde(deserialize_with = "text")]
     server: String,
-    port: u16,
+    #[serde(deserialize_with = "integer")]
+    port: i64,
+    #[serde(deserialize_with = "text")]
     password: String,
+    #[serde(default, deserialize_with = "protocols")]
     alpn: Option<Vec<String>>,
+    #[serde(default)]
     sni: String,
+    #[serde(default, deserialize_with = "flag")]
     skip_cert_verify: bool,
+    #[serde(default)]
     name_cert_verify: String,
+    #[serde(default)]
     fingerprint: String,
+    #[serde(default)]
     client_fingerprint: String,
+    #[serde(default)]
     certificate: String,
+    #[serde(default)]
     private_key: String,
+    #[serde(default)]
     ech_opts: tls::EchOptions,
+    #[serde(default)]
     shadow_tls_opts: ShadowTlsOptions,
+    #[serde(default)]
     jls_opts: Option<super::jls::Credentials>,
+    #[serde(default)]
     restls_opts: super::restls::Settings,
+    #[serde(default, deserialize_with = "flag")]
     udp: bool,
+    #[serde(default, deserialize_with = "text")]
     client_metadata: String,
+    #[serde(default, deserialize_with = "integer")]
     idle_session_check_interval: i64,
+    #[serde(default, deserialize_with = "integer")]
     idle_session_timeout: i64,
+    #[serde(default, deserialize_with = "integer")]
     min_idle_session: i64,
+    #[serde(default, deserialize_with = "flag")]
     disable_reuse: bool,
+    #[serde(default)]
     dialer_proxy: String,
     #[serde(flatten)]
     dialing: Dialing,
+}
+
+// A present null selects the field's zero value. Omitting a required key
+// still fails during deserialization.
+fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Option::<Scalar>::deserialize(input)?
+        .map(Scalar::text)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(D::Error::custom)
+}
+
+fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        None => Ok(0),
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| D::Error::custom("invalid AnyTLS integer")),
+    }
+}
+
+fn flag<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Integer(i64),
+        Unsigned(u64),
+    }
+
+    Ok(match Option::<Flag>::deserialize(input)? {
+        Some(Flag::Bool(value)) => value,
+        Some(Flag::Integer(value)) => value != 0,
+        Some(Flag::Unsigned(value)) => value != 0,
+        None => false,
+    })
+}
+
+fn protocols<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    Option::<Vec<Scalar>>::deserialize(input)?
+        .map(|values| values.into_iter().map(Scalar::text).collect())
+        .transpose()
+        .map_err(D::Error::custom)
 }
 
 #[derive(Default, Deserialize)]
@@ -77,7 +143,7 @@ pub(crate) struct AnyTls {
     pub dialer_proxy: String,
     pub dialing: Dialing,
     password: [u8; 32],
-    transport: Transport,
+    transport: Option<Transport>,
     session: anytls::Client,
 }
 
@@ -95,27 +161,29 @@ fn session_interval(seconds: i64) -> Duration {
 
 impl AnyTls {
     pub fn new(options: AnyTlsOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AnyTLS outbounds require a name, server and nonzero port",
-            ));
-        }
-        let transport = Transport::new(&options, directory)?;
+        // These values pass configuration checks but cannot supply a TLS server name.
+        let transport = if options.server.is_empty()
+            || (options.sni.is_empty() && options.server.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            None
+        } else {
+            Some(Transport::new(&options, directory)?)
+        };
         let session = anytls::Client::new(
             options.client_metadata,
             session_interval(options.idle_session_check_interval),
             session_interval(options.idle_session_timeout),
             usize::try_from(options.min_idle_session).unwrap_or_default(),
             options.disable_reuse,
-        )?;
+        );
         Ok(Self {
             name: options.name,
             id: make_id(),
             health: Default::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                // The reference narrows the parsed integer at the dialer boundary.
+                port: options.port as u16,
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
@@ -136,6 +204,7 @@ impl AnyTls {
         resolver: Option<&Arc<Resolver>>,
         direct_tcp: bool,
     ) -> io::Result<(anytls::ClientStream, IpAddr)> {
+        let transport = self.transport.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let mut destination = Vec::with_capacity(32);
         encode_socks_address(target, &mut destination)?;
         check_dialer_cycle(&self.id)?;
@@ -144,14 +213,14 @@ impl AnyTls {
             if self.dialer_proxy.is_empty() {
                 let (socket, peer) =
                     dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
-                let stream = self.transport.connect(socket, config, dns).await?;
+                let stream = transport.connect(socket, config, dns).await?;
                 Ok((Either::Left(stream), peer))
             } else {
                 let (socket, peer) =
                     dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver)
                         .await?;
                 let stream: BoxedProxyStream =
-                    Box::new(self.transport.connect(socket, config, dns).await?);
+                    Box::new(transport.connect(socket, config, dns).await?);
                 Ok((Either::Right(stream), peer))
             }
         };
