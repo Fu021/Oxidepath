@@ -37,7 +37,7 @@ use crate::{
     outbound::encode_socks_address,
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Target,
+        Target, kcptun,
         shadowaead::{Cipher as LegacyCipher, zero_nonce},
         snell::obfs,
         statistics::Manager,
@@ -83,6 +83,7 @@ enum CipherMode {
 
 #[derive(Clone)]
 pub(super) struct Server {
+    pub(super) kcptun: Option<Arc<kcptun::Config>>,
     mode: CipherMode,
     simple_obfs: Option<obfs::ServerMode>,
 }
@@ -93,6 +94,7 @@ impl Server {
         password: &str,
         users: Option<BTreeMap<String, String>>,
         simple_obfs: Option<SimpleObfsOptions>,
+        kcptun: Option<kcptun::Options>,
     ) -> io::Result<Self> {
         let users = users.unwrap_or_default();
         if password.is_empty() && users.is_empty() {
@@ -161,6 +163,7 @@ impl Server {
         Ok(Self {
             mode,
             simple_obfs: obfs_mode,
+            kcptun: kcptun.map(kcptun::Config::new).transpose()?,
         })
     }
 
@@ -444,6 +447,33 @@ pub(crate) async fn listen_udp(
     let Some(NamedServer::Shadowsocks(server)) = &named.server else {
         return Ok(());
     };
+    if let Some(cfg) = server.kcptun.clone() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let listener = kcptun::serve(socket, cfg, tx);
+        tokio::pin!(listener);
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                result = &mut listener => return result,
+                Some((source, stream)) = rx.recv() => {
+                    let snapshot = runtime.snapshot();
+                    let Some(listener) = binding.listener(&snapshot) else { continue };
+                    let peer = Peer { source, inbound: local, dscp: 0, listener };
+                    let manager = Arc::clone(&manager);
+                    tasks.spawn(async move {
+                        if let Listener::Named(named) = &peer.listener
+                            && let Some(NamedServer::Shadowsocks(server)) = &named.server
+                        {
+                            let socket = Either::Right(Box::new(stream) as crate::tunnel::BoxedProxyStream);
+                            let _ = Box::pin(server.serve(socket, String::new(), &peer, &snapshot, &manager)).await;
+                        }
+                    });
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+    }
     match &server.mode {
         CipherMode::Legacy(cipher) => {
             listen_udp_legacy(

@@ -368,6 +368,42 @@ rules:
 
 Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。AEAD-2022 AES-GCM 可配置 `users` 映射识别用户（客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
+## 通过 KcpTun 传输 Shadowsocks
+
+KcpTun 在 UDP 上复用多条 Shadowsocks 连接。下面的出站和监听器在同一台机器上配对。分别替换 Shadowsocks 密码和 KcpTun 密钥，确保两端对应字段一致。监听器只占用 UDP 端口，部署到不同机器时还需调整监听地址和节点地址。
+
+```yaml
+listeners:
+  - name: ss-kcp-in
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 10821
+    cipher: aes-128-gcm
+    password: <Shadowsocks密码>
+    kcp-tun:
+      enable: true
+      key: <KcpTun密钥>
+      crypt: aes-128-gcm
+      smuxver: 2
+proxies:
+  - name: ss-kcp-out
+    type: ss
+    server: 127.0.0.1
+    port: 10821
+    cipher: aes-128-gcm
+    password: <Shadowsocks密码>
+    udp: true
+    plugin: kcptun
+    plugin-opts:
+      key: <KcpTun密钥>
+      crypt: aes-128-gcm
+      smuxver: 2
+```
+
+节点的 `udp: true` 允许转发应用的 UDP 数据报。KcpTun 会强制使用 UDP over TCP，显式设置 `udp-over-tcp: false` 也不会改用原生 Shadowsocks UDP。需要 UoT v2 时，在节点上设置 `udp-over-tcp-version: 2`。通过 SOCKS5 节点拨号时，前置节点也要启用 UDP。
+
+`plugin-opts` 与 `kcp-tun` 默认使用 `mode: fast`、`mtu: 1350`、10 个数据分片和 3 个校验分片、Snappy 压缩及 smux v1。两端可用 `datashard` 和 `parityshard` 调整分片数量，用 `nocomp: true` 关闭压缩。节点的 `conn` 指定轮换使用的 KCP 会话数，默认为 1。`autoexpire` 按秒指定会话替换周期，默认不按时间替换。
+
 ## 配置 VMess 入站
 
 ```yaml

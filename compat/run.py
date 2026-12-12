@@ -129,6 +129,7 @@ from ssh_cases import exercise_ssh
 from mieru_cases import exercise_mieru
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
+from kcptun_cases import exercise_kcptun
 from restls_cases import exercise_restls
 from tlsmirror_cases import exercise_tlsmirror
 from tlsmirror_extra_cases import exercise_tlsmirror_extra
@@ -1190,6 +1191,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_restls(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_kcptun(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
@@ -1387,6 +1389,8 @@ def main():
                           help="Run only the named listener ShadowTLS cases.")
     protocol.add_argument("--restls-only", dest="subset", action="store_const", const="restls",
                           help="Run only ResTLS interoperability, validation and fallback cases.")
+    protocol.add_argument("--kcptun-only", dest="subset", action="store_const", const="kcptun",
+                          help="Run only the Shadowsocks KcpTun transport cases.")
     protocol.add_argument("--jls-only", dest="subset", action="store_const", const="jls",
                           help="Run only the TCP JLS interoperability and fallback cases.")
     protocol.add_argument("--shadowquic-only", dest="subset", action="store_const", const="shadowquic",
@@ -1431,6 +1435,8 @@ def main():
                         binary, reference, running_service, check_config, socks_address,
                         default_script=args.restls_default_script,
                     )
+                if args.subset == "kcptun":
+                    return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "ssr":

@@ -369,7 +369,8 @@ impl Entry {
         matches!(
             self,
             Self::Http(_) | Self::Socks5(_) | Self::Shadowsocks(_) | Self::Ssr(_)
-        ) && !self.dialer_proxy().is_empty()
+        ) && !matches!(self,Self::Shadowsocks(proxy) if proxy.kcptun().is_some())
+            && !self.dialer_proxy().is_empty()
     }
 
     pub(crate) fn dialing(&self) -> Option<&Dialing> {

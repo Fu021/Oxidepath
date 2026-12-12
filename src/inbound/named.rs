@@ -108,6 +108,7 @@ pub(crate) struct RawListener {
     tlsmirror_config: Option<serde_json::Value>,
     mkcp_config: Option<serde_json::Value>,
     mekya_config: Option<serde_json::Value>,
+    kcp_tun: Option<serde_json::Value>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
@@ -388,11 +389,19 @@ impl NamedListener {
                 }
                 None => None,
             };
+            let kcp = raw
+                .kcp_tun
+                .map(serde_json::from_value::<crate::tunnel::kcptun::Listener>)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .filter(|cfg| cfg.enable);
+            udp_only = kcp.is_some();
             let server = shadowsocks::Server::new(
                 raw.cipher.as_deref().unwrap_or_default(),
                 raw.password.as_deref().unwrap_or_default(),
                 ss_users,
                 raw.simple_obfs,
+                kcp.map(|cfg| cfg.options),
             )
             .map_err(|error| error.to_string())?;
             (None, Some(Server::Shadowsocks(server)), None)
@@ -928,11 +937,13 @@ impl NamedListener {
             address,
             protocol: self.protocol,
             tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp)
+                && !matches!(&self.server, Some(Server::Shadowsocks(server)) if server.kcptun.is_some())
                 && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp)
                 && !matches!(&self.server, Some(Server::Vmess(server)) if server.mkcp.is_some()),
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
             revision: match &self.server {
+                Some(Server::Shadowsocks(server)) => server.kcptun.as_ref().map(|cfg|cfg.revision()),
                 Some(Server::Vmess(server)) => server.mkcp.as_ref().map(|cfg| cfg.revision()),
                 Some(Server::Hysteria2(server)) => Some(server.revision),
                 Some(Server::Tuic(server)) => Some(server.revision),

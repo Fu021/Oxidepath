@@ -15,7 +15,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy,
+        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, kcptun,
         shadowaead::{self, Cipher, crypto_error, zero_nonce},
         snell::obfs,
         statistics::make_id,
@@ -80,6 +80,7 @@ struct ShadowTlsPluginOptions {
 enum Plugin {
     None,
     Obfs(obfs::Mode),
+    KcpTun(Box<kcptun::Client>),
     Jls(super::jls::Client),
     ResTls(crate::tunnel::restls::Client),
     ShadowTls(Box<shadowtls::Client>),
@@ -109,6 +110,9 @@ impl Plugin {
                 raw,
                 &options.client_fingerprint,
             )?)),
+            "kcptun" => Ok(Self::KcpTun(Box::new(kcptun::Client::new(
+                serde_json::from_value(raw).map_err(invalid)?,
+            )?))),
             "jls" => Ok(Self::Jls(super::jls::Client::parse(raw)?)),
             "shadow-tls" => {
                 let parsed: ShadowTlsPluginOptions =
@@ -160,6 +164,7 @@ impl Plugin {
     ) -> io::Result<TransportStream> {
         let wrapped = match self {
             Self::None => return Ok(Either::Left(socket)),
+            Self::KcpTun(_) => return Err(invalid("KcpTun requires UDP transport")),
             Self::Obfs(mode) => Either::Left(obfs::Socket::new(socket, mode.clone())),
             Self::ResTls(client) => {
                 return Ok(Either::Right(Box::new(Either::Right(Box::new(
@@ -257,12 +262,55 @@ impl Shadowsocks {
             health: Default::default(),
             server,
             udp: options.udp,
-            uot: options.udp_over_tcp.then_some(uot_version),
+            uot: (options.udp_over_tcp || matches!(plugin, Plugin::KcpTun(_)))
+                .then_some(uot_version),
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing,
             credentials,
             plugin,
         })
+    }
+
+    pub(crate) fn kcptun(&self) -> Option<&kcptun::Client> {
+        match &self.plugin {
+            Plugin::KcpTun(client) => Some(client),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn connect_kcptun(
+        &self,
+        client: &kcptun::Client,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(ShadowsocksStream, IpAddr)> {
+        let address = self
+            .datagram_endpoint(config, resolver.map(Arc::as_ref))
+            .await?;
+        let stream = client
+            .open(async {
+                if self.dialer_proxy.is_empty() {
+                    super::socks5::direct_datagrams(address, &self.dialing).await
+                } else {
+                    Box::pin(super::socks5::chained_datagrams(
+                        config,
+                        resolver,
+                        address,
+                        &self.dialer_proxy,
+                        None,
+                    ))
+                    .await
+                }
+            })
+            .await?;
+        let transport = Either::Right(Box::new(
+            Either::Right(Box::new(stream) as BoxedProxyStream),
+        ));
+        Ok((
+            self.connect_transport(transport, target).await?,
+            address.ip(),
+        ))
     }
 
     pub async fn connect(
@@ -284,7 +332,7 @@ impl Shadowsocks {
         resolver: Option<&Resolver>,
     ) -> io::Result<ShadowsocksStream> {
         let stream = match &self.plugin {
-            Plugin::None => stream,
+            Plugin::None | Plugin::KcpTun(_) => stream,
             Plugin::Obfs(mode) => Box::new(obfs::Socket::new(stream, mode.clone())),
             Plugin::ResTls(client) => Box::new(client.connect(stream).await?),
             Plugin::Jls(client) => client.connect(stream).await?,
@@ -372,7 +420,11 @@ impl Shadowsocks {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<ShadowsocksAssociation> {
         let target = version.target();
-        let stream = if self.dialer_proxy.is_empty() {
+        let stream = if let Some(client) = self.kcptun() {
+            Box::pin(self.connect_kcptun(client, &target, config, resolver))
+                .await?
+                .0
+        } else if self.dialer_proxy.is_empty() {
             let resolver = resolver.map(Arc::as_ref);
             let (socket, _) =
                 dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;

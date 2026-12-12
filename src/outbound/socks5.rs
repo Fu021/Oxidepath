@@ -89,6 +89,10 @@ struct RelayAccounting {
 }
 
 impl Socks5Datagrams {
+    pub(crate) fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
     pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
         if self.relay_headers.is_empty() {
             return self.socket.send(packet).await;

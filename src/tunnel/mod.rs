@@ -8,6 +8,7 @@ pub(crate) mod inner;
 pub(crate) mod ip_device;
 pub(crate) mod ip_stream;
 pub(crate) mod jls;
+pub(crate) mod kcptun;
 pub(crate) mod mekya;
 pub(crate) mod mieru;
 pub(crate) mod mkcp;
@@ -356,6 +357,13 @@ async fn dial_policy_endpoint(
         Policy::Proxy(proxy) => {
             if matches!(proxy.as_ref(), Entry::Rematch(_)) {
                 return Ok((rejected(false), IpAddr::from([0, 0, 0, 0])));
+            }
+            if let Entry::Shadowsocks(proxy) = proxy.as_ref()
+                && let Some(client) = proxy.kcptun()
+            {
+                let (stream, remote) =
+                    Box::pin(proxy.connect_kcptun(client, target, config, shared_resolver)).await?;
+                return Ok((chained_stream(Box::new(stream)), remote));
             }
             if let Entry::Vless(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
