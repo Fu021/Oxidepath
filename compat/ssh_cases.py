@@ -12,6 +12,7 @@ import tempfile
 from threading import Lock, Thread
 import time
 
+from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
@@ -243,4 +244,68 @@ def exercise_ssh(binary, running_service, check_config, socks_address):
             for label in labels[1:]:
                 origin = origins[label]
                 results[f"ssh-{label}"] = not rejects(proxy, LOOPBACK, origin)
+    return results
+
+
+def exercise_ssh_dialer(binary, reference, running_service):
+    results = {}
+    sshd_port, first, remote, proxy, controller = available_ports(5)
+    with (
+        tempfile.TemporaryDirectory() as temporary,
+        ssh_server(Path(temporary), sshd_port) as server,
+        stream_origin() as origin,
+        stream_origin() as ready,
+    ):
+        hop = {
+            "mixed-port": first, "external-controller": f"{LOOPBACK}:{remote}", "secret": SECRET,
+            "rules": ["MATCH,DIRECT"],
+        }
+        for kind in ("http", "socks5"):
+            with tap(sshd_port) as relay:
+                port = relay.server_address[1]
+                config = {
+                    "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                    "proxies": [
+                        {"name": "First", "type": kind, "server": LOOPBACK, "port": first},
+                        ssh_node("Relay", port, **{
+                            "private-key": server["users"]["ed25519"].read_text(),
+                            "host-key": [server["host-rsa"]], "dialer-proxy": "Hop",
+                        }),
+                    ],
+                    "proxy-groups": [{"name": "Hop", "type": "select", "proxies": ["First"]}],
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
+                with (
+                    running_service(reference, json.dumps(hop), first),
+                    running_service(binary, json.dumps(config), proxy),
+                ):
+                    wait_for_controller(remote)
+                    wait_for_controller(controller)
+                    wait_for_stream(first, ready)
+                    wait_for_stream(proxy, ready)
+                    prefix = f"ssh-dialer-{kind}-"
+                    results[prefix + "dialer"] = request(controller, "/proxies/Relay")["body"].get("dialer-proxy")
+                    results[prefix + "relay"] = [
+                        stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD),
+                        stream_probe(proxy, "localhost", origin, b"ssh-domain"),
+                    ]
+                    results[prefix + "sessions"] = len(relay.banners)
+
+                    def transport(state):
+                        return [
+                            item for item in state["connections"] or []
+                            if item["metadata"]["network"] == "tcp" and item["metadata"]["destinationPort"] == str(port)
+                        ]
+
+                    for label, closer, observer in (("inner", controller, remote), ("hop", remote, controller)):
+                        entry, = transport(wait_snapshot(closer, transport))
+                        wait_snapshot(observer, transport)
+                        results[prefix + label] = {
+                            "chains": entry["chains"], "type": entry["metadata"]["type"],
+                            "upload": entry["upload"] > 0, "download": entry["download"] > 0,
+                            "close": request(closer, "/connections/" + entry["id"], "DELETE")["status"],
+                        }
+                        wait_snapshot(observer, lambda state: not transport(state))
+                        wait_for_stream(proxy, origin)
+                        results[prefix + label + "-sessions"] = len(relay.banners)
     return results
