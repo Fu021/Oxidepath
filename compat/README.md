@@ -207,6 +207,8 @@ VMess WebSocket 的常规用例通过本机 TCP 中继转发，保留原始载�
 
 另对固定版直连分两轮各测 24 组，共 192 次检查，TCP 和 UDP 各失败 3 次。六次均已完成外层 TLS 握手，客户端日志能找到回显端口的规则匹配，服务端没有相应记录，回显端未观察到连接或报文。失败时用例会输出这些阶段和耗时，尚未确认具体中断点。
 
+另在 Linux arm64 上用 `strace` 统计回环服务端读取 TCP 数据时请求和实际返回的字节数。每种路径跑两轮，每轮连续建立 48 条连接。固定版作为服务端时，固定版直连、固定分片直连、回环中继、Rust 客户端直连分别失败 13、19、11、8 次。51 次失败都在 WebSocket 升级响应后连续两次请求并读到 5 字节，333 次成功均未出现该序列。固定分片脚本 `300,400,650,400,350` 下，正常读取 5 字节头后应读取 412 字节正文。固定版客户端直连 Rust 服务端的 96 次均通过。跟踪会改变时序，以上计数仅供定位。尚未证实两次读头之间中断的原因。Rust 单测 `cancelled_read_preserves_record_boundaries` 在记录头和正文不同位置取消读取，验证恢复后连续两条记录仍完整。
+
 运行 `python3 compat/run.py --jls-only --candidate target/debug/oxidepath` 可复验 TCP JLS。两轮固定版观测后，分别让候选端充当客户端和监听器。AnyTLS、Trojan、VMess 和 VLESS 保留内层认证的用户名，Shadowsocks 和 Snell 在没有内层用户名时记录 JLS 用户。回退用回环回显服务核对首包与后续数据，选路分别覆盖规则、显式 `DIRECT` 和 `REJECT`。
 
 ShadowQUIC 双向互通可使用 `python3 compat/run.py --shadowquic-only --candidate target/debug/oxidepath` 单独复验。只测扩展请求时使用 `--shadowquic-extension-only`。两者均需构建 `shadowquic_fixture`，它在一条回环 JLS 连接的不同流上发送原始请求，也可作为服务端记录出站的带宽协商帧。中继检查双向数据报的 QUIC 固定位，统计字段按编码、单位、取值范围和重复查询的计数变化核对。另将客户端的第二个 Initial 数据报延后 80 毫秒，检查正确凭据的回显和错误凭据的回退顺序、报文内容与本地静默。完整子集还分别限制客户端和服务端的发送速率，预热连接后用 192 KiB 回显区分 1 Mbps 限速与自动模式。该检查只判定是否触发限速。

@@ -401,6 +401,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_read_preserves_record_boundaries() -> io::Result<()> {
+        use futures_util::FutureExt;
+
+        let config = Config::new("test", "400,650", 15)?;
+        let hs = handshake(false);
+        let mut sender = Direction::new(&config, &hs, false);
+        let (first, _, _) = sender.seal(b"first");
+        let (second, _, _) = sender.seal(b"second");
+        for split in [1, 4, 5, 6, first.len() - 1] {
+            let (mut tx, rx) = tokio::io::duplex(first.len() + second.len());
+            let mut frames = wire(rx);
+            tx.write_all(&first[..split]).await?;
+            // Another branch of pump's select can win after the five-byte header.
+            assert!(next(&mut frames).now_or_never().is_none());
+            tx.write_all(&first[split..]).await?;
+            tx.write_all(&second).await?;
+            tx.shutdown().await?;
+            assert_eq!(next(&mut frames).await?.as_ref(), first.as_slice());
+            assert_eq!(next(&mut frames).await?.as_ref(), second.as_slice());
+            assert!(frames.next().await.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_write_resumes_before_padding() -> io::Result<()> {
         let config = Config::new("test", "3<1,2<1,1<1,40,60", 15)?;
         for gcm in [false, true] {
