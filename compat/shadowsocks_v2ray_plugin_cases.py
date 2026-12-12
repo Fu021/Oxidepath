@@ -10,6 +10,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import time
 from urllib.parse import quote
 
 from anytls_ech_cases import COVER_NAME, ech_keypair
@@ -34,10 +35,36 @@ class BufferedSocket:
     def __init__(self, conn, initial=b""):
         self.conn = conn
         self.buf = bytearray(initial)
+        self.tls_lock = None
+        if isinstance(conn, ssl.SSLSocket):
+            # 两个转发线程共享一个 TLS 状态机。只串行化 TLS 调用，
+            # 等待套接字就绪时释放锁，让反方向仍能发送数据。
+            conn.setblocking(False)
+            self.tls_lock = threading.Lock()
+
+    def _tls_io(self, operation, arg):
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            try:
+                with self.tls_lock:
+                    return operation(arg)
+            except ssl.SSLWantReadError:
+                read, write = [self.conn], []
+            except ssl.SSLWantWriteError:
+                read, write = [], [self.conn]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("TLS relay timed out")
+            select.select(read, write, [], remaining)
+
+    def recv(self, n):
+        if self.tls_lock is not None:
+            return self._tls_io(self.conn.recv, n)
+        return self.conn.recv(n)
 
     def read_exact(self, n):
         while len(self.buf) < n:
-            chunk = self.conn.recv(max(4096, n - len(self.buf)))
+            chunk = self.recv(max(4096, n - len(self.buf)))
             if not chunk:
                 raise EOFError("unexpected EOF")
             self.buf.extend(chunk)
@@ -50,10 +77,24 @@ class BufferedSocket:
             out = bytes(self.buf[:n])
             del self.buf[:n]
             return out
-        return self.conn.recv(n)
+        return self.recv(n)
 
     def sendall(self, data):
-        self.conn.sendall(data)
+        if self.tls_lock is None:
+            return self.conn.sendall(data)
+        pending = memoryview(data)
+        while pending:
+            sent = self._tls_io(self.conn.send, pending)
+            if not sent:
+                raise ConnectionError("TLS relay closed")
+            pending = pending[sent:]
+
+    def finish(self):
+        if self.tls_lock is None:
+            self.conn.close()
+        else:
+            with self.tls_lock:
+                self.conn.shutdown(socket.SHUT_RDWR)
 
 
 class WebSocketStream:
@@ -312,7 +353,7 @@ def v2ray_relay(
                         pass
                     finally:
                         try:
-                            conn.close()
+                            raw_stream.finish()
                         except OSError:
                             pass
 
@@ -375,7 +416,7 @@ def v2ray_relay(
                         except OSError:
                             pass
                         try:
-                            conn.close()
+                            raw_stream.finish()
                         except OSError:
                             pass
 
