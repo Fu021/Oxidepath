@@ -54,6 +54,7 @@ pub(super) struct OpenVpnOptions {
     tran_window: Option<i64>,
     handshake_timeout: i64,
     mtu: i64,
+    #[serde(deserialize_with = "super::scalar::default_on_null")]
     ip_stack: StackOptions,
     remote_dns_resolve: bool,
     dns: Vec<String>,

@@ -84,6 +84,12 @@ def exercise_openvpn_config(binary, check_config, running_service):
             entry = node(ca, 1194) | options
             entry = {key: value for key, value in entry.items() if value is not None}
             results["openvpn-config-" + name] = check_config(binary, json.dumps({"proxies": [entry]}))
+        for label, value in (
+            ("null", None), ("mode-null", {"mode": None}), ("cc-null", {"congestion-controller": None}),
+            ("bad-mode", {"mode": 123}), ("bad-type", True),
+        ):
+            entry = node(ca, 1194) | {"ip-stack": value}
+            results["openvpn-config-stack-" + label] = check_config(binary, json.dumps({"proxies": [entry]}))
         proxy, controller = available_ports(2, udp=True)
         config = {
             "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,

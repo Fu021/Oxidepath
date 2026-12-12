@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -72,4 +72,52 @@ fn parse_magnitude(unsigned: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(&digits.replace('_', ""), radix).ok()
+}
+
+// A present null selects the field's zero value. Omitting a required key
+// still fails during deserialization.
+pub(super) fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Option::<Scalar>::deserialize(input)?
+        .map(Scalar::text)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(D::Error::custom)
+}
+
+pub(super) fn flag<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Integer(i64),
+        Unsigned(u64),
+    }
+
+    Ok(match Option::<Flag>::deserialize(input)? {
+        Some(Flag::Bool(value)) => value,
+        Some(Flag::Integer(value)) => value != 0,
+        Some(Flag::Unsigned(value)) => value != 0,
+        None => false,
+    })
+}
+
+pub(super) fn default_on_null<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(input).map(Option::unwrap_or_default)
+}
+
+pub(super) fn strings<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    let values: Vec<Option<Scalar>> = default_on_null(input)?;
+    values
+        .into_iter()
+        .map(|v| {
+            v.map(Scalar::text)
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(D::Error::custom)
+        })
+        .collect()
 }

@@ -69,6 +69,9 @@ def exercise_masque_l4(binary, trusttunnel_fixture, running_service, check_confi
             ("bad-public-key", {"public-key": "invalid"}),
             ("negative-timeout", {"handshake-timeout": -1}),
             ("sni", {"sni": "custom.masque.invalid"}), ("skip-verify", {"skip-cert-verify": True}),
+            ("stack-null", {"ip-stack": None}), ("stack-mode-null", {"ip-stack": {"mode": None}}),
+            ("stack-cc-null", {"ip-stack": {"congestion-controller": None}}),
+            ("stack-bad-mode", {"ip-stack": {"mode": 123}}), ("stack-bad-type", {"ip-stack": True}),
             ("unknown-stack-field", {"ip-stack": {"type": "invalid"}}),
             ("invalid-stack-mode", {"ip-stack": {"mode": "invalid"}}),
         ):

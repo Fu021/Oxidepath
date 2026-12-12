@@ -17,7 +17,7 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::{
     sync::{Mutex, mpsc, watch},
     task::JoinHandle,
@@ -36,6 +36,7 @@ use super::{
     group::invalid,
     ip_dns::{RemoteDns, Stack, Tunnel},
     ip_udp::{UdpPorts, UdpSockets},
+    scalar::{Scalar, default_on_null, flag, strings, text},
 };
 
 const QUEUE_SIZE: usize = 128;
@@ -45,18 +46,26 @@ const DEFAULT_MTU: usize = 1408;
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct PeerOptions {
+    #[serde(deserialize_with = "text")]
     server: String,
+    #[serde(deserialize_with = "integer")]
     port: i64,
+    #[serde(deserialize_with = "text")]
     public_key: String,
+    #[serde(deserialize_with = "text")]
     pre_shared_key: String,
-    reserved: Vec<i64>,
+    #[serde(deserialize_with = "reserved")]
+    reserved: Option<[u8; 3]>,
+    #[serde(deserialize_with = "strings")]
     allowed_ips: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct StackOptions {
+    #[serde(deserialize_with = "text")]
     mode: String,
+    #[serde(deserialize_with = "text")]
     congestion_controller: String,
 }
 
@@ -87,31 +96,35 @@ impl StackOptions {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct WireGuardOptions {
+    #[serde(deserialize_with = "text")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     ip: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     ipv6: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "text")]
     private_key: String,
-    #[serde(default)]
+    // Validate the setting even though Tokio schedules work per peer.
+    #[serde(default, rename = "workers", deserialize_with = "integer")]
+    _workers: i64,
+    #[serde(default, deserialize_with = "flag")]
     udp: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "integer")]
     mtu: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "integer")]
     persistent_keepalive: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "integer")]
     refresh_server_ip_interval: i64,
     #[serde(default)]
     dialer_proxy: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_on_null")]
     ip_stack: StackOptions,
     amnezia_wg_option: Option<amnezia::Options>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_on_null")]
     peers: Vec<PeerOptions>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flag")]
     remote_dns_resolve: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strings")]
     dns: Vec<String>,
     #[serde(flatten)]
     endpoint: PeerOptions,
@@ -189,7 +202,7 @@ impl WireGuard {
         if !options.ip_stack.valid_congestion() {
             return Err(invalid("invalid WireGuard congestion controller"));
         }
-        let default_reserved = reserved(&options.endpoint.reserved)?;
+        let default_reserved = options.endpoint.reserved;
         if let Some(amnezia) = &options.amnezia_wg_option {
             amnezia.validate_config()?;
         }
@@ -218,9 +231,7 @@ impl WireGuard {
                     },
                     public_key: decode_key(&peer.public_key)?,
                     pre_shared_key: decode_key(&peer.pre_shared_key)?,
-                    reserved: reserved(&peer.reserved)?
-                        .or(default_reserved)
-                        .unwrap_or_default(),
+                    reserved: peer.reserved.or(default_reserved).unwrap_or_default(),
                     allowed_ips: peer.allowed_ips,
                 })
             })
@@ -575,11 +586,49 @@ fn fixed_key(key: &[u8]) -> io::Result<[u8; 32]> {
         .map_err(|_| invalid("invalid WireGuard key length"))
 }
 
-fn reserved(value: &[i64]) -> io::Result<Option<[u8; 3]>> {
-    match value {
+fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        None => Ok(0),
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| D::Error::custom("invalid WireGuard integer")),
+    }
+}
+
+fn reserved<'de, D: Deserializer<'de>>(input: D) -> Result<Option<[u8; 3]>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytes {
+        Base64(String),
+        List(Vec<Option<Scalar>>),
+    }
+
+    let bytes = match Option::<Bytes>::deserialize(input)? {
+        None => return Ok(None),
+        Some(Bytes::Base64(text)) => decode_key(&text).map_err(D::Error::custom)?,
+        Some(Bytes::List(values)) => values
+            .into_iter()
+            .map(|value| {
+                let Some(value) = value else {
+                    return Ok(0);
+                };
+                // Numeric values narrow to a byte, but strings must parse as uint8.
+                let quoted = matches!(value, Scalar::Text(_));
+                let number = value
+                    .unsigned()
+                    .ok_or_else(|| D::Error::custom("invalid WireGuard reserved byte"))?;
+                if quoted {
+                    u8::try_from(number).map_err(D::Error::custom)
+                } else {
+                    Ok(number as u8)
+                }
+            })
+            .collect::<Result<Vec<_>, D::Error>>()?,
+    };
+    match bytes.as_slice() {
         [] => Ok(None),
-        &[a, b, c] => Ok(Some([a as u8, b as u8, c as u8])),
-        _ => Err(invalid("WireGuard reserved requires three bytes")),
+        &[a, b, c] => Ok(Some([a, b, c])),
+        _ => Err(D::Error::custom("WireGuard reserved requires three bytes")),
     }
 }
 

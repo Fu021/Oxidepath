@@ -54,6 +54,7 @@ pub(crate) struct MasqueOptions {
     dns: Vec<String>,
     skip_cert_verify: bool,
     handshake_timeout: i64,
+    #[serde(deserialize_with = "super::scalar::default_on_null")]
     ip_stack: StackOptions,
     dialer_proxy: String,
     #[serde(flatten)]

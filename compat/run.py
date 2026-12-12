@@ -242,6 +242,7 @@ from xhttp_dialer_cases import exercise_xhttp_dialer
 from wireguard_cases import exercise_wireguard
 from wireguard_dns_cases import exercise_wireguard_dns
 from wireguard_encrypted_dns_cases import exercise_wireguard_encrypted_dns
+from wireguard_options_cases import exercise_wireguard_options
 from wireguard_peer_reserved_cases import exercise_wireguard_peer_reserved
 from wireguard_refresh_cases import exercise_wireguard_refresh
 
@@ -914,6 +915,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
     results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
@@ -1428,6 +1430,8 @@ def main():
                           help="Run only named listener replacement and port conflict cases.")
     protocol.add_argument("--inbound-patch-only", dest="subset", action="store_const", const="inbound-patch",
                           help="Run only default listener PATCH, forced reload and SIGHUP cases.")
+    protocol.add_argument("--wireguard-options-only", dest="subset", action="store_const", const="wireguard-options",
+                          help="Check WireGuard option decoding and reserved bytes on the wire.")
     protocol.add_argument("--wireguard-only", dest="subset", action="store_const", const="wireguard",
                           help="Run only WireGuard and AmneziaWG cases.")
     protocol.add_argument("--openvpn-only", dest="subset", action="store_const", const="openvpn",
@@ -1476,7 +1480,7 @@ def main():
     if args.restls_direct_ws and args.subset != "restls":
         parser.error("--restls-direct-ws requires --restls-only")
     wireguard_fixture = args.wireguard_fixture or ROOT.parent / "target/debug/wireguard_fixture"
-    if args.subset in (None, "wireguard") and not wireguard_fixture.is_file():
+    if args.subset in (None, "wireguard", "wireguard-options") and not wireguard_fixture.is_file():
         parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
     wireguard_fixture = wireguard_fixture.resolve()
     if args.subset:
@@ -1570,6 +1574,8 @@ def main():
                     return exercise_named_switch(binary, running_process)
                 if args.subset == "inbound-patch":
                     return exercise_inbound_patch(binary, running_process, socks_address)
+                if args.subset == "wireguard-options":
+                    return exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address)
                 if args.subset == "wireguard":
                     return wireguard_suite(binary, reference, wireguard_fixture)
                 if args.subset == "openvpn":

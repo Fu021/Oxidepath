@@ -1222,7 +1222,11 @@ proxies:
 
 ## 配置 WireGuard 出站
 
-WireGuard 的 `peers` 可以分别设置三字节的 `reserved`。单对端、IPv6 服务器端点和 SOCKS5 串联的会话沿用对端配置。配置多个对端且直连 IPv4 服务器时，收到认证回包后的后续包按固定版行为使用顶层 `reserved`。
+`name` 和 `private-key` 必须存在。请填写有效的 Base64 私钥。显式填写 `private-key: null` 能通过配置检查，但无法建立隧道。
+
+顶层和 `peers` 中的每个对端都可以设置三字节的 `reserved`。`AQID` 与 `[1, 2, 3]` 等效。数组中建议使用 0 到 255 的整数。数值会截去小数部分并保留低 8 位，`null` 按 0 处理。字符串必须能解析为无符号字节，例如 `"0xff"` 有效，`"256"` 无效。
+
+单对端、IPv6 服务器端点和 SOCKS5 串联的会话沿用对端配置。配置多个对端且直连 IPv4 服务器时，收到认证回包后的后续包按固定版行为使用顶层 `reserved`。
 
 ```yaml
 proxies:
@@ -1244,7 +1248,7 @@ proxies:
 
 同时设置 `ip` 和 `ipv6` 时，同一 UDP 关联访问 IPv4 和 IPv6 目标共用隧道内源端口，即使两个目标由不同对端转发也一样。不同客户端的活动关联使用独立端口。隧道内的 UDP DNS、DoQ 和 HTTP/3 DoH 也会避开占用中的端口。这里的端口是对端解封装后看到的源端口，由隧道自动分配。节点的 `port` 仍指定外层 WireGuard 服务器端口。
 
-`ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。
+`ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。`workers` 仅校验整数配置，Rust 按对端调度任务，无法通过该字段指定工作线程数。
 
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。解析失败时保留旧对端。
 

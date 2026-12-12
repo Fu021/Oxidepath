@@ -20,7 +20,11 @@ use crate::{
     },
 };
 
-use super::{Dialing, encode_socks_address, scalar::Scalar, shadowtls, tls, tls_fingerprint};
+use super::{
+    Dialing, encode_socks_address,
+    scalar::{Scalar, flag, text},
+    shadowtls, tls, tls_fingerprint,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -75,16 +79,6 @@ pub(crate) struct AnyTlsOptions {
     dialing: Dialing,
 }
 
-// A present null selects the field's zero value. Omitting a required key
-// still fails during deserialization.
-fn text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
-    Option::<Scalar>::deserialize(input)?
-        .map(Scalar::text)
-        .transpose()
-        .map(Option::unwrap_or_default)
-        .map_err(D::Error::custom)
-}
-
 fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
     match Option::<Scalar>::deserialize(input)? {
         None => Ok(0),
@@ -92,23 +86,6 @@ fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
             .integer()
             .ok_or_else(|| D::Error::custom("invalid AnyTLS integer")),
     }
-}
-
-fn flag<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Flag {
-        Bool(bool),
-        Integer(i64),
-        Unsigned(u64),
-    }
-
-    Ok(match Option::<Flag>::deserialize(input)? {
-        Some(Flag::Bool(value)) => value,
-        Some(Flag::Integer(value)) => value != 0,
-        Some(Flag::Unsigned(value)) => value != 0,
-        None => false,
-    })
 }
 
 fn protocols<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
