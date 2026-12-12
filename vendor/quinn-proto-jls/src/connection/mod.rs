@@ -3723,8 +3723,14 @@ impl Connection {
 
     fn set_peer_params(&mut self, params: TransportParameters) {
         self.streams.set_params(&params);
+        // jls-quic-go clamps a peer's nonzero idle timeout to at least five
+        // seconds. The locally configured timeout can still be shorter.
+        let mut remote_idle = params.max_idle_timeout;
+        if self.crypto.is_jls_enabled() && remote_idle.0 != 0 {
+            remote_idle = remote_idle.max(VarInt(5000));
+        }
         self.idle_timeout =
-            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(params.max_idle_timeout));
+            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(remote_idle));
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
         if let Some(info) = params.preferred_address {
             self.rem_cids.insert(NewConnectionId {

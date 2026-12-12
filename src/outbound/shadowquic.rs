@@ -10,8 +10,8 @@ use std::{
 };
 
 use quinn_jls::{
-    ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
-    crypto::rustls::QuicClientConfig, rustls,
+    ClientConfig, Connecting, Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime,
+    TransportConfig, VarInt, crypto::rustls::QuicClientConfig, rustls,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -77,6 +77,38 @@ struct Live {
     _endpoint: Endpoint,
     session: Arc<shadowquic::Session>,
     remote: IpAddr,
+    early: bool,
+}
+
+impl Live {
+    // A resumed connection can send the protocol request before the handshake
+    // finishes. Keep application payloads behind the JLS authentication check.
+    async fn authenticate(&self) -> io::Result<()> {
+        if self.early {
+            let connection = &self.session.connection;
+            connection.authenticated().await.map_err(io::Error::other)?;
+            verify_jls(connection)?;
+        }
+        Ok(())
+    }
+}
+
+fn verify_jls(connection: &Connection) -> io::Result<()> {
+    if connection.is_jls() != Some(true) {
+        connection.close(0u32.into(), b"");
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ShadowQUIC JLS authentication failed",
+        ));
+    }
+    Ok(())
+}
+
+async fn handshake(connecting: Connecting) -> Result<(Connection, bool), ConnectionError> {
+    match connecting.into_0rtt() {
+        Ok(connection) => Ok((connection, true)),
+        Err(connecting) => Ok((connecting.await?, false)),
+    }
 }
 
 impl ShadowQuic {
@@ -109,6 +141,9 @@ impl ShadowQuic {
             .map(String::into_bytes)
             .collect();
         tls.enable_early_data = options.zero_rtt;
+        if !options.zero_rtt {
+            tls.resumption = rustls::client::Resumption::disabled();
+        }
         tls.jls_config = rustls::jls::JlsClientConfig::new(&options.password, &options.username);
         let crypto = QuicClientConfig::try_from(tls).map_err(invalid)?;
         let streams = limit(options.max_open_streams, 1024)?;
@@ -200,29 +235,27 @@ impl ShadowQuic {
                 let connecting = endpoint
                     .connect_with(self.client.clone(), address, &self.server_name)
                     .map_err(io::Error::other)?;
-                let connection = match connecting.await {
+                let (connection, early) = match handshake(connecting).await {
                     Err(ConnectionError::VersionNegotiated(version)) => {
                         let mut client = self.client.clone();
                         client.version(version);
-                        endpoint
+                        let retry = endpoint
                             .connect_with(client, address, &self.server_name)
-                            .map_err(io::Error::other)?
-                            .await
+                            .map_err(io::Error::other)?;
+                        handshake(retry).await
                     }
                     result => result,
                 }
                 .map_err(io::Error::other)?;
-                if connection.is_jls() != Some(true) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "ShadowQUIC JLS authentication failed",
-                    ));
+                if !early {
+                    verify_jls(&connection)?;
                 }
                 self.bandwidth.negotiate(&connection);
                 Ok(Arc::new(Live {
                     _endpoint: endpoint,
                     session: Arc::new(shadowquic::Session::new(connection)),
                     remote: address.ip().to_canonical(),
+                    early,
                 }))
             };
             match attempt.await {
@@ -248,6 +281,7 @@ impl ShadowQuic {
             .await
             .map_err(io::Error::other)?;
         shadowquic::send_request(&mut send, shadowquic::CONNECT, target).await?;
+        session.authenticate().await?;
         Ok((
             Box::new(shadowquic::ClientStream::new(send, recv, session)),
             remote,
@@ -261,6 +295,7 @@ impl ShadowQuic {
     ) -> io::Result<Association> {
         let session = self.session(config, resolver).await?;
         let inner = session.session.associate(self.over_stream).await?;
+        session.authenticate().await?;
         Ok(Association {
             inner,
             _session: session,
