@@ -1,6 +1,6 @@
 """Black-box GOST relay v1 over a loopback TCP server."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -75,7 +75,7 @@ class SmuxStream:
 
 
 @contextmanager
-def relay_server(*, tls=None, mux=False, auth=None, udp_errors=()):
+def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=None):
     requests = []
     replies = iter(udp_errors)
 
@@ -125,7 +125,10 @@ def relay_server(*, tls=None, mux=False, auth=None, udp_errors=()):
             if command == 0x81:
                 while True:
                     size = struct.unpack(">H", exact(stream, 2))[0]
-                    data = b"echo" + exact(stream, size)
+                    payload = exact(stream, size)
+                    if datagrams is not None:
+                        datagrams.append(payload)
+                    data = b"echo" + payload
                     stream.sendall(struct.pack(">H", len(data)) + data)
             else:
                 assert command == 1
@@ -249,4 +252,70 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
                         assert wire and all(record == wire[0] for record in wire)
                         wire = wire[:1]
                     results[key + "-wire"] = wire
+    results.update(exercise_gost_udp_targets(binary, running_service, socks_address))
+    return results
+
+
+def exercise_gost_udp_targets(binary, running_service, socks_address):
+    results = {}
+    with stream_origin() as ready:
+        for label, chain, forward, mux in (
+            ("plain", (), False, False),
+            ("forward", (), True, False),
+            ("http-socks5", ("http", "socks5"), False, True),
+            ("socks5-http", ("socks5", "http"), True, True),
+        ):
+            with ExitStack() as stack:
+                hops = []
+                nodes = []
+                for index, via in enumerate(chain):
+                    handler = ForwardHttpRelay if via == "http" else ForwardSocksRelay
+                    hop = stack.enter_context(forward_relay(handler))
+                    hops.append(hop)
+                    nodes.append({
+                        "type": via, "name": f"Hop{index}", "server": LOOPBACK, "port": hop.server_address[1],
+                    })
+                errors = (2,) if chain else ()
+                datagrams = []
+                port, requests = stack.enter_context(
+                    relay_server(mux=mux, udp_errors=errors, datagrams=datagrams)
+                )
+                nodes.append({
+                    "type": "gost-relay", "name": "Relay", "server": LOOPBACK, "port": port,
+                    "udp": True, "mux": mux, "forward": forward,
+                })
+                for previous, node in zip(nodes, nodes[1:]):
+                    node["dialer-proxy"] = previous["name"]
+                proxy, = available_ports(1, udp=True)
+                config = {
+                    "mixed-port": proxy, "proxies": nodes,
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                }
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_stream(proxy, ready)
+                    first = stack.enter_context(udp_socket(timeout=3))
+                    second = stack.enter_context(udp_socket(timeout=3))
+                    addr = b"\0\0\0" + socks_address(LOOPBACK, 12346)
+                    other = b"\0\0\0" + socks_address("::1", 12346)
+                    dest = (LOOPBACK, proxy)
+                    key = "gost-relay-targets-" + label
+
+                    def exchange(sender, header, data):
+                        sender.sendto(header + data, dest)
+                        return sender.recvfrom(65535) == (header + b"echo" + data, dest)
+
+                    results[key + "-initial"] = exchange(first, addr, b"first")
+                    # 在同一来源端口切换目标后，按顺序发送发往原目标的标记包。
+                    first.sendto(other + b"changed-address", dest)
+                    first.sendto(b"\0\0\0" + socks_address(LOOPBACK, 12347) + b"changed-port", dest)
+                    results[key + "-original"] = exchange(first, addr, b"original")
+                    results[key + "-second"] = exchange(second, other, b"second")
+                    results[key + "-empty"] = exchange(first, addr, b"")
+                    results[key + "-data"] = [payload.decode() for payload in datagrams]
+                    results[key + "-wire"] = [list(record) for record in requests]
+                    for i, hop in enumerate(hops):
+                        records = [hop.requests.get_nowait() for _ in range(hop.requests.qsize())]
+                        results[f"{key}-hop-{i}"] = [
+                            [op, host, dest_port == nodes[i + 1]["port"]] for op, host, dest_port, *_ in records
+                        ]
     return results
