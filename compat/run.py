@@ -65,6 +65,7 @@ from controller_mark_cases import exercise_controller_mark
 from controller_address_cases import exercise_controller_address
 from controller_restart_cases import exercise_controller_restart
 from controller_geo_upgrade_cases import exercise_controller_geo_upgrade
+from reload_window_cases import exercise_reload_window
 from signal_reload_cases import exercise_signal_reload
 from connection_cases import exercise_connections, exercise_logs, exercise_memory
 from doh_cases import exercise_doh, exercise_doh_h3, exercise_doh_tls
@@ -957,6 +958,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_signal_reload(binary, running_process))
     results.update(exercise_inbound_patch(binary, running_process, socks_address))
     results.update(exercise_named_switch(binary, running_process))
+    results.update(exercise_reload_window(binary, running_process, socks_address))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
@@ -1416,6 +1418,8 @@ def main():
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
                           help="Run only the MASQUE HTTP/3 L4 cases.")
+    protocol.add_argument("--reload-window-only", dest="subset", action="store_const", const="reload-window",
+                          help="Run only concurrent reload and provider initialization cases.")
     protocol.add_argument("--named-switch-only", dest="subset", action="store_const", const="named-switch",
                           help="Run only named listener replacement and port conflict cases.")
     protocol.add_argument("--inbound-patch-only", dest="subset", action="store_const", const="inbound-patch",
@@ -1544,6 +1548,8 @@ def main():
                     return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
+                if args.subset == "reload-window":
+                    return exercise_reload_window(binary, running_process, socks_address)
                 if args.subset == "named-switch":
                     return exercise_named_switch(binary, running_process)
                 if args.subset == "inbound-patch":

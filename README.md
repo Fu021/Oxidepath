@@ -29,7 +29,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.1
 | **路由与代理组** | 域名、CIDR、IP 后缀、端口、传输协议、入站类型与用户名、TPROXY UDP 的 DSCP、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件、`rematch` 重选以及 `select`、`url-test`、`fallback`、`load-balance`。 |
 | **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH/DoQ 上游，域名分流、回退过滤、hosts、支持过期记录后台刷新的 TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
 | **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess 和 TUIC v4/v5 的明文与 Base64 链接、刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。HTTP(S) 下载支持自定义 User-Agent。 |
-| **控制器** | REST/WebSocket、Unix 套接字、HTTPS 和双向 TLS、控制器 DoH、外部 UI 下载和更新、启动参数覆盖控制器地址和认证密钥、浏览器 CORS 配置、运行配置和认证用户名、动态调整默认入站端口与局域网访问控制、按名称重载监听器、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。 |
+| **控制器** | REST/WebSocket、Unix 套接字、HTTPS 和双向 TLS、控制器 DoH、外部 UI 下载和更新、启动参数覆盖控制器地址和认证密钥、浏览器 CORS 配置、运行配置和认证用户名、动态调整默认入站端口与局域网访问控制、按名称重载监听器、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。重载等待订阅时仍可通过 PATCH 调整运行设置。 |
 
 TUN 的实网长测、透明代理的更多平台及边界，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
 

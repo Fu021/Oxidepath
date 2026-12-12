@@ -321,6 +321,9 @@ impl Relay {
         tasks: &mut JoinSet<()>,
     ) {
         let snapshot = self.runtime.snapshot();
+        if snapshot.loading() {
+            return;
+        }
         let (inbound, inbound_type) = match &self.source {
             Source::Binding(binding) => match binding.listener(&snapshot) {
                 Some(listener) => (
@@ -569,6 +572,9 @@ pub(super) async fn run_session(
                 }
             }) => {
                 let Ok(Some(packet)) = result else { break };
+                if snapshot.loading() && !matches!(inbound.listener, Listener::Inner(_)) {
+                    continue;
+                }
                 if first && !probed {
                     probed = true;
                     if let Some(probe) = config.sniffer.probe_udp(&packet.target, inbound.source.ip(), config, resolver) {

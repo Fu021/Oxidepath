@@ -3,7 +3,10 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures_util::future::join_all;
@@ -137,18 +140,44 @@ pub async fn run(
 }
 
 pub struct Snapshot {
+    // Existing UDP sessions keep older snapshots. They must observe the
+    // same loading state as newly accepted TCP connections.
+    loading: Arc<AtomicBool>,
     pub config: Arc<Config>,
     pub resolver: Option<Arc<Resolver>>,
 }
 
+struct ReloadGuard<'a>(&'a AtomicBool);
+
+impl<'a> ReloadGuard<'a> {
+    fn begin(loading: &'a AtomicBool) -> Self {
+        loading.store(true, Ordering::Release);
+        Self(loading)
+    }
+}
+
+impl Drop for ReloadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Snapshot {
-    fn new(mut config: Config, manager: &Arc<Manager>) -> Self {
+    pub(crate) fn loading(&self) -> bool {
+        self.loading.load(Ordering::Acquire)
+    }
+
+    fn new(mut config: Config, manager: &Arc<Manager>, loading: Arc<AtomicBool>) -> Self {
         config.configure_egress();
         config.restore_proxy_selection();
         config.connection_manager = Some(Arc::clone(manager));
         let config = Arc::new(config);
         let resolver = Resolver::new(&config, config.log_level() >= LogLevel::Warning);
-        Self { config, resolver }
+        Self {
+            config,
+            resolver,
+            loading,
+        }
     }
 
     async fn initialize_providers(&self) {
@@ -265,7 +294,7 @@ impl Runtime {
         config_path: PathBuf,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let snapshot = Snapshot::new(config, &manager);
+        let snapshot = Snapshot::new(config, &manager, Arc::default());
         snapshot.initialize_providers().await;
         let storage = Arc::new(Store::open(&directory).await);
         let runtime = Arc::new(Self {
@@ -292,6 +321,7 @@ impl Runtime {
             let mut services = runtime.services.lock().await;
             let pending = bind_listeners(&mut services, &snapshot.config, true).await;
             runtime.replace(&mut services, pending).await;
+            runtime.watch_providers(&mut services, &snapshot);
         }
         (runtime, receiver)
     }
@@ -460,11 +490,35 @@ impl Runtime {
 
     async fn apply_reload(
         self: &Arc<Self>,
-        mut config: Config,
+        config: Config,
         force: bool,
         replace_controller: bool,
     ) -> Result<(), String> {
-        let mut services = Arc::clone(&self.services).lock_owned().await;
+        // Finish even if the requesting client disconnects. Serialize full
+        // reloads with provider updates, without blocking PATCH on downloads.
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            {
+                let _updates = runtime.provider_updates.write().await;
+                runtime
+                    .reload_services(config, force, replace_controller)
+                    .await;
+            }
+            if !replace_controller {
+                runtime.initialize_ui().await;
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    async fn reload_services(
+        self: &Arc<Self>,
+        mut config: Config,
+        force: bool,
+        replace_controller: bool,
+    ) {
+        let mut services = self.services.lock().await;
         let previous = self.snapshot();
         for (name, listener) in &mut config.named_listeners {
             if let Some(existing) = previous.config.named_listeners.get(name)
@@ -496,33 +550,28 @@ impl Runtime {
                 .clone_from(&previous.config.controller_doh);
             config.secret.clone_from(&previous.config.secret);
         }
-        let previous_resolver = previous.resolver.clone();
-        let runtime = Arc::clone(self);
-        let updates = Arc::clone(&self.provider_updates);
-        let (result, receive) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let provider_updates = updates.write_owned().await;
-            let snapshot = Snapshot::new(config, &runtime.manager);
-            snapshot.initialize_providers().await;
-            let pending = bind_listeners(&mut services, &snapshot.config, force).await;
-            if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous_resolver) {
-                resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
-            }
-            {
-                let mut current = runtime.current.write().unwrap();
-                snapshot.config.configure_egress();
-                snapshot.config.restore_proxy_selection();
-                *current = Arc::new(snapshot);
-            }
-            runtime.replace(&mut services, pending).await;
-            drop(services);
-            drop(provider_updates);
-            if !replace_controller {
-                runtime.initialize_ui().await;
-            }
-            let _ = result.send(());
-        });
-        receive.await.map_err(|error| error.to_string())
+        let snapshot = Arc::new(Snapshot::new(
+            config,
+            &self.manager,
+            Arc::clone(&previous.loading),
+        ));
+        let _loading = ReloadGuard::begin(&snapshot.loading);
+        let pending = bind_listeners(&mut services, &snapshot.config, force).await;
+        if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous.resolver) {
+            resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
+        }
+        {
+            let mut current = self.current.write().unwrap();
+            snapshot.config.restore_proxy_selection();
+            *current = Arc::clone(&snapshot);
+        }
+        drop(previous);
+        self.replace(&mut services, pending).await;
+        drop(services);
+
+        snapshot.initialize_providers().await;
+        let mut services = self.services.lock().await;
+        self.watch_providers(&mut services, &snapshot);
     }
 
     fn supervise<F>(&self, task: F) -> JoinHandle<()>
@@ -554,9 +603,13 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         self.replace_tun(services).await;
         services.providers = JoinSet::new();
+    }
+
+    fn watch_providers(&self, services: &mut Services, snapshot: &Arc<Snapshot>) {
+        let config = &snapshot.config;
         for name in config.rule_providers.keys() {
             let name = name.clone();
-            let snapshot = Arc::clone(&snapshot);
+            let snapshot = Arc::clone(snapshot);
             let updates = Arc::clone(&self.provider_updates);
             services.providers.spawn(async move {
                 snapshot.config.rule_providers[&name]
@@ -567,14 +620,14 @@ impl Runtime {
         for name in config.outbounds.providers.keys() {
             let name = name.clone();
             let updates = Arc::clone(&self.provider_updates);
-            let health_snapshot = Arc::clone(&snapshot);
+            let health_snapshot = Arc::clone(snapshot);
             let health_name = name.clone();
             services.providers.spawn(async move {
                 health_snapshot.config.outbounds.providers[&health_name]
                     .watch_health(&health_snapshot)
                     .await;
             });
-            let snapshot = Arc::clone(&snapshot);
+            let snapshot = Arc::clone(snapshot);
             services.providers.spawn(async move {
                 snapshot.config.outbounds.providers[&name]
                     .watch(&snapshot, &updates)
@@ -582,7 +635,7 @@ impl Runtime {
             });
         }
         for (index, _) in config.outbounds.groups().iter().enumerate() {
-            let snapshot = Arc::clone(&snapshot);
+            let snapshot = Arc::clone(snapshot);
             services.providers.spawn(async move {
                 snapshot.config.outbounds.groups()[index]
                     .watch_health(&snapshot)

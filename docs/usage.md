@@ -1814,6 +1814,10 @@ secret: replace-with-a-secret
 
 通过 `PATCH /configs` 可以即时修改 `port`、`socks-port`、`redir-port`、`tproxy-port`、`mixed-port`、`allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。端口设为 `0` 关闭相应监听器，省略或传入 `null` 保留原值。空的允许列表会拒绝所有来源，空的免认证列表会恢复认证要求。普通 `PUT /configs` 保持当前默认监听设置，`PUT /configs?force=true` 和 `SIGHUP` 按完整配置重新应用。
 
+重载需要下载规则订阅时，`GET /configs`、`GET /rules` 和监听端口可能先于下载完成而更新。此时 HTTP CONNECT 和 SOCKS5 可以握手成功，但新连接还不能转发数据。已有 TCP 隧道仍可收发，UDP 数据报在加载期间会被丢弃。需要确认新连接可用时，请等 PUT 返回成功，再通过代理检查目标回显。
+
+下载期间仍可用 PATCH 调整端口和模式。并发提交的下一次 PUT 会等待本次重载完成，再应用自己的配置。
+
 默认监听器按 HTTP、SOCKS、REDIR、TPROXY、混合端口的顺序逐个更新。绑定失败时其余改动仍会生效，控制器可能返回 HTTP 204。交换两个端口时，可先将两者设为 `0`，再设置目标端口，避免先更新的监听器占用尚未释放的端口。若混合端口的 UDP 绑定失败，TCP 也会关闭，但 `GET /configs` 仍会报告该端口。解除占用后可再次发送 PATCH 并检查实际转发。
 
 浏览器控制面板可通过 `external-controller-cors` 配置跨域请求。`allow-origins` 接受来源列表，也可写 `https://*.example.com` 一类的通配来源。省略该字段或设为空列表时允许任意来源。`allow-private-network` 默认为 `true`，允许控制器响应浏览器的私有网络预检。控制器启动时读取这些选项，业务请求仍使用 Bearer 认证。

@@ -424,6 +424,9 @@ impl Peer {
         user: &str,
         sniff_host: &str,
     ) -> io::Result<Metered<TcpTunnel>> {
+        if snapshot.loading() && !matches!(self.listener, Listener::Inner(_)) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         let config = &snapshot.config;
         let mode = config.settings().mode;
         let resolver = snapshot.resolver.as_deref();
