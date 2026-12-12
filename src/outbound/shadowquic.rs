@@ -11,7 +11,9 @@ use std::{
 
 use quinn_jls::{
     ClientConfig, Connecting, Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime,
-    TransportConfig, VarInt, crypto::rustls::QuicClientConfig, rustls,
+    TransportConfig, VarInt,
+    crypto::rustls::{HandshakeData, QuicClientConfig},
+    rustls,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -81,15 +83,16 @@ struct Live {
 }
 
 impl Live {
-    // A resumed connection can send the protocol request before the handshake
-    // finishes. Keep application payloads behind the JLS authentication check.
-    async fn authenticate(&self) -> io::Result<()> {
-        if self.early {
-            let connection = &self.session.connection;
-            connection.authenticated().await.map_err(io::Error::other)?;
-            verify_jls(connection)?;
-        }
-        Ok(())
+    fn reusable(&self) -> bool {
+        let connection = &self.session.connection;
+        // Rejection invalidates the early streams. Leave this connection alive
+        // to receive a fresh ticket, but dial anew on the next user request.
+        connection.close_reason().is_none()
+            && !(self.early
+                && connection
+                    .handshake_data()
+                    .and_then(|data| data.downcast::<HandshakeData>().ok())
+                    .is_some_and(|data| data.early_data_accepted == Some(false)))
     }
 }
 
@@ -205,7 +208,7 @@ impl ShadowQuic {
     ) -> io::Result<Arc<Live>> {
         let mut current = self.session.lock().await;
         if let Some(session) = current.as_ref()
-            && session.session.connection.close_reason().is_none()
+            && session.reusable()
         {
             return Ok(Arc::clone(session));
         }
@@ -281,7 +284,6 @@ impl ShadowQuic {
             .await
             .map_err(io::Error::other)?;
         shadowquic::send_request(&mut send, shadowquic::CONNECT, target).await?;
-        session.authenticate().await?;
         Ok((
             Box::new(shadowquic::ClientStream::new(send, recv, session)),
             remote,
@@ -295,7 +297,6 @@ impl ShadowQuic {
     ) -> io::Result<Association> {
         let session = self.session(config, resolver).await?;
         let inner = session.session.associate(self.over_stream).await?;
-        session.authenticate().await?;
         Ok(Association {
             inner,
             _session: session,

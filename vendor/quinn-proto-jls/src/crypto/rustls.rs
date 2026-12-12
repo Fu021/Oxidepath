@@ -60,6 +60,11 @@ impl crypto::Session for TlsSession {
             return None;
         }
         Some(Box::new(HandshakeData {
+            early_data_accepted: if self.is_handshaking() {
+                None
+            } else {
+                self.early_data_accepted()
+            },
             protocol: self.inner.alpn_protocol().map(|x| x.into()),
             server_name: match &self.inner {
                 Connection::Client(_) => None,
@@ -118,6 +123,15 @@ impl crypto::Session for TlsSession {
                 TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
             }
         })?;
+        // A resumed JLS client may already have handed streams to its
+        // application. Never make 1-RTT traffic available on a TLS-only reply.
+        if self.side() == Side::Client
+            && self.is_jls_enabled()
+            && !self.is_handshaking()
+            && self.is_jls() != Some(true)
+        {
+            return Err(TransportError::PROTOCOL_VIOLATION("JLS authentication failed"));
+        }
         if !self.got_handshake_data {
             // Hack around the lack of an explicit signal from rustls to reflect ClientHello being
             // ready on incoming connections, or ALPN negotiation completing on outgoing
@@ -308,6 +322,8 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 /// Authentication data for (rustls) TLS session
 #[non_exhaustive]
 pub struct HandshakeData {
+    /// Client 0-RTT result. None while handshaking or on a server.
+    pub early_data_accepted: Option<bool>,
     /// The negotiated application protocol, if ALPN is in use
     ///
     /// Guaranteed to be set if a nonempty list of protocols was specified for this connection.

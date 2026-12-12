@@ -68,6 +68,7 @@ pub(super) struct Server {
     versions: Vec<String>,
     upstream: Upstream,
     bandwidth: shadowquic::Bandwidth,
+    zero_rtt: bool,
     config: ServerConfig,
 }
 
@@ -154,6 +155,7 @@ impl Server {
             versions: options.versions,
             upstream: options.upstream,
             bandwidth: options.bandwidth,
+            zero_rtt: options.zero_rtt,
             config,
         })
     }
@@ -180,6 +182,7 @@ impl Server {
         )?;
         let local = endpoint.local_addr()?;
         let bandwidth = self.bandwidth;
+        let zero_rtt = self.zero_rtt;
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
@@ -192,7 +195,17 @@ impl Server {
                     let Some(listener) = binding.listener(&snapshot) else { continue; };
                     let manager = Arc::clone(&manager);
                     tasks.spawn(async move {
-                        let Ok(connection) = incoming.await else { return; };
+                        let Ok(mut connecting) = incoming.accept() else { return; };
+                        let connection = if zero_rtt {
+                            // Wait for the complete ClientHello (it can span
+                            // several Initial packets) and a validated JLS user.
+                            if connecting.handshake_data().await.is_err() { return; }
+                            let Ok(connection) = connecting.into_0rtt() else { return; };
+                            connection
+                        } else {
+                            let Ok(connection) = connecting.await else { return; };
+                            connection
+                        };
                         let Some(user) = connection.jls_chosen_user() else {
                             connection.close(0u32.into(), b"");
                             return;
