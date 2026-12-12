@@ -362,6 +362,12 @@ impl NamedListener {
             let server = shadowquic::Server::new(shadowquic::Options {
                 users,
                 upstream: raw.jls_upstream.unwrap_or_default(),
+                bandwidth: crate::tunnel::shadowquic::Bandwidth {
+                    up: raw.up,
+                    down: raw.down,
+                    ignore_client: raw.ignore_client_bandwidth.unwrap_or_default(),
+                },
+                cwnd: raw.cwnd.unwrap_or_default(),
                 alpn: raw.alpn.unwrap_or_default(),
                 versions: raw.quic_versions.unwrap_or_default(),
                 zero_rtt: raw.zero_rtt.unwrap_or_default(),

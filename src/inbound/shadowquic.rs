@@ -50,6 +50,8 @@ pub(super) struct Upstream {
 pub(super) struct Options {
     pub(super) users: Vec<(String, String)>,
     pub(super) upstream: Upstream,
+    pub(super) bandwidth: shadowquic::Bandwidth,
+    pub(super) cwnd: i64,
     pub(super) alpn: Vec<String>,
     pub(super) versions: Vec<String>,
     pub(super) zero_rtt: bool,
@@ -65,6 +67,7 @@ pub(super) struct Server {
     pub(super) revision: u64,
     versions: Vec<String>,
     upstream: Upstream,
+    bandwidth: shadowquic::Bandwidth,
     config: ServerConfig,
 }
 
@@ -144,24 +147,13 @@ impl Server {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        match options.congestion.as_str() {
-            "new_reno" => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn_jls::congestion::NewRenoConfig::default(),
-                ));
-            }
-            "bbr" => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn_jls::congestion::BbrConfig::default(),
-                ));
-            }
-            _ => {}
-        }
+        shadowquic::configure_congestion(&mut transport, &options.congestion, options.cwnd);
         config.transport_config(Arc::new(transport));
         Ok(Self {
             revision,
             versions: options.versions,
             upstream: options.upstream,
+            bandwidth: options.bandwidth,
             config,
         })
     }
@@ -187,6 +179,7 @@ impl Server {
             Arc::new(TokioRuntime),
         )?;
         let local = endpoint.local_addr()?;
+        let bandwidth = self.bandwidth;
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
@@ -205,7 +198,7 @@ impl Server {
                             return;
                         };
                         let peer = Peer { source: connection.remote_address(), inbound: local, dscp: 0, listener };
-                        let _ = serve(Arc::new(Session::new(connection)), peer, snapshot, manager, user.into()).await;
+                        let _ = serve(Arc::new(Session::new(connection)), peer, snapshot, manager, user.into(), bandwidth).await;
                     });
                 }
                 Some(_) = tasks.join_next() => {}
@@ -231,6 +224,7 @@ async fn serve(
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
     user: Arc<str>,
+    bandwidth: shadowquic::Bandwidth,
 ) -> io::Result<()> {
     let mut tasks = JoinSet::new();
     loop {
@@ -247,7 +241,7 @@ async fn serve(
                     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                     let command = timeout_at(deadline, receive.read_u8()).await??;
                     if command == shadowquic::EXTENSION {
-                        return timeout_at(deadline, shadowquic::serve_extension(&session.connection, send, receive)).await?;
+                        return timeout_at(deadline, shadowquic::serve_extension(bandwidth, &session.connection, send, receive)).await?;
                     }
                     match command {
                         shadowquic::CONNECT => {

@@ -1,7 +1,7 @@
 //! Logic for controlling the rate at which data is sent
 
 use crate::Instant;
-use crate::connection::RttEstimator;
+pub use crate::connection::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -15,6 +15,14 @@ pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
+    /// Override the default pacer for a controller with a negotiated rate.
+    /// The byte count includes earlier segments of this batch, which are not
+    /// reported to `on_sent` until the batch is finished. Return `Some(now)`
+    /// to send immediately, or `None` to use the normal window-based pacer.
+    fn pacing_deadline(&self, _now: Instant, _bytes: u64) -> Option<Instant> {
+        None
+    }
+
     /// One or more packets were just sent
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
@@ -44,6 +52,10 @@ pub trait Controller: Send + Sync {
         largest_packet_num_acked: Option<u64>,
     ) {
     }
+
+    /// Number of in-flight packets lost, excluding MTU probes and ACK-only packets.
+    /// Sent before the corresponding byte-based congestion event.
+    fn on_packets_lost(&mut self, _now: Instant, _packets: u64) {}
 
     /// Packets were deemed lost or marked congested
     ///

@@ -47,6 +47,12 @@ pub(crate) struct Options {
     max_datagram_frame_size: i64,
     disable_mtu_discovery: bool,
     congestion_controller: String,
+    #[serde(deserialize_with = "super::hysteria2::congestion_window")]
+    cwnd: i64,
+    #[serde(deserialize_with = "super::hysteria2::bandwidth")]
+    up: u64,
+    #[serde(deserialize_with = "super::hysteria2::bandwidth")]
+    down: u64,
     dialer_proxy: String,
     #[serde(flatten)]
     dialing: Dialing,
@@ -61,6 +67,7 @@ pub(crate) struct ShadowQuic {
     pub(crate) dialing: Dialing,
     server_name: String,
     client: ClientConfig,
+    bandwidth: shadowquic::Bandwidth,
     versions: Vec<u32>,
     over_stream: bool,
     session: Mutex<Option<Arc<Live>>>,
@@ -120,19 +127,11 @@ impl ShadowQuic {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        match options.congestion_controller.as_str() {
-            "new_reno" => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn_jls::congestion::NewRenoConfig::default(),
-                ));
-            }
-            "bbr" => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn_jls::congestion::BbrConfig::default(),
-                ));
-            }
-            _ => {}
-        }
+        shadowquic::configure_congestion(
+            &mut transport,
+            &options.congestion_controller,
+            options.cwnd,
+        );
         let mut client = ClientConfig::new(Arc::new(crypto));
         client
             .transport_config(Arc::new(transport))
@@ -153,6 +152,11 @@ impl ShadowQuic {
             dialing: options.dialing.datagram(),
             dialer_proxy: options.dialer_proxy,
             client,
+            bandwidth: shadowquic::Bandwidth {
+                up: options.up,
+                down: options.down,
+                ignore_client: false,
+            },
             versions,
             over_stream: options.udp_over_stream,
             session: Mutex::default(),
@@ -214,6 +218,7 @@ impl ShadowQuic {
                         "ShadowQUIC JLS authentication failed",
                     ));
                 }
+                self.bandwidth.negotiate(&connection);
                 Ok(Arc::new(Live {
                     _endpoint: endpoint,
                     session: Arc::new(shadowquic::Session::new(connection)),

@@ -1,4 +1,5 @@
 pub(crate) mod anytls;
+mod brutal;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria;

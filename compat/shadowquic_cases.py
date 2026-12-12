@@ -7,6 +7,7 @@ import json
 import socketserver
 import struct
 import subprocess
+import time
 
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -297,6 +298,66 @@ def observe_frame_limit(results, prefix, limit, sender, proxy, origin, address):
     results[prefix + "reuse-target-socket"] = round_trip(sender, proxy, origin, address, address) == peer
 
 
+def bandwidth_config(binary, check_config):
+    node = {"name": "Relay", "type": "shadowquic", "server": LOOPBACK, "port": 443}
+    results = {}
+    for field, samples in (
+        ("cwnd", (("null", None), ("hex", "0x20"), ("float", 16.75), ("invalid", "32 packets"))),
+        ("up", (("null", None), ("float", 1.5), ("text", "unlimited"), ("bool", True))),
+        ("down", (("number", 8), ("bytes", "2 MBps"), ("list", [8]))),
+    ):
+        for label, value in samples:
+            results[f"shadowquic-config-{field}-{label}"] = check_config(
+                binary, json.dumps({"proxies": [node | {field: value}]}),
+            )
+    return results
+
+
+def bandwidth_pacing(binary, reference, running_service, *, server_binary=None):
+    # Keep the reverse direction fast so that only the sender under test can
+    # trigger the pacing threshold. A warm-up exchange allows the optional
+    # negotiation to finish before the larger transfer.
+    inbound = server_binary is not None
+    results = {}
+    payload = bytes(range(256)) * 768
+    with stream_origin() as origin, stream_origin() as ready:
+        for label, up, down in (("local", 1, 20), ("remote", 20, 1), ("auto", 1, 20)):
+            tx, rx = {"up": up, "down": 200}, {"up": 200, "down": down}
+            client_rates, server_rates = (rx, tx) if inbound else (tx, rx)
+            if label == "auto":
+                server_rates.update({"down": 0, "ignore-client-bandwidth": True})
+            upstream, listener, proxy = available_ports(3, udp=True)
+            server = {
+                "mixed-port": listener,
+                "listeners": [{
+                    "name": "Ingress", "type": "shadowquic", "listen": LOOPBACK, "port": upstream,
+                    "users": [{"username": USERNAME, "password": PASSWORD}],
+                    "jls-upstream": {"addr": f"{LOOPBACK}:9", "sni": NAME},
+                } | server_rates],
+                "rules": ["MATCH,DIRECT"],
+            }
+            client = {
+                "mixed-port": proxy,
+                "proxies": [{
+                    "name": "Relay", "type": "shadowquic", "server": LOOPBACK, "port": upstream,
+                    "username": USERNAME, "password": PASSWORD, "sni": NAME,
+                } | client_rates],
+                "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+            }
+            with (
+                running_service(server_binary or reference, json.dumps(server), listener),
+                running_service(binary, json.dumps(client), proxy),
+            ):
+                wait_for_stream(listener, ready)
+                wait_for_stream(proxy, ready)
+                assert stream_probe(proxy, LOOPBACK, origin, b"ready")
+                start = time.monotonic()
+                forwarded = stream_probe(proxy, LOOPBACK, origin, payload, timeout=6)
+                elapsed = time.monotonic() - start
+                results[f"shadowquic-pacing-{label}"] = {"forwarded": forwarded, "paced": 0.9 <= elapsed < 3.8}
+    return results
+
+
 def exercise_shadowquic(binary, reference, running_service, check_config, socks_address, *, server_binary=None):
     results = {}
     node = {
@@ -304,6 +365,7 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
         "username": USERNAME, "password": PASSWORD, "sni": NAME,
     }
     if server_binary is None:
+        results.update(bandwidth_config(binary, check_config))
         for label, options in (
             ("default", {}), ("empty-credentials", {"username": "", "password": ""}),
             ("v1", {"quic-versions": ["v1"]}), ("v2", {"quic-versions": ["v2"]}),
@@ -318,8 +380,10 @@ def exercise_shadowquic(binary, reference, running_service, check_config, socks_
         udp_socket(timeout=2) as target4, udp_socket("::1", timeout=2) as target6, udp_socket(timeout=1) as fallback,
     ):
         results.update(observe_versions(binary, server_binary or reference, running_service, node, origin, ready))
+        results.update(bandwidth_pacing(binary, reference, running_service, server_binary=server_binary))
         modes = (
             ("native", {}, {}),
+            ("bandwidth", {"up": "8 Mbps", "down": "16 Mbps"}, {"up": "12 Mbps", "down": "10 Mbps"}),
             ("stream", {"udp-over-stream": True, "udp": False}, {}),
             ("dialer", {"dialer-proxy": "Hop"}, {}),
             ("v2", {"quic-versions": ["v2"], "alpn": ["test"]}, {"quic-versions": ["v2"], "alpn": ["test"]}),
@@ -500,4 +564,87 @@ def exercise_shadowquic_extension(binary, fixture, running_service):
             if previous is not None:
                 results[prefix + "counters-advance"] = sent > previous[0] and lost >= previous[1]
             previous = sent, lost
+    results.update(observe_server_bandwidth(binary, fixture, running_service))
+    results.update(observe_client_bandwidth(binary, fixture, running_service))
+    return results
+
+
+def observe_server_bandwidth(binary, fixture, running_service):
+    results = {}
+    opcode = b"\xffmihomo\0\1"
+    fixed = (1_000_000).to_bytes(8, "big")
+    base = {
+        "auto": b"\1\0\0\x08" + bytes(8),
+        "fixed": b"\1\0\0\x08" + fixed,
+    }
+    extra = {
+        "version": b"\2\0\0\x08" + fixed,
+        "flags": b"\1\x80\0\x08" + fixed,
+        "short": b"\1\0\0\x07" + bytes(7),
+        "extra": b"\1\0\0\x40" + fixed + bytes(56),
+        "long": b"\1\0\0\x41" + fixed + bytes(57),
+        "truncated": b"\1\0\0\x08" + bytes(7),
+    }
+    for label, options in (
+        ("default", {}),
+        ("configured", {"up": "10 Mbps", "down": "16 Mbps"}),
+        ("ignore", {"ignore-client-bandwidth": True}),
+        ("strict", {"ignore-client-bandwidth": True, "down": "8 Mbps"}),
+    ):
+        port, mixed, api = available_ports(3, udp=True)
+        server = {
+            "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+            "listeners": [{
+                "name": "Ingress", "type": "shadowquic", "listen": LOOPBACK, "port": port,
+                "users": [{"username": USERNAME, "password": PASSWORD}],
+                "jls-upstream": {"addr": f"{LOOPBACK}:9", "sni": NAME},
+            } | options],
+            "rules": ["MATCH,REJECT"],
+        }
+        with running_service(binary, json.dumps(server), mixed):
+            wait_for_controller(api)
+            probes = base | extra if label == "default" else base
+            replies = extension_requests(fixture, port, "v1", {k: opcode + v for k, v in probes.items()})
+        for name, data in replies.items():
+            results[f"shadowquic-extension-bandwidth-{label}-{name}"] = data.hex()
+    return results
+
+
+def observe_client_bandwidth(binary, fixture, running_service):
+    results = {}
+    fixed = b"\1\0\0\x08" + (250_000).to_bytes(8, "big")
+    auto = b"\1\1\0\x08" + bytes(8)
+    with stream_origin() as ready:
+        for label, options, response in (
+            ("default", {}, auto),
+            ("up", {"up": 12}, fixed),
+            ("down", {"down": "16 Mbps"}, auto),
+            ("both", {"up": "10 Mbps", "down": "2 MBps"}, fixed),
+            ("unsupported", {"up": 8, "down": 4}, b"\1\0"),
+        ):
+            args = [fixture, "record", NAME, USERNAME, PASSWORD, json.dumps(list(response))]
+            with subprocess.Popen(args, text=True, stdout=subprocess.PIPE) as peer:
+                try:
+                    port = int(peer.stdout.readline())
+                    proxy, api = available_ports(2)
+                    client = {
+                        "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{api}", "secret": SECRET,
+                        "proxies": [{
+                            "name": "Relay", "type": "shadowquic", "server": LOOPBACK, "port": port,
+                            "username": USERNAME, "password": PASSWORD, "sni": NAME,
+                        } | options],
+                        "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                    }
+                    prefix = f"shadowquic-extension-client-bandwidth-{label}-"
+                    with running_service(binary, json.dumps(client), proxy):
+                        wait_for_controller(api)
+                        wait_for_stream(proxy, ready)
+                        for index in range(2):
+                            results[prefix + f"stream-{index}"] = stream_probe(proxy, LOOPBACK, 443, b"echo")
+                        peer.wait(timeout=5)
+                        assert peer.returncode == 0
+                        results[prefix + "requests"] = [bytes(frame).hex() for frame in json.loads(peer.stdout.readline())]
+                finally:
+                    if peer.poll() is None:
+                        peer.kill()
     return results

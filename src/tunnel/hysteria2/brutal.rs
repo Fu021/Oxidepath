@@ -21,9 +21,8 @@ use quinn::{
 use quinn_proto::RttEstimator;
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 
-const SAMPLE_SECONDS: usize = 5;
-const MIN_SAMPLES: u64 = 50;
-const MIN_ACK_RATIO: f64 = 0.8;
+use crate::tunnel::brutal::DeliveryRate;
+
 const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
 const INITIAL_WINDOW: u64 = 10240;
 const DEFAULT_BBR_WINDOW_PACKETS: i64 = 32;
@@ -104,30 +103,21 @@ impl ControllerFactory for Bandwidth {
             bbr: Arc::new(BbrConfig::default()).build(now, mtu),
             authenticated: false,
             bandwidth: self,
-            epoch: now,
+            delivery: DeliveryRate::new(now),
             rtt: Duration::ZERO,
             mtu: u64::from(mtu),
-            samples: [Sample::default(); SAMPLE_SECONDS],
             pending_acks: 0,
         })
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Sample {
-    second: u64,
-    acknowledged: u64,
-    lost: u64,
 }
 
 struct Brutal {
     bbr: Box<dyn Controller>,
     authenticated: bool,
     bandwidth: Arc<Bandwidth>,
-    epoch: Instant,
+    delivery: DeliveryRate,
     rtt: Duration,
     mtu: u64,
-    samples: [Sample; SAMPLE_SECONDS],
     pending_acks: u64,
 }
 
@@ -149,31 +139,9 @@ impl Brutal {
     }
 
     fn sample(&mut self, now: Instant, acknowledged: u64, lost: u64) {
-        let second = now.saturating_duration_since(self.epoch).as_secs();
-        let slot = &mut self.samples[(second % SAMPLE_SECONDS as u64) as usize];
-        if slot.second != second {
-            *slot = Sample {
-                second,
-                ..Sample::default()
-            };
-        }
-        slot.acknowledged += acknowledged;
-        slot.lost += lost;
-        let (acks, losses) = self
-            .samples
-            .iter()
-            .filter(|sample| second.saturating_sub(sample.second) < SAMPLE_SECONDS as u64)
-            .fold((0, 0), |(acks, losses), sample| {
-                (acks + sample.acknowledged, losses + sample.lost)
-            });
-        let total = acks + losses;
-        let target = self.bandwidth.target();
-        let rate = if total >= MIN_SAMPLES && losses != 0 {
-            let ratio = (acks as f64 / total as f64).max(MIN_ACK_RATIO);
-            (target as f64 / ratio) as u64
-        } else {
-            target
-        };
+        let rate = self
+            .delivery
+            .update(now, acknowledged, lost, self.bandwidth.target());
         self.bandwidth.rate.store(rate, Ordering::Relaxed);
     }
 }
@@ -272,10 +240,9 @@ impl Controller for Brutal {
             bbr: self.bbr.clone_box(),
             authenticated: self.authenticated,
             bandwidth: Arc::clone(&self.bandwidth),
-            epoch: self.epoch,
+            delivery: self.delivery,
             rtt: self.rtt,
             mtu: self.mtu,
-            samples: self.samples,
             pending_acks: self.pending_acks,
         })
     }

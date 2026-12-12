@@ -363,11 +363,13 @@ fn receive_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<u64, In
     }
 }
 
-fn congestion_window<'de, Input: Deserializer<'de>>(input: Input) -> Result<i64, Input::Error> {
+pub(super) fn congestion_window<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<i64, Input::Error> {
     match Option::<Scalar>::deserialize(input)? {
         Some(value) => value
             .integer()
-            .ok_or_else(|| Input::Error::custom("invalid Hysteria2 congestion window")),
+            .ok_or_else(|| Input::Error::custom("invalid congestion window")),
         None => Ok(0),
     }
 }

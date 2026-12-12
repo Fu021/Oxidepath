@@ -649,14 +649,18 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let batch_size = (buf_capacity + segment_size) as u64;
+                    let delay = match self.path.congestion.pacing_deadline(now, batch_size) {
+                        Some(at) => (at > now).then_some(at),
+                        None => self.path.pacing.delay(
+                            self.path.rtt.get(),
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = delay {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -1843,7 +1847,7 @@ impl Connection {
 
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
-            let mut lost_ack_eliciting = false;
+            let mut lost_in_flight = 0u64;
             // safe: lost_packets is populated just above
             let largest_lost_sent = self.spaces[pn_space]
                 .sent_packets
@@ -1869,7 +1873,7 @@ impl Connection {
                 );
 
                 let in_flight = self.path.is_in_flight(&info);
-                lost_ack_eliciting |= in_flight;
+                lost_in_flight += u64::from(in_flight);
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
@@ -1896,8 +1900,9 @@ impl Connection {
             }
 
             // Don't apply congestion penalty for lost ack-only packets
-            if lost_ack_eliciting {
+            if lost_in_flight != 0 {
                 self.stats.path.congestion_events += 1;
+                self.path.congestion.on_packets_lost(now, lost_in_flight);
                 self.path.congestion.on_congestion_event(
                     now,
                     largest_lost_sent,

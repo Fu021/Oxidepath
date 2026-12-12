@@ -1,5 +1,11 @@
 //! ShadowQUIC request and UDP context handling on an authenticated JLS connection.
 
+mod bandwidth;
+mod congestion;
+
+pub(crate) use bandwidth::Bandwidth;
+pub(crate) use congestion::configure as configure_congestion;
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -34,6 +40,7 @@ type Sender = mpsc::Sender<(Target, Vec<u8>)>;
 
 /// Extensions carry a big-endian opcode in place of the usual SOCKS address.
 pub(crate) async fn serve_extension(
+    bandwidth: Bandwidth,
     connection: &Connection,
     mut send: SendStream,
     mut receive: RecvStream,
@@ -44,6 +51,11 @@ pub(crate) async fn serve_extension(
     const NOT_AVAILABLE: [u8; 2] = [1, 0];
 
     match receive.read_u64().await? {
+        bandwidth::OPCODE => {
+            bandwidth
+                .respond(connection, &mut receive, &mut send)
+                .await?
+        }
         CONNECTION if receive.read_u8().await? == GET_STATS => {
             let path = connection.stats().path;
             send.write_all(&stats_response(&path)).await?;
