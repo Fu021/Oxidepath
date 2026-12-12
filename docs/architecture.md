@@ -29,6 +29,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
 | `listener/anytls/`、`transport/anytls/` | `inbound/anytls.rs`、`tunnel/anytls/` |
+| `adapter/outbound/gost_relay.go`、`transport/gost/relay.go` | `outbound/gost_relay.rs` 复用 TLS 客户端、smux 和拨号选项，处理 Relay 请求及定长前缀 UDP 帧 |
 | `adapter/outbound/shadowsocksr.go`、`transport/ssr/` | `outbound/ssr.rs` 负责节点拨号和 UDP 关联，`tunnel/ssr/` 负责流加密、混淆和认证帧 |
 | `adapter/outbound/ssh.go` | `outbound/ssh.rs`（基于 russh） |
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs`，共用 `tunnel/sudoku/`（混淆表、编解码、记录层与握手） |

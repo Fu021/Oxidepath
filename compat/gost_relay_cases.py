@@ -1,0 +1,208 @@
+"""Black-box GOST relay v1 over a loopback TCP server."""
+
+from contextlib import contextmanager
+import ipaddress
+import json
+from pathlib import Path
+import socketserver
+import ssl
+import struct
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+from controller_cases import LOOPBACK, SECRET, request
+from reload_cases import available_ports, wait_for_controller
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
+from tls_fixtures import certificate_authority, issue_certificate
+from udp_cases import udp_socket
+
+
+TLS_NAME = "relay.gost.invalid"
+CREDS = ("relay-user", "relay-pass")
+GREETING = b"relay-ready"
+TARGET = "target.gost.invalid"
+
+
+def exact(stream, size):
+    out = bytearray()
+    while len(out) < size:
+        body = stream.recv(size - len(out))
+        if not body:
+            raise EOFError
+        out.extend(body)
+    return bytes(out)
+
+
+def decode_target(data):
+    kind = data[0]
+    if kind == 1:
+        host = str(ipaddress.IPv4Address(data[1:5]))
+    elif kind == 4:
+        host = str(ipaddress.IPv6Address(data[1:17]))
+    else:
+        assert kind == 3 and data[1] + 4 == len(data)
+        host = data[2:-2].decode()
+    return [host, struct.unpack(">H", data[-2:])[0]]
+
+
+class SmuxStream:
+    """A single smux v1 stream, as used by a GOST relay association."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = bytearray()
+        version, command, size, self.stream_id = struct.unpack("<BBHI", exact(sock, 8))
+        assert (version, command, size) == (1, 0, 0)
+
+    def recv(self, length):
+        while not self.buffer:
+            version, command, size, stream_id = struct.unpack("<BBHI", exact(self.sock, 8))
+            assert version == 1 and stream_id == self.stream_id
+            if command == 1:
+                return b""
+            assert command == 2
+            self.buffer.extend(exact(self.sock, size))
+        data = bytes(self.buffer[:length])
+        del self.buffer[:length]
+        return data
+
+    def sendall(self, data):
+        for start in range(0, len(data), 4096):
+            chunk = data[start:start + 4096]
+            self.sock.sendall(struct.pack("<BBHI", 1, 2, len(chunk), self.stream_id) + chunk)
+
+
+@contextmanager
+def relay_server(*, tls=None, mux=False, auth=None):
+    requests = []
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            sock = self.request
+            sock.settimeout(3)
+            try:
+                if tls:
+                    sock = tls.wrap_socket(sock, server_side=True)
+                try:
+                    self.exchange(SmuxStream(sock) if mux else sock)
+                finally:
+                    if tls:
+                        sock.close()
+            except (ConnectionError, EOFError, TimeoutError, ssl.SSLError):
+                pass
+
+        def exchange(self, stream):
+            version, command, size = struct.unpack(">BBH", exact(stream, 4))
+            assert version == 1
+            features = exact(stream, size)
+            kinds, creds, target, network = [], None, None, None
+            while features:
+                type_id, size = struct.unpack(">BH", features[:3])
+                data, features = features[3:3 + size], features[3 + size:]
+                kinds.append(type_id)
+                if type_id == 1:
+                    end = data[0] + 1
+                    assert end + 1 + data[end] == len(data)
+                    creds = data[1:end].decode(), data[end + 1:].decode()
+                elif type_id == 2:
+                    target = decode_target(data)
+                elif type_id == 4:
+                    network = struct.unpack(">H", data)[0]
+            status = 0 if auth is None or auth == creds else 2
+            requests.append((command, kinds, target, network, status))
+            if status:
+                stream.sendall(bytes((1, status, 0, 0)))
+                return
+            # Successful responses can include features the client ignores.
+            stream.sendall(b"\x01\x00\x00\x04\x99\x00\x01\xbb")
+            if command == 0x81:
+                while True:
+                    size = struct.unpack(">H", exact(stream, 2))[0]
+                    data = b"echo" + exact(stream, size)
+                    stream.sendall(struct.pack(">H", len(data)) + data)
+            else:
+                assert command == 1
+                stream.sendall(GREETING)
+                while data := stream.recv(4096):
+                    stream.sendall(data)
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+    with Server((LOOPBACK, 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        try:
+            yield server.server_address[1], requests
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def exercise_gost_relay(binary, running_service, check_config, socks_address):
+    results = {}
+
+    def node(port, /, **options):
+        return {
+            "name": "Relay", "type": "gost-relay", "server": LOOPBACK,
+            "port": port, "udp": True,
+        } | options
+
+    for label, options in (
+        ("default", {}), ("empty-server", {"server": ""}), ("zero-port", {"port": 0}),
+        ("large-port", {"port": 65536}), ("port-string", {"port": "443"}), ("mux", {"mux": True}),
+        ("disabled-tls", {"tls": False, "name-cert-verify": "test", "client-fingerprint": "chrome"}),
+    ):
+        results[f"gost-relay-config-{label}"] = check_config(binary, json.dumps({"proxies": [node(443, **options)]}))
+
+    with TemporaryDirectory() as temp, stream_origin() as ready:
+        directory = Path(temp)
+        authority = certificate_authority(directory)
+        cert, key = issue_certificate(directory, authority, TLS_NAME, f"subjectAltName=DNS:{TLS_NAME}\n")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        for label, secure, mux, forward, auth in (
+            ("plain", False, False, False, None),
+            ("forward", False, False, True, CREDS),
+            ("tls", True, False, False, CREDS),
+            ("mux", False, True, False, None),
+            ("tls-mux", True, True, False, CREDS),
+            ("wrong-password", False, False, False, CREDS),
+        ):
+            with relay_server(tls=tls if secure else None, mux=mux, auth=auth) as (port, requests):
+                proxy, controller = available_ports(2, udp=True)
+                options = {"tls": secure, "sni": TLS_NAME, "mux": mux, "forward": forward}
+                if auth:
+                    options |= {"username": CREDS[0], "password": "wrong" if label == "wrong-password" else CREDS[1]}
+                config = {
+                    "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+                    "proxies": [node(port, **options)],
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                }
+                with running_service(binary, json.dumps(config), proxy, environment={"SSL_CERT_FILE": str(authority[0])}):
+                    wait_for_controller(controller)
+                    wait_for_stream(proxy, ready)
+                    key = f"gost-relay-{label}"
+                    view = request(controller, "/proxies/Relay")["body"]
+                    results[key + "-view"] = {field: view.get(field) for field in ("type", "udp", "uot", "smux")}
+                    try:
+                        results[key + "-tcp"] = stream_probe(proxy, TARGET, 12345, b"payload" * 2000, greeting=GREETING)
+                    except (ConnectionError, TimeoutError):
+                        results[key + "-tcp"] = False
+                    if label != "wrong-password":
+                        with udp_socket(timeout=3) as sender:
+                            address = socks_address("::1", 12346)
+                            for payload in (b"abc", b"", bytes(1200)):
+                                sender.sendto(b"\0\0\0" + address + payload, (LOOPBACK, proxy))
+                                received, peer = sender.recvfrom(65535)
+                                assert peer == (LOOPBACK, proxy)
+                                assert received == b"\0\0\0" + address + b"echo" + payload
+                        results[key + "-udp"] = True
+                    wire = [list(record) for record in requests]
+                    if label == "wrong-password":
+                        # Compare the rejection on the wire. mihomo also retries the
+                        # dial across all adapters, independently of the relay.
+                        assert wire and all(record == wire[0] for record in wire)
+                        wire = wire[:1]
+                    results[key + "-wire"] = wire
+    return results

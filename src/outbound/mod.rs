@@ -2,6 +2,7 @@ mod anytls;
 mod datagram;
 mod dialing;
 mod disguise;
+mod gost_relay;
 mod group;
 mod grpc;
 mod health;
@@ -66,6 +67,8 @@ type V2rayHttpTransport<Io> =
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};
+pub(crate) use gost_relay::Association as GostRelayAssociation;
+use gost_relay::{GostRelay, GostRelayOptions};
 use group::{DEFAULT_TEST_URL, invalid};
 pub(crate) use group::{Group, GroupOptions, GroupType};
 pub(crate) use health::{ExpectedStatus, HealthHistory, Probe, ProbeError};
@@ -136,6 +139,8 @@ enum RawAdapter {
     AnyTls(AnyTlsOptions),
     Socks5(Socks5Options),
     Http(HttpOptions),
+    #[serde(rename = "gost-relay")]
+    GostRelay(GostRelayOptions),
     Hysteria(HysteriaOptions),
     Hysteria2(Hysteria2Options),
     Trojan(TrojanOptions),
@@ -187,6 +192,7 @@ pub(crate) enum Entry {
     AnyTls(AnyTls),
     Socks5(Socks5),
     Http(Http),
+    GostRelay(Box<GostRelay>),
     Hysteria(Box<Hysteria>),
     Hysteria2(Box<Hysteria2>),
     Trojan(Trojan),
@@ -218,6 +224,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.name,
             Self::Shadowsocks(proxy) => &proxy.name,
             Self::Ssr(proxy) => &proxy.name,
+            Self::GostRelay(proxy) => &proxy.name,
             Self::Snell(proxy) => &proxy.name,
             Self::Ssh(proxy) => &proxy.name,
             Self::Mieru(proxy) => &proxy.name,
@@ -243,6 +250,7 @@ impl Entry {
             Self::Tuic(_) => "Tuic",
             Self::Shadowsocks(_) => "Shadowsocks",
             Self::Ssr(_) => "ShadowsocksR",
+            Self::GostRelay(_) => "GostRelay",
             Self::Snell(_) => "Snell",
             Self::Ssh(_) => "Ssh",
             Self::Mieru(_) => "Mieru",
@@ -266,6 +274,7 @@ impl Entry {
             Self::Trojan(proxy) => proxy.udp,
             Self::Shadowsocks(proxy) => proxy.udp,
             Self::Ssr(proxy) => proxy.udp,
+            Self::GostRelay(proxy) => proxy.udp,
             Self::Snell(proxy) => proxy.udp,
             Self::Ssh(_) => false,
             Self::Mieru(proxy) => proxy.udp,
@@ -291,6 +300,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
             Self::Ssr(proxy) => return proxy.server.as_ref(),
+            Self::GostRelay(proxy) => &proxy.server,
             Self::Snell(proxy) => &proxy.server,
             Self::Ssh(proxy) => &proxy.server,
             Self::Mieru(proxy) => &proxy.server,
@@ -310,6 +320,7 @@ impl Entry {
             Self::Socks5(proxy) => &proxy.dialer_proxy,
             Self::Shadowsocks(proxy) => &proxy.dialer_proxy,
             Self::Ssr(proxy) => &proxy.dialer_proxy,
+            Self::GostRelay(proxy) => &proxy.dialer_proxy,
             Self::Trojan(proxy) => &proxy.dialer_proxy,
             Self::AnyTls(proxy) => &proxy.dialer_proxy,
             Self::Snell(proxy) => &proxy.dialer_proxy,
@@ -342,6 +353,7 @@ impl Entry {
             Self::Socks5(node) => Some(&node.dialing),
             Self::Shadowsocks(node) => Some(&node.dialing),
             Self::Ssr(node) => Some(&node.dialing),
+            Self::GostRelay(node) => Some(&node.dialing),
             Self::Trojan(node) => Some(&node.dialing),
             Self::AnyTls(node) => Some(&node.dialing),
             Self::Vless(node) => Some(&node.dialing),
@@ -372,6 +384,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.id,
             Self::Shadowsocks(proxy) => &proxy.id,
             Self::Ssr(proxy) => &proxy.id,
+            Self::GostRelay(proxy) => &proxy.id,
             Self::Snell(proxy) => &proxy.id,
             Self::Ssh(proxy) => &proxy.id,
             Self::Mieru(proxy) => &proxy.id,
@@ -397,6 +410,7 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.health,
             Self::Shadowsocks(proxy) => &proxy.health,
             Self::Ssr(proxy) => &proxy.health,
+            Self::GostRelay(proxy) => &proxy.health,
             Self::Snell(proxy) => &proxy.health,
             Self::Ssh(proxy) => &proxy.health,
             Self::Mieru(proxy) => &proxy.health,
@@ -437,6 +451,9 @@ impl Entry {
             }
             RawAdapter::Trojan(options) => Self::Trojan(Trojan::new(options, directory)?),
             RawAdapter::Tuic(options) => Self::Tuic(Tuic::new(options, directory)?),
+            RawAdapter::GostRelay(options) => {
+                Self::GostRelay(Box::new(GostRelay::new(options, directory)?))
+            }
             RawAdapter::Ssr(options) => Self::Ssr(Box::new(Ssr::new(options)?)),
             RawAdapter::Shadowsocks(options) => {
                 Self::Shadowsocks(Shadowsocks::new(options, directory)?)

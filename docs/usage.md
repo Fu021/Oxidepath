@@ -509,6 +509,28 @@ rules:
 
 TCP 混淆可选 `plain`、`http_simple`、`http_post`、`random_head`、`tls1.2_ticket_auth` 或 `tls1.2_ticket_fastauth`。HTTP 混淆的 `obfs-param` 接受逗号分隔的主机名，也可在主机名后用 `#` 附加以 `\n` 分隔的自定义请求头。TLS 混淆的参数指定主机名。开启 `udp` 时使用原生数据报，混淆只应用于 TCP。
 
+## 配置 GOST Relay 出站
+
+```yaml
+proxies:
+  - name: gost
+    type: gost-relay
+    server: relay.example
+    port: 443
+    username: relay-user
+    password: relay-password
+    tls: true
+    sni: relay.example
+    udp: true
+rules:
+  - DOMAIN-SUFFIX,via.example,gost
+  - MATCH,DIRECT
+```
+
+GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP 关联也使用 TCP 连接，每条关联绑定首个目标地址。上游配置了固定转发目标时，设置 `forward: true` 省略请求中的目标地址。用户名和密码按上游要求填写，任一字段非空时发送认证信息。
+
+上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
+
 ## 配置 Snell 入站
 
 ```yaml

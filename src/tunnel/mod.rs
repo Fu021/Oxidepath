@@ -397,6 +397,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::GostRelay(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::Ssr(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -461,6 +465,7 @@ async fn dial_policy_endpoint(
             | Entry::Snell(_)
             | Entry::Ssh(_)
             | Entry::Mieru(_)
+            | Entry::GostRelay(_)
             | Entry::Ssr(_)
             | Entry::Sudoku(_)
             | Entry::Trojan(_)

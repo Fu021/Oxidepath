@@ -248,7 +248,8 @@ impl Proxies {
         if let Policy::Proxy(proxy) = policy {
             use crate::outbound::Entry;
             view["dialer-proxy"] = json!(proxy.dialer_proxy());
-            let mux = matches!(proxy.as_ref(), Entry::Mux(_));
+            let mux = matches!(proxy.as_ref(), Entry::Mux(_))
+                || matches!(proxy.as_ref(), Entry::GostRelay(relay) if relay.mux);
             view["smux"] = mux.into();
             if let Some(dialing) = proxy.dialing() {
                 dialing.view(&mut view);
