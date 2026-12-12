@@ -301,7 +301,7 @@ impl TransportClient {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(super) struct EchOptions {
     enable: bool,

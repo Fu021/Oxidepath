@@ -85,6 +85,7 @@ enum Plugin {
     ResTls(crate::tunnel::restls::Client),
     ShadowTls(Box<shadowtls::Client>),
     V2ray(Box<v2ray_plugin::Client>),
+    Gost(Box<v2ray_plugin::GostPlugin>),
 }
 
 impl Plugin {
@@ -141,6 +142,10 @@ impl Plugin {
                 )?;
                 Ok(Self::ShadowTls(Box::new(client)))
             }
+            "gost-plugin" => Ok(Self::Gost(Box::new(v2ray_plugin::GostPlugin::new(
+                serde_json::from_value(raw).map_err(invalid)?,
+                directory,
+            )?))),
             "v2ray-plugin" => {
                 let parsed: v2ray_plugin::Options =
                     serde_json::from_value(raw).map_err(|error| {
@@ -177,6 +182,10 @@ impl Plugin {
                 ))));
             }
             Self::ShadowTls(client) => Either::Right(Either::Left(client.connect(socket).await?)),
+            Self::Gost(client) => {
+                let stream = client.connect(Box::new(socket), config, resolver).await?;
+                return Ok(Either::Right(Box::new(Either::Right(stream))));
+            }
             Self::V2ray(client) => Either::Right(Either::Right(
                 client.connect(socket, config, resolver).await?,
             )),
@@ -337,6 +346,7 @@ impl Shadowsocks {
             Plugin::ResTls(client) => Box::new(client.connect(stream).await?),
             Plugin::Jls(client) => client.connect(stream).await?,
             Plugin::ShadowTls(client) => Box::new(client.connect(stream).await?),
+            Plugin::Gost(client) => client.connect(stream, config, resolver).await?,
             Plugin::V2ray(client) => client.connect_chained(stream, config, resolver).await?,
         };
         self.connect_transport(Either::Right(Box::new(Either::Right(stream))), target)

@@ -1,6 +1,14 @@
-use std::io;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex, split};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex, split,
+};
+
+use crate::tunnel::BoxedProxyStream;
 
 const BUFFER: usize = 32 * 1024;
 
@@ -41,5 +49,53 @@ async fn transfer(mut stream: tokio_smux::Stream, remote: DuplexStream) -> io::R
                 written += length;
             }
         }
+    }
+}
+
+// Both GOST relay and gost-plugin start a fresh session for each connection.
+// Keep it alive for exactly as long as its one application stream.
+pub(crate) async fn single(stream: BoxedProxyStream) -> io::Result<BoxedProxyStream> {
+    let options = tokio_smux::SmuxConfig {
+        keep_alive_disable: true,
+        ..Default::default()
+    };
+    let mut session = tokio_smux::Session::client(stream, options).map_err(io::Error::other)?;
+    let opened = session.open_stream().await.map_err(io::Error::other)?;
+    Ok(Box::new(MuxStream {
+        stream: bridge(opened),
+        _session: session,
+    }))
+}
+
+struct MuxStream {
+    stream: DuplexStream,
+    _session: tokio_smux::Session,
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }

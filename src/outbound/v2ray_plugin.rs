@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -43,7 +43,7 @@ const NEW_FRAME: [u8; 14] = [
     1,
 ];
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
     mode: String,
@@ -60,6 +60,56 @@ pub(super) struct Options {
     mux: Option<bool>,
     v2ray_http_upgrade: bool,
     v2ray_http_upgrade_fast_open: bool,
+}
+
+pub(super) struct GostPlugin {
+    options: Options,
+    directory: PathBuf,
+    mux: bool,
+}
+
+impl GostPlugin {
+    pub fn new(mut options: Options, directory: &Path) -> io::Result<Self> {
+        if options.mode != "websocket" {
+            return Err(invalid("gost-plugin requires websocket mode"));
+        }
+        // ECH is decoded at config load. GOST loads TLS credentials at dial time.
+        if options.tls {
+            options
+                .ech_opts
+                .parse(options.host.as_deref().unwrap_or("bing.com"))?;
+        }
+        let mux = options.mux.replace(false).unwrap_or(true);
+        options.v2ray_http_upgrade = false;
+        options.v2ray_http_upgrade_fast_open = false;
+        Ok(Self {
+            options,
+            directory: directory.to_owned(),
+            mux,
+        })
+    }
+
+    pub async fn connect(
+        &self,
+        socket: BoxedProxyStream,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<BoxedProxyStream> {
+        let client = Client::new(self.options.clone(), &self.directory)?;
+        let stream = client.connect_chained(socket, config, resolver).await?;
+        if self.mux {
+            // tokio_smux writes frames without flushing. Drive the buffered
+            // WebSocket independently so even an isolated SYN is flushed.
+            let (local, mut remote) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = tokio::io::copy_bidirectional(&mut remote, &mut stream).await;
+            });
+            super::mux::smux::single(Box::new(local)).await
+        } else {
+            Ok(stream)
+        }
+    }
 }
 
 pub(super) struct Client {

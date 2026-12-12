@@ -138,6 +138,7 @@ from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
 from gost_relay_cases import exercise_gost_relay
+from shadowsocks_gost_plugin_cases import exercise_gost_plugin
 from masque_l4_cases import exercise_masque_l4
 from masque_ip_cases import exercise_masque_ip
 from masque_quic_cases import exercise_masque_quic
@@ -1204,6 +1205,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_shadowquic_extension(
         binary, Path(doh_h2_fixture).with_name("shadowquic_fixture"), running_service,
     ))
+    results.update(exercise_gost_plugin(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_gost_relay(binary, running_service, check_config, socks_address))
     results.update(exercise_masque_ip(
         binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
@@ -1367,6 +1369,8 @@ def main():
     protocol = parser.add_mutually_exclusive_group()
     protocol.add_argument("--ssr-only", dest="subset", action="store_const", const="ssr",
                           help="Run only the ShadowsocksR cases.")
+    protocol.add_argument("--gost-plugin-only", dest="subset", action="store_const", const="ss-gost",
+                          help="Run only Shadowsocks gost-plugin cases.")
     protocol.add_argument("--gost-relay-only", dest="subset", action="store_const", const="gost-relay",
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
@@ -1452,6 +1456,8 @@ def main():
                         | exercise_shadowquic_resumption(binary, reference, running_service)
                         | exercise_shadowquic_extension(binary, shadowquic_fixture, running_service)
                     )
+                if args.subset == "ss-gost":
+                    return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
                 if args.subset == "masque-ip":

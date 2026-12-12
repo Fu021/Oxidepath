@@ -16,6 +16,7 @@ from urllib.parse import quote
 from anytls_ech_cases import COVER_NAME, ech_keypair
 from anytls_fingerprint_cases import request_hello
 from controller_cases import LOOPBACK, SECRET, TIMEOUT
+from gost_relay_cases import SmuxStream
 from group_cases import select as select_proxy, selector
 from proxy_provider_cases import wait_for_members
 from reload_cases import available_ports, wait_for_controller
@@ -171,6 +172,8 @@ class WebSocketStream:
             return chunk[:n]
         return chunk
 
+    recv = read_some
+
     def sendall(self, data):
         if data:
             self._send_frame(0x82, data)
@@ -229,6 +232,7 @@ def v2ray_relay(
     upstream_port,
     *,
     mux=True,
+    gost_mux=False,
     tls_context=None,
     fast_open_check=False,
     require_client_cert=False,
@@ -325,16 +329,19 @@ def v2ray_relay(
                     push_record(path, record)
 
             if not mux:
+                if gost_mux:
+                    stream = SmuxStream(stream)
+                    record["smux-id"] = stream.stream_id
                 emit_record()
 
                 def c2u():
                     try:
                         while True:
-                            data = stream.read_some()
+                            data = stream.recv(16384) if gost_mux else stream.read_some()
                             if not data:
                                 break
                             upstream.sendall(data)
-                    except OSError:
+                    except (EOFError, OSError):
                         pass
                     finally:
                         try:

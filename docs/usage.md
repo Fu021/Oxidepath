@@ -368,6 +368,33 @@ rules:
 
 Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。AEAD-2022 AES-GCM 可配置 `users` 映射识别用户（客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
+## 使用 Shadowsocks 的 gost-plugin
+
+`gost-plugin` 使用 WebSocket。上游需要接收对应的 WebSocket 连接，并将其中的 Shadowsocks 数据流转给服务端。以下示例启用 TLS 和 smux v1，需将地址、主机名、路径和密码换成上游配置。
+
+```yaml
+proxies:
+  - name: ss-wss
+    type: ss
+    server: proxy.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: <Shadowsocks密码>
+    udp: true
+    udp-over-tcp: true
+    plugin: gost-plugin
+    plugin-opts:
+      mode: websocket
+      host: proxy.example.com
+      path: /ss
+      tls: true
+      mux: true
+```
+
+`mode` 必须是 `websocket`。每次拨号默认在独立的 WebSocket 连接上打开一条 smux v1 子流。上游直接接收 Shadowsocks 字节流时，将 `plugin-opts.mux` 设为 `false`。如通过 `headers` 设置 `Host`，该值也用于 TLS 的 SNI。原生 UDP 绕过插件，打开 `udp-over-tcp` 才会让数据报通过 WebSocket。
+
+请在 YAML 节点中填写插件选项。固定版解析 `ss://` 分享链接时会忽略其中的 `gost-plugin`，连接会按普通 Shadowsocks 处理。
+
 ## 通过 KcpTun 传输 Shadowsocks
 
 KcpTun 在 UDP 上复用多条 Shadowsocks 连接。下面的出站和监听器在同一台机器上配对。分别替换 Shadowsocks 密码和 KcpTun 密钥，确保两端对应字段一致。监听器只占用 UDP 端口，部署到不同机器时还需调整监听地址和节点地址。

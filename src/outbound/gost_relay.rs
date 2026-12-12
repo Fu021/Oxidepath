@@ -2,15 +2,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::Duration,
 };
 
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
@@ -158,17 +156,7 @@ impl GostRelay {
             );
         }
         if self.mux {
-            let options = tokio_smux::SmuxConfig {
-                keep_alive_disable: true,
-                ..Default::default()
-            };
-            let mut session =
-                tokio_smux::Session::client(stream, options).map_err(io::Error::other)?;
-            let opened = session.open_stream().await.map_err(io::Error::other)?;
-            stream = Box::new(MuxStream {
-                stream: smux::bridge(opened),
-                _session: session,
-            });
+            stream = smux::single(stream).await?;
         }
 
         let request = self.request(target, udp)?;
@@ -287,38 +275,5 @@ impl Association {
             .await
             .ok_or(io::ErrorKind::UnexpectedEof)??;
         Ok((self.address, data.to_vec()))
-    }
-}
-
-struct MuxStream {
-    stream: DuplexStream,
-    _session: tokio_smux::Session,
-}
-
-impl AsyncRead for MuxStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buffer)
-    }
-}
-
-impl AsyncWrite for MuxStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
