@@ -25,7 +25,7 @@ use tokio::{
     },
     net::TcpStream,
     sync::{mpsc, oneshot},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use tokio_util::{either::Either, sync::CancellationToken};
 
@@ -163,6 +163,7 @@ struct Pool {
     sequence: AtomicU64,
     idle: Mutex<BTreeMap<u64, Idle>>,
     reaper: Once,
+    first_check: Instant,
     check_interval: Duration,
     idle_timeout: Duration,
     min_idle: usize,
@@ -202,6 +203,7 @@ impl Client {
                 sequence: AtomicU64::new(0),
                 idle: Mutex::default(),
                 reaper: Once::new(),
+                first_check: Instant::now() + check_interval,
                 check_interval,
                 idle_timeout,
                 min_idle,
@@ -298,10 +300,13 @@ impl Pool {
         }
         self.reaper.call_once(|| {
             let pool = Arc::downgrade(self);
-            let interval = self.check_interval;
+            // Node creation can precede the runtime. Keep its schedule even
+            // when the first handshake happens several intervals later.
+            let mut checks = interval_at(self.first_check, self.check_interval);
+            checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             tokio::spawn(async move {
                 loop {
-                    sleep(interval).await;
+                    checks.tick().await;
                     let Some(pool) = pool.upgrade() else {
                         return;
                     };
@@ -317,7 +322,7 @@ impl Pool {
         let mut retained = 0;
         let mut expired = Vec::new();
         for (id, session) in idle.iter_mut().rev() {
-            if session.expires > now {
+            if session.expires >= now {
                 retained += 1;
             } else if retained < self.min_idle {
                 session.expires = now + self.idle_timeout;

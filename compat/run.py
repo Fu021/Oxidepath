@@ -24,6 +24,7 @@ from anytls_cases import exercise_anytls, exercise_anytls_wire
 from anytls_dialer_cases import exercise_dialer_proxy_anytls
 from anytls_ech_cases import exercise_anytls_ech
 from anytls_fingerprint_cases import exercise_anytls_fingerprints
+from anytls_idle_cases import exercise_anytls_idle
 from anytls_inbound_cases import exercise_anytls_inbound
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from asn_cases import exercise_asn
@@ -1159,6 +1160,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_trojan_transport_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_trojan_ss(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_anytls(binary, reference, running_service, socks_address))
+    results.update(exercise_anytls_idle(binary, running_service))
     results.update(exercise_anytls_inbound(binary, reference, running_service, socks_address))
     results.update(exercise_linux_daily(binary, reference, running_service, socks_address, socks_request))
     results.update(exercise_anytls_ech(
@@ -1444,6 +1446,8 @@ def main():
                           help="Run only the VMess TLSMirror configuration and interoperability cases.")
     protocol.add_argument("--shadowtls-inbound-only", dest="subset", action="store_const", const="shadowtls-inbound",
                           help="Run only the named listener ShadowTLS cases.")
+    protocol.add_argument("--anytls-idle-only", dest="subset", action="store_const", const="anytls-idle",
+                          help="Run only AnyTLS idle session expiry, retention and reload checks.")
     protocol.add_argument("--anytls-wire-only", dest="subset", action="store_const", const="anytls-wire",
                           help="Run only AnyTLS client session control and reuse checks.")
     protocol.add_argument("--restls-only", dest="subset", action="store_const", const="restls",
@@ -1497,6 +1501,8 @@ def main():
                     )
                 if args.subset == "shadowtls-inbound":
                     return exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "anytls-idle":
+                    return exercise_anytls_idle(binary, running_service)
                 if args.subset == "anytls-wire":
                     return exercise_anytls_wire(binary, running_service)
                 if args.subset == "restls":

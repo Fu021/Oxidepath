@@ -83,6 +83,16 @@ pub(crate) struct AnyTls {
 
 pub(crate) type AnyTlsAssociation = uot::Association<DuplexStream>;
 
+fn session_interval(seconds: i64) -> Duration {
+    // The reference converts to a signed nanosecond duration before applying defaults.
+    let nanos = seconds.wrapping_mul(1_000_000_000);
+    if nanos > 5_000_000_000 {
+        Duration::from_nanos(nanos as u64)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
 impl AnyTls {
     pub fn new(options: AnyTlsOptions, directory: &Path) -> io::Result<Self> {
         if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
@@ -92,14 +102,10 @@ impl AnyTls {
             ));
         }
         let transport = Transport::new(&options, directory)?;
-        let interval = |seconds: i64| {
-            let seconds = u32::try_from(seconds).unwrap_or_default();
-            Duration::from_secs(u64::from(if seconds > 5 { seconds } else { 30 }))
-        };
         let session = anytls::Client::new(
             options.client_metadata,
-            interval(options.idle_session_check_interval),
-            interval(options.idle_session_timeout),
+            session_interval(options.idle_session_check_interval),
+            session_interval(options.idle_session_timeout),
             usize::try_from(options.min_idle_session).unwrap_or_default(),
             options.disable_reuse,
         )?;
@@ -283,6 +289,26 @@ impl Transport {
                     Ok(Either::Right(Either::Right(Either::Left(stream))))
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_defaults_follow_signed_nanosecond_conversion() {
+        for seconds in [-1, 0, 5, 9_223_372_037] {
+            assert_eq!(session_interval(seconds), Duration::from_secs(30));
+        }
+        assert_eq!(session_interval(6), Duration::from_secs(6));
+        for (seconds, nanos) in [
+            (18_446_744_081, 7_290_448_384),
+            (18_446_744_082, 8_290_448_384),
+            (-18_446_744_066, 7_709_551_616),
+        ] {
+            assert_eq!(session_interval(seconds), Duration::from_nanos(nanos));
         }
     }
 }
