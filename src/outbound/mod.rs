@@ -535,8 +535,7 @@ impl Entry {
                 })
             }
         };
-        if raw.smux.is_object() {
-            let options = serde_json::from_value(raw.smux).map_err(invalid)?;
+        if let Some(options) = raw.smux.as_object() {
             mux::Mux::wrap(entry, options)
         } else {
             Ok(entry)

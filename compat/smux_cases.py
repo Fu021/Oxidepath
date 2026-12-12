@@ -55,6 +55,7 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
         ("non-object", True),
     ):
         results[f"smux-config-{label}"] = check_config(binary, json.dumps({"proxies": [base | {"smux": options}]}))
+    results.update(exercise_smux_options(binary, check_config, base))
     for listener in (
         {"type": "sudoku", "key": "sudoku-fixture-key"},
         {"type": "shadowsocks", "cipher": "aes-128-gcm", "password": PASSWORD},
@@ -71,6 +72,52 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
     return results
 
 
+def exercise_smux_options(binary, check_config, base):
+    results = {}
+    flags = (None, False, True, 0, 1, -1, 1.5, "true", "0", {}, [])
+    numbers = (None, False, -1, 0, 1, 1.5, "-1", "0x10", "0b11", "010", "08", "2_0", " 1", "", [], {})
+    brutal = (
+        None, False, True, 0, "", [], {}, {"enabled": "true"}, {"enabled": 1},
+        {"up": True}, {"down": {}}, {"up": 10, "down": "5"},
+    )
+    listener = {
+        "name": "Upstream", "type": "shadowsocks", "listen": LOOPBACK, "port": 12345,
+        "cipher": "aes-128-gcm", "password": PASSWORD,
+    }
+
+    def status(options):
+        return check_config(binary, json.dumps({"proxies": [base | {"smux": options}]}))["exit"]
+
+    for field, values in (
+        ("enabled", flags), ("only-tcp", flags), ("statistic", flags), ("padding", flags),
+        ("protocol", (None, 0, False, 1.2, "", "smux", "SMUX", "h2mux", "yamux", "other", [], {})),
+        ("min-streams", numbers), ("max-streams", numbers), ("max-connections", numbers),
+        ("brutal-opts", brutal),
+    ):
+        results[f"smux-outbound-types-{field}"] = {
+            json.dumps(value, sort_keys=True): status({"enabled": True, field: value})
+            for value in values
+        }
+    results["smux-inbound-types-brutal"] = {
+        json.dumps(value, sort_keys=True): check_config(
+            binary, json.dumps({"listeners": [listener | {"mux-option": {"brutal": value}}]}),
+        )["exit"]
+        for value in brutal
+    }
+    for label, options in (
+        ("upper-error", {"ENABLED": 1, "PROTOCOL": "not-a-mode"}),
+        ("upper-int-error", {"MAX-CONNECTIONS": "08"}),
+        ("exact-enabled", {"enabled": False, "ENABLED": 1, "protocol": "unknown"}),
+        ("exact-protocol", {"enabled": True, "protocol": "yamux", "PROTOCOL": "bad"}),
+        ("disabled-invalid", {"enabled": 0, "protocol": "bad"}),
+        ("disabled-number", {"enabled": False, "protocol": 12}),
+        ("disabled-bool", {"enabled": False, "protocol": True}),
+        ("disabled-brutal", {"enabled": False, "brutal-opts": {"up": True}}),
+    ):
+        results[f"smux-config-{label}"] = status(options)
+    return results
+
+
 def exercise_wire(client, server, running_service, socks_address, prefix):
     results = {}
     base = {
@@ -84,6 +131,14 @@ def exercise_wire(client, server, running_service, socks_address, prefix):
             ("h2mux-parallel", "h2mux", {"max-streams": 1}),
             ("h2mux-padding", "h2mux", {"max-connections": 1, "padding": True}),
             ("h2mux-only-tcp", "h2mux", {"max-connections": 1, "only-tcp": True}),
+            ("int-flags", "h2mux", {
+                "enabled": 1, "only-tcp": 0, "max-streams": "0x1", "padding": -1, "statistic": 0,
+            }),
+            ("text-limit", "h2mux", {
+                "max-connections": "0b1", "min-streams": "1_0", "padding": 0, "only-tcp": 1,
+            }),
+            ("float-limit", "yamux", {"max-streams": 1.75}),
+            ("upper", "h2mux", {"MAX-CONNECTIONS": "1", "PADDING": 1, "ONLY-TCP": 1}),
             ("smux", "smux", {"max-connections": 1}),
             ("yamux", "yamux", {"max-connections": 1}),
         ):
@@ -95,7 +150,7 @@ def exercise_wire(client, server, running_service, socks_address, prefix):
                     "listeners": [{
                         "name": "Upstream", "type": "shadowsocks", "listen": LOOPBACK, "port": upstream,
                         "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
-                        "mux-option": {"padding": mode.get("padding", False)},
+                        "mux-option": {"padding": mode.get("padding", mode.get("PADDING", False))},
                     }],
                     "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
                 }

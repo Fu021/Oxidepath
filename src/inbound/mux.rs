@@ -9,7 +9,6 @@ use std::{
 
 use axum::{body::Bytes, http::Response};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy, sink, split},
     sync::mpsc,
@@ -28,21 +27,6 @@ use super::{
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
 };
-
-pub(super) fn parse_padding(options: Option<Value>) -> Result<bool, String> {
-    let Some(options) = options else {
-        return Ok(false);
-    };
-    let options = options.as_object().ok_or("mux-option must be a mapping")?;
-    match options.get("padding") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(Value::Number(value)) if value.is_i64() || value.is_u64() => {
-            Ok(value.as_i64() != Some(0))
-        }
-        _ => Err("mux-option.padding must be a boolean or integer".into()),
-    }
-}
 
 pub(super) async fn serve(
     transport: BoxedProxyStream,

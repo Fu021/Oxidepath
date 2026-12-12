@@ -1,3 +1,4 @@
+mod options;
 pub(crate) mod padding;
 pub(crate) mod smux;
 mod yamux;
@@ -16,7 +17,8 @@ use std::{
 use axum::http::{Method, Request};
 use futures_util::future::BoxFuture;
 use hyper::body::Bytes;
-use serde::Deserialize;
+use options::Options;
+pub(crate) use options::listener_padding;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Mutex,
@@ -33,26 +35,6 @@ use crate::{
 pub(crate) const DESTINATION: &str = "sp.mux.sing-box.arpa";
 pub(crate) const PORT: u16 = 444;
 const UDP_WITH_ADDRESS: u16 = 3;
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub(super) struct Options {
-    enabled: bool,
-    protocol: String,
-    max_connections: i64,
-    min_streams: i64,
-    max_streams: i64,
-    padding: bool,
-    statistic: bool,
-    only_tcp: bool,
-    brutal_opts: Brutal,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Brutal {
-    enabled: bool,
-}
 
 #[derive(Clone, Copy)]
 enum Protocol {
@@ -164,7 +146,11 @@ impl Drop for Lease {
 }
 
 impl Mux {
-    pub(super) fn wrap(entry: Entry, options: Options) -> io::Result<Entry> {
+    pub(super) fn wrap(
+        entry: Entry,
+        values: &serde_json::Map<String, serde_json::Value>,
+    ) -> io::Result<Entry> {
+        let options = Options::parse(values)?;
         if !options.enabled {
             return Ok(entry);
         }
@@ -304,7 +290,7 @@ impl Mux {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Session> {
-        if self.options.brutal_opts.enabled {
+        if self.options.brutal {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let target = Target {

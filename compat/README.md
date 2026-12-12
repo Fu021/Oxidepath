@@ -155,7 +155,7 @@ HTTP CONNECT 出站复用 TLS 验证器。套件比较 CONNECT 目标、认证�
 
 Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游，两种内核都连接同一版本的上游。用例覆盖四种密码套件、跨多个加密块的 TCP 载荷、与 CONNECT 同批到达的首包、由上游解析的 TCP 域名、UDP 多目标与空数据报，以及关闭 UDP 后继续匹配规则。
 
-运行 `python3 compat/run.py --smux-only --candidate target/debug/oxidepath` 复验 137 项通用复用行为，包括 14 种监听器的 `mux-option` 配置校验。VLESS 入站承载 UDP 的回归用例使用默认线程栈，VMess 和带填充的 smux v1 测试在首条 TCP 数据发出后立即等回显，检查缓冲区能否及时刷新。
+运行 `python3 compat/run.py --smux-only --candidate target/debug/oxidepath` 复验 163 项通用复用行为。用例覆盖 14 种监听器的 `mux-option` 校验、出站开关和连接数的类型转换、字段名大小写优先级，以及 TCP Brutal 参数的配置校验。两端互通时通过回环中继统计外层连接数，并检查控制器的 UDP 与 UoT 字段。VLESS 入站承载 UDP 的回归用例使用默认线程栈，VMess 和带填充的 smux v1 测试在首条 TCP 数据发出后立即等回显，检查缓冲区能否及时刷新。
 
 运行 `python3 compat/run.py --hysteria2-inbound-only --candidate target/debug/oxidepath` 复验 39 项 Hysteria2 入站相关行为，其中包含双向 UTF-8 密码认证、UoT v1 和 v2、IPv4 与 IPv6、空数据报和 8192 字节载荷。测试经固定版客户端将 UoT 帧写入 TCP 流，与原生 QUIC 数据报分别验证。
 

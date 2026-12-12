@@ -878,7 +878,8 @@ impl NamedListener {
                 | Protocol::Tuic
                 | Protocol::Hysteria2
                 | Protocol::ShadowQuic
-                | Protocol::Sudoku => super::mux::parse_padding(raw.mux_option)?,
+                | Protocol::Sudoku => crate::outbound::mux::listener_padding(raw.mux_option)
+                    .map_err(|error| error.to_string())?,
                 _ => false,
             },
             proxy: raw.proxy,

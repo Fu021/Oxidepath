@@ -170,6 +170,8 @@ proxies:
 
 `padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS、Trojan、Sudoku、Hysteria2、TUIC v5 和 ShadowQUIC 命名入站支持 `mux-option.padding: true`，可要求客户端启用填充。这个选项接受布尔值和整数，非零整数表示开启。请勿给布尔值加引号。AnyTLS 和 TrustTunnel 也能接收带填充的复用流，但会忽略监听器的 `mux-option`，仍接受未填充的连接。
 
+`smux` 的开关接受布尔值或整数，`null` 使用默认值。`max-connections`、`min-streams` 和 `max-streams` 接受整数，也可写成整数文本，例如 `"0x10"` 表示 16。建议直接写十进制整数，带前导零的字符串会按八进制解析。选项名优先匹配原拼写，找不到时再忽略大小写。即使关闭复用，也会校验选项的类型。
+
 ## 流量域名探测
 
 设置 `sniffer.enable: true` 后，可从 TCP 流量提取 HTTP/1 请求的主机名、HTTP/2 的 `:authority` 或 TLS ClientHello 的 SNI。探测结果可供域名规则匹配。若启用 `override-destination`，连接也会拨向探测出的域名，目标端口沿用原值。配置 QUIC 后，也可从 UDP Initial 数据报提取 SNI，回包保留原目标地址。
