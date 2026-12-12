@@ -97,7 +97,7 @@ def split_requests(binary, client_binary, running_service, socks_address):
             f'subjectAltName=DNS:{HOST}\nextendedKeyUsage=serverAuth\n',
         )
         trust = {'SSL_CERT_FILE': str(ca[0])}
-        upstream, proxy = available_ports(2)
+        upstream, proxy, mixed = available_ports(3, udp=True)
         listener = {
             'name': 'XHttpSplit', 'type': 'vless', 'listen': LOOPBACK, 'port': upstream,
             'allow-insecure': True, 'users': [{'uuid': UUID}],
@@ -118,10 +118,13 @@ def split_requests(binary, client_binary, running_service, socks_address):
              lambda: overflow_request(upstream, results)),
         ):
             config = {
+                'mixed-port': mixed,
                 'listeners': [listener | {'xhttp-config': default | options}],
                 'rules': ['MATCH,DIRECT'],
             }
             with running_service(binary, json.dumps(config), upstream):
+                # XHTTP can accept uploads before DIRECT forwarding is ready.
+                wait_for_stream(mixed, ready)
                 observe()
         for mode, layout, secure in (
             ('stream-up', 'path', False),
