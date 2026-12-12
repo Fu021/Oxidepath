@@ -100,6 +100,9 @@ def observe_versions(binary, server_binary, running_service, node, origin, ready
             ):
                 wait_for_controller(listener_api)
                 wait_for_controller(controller)
+                # Confirm forwarding on a separate TCP connection before the
+                # first QUIC datagram. Neither controller probes the data path.
+                wait_for_stream(listener_ready, ready)
                 wait_for_stream(proxy, ready)
                 prefix = f"shadowquic-version-{label}-"
                 silent = label in ("silent-upstream", "partial-list", "original-listed")
