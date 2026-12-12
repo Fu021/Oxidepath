@@ -57,7 +57,7 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
             ("tls-default-host", "tls", None),
             ("tls-custom-host", "tls", "snell-tls.test"),
         ):
-            upstream, proxy = available_ports(2, udp=True)
+            upstream, proxy, mixed = available_ports(3, udp=True)
             obfs = {"mode": mode}
             if host is not None:
                 obfs["host"] = host
@@ -67,7 +67,7 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
                 "version": 4, "udp": True, "psk": PSK, "obfs-opts": server_obfs,
             }
             server = {
-                "listeners": [listener], "hosts": {TARGET_NAME: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+                "mixed-port": mixed, "listeners": [listener], "hosts": {TARGET_NAME: LOOPBACK}, "rules": ["MATCH,DIRECT"],
             }
             node = base | {
                 "port": upstream,
@@ -83,11 +83,14 @@ def exercise_snell_obfs(binary, reference, running_service, check_config, socks_
             if results[f"{prefix}-config"]["exit"] != 0:
                 continue
             with (
-                running_service(reference, json.dumps(server), upstream),
+                running_service(reference, json.dumps(server), mixed),
                 running_service(binary, config, proxy),
                 udp_socket(timeout=START_TIMEOUT) as sender,
                 udp_socket(timeout=START_TIMEOUT) as destination,
             ):
+                # A TCP readiness probe on the Snell port would start an
+                # incomplete obfs handshake before the actual first client.
+                wait_for_stream(mixed, ready)
                 wait_for_stream(proxy, ready)
                 results[f"{prefix}-tcp"] = snell_probe(proxy, TARGET_NAME, origin, STREAM_PAYLOAD)
                 address = socks_address(*destination.getsockname())
