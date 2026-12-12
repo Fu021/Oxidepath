@@ -47,14 +47,14 @@
 | WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、双栈 UDP 源端口复用和客户端隔离、预共享密钥、单对端与多对端的保留字节、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、内容填充、随机尾部、I 模板、握手重试和重协商计时、UDP 开关及配置校验 | AmneziaWG v3 的密钥过期与重试耗尽边界、空保活包的随机填充及 Cookie 边界、隧道内 DNS 缓存与重连边界、多对端与经代理拨号的对端刷新边界、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
 | TUIC 出站 | TUIC v4（`token` 认证、`request-timeout`）与 v5（UUID 和密码认证），QUIC/TLS、`ip` 覆盖拨号地址、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | 0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，普通 TLS 浏览器指纹及其与 ECH 的组合，ECH 内联配置和 DNS HTTPS 记录，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
-| Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），JLS（v4）、控制器列表 | v6 `reuse` 与连接池异常和过期边界 |
+| Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，非复用连接关闭、v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），JLS（v4）、控制器列表 | v6 `reuse` 与连接池异常和过期边界 |
 | CLI 和 YAML | `-t` 检查配置，`-d` 和 `-f` 支持双短横线及等号写法，覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，空值恢复默认路径，支持相对文件及标准输入，`-config` 和 `CLASH_CONFIG_STRING` 读取标准 Base64 YAML 及优先级，`-ext-ctl` 和 `-secret` 覆盖启动时的控制器地址和认证密钥，缺省配置的创建和权限、空文件校验、空标准输入的回退、无效 YAML、无效模式及未知规则目标 | 更多命令行选项、YAML 边界、更多代理组与代理订阅配置、各系统路径、错误文案 |
 | TCP 入站 | 独立和混合端口，HTTP 正向代理、HTTP/1.0 和 HTTP/1.1 CONNECT、Basic 认证与同连接重试，SOCKS4/4a CONNECT 及用户 ID、SOCKS5 用户名密码认证及 IPv4、IPv6 和域名连接，来源限制与免认证网段，局域网 IPv4/IPv6 监听，握手后紧随的载荷，客户端半关闭 | HTTP 重试和协议边界、更多认证与绑定边界 |
 | 命名监听器 | `http`、`socks`、`mixed`、`anytls`、`hysteria2`、`tuic`、`trusttunnel`、`sudoku`、`mieru`、`shadowsocks`、`snell`、`trojan`、`vless`、`vmess`、`tunnel`、`redir`、`tproxy`，多端口，显式或继承认证，TCP TLS 和客户端证书验证、`IN-NAME`、指定出站、`rule` 选择子规则表、连接元数据、SOCKS5 UDP 开关、普通 PUT 热重载、同端口改名与协议切换、多端口 HTTP 和命名混合端口部分绑定 | 部分启动后删除的差异见上文、ECH、Reality、证书文件自动刷新、其他监听器类型、多个名称同时争用端口 |
 | Linux 透明代理 | `redir-port`、`tproxy-port` 和命名监听器，IPv4/IPv6 REDIRECT TCP、TPROXY TCP/UDP、默认 `redir-port` 的 TPROXY UDP、PATCH 交换与恢复端口、规则拒绝、fake-IP 域名还原、连接元数据、UDP DSCP 选路、空数据报、UDP 多目标和回包源地址、热重载。IPv4 另覆盖指定出站 | 来源限制、更多路由组合、长连接和高负载 |
 | Linux TUN | IPv4/IPv6 TCP/UDP、fake-IP 域名及回包地址还原、TCP/UDP DNS 劫持、TCP 半关闭、空 UDP 数据报、控制器字段和重载。自动路由覆盖默认及自定义表和优先级、网段和接口包含与排除、UID 和 UID 范围筛选、出口探测及切换、DNS 上游绕过 TUN、重载及退出清理。nftables 自动重定向覆盖本机和转发的 IPv4/IPv6 TCP、转发 DNS、规则集标记模式的双栈 TCP/UDP、规则集更新和清理。`gvisor`、`system`、`mixed` 和 `mips` 共用 Rust 用户态栈，`system` 丢弃空 UDP 数据报。 | 自动重定向的更多规则集组合与重载边界、各模式的协议栈差异、复杂主机路由、多 UID 实机验证、实网长测及其他平台 |
 | 端口转发 | 顶层 `tunnels` 的字符串和映射写法及其配置校验，`type: tunnel` 监听器的必填项，TCP 和 UDP 转发到 IP 或 hosts 域名目标，指定出站或代理组绕过规则、未指定时按规则选路及拒绝，UDP 多客户端会话、空数据报与回包源地址，连接类型、入站名称、指定出站和子规则元数据，`IN-PORT` 与 `IN-NAME`，无需 `force` 的热重载保留、修改和关闭转发 | 双栈和域名监听地址、UDP 会话跨转发端口复用、超时与高负载边界、监听失败的日志文案 |
-| AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商和子流关闭，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ECH、证书更新及配置诊断边界 |
+| AnyTLS 入站 | `type: anytls` 命名监听器，TLS 与客户端证书验证、`allow-insecure` 明文模式、密码映射、`IN-USER`/`IN-NAME`/`IN-TYPE`、连接元数据、v1/v2 会话设置、复用、心跳、填充方案协商、子流 FIN 前的末段转发与连接释放，IPv4/IPv6/域名 TCP，UDP over TCP v1/v2、固定与多个目标、IPv6 及空数据报 | ECH、证书更新及配置诊断边界 |
 | Hysteria2 入站 | `type: hysteria2` 命名 QUIC/UDP 监听器，HTTP/3 密码认证（含 UTF-8）、TLS 和客户端证书、三种 sing-mux 协议及填充、UoT v1 与 v2 的多目标和 v2 固定目标、TCP 域名及 IPv4/IPv6、并发流、UDP 多目标与会话隔离、分片和空数据报、Salamander 与 Gecko 混淆、`IN-USER`/`IN-NAME`/`IN-TYPE` 及连接元数据，`masquerade` 支持文件索引、列表、条件请求、单范围与多范围响应、HTTP(S) 反代和认证失败回退，认证后同一连接可处理 HTTP/3 页面、重复认证和 TCP 代理流。使用 `realm-opts` 注册信令，并在同一 UDP 端口处理 STUN、Realm 与普通 QUIC | ECH、Realm 实网 NAT 与重连边界、更多文件类型和反代传输边界、复用连接的高并发与重连、带宽节奏和窗口边界 |
 | Hysteria2 Realm 信令 | `type: hysteria2-realm` 的 HTTP/TLS 监听、Bearer 鉴权、注册、注销、限额、心跳、SSE 和连接请求应答。相同配置热重载保留会话，设定新令牌后使用新的会话状态。固定版的客户端和服务端通过 Rust 信令监听器及回环 STUN 成功转发 TCP/UDP。 | 跨网络 NAT、TLS ECH 和更多超时、重载边界 |
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、0-RTT、拥塞与窗口的细节、其他配置和重连边界 |
@@ -75,7 +75,7 @@
 | VMess TLSMirror | TCP、WebSocket、gRPC 两个方向的 TCP 和 UDP 回显，填充、序列水印、大载荷、首写延迟、出站及监听器指定 DIRECT 拨号、证书指纹、拒绝不受信任的证书和错误指纹、Chrome 握手，普通 TLS 透传和密钥错误时的目标端记录认证失败。HTTP/1.1 与 HTTP/2 内置请求、就绪和跳转、提前读取响应头、TCP / WebSocket / mKCP 连接登记，单端启用、gRPC、Mekya 和指定出口的登记结果。VLESS 忽略对应字段，无安全层且未允许明文时通过配置检查但无法回显 | 登记控制消息上限为 64 KiB。未验证异常确认报文的错误正文、gRPC 和 Mekya 登记失败的具体时序、复杂权重分布、TLS 1.2 显式 nonce、跨记录的 Hello、精确写入时序、长连接和半关闭 |
 | Shadowsocks gost-plugin | WS/WSS、路径与自定义头、Host 覆盖 SNI、ALPN、smux v1 开关、AEAD 和 AEAD-2022、TCP、UoT、原生 UDP、HTTP CONNECT 拨号链、证书指纹、双向 TLS、ECH 外层握手与分享链接行为 | ECH 服务端解密、动态 DNS ECH、复杂拨号链及长连接关闭时序 |
 | Shadowsocks KcpTun | 出站 `plugin: kcptun` 和命名监听器 `kcp-tun`，AEAD 与 AEAD-2022 双向 TCP、UoT v1/v2、连接复用、默认及自定义分片、丢包与乱序、MTU、IPv4 DSCP、限速初始突发、Snappy 开关、smux v1/v2、小窗口大载荷、会话轮换与到期、DIRECT 和 SOCKS5 拨号、错误密钥和参数 | 长时间拥塞与重传时序、持续限速、缓存耗尽和慢子流并发、旧会话清理时刻、IPv6、叠加包装与热重载 |
-| ResTLS 出入站 | Shadowsocks、Snell、AnyTLS、Trojan、VMess、VLESS 双向 TCP 和 UDP，TLS 1.2 和 1.3、P-384、会话票据、认证和证书失败、脚本、回退、DIRECT 拨号链，另测 SS2022、WebSocket 和 gRPC | VMess WebSocket 直连和默认脚本叠加 WebSocket 或 gRPC 的时序波动、会话恢复、非默认曲线与完整浏览器握手差分、限速精度和半关闭 |
+| ResTLS 出入站 | Shadowsocks、Snell、AnyTLS、Trojan、VMess、VLESS 双向 TCP 和 UDP，TLS 1.2 和 1.3、P-384、会话票据、认证和证书失败、脚本分片与回应顺序、原生 TCP 半关闭、回退、DIRECT 拨号链，另测 SS2022、WebSocket 和 gRPC | VMess WebSocket 直连和默认脚本叠加 WebSocket 或 gRPC 的时序波动、会话恢复、非默认曲线与完整浏览器握手差分、限速精度和长时间背压下的关闭 |
 | TCP JLS | Shadowsocks AES-128-GCM、AEAD-2022 AES-128-GCM、Snell v4、AnyTLS、Trojan、VMess、VLESS 双向互通，验证双用户、SNI 和 ALPN、凭据错误、控制器用户名、原生 UDP 与 UoT、明文与普通 TLS 前缀回放、回退选路、无效配置的监听行为、经 `DIRECT` 拨号。Trojan、VMess 和 VLESS 的 WebSocket 互通，gRPC 在默认指纹下失败，使用 Chrome 指纹时成功 | 浏览器指纹与扩展顺序、回退限速精度、长握手与超时、Vision、XHTTP 及多级拨号链 |
 | ShadowQUIC 出入站 | QUIC v1 和 v2 的 JLS 认证、v2 密钥更新、双向版本切换、v1 空闲重连的 0-RTT 开关组合、v1/v2 的双向 Initial 与重传长度、QUIC 固定位、首次回显期间的路径 MTU 探测、首批 TCP 载荷提前发送与转发、切换票据存储或关闭 0-RTT 后的拒绝与后续重连、首轮握手回包延迟 30 或 280 毫秒时的短空闲超时及旧连接复用、无共同版本和上游静默、无效版本列表、JLS 回退上游的规则与 `proxy` 选路、`Inner` 统计、按连接 ID 隔离与重发复用、未知短包的路径验证、双向限速、连接统计扩展、Brutal 带宽帧与协商失败后的连接复用、双向发送上限和自动模式、出站 `cwnd` 解析、未知操作与截断请求、禁用 MTU 探测时的初始 MTU、自定义 ALPN、双栈 TCP/UDP、域名目标、并行 TCP、半关闭后关闭整条流、空 UDP、原生数据报和 UDP 经流转发、`max-datagram-frame-size` 的帧长边界和仅发送模式、超限回复后重建目标侧 UDP 会话、会话隔离、ClientHello 分包时的认证与原始数据报回退、`IN-NAME`/`IN-TYPE`/`IN-USER` 及经 UDP SOCKS5 拨号。 | 票据自然过期、拒绝后立即重试的时序、UDP 早期数据、多轮丢包和不同延迟下的空闲超时边界、回退连接迁移与容量边界、长时间空闲后的端口复用、统计数值随丢包和时延变化的差分、长时吞吐及丢包补偿、握手指纹、BBR 版本和配置档位、拥塞控制时序 |
 | OpenVPN 出站 | `dev: tun`，UDP、TCP 承载。配置检查与控制器，用户名密码和客户端证书，TLS 1.2/1.3、错误 CA 和证书用途，`tls-auth` 两个方向与无方向、`tls-crypt`、`tls-crypt-v2`，密钥方法 2、协商与回退、七种数据算法、P_DATA_V1/V2、`comp-lzo` 无压缩帧及 LZO1X 压缩回包。IPv4、IPv6、TCP 问候与半关闭、空 UDP、远程 DNS 截断回退、HTTP 和 SOCKS5 前置代理。覆盖丢失首个重置包、控制包乱序及重复、数据包篡改和重放。验证服务端软重置、连续两次换钥、令牌和用户名更新、换钥握手丢包、握手期间传输、零过渡窗口、过渡期结束后暂缓发送，以及对端未主动切换时第 58 秒与第 62 秒的发送密钥 | `ip-stack` 模式与拥塞算法只校验配置。延迟认证与长过渡窗口未做黑盒对照。未对照真实服务、长时间保活、复杂多地址和重连时序 |
@@ -197,11 +197,15 @@ MASQUE L4 可单独使用 `python3 compat/run.py --masque-l4-only --candidate ta
 
 运行 `python3 compat/run.py --kcptun-only --candidate target/debug/oxidepath` 可复验 260 项 KcpTun 行为。双向用例分别让候选端连接固定版、让固定版连接候选端。覆盖 `aes`、`aes-128`、`aes-192`、`aes-128-gcm`、`cast5`、`blowfish`、`twofish`、`3des`、`tea`、`xtea`、`salsa20`、`xor`、`none`、`null` 和未知名称。回环中继记录源端口变化，在 Linux 上读取双向 IPv4 TOS。配置校验和实际建连分别验证，例如超大 `framesize` 通过配置检查后仍无法传输。
 
-运行 `python3 compat/run.py --restls-only --candidate target/debug/oxidepath` 可复验 342 项 ResTLS 行为。固定版先跑两轮，候选版分别与固定版的客户端和服务端互通。Shadowsocks 基础用例使用默认脚本，另测短分片、零长度项和多次回应。回环中继记录 TLS 1.2 和 1.3 的客户端记录长度，在对端请求零次、一次和两次回应时，检查中断的长地址是否先于填充记录发出。其余协议的基础用例以及传输和拨号链组合使用 `250?100,350~100,600~100,300~200,300~100`，保留默认长度分布并去掉前两项的回应请求。
+运行 `python3 compat/run.py --restls-only --candidate target/debug/oxidepath` 可复验 372 项 ResTLS 行为。固定版先跑两轮，候选版分别与固定版的客户端和服务端互通。Shadowsocks 基础用例使用默认脚本，另测短分片、零长度项和多次回应。回环中继记录 TLS 1.2 和 1.3 的客户端记录长度，在对端请求零次、一次和两次回应时，检查中断的长地址是否先于填充记录发出。其余协议的基础用例以及传输和拨号链组合使用 `250?100,350~100,600~100,300~200,300~100`，保留默认长度分布并去掉前两项的回应请求。
+
+客户端脚本的 `64<0` 会中断当前写入。用例让源站暂缓回写，确认放行前只发出一个分片，放行后收到全部数据。省略 `<0` 或只在服务端配置时，放行前已发出两个分片。半关闭用例先确认双向连通，再发送 128 字节并关闭写端。源站读到 EOF 后才回复 `done`。六种协议的两种 TLS 版本和两个方向均完整交付了末段。只有 TLS 1.2 下的 Shadowsocks、Trojan、VMess 和 VLESS 能收到这条回复。Snell 在这里使用非复用的 v4。
 
 VMess WebSocket 的常规用例通过本机 TCP 中继转发，保留原始载荷和握手，不加延迟或重试。运行 `python3 compat/run.py --restls-only --restls-direct-ws --candidate target/debug/oxidepath` 复验原来的直连路径。加上 `--restls-default-script` 可用默认回应请求复测各组合，此时 VMess WebSocket 也走直连。固定版在 Trojan、VMess 和 VLESS 的 WebSocket 或 gRPC 组合中出现过回显超时。两个排查选项和常规用例使用同一份基线。
 
 在 Linux arm64 上用固定版两端互通两轮，再用 `db497d8` 与固定版双向互通一轮。每轮对 VMess WebSocket 直连、普通 TCP 中继和推迟 25 毫秒转发 HTTP 101 响应的中继各测 30 组，每组检查两个方向的 TCP 与 UDP。直连共 360 次检查，固定版两轮各有 2 次失败，互通轮也有 2 次失败。两种中继各 360 次均通过。固定分片长度时仍观察到直连失败，原因未确认。上述计数用于记录波动，不作为通过阈值。
+
+另对固定版直连分两轮各测 24 组，共 192 次检查，TCP 和 UDP 各失败 3 次。六次均已完成外层 TLS 握手，客户端日志能找到回显端口的规则匹配，服务端没有相应记录，回显端未观察到连接或报文。失败时用例会输出这些阶段和耗时，尚未确认具体中断点。
 
 运行 `python3 compat/run.py --jls-only --candidate target/debug/oxidepath` 可复验 TCP JLS。两轮固定版观测后，分别让候选端充当客户端和监听器。AnyTLS、Trojan、VMess 和 VLESS 保留内层认证的用户名，Shadowsocks 和 Snell 在没有内层用户名时记录 JLS 用户。回退用回环回显服务核对首包与后续数据，选路分别覆盖规则、显式 `DIRECT` 和 `REJECT`。
 
@@ -245,7 +249,7 @@ XHTTP ECH 用例验证三种 HTTP 版本的 TCP 和 UDP 转发、内联配置和
 
 Snell 入站用例用固定版客户端覆盖 v1 至 v6，核对域名和 IPv6 转发、PSK、HTTP/TLS simple-obfs、TCP 连接复用、UDP 多目标及空数据报。原始帧验证 Ping/Pong、客户端标识及拒绝命令，与固定版的 `unsafe-raw` 行为对照。
 
-Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。ShadowTLS 用例连接固定版 Snell v4 和 v6 的 ShadowTLS 上游，覆盖 v1、v2（缺省版本、Chrome 指纹与错误密码拒绝）和 v3（Firefox 指纹、v4/v6 连接复用、UDP 与错误密码拒绝）。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
+Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。九种配置都检查关闭写端前的 128 字节是否交付。源站读到 EOF 后回写的内容只有 v2 和开启复用的 v4 能收到。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。ShadowTLS 用例连接固定版 Snell v4 和 v6 的 ShadowTLS 上游，覆盖 v1、v2（缺省版本、Chrome 指纹与错误密码拒绝）和 v3（Firefox 指纹、v4/v6 连接复用、UDP 与错误密码拒绝）。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
 
 VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。early data 用例检查路径后缀、自定义头及 `ed` 查询参数。HTTP Upgrade Fast Open 用例观察上游发送 `101` 前能否收到 VLESS 请求头。
 
@@ -301,7 +305,7 @@ TUIC 入站用例让固定版客户端分别使用 v4 和 v5 的原生数据报�
 
 Hysteria2 入站用例使用固定版客户端验证仅 UDP 的 QUIC 监听、HTTP/3 密码认证、客户端证书、IP 和域名转发、并发连接、UDP 分片与会话隔离、混淆，以及入站名称、类型和用户选路。
 
-AnyTLS 入站用例使用原始 AnyTLS 帧检查密码、v1/v2 协商、填充更新、心跳、并行子流和关闭，并使用固定版 AnyTLS 客户端验证 TLS、域名转发和 UoT v2。另测客户端证书、`IN-USER` 与 `IN-TYPE` 拦截，以及 UoT v1 和带固定目标的 v2。
+AnyTLS 入站用例使用原始 AnyTLS 帧检查密码、v1/v2 协商、填充更新、心跳、并行子流和关闭，并使用固定版 AnyTLS 客户端验证 TLS、域名转发和 UoT v2。另测客户端证书、`IN-USER` 与 `IN-TYPE` 拦截，以及 UoT v1 和带固定目标的 v2。同一会话依次测试 128、512、8192、32768、65535 字节的 PUSH 与 FIN 连写，核对源站收到的完整末段、FIN 后旧流数据被忽略和会话心跳。首条流让源站保持连接，确认控制器中的对应连接两秒内消失。
 
 AnyTLS ECH 用例使用固定版生成密钥并启动 ECH 服务端，验证内联配置、DNS HTTPS 记录和代理服务器独立上游及策略、TCP/UDP 转发、错误密钥和畸形配置的拒绝行为。与浏览器指纹组合时，覆盖 Chrome 和 Firefox 各两个版本的外层 SNI、ECH 密文、密钥交换、ALPN、证书压缩及实际转发，同时验证 Safari、iOS、Edge 和 QQ 组合的连接失败行为。
 

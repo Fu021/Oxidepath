@@ -12,14 +12,15 @@ use tokio::{
         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
         DuplexStream, WriteHalf, duplex, split,
     },
-    sync::mpsc,
-    task::{AbortHandle, JoinSet},
+    sync::{mpsc, oneshot},
+    task::{Id, JoinSet},
+    time::timeout,
 };
 
 use super::{
-    ALERT, BUFFER_LEN, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH, SERVER_SETTINGS,
-    SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE, frame_header,
-    padding::Scheme,
+    ALERT, BUFFER_LEN, CONTROL_TIMEOUT, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH,
+    SERVER_SETTINGS, SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE,
+    frame_header, padding::Scheme,
 };
 
 struct Frame {
@@ -30,7 +31,8 @@ struct Frame {
 
 struct Connection {
     writer: WriteHalf<DuplexStream>,
-    relay: AbortHandle,
+    relay: Id,
+    finish: oneshot::Sender<()>,
 }
 
 type Outgoing = mpsc::Sender<Frame>;
@@ -123,7 +125,7 @@ impl Server {
                         biased;
                         Some(Ok((task, id))) = relays.join_next_with_id() => {
                             if let Entry::Occupied(active) = streams.entry(id)
-                                && active.get().relay.id() == task
+                                && active.get().relay == task
                             {
                                 active.remove();
                             }
@@ -171,6 +173,7 @@ impl Server {
                     if let Entry::Vacant(entry) = streams.entry(id) {
                         let (pipe, server) = duplex(STREAM_BUFFER_LEN);
                         let (read, writer) = split(server);
+                        let (finish, finished) = oneshot::channel();
                         let send = outgoing.clone();
                         let forward = relay(Stream {
                             id,
@@ -178,17 +181,29 @@ impl Server {
                             ack: (version >= 2).then(|| send.clone()),
                         });
                         let task = relays.spawn(async move {
-                            // Let replies already written to the pipe drain before sending FIN.
-                            let mut replies = pin!(send_replies(read, &send, id));
-                            tokio::select! {
-                                _ = forward => { let _ = replies.await; }
-                                _ = &mut replies => {}
+                            let mut forward = pin!(forward);
+                            {
+                                let mut replies = pin!(send_replies(read, &send, id));
+                                tokio::select! {
+                                    biased;
+                                    _ = finished => {}
+                                    _ = &mut forward => {
+                                        let _ = replies.await;
+                                        return id;
+                                    }
+                                    _ = &mut replies => return id,
+                                }
                             }
+                            // Peer FIN closes both halves of the pipe. Let the relay
+                            // consume preceding PUSH frames without replying on a
+                            // retired stream ID or waiting forever for the origin.
+                            let _ = timeout(CONTROL_TIMEOUT, forward).await;
                             id
                         });
                         entry.insert(Connection {
                             writer,
-                            relay: task,
+                            relay: task.id(),
+                            finish,
                         });
                     }
                 }
@@ -199,7 +214,7 @@ impl Server {
                 }
                 FIN => {
                     if let Some(stream) = streams.remove(&id) {
-                        stream.relay.abort();
+                        let _ = stream.finish.send(());
                     }
                 }
                 HEART_REQUEST => queue(&outgoing, HEART_RESPONSE, id, Vec::new()).await?,

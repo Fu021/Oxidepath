@@ -5,9 +5,12 @@ from pathlib import Path
 import socket
 import ssl
 from tempfile import TemporaryDirectory
+from threading import Event
+import time
 
 from anytls_cases import FRAME, PADDING, PASSWORD
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from http_inbound_cases import FinalPayloadOrigin, forward_relay
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
@@ -63,6 +66,40 @@ def observe_connections(controller, origin):
         {field: entry["metadata"][field] for field in ("type", "network", "host", "inboundName", "inboundUser")}
         for entry in connections if entry["metadata"]["destinationPort"] == str(origin)
     ]
+
+
+def final_payloads(port, controller, socks_address):
+    results = {}
+    with forward_relay(FinalPayloadOrigin) as origin, wire_port(port) as (sock, wire):
+        sock.sendall(auth(PASSWORD) + settings(2, PADDING))
+        if read_frame(wire) != [10, 0, b"v=2"]:
+            raise AssertionError("missing AnyTLS server settings")
+        target = socks_address(LOOPBACK, origin.server_address[1])
+        for sid, size in enumerate((128, 512, 8192, 32768, 65535), 1):
+            if sid == 1:
+                # 保持源站连接，检查代理是否仍在等待对端关闭。
+                origin.release = Event()
+            sock.sendall(frame(1, sid) + frame(2, sid, target + b"ping"))
+            if read_frame(wire) != [7, sid, b""] or read_frame(wire) != [2, sid, b"pong"]:
+                raise AssertionError(f"AnyTLS stream {sid} did not open")
+            if sid == 1 and not observe_connections(controller, origin.server_address[1]):
+                raise AssertionError("AnyTLS stream missing before FIN")
+            payload = bytes([sid]) * size
+            # 同次写入 FIN 两侧的数据。用心跳确认旧流不再回写且会话仍能接收新流。
+            sock.sendall(frame(2, sid, payload) + frame(3, sid) + frame(2, sid, b"ignored"))
+            final = origin.requests.get(timeout=TIMEOUT)
+            if sid == 1:
+                deadline = time.monotonic() + 2
+                while observe_connections(controller, origin.server_address[1]) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                results["anytls-inbound-fin-release"] = not observe_connections(controller, origin.server_address[1])
+                origin.release.set()
+                del origin.release
+            sock.sendall(frame(8, 1000 + sid))
+            results[f"anytls-inbound-fin-{size}"] = {
+                "delivered": final == payload, "heartbeat": read_frame(wire) == [9, 1000 + sid, b""],
+            }
+    return results
 
 
 def exercise_anytls_inbound(binary, reference, running_service, socks_address):
@@ -124,6 +161,7 @@ def exercise_anytls_inbound(binary, reference, running_service, socks_address):
         ):
             wait_for_controller(controller)
             wait_for_stream(proxy, ready)
+            results.update(final_payloads(clear_port, controller, socks_address))
             with wire_port(clear_port) as (sock, wire):
                 sock.sendall(auth(PASSWORD) + settings(2, DEFAULT_PADDING) + frame(8, 41))
                 results["anytls-inbound-settings"] = [

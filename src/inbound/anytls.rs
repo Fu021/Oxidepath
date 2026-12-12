@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split},
     net::TcpStream,
     time::timeout,
 };
@@ -10,10 +10,10 @@ use tokio_util::either::Either;
 
 use crate::{
     runtime::Snapshot,
-    tunnel::{anytls, statistics::Manager},
+    tunnel::{anytls, statistics::Manager, uot::Version},
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, tcp::read_socks_target, tls, uot};
+use super::{HANDSHAKE_TIMEOUT, Peer, tcp::read_socks_target, tls, uot, write_prefix};
 
 pub(super) struct Server {
     tls: Option<TlsAcceptor>,
@@ -76,10 +76,56 @@ impl Server {
                 async move {
                     let kind = stream.pipe.read_u8().await?;
                     let target = read_socks_target(&mut stream.pipe, kind).await?;
-                    let pipe = stream.accept().await?;
-                    uot::dispatch(pipe, target, &peer, &snapshot, &manager, ("AnyTLS", &user)).await
+                    let mut pipe = stream.accept().await?;
+                    let identity = ("AnyTLS", user.as_ref());
+                    if Version::for_host(&target.host).is_some()
+                        || peer.mux_padding(&target).is_some()
+                    {
+                        return uot::dispatch(pipe, target, &peer, &snapshot, &manager, identity)
+                            .await;
+                    }
+                    let mut prefix = Vec::new();
+                    let mut origin = peer
+                        .sniff_and_open(
+                            &mut pipe,
+                            target,
+                            &snapshot,
+                            &manager,
+                            identity,
+                            &mut prefix,
+                        )
+                        .await?;
+                    let mut cancelled = origin.guard.cancelled.clone();
+                    tokio::select! {
+                        _ = cancelled.changed() => Ok(()),
+                        result = async {
+                            write_prefix(&mut origin, &prefix).await?;
+                            relay_stream(pipe, origin).await
+                        } => result,
+                    }
                 }
             })
             .await
+    }
+}
+
+// AnyTLS FIN closes the whole stream. Flush preceding uploads,
+// but don't keep the connection open waiting for a reverse FIN.
+async fn relay_stream(
+    pipe: impl AsyncRead + AsyncWrite + Unpin,
+    origin: impl AsyncRead + AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let (mut upload, mut reply) = split(pipe);
+    let (mut download, mut request) = split(origin);
+    tokio::select! {
+        biased;
+        result = copy(&mut upload, &mut request) => {
+            result?;
+            request.shutdown().await
+        }
+        result = copy(&mut download, &mut reply) => {
+            result?;
+            reply.shutdown().await
+        }
     }
 }

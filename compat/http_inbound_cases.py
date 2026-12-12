@@ -333,6 +333,50 @@ def forward_relay(handler):
             worker.join()
 
 
+class FinalPayloadOrigin(socketserver.StreamRequestHandler):
+    """先确认双向连通，再等到 EOF 才回写末段数据。配合 forward_relay 使用。"""
+
+    timeout = TIMEOUT
+
+    def handle(self):
+        if self.rfile.read(4) != b"ping":
+            return
+        self.wfile.write(b"pong")
+        final = self.rfile.read()
+        release = getattr(self.server, "release", None)
+        if release is None:
+            self.wfile.write(b"done")
+            self.server.requests.put(final)
+        else:
+            self.server.requests.put(final)
+            release.wait(TIMEOUT)
+
+
+@contextmanager
+def application_stream(proxy, origin, initial=b""):
+    target = f"{LOOPBACK}:{origin.server_address[1]}"
+    with socket.create_connection((LOOPBACK, proxy), 3) as client, client.makefile("rb") as stream:
+        request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode()
+        client.sendall(request + initial)
+        if stream.readline().split()[1:2] != [b"200"]:
+            raise AssertionError("CONNECT failed")
+        while stream.readline() not in (b"", b"\r\n"):
+            pass
+        yield client, stream
+
+
+def half_close(proxy):
+    payload = b"last" * 32
+    with forward_relay(FinalPayloadOrigin) as origin, application_stream(proxy, origin, b"ping") as (client, stream):
+        if stream.read(4) != b"pong":
+            raise AssertionError("half-close probe did not reach the origin")
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+        response = stream.read()
+        final = origin.requests.get(timeout=TIMEOUT)
+        return {"delivered": final == payload, "after-eof": response.hex()}
+
+
 def exercise_http_inbound_outbound(binary, running_service):
     with forward_origin() as origin, forward_relay(ForwardSocksRelay) as socks, forward_relay(ForwardHttpRelay) as http:
         mixed, = available_ports(1)

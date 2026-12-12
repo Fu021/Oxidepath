@@ -3,6 +3,7 @@ import re
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
+from http_inbound_cases import half_close
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
 from udp_cases import START_TIMEOUT, round_trip, udp_socket, wait_for_udp
@@ -128,4 +129,5 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
                     results[f"{prefix}-udp-ipv4"] = round_trip(
                         sender, proxy, first, address, address, b"snell udp",
                     )[0] == LOOPBACK
+                results[f"{prefix}-half-close"] = half_close(proxy)
     return results

@@ -21,9 +21,11 @@ def udp_socket(host=LOOPBACK, *, timeout=UDP_WAIT):
         yield client
 
 
-def round_trip(client, proxy, origin, address, expected_source, payload=PAYLOAD, options=b"\0\0\0"):
+def round_trip(client, proxy, origin, address, expected_source, payload=PAYLOAD, options=b"\0\0\0", *, origin_seen=None):
     client.sendto(options + address + payload, (LOOPBACK, proxy))
     received, peer = origin.recvfrom(65535)
+    if origin_seen is not None:
+        origin_seen.set()
     assert received == payload
     reply = b"echo\x00" + received
     origin.sendto(reply, peer)

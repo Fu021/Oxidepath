@@ -159,7 +159,10 @@ impl Direction {
         let tag = self.tag(&frame);
         frame[offset..offset + 8].copy_from_slice(&tag.as_bytes()[..8]);
         self.advance();
-        (frame, n, response.is_some_and(|count| count > 0))
+        // The client interrupts its write on any response command, even <0.
+        // The server waits only when it requested at least one reply.
+        let wait = response.is_some_and(|count| !self.server || count > 0);
+        (frame, n, wait)
     }
 
     // One scripted command can stop a write halfway through the buffer.
@@ -190,6 +193,21 @@ pub(super) enum Peer {
     Client(Box<rustls_shaped::ClientConnection>),
 }
 
+async fn close_upload(
+    socket: &mut (impl AsyncWrite + Unpin),
+    tls: &mut rustls_shaped::ClientConnection,
+) -> io::Result<()> {
+    tls.send_close_notify();
+    let mut alert = Vec::new();
+    while tls.wants_write() {
+        if tls.write_tls(&mut alert)? == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+    }
+    socket.write_all(&alert).await?;
+    socket.flush().await
+}
+
 // The handshake target can send TLS 1.3 session tickets after the switch.
 // Accept only records authenticated by the original TLS session. Never pass
 // target plaintext to the proxy protocol.
@@ -215,9 +233,10 @@ pub(super) fn start<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let server = matches!(peer, Peer::Server(_));
     let read = Direction::new(config, &hs, !server);
     let write = Direction::new(config, &hs, server);
+    let tls12 = !hs.tls13;
     let (app, pipe) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let _ = pump(socket, pipe, read, write, peer).await;
+        let _ = pump(socket, pipe, read, write, peer, tls12).await;
     });
     app
 }
@@ -230,6 +249,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
     mut read: Direction,
     mut write: Direction,
     peer: Peer,
+    tls12: bool,
 ) -> io::Result<()> {
     let (mut origin, mut tls) = match peer {
         Peer::Server(origin) => (Some(origin), None),
@@ -239,37 +259,50 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
     let mut buffer = vec![0; MAX];
     let mut pending = 0..0;
     let mut close = None;
+    let mut upload_closed = false;
     loop {
         tokio::select! {
             data = next(&mut socket) => {
                 let mut frame = data?;
-                if frame[0] == 21 { return Ok(()) }
-                let (data, replies) = match read.open(&mut frame) {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        let Some(tls) = tls.as_mut() else { return Err(error) };
-                        ticket(tls, &frame)?;
-                        read.advance();
-                        continue;
+                if frame[0] == 21 {
+                    // TLS 1.2 exposes the client's close_notify as an alert.
+                    // The origin may still have a final response after EOF.
+                    if tls12 && write.server && !upload_closed {
+                        pipe.shutdown().await?;
+                        upload_closed = true;
+                        waiting = false;
+                    } else {
+                        return Ok(());
                     }
-                };
-                if write.server {
-                    // The server answers commands independently of application writes.
-                    waiting = false;
-                    for _ in 0..replies {
-                        let (frame, _, _) = write.seal(&[]);
-                        socket.get_mut().write_all(&frame).await?;
-                    }
-                    if replies > 0 { socket.get_mut().flush().await?; }
                 } else {
-                    // The client resumes its interrupted write before processing
-                    // the peer's command, including when both sides requested replies.
-                    waiting = write.send(socket.get_mut(), &buffer, &mut pending, false).await?;
-                    for _ in 0..replies {
-                        waiting = write.send(socket.get_mut(), &buffer, &mut pending, true).await?;
+                    if upload_closed && write.server { return Err(BAD.into()); }
+                    let (data, replies) = match read.open(&mut frame) {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            let Some(tls) = tls.as_mut() else { return Err(error) };
+                            ticket(tls, &frame)?;
+                            read.advance();
+                            continue;
+                        }
+                    };
+                    if write.server {
+                        // The server answers commands independently of application writes.
+                        waiting = false;
+                        for _ in 0..replies {
+                            let (frame, _, _) = write.seal(&[]);
+                            socket.get_mut().write_all(&frame).await?;
+                        }
+                        if replies > 0 { socket.get_mut().flush().await?; }
+                    } else if !upload_closed {
+                        // The client resumes its interrupted write before processing
+                        // the peer's command, including when both sides requested replies.
+                        waiting = write.send(socket.get_mut(), &buffer, &mut pending, false).await?;
+                        for _ in 0..replies {
+                            waiting = write.send(socket.get_mut(), &buffer, &mut pending, true).await?;
+                        }
                     }
+                    pipe.write_all(data).await?;
                 }
-                pipe.write_all(data).await?;
             }
             result = async { next(origin.as_mut().unwrap()).await }, if origin.is_some() => {
                 match result {
@@ -285,9 +318,14 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     _ => origin = None,
                 }
             }
-            result = pipe.read(&mut buffer), if pending.is_empty() => {
+            result = pipe.read(&mut buffer), if pending.is_empty() && (write.server || !upload_closed) => {
                 let n = result?;
                 if n == 0 {
+                    if tls12 && let Some(tls) = &mut tls {
+                        close_upload(socket.get_mut(), tls).await?;
+                        upload_closed = true;
+                        continue;
+                    }
                     if let Some(frame) = close { socket.get_mut().write_all(&frame).await?; }
                     return socket.get_mut().shutdown().await;
                 }
@@ -344,6 +382,21 @@ mod tests {
             let (mut next, _, wait) = sender.seal(b"more");
             assert!(!wait);
             assert_eq!(receiver.open(&mut next).unwrap(), (&b"more"[..], 0));
+        }
+    }
+
+    #[test]
+    fn zero_response_interrupts_only_the_client() {
+        let config = Config::new("test", "64<0,64,64<1", 15).unwrap();
+        for server in [false, true] {
+            let hs = handshake(false);
+            let mut sender = Direction::new(&config, &hs, server);
+            let mut receiver = Direction::new(&config, &hs, server);
+            for (expected_wait, replies) in [(!server, 0), (false, 0), (true, 1)] {
+                let (mut frame, _, wait) = sender.seal(b"data");
+                assert_eq!(wait, expected_wait);
+                assert_eq!(receiver.open(&mut frame).unwrap(), (&b"data"[..], replies));
+            }
         }
     }
 

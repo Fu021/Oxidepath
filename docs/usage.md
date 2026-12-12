@@ -712,7 +712,7 @@ rules:
   - MATCH,snell-relay
 ```
 
-`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。
+`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。复用时，客户端关闭写端后仍可接收回复。未复用时，上传结束会关闭整个连接。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。
 
 v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。各版本（含 v6）均可将 `obfs-opts.mode` 设为 `shadow-tls`，通过 `obfs-opts.version`（1–3，默认 2）、`obfs-opts.host`、`obfs-opts.password` 以及节点级 `client-fingerprint` 配置 ShadowTLS。
 
@@ -784,7 +784,7 @@ restls-opts:
   restls-script: "250?100<1,350~100<1,600~100,300~200,300~100"
 ```
 
-`restls-script` 可在各自的出站选项和入站 `res-tls` 下分别设置。上面是默认脚本，每项指定一个记录的数据与填充目标字节数。`250?100` 在解析时从 250–349 中选一次，`350~100` 在使用时从 350–449 中选取。`<1` 请求对端回应一个记录。脚本格式错误时，出站会在配置检查时报错，入站可能通过配置检查但无法建立连接。
+`restls-script` 可在各自的出站选项和入站 `res-tls` 下分别设置。上面是默认脚本，每项指定一个记录的数据与填充目标字节数。`250?100` 在解析时从 250–349 中选一次，`350~100` 在使用时从 350–449 中选取。`<1` 请求对端回应一个记录。客户端的 `<0` 虽然不请求回应，仍会暂停当前写入，等收到对端记录再发送剩余数据。若希望连续发送，请省略 `<0`。脚本格式错误时，出站会在配置检查时报错，入站可能通过配置检查但无法建立连接。
 
 ## 配置 TCP JLS 认证与回退
 
@@ -978,7 +978,7 @@ rules:
 
 `users` 把用户名映射到客户端密码。用户名用于 `IN-USER` 与连接元数据，`IN-TYPE` 使用 `AnyTLS`。可按命名监听器的 TLS 配置使用 `client-auth-type` 与 `client-auth-cert` 验证客户端证书。在需要明文测试的环境中，可将 `allow-insecure` 设为 `true` 并省略证书。
 
-同一 AnyTLS 会话可承载多条 TCP 或 UDP 子流。UDP 支持 UoT v1 与 v2。可用 `padding-scheme` 指定多行填充方案，省略时使用内置方案。客户端校验和与服务端不同时，服务端会下发方案。
+同一 AnyTLS 会话可承载多条 TCP 或 UDP 子流。已建立的 TCP 子流收到 FIN 后，监听器转发此前收到的数据，随后释放该子流，其他子流可继续使用。UDP 支持 UoT v1 与 v2。可用 `padding-scheme` 指定多行填充方案，省略时使用内置方案。客户端校验和与服务端不同时，服务端会下发方案。
 
 ## 配置 AnyTLS 出站
 

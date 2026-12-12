@@ -318,10 +318,14 @@ impl AsyncWrite for Stream {
         ))?;
         if reusable {
             stream.flushed_end = true;
-            Poll::Ready(Ok(()))
         } else {
-            Pin::new(stream.transport().get_mut()).poll_shutdown(context)
+            // Only pooled sessions can half-close with an empty Snell frame.
+            // A non-pooled connection closes both directions after the flush.
+            ready!(Pin::new(stream.transport().get_mut()).poll_shutdown(context))?;
+            stream.sent_end = true;
+            stream.ended = true;
         }
+        Poll::Ready(Ok(()))
     }
 }
 

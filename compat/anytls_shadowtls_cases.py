@@ -68,7 +68,7 @@ def request_hello_retry(wire, proxy, socks_address):
 
 
 @contextmanager
-def handshake_origin(certificate, key, version, *, retry=False, tickets=False):
+def handshake_origin(certificate, key, version, *, retry=False, tickets=False, handshake_done=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
     context.minimum_version = version
@@ -84,6 +84,8 @@ def handshake_origin(certificate, key, version, *, retry=False, tickets=False):
             self.request.settimeout(TIMEOUT)
             try:
                 with context.wrap_socket(self.request, server_side=True) as encrypted:
+                    if handshake_done is not None:
+                        handshake_done.set()
                     encrypted.recv(1024)
             except (ConnectionError, TimeoutError, ssl.SSLError):
                 pass
