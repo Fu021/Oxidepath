@@ -6,6 +6,7 @@ mod go_rand;
 pub(crate) mod http_mask;
 pub(crate) mod mux;
 pub(crate) mod table;
+pub(crate) mod websocket;
 
 use std::{
     io,
@@ -565,12 +566,28 @@ pub(crate) struct Client {
     pub settings: Settings,
 }
 
+struct PendingHello {
+    private: EphemeralPrivateKey,
+    nonce: [u8; 16],
+}
+
 impl Client {
     /// `ClientHandshake`: obfuscation, PSK records, then the KIP key exchange.
     pub async fn handshake<Io: AsyncRead + AsyncWrite + Unpin>(
         &self,
         io: Io,
     ) -> io::Result<Stream<Io>> {
+        let (mut stream, hello) = self.begin(io).await?;
+        self.finish(&mut stream, hello).await?;
+        Ok(stream)
+    }
+
+    // The HTTP transports can send the same hello in the opening HTTP
+    // request and receive its reply before a bidirectional stream exists.
+    async fn begin<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: Io,
+    ) -> io::Result<(Stream<Io>, PendingHello)> {
         let (table, hint) = if self.tables.len() == 1 {
             (Arc::clone(&self.tables[0]), None)
         } else {
@@ -610,6 +627,14 @@ impl Client {
             hello.extend_from_slice(&hint.to_be_bytes());
         }
         stream.write_message(KIP_CLIENT_HELLO, &hello).await?;
+        Ok((stream, PendingHello { private, nonce }))
+    }
+
+    async fn finish<Io: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut Stream<Io>,
+        PendingHello { private, nonce }: PendingHello,
+    ) -> io::Result<()> {
         let (kind, payload) = stream.read_message().await?;
         if kind != KIP_SERVER_HELLO {
             return Err(invalid_data(format!(
@@ -633,7 +658,7 @@ impl Client {
         )?;
         let (c2s, s2c) = session_bases(&self.seed, &shared, &nonce);
         stream.rekey(c2s, s2c);
-        Ok(stream)
+        Ok(())
     }
 }
 

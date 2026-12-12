@@ -62,7 +62,7 @@ const REQUEST_LINES: &[&[u8]] = &[
 ];
 
 /// `normalizePathRoot`: one `[A-Za-z0-9_-]` segment, or nothing.
-fn path_root(root: &str) -> String {
+pub(super) fn path_root(root: &str) -> String {
     let root = root.trim().trim_matches('/');
     if root.is_empty()
         || !root
@@ -108,6 +108,17 @@ fn without_port(host: &str) -> &str {
         Some((name, port)) if !name.is_empty() && !name.contains(':') && !port.is_empty() => name,
         _ => host,
     }
+}
+
+pub(super) fn tunnel_headers() -> String {
+    let mut rng = rand::rng();
+    format!(
+        "User-Agent: {}\r\nAccept: {}\r\nAccept-Language: {}\r\nAccept-Encoding: {}\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n",
+        USER_AGENTS.choose(&mut rng).unwrap(),
+        ACCEPTS.choose(&mut rng).unwrap(),
+        LANGUAGES.choose(&mut rng).unwrap(),
+        ENCODINGS.choose(&mut rng).unwrap(),
+    )
 }
 
 /// `WriteRandomRequestHeaderWithPathRoot`.

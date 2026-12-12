@@ -1075,6 +1075,8 @@ rules:
 
 `key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。监听器能自动接受普通 TCP、复用 TCP 和 UoT 会话，每条 TCP 流按各自的目标匹配规则。`handshake-timeout` 默认 5 秒。
 
+入站可设置 `http-mask-mode: ws` 在同一监听端口接受 WebSocket 隧道，`auto` 也能接收这种升级请求。若设置 `path-root: edge`，升级路径是 `/edge/ws`。配置 `fallback` 后，拒绝的升级请求会连同预读到的后续数据一起转发。使用 WSS 时，需要在监听器前终止 TLS。
+
 ## 配置 Sudoku 出站
 
 ```yaml
@@ -1096,7 +1098,17 @@ Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行�
 
 设置 `multiplex: "on"` 后，同一节点的多条 TCP 流共用一条 Sudoku 连接。首次成功打开数据流后，客户端会在共享连接断开时尝试重建。UDP 关联仍单独建立 UoT 连接。使用传统 HTTP 伪装或关闭伪装时，`multiplex: "auto"` 与默认的 `"off"` 都为每条 TCP 流单独拨号。可通过 `dialer-proxy` 指定 HTTP 或 SOCKS5 前置代理。
 
-HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto` 或 `ws`）暂不支持，配置可通过但连接会失败。
+要通过 WebSocket 连接，在出站节点上设置 `http-mask-mode: ws`。默认路径为 `/ws`，可用 `path-root` 增加一层前缀。下面的选项使用 WSS，连接节点的 `server` 地址并以 `edge.example` 作为 Host 和 TLS 服务器名。证书须受系统信任。
+
+```yaml
+http-mask-mode: ws
+http-mask-tls: true
+http-mask-host: edge.example
+path-root: edge
+multiplex: "on"
+```
+
+WebSocket 升级请求与响应携带握手数据。TCP 多路复用和独立的 UoT 关联均可经 WebSocket 传输。出站 `http-mask-mode` 为 `stream`、`poll` 或 `auto` 时，配置可通过但尚不能建立 HTTP 隧道。
 
 ## 配置 Mieru 入站
 

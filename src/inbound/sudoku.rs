@@ -61,6 +61,7 @@ pub(crate) struct Server {
     timeout: Duration,
     /// Skips a leading HTTP/1.x request header written by legacy clients.
     mask: bool,
+    websocket_root: Option<String>,
     fallback: String,
     /// mihomo validates the remaining options per connection and drops every one.
     rejected: Option<String>,
@@ -129,6 +130,8 @@ impl Server {
         Ok(Self {
             inner: sudoku::Server::new(seed, tables, settings),
             timeout: Duration::from_secs(if timeout <= 0 { 5 } else { timeout as u64 }),
+            websocket_root: (!options.disable_http_mask && matches!(mode.as_str(), "ws" | "auto"))
+                .then_some(options.path_root),
             mask: !options.disable_http_mask && matches!(mode.as_str(), "" | "legacy"),
             fallback: options.fallback.trim().to_owned(),
             rejected,
@@ -148,7 +151,7 @@ impl Server {
         let deadline = Instant::now() + self.timeout;
         let mut prefix = Vec::new();
         let mut buffered = Vec::new();
-        if self.mask {
+        if self.mask || self.websocket_root.is_some() {
             // bufio's Peek(4): wait for four bytes, but tolerate errors here.
             let mut chunk = [0; 4096];
             while buffered.len() < 4 {
@@ -162,7 +165,33 @@ impl Server {
                     .await
                     .unwrap_or_else(|_| Err((Vec::new(), io::ErrorKind::TimedOut.into())));
                 match consumed {
-                    Ok((header, rest)) => {
+                    Ok((mut header, rest)) => {
+                        if let Some(root) = &self.websocket_root {
+                            let upgrade = match sudoku::websocket::prepare(
+                                &self.inner,
+                                &header,
+                                root,
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(upgrade) => upgrade,
+                                Err(rejection) => {
+                                    if !self.fallback.is_empty() {
+                                        header.extend_from_slice(&rest);
+                                        return self.fall_back(stream, header, snapshot).await;
+                                    }
+                                    return stream.write_all(rejection.response().as_bytes()).await;
+                                }
+                            };
+                            stream.write_all(&upgrade.response).await?;
+                            let deadline =
+                                Instant::now() + self.timeout.max(Duration::from_secs(15));
+                            let session = upgrade
+                                .accept(&self.inner, Box::new(stream), rest, deadline)
+                                .await?;
+                            return Self::dispatch(session, peer, snapshot, manager).await;
+                        }
                         prefix = header;
                         buffered = rest;
                     }
@@ -172,7 +201,7 @@ impl Server {
                 }
             }
         }
-        let mut session = match self
+        let session = match self
             .inner
             .handshake(stream, prefix, buffered, deadline)
             .await
@@ -184,6 +213,15 @@ impl Server {
                     .await;
             }
         };
+        Self::dispatch(session, peer, snapshot, manager).await
+    }
+
+    async fn dispatch(
+        mut session: sudoku::Stream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+        peer: &Peer,
+        snapshot: &Arc<Snapshot>,
+        manager: &Arc<Manager>,
+    ) -> io::Result<()> {
         let (kind, payload) = session.read_session().await?;
         match kind {
             KIP_OPEN_TCP => {

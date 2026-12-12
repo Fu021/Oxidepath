@@ -36,8 +36,12 @@ pub(crate) struct Websocket<Stream> {
 
 impl<Stream: AsyncRead + AsyncWrite + Unpin> Websocket<Stream> {
     pub async fn new(stream: Stream, role: Role) -> Self {
+        Self::with_prefix(stream, role, Vec::new()).await
+    }
+
+    pub async fn with_prefix(stream: Stream, role: Role, prefix: Vec<u8>) -> Self {
         Self {
-            socket: WebSocketStream::from_raw_socket(stream, role, None).await,
+            socket: WebSocketStream::from_partially_read(stream, prefix, role, None).await,
             received: Bytes::new(),
             role,
             detached: None,

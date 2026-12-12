@@ -53,9 +53,9 @@ pub(crate) struct SudokuOptions {
     http_mask: Option<bool>,
     http_mask_mode: String,
     #[serde(rename = "http-mask-tls")]
-    _http_mask_tls: bool,
+    http_mask_tls: bool,
     #[serde(rename = "http-mask-host")]
-    _http_mask_host: String,
+    http_mask_host: String,
     path_root: String,
     multiplex: String,
     http_mask_multiplex: String,
@@ -84,6 +84,20 @@ struct Pool {
     maintain: Once,
 }
 
+enum Mask {
+    None,
+    Legacy {
+        host: String,
+        root: String,
+    },
+    WebSocket {
+        host: String,
+        root: String,
+        tls: bool,
+    },
+    Unsupported,
+}
+
 pub(crate) struct Sudoku {
     pub name: String,
     pub id: String,
@@ -92,10 +106,8 @@ pub(crate) struct Sudoku {
     pub dialer_proxy: String,
     pub dialing: Dialing,
     client: Client,
-    /// The legacy HTTP mask's Host and path root, when the mask is enabled.
-    mask: Option<(String, String)>,
+    mask: Mask,
     pool: Option<Pool>,
-    unsupported: Option<&'static str>,
 }
 
 impl Sudoku {
@@ -121,6 +133,8 @@ impl Sudoku {
         } else {
             options.http_mask_mode
         };
+        let mut tls = options.http_mask_tls;
+        let mut host = options.http_mask_host;
         let mut path_root = options.path_root.trim().to_owned();
         let mut multiplex = "off".to_owned();
         for value in [&options.multiplex, &options.http_mask_multiplex] {
@@ -133,7 +147,8 @@ impl Sudoku {
             if !nested.mode.is_empty() {
                 mode = nested.mode;
             }
-            let _ = (nested.tls, nested.host);
+            tls = nested.tls;
+            host = nested.host;
             if !nested.path_root.trim().is_empty() {
                 path_root = nested.path_root.trim().to_owned();
             }
@@ -170,10 +185,21 @@ impl Sudoku {
             Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
             _ => format!("{}:{port}", server.host),
         };
-        let unsupported = if mask_enabled && tunnel {
-            Some("Sudoku HTTP tunnel modes are not supported")
+        let mask = if !mask_enabled {
+            Mask::None
+        } else if !tunnel {
+            Mask::Legacy {
+                host: address,
+                root: path_root,
+            }
+        } else if mode.trim().eq_ignore_ascii_case("ws") {
+            Mask::WebSocket {
+                host,
+                root: path_root,
+                tls,
+            }
         } else {
-            None
+            Mask::Unsupported
         };
         Ok(Self {
             name: options.name,
@@ -192,12 +218,11 @@ impl Sudoku {
                     pure_downlink: options.enable_pure_downlink.unwrap_or(true),
                 },
             },
-            mask: (mask_enabled && !tunnel).then_some((address, path_root)),
+            mask,
             pool: (multiplex == "on").then(|| Pool {
                 session: Mutex::new(None),
                 maintain: Once::new(),
             }),
-            unsupported,
         })
     }
 
@@ -207,12 +232,31 @@ impl Sudoku {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(Stream<BoxedProxyStream>, IpAddr)> {
         check_dialer_cycle(&self.id)?;
-        if let Some(reason) = self.unsupported {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
+        let mut endpoint = self.server.clone();
+        let mut name = self.server.host.as_str();
+        if let Mask::WebSocket { host, .. } = &self.mask {
+            if !host.is_empty() {
+                let authority = host
+                    .parse::<axum::http::uri::Authority>()
+                    .map_err(io::Error::other)?;
+                if let Some(port) = authority.port_u16() {
+                    endpoint.port = port;
+                }
+                name = if let Some(port) = authority.port() {
+                    &host[..host.len() - port.as_str().len() - 1]
+                } else {
+                    host
+                };
+            }
+        } else if matches!(self.mask, Mask::Unsupported) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Sudoku HTTP stream and polling tunnels are not supported",
+            ));
         }
         let (mut socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
             let (socket, remote) = dial_endpoint_with(
-                &self.server,
+                &endpoint,
                 config,
                 resolver.map(Arc::as_ref),
                 Some(&self.dialing),
@@ -220,12 +264,31 @@ impl Sudoku {
             .await?;
             (Box::new(socket), remote)
         } else {
-            dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
+            dial_via_proxy(&self.id, &self.dialer_proxy, &endpoint, config, resolver).await?
         };
-        if let Some((host, root)) = &self.mask {
-            socket
-                .write_all(&http_mask::request_header(host, root))
-                .await?;
+        match &self.mask {
+            Mask::Legacy { host, root } => {
+                socket
+                    .write_all(&http_mask::request_header(host, root))
+                    .await?
+            }
+            Mask::WebSocket { root, tls, .. } => {
+                let name = name.trim_matches(['[', ']']);
+                if *tls {
+                    socket = Box::new(super::tls::connect_origin(socket, name).await?);
+                }
+                let mut host = if name.contains(':') {
+                    format!("[{name}]")
+                } else {
+                    name.to_owned()
+                };
+                if endpoint.port != if *tls { 443 } else { 80 } {
+                    host.push_str(&format!(":{}", endpoint.port));
+                }
+                let stream = sudoku::websocket::connect(&self.client, socket, &host, root).await?;
+                return Ok((stream, remote));
+            }
+            Mask::None | Mask::Unsupported => (),
         }
         Ok((self.client.handshake(socket).await?, remote))
     }
