@@ -18,7 +18,10 @@ use tokio::{
     sync::{Mutex as AsyncMutex, mpsc},
     time::{sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    io::{InspectReader, InspectWriter},
+    sync::CancellationToken,
+};
 
 use super::{
     Pattern, Session, Users, invalid, is_replay,
@@ -88,7 +91,16 @@ impl Underlay {
     }
 
     /// Encrypts and writes one segment.
-    async fn write(&self, mut metadata: Metadata, payload: &[u8]) -> io::Result<()> {
+    async fn write(&self, metadata: Metadata, payload: &[u8]) -> io::Result<()> {
+        // A blocked socket write holds the output lock needed for shutdown.
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+            result = self.write_segment(metadata,payload) => result,
+        }
+    }
+
+    async fn write_segment(&self, mut metadata: Metadata, payload: &[u8]) -> io::Result<()> {
         let mut output = self.output.lock().await;
         if output.cipher.is_none() {
             let key = self.server_key.lock().expect("key").clone();
@@ -206,6 +218,35 @@ pub(crate) fn client(
     underlay
 }
 
+/// Mieru checks transport activity on the listener's five-second sweep.
+/// A pending partial segment counts, even before a session is authenticated.
+#[derive(Clone, Copy)]
+pub(crate) struct IdleTimeout {
+    started: tokio::time::Instant,
+    duration: Duration,
+}
+
+impl IdleTimeout {
+    pub fn new(duration: Duration) -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            duration,
+        }
+    }
+
+    async fn wait(self, activity: Arc<Mutex<tokio::time::Instant>>) {
+        const PERIOD: Duration = Duration::from_secs(5);
+        let mut sweeps = tokio::time::interval_at(self.started + PERIOD, PERIOD);
+        sweeps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            sweeps.tick().await;
+            if activity.lock().expect("TCP activity").elapsed() >= self.duration {
+                return;
+            }
+        }
+    }
+}
+
 /// Serves one accepted TCP connection, handing each opened session to `accept`.
 pub(crate) async fn serve(
     io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -213,13 +254,32 @@ pub(crate) async fn serve(
     pattern: Pattern,
     remote: SocketAddr,
     accept: mpsc::Sender<Session>,
+    idle: Option<IdleTimeout>,
 ) {
     let (reader, writer) = split(io);
+    let (reader, writer, expiry): (Reader, Writer, _) = if let Some(idle) = idle {
+        let last = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let record = {
+            let last = last.clone();
+            move |data: &[u8]| {
+                if !data.is_empty() {
+                    *last.lock().expect("TCP activity") = tokio::time::Instant::now();
+                }
+            }
+        };
+        (
+            Box::new(InspectReader::new(reader, record.clone())),
+            Box::new(InspectWriter::new(writer, record)),
+            Some(idle.wait(last)),
+        )
+    } else {
+        (Box::new(reader), Box::new(writer), None)
+    };
     let underlay = Arc::new(Underlay {
         client: false,
         pattern,
         output: AsyncMutex::new(Output {
-            io: Box::new(writer),
+            io: writer,
             cipher: None,
         }),
         sessions: Mutex::new(HashMap::new()),
@@ -230,13 +290,16 @@ pub(crate) async fn serve(
         traffic: AtomicU64::new(0),
         padding_bit: wire::low_entropy_padding_bit(),
     });
-    run(
-        underlay,
-        Box::new(reader),
-        Keys::Server(users),
-        Some(accept),
-    )
-    .await;
+    let closed = underlay.closed.clone();
+    let serve = run(underlay, reader, Keys::Server(users), Some(accept));
+    tokio::pin!(serve);
+    if let Some(expiry) = expiry {
+        tokio::select! {
+            () = &mut serve => return,
+            () = expiry => closed.cancel(),
+        }
+    }
+    serve.await;
 }
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;

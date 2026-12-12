@@ -126,7 +126,7 @@ from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh, exercise_ssh_dialer
-from mieru_cases import exercise_mieru, exercise_mieru_dialer
+from mieru_cases import exercise_mieru, exercise_mieru_dialer, exercise_mieru_idle
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
 from kcptun_cases import exercise_kcptun
@@ -1199,6 +1199,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_sudoku_http(binary, reference, running_service, socks_address))
     results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_mieru_dialer(binary, reference, running_service, socks_address))
+    results.update(exercise_mieru_idle(binary, reference, running_service))
     results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_restls(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_kcptun(binary, reference, running_service, check_config, socks_address))
@@ -1482,6 +1483,7 @@ def main():
                     return (
                         exercise_mieru(binary, reference, running_service, check_config, socks_address)
                         | exercise_mieru_dialer(binary, reference, running_service, socks_address)
+                        | exercise_mieru_idle(binary, reference, running_service)
                     )
                 if args.subset == "ss-early":
                     return exercise_shadowsocks_early(binary, reference, running_service)

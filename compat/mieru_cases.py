@@ -2,7 +2,9 @@ import base64
 from contextlib import ExitStack
 import hashlib
 import json
+import select
 import socket
+import socketserver
 from threading import Event
 import time
 
@@ -11,7 +13,7 @@ from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, StreamingOrigin, stream_origin, stream_probe, wait_for_stream
-from sudoku_cases import tap
+from sudoku_cases import mux_stream, tap
 from udp_cases import round_trip, udp_socket
 
 
@@ -432,3 +434,83 @@ def exercise_mieru_cold_udp(binary, reference, running_service, socks_address):
                         peers.add(round_trip(sender, proxy, echo, address, address, payload))
                     results[f"mieru-cold-udp-{label}"] = len(peers)
     return results
+
+
+class LongEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(100)
+        try:
+            while data := self.request.recv(65536):
+                self.request.sendall(data)
+        except OSError:
+            pass
+
+
+def closed(peer):
+    if not select.select([peer], [], [], 0)[0]:
+        return False
+    try:
+        return peer.recv(1, socket.MSG_PEEK) == b""
+    except ConnectionResetError:
+        return True
+
+
+def exercise_mieru_idle(binary, reference, running_service):
+    send_downlink = Event()
+
+    class Push(LongEcho):
+        def handle(self):
+            self.request.settimeout(100)
+            if self.request.recv(4, socket.MSG_WAITALL) != b"open":
+                return
+            self.request.sendall(b"open")
+            if send_downlink.wait(50):
+                self.request.sendall(b"push")
+                super().handle()
+
+    mixed, timed, default, proxy = available_ports(4)
+    server = {
+        "mixed-port": mixed, "rules": ["MATCH,DIRECT"],
+        "listeners": [
+            listener("Timed", "TCP", timed, **{"tcp-idle-timeout": 60}),
+            listener("Default", "TCP", default),
+        ],
+    }
+    with stream_origin() as ready, stream_origin(handler=LongEcho) as echo, ExitStack() as stack:
+        downlink = stack.enter_context(stream_origin(handler=Push))
+        client = {
+            "mixed-port": proxy,
+            "proxies": [node("Relay", "TCP", timed, multiplexing="MULTIPLEXING_OFF")],
+            "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+        }
+        stack.enter_context(running_service(binary, json.dumps(server), mixed))
+        stack.enter_context(running_service(reference, json.dumps(client), proxy))
+        wait_for_stream(mixed, ready)
+        wait_for_stream(proxy, ready)
+        silent, partial, unlimited = [
+            stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=5)) for port in (timed, timed, default)
+        ]
+        idle, _ = stack.enter_context(mux_stream(proxy, LOOPBACK, echo))
+        active, reader = stack.enter_context(mux_stream(proxy, LOOPBACK, echo))
+        pushed, push_reader = stack.enter_context(mux_stream(proxy, LOOPBACK, downlink))
+        started = time.monotonic()
+        time.sleep(31)
+        partial.sendall(b"x")
+        active.sendall(b"mid")
+        results = {"mieru-idle-midpoint": reader.read(3) == b"mid"}
+        send_downlink.set()
+        results["mieru-idle-downlink"] = push_reader.read(4) == b"push"
+        time.sleep(max(0, started + 55 - time.monotonic()))
+        results["mieru-idle-before"] = [closed(p) for p in (silent, partial, unlimited, idle, active)]
+        # The reference sweeps TCP connections every five seconds.
+        time.sleep(max(0, started + 68 - time.monotonic()))
+        results["mieru-idle-timeout"] = closed(silent)
+        results["mieru-idle-partial"] = closed(partial)
+        results["mieru-idle-default"] = closed(unlimited)
+        results["mieru-idle-established"] = closed(idle)
+        active.sendall(b"end")
+        results["mieru-idle-refreshed"] = reader.read(3) == b"end"
+        pushed.sendall(b"end")
+        results["mieru-idle-write-refreshed"] = push_reader.read(3) == b"end"
+        results["mieru-idle-reopen"] = stream_probe(proxy, LOOPBACK, echo, b"open again")
+        return results

@@ -45,6 +45,7 @@ pub(crate) struct Options {
 pub(crate) struct Server {
     users: Arc<Users>,
     pattern: Pattern,
+    tcp_idle: Option<stream::IdleTimeout>,
     /// Listens on UDP rather than TCP.
     pub udp: bool,
 }
@@ -92,6 +93,9 @@ impl Server {
         Ok(Self {
             users: Arc::new(Users::new(options.users, options.user_hint_is_mandatory)),
             pattern: Arc::new(pattern.effective()),
+            tcp_idle: (options.tcp_idle_timeout > 0).then(|| {
+                stream::IdleTimeout::new(Duration::from_secs(options.tcp_idle_timeout as u64))
+            }),
             udp,
         })
     }
@@ -111,6 +115,7 @@ impl Server {
             Arc::clone(&self.pattern),
             peer.source,
             accept,
+            self.tcp_idle,
         );
         let mut sessions = JoinSet::new();
         tokio::pin!(underlay);

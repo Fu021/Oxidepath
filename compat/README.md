@@ -52,7 +52,7 @@
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、0-RTT、拥塞与窗口的细节、其他配置和重连边界 |
 | TrustTunnel 入站 | `type: trusttunnel` 命名监听器，TLS 上的 HTTP/2 与 HTTP/1.1（不协商 ALPN，按 HTTP/2 前言识别），`network` 含 `udp` 时同端口提供 HTTP/3，仅 `udp` 时不监听 TCP；Basic 认证先于方法检查（407、405），`_check` 返回 200、`_icmp` 返回 501，未配置用户时全部拒绝；HTTP/1.1 的 `CONNECT` 请求体立即结束、回包以分块编码返回并保持长连接；TCP 域名及 IPv4/IPv6、问候数据、半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据，`_udp2` 的 IPv4/IPv6、空数据报、同一会话与客户端隔离；缺少证书时配置检查通过、监听启动失败 | ECH、ICMP 处理、拥塞控制选项、0-RTT、空闲超时与 GOAWAY 时序、sing-mux 子流、证书文件自动刷新 |
 | Sudoku 入站 | `type: sudoku` 命名监听器，与出站相同的密钥、记录层、表、下行与填充组合，多表时按握手探测并按客户端提示切换下行表；legacy 伪装头可有可无，关闭伪装后拒绝带头的客户端；TCP 与 UoT、KIP 会话内并行 TCP 流与半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据；握手失败时把已读字节转发给 `fallback`（经规则选路），未配置时断开；仅缺少 `key` 时配置检查失败，表配置错误时监听启动失败，其余选项错误时监听照常启动、逐个拒绝连接；`ws` 和 `auto` 监听器的 WebSocket 升级、认证头和查询参数、提前握手、拒绝响应及回退转发；HTTP 流式与轮询隧道的会话授权、分块读写、重复上传、序号跳跃、下行替换、FIN、关闭与回退转发 | 无令牌单连接 POST 的完整双向传输、长时间空闲与回收、外部 TLS 终止器互通、sing-mux、`handshake-timeout` 超时时序 |
-| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。配置校验失败时配置检查失败 | `tcp-idle-timeout` 仅做校验、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
+| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。TCP 空闲超时回收未握手连接和已建立的静默会话，收到半包或写出数据时刷新计时 | 多条复用会话共享空闲计时的边界、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识及 `IN-USER`/`IN-NAME`/`IN-TYPE`、JLS（v4） | 超时与负载边界、配置诊断文案 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持传统 AEAD（AES-128/192/256-GCM、ChaCha20-IETF-Poly1305）和 AEAD-2022（AES-128/256-GCM、ChaCha20-Poly1305），AEAD-2022 AES-GCM `users` 多用户识别与 `IN-USER` 路由，原生 UDP（`udp: true`）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据、TCP JLS | 传统 AEAD 多用户与更多重载边界 |
 | Trojan 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、接收 `Sec-WebSocket-Protocol` 中的 early data、gRPC（含与 WebSocket 共用监听端口）、`ss-option`（Trojan-Go Shadowsocks AEAD 加密层及无证书监听）、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | Reality、ECH 及更多重载边界 |
@@ -159,7 +159,7 @@ Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游�
 
 运行 `python3 compat/run.py --ssh-only --candidate target/debug/oxidepath` 可复验 38 项 SSH 行为，使用本机 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`。回环对端只用临时生成的密钥，按客户端标识行计数已建立的 SSH 传输。
 
-运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 115 项 Mieru 行为，包括 29 项拨号链观测。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
+运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 125 项 Mieru 行为，包括 29 项拨号链和 10 项 TCP 空闲超时观测。空闲测试每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
 
 OpenVPN 可用 `python3 compat/run.py --openvpn-only --candidate target/debug/oxidepath` 复验 248 项。每轮包含一组持续 62 秒的换钥验证。Python 对端用内存 TLS 读写控制通道，独立校验和解密数据包。解出的 IP 包经回环交给 `masque_ip_fixture --ip-peer` 的隔离 TCP、UDP、DNS 服务。使用更新后的夹具，编译命令为 `cargo +1.89.0 build --locked --example masque_ip_fixture`。不需要 OpenVPN 守护进程或系统 TUN 权限。
 
