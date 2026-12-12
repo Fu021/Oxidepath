@@ -23,6 +23,37 @@ use super::{
 
 pub(super) type Socket = tokio_util::either::Either<TcpStream, crate::tunnel::BoxedProxyStream>;
 
+// Construct only the selected protocol's future in this synchronous frame.
+// Keeping all the branches in handle's poll frame can exhaust the worker stack
+// when a VLESS connection carries a sing-mux UDP session.
+fn serve_named<'a>(
+    server: &'a Server,
+    stream: TcpStream,
+    peer: &'a Peer,
+    snapshot: &'a Arc<Snapshot>,
+    manager: &'a Arc<Manager>,
+) -> futures_util::future::BoxFuture<'a, io::Result<()>> {
+    match server {
+        Server::Shadowsocks(server) => {
+            Box::pin(server.serve(Socket::Left(stream), String::new(), peer, snapshot, manager))
+        }
+        Server::Snell(server) => {
+            Box::pin(server.serve(Socket::Left(stream), String::new(), peer, snapshot, manager))
+        }
+        Server::Trojan(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Vless(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Vmess(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::AnyTls(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::TrustTunnel(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Sudoku(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Mieru(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Hysteria2Realm(server) => Box::pin(server.serve(stream, peer.source.ip())),
+        Server::Hysteria2(_) | Server::Tuic(_) | Server::ShadowQuic(_) => {
+            Box::pin(std::future::ready(Err(io::ErrorKind::Unsupported.into())))
+        }
+    }
+}
+
 async fn serve_wrapped(
     server: &Server,
     stream: crate::tunnel::BoxedProxyStream,
@@ -312,43 +343,7 @@ async fn handle(
                 ))
                 .await;
             }
-            return match server {
-                Server::Shadowsocks(server) => {
-                    server
-                        .serve(
-                            Socket::Left(stream),
-                            String::new(),
-                            &peer,
-                            &snapshot,
-                            &manager,
-                        )
-                        .await
-                }
-                Server::Snell(server) => {
-                    server
-                        .serve(
-                            Socket::Left(stream),
-                            String::new(),
-                            &peer,
-                            &snapshot,
-                            &manager,
-                        )
-                        .await
-                }
-                Server::Trojan(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::Vless(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::Vmess(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::AnyTls(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::TrustTunnel(server) => {
-                    server.serve(stream, &peer, &snapshot, &manager).await
-                }
-                Server::Sudoku(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::Mieru(server) => server.serve(stream, &peer, &snapshot, &manager).await,
-                Server::Hysteria2Realm(server) => server.serve(stream, peer.source.ip()).await,
-                Server::Hysteria2(_) | Server::Tuic(_) | Server::ShadowQuic(_) => {
-                    Err(io::ErrorKind::Unsupported.into())
-                }
-            };
+            return serve_named(server, stream, &peer, &snapshot, &manager).await;
         }
         if let Some(tls) = &listener.tls {
             let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;

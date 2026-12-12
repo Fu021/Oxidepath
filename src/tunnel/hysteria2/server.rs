@@ -109,7 +109,8 @@ impl Server {
         if !is_auth(request) {
             return None;
         }
-        let password = request.headers().get("hysteria-auth")?.to_str().ok()?;
+        let password =
+            std::str::from_utf8(request.headers().get("hysteria-auth")?.as_bytes()).ok()?;
         let user = self.users.get(password)?;
         let client_rate = request
             .headers()

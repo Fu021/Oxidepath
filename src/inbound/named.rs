@@ -161,7 +161,7 @@ pub(crate) struct RawListener {
     reality_config: Option<vless::reality::Options>,
     xhttp_config: Option<vless::xhttp::Options>,
     ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
-    mux_option: Option<super::mux::RawOptions>,
+    mux_option: Option<serde_json::Value>,
     #[serde(default)]
     proxy: String,
     #[serde(default)]
@@ -870,7 +870,17 @@ impl NamedListener {
             restls,
             shadow_tls,
             tls,
-            mux_padding: raw.mux_option.is_some_and(|options| options.padding),
+            mux_padding: match protocol {
+                Protocol::Shadowsocks
+                | Protocol::Trojan
+                | Protocol::Vless
+                | Protocol::Vmess
+                | Protocol::Tuic
+                | Protocol::Hysteria2
+                | Protocol::ShadowQuic
+                | Protocol::Sudoku => super::mux::parse_padding(raw.mux_option)?,
+                _ => false,
+            },
             proxy: raw.proxy,
             rule: raw.rule,
             addresses: ports

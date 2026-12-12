@@ -12,6 +12,44 @@ use crate::tunnel::BoxedProxyStream;
 
 const BUFFER: usize = 32 * 1024;
 
+// tokio_smux writes frames with write_all and then selects between reading
+// and the next outgoing frame. Drive buffered transports (e.g. VMess and
+// sing-mux padding) while waiting for input, even if no more frames arrive.
+pub(crate) struct Transport(pub(crate) BoxedProxyStream);
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut stream = Pin::new(&mut self.0);
+        // Keep reading under write backpressure so both peers can make progress.
+        if let Poll::Ready(Err(error)) = stream.as_mut().poll_flush(cx) {
+            return Poll::Ready(Err(error));
+        }
+        stream.poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 pub(crate) fn bridge(stream: tokio_smux::Stream) -> DuplexStream {
     let (local, remote) = duplex(BUFFER);
     tokio::spawn(async move {

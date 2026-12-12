@@ -9,7 +9,7 @@ use std::{
 
 use axum::{body::Bytes, http::Response};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde::Deserialize;
+use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy, sink, split},
     sync::mpsc,
@@ -29,10 +29,19 @@ use super::{
     tcp::read_socks_target,
 };
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub(super) struct RawOptions {
-    pub padding: bool,
+pub(super) fn parse_padding(options: Option<Value>) -> Result<bool, String> {
+    let Some(options) = options else {
+        return Ok(false);
+    };
+    let options = options.as_object().ok_or("mux-option must be a mapping")?;
+    match options.get("padding") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::Number(value)) if value.is_i64() || value.is_u64() => {
+            Ok(value.as_i64() != Some(0))
+        }
+        _ => Err("mux-option.padding must be a boolean or integer".into()),
+    }
 }
 
 pub(super) async fn serve(
@@ -87,8 +96,8 @@ impl Session {
                     keep_alive_disable: true,
                     ..Default::default()
                 };
-                let session =
-                    tokio_smux::Session::server(transport, config).map_err(io::Error::other)?;
+                let session = tokio_smux::Session::server(mux::smux::Transport(transport), config)
+                    .map_err(io::Error::other)?;
                 Self::Smux(Box::new(session))
             }
             1 => Self::Yamux(Box::new(yamux::Connection::new(

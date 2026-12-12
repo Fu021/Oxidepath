@@ -1382,6 +1382,10 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--smux-only", dest="subset", action="store_const", const="smux",
+                          help="Run the sing-mux carrier and interoperability cases.")
+    protocol.add_argument("--hysteria2-inbound-only", dest="subset", action="store_const", const="hysteria2-inbound",
+                          help="Run Hysteria2 inbound, obfuscation and UoT cases.")
     protocol.add_argument("--sudoku-only", dest="subset", action="store_const", const="sudoku",
                           help="Run only Sudoku inbound, outbound and multiplexing cases.")
     protocol.add_argument("--ssh-only", dest="subset", action="store_const", const="ssh",
@@ -1468,6 +1472,10 @@ def main():
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
                     return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "smux":
+                    return exercise_smux(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "hysteria2-inbound":
+                    return exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "sudoku":
                     return (
                         exercise_sudoku(binary, reference, running_service, check_config, socks_address)

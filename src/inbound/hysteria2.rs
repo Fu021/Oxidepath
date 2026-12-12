@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls};
+use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls, uot};
 use masquerade::{Masquerade, RequestStream};
 
 const INBOUND_TYPE: &str = "Hysteria2";
@@ -240,6 +240,21 @@ async fn forward_tcp(
     user: &str,
 ) -> io::Result<()> {
     let target = timeout(HANDSHAKE_TIMEOUT, server::read_tcp(&mut stream)).await??;
+    if crate::tunnel::uot::Version::for_host(&target.host).is_some()
+        || peer.mux_padding(&target).is_some()
+    {
+        // These streams carry their own destinations after the QUIC response.
+        server::respond(&mut stream, None).await?;
+        return uot::dispatch(
+            stream,
+            target,
+            peer,
+            snapshot,
+            manager,
+            (INBOUND_TYPE, user),
+        )
+        .await;
+    }
     // Keep the QUIC send half available until routing and the origin dial complete.
     let mut prefix = Vec::new();
     let origin = peer

@@ -168,7 +168,7 @@ proxies:
       max-connections: 1
 ```
 
-`padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS、Trojan 和 Sudoku 命名入站接收复用连接。设置监听器的 `mux-option.padding: true` 可要求客户端启用填充。
+`padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS、Trojan、Sudoku、Hysteria2、TUIC v5 和 ShadowQUIC 命名入站支持 `mux-option.padding: true`，可要求客户端启用填充。这个选项接受布尔值和整数，非零整数表示开启。请勿给布尔值加引号。AnyTLS 和 TrustTunnel 也能接收带填充的复用流，但会忽略监听器的 `mux-option`，仍接受未填充的连接。
 
 ## 流量域名探测
 
@@ -1242,7 +1242,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码。会话可并发转发 TCP 和 UDP。用户名可用于 `IN-USER` 和连接元数据，`IN-TYPE` 使用 `Hysteria2`。可设置 `client-auth-type` 和 `client-auth-cert` 验证客户端证书。使用混淆时，客户端和监听器分别配置相同的 `obfs`（`salamander` 或 `gecko`）与 `obfs-password`。
+Hysteria2 使用 UDP 端口接收 QUIC 会话，并通过 HTTP/3 验证密码，密码可以包含中文等 UTF-8 字符。会话可并发转发 TCP 和 UDP。入站还接受 [sing-mux](#流量复用) 和 UDP over TCP（UoT v1、v2），可在同一条流上传递发往不同地址的 UDP 数据报。用户名可用于 `IN-USER` 和连接元数据，`IN-TYPE` 使用 `Hysteria2`。可设置 `client-auth-type` 和 `client-auth-cert` 验证客户端证书。使用混淆时，客户端和监听器分别配置相同的 `obfs`（`salamander` 或 `gecko`）与 `obfs-password`。
 
 可设置 `masquerade` 为 `file:///srv/hysteria2-site` 或 `https://origin.example.com/site`。普通 HTTP/3 请求和未通过认证的请求会交给文件站点或反向代理。认证后可以在同一条 QUIC 连接访问站点和打开代理流。文件站点支持 HTTP 条件请求及一个或多个字节范围。反向代理使用入站请求的 `Host`，合并配置 URL 的路径和查询参数，并按现有路由选择上游出站。
 

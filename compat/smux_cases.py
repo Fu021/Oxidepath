@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+from itertools import product
 import json
 import socket
 import socketserver
@@ -54,9 +55,19 @@ def exercise_smux(binary, reference, running_service, check_config, socks_addres
         ("non-object", True),
     ):
         results[f"smux-config-{label}"] = check_config(binary, json.dumps({"proxies": [base | {"smux": options}]}))
+    for listener in (
+        {"type": "sudoku", "key": "sudoku-fixture-key"},
+        {"type": "shadowsocks", "cipher": "aes-128-gcm", "password": PASSWORD},
+        {"type": "snell", "version": 6, "psk": PASSWORD},
+        {"type": "mixed"}, {"type": "http"}, {"type": "socks"},
+    ):
+        carrier = listener["type"]
+        results[f"smux-{carrier}-listener-config"] = listener_options(
+            binary, check_config, listener | {"name": "Upstream", "listen": LOOPBACK},
+        )
     results.update(exercise_wire(binary, reference, running_service, socks_address, "smux"))
     results.update(exercise_wire(reference, binary, running_service, socks_address, "smux-inbound"))
-    results.update(exercise_smux_carriers(binary, reference, running_service, socks_address))
+    results.update(exercise_smux_carriers(binary, reference, running_service, check_config, socks_address))
     return results
 
 
@@ -125,7 +136,21 @@ def exercise_wire(client, server, running_service, socks_address, prefix):
     return results
 
 
-def exercise_smux_carriers(binary, reference, running_service, socks_address):
+def carrier_modes(binary, reference):
+    for side, client, server in (("outbound", binary, reference), ("inbound", reference, binary)):
+        for mode, padding in product((None, "yamux", "smux"), (False, True)):
+            if padding:
+                protocol = mode or "h2mux"
+                yield f"{protocol}-padding-{side}", client, server, {"protocol": protocol, "padding": True}, True
+            elif mode:
+                yield f"{mode}-{side}", client, server, {"protocol": mode}, None
+            else:
+                yield side, client, server, {}, None
+    # The client omits padding even when the server requests it.
+    yield "require-padding", reference, binary, {}, True
+
+
+def exercise_smux_carriers(binary, reference, running_service, check_config, socks_address):
     results = {}
     password = "fixture-trojan-mux"
     with TemporaryDirectory() as temporary, stream_origin() as origin, stream_origin() as ready:
@@ -135,23 +160,35 @@ def exercise_smux_carriers(binary, reference, running_service, socks_address):
             directory, authority, "trojan-mux",
             "subjectAltName=DNS:trojan-mux.test\nextendedKeyUsage=serverAuth\n",
         )
+        tls = {"certificate": certificate.read_text(), "private-key": key.read_text()}
+        name = "trojan-mux.test"
+        user = {"username": "test-user", "password": password}
         for carrier, client_opts, listener_opts in (
             ("vmess", {"uuid": UUID, "alterId": 0, "cipher": "aes-128-gcm"}, {"users": [{"uuid": UUID}]}),
             ("vless", {"uuid": UUID}, {"users": [{"uuid": UUID}], "allow-insecure": True}),
-            ("trojan", {"password": password, "sni": "trojan-mux.test"}, {
-                "users": [{"password": password}], "certificate": certificate.read_text(), "private-key": key.read_text(),
+            ("trojan", {"password": password, "sni": name}, {
+                "users": [{"password": password}], **tls,
             }),
+            ("anytls", {"password": password, "sni": name}, tls | {"users": {"fixture": password}}),
+            ("trusttunnel", user | {"sni": name}, tls | {"users": [user]}),
+            ("tuic", {"uuid": UUID, "password": password, "sni": name}, tls | {"users": {UUID: password}}),
+            ("shadowquic", user | {"sni": name}, {
+                "users": [user], "jls-upstream": {"addr": f"{LOOPBACK}:9", "sni": name},
+            }),
+            ("hysteria2", {"password": password, "sni": name}, tls | {"users": {"fixture": password}}),
         ):
-            for label, client, server in (("outbound", binary, reference), ("inbound", reference, binary)):
+            base = {"type": carrier, "name": "Upstream", "listen": LOOPBACK} | listener_opts
+            results[f"smux-{carrier}-listener-config"] = listener_options(binary, check_config, base)
+            for label, client, server, options, required in carrier_modes(binary, reference):
                 upstream, proxy, mixed = available_ports(3)
                 target = "mux-carrier.invalid"
-                listener = {
-                    "type": carrier, "name": "Upstream", "listen": LOOPBACK, "port": upstream,
-                } | listener_opts
+                listener = base | {"port": upstream}
                 node = {
                     "name": "Relay", "type": carrier, "server": LOOPBACK, "port": upstream,
-                    "smux": {"enabled": True, "max-connections": 1},
+                    "smux": {"enabled": True, "max-connections": 1} | options,
                 } | client_opts
+                if required is not None:
+                    listener["mux-option"] = {"padding": required}
                 client_config = {
                     "mixed-port": proxy, "proxies": [node], "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
                 }
@@ -166,9 +203,28 @@ def exercise_smux_carriers(binary, reference, running_service, socks_address):
                 ):
                     wait_for_stream(mixed, ready)
                     wait_for_stream(proxy, ready)
+                    if label == "require-padding":
+                        try:
+                            accepted = stream_probe(proxy, target, origin, b"carrier" * 9)
+                        except ConnectionError:
+                            accepted = False
+                        results[f"smux-{carrier}-require-padding"] = {"accept-unpadded": accepted}
+                        continue
                     tcp = stream_probe(proxy, target, origin, b"carrier" * 9)
                     address = socks_address(*echo.getsockname())
                     peer = round_trip(sender, proxy, echo, address, address)
                     udp = round_trip(sender, proxy, echo, address, address, b"mux-carrier") == peer
                     results[f"smux-{carrier}-{label}"] = {"tcp": tcp, "udp": udp}
+    return results
+
+
+def listener_options(binary, check_config, base):
+    results = {}
+    for name, options in (
+        ("scalar", True), ("array", []), ("null", None), ("null-value", {"padding": None}),
+        ("bad", {"padding": "broken"}), ("text", {"padding": "true"}), ("int", {"padding": 1}),
+        ("negative", {"padding": -1}), ("zero", {"padding": 0}), ("float", {"padding": 1.3}),
+    ):
+        listener = base | {"port": 12345, "mux-option": options}
+        results[name] = check_config(binary, json.dumps({"listeners": [listener]}))["exit"]
     return results

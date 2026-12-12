@@ -344,8 +344,8 @@ impl Mux {
                     keep_alive_disable: true,
                     ..Default::default()
                 };
-                let session =
-                    tokio_smux::Session::client(stream, config).map_err(io::Error::other)?;
+                let session = tokio_smux::Session::client(smux::Transport(stream), config)
+                    .map_err(io::Error::other)?;
                 Transport::Smux(Box::new(Mutex::new(session)))
             }
             Protocol::Yamux => Transport::Yamux(yamux::Client::new(stream)),
