@@ -645,6 +645,35 @@ jls-opts:
 
 `jls-opts` 的两个字段都要提供。两者同时为空字符串时关闭 JLS。请从 JLS、ShadowTLS 和 Reality 中选择一种。使用 Trojan、VMess 或 VLESS 的 gRPC 时，固定版的默认 JLS 客户端无法向 gRPC 提供协商出的 ALPN，连接会失败。已验证在节点设置 `client-fingerprint: chrome` 后可以互通。此处验证了连接结果，未验证浏览器握手指纹逐字节一致。
 
+## 为 VMess 配置 mKCP
+
+mKCP 使用 UDP 承载 VMess 的可靠字节流。监听器启用 `mkcp-config.enable` 后只绑定 UDP 端口。节点使用 `network: mkcp` 或 `network: kcp`。将以下字段分别加入已有的 VMess 监听器和节点，保留对应的用户、UUID 和地址。将两端的示例密钥替换为相同的随机值。
+
+```yaml
+# listeners 中的 VMess 监听器
+mkcp-config:
+  enable: true
+  seed: "替换为共享密钥"
+  header: srtp
+  mtu: 1350
+  tti: 50
+```
+
+```yaml
+# proxies 中的 VMess 节点
+network: mkcp
+udp: true
+mkcp-opts:
+  seed: "替换为共享密钥"
+  header: srtp
+  mtu: 1350
+  tti: 50
+```
+
+`udp: true` 允许客户端转发应用的 UDP 流量。mKCP 的下层传输始终使用 UDP。节点可通过 `dialer-proxy` 指定支持 UDP 的 SOCKS5 代理。普通 TLS 和 TLSMirror 都可与 mKCP 组合。JLS 和 ShadowTLS 需要 TCP 传输。
+
+`header` 支持 `none`、`srtp`、`utp`、`wechat-video`、`dtls` 和 `wireguard` 等包头格式。指定 `seed` 时数据报使用 AES-GCM，未指定时仅进行校验。默认 `mtu` 为 1350 字节，`tti` 为 50 毫秒。固定版计算分段长度时没有计入 12 字节的随机数，实测 `seed` 非空且 `mtu: 960` 时 UDP 载荷最大为 972 字节。路径有长度限制时应预留这部分空间。
+
 ## 为 VMess 配置 TLSMirror
 
 在监听器的 `tlsmirror-config` 和节点的 `tlsmirror-opts` 中填写相同的 `primary-key`。用 `openssl rand -base64 32` 生成密钥，替换示例中的两个占位值。另请替换 UUID，并在监听器能访问的 `dest` 上提供独立的 TLS 服务。客户端会按 `servername` 校验证书。
@@ -678,7 +707,7 @@ proxies:
       primary-key: "替换为 Base64 密钥"
 ```
 
-普通 TLS 连接会转给 `dest`。两端密钥不匹配时，目标 TLS 服务会收到无法通过认证的记录，VMess 连接失败。启用 TLSMirror 时，监听器不要同时配置本地证书、Reality、JLS 或 ShadowTLS。内层可使用 TCP、WebSocket 或 gRPC，WebSocket 路径和 gRPC 服务名需两端对应。
+普通 TLS 连接会转给 `dest`。两端密钥不匹配时，目标 TLS 服务会收到无法通过认证的记录，VMess 连接失败。启用 TLSMirror 时，监听器不要同时配置本地证书、Reality、JLS 或 ShadowTLS。可配合 TCP、mKCP、WebSocket 或 gRPC 使用，WebSocket 路径和 gRPC 服务名需两端对应。
 
 可在两端的 TLSMirror 配置中加入 `transport-layer-padding: {enabled: true}` 和 `sequence-watermarking-enabled: true`。首条业务记录的写入延迟由 `defer-instance-derived-write-time` 下的 `base-nanoseconds` 和 `uniform-random-multiplier-nanoseconds` 控制，单位为纳秒。暂不支持连接登记（`connection-enrolment`）和内置流量生成步骤（`embedded-traffic-generator.steps`）。
 

@@ -507,6 +507,23 @@ pub(super) async fn chained_datagrams(
     .await
 }
 
+pub(super) async fn direct_datagrams(
+    remote: SocketAddr,
+    dialing: &Dialing,
+) -> io::Result<Socks5Association> {
+    open_datagrams(
+        remote,
+        Vec::new(),
+        Vec::new(),
+        Socks5Controls::Chained {
+            controls: Vec::new(),
+            cancelled: Vec::new(),
+        },
+        Some(dialing),
+    )
+    .await
+}
+
 async fn open_datagrams(
     relay: SocketAddr,
     relay_headers: Vec<u8>,

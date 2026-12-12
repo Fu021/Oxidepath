@@ -25,6 +25,7 @@ use crate::{
         tcp_options::TcpOptions,
         transparent,
         tunnel::{self, Bound, Tunnel},
+        vmess as vmess_inbound,
     },
     outbound::SelectError,
     rules::geodata::Geodata,
@@ -787,6 +788,8 @@ impl Runtime {
                 let result =
                     if binding.protocol.is_quic() || binding.protocol == Protocol::TrustTunnel {
                         quic_inbound::listen(udp, binding, runtime, manager, stop).await
+                    } else if binding.protocol == Protocol::Vmess {
+                        vmess_inbound::listen_udp(udp, binding, runtime, manager, stop).await
                     } else if binding.protocol == Protocol::Mieru {
                         mieru_inbound::listen_udp(udp, binding, runtime, manager, stop).await
                     } else if binding.protocol == Protocol::Shadowsocks {

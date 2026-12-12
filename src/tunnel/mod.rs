@@ -9,6 +9,7 @@ pub(crate) mod ip_device;
 pub(crate) mod ip_stream;
 pub(crate) mod jls;
 pub(crate) mod mieru;
+pub(crate) mod mkcp;
 pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;

@@ -52,7 +52,7 @@ mod uot;
 mod v2ray_mux;
 mod vless;
 mod vless_udp;
-mod vmess;
+pub(crate) mod vmess;
 mod websocket;
 
 use self::{

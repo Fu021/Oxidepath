@@ -104,6 +104,7 @@ pub(crate) struct RawListener {
     password: Option<String>,
     jls_config: Option<super::jls::Options>,
     tlsmirror_config: Option<serde_json::Value>,
+    mkcp_config: Option<serde_json::Value>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
     padding_scheme: Option<String>,
@@ -293,7 +294,7 @@ impl NamedListener {
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
         };
         let mut trusttunnel_udp = false;
-        let mut mieru_udp = false;
+        let mut udp_only = false;
         let jls_options = raw.jls_config.filter(|options| options.enable);
         let inner_plaintext = raw.allow_insecure.unwrap_or_default() || jls_options.is_some();
         let jls = if let Some(options) = jls_options {
@@ -547,7 +548,7 @@ impl NamedListener {
                 user_hint_is_mandatory: raw.user_hint_is_mandatory.unwrap_or_default(),
                 tcp_idle_timeout: raw.tcp_idle_timeout.unwrap_or_default(),
             })?;
-            mieru_udp = server.udp;
+            udp_only = server.udp;
             (None, Some(Server::Mieru(Box::new(server))), None)
         } else if protocol == Protocol::Sudoku {
             let key = raw.key.unwrap_or_default();
@@ -726,8 +727,19 @@ impl NamedListener {
             {
                 ports.clear();
             }
+            let mkcp = raw
+                .mkcp_config
+                .map(serde_json::from_value::<crate::tunnel::mkcp::Config>)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .filter(|cfg| cfg.enable);
+            udp_only = mkcp.is_some();
+            if udp_only && jls.is_some() {
+                ports.clear();
+            }
             let server = vmess::Server::new(
                 users,
+                mkcp,
                 mirror,
                 directory,
                 tls_options,
@@ -789,7 +801,7 @@ impl NamedListener {
             protocol,
             udp: protocol.is_quic()
                 || trusttunnel_udp
-                || mieru_udp
+                || udp_only
                 || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
         })
@@ -844,10 +856,12 @@ impl NamedListener {
             address,
             protocol: self.protocol,
             tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp)
-                && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp),
+                && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp)
+                && !matches!(&self.server, Some(Server::Vmess(server)) if server.mkcp.is_some()),
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
             revision: match &self.server {
+                Some(Server::Vmess(server)) => server.mkcp.as_ref().map(|cfg| cfg.revision()),
                 Some(Server::Hysteria2(server)) => Some(server.revision),
                 Some(Server::Tuic(server)) => Some(server.revision),
                 Some(Server::ShadowQuic(server)) => Some(server.revision),

@@ -4,17 +4,18 @@ use axum::body::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
-    net::TcpStream,
+    net::UdpSocket,
     sync::mpsc,
+    task::JoinSet,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_util::either::Either;
+use tokio_util::{either::Either, sync::CancellationToken};
 
 use crate::{
-    runtime::Snapshot,
+    runtime::{Runtime, Snapshot},
     tunnel::{
-        Target, grpc, inner,
+        ProxyIo, Target, grpc, inner, mkcp,
         statistics::Manager,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address},
@@ -23,7 +24,8 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer,
+    Binding, HANDSHAKE_TIMEOUT, Listener, Peer,
+    named::Server as NamedServer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tls, v2ray_mux,
     websocket::{self, Replay},
@@ -33,6 +35,7 @@ const INBOUND_TYPE: &str = "Vmess";
 
 pub(super) struct Server {
     vmess: Arc<vmess::Server>,
+    pub(super) mkcp: Option<Arc<mkcp::Config>>,
     tls: Option<TlsAcceptor>,
     mirror: Option<Arc<tlsmirror::Options>>,
     websocket_path: String,
@@ -42,6 +45,7 @@ pub(super) struct Server {
 impl Server {
     pub fn new(
         users: Vec<ServerUser>,
+        mkcp: Option<mkcp::Config>,
         mirror: Option<tlsmirror::Options>,
         directory: &Path,
         tls_options: tls::Options<'_>,
@@ -67,6 +71,7 @@ impl Server {
             vmess: Arc::new(vmess::Server::new(users)?),
             tls: tls_options.acceptor(directory, alpn)?,
             mirror: mirror.map(Arc::new),
+            mkcp: mkcp.map(Arc::new),
             websocket_path,
             grpc_path,
         })
@@ -74,7 +79,7 @@ impl Server {
 
     pub async fn serve(
         &self,
-        stream: TcpStream,
+        stream: impl ProxyIo + 'static,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -94,7 +99,7 @@ impl Server {
     async fn serve_mirror(
         &self,
         mirror: &Arc<tlsmirror::Options>,
-        stream: TcpStream,
+        stream: impl ProxyIo + 'static,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -269,4 +274,47 @@ impl<Transport: AsyncRead + AsyncWrite + Unpin + Send> DatagramReply for Reply<T
             let _ = self.sink.send(Bytes::copy_from_slice(buffer)).await;
         }
     }
+}
+
+pub(crate) async fn listen_udp(
+    socket: UdpSocket,
+    binding: Binding,
+    runtime: Arc<Runtime>,
+    manager: Arc<Manager>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    let local = socket.local_addr()?;
+    let Some(Listener::Named(named)) = binding.listener(&runtime.snapshot()) else {
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    let Some(NamedServer::Vmess(server)) = &named.server else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let cfg = server.mkcp.clone().ok_or(io::ErrorKind::InvalidInput)?;
+    let (tx, mut rx) = mpsc::channel(64);
+    let listener = mkcp::serve(socket, cfg, tx);
+    tokio::pin!(listener);
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            result = &mut listener => return result,
+            Some((source, stream)) = rx.recv() => {
+                let snapshot = runtime.snapshot();
+                let Some(listener) = binding.listener(&snapshot) else { continue };
+                let peer = Peer { source, inbound: local, dscp: 0, listener };
+                let manager = Arc::clone(&manager);
+                tasks.spawn(async move {
+                    if let Listener::Named(named) = &peer.listener
+                        && let Some(NamedServer::Vmess(server)) = &named.server
+                    {
+                        let _ = Box::pin(server.serve(stream, &peer, &snapshot, &manager)).await;
+                    }
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    tasks.shutdown().await;
+    Ok(())
 }

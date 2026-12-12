@@ -14,6 +14,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        mkcp,
         statistics::make_id,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
@@ -53,6 +54,7 @@ pub(crate) struct VmessOptions {
     shadow_tls_opts: shadowtls::ConfigOptions,
     jls_opts: Option<super::jls::Credentials>,
     tlsmirror_opts: tlsmirror::Options,
+    mkcp_opts: mkcp::Config,
     ws_opts: websocket::Options,
     #[serde(deserialize_with = "grpc::options")]
     grpc_opts: grpc::Options,
@@ -95,6 +97,7 @@ pub(crate) struct Vmess {
     client: vmess::Client,
     tls: Option<tls::TransportClient>,
     mirror: Option<Arc<tlsmirror::Options>>,
+    mkcp: Option<Arc<mkcp::Config>>,
     transport: Transport,
     encoding: PacketEncoding,
 }
@@ -150,7 +153,7 @@ impl Vmess {
             )?),
             "http" => Transport::Http(v2ray_http::Client::new(&options.server, options.http_opts)?),
             "h2" => Transport::H2(v2ray_h2::Client::new(options.h2_opts)?),
-            "mekya" | "mkcp" | "kcp" => {
+            "mekya" => {
                 return Err(invalid("VMess transport is not yet supported"));
             }
             _ => Transport::Tcp,
@@ -193,6 +196,11 @@ impl Vmess {
             &options.client_fingerprint,
             options.tls,
         )?;
+        let mkcp =
+            matches!(options.network.as_str(), "mkcp" | "kcp").then(|| Arc::new(options.mkcp_opts));
+        if mkcp.is_some() && security.is_some() {
+            return Err(invalid("VMess mKCP cannot use a TCP-only security mode"));
+        }
         let mirror = options
             .tlsmirror_opts
             .enabled()
@@ -246,6 +254,7 @@ impl Vmess {
             )?,
             tls,
             mirror,
+            mkcp,
             transport,
             encoding,
         })
@@ -312,6 +321,13 @@ impl Vmess {
             return Box::pin(self.open_mirror(mirror, handshake, config, resolver)).await;
         }
         let dns = resolver.map(Arc::as_ref);
+        if self.mkcp.is_some() {
+            let (socket, remote) = Box::pin(self.dial_datagram(config, resolver)).await?;
+            let stream = self
+                .open_transport(socket, &handshake.request, config, dns)
+                .await?;
+            return Ok((handshake.bind(Either::Right(Box::new(stream))), remote));
+        }
         let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
         if let Transport::Grpc(client) = &self.transport {
             let (mut stream, remote) = if self.dialer_proxy.is_empty() {
@@ -356,6 +372,42 @@ impl Vmess {
         }
     }
 
+    async fn dial_datagram(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        let cfg = self.mkcp.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut addresses = config
+            .lookup_proxy(
+                &self.server.host,
+                self.server.port,
+                resolver.map(Arc::as_ref),
+            )
+            .await?;
+        self.dialing.order_addresses(&mut addresses);
+        let address = addresses
+            .into_iter()
+            .find(|address| !config.listens_on(*address, true))
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let association = if self.dialer_proxy.is_empty() {
+            super::socks5::direct_datagrams(address, &self.dialing).await?
+        } else {
+            Box::pin(super::socks5::chained_datagrams(
+                config,
+                resolver,
+                address,
+                &self.dialer_proxy,
+                None,
+            ))
+            .await?
+        };
+        Ok((
+            Box::new(mkcp::client(association, Arc::clone(cfg))?),
+            address.ip(),
+        ))
+    }
+
     async fn open_mirror(
         &self,
         mirror: &Arc<tlsmirror::Options>,
@@ -365,7 +417,9 @@ impl Vmess {
     ) -> io::Result<(VmessStream, IpAddr)> {
         let dial = || async {
             let dns = resolver.map(Arc::as_ref);
-            let (socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
+            let (socket, remote): (BoxedProxyStream, IpAddr) = if self.mkcp.is_some() {
+                self.dial_datagram(config, resolver).await?
+            } else if self.dialer_proxy.is_empty() {
                 let (socket, remote) =
                     dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
                 (Box::new(socket), remote)
