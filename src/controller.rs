@@ -114,12 +114,13 @@ async fn version() -> Json<Value> {
 async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     let snapshot = runtime.snapshot();
     let config = &snapshot.config;
+    let defaults = config.inbound.defaults.read().unwrap();
     let port = |protocol| {
-        config
-            .listeners
+        defaults
+            .ports
             .iter()
-            .find(|(_, current)| *current == protocol)
-            .map_or(0, |(address, _)| address.port())
+            .find(|(current, _)| *current == protocol)
+            .map_or(0, |(_, port)| *port)
     };
     let mut value = serde_json::to_value(config.settings()).unwrap();
     let fields = value.as_object_mut().unwrap();
@@ -138,7 +139,7 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
             .as_ref()
             .map_or_else(|| json!({"enable": false}), |tun| tun.controller()),
     );
-    let lan = &config.inbound.lan;
+    let lan = &defaults.lan;
     fields.insert("allow-lan".into(), json!(lan.enabled));
     fields.insert("bind-address".into(), json!(lan.bind_address));
     fields.insert("lan-allowed-ips".into(), json!(lan.allowed));
@@ -180,10 +181,10 @@ async fn update_geodata(Extension(runtime): Extension<Arc<Runtime>>) -> Response
 
 async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes) -> Response {
     match serde_json::from_slice::<SettingsPatch>(&body) {
-        Ok(patch) => {
-            runtime.patch_settings(patch);
-            StatusCode::NO_CONTENT.into_response()
-        }
+        Ok(patch) => match runtime.patch_settings(patch).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string()),
+        },
         Err(_) => error(StatusCode::BAD_REQUEST, "Body invalid"),
     }
 }

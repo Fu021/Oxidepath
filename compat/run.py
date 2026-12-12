@@ -102,6 +102,7 @@ from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from hysteria_v1_hop_cases import exercise_hysteria_v1_hop
 from hysteria_v1_link_cases import exercise_hysteria_v1_links
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
+from inbound_patch_cases import exercise_inbound_patch
 from inbound_tcp_options_cases import exercise_inbound_tcp_options
 from local_node_cases import exercise_local_nodes
 from linux_daily_cases import exercise_linux_daily
@@ -953,6 +954,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_datagram_socket_options(binary, hysteria_v1, wireguard_fixture))
     results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
     results.update(exercise_signal_reload(binary, running_process))
+    results.update(exercise_inbound_patch(binary, running_process, socks_address))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
@@ -1412,6 +1414,8 @@ def main():
                           help="Run only the GOST Relay cases.")
     protocol.add_argument("--masque-l4-only", dest="subset", action="store_const", const="masque-l4",
                           help="Run only the MASQUE HTTP/3 L4 cases.")
+    protocol.add_argument("--inbound-patch-only", dest="subset", action="store_const", const="inbound-patch",
+                          help="Run only default listener PATCH, forced reload and SIGHUP cases.")
     protocol.add_argument("--wireguard-only", dest="subset", action="store_const", const="wireguard",
                           help="Run only WireGuard and AmneziaWG cases.")
     protocol.add_argument("--openvpn-only", dest="subset", action="store_const", const="openvpn",
@@ -1536,6 +1540,8 @@ def main():
                     return exercise_gost_plugin(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "gost-relay":
                     return exercise_gost_relay(binary, running_service, check_config, socks_address)
+                if args.subset == "inbound-patch":
+                    return exercise_inbound_patch(binary, running_process, socks_address)
                 if args.subset == "wireguard":
                     return wireguard_suite(binary, reference, wireguard_fixture)
                 if args.subset == "openvpn":

@@ -155,9 +155,18 @@ impl Binding {
             address,
             protocol,
             tcp: true,
-            udp: protocol.supports_udp(),
+            udp: protocol.supports_udp() || protocol == Protocol::Redir,
             name: None,
             revision: None,
+        }
+    }
+
+    pub(crate) fn udp_protocol(&self) -> Protocol {
+        // The default redir port pairs a REDIRECT TCP listener with TPROXY UDP.
+        if self.name.is_none() && self.protocol == Protocol::Redir {
+            Protocol::Tproxy
+        } else {
+            self.protocol
         }
     }
 
@@ -259,7 +268,7 @@ impl Listener {
     fn allows(&self, access: &Access, source: IpAddr) -> bool {
         matches!(self, Self::Named(listener) if listener.server.is_some())
             || self.users().is_some()
-            || access.lan.allows(source)
+            || access.defaults.read().unwrap().lan.allows(source)
     }
 
     fn credentials<'a>(&'a self, access: &'a Access, source: IpAddr) -> Option<&'a Credentials> {

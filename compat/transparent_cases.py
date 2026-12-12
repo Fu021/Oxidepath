@@ -345,6 +345,22 @@ def run_cases(binary):
                     TPROXY_CLIENT, fake, target, datagrams,
                 )
 
+                intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, redir, f"127.0.0.1:{redir}", replace=True)
+                results["transparent-redir-udp"] = udp(TPROXY_CLIENT, ORIGIN, target, datagrams)
+                for label, first, second in (
+                    ("swap", tproxy, redir), ("retry", tproxy, redir), ("disable", 0, 0), ("restore", redir, tproxy),
+                ):
+                    status = request(controller, "/configs", "PATCH", value={
+                        "redir-port": first, "tproxy-port": second,
+                    })["status"]
+                    settings = request(controller, "/configs")["body"]
+                    results[f"transparent-patch-{label}"] = {
+                        "status": status,
+                        "redir": settings["redir-port"],
+                        "tproxy": settings["tproxy-port"],
+                    }
+                results["transparent-restored-redir-tcp"] = tcp(REDIR_CLIENT, ORIGIN, target, origin)
+                results["transparent-restored-redir-udp"] = udp(TPROXY_CLIENT, ORIGIN, target, datagrams)
                 intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, named_redir, f"127.0.0.1:{named_tproxy}", replace=True)
                 results["transparent-named-redir"] = tcp(REDIR_CLIENT, ORIGIN, target, origin)
                 results["transparent-named-tproxy-special-proxy"] = tcp(TPROXY_CLIENT, ORIGIN, target)
@@ -390,6 +406,8 @@ def run_cases(binary):
                 results["transparent-ipv6-udp-multiple-targets"] = udp_multiple(
                     TPROXY_CLIENT6, fake, target, datagrams,
                 )
+                intercept("ip6", REDIR_CLIENT6, TPROXY_CLIENT6, redir, f"[::1]:{redir}", replace=True)
+                results["transparent-ipv6-redir-udp"] = udp(TPROXY_CLIENT6, ORIGIN6, target, datagrams)
                 intercept(
                     "ip6", REDIR_CLIENT6, TPROXY_CLIENT6, named_redir, f"[::1]:{named_tproxy}", replace=True,
                 )

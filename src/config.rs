@@ -17,8 +17,8 @@ use crate::{
     },
     egress,
     inbound::{
-        Binding, Protocol,
-        access::{Access, Lan},
+        Protocol,
+        access::{Access, DefaultListeners, Lan, ListenerPatch},
         named::{NamedListener, RawListener},
         tcp_options::TcpOptions,
         tunnel::{RawTunnel, Tunnel},
@@ -175,7 +175,6 @@ struct RawProfile {
 }
 
 pub struct Config {
-    pub listeners: Vec<(SocketAddr, Protocol)>,
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
@@ -222,6 +221,8 @@ pub struct Settings {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SettingsPatch {
+    #[serde(flatten)]
+    pub(crate) listeners: ListenerPatch,
     mode: Option<Mode>,
     find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
@@ -298,24 +299,25 @@ impl Config {
             skip_auth: raw.skip_auth_prefixes,
         };
         let address = lan.address()?;
-        let inbound = Access::new(lan, raw.authentication);
-        let listeners = [
-            (raw.port, Protocol::HttpConnect),
-            (raw.socks_port, Protocol::Socks5),
-            (raw.mixed_port, Protocol::Mixed),
-            (
-                u16::try_from(raw.redir_port).unwrap_or_default(),
-                Protocol::Redir,
-            ),
-            (
-                u16::try_from(raw.tproxy_port).unwrap_or_default(),
-                Protocol::Tproxy,
-            ),
-        ]
-        .into_iter()
-        .filter(|(port, _)| *port != 0)
-        .map(|(port, protocol)| (SocketAddr::new(address, port), protocol))
-        .collect();
+        let mut defaults = DefaultListeners {
+            lan,
+            ports: [
+                (Protocol::HttpConnect, raw.port),
+                (Protocol::Socks5, raw.socks_port),
+                (
+                    Protocol::Redir,
+                    u16::try_from(raw.redir_port).unwrap_or_default(),
+                ),
+                (
+                    Protocol::Tproxy,
+                    u16::try_from(raw.tproxy_port).unwrap_or_default(),
+                ),
+                (Protocol::Mixed, raw.mixed_port),
+            ],
+            active: Vec::new(),
+        };
+        defaults.active = defaults.bindings(address);
+        let inbound = Access::new(defaults, raw.authentication);
         let etag_support = raw.etag_support.unwrap_or(true);
         let geodata = geodata.configure(raw.geodata_mode, raw.geox_url);
         let rule_providers = raw
@@ -376,7 +378,6 @@ impl Config {
         #[cfg(target_os = "linux")]
         let tun = raw.tun.parse(&raw.dns, ipv6)?;
         Ok(Self {
-            listeners,
             named_listeners,
             tunnels,
             #[cfg(target_os = "linux")]
@@ -444,21 +445,14 @@ impl Config {
         })
     }
 
-    pub fn inbound_bindings(&self) -> impl Iterator<Item = Binding> + '_ {
-        self.listeners
-            .iter()
-            .map(|&(address, protocol)| Binding::default_listener(address, protocol))
-            .chain(
-                self.named_listeners
-                    .values()
-                    .flat_map(|listener| listener.bindings()),
-            )
-    }
-
     pub fn listens_on(&self, address: SocketAddr, udp: bool) -> bool {
-        self.listeners
+        self.inbound
+            .defaults
+            .read()
+            .unwrap()
+            .active
             .iter()
-            .any(|(local, protocol)| *local == address && (!udp || protocol.supports_udp()))
+            .any(|key| key.address == address && (!udp || key.udp))
             || self
                 .named_listeners
                 .values()

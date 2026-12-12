@@ -230,7 +230,7 @@ rules:
 
 ## Linux 透明代理
 
-开发版可接收防火墙重定向的流量。`redir-port` 接收 REDIRECT 转发的 TCP，`tproxy-port` 接收 TPROXY 转发的 TCP 和 UDP：
+开发版可接收防火墙重定向的流量。`redir-port` 接收 REDIRECT 转发的 TCP，也会尝试在同一端口接收 TPROXY 转发的 UDP。后者在连接列表中显示为 `DEFAULT-TPROXY`。`tproxy-port` 接收 TPROXY 转发的 TCP 和 UDP。
 
 ```yaml
 redir-port: 7892
@@ -1807,6 +1807,10 @@ secret: replace-with-a-secret
 ```
 
 控制器按配置监听，TCP 和 HTTPS 接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`GET /configs` 提供 `lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。`PATCH /configs` 可修改 `mode`、`log-level`、`ipv6` 和 `find-process-mode`，`PATCH /rules/disable` 按索引启停规则。
+
+通过 `PATCH /configs` 可以即时修改 `port`、`socks-port`、`redir-port`、`tproxy-port`、`mixed-port`、`allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。端口设为 `0` 关闭相应监听器，省略或传入 `null` 保留原值。空的允许列表会拒绝所有来源，空的免认证列表会恢复认证要求。普通 `PUT /configs` 保持当前默认监听设置，`PUT /configs?force=true` 和 `SIGHUP` 按完整配置重新应用。
+
+默认监听器按 HTTP、SOCKS、REDIR、TPROXY、混合端口的顺序逐个更新。绑定失败时其余改动仍会生效，控制器可能返回 HTTP 204。交换两个端口时，可先将两者设为 `0`，再设置目标端口，避免先更新的监听器占用尚未释放的端口。若混合端口的 UDP 绑定失败，TCP 也会关闭，但 `GET /configs` 仍会报告该端口。解除占用后可再次发送 PATCH 并检查实际转发。
 
 浏览器控制面板可通过 `external-controller-cors` 配置跨域请求。`allow-origins` 接受来源列表，也可写 `https://*.example.com` 一类的通配来源。省略该字段或设为空列表时允许任意来源。`allow-private-network` 默认为 `true`，允许控制器响应浏览器的私有网络预检。控制器启动时读取这些选项，业务请求仍使用 Bearer 认证。
 
