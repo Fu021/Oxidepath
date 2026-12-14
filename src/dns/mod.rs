@@ -78,6 +78,7 @@ pub struct RawDnsConfig {
     listen: String,
     listen_routing_mark: i64,
     ipv6: bool,
+    ipv6_timeout: u64,
     use_hosts: bool,
     use_system_hosts: bool,
     respect_rules: bool,
@@ -92,7 +93,9 @@ pub struct RawDnsConfig {
     fallback: Vec<String>,
     fallback_filter: RawFallbackFilter,
     fallback_lazy_query: bool,
-    cache_max_size: NonZeroUsize,
+    #[serde(rename = "cache-algorithm")]
+    _cache_algorithm: String,
+    cache_max_size: i64,
     fake_ip_range: String,
     fake_ip_range6: String,
     fake_ip_filter: Vec<String>,
@@ -108,6 +111,7 @@ impl Default for RawDnsConfig {
             listen: String::new(),
             listen_routing_mark: 0,
             ipv6: false,
+            ipv6_timeout: 100,
             use_hosts: true,
             use_system_hosts: true,
             respect_rules: false,
@@ -128,7 +132,8 @@ impl Default for RawDnsConfig {
             fallback: Vec::new(),
             fallback_filter: RawFallbackFilter::default(),
             fallback_lazy_query: false,
-            cache_max_size: NonZeroUsize::new(4096).unwrap(),
+            _cache_algorithm: String::new(),
+            cache_max_size: 4096,
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
             fake_ip_filter: [
@@ -149,6 +154,7 @@ pub struct DnsConfig {
     pub(crate) listen: Option<ListenAddress>,
     pub(crate) listen_routing_mark: u32,
     ipv6: bool,
+    ipv6_timeout: Duration,
     use_hosts: bool,
     upstreams: Upstreams,
     cache_max_size: NonZeroUsize,
@@ -216,6 +222,21 @@ struct FakeIpConfig {
 }
 
 impl RawDnsConfig {
+    pub(super) fn resolved_cache_max_size(&self) -> NonZeroUsize {
+        usize::try_from(self.cache_max_size)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .unwrap_or_else(|| NonZeroUsize::new(4096).unwrap())
+    }
+
+    pub(super) fn resolved_ipv6_timeout(&self) -> Duration {
+        Duration::from_millis(if self.ipv6_timeout == 0 {
+            100
+        } else {
+            self.ipv6_timeout
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn tun_address(&self) -> Result<std::net::Ipv4Addr, String> {
         match self.fake_ip_range.parse::<IpNet>() {
@@ -251,6 +272,8 @@ impl RawDnsConfig {
             ipv6,
             hosts,
         )?;
+        let cache_max_size = self.resolved_cache_max_size();
+        let ipv6_timeout = self.resolved_ipv6_timeout();
         let fake_ip = if matches!(self.enhanced_mode, EnhancedMode::FakeIp) {
             let ipv4 = parse_fake_range(&self.fake_ip_range, true)?;
             let ipv6 = parse_fake_range(&self.fake_ip_range6, false)?;
@@ -272,9 +295,10 @@ impl RawDnsConfig {
             listen,
             listen_routing_mark: self.listen_routing_mark as u32,
             ipv6: self.ipv6 && ipv6,
+            ipv6_timeout,
             use_hosts: self.use_hosts,
             upstreams,
-            cache_max_size: self.cache_max_size,
+            cache_max_size,
             map_hosts: !matches!(self.enhanced_mode, EnhancedMode::Normal),
             fake_ip,
         }))
@@ -856,6 +880,33 @@ impl Resolver {
     }
 
     pub async fn lookup(&self, host: &str, ipv6: bool, lookup: Lookup) -> Vec<IpAddr> {
+        let ipv6_timeout = self
+            .config
+            .dns
+            .as_ref()
+            .map_or(Duration::from_millis(100), |dns| dns.ipv6_timeout);
+        if let Some(resolver) = self.weak.upgrade() {
+            let chain = matches!(lookup, Lookup::Proxy)
+                .then(|| PROXY_LOOKUPS.try_with(Clone::clone).ok())
+                .flatten();
+            return lookup_addresses_with(host, ipv6, ipv6_timeout, move |request| {
+                let resolver = Arc::clone(&resolver);
+                let chain = chain.clone();
+                async move {
+                    if let Some(chain) = chain {
+                        PROXY_LOOKUPS
+                            .scope(
+                                chain,
+                                async move { resolver.forward(&request, lookup).await },
+                            )
+                            .await
+                    } else {
+                        resolver.forward(&request, lookup).await
+                    }
+                }
+            })
+            .await;
+        }
         lookup_addresses(host, ipv6, |request| async move {
             self.forward(&request, lookup).await
         })
@@ -1125,6 +1176,54 @@ fn lookup_query(mut name: Name, kind: RecordType) -> Message {
     request.metadata.recursion_desired = true;
     request.add_query(Query::query(name, kind));
     request
+}
+
+pub(crate) async fn lookup_addresses_with<Fut>(
+    host: &str,
+    ipv6: bool,
+    ipv6_timeout: Duration,
+    exchange: impl Fn(Message) -> Fut,
+) -> Vec<IpAddr>
+where
+    Fut: Future<Output = Option<Message>> + Send + 'static,
+{
+    let Ok(name) = Name::from_ascii(host) else {
+        return Vec::new();
+    };
+    let query = |kind| {
+        let response = exchange(lookup_query(name.clone(), kind));
+        async move {
+            response
+                .await
+                .filter(|response| response.metadata.response_code == ResponseCode::NoError)
+                .into_iter()
+                .flat_map(|response| response.answers)
+                .filter_map(|record| record_ip(&record))
+                .collect::<Vec<_>>()
+        }
+    };
+    if !ipv6 {
+        return query(RecordType::A).await;
+    }
+    let ipv4 = query(RecordType::A);
+    // Keep the AAAA lookup running even if ipv6-timeout elapses so its answer
+    // still populates the cache for subsequent connections, matching mihomo.
+    let mut ipv6 = tokio::spawn(query(RecordType::AAAA));
+    tokio::pin!(ipv4);
+    let mut addresses = tokio::select! {
+        other = &mut ipv6 => {
+            let mut addresses = ipv4.await;
+            if let Ok(other) = other {
+                addresses.extend(other);
+            }
+            return addresses;
+        }
+        addresses = &mut ipv4 => addresses,
+    };
+    if let Ok(Ok(other)) = timeout(ipv6_timeout, ipv6).await {
+        addresses.extend(other);
+    }
+    addresses
 }
 
 pub(crate) async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
@@ -1517,6 +1616,76 @@ mod tests {
         assert_eq!(
             pool.address("reset.test", false),
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_timeout_bounds_wait_without_cancelling_background_aaaa() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&completed);
+        let fast =
+            lookup_addresses_with("slow6.test", true, Duration::from_millis(30), move |req| {
+                let done = Arc::clone(&done);
+                async move {
+                    let kind = req.queries[0].query_type;
+                    let mut reply = Message::response(req.metadata.id, req.metadata.op_code);
+                    reply.add_query(req.queries[0].clone());
+                    if kind == RecordType::AAAA {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        done.store(true, Ordering::Release);
+                        reply.add_answer(Record::from_rdata(
+                            req.queries[0].name.clone(),
+                            60,
+                            RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+                        ));
+                    } else {
+                        reply.add_answer(Record::from_rdata(
+                            req.queries[0].name.clone(),
+                            60,
+                            RData::A(Ipv4Addr::LOCALHOST.into()),
+                        ));
+                    }
+                    Some(reply)
+                }
+            })
+            .await;
+        assert_eq!(fast, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(completed.load(Ordering::Acquire));
+
+        let waited = lookup_addresses_with(
+            "slow6.test",
+            true,
+            Duration::from_millis(200),
+            move |req| async move {
+                let kind = req.queries[0].query_type;
+                let mut reply = Message::response(req.metadata.id, req.metadata.op_code);
+                reply.add_query(req.queries[0].clone());
+                if kind == RecordType::AAAA {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    reply.add_answer(Record::from_rdata(
+                        req.queries[0].name.clone(),
+                        60,
+                        RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+                    ));
+                } else {
+                    reply.add_answer(Record::from_rdata(
+                        req.queries[0].name.clone(),
+                        60,
+                        RData::A(Ipv4Addr::LOCALHOST.into()),
+                    ));
+                }
+                Some(reply)
+            },
+        )
+        .await;
+        assert_eq!(
+            waited,
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
         );
     }
 }

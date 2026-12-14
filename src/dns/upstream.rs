@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{
     DNS_TIMEOUT, MAX_DNS_PACKET, PROXY_LOOKUPS, QueryCache, RESPONSE_EDNS_SIZE, RawDnsConfig,
-    Resolver, hosts::Hosts, lookup_addresses, read_frame, write_frame,
+    Resolver, hosts::Hosts, lookup_addresses_with, read_frame, write_frame,
 };
 use crate::{egress, rules::RuleSources, tunnel::Target};
 
@@ -175,7 +175,8 @@ struct Bootstrap {
     hosts: Arc<Hosts>,
     listen: Option<SocketAddr>,
     ipv6: bool,
-    cache: OnceLock<QueryCache>,
+    ipv6_timeout: std::time::Duration,
+    cache: OnceLock<Arc<QueryCache>>,
     cache_size: NonZeroUsize,
 }
 
@@ -286,8 +287,9 @@ impl Upstreams {
                 hosts,
                 listen,
                 ipv6,
+                ipv6_timeout: config.resolved_ipv6_timeout(),
                 cache: OnceLock::new(),
-                cache_size: config.cache_max_size,
+                cache_size: config.resolved_cache_max_size(),
             }),
         })
     }
@@ -481,19 +483,31 @@ impl Bootstrap {
                 .filter(|address| Some(*address) != self.listen)
                 .collect();
         }
-        let cache = self.cache.get_or_init(|| QueryCache::new(self.cache_size));
-        lookup_addresses(host, self.ipv6, |request| async move {
-            cache
-                .query(&request, |request| {
-                    let servers = Arc::clone(&self.servers);
-                    async move {
-                        first_response(&servers, &request, |server, packet, request| async move {
-                            server.exchange(&packet, &request).await
-                        })
-                        .await
-                    }
-                })
-                .await
+        let cache = Arc::clone(
+            self.cache
+                .get_or_init(|| Arc::new(QueryCache::new(self.cache_size))),
+        );
+        let servers = Arc::clone(&self.servers);
+        lookup_addresses_with(host, self.ipv6, self.ipv6_timeout, move |request| {
+            let cache = Arc::clone(&cache);
+            let servers = Arc::clone(&servers);
+            async move {
+                cache
+                    .query(&request, |request| {
+                        let servers = Arc::clone(&servers);
+                        async move {
+                            first_response(
+                                &servers,
+                                &request,
+                                |server, packet, request| async move {
+                                    server.exchange(&packet, &request).await
+                                },
+                            )
+                            .await
+                        }
+                    })
+                    .await
+            }
         })
         .await
         .into_iter()

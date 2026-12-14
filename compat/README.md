@@ -445,7 +445,7 @@ VMess 和 VLESS 的 HTTP 传输用例检查默认请求、自定义方法与请�
 
 原生 HTTP/2 用例使用回环中继验证明文和 TLS 的 TCP 转发，以及 VMess 的 UDP 转发。多流 HTTP/2 差分实测证实，固定版在 VLESS `network: h2` 进行 UDP 转发时，其 `transport/vmess/h2.go` 的 `establishConn()` 未加锁，读写并发在同一连接上分别开启两条流导致回包超时；Oxidepath 预先建好单条流，明文与 TLS 下的 VLESS 普通、XUDP 与 packetaddr UDP 转发均正常回显。
 
-DNS 代理复用与 `dns.prefer-h3` 用例覆盖经 SOCKS5 代理的 DoT 连接复用、`#disable-reuse=true`、断连重拨与 `select` 代理组切换，以及经代理的 HTTP/1.1 与 HTTP/2 DoH 连接复用及断连恢复。`dns.prefer-h3` 覆盖配置校验、仅 HTTP/3 上游自动选用 HTTP/3、配合 `#skip-cert-verify=true` 回退 HTTP/2 或 HTTP/1.1（含经代理回退）、明文 `http://` 保持 HTTP/1.1，以及关闭 `prefer-h3` 时不走 HTTP/3。固定版在未设置 `#skip-cert-verify=true` 时其 `probeTLS` 未向 `tls.Config` 填入 `ServerName`，导致仅支持 HTTP/2 的上游被误判为 TLS 失败并切至 HTTP/3 超时；Oxidepath 在探测阶段正确设置 `ServerName` 校验，有效证书下可直接回退 HTTP/2。
+DNS 代理复用与 `dns.prefer-h3` 用例覆盖经 SOCKS5 代理的 DoT 连接复用、`#disable-reuse=true`、断连重拨与 `select` 代理组切换，以及经代理的 HTTP/1.1 与 HTTP/2 DoH 连接复用及断连恢复。`dns.prefer-h3` 覆盖配置校验、仅 HTTP/3 上游自动选用 HTTP/3、配合 `#skip-cert-verify=true` 回退 HTTP/2 或 HTTP/1.1（含经代理回退）、明文 `http://` 保持 HTTP/1.1，以及关闭 `prefer-h3` 时不走 HTTP/3。固定版在未设置 `#skip-cert-verify=true` 时其 `probeTLS` 未向 `tls.Config` 填入 `ServerName`，导致仅支持 HTTP/2 的上游被误判为 TLS 失败并切至 HTTP/3 超时；Oxidepath 在探测阶段正确设置 `ServerName` 校验，有效证书下可直接回退 HTTP/2。另覆盖 `dns.ipv6-timeout` 在双栈解析下的等待时长（0 回退 100 毫秒）与超时后保留后台 AAAA 查询落入缓存，以及 `dns.cache-max-size` 非正数回退默认值、`dns.cache-algorithm`、`geodata-loader` 和 `geosite-matcher` 配置校验。
 
 ## Linux 日用验证
 

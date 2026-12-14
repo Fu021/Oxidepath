@@ -87,6 +87,10 @@ struct RawConfig {
     profile: RawProfile,
     rule_providers: HashMap<String, RawProvider>,
     geodata_mode: Option<bool>,
+    #[serde(rename = "geodata-loader")]
+    _geodata_loader: String,
+    #[serde(rename = "geosite-matcher")]
+    _geosite_matcher: String,
     geox_url: Urls,
     geo_auto_update: bool,
     geo_update_interval: Option<i64>,

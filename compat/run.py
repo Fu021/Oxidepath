@@ -53,6 +53,7 @@ from dns_listen_cases import exercise_dns_listen
 from dns_policy_cases import exercise_dns_policy
 from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_reuse_h3_cases import exercise_dns_reuse_h3
+from dns_ipv6_timeout_cases import exercise_dns_ipv6_timeout
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import (
@@ -1041,6 +1042,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_dns_reuse_h3(
         binary, doh_h2_fixture, xhttp_h3_fixture, running_service, check_config
     ))
+    results.update(exercise_dns_ipv6_timeout(binary, running_service, check_config))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
     results.update(exercise_fake_ip_rules(binary, running_service, check_config))
