@@ -242,6 +242,7 @@ from websocket_header_cases import exercise_websocket_headers
 from xhttp_dialer_cases import exercise_xhttp_dialer
 from wireguard_cases import exercise_wireguard
 from wireguard_confirmation_cases import exercise_wireguard_confirmation
+from wireguard_staging_cases import exercise_wireguard_staging
 from wireguard_dns_cases import exercise_wireguard_dns
 from wireguard_encrypted_dns_cases import exercise_wireguard_encrypted_dns
 from wireguard_options_cases import exercise_wireguard_options
@@ -919,6 +920,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_amnezia_keepalive(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_confirmation(binary, wireguard_fixture, running_service, socks_address))
+    results.update(exercise_wireguard_staging(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))

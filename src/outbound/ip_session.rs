@@ -56,7 +56,8 @@ impl Session {
         let mut sources = Vec::with_capacity(networks.len());
         let udp_ports = UdpPorts::new(first_udp_port);
         for local in networks {
-            let (net, to_stack, from_stack) = ip_device::stack(*local, mtu).await?;
+            let (net, to_stack, from_stack) =
+                ip_device::stack(*local, mtu, Default::default()).await?;
             stacks.push(Stack {
                 net,
                 address: local.addr(),

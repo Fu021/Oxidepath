@@ -40,6 +40,7 @@ use super::{
 };
 
 const QUEUE_SIZE: usize = 128;
+const STAGED_PACKETS: usize = 128;
 const MAX_PACKET: usize = u16::MAX as usize;
 const DEFAULT_MTU: usize = 1408;
 
@@ -471,7 +472,15 @@ impl WireGuard {
         let mut outgoing = Families::default();
         let udp_ports = UdpPorts::new(self.first_udp_port);
         for local in &self.local_addresses {
-            let (net, input, output) = ip_device::stack(*local, mtu).await?;
+            // An entire handshake backlog can be echoed before the
+            // application next polls its UDP socket. Bound memory even
+            // when a peer advertises an unusually large MTU.
+            let buffers = tokio_smoltcp::BufferSize {
+                udp_rx_meta_size: STAGED_PACKETS,
+                udp_rx_size: STAGED_PACKETS * mtu.min(DEFAULT_MTU),
+                ..Default::default()
+            };
+            let (net, input, output) = ip_device::stack(*local, mtu, buffers).await?;
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
                 udp_ports: udp_ports.clone(),
@@ -746,6 +755,15 @@ struct OutboundPacket {
     prefix: usize,
 }
 
+// The per-peer handshake queue retains the newest packets. Keep the
+// sampled prefix with each payload until there is a session to seal it.
+fn stage(queue: &mut VecDeque<OutboundPacket>, packet: OutboundPacket) {
+    if queue.len() == STAGED_PACKETS {
+        queue.pop_front();
+    }
+    queue.push_back(packet);
+}
+
 struct PeerQueue {
     sender: mpsc::Sender<OutboundPacket>,
     ready: Arc<AtomicBool>,
@@ -822,7 +840,6 @@ impl PeerSession {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
         let mut staged = VecDeque::new();
-        let v3 = self.amnezia.as_ref().is_some_and(|codec| codec.is_v3());
         let milliseconds = if self.timers.is_some() { 50 } else { 250 };
         let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -856,19 +873,12 @@ impl PeerSession {
                             }
                             if timers.session_expired() {
                                 timers.request_refresh();
-                                if staged.len() < QUEUE_SIZE {
-                                    staged.push_back(packet);
-                                }
+                                stage(&mut staged, packet);
                                 continue;
                             }
                         }
-                        // BoringTun's internal queue only retains the payload.
-                        // Keep v3 packets with their read-time prefix until a
-                        // session exists, including across handshake retries.
-                        if v3 && self.tunnel.time_since_last_handshake().is_none() {
-                            if staged.len() < QUEUE_SIZE {
-                                staged.push_back(packet);
-                            }
+                        if self.tunnel.time_since_last_handshake().is_none() {
+                            stage(&mut staged, packet);
                             self.tunnel.format_handshake_initiation(&mut send_buffer, false)
                         } else {
                             self.send_data(packet, &mut send_buffer).await?;
@@ -1136,6 +1146,25 @@ mod tests {
                 peer.decapsulate(None, data, &mut rx),
                 TunnResult::WriteToTunnelV4(p, _) if p == payload
             ));
+        }
+    }
+
+    #[test]
+    fn handshake_queue_evicts_the_oldest_payload_and_its_prefix() {
+        let mut staged = VecDeque::new();
+        for id in 0..160u8 {
+            stage(
+                &mut staged,
+                OutboundPacket {
+                    payload: vec![id],
+                    prefix: usize::from(id % 16),
+                },
+            );
+        }
+        assert_eq!(staged.len(), 128);
+        for (id, packet) in (32..160u8).zip(staged) {
+            assert_eq!(packet.payload, [id]);
+            assert_eq!(packet.prefix, usize::from(id % 16));
         }
     }
 

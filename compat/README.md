@@ -44,7 +44,7 @@
 | Mieru 出站 | `type: mieru` 的 TCP 与 UDP 传输，`port` 或 `port-range`，`multiplexing` 各级别下的底层连接复用，`handshake-mode` 的 `HANDSHAKE_STANDARD` 与 `HANDSHAKE_NO_WAIT`，`traffic-pattern` 的随机 nonce、固定 nonce、低熵编码、填充与 UDP nonce 选项；TCP 域名与 IPv4/IPv6，UDP 关联的同一会话、空数据报与关闭复用时的隔离；密码或用户名错误时拒绝；线缆观测核对可打印 nonce 前缀、固定 nonce 与用户提示；配置校验与控制器字段；TCP 经 HTTP 或 SOCKS5、UDP 经一至两层 SOCKS5 拨号，逐跳核对目标端口，删除 UDP 内层连接后重新拨号 | 其他 UDP 前置协议、未显式给出种子时的隐式模式与 mihomo 逐字节一致、长连接的空闲回收时序 |
 | Hysteria v1 出站 | `type: hysteria`，QUIC 二进制协商，普通 UDP、XPlus 和 WeChat UDP 封装，`auth-str` 和 Base64 `auth`、TLS 名称验证、TCP IPv4/IPv6/域名、并行流和 Fast Open、UDP IPv6、会话隔离、分片上行和空载荷、普通 UDP 与 XPlus 的本地及服务端端口跳跃 | FakeTCP、下载分片差分、测速节奏、ECH、经代理的端口跳跃和更多拨号组合 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、流和连接的初始接收窗口及自动增长上限、低窗口下的双流丢包恢复、`cwnd` 初始拥塞窗口、三档 `bbr-profile` 的配置与转发、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、Realm 出站的 HTTP/HTTPS 信令及 IPv4/IPv6 STUN、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 各 BBR 档位的带宽采样、ACK 聚合与丢包恢复细节、极小 `cwnd` 下的初始发包细节、Realm 经 UDP 拨号代理及实网 NAT 差分、持续丢包和多流争用时的窗口调整、更多重连边界 |
-| WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、双栈 UDP 源端口复用和客户端隔离、预共享密钥、握手确认包与传输计数器、单对端与多对端的保留字节（Base64 或数组）、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、内容填充、随机尾部、I 模板、定时保活包填充、双栈多对端读取时的 `s4` 采样、握手重试和重协商计时、UDP 开关及配置校验 | 普通 WireGuard 和 AmneziaWG v3 未预热时的首包时序、`workers` 并发度、AmneziaWG v3 的密钥过期与重试耗尽边界、头保护模式冷启动时的 `s4` 前缀和 Cookie 边界、隧道内 DNS 缓存与重连边界、多对端与经代理拨号的对端刷新边界、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
+| WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、双栈 UDP 源端口复用和客户端隔离、预共享密钥、握手确认包与传输计数器、握手队列溢出和集中 UDP 回显、单对端与多对端的保留字节（Base64 或数组）、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、内容填充、随机尾部、I 模板、定时保活包填充、双栈多对端读取时的 `s4` 采样、握手重试和重协商计时、UDP 开关及配置校验 | 普通 WireGuard 和 AmneziaWG v3 未预热时的首包时序、`workers` 并发度、AmneziaWG v3 的密钥过期与重试耗尽边界、头保护模式冷启动时的 `s4` 前缀和 Cookie 边界、隧道内 DNS 缓存与重连边界、多对端与经代理拨号的对端刷新边界、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
 | TUIC 出站 | TUIC v4（`token` 认证、`request-timeout`）与 v5（UUID 和密码认证），QUIC/TLS、`ip` 覆盖拨号地址、证书名称校验、流与连接接收窗口、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | 0-RTT、QUIC 连接池及更多拥塞控制、证书和重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，普通 TLS 浏览器指纹及其与 ECH 的组合，ECH 内联配置和 DNS HTTPS 记录，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，非复用连接关闭、v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），JLS（v4）、控制器列表 | v6 `reuse` 与连接池异常和过期边界 |
@@ -353,6 +353,10 @@ AmneziaWG v3 的 10 组保活用例在首次 UDP 回显后开始采样。分别�
 
 `--wireguard-only` 包含 16 组握手确认用例。按握手应答中的发送端索引区分会话，再逐包核对计数器、扣除前置填充后的长度和 UDP 回显。普通 WireGuard、旧版 AmneziaWG、v3 和 v3 固定内容填充各测 IPv4、IPv6 待发数据以及多对端下无业务流量的主动保活。v3 另测提前重协商和旧密钥过期两种顺序。提前重协商时，新会话先用计数器 0 发送空确认。旧密钥已过期时，等待新密钥的业务包使用计数器 0。冷启动未产生外层报文时可再触发握手，已出现外层报文但未收到回显则报告失败。
 
+`--wireguard-only` 另含 15 组握手排队用例，覆盖普通 WireGuard、AmneziaWG 旧版和 v3。先用 IPv4 对端完成 TCP 回显，再由中继暂存独立 IPv6 对端的握手应答。向同一目标发送 127、128、129、160 个长度从 20 字节逐包递增的 UDP 载荷，另测 128 个从 512 字节递增的载荷。放行应答后，中继先收齐整批外层包，再逐包与回环对端交换，集中向客户端送回原始应答。全程不重发，依次核对外层传输计数器、对端解封装后的序号及逐字节回显。仅当序号严格连续时才把结果记为首尾值。固定版每组最多保留最近 128 个包。发送 160 个时，计数器是 0 至 127，载荷序号是 32 至 159。该测试未覆盖极端 MTU、长期过载或所有重协商路径。
+
+最初中继直接双向转发，固定版两轮均收到完整回显，Rust 在较大载荷下偶有中继已转发、回环对端未记录的包。改为分段转发后，固定版双轮的 15 项输出保持不变。Rust 只增大 UDP 缓冲区并修正排队顺序后，分段转发两轮每组仍恰好少一个回显。`tokio-smoltcp 0.5.2` 在检查收包批次已满时还会额外取走一个包，接口现按批次上限暂停读取。单测在同一线程预先排入 128 个有序报文，检查应用层逐个收到。修复后，直通和分段转发各两轮均与固定版匹配。独立测试的普通 WireGuard 一次集中回传 128 个从 1024 字节递增至 1151 字节的载荷，两轮均全部收到。
+
 单独诊断 v3 的 `s4` 冷启动时，固定版与回环对端都设为 9 或 16 字节前缀并额外填充 17 字节。15 次首次 IPv4 UDP 探测均超时，其中 7 次请求缺少前缀，另 8 次对端已写回数据但应答缺少前缀。相同内容填充下关闭 `s4` 的 5 次探测都成功。现有记录不能确定两端的内部调度顺序。握手计数器用例分别用旧版验证前缀、用 v3 验证内容填充，v3 定时保活另测预热后的前缀。
 
 运行 `python3 compat/amnezia_startup.py --candidate target/debug/oxidepath` 可单独复验 v3 首个数据包的前缀。脚本使用 `wireguard_fixture`，先用独立 UDP 套接字检查直连回环，再向隧道发送五个不同的 20 字节载荷，每次等待 400 毫秒。每端运行两轮，每组每轮默认启动八次，可用 `--samples` 调整。输出为 JSONL，`steps` 中的 `start` 和 `end` 是 `raw` 数组的起止下标，右端不含。首次探测没有外层包也会单独计数。
@@ -384,6 +388,8 @@ Rust 的 v3 读任务在等待任一地址族的报文前采样。即使对端�
 本机一次带上述参数的双轮复验中，固定版立即发包、只等待、TCP 预热三组首包分别超时 8/12、12/12、0/12 次，候选端三组均未超时。两端后续 IPv4 和 IPv6 均成功。固定版 20 次超时都先记录 UDP 选路，后记录接口就绪，期间未看到握手发起或外层数据报。另有 4 次相同的日志顺序仍成功回显。未检查 UDP 就绪的另一次实验中，4 次首包超时时尚无选路日志，其中 3 次第二包也超时，不能把这些样本都归因于对端未就绪。
 
 本次调整设备读取与对端启动顺序后，按相同参数复测，固定版三组首包分别超时 7/12、10/12、0/12 次，Rust 分别为 0/12、2/12、0/12 次。两端后续探测均成功。
+
+普通 WireGuard 在四核主机上另测 `workers`。固定版调试日志显示，省略或填 0 时，加密、解密和握手各启动 4 个任务。分别填 1、4、8 时，三组各启动相应数量。每种配置双轮共 12 次，首探均出现过超时，后续两次探测均成功。Rust 仍只校验此字段，未按该数值划分工作任务。
 
 单独验证固定版的 wireguard-go 依赖时，以内存接口输入报文，在处理接口启动事件前、对端启动过程中和启动完成后分别读入。前两种情况下首包没有进入发送队列，启动后未补发，第二包才触发握手。最后一种情况下首包就触发握手。三组各重复两轮，每轮十次。普通 WireGuard 和 AmneziaWG v3 按最长前缀选中对端后检查其就绪状态，单测验证启动前的报文不会改走其他对端或在就绪后补发。未直接观测官方进程内部丢包位置，实际调度和超时比例仍有差异。旧版 AmneziaWG 保留原来的启动队列。
 

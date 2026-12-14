@@ -334,10 +334,6 @@ impl Codec {
         Some(packet)
     }
 
-    pub(super) fn is_v3(&self) -> bool {
-        self.profile.is_v3()
-    }
-
     pub(super) fn transport_prefix(&self) -> usize {
         self.profile.transport_prefix()
     }
