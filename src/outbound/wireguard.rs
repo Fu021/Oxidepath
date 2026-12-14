@@ -1,4 +1,5 @@
 mod amnezia;
+mod workers;
 
 use std::{
     collections::VecDeque,
@@ -105,9 +106,8 @@ pub(super) struct WireGuardOptions {
     ipv6: String,
     #[serde(deserialize_with = "text")]
     private_key: String,
-    // Validate the setting even though Tokio schedules work per peer.
-    #[serde(default, rename = "workers", deserialize_with = "integer")]
-    _workers: i64,
+    #[serde(default, deserialize_with = "integer")]
+    workers: i64,
     #[serde(default, deserialize_with = "flag")]
     udp: bool,
     #[serde(default, deserialize_with = "integer")]
@@ -174,6 +174,7 @@ pub(crate) struct WireGuard {
     default_reserved: [u8; 3],
     amnezia: Option<amnezia::Options>,
     mtu: i64,
+    workers: i64,
     first_udp_port: u16,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
@@ -254,6 +255,7 @@ impl WireGuard {
             default_reserved: default_reserved.unwrap_or_default(),
             amnezia: options.amnezia_wg_option,
             mtu: options.mtu,
+            workers: options.workers,
             first_udp_port: options.ip_stack.first_udp_port(),
             persistent_keepalive: options.persistent_keepalive,
             refresh_server_ip_interval: options.refresh_server_ip_interval,
@@ -348,6 +350,31 @@ impl WireGuard {
         Ok(session)
     }
 
+    async fn open_transport(
+        &self,
+        endpoint: SocketAddr,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<DatagramTransport> {
+        let transport = DatagramTransport::open_with(
+            endpoint,
+            &self.dialer_proxy,
+            config,
+            resolver,
+            self.dialing.socket_options(),
+        )
+        .await?;
+        // A handshake can release a whole backlog before the peer task
+        // resumes. Match the WireGuard socket request, subject to OS limits.
+        if let DatagramTransport::Direct(socket) = &transport {
+            const BUFFER_SIZE: usize = 7 << 20;
+            let socket = socket2::SockRef::from(socket);
+            let _ = socket.set_recv_buffer_size(BUFFER_SIZE);
+            let _ = socket.set_send_buffer_size(BUFFER_SIZE);
+        }
+        Ok(transport)
+    }
+
     async fn refresh(
         &self,
         session: &Session,
@@ -358,14 +385,7 @@ impl WireGuard {
         for (peer, current) in self.peers.iter().zip(&session.peers) {
             let endpoint = peer.resolve(config, resolver).await?;
             if *current.endpoint.borrow() != endpoint {
-                let transport = DatagramTransport::open_with(
-                    endpoint,
-                    &self.dialer_proxy,
-                    config,
-                    resolver,
-                    self.dialing.socket_options(),
-                )
-                .await?;
+                let transport = self.open_transport(endpoint, config, resolver).await?;
                 updates.push((
                     current,
                     PeerUpdate {
@@ -419,6 +439,7 @@ impl WireGuard {
         {
             return Err(invalid("invalid WireGuard IPv6 MTU"));
         }
+        let count = workers::count(self.workers)?;
         let keepalive = u16::try_from(self.persistent_keepalive).map_err(invalid)?;
         let amnezia = self
             .amnezia
@@ -441,14 +462,7 @@ impl WireGuard {
                 routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
             }
             let endpoint = peer.resolve(config, resolver).await?;
-            let transport = DatagramTransport::open_with(
-                endpoint,
-                &self.dialer_proxy,
-                config,
-                resolver,
-                self.dialing.socket_options(),
-            )
-            .await?;
+            let transport = self.open_transport(endpoint, config, resolver).await?;
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             let ready = Arc::new(AtomicBool::new(legacy));
             senders.push(PeerQueue {
@@ -490,6 +504,8 @@ impl WireGuard {
             *outgoing.for_ip_mut(local.addr()) = Some(output);
         }
         let mut tasks = Vec::with_capacity(self.peers.len() + 1);
+        let workers =
+            workers::Workers::start(count, config.log_level() == LogLevel::Debug, &mut tasks);
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
         // The v3 device starts its TUN reader before applying the private
         // key and s4. Both address families share this one read loop.
@@ -554,7 +570,7 @@ impl WireGuard {
                 peers.push(PeerHandle { updates, endpoint });
                 let peer = PeerSession {
                     transport,
-                    tunnel,
+                    crypto: workers::Crypto::new(tunnel, workers.clone()),
                     configured_reserved: reserved,
                     active_reserved: reserved,
                     learned_ipv4_reserved,
@@ -810,7 +826,7 @@ async fn next_packet(packets: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Ve
 
 struct PeerSession {
     transport: DatagramTransport,
-    tunnel: Tunn,
+    crypto: workers::Crypto,
     configured_reserved: [u8; 3],
     active_reserved: [u8; 3],
     learned_ipv4_reserved: Option<[u8; 3]>,
@@ -845,12 +861,13 @@ impl PeerSession {
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // A peer with persistent keepalive starts a handshake even if the
         // first routed packet belongs to a different peer.
-        self.tunnel.defer_handshake_confirmation();
-        let mut startup_keepalive = self.tunnel.persistent_keepalive().is_some();
+        self.crypto.local().defer_handshake_confirmation();
+        let mut startup_keepalive = self.crypto.local().persistent_keepalive().is_some();
         ready.store(true, Ordering::Release);
         if startup_keepalive {
             let result = self
-                .tunnel
+                .crypto
+                .local()
                 .format_handshake_initiation(&mut send_buffer, false);
             self.handle(result, Transmission::Protocol).await?;
         }
@@ -877,9 +894,9 @@ impl PeerSession {
                                 continue;
                             }
                         }
-                        if self.tunnel.time_since_last_handshake().is_none() {
+                        if self.crypto.local().time_since_last_handshake().is_none() {
                             stage(&mut staged, packet);
-                            self.tunnel.format_handshake_initiation(&mut send_buffer, false)
+                            self.crypto.local().format_handshake_initiation(&mut send_buffer, false)
                         } else {
                             self.send_data(packet, &mut send_buffer).await?;
                             continue;
@@ -894,18 +911,19 @@ impl PeerSession {
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                         Err(error) => return Err(error),
                     };
-                    let packet = if let Some(codec) = &mut self.amnezia {
-                        let Some(packet) = codec.receive(&mut receive_buffer[..size]) else { continue; };
-                        packet
+                    let span = if let Some(codec) = &mut self.amnezia {
+                        let Some(span) = codec.receive(&mut receive_buffer[..size]) else { continue; };
+                        span
                     } else {
                         receive_buffer[1..4].fill(0);
-                        &receive_buffer[..size]
+                        0..size
                     };
-                    if self.timers.as_ref().is_some_and(|timers| !timers.permits_receive(packet)) {
+                    if self.timers.as_ref().is_some_and(|timers| !timers.permits_receive(&receive_buffer[span.clone()])) {
                         continue;
                     }
                     let source = self.endpoint.borrow().ip();
-                    let result = self.tunnel.decapsulate(Some(source), packet, &mut send_buffer);
+                    let result = self.crypto.process(&mut receive_buffer, Some((source, span.clone())), &mut send_buffer).await?;
+                    let packet = &receive_buffer[span];
                     if let Some(timers) = &mut self.timers && authenticated(packet[0], &result) {
                         let data = matches!(&result, TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..));
                         timers.received(packet, data);
@@ -932,8 +950,8 @@ impl PeerSession {
                             limiter.reset_count();
                         }
                         match timers.tick() {
-                            Some(Action::Handshake) => self.tunnel.format_handshake_initiation(&mut send_buffer, false),
-                            Some(Action::Retry) => self.tunnel.format_handshake_initiation(&mut send_buffer, true),
+                            Some(Action::Handshake) => self.crypto.local().format_handshake_initiation(&mut send_buffer, false),
+                            Some(Action::Retry) => self.crypto.local().format_handshake_initiation(&mut send_buffer, true),
                             Some(Action::Keepalive) if timers.can_send_keepalive() => {
                                 self.send_keepalive(&mut send_buffer).await?;
                                 continue;
@@ -946,8 +964,8 @@ impl PeerSession {
                         }
                     }
                     None => {
-                        let result = self.tunnel.update_timers(&mut send_buffer);
-                        if self.tunnel.is_expired() {
+                        let result = self.crypto.local().update_timers(&mut send_buffer);
+                        if self.crypto.local().is_expired() {
                             staged.clear();
                         }
                         result
@@ -964,7 +982,7 @@ impl PeerSession {
                     confirm = false;
                 }
                 loop {
-                    let result = self.tunnel.decapsulate(None, &[], &mut send_buffer);
+                    let result = self.crypto.local().decapsulate(None, &[], &mut send_buffer);
                     if !matches!(result, TunnResult::WriteToNetwork(_)) {
                         break;
                     }
@@ -972,7 +990,7 @@ impl PeerSession {
                     self.handle(result, Transmission::Protocol).await?;
                 }
                 if !staged.is_empty()
-                    && self.tunnel.time_since_last_handshake().is_some()
+                    && self.crypto.local().time_since_last_handshake().is_some()
                     && !self
                         .timers
                         .as_ref()
@@ -990,20 +1008,27 @@ impl PeerSession {
         }
     }
 
-    async fn send_data(&mut self, mut packet: OutboundPacket, buffer: &mut [u8]) -> io::Result<()> {
+    async fn send_data(
+        &mut self,
+        mut packet: OutboundPacket,
+        buffer: &mut Vec<u8>,
+    ) -> io::Result<()> {
         if let Some(codec) = &mut self.amnezia {
             codec.pad_transport(&mut packet.payload, self.mtu, packet.prefix);
         }
-        let result = self.tunnel.encapsulate(&packet.payload, buffer);
+        let result = self
+            .crypto
+            .process(&mut packet.payload, None, buffer)
+            .await?;
         self.handle(result, Transmission::Data(packet.prefix)).await
     }
 
-    async fn send_keepalive(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+    async fn send_keepalive(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
         let mut payload = Vec::new();
         if let Some(codec) = &mut self.amnezia {
             codec.pad_transport(&mut payload, self.mtu, codec.transport_prefix());
         }
-        let result = self.tunnel.encapsulate(&payload, buffer);
+        let result = self.crypto.process(&mut payload, None, buffer).await?;
         self.handle(result, Transmission::Keepalive).await
     }
 

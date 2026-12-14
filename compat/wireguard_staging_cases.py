@@ -104,7 +104,7 @@ def staged_packets(binary, fixture, running_service, socks_address, options, cou
 def exercise_wireguard_staging(binary, fixture, running_service, socks_address):
     results = {}
     for name, options in [('plain', None), ('legacy', {'s1': 13, 'h1': 31000000}), ('v3', BASE)]:
-        for count, size in [(127, 20), (128, 20), (129, 20), (160, 20), (128, 512)]:
+        for count, size in [(127, 20), (128, 20), (129, 20), (160, 20), (128, 512), (128, 1000)]:
             key = f'wireguard-staging-{name}-{count}-{size}'
             results[key] = staged_packets(binary, fixture, running_service, socks_address, options, count, size)
     return results

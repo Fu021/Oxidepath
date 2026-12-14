@@ -9,6 +9,7 @@ import time
 
 from run import install_reference, running_service, socks_address
 import wireguard_cases as wg
+from wireguard_worker_cases import worker_groups
 
 
 MODES = ("immediate", "wait", "tcp")
@@ -24,7 +25,7 @@ EVENTS = {
 }
 
 
-def attempt(binary, fixture, mode, delay, *, debug=False, udp_ready=False):
+def attempt(binary, fixture, mode, delay, *, debug=False, udp_ready=False, workers=None):
     trace = []
     with wg.wireguard_echo(fixture, udp_trace=trace) as (peer, echo), wg.capture_datagrams(peer) as (port, wire):
         proxy, = wg.available_ports(1, udp=True)
@@ -33,6 +34,8 @@ def attempt(binary, fixture, mode, delay, *, debug=False, udp_ready=False):
             "private-key": wg.b64(wg.PRIVATE), "public-key": wg.b64(wg.PUBLIC),
             "ip": "10.88.0.2", "ipv6": "fd88::2", "udp": True,
         }
+        if workers is not None:
+            node["workers"] = workers
         config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,Relay"]}
         if debug:
             config["log-level"] = "debug"
@@ -69,17 +72,26 @@ def attempt(binary, fixture, mode, delay, *, debug=False, udp_ready=False):
                         tag for line in lines if "using DIRECT" not in line
                         for marker, tag in EVENTS.items() if marker in line
                     ]
-    return {"mode": mode, "delay_ms": round(elapsed * 1000, 2), "probes": observations, "peer": trace}
+    row = {"mode": mode, "delay_ms": round(elapsed * 1000, 2), "probes": observations, "peer": trace}
+    if debug:
+        row["worker_groups"] = worker_groups("\n".join(lines), workers)
+    return row
 
 
 def observe(label, binary, args):
-    counts = {mode: [Counter() for _ in range(3)] for mode in MODES}
+    groups = ("default", 0, 1, 4, 8) if args.worker_sweep else MODES
+    counts = {group: [Counter() for _ in range(3)] for group in groups}
     for index in range(args.samples):
-        offset = index % len(MODES)
-        for mode in MODES[offset:] + MODES[:offset]:
-            row = attempt(binary, args.wireguard_fixture, mode, args.delay,
-                          debug=args.debug, udp_ready=args.udp_ready)
-            for counter, result in zip(counts[mode], row["probes"]):
+        offset = index % len(groups)
+        for group in groups[offset:] + groups[:offset]:
+            if args.worker_sweep:
+                row = attempt(binary, args.wireguard_fixture, "immediate", 0, debug=True, udp_ready=True,
+                              workers=None if group == "default" else group)
+                row["workers"] = group
+            else:
+                row = attempt(binary, args.wireguard_fixture, group, args.delay,
+                              debug=args.debug, udp_ready=args.udp_ready)
+            for counter, result in zip(counts[group], row["probes"]):
                 counter[result["status"]] += 1
             print(json.dumps({"run": label, "sample": index + 1, **row}), flush=True)
     print(json.dumps({"run": label, "summary": counts}), flush=True)
@@ -95,6 +107,8 @@ def main():
     parser.add_argument("--delay", type=float, default=1.2, help="等待组和预热组首次发包前的最短秒数")
     parser.add_argument("--debug", action="store_true", help="开启调试日志，记录每次探测结束时已出现的固定版事件")
     parser.add_argument("--udp-ready", action="store_true", help="先用独立套接字直连回环，确认混合端口可转发 UDP")
+    parser.add_argument("--worker-sweep", action="store_true",
+                        help="开启调试日志并确认 UDP 就绪，按 workers 分组测试立即发包，不运行等待和预热组")
     args = parser.parse_args()
     if args.samples < 1 or not 0 <= args.delay < float("inf"):
         parser.error("采样次数必须为正数，等待时长必须是有限的非负数")

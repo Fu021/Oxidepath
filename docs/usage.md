@@ -1244,6 +1244,8 @@ proxies:
 
 `ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://`、`tcp://`、`tls://`、`quic://` 或 `https://` 上游地址通过 WireGuard 隧道访问。HTTPS 地址可加 `#h3=true` 使用 HTTP/3。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。
 
+WireGuard 与 AmneziaWG 的 `workers` 指定每台设备每组工作任务的数量。省略或设为 `0` 时按可用 CPU 数量启动，Linux 优先读取 CPU 亲和性。设为 `2` 时，加密、解密和入站握手处理各启动 2 个任务，所有对端共用。调试日志可查看每组启动的任务编号。为限制资源占用，Oxidepath 在首次打开设备时拒绝负数和大于 1024 的显式值。
+
 普通 WireGuard 和 AmneziaWG v3 首次使用时启动隧道。若转发任务读到报文时，最长前缀选中的对端还未就绪，该报文会被丢弃，启动后不会补发。排查 UDP 首包超时时，可分别测试直接发包和先通过同一节点完成一次 TCP 回显。
 
 对端就绪后，若尚未完成握手，WireGuard 和 AmneziaWG 为每个对端保留最近 128 个待发 IP 包。队列满时，新包会挤掉最早的包。握手成功后，保留下来的报文按入队顺序发送。首批 UDP 数据较多时，可先完成一次小流量回显再发送其余数据。

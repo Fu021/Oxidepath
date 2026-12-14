@@ -3,7 +3,11 @@ mod junk;
 pub(super) mod timing;
 mod v3;
 
-use std::{io, ops::RangeInclusive, sync::Arc};
+use std::{
+    io,
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 use aws_lc_rs::rand;
 use blake2::{
@@ -297,7 +301,7 @@ impl Codec {
         }
     }
 
-    pub(super) fn receive<'a>(&mut self, frame: &'a mut [u8]) -> Option<&'a [u8]> {
+    pub(super) fn receive(&mut self, frame: &mut [u8]) -> Option<Range<usize>> {
         let mut cipher = self.profile.v3().and_then(|profile| profile.cipher(frame));
         let mask = cipher.as_mut().map(v3::header_mask).unwrap_or_default();
         let index = match self.profile.v3() {
@@ -310,7 +314,8 @@ impl Codec {
         } else {
             self.profile.sizes[index]
         };
-        let packet = &mut frame[self.profile.padding[index]..end];
+        let span = self.profile.padding[index]..end;
+        let packet = &mut frame[span.clone()];
         if let Some(mut cipher) = cipher {
             let header = v3::unmask_type(packet[..4].try_into().unwrap(), mask);
             packet[..4].copy_from_slice(&header.to_le_bytes());
@@ -331,7 +336,7 @@ impl Codec {
             }
             packet[..4].copy_from_slice(&u32::from(kind).to_le_bytes());
         }
-        Some(packet)
+        Some(span)
     }
 
     pub(super) fn transport_prefix(&self) -> usize {

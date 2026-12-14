@@ -56,11 +56,13 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `hub/route/` | `controller.rs` |
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/` |
 
-## WireGuard 会话确认
+## WireGuard 工作任务与会话确认
+
+`outbound/wireguard/workers.rs` 为每台设备建立加密、解密和入站握手三条有界队列。对端先处理 AmneziaWG 外层格式，再按还原后的报文类型分发。对端把 BoringTun 实例和缓冲区移交给工作任务，等待结果后再处理下一包。工作任务取出报文后即释放接收锁，不等待网络读写。不同对端可并行，同一对端的计时、确认和计数器更新保持有序。会话负责回收全部工作任务。
 
 `outbound/wireguard.rs` 在读取内层 IP 包时选择对端。每个对端独立保存等待握手或密钥刷新的报文，最多 128 个，满时淘汰最早的报文。队列同时保留 AmneziaWG v3 在读取前采样的前缀长度。收到已验证的握手应答后，先发送启动时已安排的持续保活，再处理 BoringTun 内部待发内容和对端队列。若没有待发内容，才单独发送空确认。首个传输包使用新密钥的计数器 0。AmneziaWG v3 的空确认和定时保活共用加密前的填充逻辑。
 
-握手完成后可能同时收到整批 UDP 回包。WireGuard 为每个内层 UDP 套接字设置 128 个接收槽，接收数据区按 `128 × min(mtu, 1408)` 字节分配，默认每个地址族 176 KiB。共享 `tunnel/ip_device.rs` 的其他协议仍使用原有缓冲区大小。虚拟接口按设备声明的批次上限交给 `tokio-smoltcp`，避免收满一批时额外消费下一批的首包。
+握手完成后可能同时收到整批 UDP 回包。外层直连 UDP 套接字请求 7 MiB 收发缓冲区。WireGuard 为每个内层 UDP 套接字设置 128 个接收槽，接收数据区按 `128 × min(mtu, 1408)` 字节分配，默认每个地址族 176 KiB。共享 `tunnel/ip_device.rs` 的其他协议仍使用原有缓冲区大小。虚拟接口按设备声明的批次上限交给 `tokio-smoltcp`，避免收满一批时额外消费下一批的首包。
 
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
