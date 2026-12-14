@@ -1,12 +1,19 @@
-use std::{io, sync::Mutex, time::Duration};
+use std::{
+    io,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Deserialize;
-use tokio::time::Instant;
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 use crate::{runtime::Snapshot, tunnel::statistics::make_id};
 
 use super::{
-    ExpectedStatus, HealthHistory, Member, Probe,
+    ExpectedStatus, HealthHistory, Member, Policy, Probe,
     health::{CheckSchedule, check_timeout},
     load_balance::{HashKey, LoadBalance, Strategy},
     provider::Filters,
@@ -58,11 +65,14 @@ pub(crate) struct GroupOptions {
     pub exclude_type: String,
     pub empty_fallback: String,
     dialer_proxy: Option<serde_json::Value>,
+    routing_mark: Option<serde_json::Value>,
+    interface_name: Option<serde_json::Value>,
     pub hidden: bool,
     pub icon: String,
     pub url: String,
     pub interval: u32,
     pub timeout: u32,
+    pub max_failed_times: u32,
     pub lazy: Option<bool>,
     pub expected_status: ExpectedStatus,
     pub tolerance: u16,
@@ -74,6 +84,18 @@ impl GroupOptions {
     pub fn validate(&self) -> io::Result<()> {
         if self.kind.is_none() || self.name.is_empty() {
             return Err(invalid("proxy groups require a name and type"));
+        }
+        if self.routing_mark.is_some() {
+            eprintln!(
+                "The group [{}] with routing-mark configuration was removed, please set it directly on the proxy instead",
+                self.name
+            );
+        }
+        if self.interface_name.is_some() {
+            eprintln!(
+                "The group [{}] with interface-name configuration was removed, please set it directly on the proxy instead",
+                self.name
+            );
         }
         if self.dialer_proxy.is_some() {
             eprintln!(
@@ -95,6 +117,11 @@ impl GroupOptions {
     }
 }
 
+struct FailedState {
+    times: u32,
+    first_at: Option<Instant>,
+}
+
 pub(crate) struct Group {
     pub options: GroupOptions,
     pub members: Vec<String>,
@@ -104,6 +131,9 @@ pub(crate) struct Group {
     pub filters: Filters,
     pub(super) load_balance: Option<LoadBalance>,
     schedule: CheckSchedule,
+    last_check: AsyncMutex<Option<Instant>>,
+    failed_state: Mutex<FailedState>,
+    failed_testing: AtomicBool,
     fastest: Mutex<Option<(Instant, String)>>,
 }
 
@@ -125,6 +155,12 @@ impl Group {
             filters,
             load_balance,
             schedule: CheckSchedule::default(),
+            last_check: AsyncMutex::new(None),
+            failed_state: Mutex::new(FailedState {
+                times: 0,
+                first_at: None,
+            }),
+            failed_testing: AtomicBool::new(false),
             fastest: Mutex::default(),
         }
     }
@@ -184,6 +220,10 @@ impl Group {
     }
 
     pub async fn check_health(&self, snapshot: &Snapshot) {
+        let mut last_check = self.last_check.lock().await;
+        if last_check.is_some_and(|checked| checked.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
         let url = self.provider_test_url().trim();
         if url.is_empty() {
             return;
@@ -200,6 +240,86 @@ impl Group {
             .map(|name| Member::Named(name))
             .collect();
         probe.members(snapshot, members, 10).await;
+        *last_check = Some(Instant::now());
+    }
+
+    pub fn max_failed_times(&self) -> u32 {
+        if self.options.max_failed_times == 0 {
+            5
+        } else {
+            self.options.max_failed_times
+        }
+    }
+
+    pub fn on_dial_success(&self) {
+        if !self.failed_testing.load(Ordering::Acquire) {
+            let mut state = self.failed_state.lock().unwrap();
+            state.times = 0;
+        }
+    }
+
+    pub fn on_dial_failed(&self, snapshot: &Snapshot, leaf: &Policy, error: &io::Error) {
+        if self.options.kind() == GroupType::Select {
+            return;
+        }
+        if !matches!(leaf, Policy::Proxy(_)) {
+            return;
+        }
+        let immediate = error.kind() == io::ErrorKind::ConnectionRefused
+            || error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("connection refused");
+        let trigger = if immediate {
+            true
+        } else {
+            let mut state = self.failed_state.lock().unwrap();
+            state.times = state.times.saturating_add(1);
+            if state.times == 1 {
+                state.first_at = Some(Instant::now());
+                false
+            } else if state
+                .first_at
+                .is_some_and(|first| first.elapsed() > check_timeout(self.options.timeout))
+            {
+                state.times = 0;
+                false
+            } else {
+                state.times >= self.max_failed_times()
+            }
+        };
+        if trigger {
+            self.trigger_failed_health_check(snapshot);
+        }
+    }
+
+    fn trigger_failed_health_check(&self, snapshot: &Snapshot) {
+        if self.failed_testing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let snapshot = snapshot.clone();
+        let group_name = self.options.name.clone();
+        tokio::spawn(async move {
+            let Some(group) = snapshot.config.outbounds.group(&group_name) else {
+                return;
+            };
+            if group.options.kind() == GroupType::UrlTest {
+                group.reset_fastest();
+            }
+            if !group.options.proxies.is_empty() {
+                group.check_health(&snapshot).await;
+            }
+            for provider_name in &group.options.use_providers {
+                if let Some(provider) = snapshot.config.outbounds.provider(provider_name) {
+                    provider.check_health(&snapshot).await;
+                }
+            }
+            if group.options.kind() == GroupType::UrlTest {
+                group.reset_fastest();
+            }
+            group.failed_state.lock().unwrap().times = 0;
+            group.failed_testing.store(false, Ordering::Release);
+        });
     }
 
     pub fn reset_fastest(&self) {
@@ -251,4 +371,36 @@ impl Group {
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_options_accept_max_failed_times_and_removed_fields() {
+        let json = serde_json::json!({
+            "name": "FB",
+            "type": "fallback",
+            "proxies": ["DIRECT"],
+            "max-failed-times": 2,
+            "routing-mark": 100,
+            "interface-name": "lo"
+        });
+        let options: GroupOptions = serde_json::from_value(json).unwrap();
+        options.validate().unwrap();
+        assert_eq!(options.max_failed_times, 2);
+
+        let default_group = Group::new(
+            GroupOptions {
+                name: "Default".into(),
+                kind: Some(GroupType::Fallback),
+                ..GroupOptions::default()
+            },
+            vec!["DIRECT".into()],
+            Filters::default(),
+            false,
+        );
+        assert_eq!(default_group.max_failed_times(), 5);
+    }
 }

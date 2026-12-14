@@ -58,11 +58,12 @@ use crate::{
     dns::{self, MappedHost, Resolver},
     egress,
     outbound::{
-        Dialing, Entry, Policy, Selection, SelectionContext, ShadowsocksStream, Stream,
+        Dialing, Entry, GroupType, Policy, Selection, SelectionContext, ShadowsocksStream, Stream,
         TrojanTransport, VlessStream, VmessStream,
     },
     process::Owner,
     rules::{Decision, RuleTable},
+    runtime::Snapshot,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub(crate) struct Route {
     pub rule: Option<(&'static str, String)>,
     pub host: String,
     pub destination: Option<IpAddr>,
+    pub source_ip: Option<IpAddr>,
+    pub inbound_user: String,
     pub source_asn: String,
     pub destination_asn: String,
     pub dns_mode: &'static str,
@@ -168,12 +171,111 @@ fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
 
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 
+fn notify_groups_failed(snapshot: &Snapshot, selection: &Selection, error: &io::Error) {
+    for name in &selection.groups {
+        if let Some(group) = snapshot.config.outbounds.group(name) {
+            group.on_dial_failed(snapshot, &selection.policy, error);
+        }
+    }
+}
+
+fn notify_groups_success(snapshot: &Snapshot, selection: &Selection) {
+    for name in &selection.groups {
+        if let Some(group) = snapshot.config.outbounds.group(name) {
+            group.on_dial_success();
+        }
+    }
+}
+
+fn auto_group_retryable(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::InvalidInput
+    )
+}
+
 pub(crate) async fn dial(
-    route: &Route,
-    config: &Arc<Config>,
-    resolver: Option<&Arc<Resolver>>,
+    route: &mut Route,
+    snapshot: &Snapshot,
     limit: Option<Duration>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
+    let config = &snapshot.config;
+    let resolver = snapshot.resolver.as_ref();
+    let has_auto_group = route.selection.groups.iter().any(|name| {
+        config
+            .outbounds
+            .group(name)
+            .is_some_and(|group| group.options.kind() != GroupType::Select)
+    });
+    if has_auto_group && let Some(top_group) = route.selection.groups.first().cloned() {
+        let open = async {
+            use rand::Rng;
+
+            let deadline = Instant::now() + DIAL_BUDGET;
+            let mut last_error = None;
+            for attempt_index in 0..10u32 {
+                if attempt_index > 0 {
+                    let context = SelectionContext {
+                        host: &route.host,
+                        destination: route.destination,
+                        source: route.source_ip,
+                        user: &route.inbound_user,
+                        network: Some(Network::Tcp),
+                    };
+                    route.selection = config.outbounds.resolve(&top_group, context);
+                }
+                let result = match &route.selection.policy {
+                    Policy::Reject => Ok((rejected(false), IpAddr::from([0, 0, 0, 0]))),
+                    Policy::RejectDrop => Ok((rejected(true), IpAddr::from([0, 0, 0, 0]))),
+                    Policy::Proxy(proxy)
+                        if route.selection.policy.is_reject()
+                            || matches!(proxy.as_ref(), Entry::Rematch(_)) =>
+                    {
+                        Ok((rejected(false), IpAddr::from([0, 0, 0, 0])))
+                    }
+                    Policy::Proxy(proxy) if matches!(proxy.as_ref(), Entry::GostRelay(_)) => {
+                        let Entry::GostRelay(relay) = proxy.as_ref() else {
+                            unreachable!()
+                        };
+                        relay
+                            .connect_routed(&route.target, config, resolver, deadline)
+                            .await
+                            .map(|(stream, remote)| (chained_stream(stream), remote))
+                    }
+                    policy => dial_policy(policy, &route.target, config, resolver).await,
+                };
+                match result {
+                    Ok(connected) => {
+                        notify_groups_success(snapshot, &route.selection);
+                        return Ok(connected);
+                    }
+                    Err(error) => {
+                        notify_groups_failed(snapshot, &route.selection, &error);
+                        let retryable = auto_group_retryable(&error);
+                        last_error = Some(error);
+                        if !retryable || attempt_index == 9 {
+                            break;
+                        }
+                        let delay =
+                            rand::rng().random_range(10..=(10u64 << attempt_index).min(1000));
+                        let wait = sleep(Duration::from_millis(delay));
+                        if timeout_at(deadline, wait).await.is_err() || Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut)))
+        };
+        return match limit {
+            Some(limit) => timeout(limit, open).await?,
+            None => open.await,
+        };
+    }
+
     let policy = &route.selection.policy;
     if let Policy::Proxy(proxy) = policy
         && let Entry::GostRelay(relay) = proxy.as_ref()
@@ -778,6 +880,8 @@ pub(crate) async fn route_target(
         rule: decision.rule,
         host,
         destination: decision.destination,
+        source_ip: Some(source.address.ip().to_canonical()),
+        inbound_user: source.user.to_owned(),
         source_asn: decision.source_asn,
         destination_asn: decision.destination_asn,
         dns_mode,

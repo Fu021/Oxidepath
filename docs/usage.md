@@ -1571,7 +1571,7 @@ rules:
 
 通过 `GET /group` 或 `GET /proxies/Egress` 查看可选成员 `all` 和当前成员 `now`。向 `PUT /proxies/Egress` 发送 `{"name":"socks-relay"}` 切换后续连接的出站。已建立的 TCP 流和 UDP 会话继续使用各自的原出站。规则模式遇到 `disable-udp: true` 的组或不支持 UDP 的选中出站时，继续匹配下一条规则。
 
-默认将选择保存到配置目录的 `oxidepath-selected.json`，热重载及重启时恢复。已保存的成员从组内移除时，选择组的第一个可用成员。设置 `profile: {store-selected: false}` 会在重载和重启后回到配置指定的默认选择。使用 `mode: global` 时，流量交给 `GLOBAL` 组。未显式定义 `GLOBAL` 时，内核按配置顺序创建该组，默认选择 `DIRECT`。
+默认将选择保存到配置目录的 `oxidepath-selected.json`，热重载及重启时恢复。已保存的成员从组内移除时，选择组的第一个可用成员。设置 `profile: {store-selected: false}` 会在重载和重启后回到配置指定的默认选择。使用 `mode: global` 时，流量交给 `GLOBAL` 组。未显式定义 `GLOBAL` 时，内核按配置顺序创建该组，默认选择 `DIRECT`。`fallback`、`url-test` 和 `load-balance` 在拨号遇到 `connection refused` 时会立即异步触发组健康检查（受 1 秒冷却节流），其他错误在 `timeout`（默认 5 秒）窗口内累计达到 `max-failed-times`（默认 5）次后触发检查并在单次拨号重试周期内切换节点。`fallback` 通过 `PUT /proxies/{组名}` 固定不存活成员时会同步探测，固定成员失效后自动清空固定状态；`url-test` 失效时保留固定记录直至 `DELETE /proxies/{组名}`。
 
 ## 加载代理订阅
 

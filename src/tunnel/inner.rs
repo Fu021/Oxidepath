@@ -36,7 +36,7 @@ pub(crate) async fn connect(
         user: "",
         sniff_host: "",
     };
-    let route = route_target(
+    let mut route = route_target(
         target,
         source,
         &snapshot.config,
@@ -46,7 +46,7 @@ pub(crate) async fn connect(
     .await?
     .filter(|route| !matches!(route.selection.policy, Policy::Reject | Policy::RejectDrop))
     .ok_or(io::ErrorKind::PermissionDenied)?;
-    let (stream, _) = Box::pin(dial(&route, &snapshot.config, resolver, None)).await?;
+    let (stream, _) = Box::pin(dial(&mut route, snapshot, None)).await?;
     Ok(stream)
 }
 

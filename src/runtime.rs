@@ -139,6 +139,7 @@ pub async fn run(
     result
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     // Existing UDP sessions keep older snapshots. They must observe the
     // same loading state as newly accepted TCP connections.

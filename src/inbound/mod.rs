@@ -439,7 +439,7 @@ impl Peer {
             user,
         );
         source.sniff_host = sniff_host;
-        let route = route_target(target, source, config, resolver, Network::Tcp)
+        let mut route = route_target(target, source, config, resolver, Network::Tcp)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
         let destination_port = route.target.port;
@@ -453,14 +453,9 @@ impl Peer {
                 (rejected(false), String::new())
             }
             _ => {
-                let (stream, remote) = dial(
-                    &route,
-                    config,
-                    snapshot.resolver.as_ref(),
-                    Some(DIAL_TIMEOUT),
-                )
-                .await
-                .inspect_err(|error| manager.dial_failed(&route, self.source, error))?;
+                let (stream, remote) = dial(&mut route, snapshot, Some(DIAL_TIMEOUT))
+                    .await
+                    .inspect_err(|error| manager.dial_failed(&route, self.source, error))?;
                 (stream, remote.to_string())
             }
         };

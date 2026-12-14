@@ -515,8 +515,33 @@ async fn update_proxy(
         Ok(update) => update.and_then(|update| update.name).unwrap_or_default(),
         Err(_) => return error(StatusCode::BAD_REQUEST, "Body invalid"),
     };
+    let runtime_probe = Arc::clone(&runtime);
+    let group_name = name.clone();
+    let member_name = member.clone();
     match tokio::task::spawn_blocking(move || runtime.select_proxy(&name, &member)).await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(())) => {
+            let snapshot = runtime_probe.snapshot();
+            let outbounds = &snapshot.config.outbounds;
+            if let Some(group) = outbounds.group(&group_name)
+                && group.options.kind() == GroupType::Fallback
+                && let Some(target) = outbounds
+                    .group_members(group)
+                    .into_iter()
+                    .find(|candidate| candidate.name() == member_name)
+                && !outbounds.member_status(group, &target).0
+            {
+                let url = group.provider_test_url().trim();
+                if !url.is_empty() {
+                    let probe = Probe {
+                        url,
+                        expected: &group.options.expected_status,
+                        timeout: Duration::from_secs(5),
+                    };
+                    let _ = probe.member(&snapshot, target).await;
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Err(SelectError::UnknownProxy)) => error(StatusCode::NOT_FOUND, "Resource not found"),
         Ok(Err(SelectError::NotSelector)) => error(StatusCode::BAD_REQUEST, "Must be a Selector"),
         Ok(Err(SelectError::UnknownMember)) => error(

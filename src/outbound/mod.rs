@@ -931,6 +931,23 @@ impl Outbounds {
             .map(|index| &self.groups[*index])
     }
 
+    pub fn provider(&self, name: &str) -> Option<&ProxyProvider> {
+        self.providers.get(name)
+    }
+
+    pub fn member_status(&self, group: &Group, member: &Member<'_>) -> (bool, u16) {
+        let url = group.test_url();
+        match member {
+            Member::Named(name) => match self.group(name) {
+                Some(group) => group.health.status(url),
+                None => self
+                    .policy_health(&self.leaf(name).expect("validated group member"))
+                    .status(url),
+            },
+            Member::Provider { entry, .. } => entry.health().status(url),
+        }
+    }
+
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }
@@ -1007,19 +1024,42 @@ impl Outbounds {
                 String::new(),
             );
         }
-        let selected = self.selected.read().unwrap();
-        let context = SelectionContext::default();
-        let member = self.selected_member(&members, group, &selected, context, false);
-        let now = member.name().to_owned();
-        let udp = !group.options.disable_udp
-            && match member {
-                Member::Named(name) => self.resolve_selected(name, &selected, context, false).udp,
-                Member::Provider { entry, .. } => entry.supports_udp(),
-            };
-        let fixed = selected
-            .get(&group.options.name)
-            .cloned()
-            .unwrap_or_default();
+        let mut expired_fixed = Vec::new();
+        let (now, udp, mut fixed) = {
+            let selected = self.selected.read().unwrap();
+            let context = SelectionContext::default();
+            let member = self.selected_member(
+                &members,
+                group,
+                &selected,
+                context,
+                false,
+                &mut expired_fixed,
+            );
+            let now = member.name().to_owned();
+            let udp = !group.options.disable_udp
+                && match member {
+                    Member::Named(name) => {
+                        self.resolve_selected(name, &selected, context, false, &mut expired_fixed)
+                            .udp
+                    }
+                    Member::Provider { entry, .. } => entry.supports_udp(),
+                };
+            let fixed = selected
+                .get(&group.options.name)
+                .cloned()
+                .unwrap_or_default();
+            (now, udp, fixed)
+        };
+        if !expired_fixed.is_empty() {
+            if expired_fixed
+                .iter()
+                .any(|(group_name, _)| group_name == &group.options.name)
+            {
+                fixed.clear();
+            }
+            self.clear_expired_fixed(expired_fixed);
+        }
         (members, now, udp, fixed)
     }
 
@@ -1032,7 +1072,24 @@ impl Outbounds {
                 provider: String::new(),
             };
         }
-        self.resolve_selected(name, &self.selected.read().unwrap(), context, true)
+        let mut expired_fixed = Vec::new();
+        let selection = {
+            let selected = self.selected.read().unwrap();
+            self.resolve_selected(name, &selected, context, true, &mut expired_fixed)
+        };
+        if !expired_fixed.is_empty() {
+            self.clear_expired_fixed(expired_fixed);
+        }
+        selection
+    }
+
+    fn clear_expired_fixed(&self, expired: Vec<(String, String)>) {
+        let mut current = self.selected.write().unwrap();
+        for (group_name, dead_member) in expired {
+            if current.get(&group_name).map(String::as_str) == Some(dead_member.as_str()) {
+                current.remove(&group_name);
+            }
+        }
     }
 
     pub fn policy_health<'a>(&'a self, policy: &'a Policy) -> &'a HealthHistory {
@@ -1053,6 +1110,7 @@ impl Outbounds {
         selected: &HashMap<String, String>,
         context: SelectionContext<'_>,
         touch: bool,
+        expired_fixed: &mut Vec<(String, String)>,
     ) -> Selection {
         let mut name = name;
         let mut groups = Vec::new();
@@ -1074,7 +1132,14 @@ impl Outbounds {
                 }
             }
             let members = self.group_members(group);
-            match self.selected_member(&members, group, selected, context, touch_group) {
+            match self.selected_member(
+                &members,
+                group,
+                selected,
+                context,
+                touch_group,
+                expired_fixed,
+            ) {
                 Member::Named(member_name) => name = member_name,
                 Member::Provider {
                     entry,
@@ -1103,20 +1168,10 @@ impl Outbounds {
         selected: &HashMap<String, String>,
         context: SelectionContext<'_>,
         touch: bool,
+        expired_fixed: &mut Vec<(String, String)>,
     ) -> &'a Member<'b> {
         let desired = selected.get(&group.options.name);
-        let status = |member: &Member<'_>| {
-            let url = group.test_url();
-            match member {
-                Member::Named(name) => match self.group(name) {
-                    Some(group) => group.health.status(url),
-                    None => self
-                        .policy_health(&self.leaf(name).expect("validated group member"))
-                        .status(url),
-                },
-                Member::Provider { entry, .. } => entry.health().status(url),
-            }
-        };
+        let status = |member: &Member<'_>| self.member_status(group, member);
         match group.options.kind() {
             GroupType::Select => {
                 let desired = desired.unwrap_or(&group.options.default_selected);
@@ -1125,14 +1180,28 @@ impl Outbounds {
                     .find(|member| member.name() == desired)
                     .unwrap_or(&members[0])
             }
-            GroupType::Fallback => desired
-                .and_then(|name| {
-                    members
-                        .iter()
-                        .find(|member| member.name() == name && status(member).0)
-                })
-                .or_else(|| members.iter().find(|member| status(member).0))
-                .unwrap_or(&members[0]),
+            GroupType::Fallback => {
+                let mut fixed = desired.map(String::as_str).filter(|name| !name.is_empty());
+                for member in members {
+                    match fixed {
+                        None => {
+                            if status(member).0 {
+                                return member;
+                            }
+                        }
+                        Some(target) => {
+                            if member.name() == target {
+                                if status(member).0 {
+                                    return member;
+                                }
+                                expired_fixed.push((group.options.name.clone(), target.to_owned()));
+                                fixed = None;
+                            }
+                        }
+                    }
+                }
+                &members[0]
+            }
             GroupType::UrlTest => {
                 group.fastest(members, desired.map_or("", String::as_str), status)
             }
