@@ -85,6 +85,10 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub(super) fn protected(&self) -> bool {
+        self.key.is_some()
+    }
+
     pub(super) fn cipher(&self, frame: &[u8]) -> Option<ChaCha20> {
         self.key
             .as_ref()

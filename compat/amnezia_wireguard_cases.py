@@ -31,7 +31,7 @@ LEGACY_HEADERS = (
 
 
 @contextmanager
-def amnezia_echo(fixture, options, *, cookie=False, udp_trace=None):
+def amnezia_echo(fixture, options, *, private=FIXTURE_PRIVATE, cookie=False, udp_trace=None):
     port, = available_ports(1)
     with TemporaryDirectory() as temporary:
         setup = Path(temporary) / 'awg.ipc'
@@ -46,7 +46,7 @@ def amnezia_echo(fixture, options, *, cookie=False, udp_trace=None):
             entries.append(f"{name.replace('-', '_')}={value}\n")
         setup.write_text(''.join(entries))
         variant = 'amnezia-v3' if options.get('version') == 3 else 'amnezia'
-        command = [fixture, variant, str(port), FIXTURE_PRIVATE.hex(), setup]
+        command = [fixture, variant, str(port), private.hex(), setup]
         if cookie:
             command.extend([str(options['s1']), str(options['s3']), str(tag(options['h3']).start)])
         with wireguard_process(command, udp_trace=udp_trace) as endpoint:

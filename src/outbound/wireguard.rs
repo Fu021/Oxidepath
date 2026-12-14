@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -425,22 +425,9 @@ impl WireGuard {
             .map(amnezia::Options::profile)
             .transpose()?
             .map(Arc::new);
-        let local_public = amnezia
-            .as_ref()
-            .map(|_| PublicKey::from(&StaticSecret::from(private_key)));
-        let rate_limiter = amnezia
-            .as_ref()
-            .filter(|profile| profile.disables_cookies() || profile.has_timers())
-            .zip(local_public.as_ref())
-            .map(|(profile, local)| {
-                let limit = if profile.disables_cookies() {
-                    u64::MAX
-                } else {
-                    10
-                };
-                Arc::new(RateLimiter::new(local, limit))
-            });
+        let legacy = amnezia.as_ref().is_some_and(|profile| !profile.is_v3());
         let mut transports = Vec::with_capacity(self.peers.len());
+        let mut senders = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
             let public_key = PublicKey::from(fixed_key(&peer.public_key)?);
@@ -461,25 +448,21 @@ impl WireGuard {
                 self.dialing.socket_options(),
             )
             .await?;
-            let codec = amnezia
-                .as_ref()
-                .zip(local_public.as_ref())
-                .map(|(profile, local)| {
-                    amnezia::Codec::new(
-                        Arc::clone(profile),
-                        local.as_bytes(),
-                        public_key.as_bytes(),
-                    )
-                });
-            let tunnel = Tunn::new(
-                StaticSecret::from(private_key),
+            let (sender, packets) = mpsc::channel(QUEUE_SIZE);
+            let ready = Arc::new(AtomicBool::new(legacy));
+            senders.push(PeerQueue {
+                sender,
+                ready: Arc::clone(&ready),
+            });
+            transports.push((
+                endpoint,
+                transport,
                 public_key,
                 preshared,
-                (keepalive != 0).then_some(keepalive),
-                index as u32,
-                rate_limiter.clone(),
-            );
-            transports.push((endpoint, transport, tunnel, peer.reserved, codec));
+                peer.reserved,
+                packets,
+                ready,
+            ));
         }
         routes.sort_by_key(|(prefix, _)| prefix.prefix_len());
         let routes = Arc::new(Routes(routes));
@@ -498,47 +481,94 @@ impl WireGuard {
             *outgoing.for_ip_mut(local.addr()) = Some(output);
         }
         let mut tasks = Vec::with_capacity(self.peers.len() + 1);
-        let mut senders = Vec::with_capacity(self.peers.len());
-        let mut peers = Vec::with_capacity(self.peers.len());
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
-        for (index, (endpoint, transport, tunnel, reserved, codec)) in
-            transports.into_iter().enumerate()
-        {
-            let (sender, packets) = mpsc::channel(QUEUE_SIZE);
-            // Amnezia uses a separate device implementation. Preserve its
-            // existing startup queue until its ordering is verified separately.
-            let ready = Arc::new(AtomicBool::new(codec.is_some()));
-            senders.push(PeerQueue {
-                sender,
-                ready: Arc::clone(&ready),
-            });
-            let (updates, changes) = mpsc::channel(1);
-            let (bound, endpoint) = watch::channel(endpoint);
-            peers.push(PeerHandle { updates, endpoint });
-            let peer = PeerSession {
-                transport,
-                tunnel,
-                configured_reserved: reserved,
-                active_reserved: reserved,
-                learned_ipv4_reserved,
-                amnezia: codec,
-                timers: amnezia
-                    .as_ref()
-                    .and_then(|profile| profile.timers(keepalive)),
-                rate_limiter: rate_limiter.clone(),
-                mtu,
-                index,
-                endpoint: bound,
-                incoming: incoming.clone(),
-                routes: Arc::clone(&routes),
-            };
-            tasks.push(tokio::spawn(peer.run(packets, changes, ready)));
-        }
+        // The v3 device starts its TUN reader before applying the private
+        // key and s4. Both address families share this one read loop.
+        let prefix = Arc::new(AtomicUsize::new(
+            amnezia
+                .as_ref()
+                .map_or(0, |profile| profile.initial_prefix()),
+        ));
         tasks.push(tokio::spawn(forward(
             outgoing,
             senders,
             Arc::clone(&routes),
+            Arc::clone(&prefix),
         )));
+        // Derive all peer keys off the I/O worker. Do not start any
+        // individual peer until the device configuration is complete.
+        let peer_routes = Arc::clone(&routes);
+        let (peers, sessions) = tokio::task::spawn_blocking(move || {
+            let mut peers = Vec::with_capacity(transports.len());
+            let mut sessions = Vec::with_capacity(transports.len());
+            let local_public = amnezia
+                .as_ref()
+                .map(|_| PublicKey::from(&StaticSecret::from(private_key)));
+            if let Some(profile) = &amnezia {
+                prefix.store(profile.transport_prefix(), Ordering::Release);
+            }
+            let rate_limiter = amnezia
+                .as_ref()
+                .filter(|profile| profile.disables_cookies() || profile.has_timers())
+                .zip(local_public.as_ref())
+                .map(|(profile, local)| {
+                    let limit = if profile.disables_cookies() {
+                        u64::MAX
+                    } else {
+                        10
+                    };
+                    Arc::new(RateLimiter::new(local, limit))
+                });
+            for (index, (endpoint, transport, public_key, preshared, reserved, packets, ready)) in
+                transports.into_iter().enumerate()
+            {
+                let codec = amnezia
+                    .as_ref()
+                    .zip(local_public.as_ref())
+                    .map(|(profile, local)| {
+                        amnezia::Codec::new(
+                            Arc::clone(profile),
+                            local.as_bytes(),
+                            public_key.as_bytes(),
+                        )
+                    });
+                let tunnel = Tunn::new(
+                    StaticSecret::from(private_key),
+                    public_key,
+                    preshared,
+                    (keepalive != 0).then_some(keepalive),
+                    index as u32,
+                    rate_limiter.clone(),
+                );
+                let (updates, changes) = mpsc::channel(1);
+                let (bound, endpoint) = watch::channel(endpoint);
+                peers.push(PeerHandle { updates, endpoint });
+                let peer = PeerSession {
+                    transport,
+                    tunnel,
+                    configured_reserved: reserved,
+                    active_reserved: reserved,
+                    learned_ipv4_reserved,
+                    amnezia: codec,
+                    timers: amnezia
+                        .as_ref()
+                        .and_then(|profile| profile.timers(keepalive)),
+                    rate_limiter: rate_limiter.clone(),
+                    mtu,
+                    index,
+                    endpoint: bound,
+                    incoming: incoming.clone(),
+                    routes: Arc::clone(&peer_routes),
+                };
+                sessions.push((peer, packets, changes, ready));
+            }
+            (peers, sessions)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        for (peer, packets, changes, ready) in sessions {
+            tasks.push(tokio::spawn(peer.run(packets, changes, ready)));
+        }
         Ok(Session {
             stacks,
             peers,
@@ -710,8 +740,14 @@ impl Drop for Session {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct OutboundPacket {
+    payload: Vec<u8>,
+    prefix: usize,
+}
+
 struct PeerQueue {
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::Sender<OutboundPacket>,
     ready: Arc<AtomicBool>,
 }
 
@@ -719,8 +755,11 @@ async fn forward(
     mut outputs: Families<mpsc::Receiver<Vec<u8>>>,
     peers: Vec<PeerQueue>,
     routes: Arc<Routes>,
+    prefix: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     while outputs.ipv4.is_some() || outputs.ipv6.is_some() {
+        // Sample before blocking, even if this read ends up unroutable.
+        let prefix = prefix.load(Ordering::Acquire);
         let packet = tokio::select! {
             packet = next_packet(&mut outputs.ipv4) => packet,
             packet = next_packet(&mut outputs.ipv6) => packet,
@@ -731,7 +770,10 @@ async fn forward(
             // interface. A packet read before startup is never staged.
             && peers[index].ready.load(Ordering::Acquire)
         {
-            let _ = peers[index].sender.try_send(packet);
+            let _ = peers[index].sender.try_send(OutboundPacket {
+                payload: packet,
+                prefix,
+            });
         }
     }
     Ok(())
@@ -764,16 +806,23 @@ struct PeerSession {
     routes: Arc<Routes>,
 }
 
+enum Transmission {
+    Protocol,
+    Keepalive,
+    Data(usize),
+}
+
 impl PeerSession {
     async fn run(
         mut self,
-        mut outgoing: mpsc::Receiver<Vec<u8>>,
+        mut outgoing: mpsc::Receiver<OutboundPacket>,
         mut updates: mpsc::Receiver<PeerUpdate>,
         ready: Arc<AtomicBool>,
     ) -> io::Result<()> {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
-        let mut queued_on_expiry = VecDeque::new();
+        let mut staged = VecDeque::new();
+        let v3 = self.amnezia.as_ref().is_some_and(|codec| codec.is_v3());
         let milliseconds = if self.timers.is_some() { 50 } else { 250 };
         let mut timer = interval(Duration::from_millis(milliseconds));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -781,13 +830,13 @@ impl PeerSession {
         // first routed packet belongs to a different peer.
         self.tunnel.defer_handshake_confirmation();
         let mut startup_keepalive = self.tunnel.persistent_keepalive().is_some();
+        ready.store(true, Ordering::Release);
         if startup_keepalive {
             let result = self
                 .tunnel
                 .format_handshake_initiation(&mut send_buffer, false);
-            self.handle(result, false).await?;
+            self.handle(result, Transmission::Protocol).await?;
         }
-        ready.store(true, Ordering::Release);
         loop {
             let mut flush = false;
             let mut confirm = false;
@@ -800,23 +849,31 @@ impl PeerSession {
                     continue;
                 },
                 packet = outgoing.recv() => match packet {
-                    Some(mut packet) => {
+                    Some(packet) => {
                         if let Some(timers) = &mut self.timers {
                             if timers.exhausted() {
                                 timers.allow_new_handshake();
                             }
                             if timers.session_expired() {
                                 timers.request_refresh();
-                                if queued_on_expiry.len() < QUEUE_SIZE {
-                                    queued_on_expiry.push_back(packet);
+                                if staged.len() < QUEUE_SIZE {
+                                    staged.push_back(packet);
                                 }
                                 continue;
                             }
                         }
-                        if let Some(codec) = &mut self.amnezia {
-                            codec.pad_transport(&mut packet, self.mtu);
+                        // BoringTun's internal queue only retains the payload.
+                        // Keep v3 packets with their read-time prefix until a
+                        // session exists, including across handshake retries.
+                        if v3 && self.tunnel.time_since_last_handshake().is_none() {
+                            if staged.len() < QUEUE_SIZE {
+                                staged.push_back(packet);
+                            }
+                            self.tunnel.format_handshake_initiation(&mut send_buffer, false)
+                        } else {
+                            self.send_data(packet, &mut send_buffer).await?;
+                            continue;
                         }
-                        self.tunnel.encapsulate(&packet, &mut send_buffer)
                     },
                     None => return Ok(()),
                 },
@@ -878,10 +935,16 @@ impl PeerSession {
                             None => TunnResult::Done,
                         }
                     }
-                    None => self.tunnel.update_timers(&mut send_buffer),
+                    None => {
+                        let result = self.tunnel.update_timers(&mut send_buffer);
+                        if self.tunnel.is_expired() {
+                            staged.clear();
+                        }
+                        result
+                    }
                 },
             };
-            self.handle(result, false).await?;
+            self.handle(result, Transmission::Protocol).await?;
             if flush {
                 // Persistent keepalive was staged before any application data.
                 // Otherwise either queue can supply confirmation at counter 0.
@@ -896,20 +959,18 @@ impl PeerSession {
                         break;
                     }
                     confirm = false;
-                    self.handle(result, false).await?;
+                    self.handle(result, Transmission::Protocol).await?;
                 }
-                if self
-                    .timers
-                    .as_ref()
-                    .is_some_and(|timers| !timers.session_expired())
+                if !staged.is_empty()
+                    && self.tunnel.time_since_last_handshake().is_some()
+                    && !self
+                        .timers
+                        .as_ref()
+                        .is_some_and(|timers| timers.session_expired())
                 {
-                    while let Some(mut packet) = queued_on_expiry.pop_front() {
+                    while let Some(packet) = staged.pop_front() {
                         confirm = false;
-                        if let Some(codec) = &mut self.amnezia {
-                            codec.pad_transport(&mut packet, self.mtu);
-                        }
-                        let result = self.tunnel.encapsulate(&packet, &mut send_buffer);
-                        self.handle(result, false).await?;
+                        self.send_data(packet, &mut send_buffer).await?;
                     }
                 }
                 if confirm {
@@ -919,21 +980,37 @@ impl PeerSession {
         }
     }
 
+    async fn send_data(&mut self, mut packet: OutboundPacket, buffer: &mut [u8]) -> io::Result<()> {
+        if let Some(codec) = &mut self.amnezia {
+            codec.pad_transport(&mut packet.payload, self.mtu, packet.prefix);
+        }
+        let result = self.tunnel.encapsulate(&packet.payload, buffer);
+        self.handle(result, Transmission::Data(packet.prefix)).await
+    }
+
     async fn send_keepalive(&mut self, buffer: &mut [u8]) -> io::Result<()> {
         let mut payload = Vec::new();
         if let Some(codec) = &mut self.amnezia {
-            codec.pad_transport(&mut payload, self.mtu);
+            codec.pad_transport(&mut payload, self.mtu, codec.transport_prefix());
         }
         let result = self.tunnel.encapsulate(&payload, buffer);
-        self.handle(result, true).await
+        self.handle(result, Transmission::Keepalive).await
     }
 
-    async fn handle(&mut self, result: TunnResult<'_>, keepalive: bool) -> io::Result<()> {
+    async fn handle(
+        &mut self,
+        result: TunnResult<'_>,
+        transmission: Transmission,
+    ) -> io::Result<()> {
         match result {
             TunnResult::Done | TunnResult::Err(_) => {}
             TunnResult::WriteToNetwork(packet) => {
                 let result = if let Some(codec) = &mut self.amnezia {
-                    codec.send(&mut self.transport, packet).await
+                    let prefix = match transmission {
+                        Transmission::Data(prefix) => prefix,
+                        _ => codec.transport_prefix(),
+                    };
+                    codec.send(&mut self.transport, packet, prefix).await
                 } else {
                     packet[1..4].copy_from_slice(&self.active_reserved);
                     self.transport.send(packet).await
@@ -941,7 +1018,7 @@ impl PeerSession {
                 if result.is_ok()
                     && let Some(timers) = &mut self.timers
                 {
-                    timers.sent(packet, keepalive);
+                    timers.sent(packet, matches!(transmission, Transmission::Keepalive));
                 }
                 if let Err(error) = result
                     && error.kind() != io::ErrorKind::ConnectionRefused
@@ -1063,6 +1140,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_samples_prefix_before_read_across_families() {
+        let (ipv4, v4) = mpsc::channel(1);
+        let (ipv6, v6) = mpsc::channel(1);
+        let (first, mut a) = mpsc::channel(1);
+        let (second, mut b) = mpsc::channel(1);
+        let prefix = Arc::new(AtomicUsize::new(0));
+        let queue = |sender| PeerQueue {
+            sender,
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+        let reader = forward(
+            Families {
+                ipv4: Some(v4),
+                ipv6: Some(v6),
+            },
+            vec![queue(first), queue(second)],
+            Arc::new(Routes(vec![
+                ("10.88.0.1/32".parse().unwrap(), 0),
+                ("fd88::1/128".parse().unwrap(), 1),
+            ])),
+            Arc::clone(&prefix),
+        );
+        tokio::pin!(reader);
+        // Poll explicitly so changing s4 never depends on the test scheduler.
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        prefix.store(9, Ordering::Release);
+        let mut packet = vec![0; 20];
+        packet[0] = 0x45;
+        packet[16..].copy_from_slice(&[10, 88, 0, 1]);
+        ipv4.try_send(packet.clone()).unwrap();
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        assert_eq!(a.try_recv().unwrap().prefix, 0);
+        prefix.store(16, Ordering::Release);
+        let mut other = vec![0; 40];
+        other[0] = 0x60;
+        other[24..].copy_from_slice(&"fd88::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ipv6.try_send(other).unwrap();
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        assert_eq!(b.try_recv().unwrap().prefix, 9);
+        ipv4.try_send(packet).unwrap();
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        assert_eq!(a.try_recv().unwrap().prefix, 16);
+    }
+
+    #[tokio::test]
     async fn packets_are_admitted_only_after_the_selected_peer_starts() {
         let routes = Routes(vec![
             ("0.0.0.0/0".parse().unwrap(), 0),
@@ -1088,6 +1210,7 @@ mod tests {
                 },
             ],
             Arc::new(routes),
+            Arc::new(AtomicUsize::new(0)),
         ));
         let packet = |last| {
             let mut bytes = vec![0; 20];
@@ -1101,12 +1224,24 @@ mod tests {
         let delivered = tokio::time::timeout(Duration::from_secs(2), active.recv())
             .await
             .unwrap();
-        assert_eq!(delivered, Some(packet(2)));
+        assert_eq!(
+            delivered,
+            Some(OutboundPacket {
+                payload: packet(2),
+                prefix: 0
+            })
+        );
         ready.store(true, Ordering::Release);
         input.send(packet(1)).await.unwrap();
         drop(input);
         worker.await.unwrap().unwrap();
-        assert_eq!(starting.recv().await, Some(packet(1)));
+        assert_eq!(
+            starting.recv().await,
+            Some(OutboundPacket {
+                payload: packet(1),
+                prefix: 0
+            })
+        );
         assert_eq!(starting.recv().await, None);
         assert_eq!(active.recv().await, None);
     }

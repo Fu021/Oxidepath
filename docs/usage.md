@@ -1244,7 +1244,7 @@ proxies:
 
 `ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://`、`tcp://`、`tls://`、`quic://` 或 `https://` 上游地址通过 WireGuard 隧道访问。HTTPS 地址可加 `#h3=true` 使用 HTTP/3。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。
 
-普通 WireGuard 首次使用时启动隧道。若转发任务读到报文时，最长前缀选中的对端还未就绪，该报文会被丢弃，启动后不会补发。排查 UDP 首包超时时，可分别测试直接发包和先通过同一节点完成一次 TCP 回显。
+普通 WireGuard 和 AmneziaWG v3 首次使用时启动隧道。若转发任务读到报文时，最长前缀选中的对端还未就绪，该报文会被丢弃，启动后不会补发。排查 UDP 首包超时时，可分别测试直接发包和先通过同一节点完成一次 TCP 回显。
 
 同时设置 `ip` 和 `ipv6` 时，同一 UDP 关联访问 IPv4 和 IPv6 目标共用隧道内源端口，即使两个目标由不同对端转发也一样。不同客户端的活动关联使用独立端口。隧道内的 UDP DNS、DoQ 和 HTTP/3 DoH 也会避开占用中的端口。这里的端口是对端解封装后看到的源端口，由隧道自动分配。节点的 `port` 仍指定外层 WireGuard 服务器端口。
 
@@ -1266,6 +1266,8 @@ AmneziaWG v3 在同一配置下使用 `version: 3`。可继续使用 `h1` 至 `h
 - `content-padding-addition` 为 IP 数据帧和定时保活包设置额外填充长度，可填写整数或区间。
 - `random-trailers` 随机改变握手和数据帧的长度。握手随机尾部独立于内容填充。
 - `i1` 至 `i5` 可独立配置。v3 模板支持字节、Unix 时间戳和随机字段，可用 `<dz 1>` 插入一个零字节长度字段。
+
+未启用头保护时，v3 在开始读取内层 IP 报文时取一次 `s4`。启动期间若读取先于配置生效，首包可能缺少前缀。IPv4、IPv6 和多个对端共用同一读取任务，切换对端不会重新开始采样。排查首次 UDP 超时时，可分别检查请求和应答的前缀。启用头保护时始终保留生成随机 nonce 所需的前缀。
 
 v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-timeout` 分别设置握手重试、密钥刷新、密钥接收有效期和保活的秒数。用 `max-handshake-attempts` 调整握手尝试次数。可以填写固定整数或闭区间，例如 `"1-2"`。
 

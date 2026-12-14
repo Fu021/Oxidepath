@@ -205,6 +205,23 @@ enum Protocol {
 }
 
 impl Profile {
+    pub(super) fn is_v3(&self) -> bool {
+        self.v3().is_some()
+    }
+
+    pub(super) fn transport_prefix(&self) -> usize {
+        self.padding[usize::from(TRANSPORT - INITIATION)]
+    }
+
+    pub(super) fn initial_prefix(&self) -> usize {
+        // Legacy framing happens at send time. Header protection must
+        // always have the validated space for a full random nonce.
+        match self.v3() {
+            Some(profile) if !profile.protected() => 0,
+            _ => self.transport_prefix(),
+        }
+    }
+
     fn find(&self, data: &[u8]) -> Option<usize> {
         const DATA: usize = (TRANSPORT - INITIATION) as usize;
         if let Some(index) = self.sizes.iter().position(|size| *size == data.len())
@@ -317,11 +334,19 @@ impl Codec {
         Some(packet)
     }
 
-    pub(super) fn pad_transport(&mut self, packet: &mut Vec<u8>, mtu: usize) {
+    pub(super) fn is_v3(&self) -> bool {
+        self.profile.is_v3()
+    }
+
+    pub(super) fn transport_prefix(&self) -> usize {
+        self.profile.transport_prefix()
+    }
+
+    pub(super) fn pad_transport(&mut self, packet: &mut Vec<u8>, mtu: usize, prefix: usize) {
         let size = packet.len();
         let padding = self.profile.v3().and_then(|profile| {
             let kind = usize::from(TRANSPORT - INITIATION);
-            let wire_size = size + self.profile.sizes[kind];
+            let wire_size = size + PACKET_SIZES[kind] + prefix;
             self.udp_window = self.udp_window.max(wire_size);
             profile.content_padding(wire_size, self.udp_window)
         });
@@ -335,6 +360,7 @@ impl Codec {
         &mut self,
         transport: &mut DatagramTransport,
         packet: &[u8],
+        transport_prefix: usize,
     ) -> io::Result<()> {
         let kind = packet[0];
         let inclusive = self.profile.v3().is_some();
@@ -353,7 +379,11 @@ impl Codec {
             }
         }
         let index = usize::from(kind - INITIATION);
-        let padding = self.profile.padding[index];
+        let padding = if kind == TRANSPORT {
+            transport_prefix
+        } else {
+            self.profile.padding[index]
+        };
         let wire_size = padding + packet.len();
         let trailer = if kind == TRANSPORT {
             0
