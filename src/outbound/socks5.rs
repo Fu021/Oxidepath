@@ -81,6 +81,7 @@ pub(crate) struct Socks5Association {
 pub(crate) struct Socks5Datagrams {
     socket: UdpSocket,
     relay_headers: Vec<u8>,
+    outer_header_len: usize,
     accounting: Vec<RelayAccounting>,
 }
 
@@ -136,6 +137,40 @@ impl Socks5Datagrams {
                 buffer.copy_within(prefix..size, 0);
                 return Ok(size - prefix);
             }
+        }
+    }
+
+    /// Receives a datagram while requiring outer chained relay headers to match
+    /// and stripping the innermost SOCKS5 header regardless of its source address.
+    pub async fn recv_any_source(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.relay_headers.is_empty() {
+            return self.socket.recv(buffer).await;
+        }
+        let outer = &self.relay_headers[..self.outer_header_len];
+        loop {
+            let size = self.socket.recv(buffer).await?;
+            if !buffer[..size].starts_with(outer) {
+                continue;
+            }
+            let inner = &buffer[self.outer_header_len..size];
+            let Some((_, payload)) = inner
+                .strip_prefix(&[0, 0, 0])
+                .and_then(crate::outbound::shadowsocks::decode_datagram)
+            else {
+                continue;
+            };
+            let payload_len = payload.len();
+            let start = size - payload_len;
+            for relay in &self.accounting {
+                let bytes = if relay.header_size <= self.outer_header_len {
+                    size - relay.header_size
+                } else {
+                    payload_len
+                };
+                relay.guard.downloaded(bytes);
+            }
+            buffer.copy_within(start..size, 0);
+            return Ok(payload_len);
         }
     }
 }
@@ -262,6 +297,7 @@ impl Socks5 {
         open_datagrams(
             relay,
             Vec::new(),
+            0,
             Vec::new(),
             Socks5Controls::Direct(control),
             dialing,
@@ -497,9 +533,11 @@ pub(super) async fn chained_datagrams(
     }
 
     let mut headers = Vec::new();
+    let mut outer_header_len = 0;
     let mut accounting = Vec::new();
     // The proxy closest to the socket reads the outermost SOCKS5 header.
     for (target, selection, remote) in relays.into_iter().rev() {
+        outer_header_len = headers.len();
         headers.extend_from_slice(&[0; 3]);
         encode_socks_address(&target, &mut headers)?;
         if let Some(guard) = inner::register(config, selection, &target, remote, "udp") {
@@ -516,6 +554,7 @@ pub(super) async fn chained_datagrams(
     open_datagrams(
         relay,
         headers,
+        outer_header_len,
         accounting,
         Socks5Controls::Chained {
             controls,
@@ -533,6 +572,7 @@ pub(super) async fn direct_datagrams(
     open_datagrams(
         remote,
         Vec::new(),
+        0,
         Vec::new(),
         Socks5Controls::Chained {
             controls: Vec::new(),
@@ -546,6 +586,7 @@ pub(super) async fn direct_datagrams(
 async fn open_datagrams(
     relay: SocketAddr,
     relay_headers: Vec<u8>,
+    outer_header_len: usize,
     accounting: Vec<RelayAccounting>,
     control: Socks5Controls,
     dialing: Option<&Dialing>,
@@ -557,6 +598,7 @@ async fn open_datagrams(
         datagrams: Socks5Datagrams {
             socket,
             relay_headers,
+            outer_header_len,
             accounting,
         },
         control,
@@ -565,4 +607,60 @@ async fn open_datagrams(
 
 fn invalid_reply(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(host: &str, port: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 0];
+        encode_socks_address(
+            &Target {
+                host: host.into(),
+                port,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn recv_any_source_keeps_outer_header_and_accepts_inner_roaming() {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(relay.local_addr().unwrap()).await.unwrap();
+        let outer = header("127.0.0.1", 4000);
+        let wrong_outer = header("127.0.0.1", 4001);
+        let original_inner = header("127.0.0.1", 5000);
+        let roamed_inner = header("127.0.0.1", 5001);
+        let mut relay_headers = outer.clone();
+        let outer_header_len = relay_headers.len();
+        relay_headers.extend_from_slice(&original_inner);
+        let datagrams = Socks5Datagrams {
+            socket: client,
+            relay_headers,
+            outer_header_len,
+            accounting: Vec::new(),
+        };
+        let target = datagrams.socket().local_addr().unwrap();
+        let mut bad = wrong_outer;
+        bad.extend_from_slice(&roamed_inner);
+        bad.extend_from_slice(b"ignore");
+        relay.send_to(&bad, target).await.unwrap();
+        let mut good = outer;
+        good.extend_from_slice(&roamed_inner);
+        good.extend_from_slice(b"roamed");
+        relay.send_to(&good, target).await.unwrap();
+        let mut buf = [0; 128];
+        let size = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            datagrams.recv_any_source(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..size], b"roamed");
+    }
 }

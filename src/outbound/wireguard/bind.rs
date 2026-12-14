@@ -147,13 +147,23 @@ pub(super) enum Socket {
     Socks5(Relay),
 }
 
-type Inbox = mpsc::Sender<Arc<[u8]>>;
+type Packet = (SocketAddr, Arc<[u8]>);
+type Inbox = mpsc::Sender<Packet>;
+
+#[derive(Default)]
+struct Routes {
+    next_id: u64,
+    // Multiple keys may be configured for the same address. Only the
+    // matching tunnel can authenticate a frame.
+    by_address: HashMap<SocketAddr, Vec<(u64, Inbox)>>,
+    // Fallback list used only when a frame arrives from an unknown address,
+    // allowing authenticated peers to roam across NAT port changes.
+    all: Vec<(u64, Inbox)>,
+}
 
 pub(super) struct Bind {
     socket: Socket,
-    // Multiple keys may be configured for the same address. Only the
-    // matching tunnel can authenticate a frame.
-    peers: Mutex<HashMap<SocketAddr, Vec<Inbox>>>,
+    routes: Mutex<Routes>,
 }
 
 impl Bind {
@@ -193,11 +203,11 @@ impl Bind {
         };
         Ok(Arc::new(Self {
             socket,
-            peers: Mutex::default(),
+            routes: Mutex::default(),
         }))
     }
 
-    fn register(self: &Arc<Self>, address: SocketAddr) -> io::Result<Endpoint> {
+    fn header_for(&self, address: SocketAddr) -> io::Result<Vec<u8>> {
         let mut header = Vec::new();
         if matches!(self.socket, Socket::Socks5(_)) {
             header.extend_from_slice(&[0; 3]);
@@ -209,25 +219,57 @@ impl Bind {
                 &mut header,
             )?;
         }
-        let (sender, packets) = mpsc::channel(QUEUE_SIZE);
+        Ok(header)
+    }
+
+    fn register(self: &Arc<Self>, address: SocketAddr) -> io::Result<Endpoint> {
         let address = canonical(address);
-        self.peers
-            .lock()
-            .unwrap()
-            .entry(address)
-            .or_default()
-            .push(sender);
+        let header = self.header_for(address)?;
+        let (sender, packets) = mpsc::channel(QUEUE_SIZE);
+        let id = {
+            let mut routes = self.routes.lock().unwrap();
+            let id = routes.next_id;
+            routes.next_id += 1;
+            routes
+                .by_address
+                .entry(address)
+                .or_default()
+                .push((id, sender.clone()));
+            routes.all.push((id, sender));
+            id
+        };
         Ok(Endpoint {
             bind: Arc::clone(self),
+            id,
             address,
             header,
             packets,
         })
     }
 
+    fn move_peer(&self, id: u64, previous: SocketAddr, next: SocketAddr) {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(peers) = routes.by_address.get_mut(&previous) {
+            peers.retain(|(entry_id, _)| *entry_id != id);
+            if peers.is_empty() {
+                routes.by_address.remove(&previous);
+            }
+        }
+        if let Some((_, sender)) = routes.all.iter().find(|(entry_id, _)| *entry_id == id) {
+            let sender = sender.clone();
+            routes
+                .by_address
+                .entry(next)
+                .or_default()
+                .push((id, sender));
+        }
+    }
+
     async fn run(self: Arc<Self>) -> io::Result<()> {
         let result = self.receive().await;
-        self.peers.lock().unwrap().clear();
+        let mut routes = self.routes.lock().unwrap();
+        routes.by_address.clear();
+        routes.all.clear();
         result
     }
 
@@ -249,11 +291,18 @@ impl Bind {
     }
 
     fn dispatch(&self, source: SocketAddr, payload: &[u8]) {
-        if let Some(peers) = self.peers.lock().unwrap().get(&canonical(source)) {
-            let packet = Arc::<[u8]>::from(payload);
-            for peer in peers {
-                let _ = peer.try_send(Arc::clone(&packet));
-            }
+        let source = canonical(source);
+        let routes = self.routes.lock().unwrap();
+        let targets = match routes.by_address.get(&source) {
+            Some(peers) if !peers.is_empty() => peers.as_slice(),
+            _ => routes.all.as_slice(),
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let packet = Arc::<[u8]>::from(payload);
+        for (_, peer) in targets {
+            let _ = peer.try_send((source, Arc::clone(&packet)));
         }
     }
 }
@@ -264,21 +313,39 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 
 pub(super) struct Endpoint {
     bind: Arc<Bind>,
+    id: u64,
     address: SocketAddr,
     header: Vec<u8>,
-    packets: mpsc::Receiver<Arc<[u8]>>,
+    packets: mpsc::Receiver<Packet>,
+}
+
+impl Endpoint {
+    fn roam(&mut self, next: SocketAddr) -> io::Result<()> {
+        let next = canonical(next);
+        if next == self.address {
+            return Ok(());
+        }
+        let header = self.bind.header_for(next)?;
+        self.bind.move_peer(self.id, self.address, next);
+        self.address = next;
+        self.header = header;
+        Ok(())
+    }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.packets.close();
-        let mut routes = self.bind.peers.lock().unwrap();
-        if let Some(peers) = routes.get_mut(&self.address) {
-            peers.retain(|sender| !sender.is_closed());
+        let mut routes = self.bind.routes.lock().unwrap();
+        if let Some(peers) = routes.by_address.get_mut(&self.address) {
+            peers.retain(|(id, sender)| *id != self.id && !sender.is_closed());
             if peers.is_empty() {
-                routes.remove(&self.address);
+                routes.by_address.remove(&self.address);
             }
         }
+        routes
+            .all
+            .retain(|(id, sender)| *id != self.id && !sender.is_closed());
     }
 }
 
@@ -342,16 +409,28 @@ impl Transport {
         Ok(())
     }
 
-    pub(super) async fn recv(&mut self, frame: &mut [u8]) -> io::Result<usize> {
+    pub(super) async fn recv(
+        &mut self,
+        frame: &mut [u8],
+    ) -> io::Result<(Option<SocketAddr>, usize)> {
         match self {
-            Self::Connected(Socket::Direct(socket)) => socket.recv(frame).await,
-            Self::Connected(Socket::Socks5(relay)) => relay.recv(frame).await,
+            Self::Connected(Socket::Direct(socket)) => Ok((None, socket.recv(frame).await?)),
+            Self::Connected(Socket::Socks5(relay)) => Ok((None, relay.recv(frame).await?)),
             Self::Shared(peer) => {
-                let packet = peer.packets.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+                let (source, packet) =
+                    peer.packets.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
                 frame[..packet.len()].copy_from_slice(&packet);
-                Ok(packet.len())
+                Ok((Some(source), packet.len()))
             }
         }
+    }
+
+    pub(super) fn roam(&mut self, next: SocketAddr) -> io::Result<bool> {
+        let Self::Shared(peer) = self else {
+            return Ok(false);
+        };
+        peer.roam(next)?;
+        Ok(true)
     }
 }
 
@@ -362,7 +441,7 @@ mod tests {
     async fn local_bind() -> Arc<Bind> {
         Arc::new(Bind {
             socket: Socket::Direct(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
-            peers: Mutex::default(),
+            routes: Mutex::default(),
         })
     }
 
@@ -377,16 +456,61 @@ mod tests {
             .register(SocketAddr::from(([127, 0, 0, 1], 8081)))
             .unwrap();
         bind.dispatch(mapped, b"before");
-        assert_eq!(&*first.packets.try_recv().unwrap(), b"before");
-        assert_eq!(&*second.packets.try_recv().unwrap(), b"before");
+        assert_eq!(
+            first.packets.try_recv().unwrap(),
+            (address, Arc::from(&b"before"[..]))
+        );
+        assert_eq!(
+            second.packets.try_recv().unwrap(),
+            (address, Arc::from(&b"before"[..]))
+        );
         assert!(other.packets.try_recv().is_err());
         drop(first);
         bind.dispatch(address, b"after");
-        assert_eq!(&*second.packets.try_recv().unwrap(), b"after");
-        assert_eq!(bind.peers.lock().unwrap()[&address].len(), 1);
+        assert_eq!(
+            second.packets.try_recv().unwrap(),
+            (address, Arc::from(&b"after"[..]))
+        );
+        assert_eq!(bind.routes.lock().unwrap().by_address[&address].len(), 1);
         drop(second);
         drop(other);
-        assert!(bind.peers.lock().unwrap().is_empty());
+        let routes = bind.routes.lock().unwrap();
+        assert!(routes.by_address.is_empty());
+        assert!(routes.all.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_source_fans_out_until_peer_roams() {
+        let bind = local_bind().await;
+        let first_addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let second_addr = SocketAddr::from(([127, 0, 0, 1], 8081));
+        let roamed = SocketAddr::from(([127, 0, 0, 1], 9090));
+        let mut first = bind.register(first_addr).unwrap();
+        let mut second = bind.register(second_addr).unwrap();
+        bind.dispatch(roamed, b"candidate");
+        assert_eq!(
+            first.packets.try_recv().unwrap(),
+            (roamed, Arc::from(&b"candidate"[..]))
+        );
+        assert_eq!(
+            second.packets.try_recv().unwrap(),
+            (roamed, Arc::from(&b"candidate"[..]))
+        );
+        second.roam(roamed).unwrap();
+        assert!(
+            !bind
+                .routes
+                .lock()
+                .unwrap()
+                .by_address
+                .contains_key(&second_addr)
+        );
+        bind.dispatch(roamed, b"pinned");
+        assert!(first.packets.try_recv().is_err());
+        assert_eq!(
+            second.packets.try_recv().unwrap(),
+            (roamed, Arc::from(&b"pinned"[..]))
+        );
     }
 
     #[tokio::test]
@@ -401,7 +525,10 @@ mod tests {
         }
         bind.dispatch(b, b"available");
         assert_eq!(full.packets.len(), QUEUE_SIZE);
-        assert_eq!(&*ready.packets.try_recv().unwrap(), b"available");
+        assert_eq!(
+            ready.packets.try_recv().unwrap(),
+            (b, Arc::from(&b"available"[..]))
+        );
     }
 
     #[tokio::test]

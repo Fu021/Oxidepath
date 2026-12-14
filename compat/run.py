@@ -243,6 +243,7 @@ from xhttp_dialer_cases import exercise_xhttp_dialer
 from wireguard_cases import exercise_wireguard
 from wireguard_confirmation_cases import exercise_wireguard_confirmation
 from wireguard_activation_cases import exercise_wireguard_activation
+from wireguard_resilience_cases import exercise_wireguard_resilience
 from wireguard_bind_cases import exercise_wireguard_bind
 from wireguard_worker_cases import exercise_wireguard_workers
 from wireguard_staging_cases import exercise_wireguard_staging
@@ -924,6 +925,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     results.update(exercise_amnezia_keepalive(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_confirmation(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_activation(binary, wireguard_fixture, running_service, socks_address))
+    results.update(exercise_wireguard_resilience(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_bind(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_workers(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_staging(binary, wireguard_fixture, running_service, socks_address))

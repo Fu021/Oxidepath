@@ -904,8 +904,8 @@ impl PeerSession {
                     None => return Ok(()),
                 },
                 received = self.transport.recv(&mut receive_buffer) => {
-                    let size = match received {
-                        Ok(size) if size >= 4 => size,
+                    let (received_source, size) = match received {
+                        Ok((source, size)) if size >= 4 => (source, size),
                         Ok(_) => continue,
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                         Err(error) => return Err(error),
@@ -920,22 +920,32 @@ impl PeerSession {
                     if self.timers.as_ref().is_some_and(|timers| !timers.permits_receive(&receive_buffer[span.clone()])) {
                         continue;
                     }
-                    let source = self.endpoint.borrow().ip();
+                    let source = received_source.map_or_else(|| self.endpoint.borrow().ip(), |addr| addr.ip());
                     let result = self.crypto.process(&mut receive_buffer, Some((source, span.clone())), &mut send_buffer).await?;
                     let packet = &receive_buffer[span];
-                    if let Some(timers) = &mut self.timers && authenticated(packet[0], &result) {
+                    let verified = authenticated(packet[0], &result);
+                    if let Some(timers) = &mut self.timers && verified {
                         let data = matches!(&result, TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..));
                         timers.received(packet, data);
                     }
-                    // The reference's unconnected UDP bind learns mapped IPv4 addresses.
-                    // Its per-endpoint override is keyed by the originally configured address.
-                    if let Some(reserved) = self.learned_ipv4_reserved
-                        && self.amnezia.is_none()
-                        && source.is_ipv4()
-                        && self.transport.learns_mapped_ipv4()
-                        && authenticated(packet[0], &result)
-                    {
-                        self.active_reserved = reserved;
+                    if verified {
+                        let mut roamed = false;
+                        if let Some(remote) = received_source
+                            && remote != *self.endpoint.borrow()
+                            && self.transport.roam(remote)?
+                        {
+                            self.endpoint.send_replace(remote);
+                            roamed = true;
+                        }
+                        // The reference's unconnected UDP bind learns mapped IPv4 addresses
+                        // and roamed endpoints. Its per-endpoint override is keyed by the
+                        // originally configured address.
+                        if let Some(reserved) = self.learned_ipv4_reserved
+                            && self.amnezia.is_none()
+                            && (roamed || (source.is_ipv4() && self.transport.learns_mapped_ipv4()))
+                        {
+                            self.active_reserved = reserved;
+                        }
                     }
                     confirm = packet[0] == 2 && matches!(result, TunnResult::Done);
                     flush = confirm || matches!(result, TunnResult::WriteToNetwork(_));
