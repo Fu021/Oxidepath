@@ -11,7 +11,10 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex as AsyncMutex,
+};
 use url::{Host, Url};
 
 use crate::{
@@ -28,9 +31,20 @@ use super::{
 mod h3;
 mod routed;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preferred {
+    Http,
+    Http3,
+}
+
 enum Transport {
     Http(Mutex<Option<CachedHttp>>),
     Http3(Box<h3::Client>),
+    PreferHttp3 {
+        http: Mutex<Option<CachedHttp>>,
+        http3: Box<h3::Client>,
+        choice: AsyncMutex<Option<Preferred>>,
+    },
 }
 
 struct CachedHttp {
@@ -56,8 +70,15 @@ impl Eq for HttpServer {}
 
 impl HttpServer {
     pub(crate) fn parse(value: &str) -> io::Result<Self> {
+        Self::parse_with(value, false)
+    }
+
+    pub(super) fn parse_with(value: &str, prefer_h3: bool) -> io::Result<Self> {
         let mut endpoint = Url::parse(value).map_err(io::Error::other)?;
-        let options = UpstreamOptions::parse(&endpoint)?;
+        let mut options = UpstreamOptions::parse(&endpoint)?;
+        if prefer_h3 && endpoint.scheme() == "https" && !options.http3 {
+            options.prefer_h3 = true;
+        }
         endpoint.set_fragment(None);
         endpoint.set_query(None);
         let port = endpoint
@@ -65,6 +86,12 @@ impl HttpServer {
             .ok_or(io::ErrorKind::InvalidInput)?;
         let transport = if options.http3 {
             Transport::Http3(Box::new(h3::Client::new(&options)?))
+        } else if options.prefer_h3 {
+            Transport::PreferHttp3 {
+                http: Mutex::new(None),
+                http3: Box::new(h3::Client::new(&options)?),
+                choice: AsyncMutex::new(None),
+            }
         } else {
             Transport::Http(Mutex::new(None))
         };
@@ -104,6 +131,36 @@ impl HttpServer {
             Transport::Http3(client) => {
                 self.exchange_with(request, |url| client.exchange_routed(dialer, target, url))
                     .await
+            }
+            Transport::PreferHttp3 { http3, choice, .. } => {
+                let selected = self
+                    .select_preferred(
+                        choice,
+                        http3.probe_routed(dialer, &target),
+                        self.probe_tls_routed(dialer, &target),
+                    )
+                    .await?;
+                let result = match selected {
+                    Preferred::Http3 => {
+                        self.exchange_with(request, |url| {
+                            http3.exchange_routed(dialer, target, url)
+                        })
+                        .await
+                    }
+                    Preferred::Http => {
+                        self.exchange_with(request, |url| {
+                            self.routed.exchange(&self.options, dialer, target, url)
+                        })
+                        .await
+                    }
+                };
+                if result.is_err() {
+                    let mut guard = choice.lock().await;
+                    if *guard == Some(selected) {
+                        *guard = None;
+                    }
+                }
+                result
             }
         }
     }
@@ -153,13 +210,91 @@ impl HttpServer {
         bootstrap: Option<&Arc<Bootstrap>>,
         request: &Message,
     ) -> io::Result<Message> {
-        self.exchange_with(request, |url| async {
-            match &self.transport {
-                Transport::Http(client) => self.exchange_http(client, bootstrap, url).await,
-                Transport::Http3(client) => client.exchange_direct(self, bootstrap, url).await,
+        match &self.transport {
+            Transport::Http(client) => {
+                self.exchange_with(request, |url| self.exchange_http(client, bootstrap, url))
+                    .await
             }
-        })
-        .await
+            Transport::Http3(client) => {
+                self.exchange_with(request, |url| client.exchange_direct(self, bootstrap, url))
+                    .await
+            }
+            Transport::PreferHttp3 {
+                http,
+                http3,
+                choice,
+            } => {
+                let selected = self
+                    .select_preferred(
+                        choice,
+                        http3.probe_direct(self, bootstrap),
+                        self.probe_tls_direct(bootstrap),
+                    )
+                    .await?;
+                let result = match selected {
+                    Preferred::Http3 => {
+                        self.exchange_with(request, |url| {
+                            http3.exchange_direct(self, bootstrap, url)
+                        })
+                        .await
+                    }
+                    Preferred::Http => {
+                        self.exchange_with(request, |url| self.exchange_http(http, bootstrap, url))
+                            .await
+                    }
+                };
+                if result.is_err() {
+                    let mut guard = choice.lock().await;
+                    if *guard == Some(selected) {
+                        *guard = None;
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    async fn select_preferred(
+        &self,
+        choice: &AsyncMutex<Option<Preferred>>,
+        quic: impl Future<Output = io::Result<()>>,
+        tls: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<Preferred> {
+        let mut guard = choice.lock().await;
+        if let Some(selected) = *guard {
+            return Ok(selected);
+        }
+        let selected = probe_preferred(quic, tls).await?;
+        *guard = Some(selected);
+        Ok(selected)
+    }
+
+    async fn probe_tls_direct(&self, bootstrap: Option<&Arc<Bootstrap>>) -> io::Result<()> {
+        let target = self.target()?;
+        let addresses: Vec<SocketAddr> = if let Some(address) = self.address() {
+            vec![address]
+        } else {
+            let resolver = BootstrapResolver {
+                bootstrap: Arc::clone(bootstrap.ok_or(io::ErrorKind::InvalidInput)?),
+                port: self.port,
+            };
+            resolver
+                .resolve(target.host.parse().map_err(io::Error::other)?)
+                .await
+                .map_err(io::Error::other)?
+                .collect()
+        };
+        let stream = egress::connect(&addresses, None).await?;
+        let client = self.routed.tls_client(&self.options, &target.host)?;
+        let _ = client.connect_stream(stream).await?;
+        Ok(())
+    }
+
+    async fn probe_tls_routed(&self, dialer: &Dialer<'_>, target: &Target) -> io::Result<()> {
+        let stream = dialer.tcp(target).await?;
+        let client = self.routed.tls_client(&self.options, &target.host)?;
+        let _ = client.connect_stream(stream).await?;
+        Ok(())
     }
 
     async fn exchange_with<Exchange, Fut>(
@@ -314,4 +449,65 @@ impl Resolve for BootstrapResolver {
 
 fn request_error(error: reqwest::Error) -> io::Error {
     io::Error::other(error.without_url())
+}
+
+async fn probe_preferred(
+    quic: impl Future<Output = io::Result<()>>,
+    tls: impl Future<Output = io::Result<()>>,
+) -> io::Result<Preferred> {
+    tokio::pin!(quic);
+    tokio::pin!(tls);
+    tokio::select! {
+        quic_result = &mut quic => match quic_result {
+            Ok(()) => Ok(Preferred::Http3),
+            Err(quic_error) => match tls.await {
+                Ok(()) => Ok(Preferred::Http),
+                Err(_) => Err(quic_error),
+            },
+        },
+        tls_result = &mut tls => match tls_result {
+            Ok(()) => Ok(Preferred::Http),
+            Err(tls_error) => match quic.await {
+                Ok(()) => Ok(Preferred::Http3),
+                Err(_) => Err(tls_error),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+
+    #[tokio::test]
+    async fn prefer_h3_selects_fastest_and_falls_back() {
+        assert_eq!(
+            probe_preferred(async { Ok(()) }, pending()).await.unwrap(),
+            Preferred::Http3
+        );
+        assert_eq!(
+            probe_preferred(pending(), async { Ok(()) }).await.unwrap(),
+            Preferred::Http
+        );
+        assert_eq!(
+            probe_preferred(async { Err(io::Error::other("no udp")) }, async { Ok(()) })
+                .await
+                .unwrap(),
+            Preferred::Http
+        );
+        assert_eq!(
+            probe_preferred(async { Ok(()) }, async { Err(io::Error::other("no tcp")) })
+                .await
+                .unwrap(),
+            Preferred::Http3
+        );
+        assert!(
+            probe_preferred(async { Err(io::Error::other("no udp")) }, async {
+                Err(io::Error::other("no tcp"))
+            })
+            .await
+            .is_err()
+        );
+    }
 }

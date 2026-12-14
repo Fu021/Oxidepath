@@ -68,7 +68,7 @@ struct Server {
 }
 
 impl Endpoint {
-    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+    fn parse(value: &str, prefer_h3: bool) -> Result<Self, Box<dyn Error>> {
         let address_only = value.split_once('#').map_or(value, |(address, _)| address);
         if matches!(address_only, "system" | "system://" | "dhcp://system") {
             return Ok(Self::System);
@@ -80,7 +80,11 @@ impl Endpoint {
             "udp" => Transport::Udp,
             "tcp" => Transport::Tcp,
             "tls" => return Ok(Self::Tls(Arc::new(TlsServer::parse(value)?))),
-            "http" | "https" => return Ok(Self::Http(Arc::new(HttpServer::parse(value)?))),
+            "http" | "https" => {
+                return Ok(Self::Http(Arc::new(HttpServer::parse_with(
+                    value, prefer_h3,
+                )?)));
+            }
             "quic" => return Ok(Self::Quic(Arc::new(QuicServer::parse(value)?))),
             "rcode" => {
                 let endpoint = url::Url::parse(value)?;
@@ -216,6 +220,7 @@ impl Upstreams {
             listen,
             "nameserver",
             config.respect_rules,
+            config.prefer_h3,
         )?;
         let mut bootstrap_servers = Vec::new();
         for server in parse_servers(
@@ -223,6 +228,7 @@ impl Upstreams {
             listen,
             "default-nameserver",
             false,
+            config.prefer_h3,
         )? {
             if !server.selector.is_direct() {
                 return Err("dns.default-nameserver requires a direct route".into());
@@ -245,12 +251,13 @@ impl Upstreams {
             listen,
             "proxy-server-nameserver",
             false,
+            config.prefer_h3,
         )?;
         let proxy_policy = config
             .proxy_server_nameserver_policy
             .take()
             .unwrap_or_default()
-            .compile(listen, sources, false)?;
+            .compile(listen, sources, false, config.prefer_h3)?;
         if proxy_policy.is_some() && proxy.is_empty() {
             return Err(
                 "dns.proxy-server-nameserver-policy requires proxy-server-nameserver".into(),
@@ -263,6 +270,7 @@ impl Upstreams {
                 listen,
                 "direct-nameserver",
                 false,
+                config.prefer_h3,
             )?,
             direct_follow_policy: config.direct_nameserver_follow_policy,
             proxy,
@@ -271,7 +279,7 @@ impl Upstreams {
                 .nameserver_policy
                 .take()
                 .unwrap_or_default()
-                .compile(listen, sources, config.respect_rules)?,
+                .compile(listen, sources, config.respect_rules, config.prefer_h3)?,
             fallback: Fallback::parse(config, listen, sources.geodata)?,
             bootstrap: Arc::new(Bootstrap {
                 servers: bootstrap_servers.into(),
@@ -448,12 +456,13 @@ fn parse_servers(
     listen: Option<SocketAddr>,
     field: &str,
     respect_rules: bool,
+    prefer_h3: bool,
 ) -> Result<Vec<Arc<Server>>, Box<dyn Error>> {
     let mut servers = Vec::new();
     for value in values {
         let fragment = value.split_once('#').map_or("", |(_, fragment)| fragment);
         let selector = Selector::parse(fragment, respect_rules)?;
-        let endpoint = Endpoint::parse(value)?;
+        let endpoint = Endpoint::parse(value, prefer_h3)?;
         endpoint.check_listen(listen, field)?;
         let server = Arc::new(Server { endpoint, selector });
         if !servers.contains(&server) {

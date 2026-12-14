@@ -1,25 +1,27 @@
 use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex};
 
 use hickory_proto::op::Message;
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::client::TlsStream;
+use tokio_util::either::Either;
 
 use crate::{
     egress,
     outbound::{TlsClient, tls_dns_client},
 };
 
-use super::{encrypted::EncryptedTarget, exchange_frame, route::Dialer};
+use super::{
+    encrypted::EncryptedTarget,
+    exchange_frame,
+    route::{Dialer, Tcp},
+};
 
 const MAX_IDLE_CONNECTIONS: usize = 8;
 
 pub(crate) struct TlsServer {
     target: EncryptedTarget,
     client: TlsClient,
-    idle: Mutex<VecDeque<TlsStream<TcpStream>>>,
+    idle: Mutex<VecDeque<TlsStream<Tcp>>>,
 }
 
 impl PartialEq for TlsServer {
@@ -59,12 +61,13 @@ impl TlsServer {
             return self
                 .exchange_with(packet, request, || async {
                     let addresses = self.target.addresses(dialer.bootstrap).await?;
-                    egress::connect(&addresses, None).await
+                    egress::connect(&addresses, None).await.map(Either::Left)
                 })
                 .await;
         }
-        let tunnel = dialer.tcp(&self.target()).await?;
-        self.exchange_on(tunnel, packet, request).await
+        let target = self.target();
+        self.exchange_with(packet, request, || dialer.tcp(&target))
+            .await
     }
 
     pub(crate) fn target(&self) -> crate::tunnel::Target {
@@ -87,8 +90,10 @@ impl TlsServer {
     ) -> io::Result<Message> {
         let address = self.address().ok_or(io::ErrorKind::InvalidInput)?;
         let addresses = [address];
-        self.exchange_with(packet, request, || egress::connect(&addresses, None))
-            .await
+        self.exchange_with(packet, request, || async {
+            egress::connect(&addresses, None).await.map(Either::Left)
+        })
+        .await
     }
 
     async fn exchange_with<Dial, Fut>(
@@ -99,10 +104,12 @@ impl TlsServer {
     ) -> io::Result<Message>
     where
         Dial: Fn() -> Fut,
-        Fut: Future<Output = io::Result<TcpStream>>,
+        Fut: Future<Output = io::Result<Tcp>>,
     {
         loop {
-            let idle = self.idle.lock().unwrap().pop_back();
+            let idle = (!self.target.options.disable_reuse)
+                .then(|| self.idle.lock().unwrap().pop_back())
+                .flatten();
             let reused = idle.is_some();
             let mut stream = match idle {
                 Some(stream) => stream,

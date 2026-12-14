@@ -74,6 +74,7 @@ enum EnhancedMode {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RawDnsConfig {
     enable: bool,
+    prefer_h3: bool,
     listen: String,
     listen_routing_mark: i64,
     ipv6: bool,
@@ -103,6 +104,7 @@ impl Default for RawDnsConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            prefer_h3: false,
             listen: String::new(),
             listen_routing_mark: 0,
             ipv6: false,

@@ -51,6 +51,26 @@ impl Client {
         })
     }
 
+    pub(super) async fn probe_direct(
+        &self,
+        server: &HttpServer,
+        bootstrap: Option<&Arc<Bootstrap>>,
+    ) -> io::Result<()> {
+        self.session(|| self.connect_direct(server, bootstrap))
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn probe_routed(
+        &self,
+        dialer: &Dialer<'_>,
+        target: &Target,
+    ) -> io::Result<()> {
+        self.session(|| dialer.quic(&self.config, target))
+            .await
+            .map(|_| ())
+    }
+
     pub(super) async fn exchange_direct(
         &self,
         server: &HttpServer,

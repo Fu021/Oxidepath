@@ -26,6 +26,7 @@ pub(super) struct UpstreamOptions {
     pub(super) name_cert_verify: String,
     pub(super) disable_reuse: bool,
     pub(super) http3: bool,
+    pub(super) prefer_h3: bool,
 }
 
 impl UpstreamOptions {

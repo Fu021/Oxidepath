@@ -66,6 +66,7 @@ impl RawPolicy {
         listen: Option<SocketAddr>,
         sources: RuleSources<'_>,
         respect_rules: bool,
+        prefer_h3: bool,
     ) -> Result<Option<Policy>, Box<dyn Error>> {
         if self.0.is_empty() {
             return Ok(None);
@@ -77,8 +78,14 @@ impl RawPolicy {
                 Addresses::Single(address) => std::slice::from_ref(address),
                 Addresses::Multiple(addresses) => addresses.as_slice(),
             };
-            let servers: Arc<[Arc<Server>]> =
-                parse_servers(addresses, listen, "nameserver-policy", respect_rules)?.into();
+            let servers: Arc<[Arc<Server>]> = parse_servers(
+                addresses,
+                listen,
+                "nameserver-policy",
+                respect_rules,
+                prefer_h3,
+            )?
+            .into();
             let rule_set_list = patterns
                 .split_once(':')
                 .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))

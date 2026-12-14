@@ -50,7 +50,13 @@ impl Fallback {
         if config.fallback.is_empty() {
             return Ok(None);
         }
-        let servers = parse_servers(&config.fallback, listen, "fallback", config.respect_rules)?;
+        let servers = parse_servers(
+            &config.fallback,
+            listen,
+            "fallback",
+            config.respect_rules,
+            config.prefer_h3,
+        )?;
         let filter = &mut config.fallback_filter;
         let geoip = filter
             .geoip

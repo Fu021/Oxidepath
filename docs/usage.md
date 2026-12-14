@@ -1785,7 +1785,7 @@ DNS 查询命中过期缓存时先返回 TTL 为一秒的旧记录，再在后�
 
 DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853`，两者均支持连接复用与断线重连。DoT 可附加 `#disable-reuse=true` 关闭复用。DoQ 使用 TLS 1.3、`doq` ALPN 和 RFC 9250 报文格式。
 
-DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游。附加 `#h3=true` 可强制使用 HTTP/3，并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。多个 URL 片段选项用 `&` 拼接。
+DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游。设置 `dns.prefer-h3: true` 时，所有 HTTPS DoH 上游会并行探测 QUIC 与 TLS，优先使用更快的 HTTP/3 并在不可用时自动回退到 HTTP/2 或 HTTP/1.1；附加 `#h3=true` 则强制仅使用 HTTP/3（不回退）并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。多个 URL 片段选项用 `&` 拼接。
 
 `nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
 
@@ -1795,7 +1795,7 @@ DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-qu
 
 `#RULES` 按当前模式和规则选择连接 DNS 上游的出站。此时匹配的是上游服务器的地址和端口，域名上游先用引导 DNS 解析。`dns.respect-rules: true` 会把 `nameserver`、`fallback` 和 `nameserver-policy` 中未指定路由的地址按 `#RULES` 处理。启用它时需配置非空 `proxy-server-nameserver` 供代理节点解析。显式 `#DIRECT` 可覆盖这项默认行为。
 
-DoT 和 HTTP/1.1、HTTP/2 DoH 通过代理、代理组或 `#RULES` 选路时，每次查询重新建立上游连接。DoQ 和 HTTP/3 DoH 经代理时复用 QUIC 连接。Linux 上普通 UDP/TCP DNS、DoT、DoH 和 DoQ 的路由片段也可指定网卡名，回环目标会跳过绑定。`default-nameserver` 仅接受直连。
+DoT、DoQ 以及 HTTP/1.1、HTTP/2、HTTP/3 DoH 通过代理、代理组或 `#RULES` 选路时均会复用既有连接，并在连接断开时自动重拨恢复（DoT 可通过 `#disable-reuse=true` 禁用复用）。Linux 上普通 UDP/TCP DNS、DoT、DoH 和 DoQ 的路由片段也可指定网卡名，回环目标会跳过绑定。`default-nameserver` 仅接受直连。
 
 `dns.direct-nameserver` 为 `DIRECT` 和 `COMPATIBLE` 出站配置独立的目标域名上游，适用于 TCP 和 UDP。省略或设为空列表时沿用普通 DNS。可填写 `system` 使用 Linux `/etc/resolv.conf` 中的服务器。设置 `direct-nameserver-follow-policy: true` 后，匹配 `nameserver-policy` 的域名优先使用该策略。直连解析使用独立缓存，控制器清理 DNS 缓存时也会清理它。
 
