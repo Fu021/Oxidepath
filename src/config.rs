@@ -19,6 +19,7 @@ use crate::{
     inbound::{
         Binding, Protocol,
         access::{Access, DefaultListeners, Lan, ListenerPatch},
+        legacy,
         named::{NamedListener, RawListener},
         tcp_options::TcpOptions,
         tunnel::{RawTunnel, Tunnel},
@@ -123,6 +124,49 @@ struct RawConfig {
     secret: String,
     tls: crate::controller::tls::Material,
     experimental: RawExperimental,
+    ss_config: String,
+    vmess_config: String,
+    tuic_server: legacy::TuicServer,
+    #[serde(rename = "ntp")]
+    _ntp: RawNtp,
+    #[serde(rename = "iptables")]
+    _iptables: RawIptables,
+    #[serde(rename = "clash-for-android")]
+    _clash_for_android: RawClashForAndroid,
+    #[serde(rename = "external-controller-pipe")]
+    _external_controller_pipe: String,
+}
+
+// mihomo accepts these sections on every platform. Oxidepath parses them
+// for compatibility; NTP and iptables management are not implemented.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+#[allow(dead_code)]
+struct RawNtp {
+    enable: bool,
+    server: String,
+    port: i64,
+    interval: i64,
+    dialer_proxy: String,
+    write_to_system: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+#[allow(dead_code)]
+struct RawIptables {
+    enable: bool,
+    inbound_interface: String,
+    bypass: Vec<String>,
+    dns_redirect: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+#[allow(dead_code)]
+struct RawClashForAndroid {
+    append_system_dns: bool,
+    ui_subtitle_pattern: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -194,6 +238,7 @@ struct RawProfile {
 pub struct Config {
     pub(crate) active_named: OnceLock<Vec<Binding>>,
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
+    pub(crate) legacy: RwLock<legacy::State>,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Config>,
@@ -242,6 +287,8 @@ pub struct Settings {
 pub struct SettingsPatch {
     #[serde(flatten)]
     pub(crate) listeners: ListenerPatch,
+    #[serde(flatten)]
+    pub(crate) legacy: legacy::Patch,
     mode: Option<Mode>,
     find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
@@ -400,6 +447,14 @@ impl Config {
         Ok(Self {
             active_named: OnceLock::new(),
             named_listeners,
+            legacy: RwLock::new(legacy::State {
+                settings: legacy::Settings {
+                    ss_config: raw.ss_config,
+                    vmess_config: raw.vmess_config,
+                    tuic_server: raw.tuic_server,
+                },
+                active: Default::default(),
+            }),
             tunnels,
             #[cfg(target_os = "linux")]
             tun,

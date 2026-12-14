@@ -234,6 +234,28 @@ rules:
 
 `http`、`socks` 和 `mixed` 监听器可同时配置 `certificate` 和 `private-key`，使 TCP 客户端通过 TLS 接入。`client-auth-type` 和 `client-auth-cert` 的用法与下文的 VLESS 监听器相同。SOCKS5 的 UDP ASSOCIATE 通过 TLS 控制连接协商，UDP 数据报仍按标准 SOCKS5 格式直接发送到监听端口。
 
+### 顶层 Shadowsocks、VMess 和 TUIC 入站
+
+兼容 mihomo 的旧式写法，`ss-config` 和 `vmess-config` 分别以 URL 启动 Shadowsocks 和 VMess 入站，`tuic-server` 启动 TUIC 入站：
+
+```yaml
+ss-config: ss://aes-128-gcm:password@127.0.0.1:8388
+vmess-config: vmess://alice:b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:10086
+tuic-server:
+  enable: true
+  listen: 127.0.0.1:8443
+  users:
+    00000000-0000-0000-0000-000000000001: password
+  certificate: ./server.crt
+  private-key: ./server.key
+```
+
+`ss-config` 的用户名部分是加密方式，密码部分是密钥，监听同时提供 TCP 和 UDP。`vmess-config` 的用户名作为入站用户名，密码部分是 UUID，用户的 `alterId` 为 1。URL 的协议名不作区分，主机留空时监听所有地址；以逗号分隔的多个地址须使用同一 IP。`tuic-server` 支持 `token`、`users`、`congestion-controller`、`max-idle-time`（默认 15000 毫秒）、`authentication-timeout`（默认 1000 毫秒）、`alpn`（默认 `h3`）、`max-udp-relay-packet-size`（默认 1500）和 `cwnd`。
+
+三者的入站名称分别是 `DEFAULT-SHADOWSOCKS`、`DEFAULT-VMESS` 和 `DEFAULT-TUIC`，可用于 `IN-NAME` 规则。它们与默认端口一样，普通 `PUT /configs` 不会改动，需要强制重载、`SIGHUP` 或 `PATCH /configs` 才会更新；设置未变化的入站保持运行。`PATCH /configs` 的 `tuic-server` 中未给出的字段沿用上次的值，`enable` 省略时视为 `false`。`GET /configs` 以 mihomo 的格式返回运行中的入站，未运行时 `ss-config` 和 `vmess-config` 为空字符串。URL 或证书无效、端口被占用时，配置检查仍会通过，入站不启动并在日志中报告原因。
+
+配置中的 `ntp`、`iptables`、`clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
+
 ## Linux 透明代理
 
 开发版可接收防火墙重定向的流量。`redir-port` 接收 REDIRECT 转发的 TCP，也会尝试在同一端口接收 TPROXY 转发的 UDP。后者在连接列表中显示为 `DEFAULT-TPROXY`。`tproxy-port` 接收 TPROXY 转发的 TCP 和 UDP。

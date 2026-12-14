@@ -25,7 +25,7 @@ use crate::{
     inbound::{
         Binding, Protocol,
         access::ListenerPatch,
-        mieru as mieru_inbound,
+        legacy, mieru as mieru_inbound,
         named::NamedListener,
         quic as quic_inbound, shadowsocks as shadowsocks_inbound, socks5_udp, tcp,
         tcp_options::TcpOptions,
@@ -215,6 +215,7 @@ impl Snapshot {
 
 struct Services {
     named: HashMap<Arc<str>, Arc<NamedListener>>,
+    legacy: [Option<legacy::Active>; 3],
     inbounds: HashMap<Binding, InboundService>,
     tunnels: HashMap<Tunnel, TunnelService>,
     #[cfg(target_os = "linux")]
@@ -302,6 +303,7 @@ impl Runtime {
             current: RwLock::new(Arc::new(snapshot)),
             services: Arc::new(Mutex::new(Services {
                 named: HashMap::new(),
+                legacy: Default::default(),
                 inbounds: HashMap::new(),
                 tunnels: HashMap::new(),
                 #[cfg(target_os = "linux")]
@@ -320,7 +322,8 @@ impl Runtime {
         let snapshot = runtime.snapshot();
         {
             let mut services = runtime.services.lock().await;
-            let pending = bind_listeners(&mut services, &snapshot.config, true).await;
+            let pending =
+                bind_listeners(&mut services, &snapshot.config, &runtime.directory, true).await;
             runtime.replace(&mut services, pending).await;
             runtime.watch_providers(&mut services, &snapshot);
         }
@@ -375,8 +378,15 @@ impl Runtime {
             let mut services = runtime.services.lock().await;
             let snapshot = runtime.snapshot();
             let config = &snapshot.config;
-            let pending =
+            let mut pending =
                 bind_defaults(&mut services, config, std::mem::take(&mut patch.listeners)).await;
+            let legacy = config
+                .legacy
+                .read()
+                .unwrap()
+                .settings
+                .patched(std::mem::take(&mut patch.legacy));
+            pending.extend(bind_legacy(&mut services, config, &runtime.directory, legacy).await);
             config.patch(patch);
             for (key, bound) in pending {
                 runtime.spawn_inbound(&mut services, key, bound);
@@ -531,6 +541,7 @@ impl Runtime {
         if !force {
             *config.inbound.defaults.get_mut().unwrap() =
                 previous.config.inbound.defaults.read().unwrap().clone();
+            *config.legacy.get_mut().unwrap() = previous.config.legacy.read().unwrap().clone();
         }
         if !replace_controller || config.controller_ui.is_none() {
             config
@@ -557,7 +568,7 @@ impl Runtime {
             Arc::clone(&previous.loading),
         ));
         let _loading = ReloadGuard::begin(&snapshot.loading);
-        let pending = bind_listeners(&mut services, &snapshot.config, force).await;
+        let pending = bind_listeners(&mut services, &snapshot.config, &self.directory, force).await;
         if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous.resolver) {
             resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
         }
@@ -826,9 +837,14 @@ async fn stop_named(services: &mut Services, name: &str) {
 async fn bind_listeners(
     services: &mut Services,
     config: &Config,
+    directory: &Path,
     force: bool,
 ) -> Vec<(Binding, BoundInbound)> {
     let mut pending = Vec::new();
+    if force {
+        let legacy = config.legacy.read().unwrap().settings.clone();
+        pending.extend(bind_legacy(services, config, directory, legacy).await);
+    }
     // A replacement closes only its own name. Removed names and default
     // listeners still own their sockets while new names try to bind.
     for (name, listener) in &config.named_listeners {
@@ -902,6 +918,65 @@ fn bind_named(
     };
     pending.push((key, bound));
     Ok(())
+}
+
+/// Starts the top-level legacy inbounds whose settings changed, keeping the
+/// unchanged ones running.
+async fn bind_legacy(
+    services: &mut Services,
+    config: &Config,
+    directory: &Path,
+    settings: legacy::Settings,
+) -> Vec<(Binding, BoundInbound)> {
+    let mut pending = Vec::new();
+    let requested = settings.requested(directory);
+    for (slot, requested) in services.legacy.iter_mut().zip(requested) {
+        if let (Some(active), Some(requested)) = (&*slot, &requested)
+            && active.identity == requested.identity
+        {
+            continue;
+        }
+        if let Some(active) = slot.take() {
+            let keys = services
+                .inbounds
+                .keys()
+                .filter(|key| key.name.as_deref() == Some(&*active.listener.name))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                services.inbounds.remove(&key).unwrap().stop().await;
+            }
+        }
+        let Some(requested) = requested else {
+            continue;
+        };
+        let listener = match requested.listener {
+            Ok(listener) => Arc::new(listener),
+            Err(error) => {
+                eprintln!("oxidepath: legacy inbound: {error}");
+                continue;
+            }
+        };
+        let mut bound = Vec::new();
+        let started = listener
+            .bindings()
+            .try_for_each(|key| bind_named(key, config.inbound_tcp, &mut bound));
+        if let Err(error) = started {
+            eprintln!("oxidepath: listener {}: {error}", listener.name);
+            continue;
+        }
+        pending.extend(bound);
+        *slot = Some(legacy::Active {
+            identity: requested.identity,
+            view: requested.view,
+            listener,
+        });
+    }
+    *config.legacy.write().unwrap() = legacy::State {
+        settings,
+        active: services.legacy.clone(),
+    };
+    pending
 }
 
 async fn bind_defaults(

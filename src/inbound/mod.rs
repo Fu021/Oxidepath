@@ -28,6 +28,7 @@ mod http;
 mod hysteria2;
 mod hysteria2_realm;
 mod jls;
+pub(crate) mod legacy;
 pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;
@@ -177,6 +178,7 @@ impl Binding {
                 .named_listeners
                 .get(name)
                 .cloned()
+                .or_else(|| snapshot.config.legacy.read().unwrap().listener(name))
                 .map(Listener::Named),
             None => Some(Listener::Default(self.protocol)),
         }

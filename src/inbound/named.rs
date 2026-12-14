@@ -238,6 +238,11 @@ impl NamedListener {
         Ok(named)
     }
 
+    pub(crate) fn from_value(value: serde_json::Value, directory: &Path) -> Result<Self, String> {
+        let raw = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        Self::parse(raw, directory)
+    }
+
     fn parse(raw: RawListener, directory: &Path) -> Result<Self, String> {
         let address = match raw.listen.as_deref().filter(|listen| !listen.is_empty()) {
             Some(listen) => listen

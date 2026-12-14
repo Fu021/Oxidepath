@@ -129,6 +129,9 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("mixed-port".into(), json!(port(Protocol::Mixed)));
     fields.insert("redir-port".into(), json!(port(Protocol::Redir)));
     fields.insert("tproxy-port".into(), json!(port(Protocol::Tproxy)));
+    for (key, value) in config.legacy.read().unwrap().controller_fields() {
+        fields.insert(key.into(), value);
+    }
     fields.insert("inbound-tfo".into(), json!(config.inbound_tcp.fast_open));
     fields.insert("inbound-mptcp".into(), json!(config.inbound_tcp.multipath));
     #[cfg(target_os = "linux")]
