@@ -1789,13 +1789,13 @@ DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-qu
 
 `nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
 
-域名上游通过 `dns.default-nameserver` 解析。该字段接受以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
+域名上游通过 `dns.default-nameserver` 解析。该字段接受 `system`/`system://` 及以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器，并可通过 `#代理名`、`#代理组名` 或 `#REJECT` 指定路由。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
 在 DNS 上游地址后加 `#代理名` 或 `#代理组名`，例如 `'https://dns.example/dns-query#DNS出口'`，即可把上游连接交给对应出站。带空格的名称可写成 `#DNS%20Relay`。普通 UDP DNS、DoQ 和 HTTP/3 DoH 可经启用 UDP 的 AnyTLS、SOCKS5、Shadowsocks、Trojan、VLESS、VMess、Snell、Hysteria2 或 TUIC 出站转发；HTTP 出站不能转发 UDP。
 
 `#RULES` 按当前模式和规则选择连接 DNS 上游的出站。此时匹配的是上游服务器的地址和端口，域名上游先用引导 DNS 解析。`dns.respect-rules: true` 会把 `nameserver`、`fallback` 和 `nameserver-policy` 中未指定路由的地址按 `#RULES` 处理。启用它时需配置非空 `proxy-server-nameserver` 供代理节点解析。显式 `#DIRECT` 可覆盖这项默认行为。
 
-DoT、DoQ 以及 HTTP/1.1、HTTP/2、HTTP/3 DoH 通过代理、代理组或 `#RULES` 选路时均会复用既有连接，并在连接断开时自动重拨恢复（DoT 可通过 `#disable-reuse=true` 禁用复用）。Linux 上普通 UDP/TCP DNS、DoT、DoH 和 DoQ 的路由片段也可指定网卡名，回环目标会跳过绑定。`default-nameserver` 仅接受直连。
+DoT、DoQ 以及 HTTP/1.1、HTTP/2、HTTP/3 DoH 通过代理、代理组或 `#RULES` 选路时均会复用既有连接，并在连接断开时自动重拨恢复（DoT 可通过 `#disable-reuse=true` 禁用复用）。Linux 上普通 UDP/TCP DNS、DoT、DoH 和 DoQ 的路由片段也可指定网卡名，回环目标会跳过绑定。`default-nameserver` 同样接受显式代理、代理组和直连片段。
 
 `dns.direct-nameserver` 为 `DIRECT` 和 `COMPATIBLE` 出站配置独立的目标域名上游，适用于 TCP 和 UDP。省略或设为空列表时沿用普通 DNS。可填写 `system` 使用 Linux `/etc/resolv.conf` 中的服务器。设置 `direct-nameserver-follow-policy: true` 后，匹配 `nameserver-policy` 的域名优先使用该策略。直连解析使用独立缓存，控制器清理 DNS 缓存时也会清理它。
 

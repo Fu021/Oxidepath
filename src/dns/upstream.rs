@@ -1,9 +1,11 @@
 use std::{
     error::Error,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
-    sync::{Arc, OnceLock},
+    pin::Pin,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use hickory_proto::{
@@ -171,32 +173,15 @@ pub(super) struct Upstreams {
 }
 
 struct Bootstrap {
-    servers: Arc<[BootstrapServer]>,
+    weak: Weak<Bootstrap>,
+    resolver: OnceLock<Weak<Resolver>>,
+    servers: Arc<[Arc<Server>]>,
     hosts: Arc<Hosts>,
     listen: Option<SocketAddr>,
     ipv6: bool,
     ipv6_timeout: std::time::Duration,
     cache: OnceLock<Arc<QueryCache>>,
     cache_size: NonZeroUsize,
-}
-
-#[derive(Clone)]
-enum BootstrapServer {
-    Numeric(NumericServer),
-    Tls(Arc<TlsServer>),
-    Http(Arc<HttpServer>),
-    Quic(Arc<QuicServer>),
-}
-
-impl BootstrapServer {
-    async fn exchange(self, packet: &[u8], request: &Message) -> io::Result<Message> {
-        match self {
-            Self::Numeric(server) => server.exchange_direct(packet, request).await,
-            Self::Tls(server) => server.exchange_numeric(packet, request).await,
-            Self::Http(server) => server.exchange_direct(None, request).await,
-            Self::Quic(server) => server.exchange_numeric(request).await,
-        }
-    }
 }
 
 impl Upstreams {
@@ -231,20 +216,16 @@ impl Upstreams {
             false,
             config.prefer_h3,
         )? {
-            if !server.selector.is_direct() {
-                return Err("dns.default-nameserver requires a direct route".into());
-            }
-            let server = match server.endpoint.clone() {
-                Endpoint::Numeric(server) => BootstrapServer::Numeric(server),
-                Endpoint::Tls(server) if server.address().is_some() => BootstrapServer::Tls(server),
-                Endpoint::Http(server) if server.address().is_some() => {
-                    BootstrapServer::Http(server)
-                }
-                Endpoint::Quic(server) if server.address().is_some() => {
-                    BootstrapServer::Quic(server)
-                }
-                _ => return Err("dns.default-nameserver requires numeric addresses".into()),
+            let valid = match &server.endpoint {
+                Endpoint::Numeric(_) | Endpoint::System => true,
+                Endpoint::Tls(tls) => tls.address().is_some(),
+                Endpoint::Http(http) => http.address().is_some(),
+                Endpoint::Quic(quic) => quic.address().is_some(),
+                Endpoint::Rcode(_) => false,
             };
+            if !valid {
+                return Err("dns.default-nameserver requires numeric addresses".into());
+            }
             bootstrap_servers.push(server);
         }
         let proxy = parse_servers(
@@ -282,7 +263,9 @@ impl Upstreams {
                 .unwrap_or_default()
                 .compile(listen, sources, config.respect_rules, config.prefer_h3)?,
             fallback: Fallback::parse(config, listen, sources.geodata)?,
-            bootstrap: Arc::new(Bootstrap {
+            bootstrap: Arc::new_cyclic(|weak| Bootstrap {
+                weak: weak.clone(),
+                resolver: OnceLock::new(),
                 servers: bootstrap_servers.into(),
                 hosts,
                 listen,
@@ -292,6 +275,10 @@ impl Upstreams {
                 cache_size: config.resolved_cache_max_size(),
             }),
         })
+    }
+
+    pub(super) fn bind_resolver(&self, resolver: Weak<Resolver>) {
+        let _ = self.bootstrap.resolver.set(resolver);
     }
 
     pub(super) fn has_proxy_servers(&self) -> bool {
@@ -475,45 +462,67 @@ fn parse_servers(
 }
 
 impl Bootstrap {
-    async fn addresses(&self, host: &str, port: u16) -> Vec<SocketAddr> {
-        if let Some(addresses) = self.hosts.addresses(host) {
-            return addresses
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .filter(|address| Some(*address) != self.listen)
-                .collect();
-        }
-        let cache = Arc::clone(
-            self.cache
-                .get_or_init(|| Arc::new(QueryCache::new(self.cache_size))),
-        );
-        let servers = Arc::clone(&self.servers);
-        lookup_addresses_with(host, self.ipv6, self.ipv6_timeout, move |request| {
-            let cache = Arc::clone(&cache);
-            let servers = Arc::clone(&servers);
-            async move {
-                cache
-                    .query(&request, |request| {
-                        let servers = Arc::clone(&servers);
-                        async move {
-                            first_response(
-                                &servers,
-                                &request,
-                                |server, packet, request| async move {
-                                    server.exchange(&packet, &request).await
-                                },
-                            )
-                            .await
-                        }
-                    })
-                    .await
+    fn addresses<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(addresses) = self.hosts.addresses(host) {
+                return addresses
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .filter(|address| Some(*address) != self.listen)
+                    .collect();
             }
+            let Some(bootstrap) = self.weak.upgrade() else {
+                return Vec::new();
+            };
+            let Some(resolver) = self.resolver.get().and_then(Weak::upgrade) else {
+                return Vec::new();
+            };
+            let cache = Arc::clone(
+                self.cache
+                    .get_or_init(|| Arc::new(QueryCache::new(self.cache_size))),
+            );
+            let servers = Arc::clone(&self.servers);
+            let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
+            lookup_addresses_with(host, self.ipv6, self.ipv6_timeout, move |request| {
+                let cache = Arc::clone(&cache);
+                let servers = Arc::clone(&servers);
+                let bootstrap = Arc::clone(&bootstrap);
+                let resolver = Arc::clone(&resolver);
+                let chain = chain.clone();
+                async move {
+                    cache
+                        .query(&request, |request| {
+                            let servers = Arc::clone(&servers);
+                            let bootstrap = Arc::clone(&bootstrap);
+                            let resolver = Arc::clone(&resolver);
+                            let chain = chain.clone();
+                            async move {
+                                first_response(&servers, &request, |server, packet, request| {
+                                    let bootstrap = Arc::clone(&bootstrap);
+                                    let resolver = Arc::clone(&resolver);
+                                    let chain = chain.clone();
+                                    PROXY_LOOKUPS.scope(chain, async move {
+                                        server
+                                            .exchange(bootstrap, resolver, &packet, &request)
+                                            .await
+                                    })
+                                })
+                                .await
+                            }
+                        })
+                        .await
+                }
+            })
+            .await
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .filter(|address| Some(*address) != self.listen)
+            .collect()
         })
-        .await
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .filter(|address| Some(*address) != self.listen)
-        .collect()
     }
 }
 

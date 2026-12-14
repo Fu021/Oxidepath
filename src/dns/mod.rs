@@ -757,38 +757,41 @@ pub(crate) enum Lookup {
 impl Resolver {
     pub fn new(config: &Arc<Config>, warn: bool) -> Option<Arc<Self>> {
         let dns = config.dns.as_ref()?;
-        Some(Arc::new_cyclic(|weak| Self {
-            config: Arc::clone(config),
-            weak: weak.clone(),
-            cache: QueryCache::new(dns.cache_max_size),
-            direct_cache: dns
-                .upstreams
-                .has_direct_servers()
-                .then(|| QueryCache::new(dns.cache_max_size)),
-            proxy_cache: dns
-                .upstreams
-                .has_proxy_servers()
-                .then(|| QueryCache::new(dns.cache_max_size)),
-            mapping: dns
-                .map_hosts
-                .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap()))),
-            fake_ipv4: dns
-                .fake_ip
-                .as_ref()
-                .and_then(|fake| {
-                    fake.ipv4
-                        .map(|network| FakePool::new(network, fake.store_ipv4.clone(), warn))
-                })
-                .map(Mutex::new),
-            fake_ipv6: dns
-                .fake_ip
-                .as_ref()
-                .filter(|_| dns.ipv6)
-                .and_then(|fake| {
-                    fake.ipv6
-                        .map(|network| FakePool::new(network, fake.store_ipv6.clone(), warn))
-                })
-                .map(Mutex::new),
+        Some(Arc::new_cyclic(|weak| {
+            dns.upstreams.bind_resolver(weak.clone());
+            Self {
+                config: Arc::clone(config),
+                weak: weak.clone(),
+                cache: QueryCache::new(dns.cache_max_size),
+                direct_cache: dns
+                    .upstreams
+                    .has_direct_servers()
+                    .then(|| QueryCache::new(dns.cache_max_size)),
+                proxy_cache: dns
+                    .upstreams
+                    .has_proxy_servers()
+                    .then(|| QueryCache::new(dns.cache_max_size)),
+                mapping: dns
+                    .map_hosts
+                    .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap()))),
+                fake_ipv4: dns
+                    .fake_ip
+                    .as_ref()
+                    .and_then(|fake| {
+                        fake.ipv4
+                            .map(|network| FakePool::new(network, fake.store_ipv4.clone(), warn))
+                    })
+                    .map(Mutex::new),
+                fake_ipv6: dns
+                    .fake_ip
+                    .as_ref()
+                    .filter(|_| dns.ipv6)
+                    .and_then(|fake| {
+                        fake.ipv6
+                            .map(|network| FakePool::new(network, fake.store_ipv6.clone(), warn))
+                    })
+                    .map(Mutex::new),
+            }
         }))
     }
 

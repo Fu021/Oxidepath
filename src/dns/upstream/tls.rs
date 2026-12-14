@@ -83,19 +83,6 @@ impl TlsServer {
         exchange_frame(self.client.connect_stream(stream).await?, packet, request).await
     }
 
-    pub(super) async fn exchange_numeric(
-        &self,
-        packet: &[u8],
-        request: &Message,
-    ) -> io::Result<Message> {
-        let address = self.address().ok_or(io::ErrorKind::InvalidInput)?;
-        let addresses = [address];
-        self.exchange_with(packet, request, || async {
-            egress::connect(&addresses, None).await.map(Either::Left)
-        })
-        .await
-    }
-
     async fn exchange_with<Dial, Fut>(
         &self,
         packet: &[u8],

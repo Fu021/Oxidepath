@@ -55,6 +55,7 @@ from dns_quic_route_cases import exercise_dns_quic_routes
 from dns_reuse_h3_cases import exercise_dns_reuse_h3
 from dns_ipv6_timeout_cases import exercise_dns_ipv6_timeout
 from doh_redirect_and_override_cases import exercise_doh_redirect_and_overrides
+from dns_bootstrap_proxy_cases import exercise_dns_bootstrap_proxy
 from group_resilience_cases import exercise_group_resilience
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
@@ -1046,6 +1047,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_dns_ipv6_timeout(binary, running_service, check_config))
     results.update(exercise_doh_redirect_and_overrides(binary, xhttp_h3_fixture, running_service))
+    results.update(exercise_dns_bootstrap_proxy(
+        binary, doq_fixture, xhttp_h3_fixture, running_service, check_config
+    ))
     results.update(exercise_group_resilience(binary, running_service, check_config, echo_origin))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))

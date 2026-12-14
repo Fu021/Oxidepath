@@ -99,10 +99,6 @@ impl QuicServer {
         .await
     }
 
-    pub(super) async fn exchange_numeric(&self, request: &Message) -> io::Result<Message> {
-        self.exchange_with(request, || self.open_numeric()).await
-    }
-
     async fn exchange_with<Open, Fut>(&self, request: &Message, open: Open) -> io::Result<Message>
     where
         Open: Fn() -> Fut,
@@ -156,11 +152,6 @@ impl QuicServer {
             connection: connection.clone(),
         });
         Ok((connection, false))
-    }
-
-    async fn open_numeric(&self) -> io::Result<(Endpoint, Connection)> {
-        let address = self.address().ok_or(io::ErrorKind::InvalidInput)?;
-        quic::connect(&self.client_config, address, &self.target.host).await
     }
 
     async fn invalidate(&self, stable_id: usize, code: VarInt) {
