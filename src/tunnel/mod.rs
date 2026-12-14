@@ -366,6 +366,14 @@ async fn dial_chain(
     Ok((chained_stream(stream), remote))
 }
 
+// A background reconnect belongs to the same chain as the initial dial.
+pub(crate) fn inherit_dialer_path<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    DIALER_PATH.scope(
+        DIALER_PATH.try_with(Clone::clone).unwrap_or_default(),
+        future,
+    )
+}
+
 // Capture the current path before moving an outbound dial to another task.
 pub(crate) fn with_dialer_path<F: Future>(
     owner: &str,

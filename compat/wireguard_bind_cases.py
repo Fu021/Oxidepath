@@ -20,7 +20,7 @@ from wireguard_cases import (
 
 
 @contextmanager
-def observe_bind(hosts, ports, socks, socks_address, migrate):
+def observe_bind(hosts, ports, socks, socks_address, migrate, replacement=None):
     # The two fixtures only speak IPv4. Map the advertised addresses to
     # separate local sockets and preserve the reply path of each request.
     with (
@@ -37,6 +37,8 @@ def observe_bind(hosts, ports, socks, socks_address, migrate):
         endpoints = [sock.getsockname()[:2] for sock in destinations]
         headers = [bytes(3) + socks_address(*addr) for addr in endpoints]
         listeners = [relay_socket] if socks else destinations
+        if replacement is not None:
+            listeners.append(replacement)
         servers = [upstream4, upstream6]
         for server, port in zip(servers, ports):
             server.connect((LOOPBACK, port))
@@ -49,18 +51,22 @@ def observe_bind(hosts, ports, socks, socks_address, migrate):
                 for sock in select.select(listeners + servers, [], [], 0.05)[0]:
                     packet, source = sock.recvfrom(65535)
                     if sock in servers:
-                        i, client = clients[servers.index(sock)]
+                        i, client, listener = clients[servers.index(sock)]
                         header = headers[i] if socks else b''
-                        listeners[0 if socks else i].sendto(header + packet, client)
+                        listener.sendto(header + packet, client)
                     else:
                         if socks:
+                            # Once the proxy advertises its new UDP port the old
+                            # port no longer forwards, even for existing clients.
+                            if replacement is not None and control.udp_relay is replacement and sock is not replacement:
+                                continue
                             i = next(i for i, header in enumerate(headers) if packet.startswith(header))
                             packet = packet[len(headers[i]):]
                         else:
                             i = listeners.index(sock)
                         # Both addresses of the second peer use the same fixture.
                         peer = 0 if i == 0 else 1
-                        clients[peer] = i, source
+                        clients[peer] = i, source, sock
                         sources[i].add(source[1])
                         servers[peer].send(packet)
 

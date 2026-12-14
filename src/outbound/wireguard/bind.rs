@@ -18,19 +18,16 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use super::{Dialing, MAX_PACKET, QUEUE_SIZE, WireGuard};
+use super::{
+    Dialing, MAX_PACKET, QUEUE_SIZE, WireGuard,
+    relay::{self, Destination, Relay},
+};
 use crate::{
     config::Config,
     dns::Resolver,
     egress,
-    outbound::{
-        Entry, Policy,
-        datagram::DatagramTransport,
-        encode_socks_address,
-        shadowsocks::decode_datagram,
-        socks5::{Socks5Controls, Socks5Datagrams},
-    },
-    tunnel::{Network, Target, inner, select_dialer, statistics::Guard},
+    outbound::{Policy, encode_socks_address},
+    tunnel::{Network, Target, select_dialer},
 };
 
 type PreparedPeer<F> = (SocketAddr, oneshot::Sender<Transport>, Arc<AtomicBool>, F);
@@ -95,7 +92,7 @@ impl Binding {
                     let transport = Transport::open(
                         &dialer,
                         &dialing,
-                        shared.as_ref().map(|(bind, _)| bind),
+                        shared.as_ref(),
                         address,
                         &config,
                         resolver.as_ref(),
@@ -119,12 +116,11 @@ impl Binding {
                     open.await??
                 }
             };
-            let bind = opened.map(|(bind, control)| {
-                active.spawn(Arc::clone(&bind).run(control));
-                bind
-            });
+            if let Some(bind) = &opened {
+                active.spawn(Arc::clone(bind).run());
+            }
             start_peers(&mut active);
-            let _ = published.0.set(bind);
+            let _ = published.0.set(opened);
             // The device owns all its peer and receive tasks. A failure or
             // cancellation tears them down together.
             active
@@ -146,12 +142,9 @@ fn configure(socket: &UdpSocket) {
     let _ = socket.set_send_buffer_size(BUFFER_SIZE);
 }
 
-enum Socket {
+pub(super) enum Socket {
     Direct(UdpSocket),
-    Socks5 {
-        datagrams: Socks5Datagrams,
-        guard: Option<Guard>,
-    },
+    Socks5(Relay),
 }
 
 type Inbox = mpsc::Sender<Arc<[u8]>>;
@@ -170,12 +163,9 @@ impl Bind {
         first: SocketAddr,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(Arc<Self>, Option<Socks5Controls>)> {
+    ) -> io::Result<Arc<Self>> {
         let mut selected = None;
-        let target = Target {
-            host: "0.0.0.0".into(),
-            port: 0,
-        };
+        let target = relay::unspecified();
         if !dialer.is_empty() {
             let selection = select_dialer(config, dialer, &target, Network::Udp)?;
             if !selection.udp {
@@ -183,25 +173,10 @@ impl Bind {
             }
             selected = Some(selection);
         }
-        let (socket, control) = match selected {
-            Some(selection) if !selection.policy.is_direct() => {
-                let Policy::Proxy(entry) = &selection.policy else {
-                    return Err(io::ErrorKind::Unsupported.into());
-                };
-                let Entry::Socks5(proxy) = entry.as_ref() else {
-                    return Err(io::ErrorKind::Unsupported.into());
-                };
-                let association = proxy.associate(config, resolver).await?;
-                let remote = proxy.server.host.clone();
-                let guard = inner::register(config, selection, &target, remote, "udp");
-                (
-                    Socket::Socks5 {
-                        datagrams: association.datagrams,
-                        guard,
-                    },
-                    Some(association.control),
-                )
-            }
+        let socket = match selected {
+            Some(selection) if !selection.policy.is_direct() => Socket::Socks5(
+                Relay::open(dialer, Destination::Shared(selection), config, resolver).await?,
+            ),
             direct => {
                 let options = match direct.as_ref().map(|s| &s.policy) {
                     Some(Policy::Proxy(entry)) => entry
@@ -213,21 +188,18 @@ impl Bind {
                 };
                 let socket = egress::udp_dual_stack_with(first, options).await?;
                 configure(&socket);
-                (Socket::Direct(socket), None)
+                Socket::Direct(socket)
             }
         };
-        Ok((
-            Arc::new(Self {
-                socket,
-                peers: Mutex::default(),
-            }),
-            control,
-        ))
+        Ok(Arc::new(Self {
+            socket,
+            peers: Mutex::default(),
+        }))
     }
 
     fn register(self: &Arc<Self>, address: SocketAddr) -> io::Result<Endpoint> {
         let mut header = Vec::new();
-        if matches!(self.socket, Socket::Socks5 { .. }) {
+        if matches!(self.socket, Socket::Socks5(_)) {
             header.extend_from_slice(&[0; 3]);
             encode_socks_address(
                 &Target {
@@ -253,28 +225,8 @@ impl Bind {
         })
     }
 
-    async fn run(self: Arc<Self>, control: Option<Socks5Controls>) -> io::Result<()> {
-        let result = if let Some(mut control) = control {
-            let mut cancelled = match &self.socket {
-                Socket::Socks5 {
-                    guard: Some(guard), ..
-                } => Some(guard.cancelled.clone()),
-                _ => None,
-            };
-            tokio::select! {
-                result = self.receive() => result,
-                () = control.closed() => Err(io::ErrorKind::ConnectionAborted.into()),
-                () = async {
-                    if let Some(receiver) = &mut cancelled {
-                        let _ = receiver.wait_for(|v| *v).await;
-                    } else {
-                        std::future::pending().await
-                    }
-                } => Err(io::ErrorKind::ConnectionAborted.into()),
-            }
-        } else {
-            self.receive().await
-        };
+    async fn run(self: Arc<Self>) -> io::Result<()> {
+        let result = self.receive().await;
         self.peers.lock().unwrap().clear();
         result
     }
@@ -287,19 +239,10 @@ impl Bind {
                     let (size, source) = socket.recv_from(&mut frame).await?;
                     (source, &frame[..size])
                 }
-                Socket::Socks5 { datagrams, guard } => {
-                    let size = datagrams.recv(&mut frame).await?;
-                    let Some((source, packet)) = frame[..size]
-                        .strip_prefix(&[0, 0, 0])
-                        .and_then(decode_datagram)
-                    else {
-                        continue;
-                    };
-                    if let Some(guard) = guard {
-                        guard.downloaded(packet.len());
-                    }
-                    (source, packet)
-                }
+                Socket::Socks5(relay) => match relay.recv_from(&mut frame).await? {
+                    Some(packet) => packet,
+                    None => continue,
+                },
             };
             self.dispatch(source, payload);
         }
@@ -340,7 +283,7 @@ impl Drop for Endpoint {
 }
 
 pub(super) enum Transport {
-    Connected(DatagramTransport),
+    Connected(Socket),
     Shared(Endpoint),
 }
 
@@ -356,17 +299,16 @@ impl Transport {
         if let Some(bind) = bind {
             return Ok(Self::Shared(bind.register(address)?));
         }
-        let transport = DatagramTransport::open_with(
-            address,
-            dialer,
-            config,
-            resolver,
-            dialing.socket_options(),
-        )
-        .await?;
-        if let DatagramTransport::Direct(socket) = &transport {
-            configure(socket);
-        }
+        let transport = if dialer.is_empty() {
+            let socket = egress::udp_with(address, dialing.socket_options()).await?;
+            socket.connect(address).await?;
+            configure(&socket);
+            Socket::Direct(socket)
+        } else {
+            Socket::Socks5(
+                Relay::open(dialer, Destination::Connected(address), config, resolver).await?,
+            )
+        };
         Ok(Self::Connected(transport))
     }
 
@@ -376,7 +318,12 @@ impl Transport {
 
     pub(super) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         let peer = match self {
-            Self::Connected(transport) => return transport.send(packet).await,
+            Self::Connected(Socket::Direct(socket)) => {
+                return socket.send(packet).await.map(|_| ());
+            }
+            Self::Connected(Socket::Socks5(relay)) => {
+                return relay.send(packet, packet.len()).await;
+            }
             Self::Shared(peer) => peer,
         };
         match &peer.bind.socket {
@@ -385,14 +332,11 @@ impl Transport {
                     .send_to(packet, egress::dual_stack_target(socket, peer.address))
                     .await?;
             }
-            Socket::Socks5 { datagrams, guard } => {
+            Socket::Socks5(relay) => {
                 let mut frame = Vec::with_capacity(peer.header.len() + packet.len());
                 frame.extend_from_slice(&peer.header);
                 frame.extend_from_slice(packet);
-                datagrams.send(&frame).await?;
-                if let Some(guard) = guard {
-                    guard.uploaded(packet.len());
-                }
+                relay.send(&frame, packet.len()).await?;
             }
         }
         Ok(())
@@ -400,7 +344,8 @@ impl Transport {
 
     pub(super) async fn recv(&mut self, frame: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Connected(transport) => transport.recv(frame).await,
+            Self::Connected(Socket::Direct(socket)) => socket.recv(frame).await,
+            Self::Connected(Socket::Socks5(relay)) => relay.recv(frame).await,
             Self::Shared(peer) => {
                 let packet = peer.packets.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
                 frame[..packet.len()].copy_from_slice(&packet);
@@ -467,6 +412,12 @@ mod tests {
                 assert!(check_dialer_cycle("outer").is_err());
                 assert!(check_dialer_cycle("device").is_err());
                 assert!(check_dialer_cycle("relay").is_ok());
+                tokio::spawn(crate::tunnel::inherit_dialer_path(async {
+                    assert!(check_dialer_cycle("device").is_err());
+                    assert!(check_dialer_cycle("outer").is_err());
+                }))
+                .await
+                .unwrap();
             }))
             .await
             .unwrap();

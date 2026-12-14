@@ -1,5 +1,6 @@
 mod amnezia;
 mod bind;
+mod relay;
 mod workers;
 
 use std::{
