@@ -108,7 +108,8 @@ use sudoku::{Sudoku, SudokuOptions};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{
     CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
-    connect_http_origin, connect_origin, https_dns_config, quic_dns_config, tls_dns_client,
+    connect_http_origin, connect_origin, https_dns_config, parse_custom_certificates,
+    quic_dns_config, set_custom_roots, tls_dns_client,
 };
 use trojan::{Trojan, TrojanOptions};
 pub(crate) use trojan::{

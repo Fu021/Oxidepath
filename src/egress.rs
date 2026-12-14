@@ -17,6 +17,7 @@ const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK: Duration = Duration::from_millis(300);
 
 static TCP_CONCURRENT: AtomicBool = AtomicBool::new(false);
+static IP4P_CONVERT: AtomicBool = AtomicBool::new(false);
 static KEEP_ALIVE_IDLE: AtomicI64 = AtomicI64::new(0);
 static KEEP_ALIVE_INTERVAL: AtomicI64 = AtomicI64::new(0);
 static KEEP_ALIVE_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -27,6 +28,7 @@ static DEFAULT_INTERFACE: RwLock<Option<Arc<str>>> = RwLock::new(None);
 #[derive(Clone, Default)]
 pub(crate) struct Defaults {
     pub(crate) tcp_concurrent: bool,
+    pub(crate) dialer_ip4p_convert: bool,
     pub(crate) keep_alive_idle: i64,
     pub(crate) keep_alive_interval: i64,
     pub(crate) disable_keep_alive: bool,
@@ -61,12 +63,27 @@ impl SocketOptions<'_> {
 
 pub(crate) fn configure(defaults: &Defaults) {
     set_tcp_concurrent(defaults.tcp_concurrent);
+    IP4P_CONVERT.store(defaults.dialer_ip4p_convert, Ordering::Relaxed);
     KEEP_ALIVE_IDLE.store(defaults.keep_alive_idle, Ordering::Relaxed);
     KEEP_ALIVE_INTERVAL.store(defaults.keep_alive_interval, Ordering::Relaxed);
     KEEP_ALIVE_DISABLED.store(defaults.disable_keep_alive, Ordering::Relaxed);
     set_default_interface(&defaults.interface);
     // mihomo stores the mark as a 32-bit integer.
     DEFAULT_MARK.store(defaults.routing_mark as u32, Ordering::Relaxed);
+}
+
+fn convert_ip4p(address: SocketAddr) -> SocketAddr {
+    if IP4P_CONVERT.load(Ordering::Relaxed)
+        && let SocketAddr::V6(v6) = address
+    {
+        let octets = v6.ip().octets();
+        if octets[0] == 0x20 && octets[1] == 0x01 && octets[2] == 0x00 && octets[3] == 0x00 {
+            let port = u16::from_be_bytes([octets[10], octets[11]]);
+            let ip = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+            return SocketAddr::from((ip, port));
+        }
+    }
+    address
 }
 
 pub(crate) fn set_tcp_concurrent(concurrent: bool) {
@@ -173,6 +190,7 @@ async fn dial_addresses(
         let mut attempts = addresses
             .iter()
             .map(|&address| async move {
+                let address = convert_ip4p(address);
                 let stream = connect_one(address, options).await?;
                 Ok((stream, address))
             })
@@ -184,9 +202,10 @@ async fn dial_addresses(
             }
         }
     } else {
-        for address in addresses {
-            match connect_one(*address, options).await {
-                Ok(stream) => return Ok((stream, *address)),
+        for &address in addresses {
+            let address = convert_ip4p(address);
+            match connect_one(address, options).await {
+                Ok(stream) => return Ok((stream, address)),
                 Err(error) => last = error,
             }
         }
@@ -605,5 +624,26 @@ mod linux {
             return None;
         }
         INTERFACES.read().unwrap().as_ref()?.device(address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip4p_converts_when_enabled_and_preserves_other_addresses() {
+        let encoded: SocketAddr = "[2001:0:0:0:0:1f90:7f00:1]:9".parse().unwrap();
+        let plain_v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let plain_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        IP4P_CONVERT.store(false, Ordering::Relaxed);
+        assert_eq!(convert_ip4p(encoded), encoded);
+
+        IP4P_CONVERT.store(true, Ordering::Relaxed);
+        assert_eq!(convert_ip4p(encoded), "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(convert_ip4p(plain_v6), plain_v6);
+        assert_eq!(convert_ip4p(plain_v4), plain_v4);
+        IP4P_CONVERT.store(false, Ordering::Relaxed);
     }
 }

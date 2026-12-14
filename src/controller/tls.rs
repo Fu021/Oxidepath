@@ -27,6 +27,8 @@ pub(crate) struct Material {
     private_key: String,
     client_auth_type: String,
     client_auth_cert: String,
+    #[serde(rename = "custom-certifactes")]
+    pub(crate) custom_certificates: Vec<String>,
 }
 
 #[derive(Clone)]

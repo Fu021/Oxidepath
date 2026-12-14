@@ -108,6 +108,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 - Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理、DNS 和端口转发 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
+- `experimental.dialer-ip4p-convert: true` 在 TCP 拨号时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental` 中的 `fingerprints`、`quic-go-disable-gso` 和 `quic-go-disable-ecn` 可通过配置检查，但不改变行为。
+- `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。
 
 `GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
 

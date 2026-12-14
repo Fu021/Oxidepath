@@ -83,7 +83,7 @@ impl Client {
             .retain(|group| group.name() != hybrid.name());
         provider.kx_groups.insert(0, hybrid);
         let roots = rustls::RootCertStore {
-            roots: super::tls::NATIVE_ROOTS.roots.clone(),
+            roots: super::tls::active_roots().roots.clone(),
         };
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

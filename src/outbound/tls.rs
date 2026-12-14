@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     fs, io,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, RwLock},
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -56,15 +56,61 @@ pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     roots
 });
 
+static ACTIVE_ROOTS: LazyLock<RwLock<Arc<RootCertStore>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(NATIVE_ROOTS.clone())));
+
+pub(super) fn active_roots() -> Arc<RootCertStore> {
+    Arc::clone(&ACTIVE_ROOTS.read().unwrap())
+}
+
+pub(crate) fn parse_custom_certificates(entries: &[String]) -> Vec<CertificateDer<'static>> {
+    let mut certificates = Vec::new();
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parsed = CertificateDer::pem_slice_iter(entry.as_bytes())
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        if parsed.is_empty() {
+            let der = CertificateDer::from(entry.as_bytes().to_vec());
+            if ParsedCertificate::try_from(&der).is_ok() {
+                parsed.push(der);
+            } else {
+                eprintln!("oxidepath: invalid tls.custom-certifactes entry ignored");
+            }
+        }
+        certificates.extend(parsed);
+    }
+    certificates
+}
+
+pub(crate) fn set_custom_roots(certificates: &[CertificateDer<'static>]) {
+    let mut roots = NATIVE_ROOTS.clone();
+    if !certificates.is_empty() {
+        roots.add_parsable_certificates(certificates.iter().cloned());
+    }
+    *ACTIVE_ROOTS.write().unwrap() = Arc::new(roots);
+}
+
 static ORIGIN_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| origin_connector(Vec::new()));
 static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
     LazyLock::new(|| origin_connector(vec![b"h2".to_vec(), b"http/1.1".to_vec()]));
 
 fn origin_connector(alpn: Vec<Vec<u8>>) -> TlsConnector {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = Arc::new(default_provider());
+    let signatures = provider.signature_verification_algorithms;
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("TLS provider supports the default versions")
-        .with_root_certificates(Arc::new(NATIVE_ROOTS.clone()))
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Verifier {
+            certificates: CertificateCheck {
+                check: Check::Trusted,
+                name: None,
+            },
+            signatures,
+        }))
         .with_no_client_auth();
     config.alpn_protocols = alpn;
     TlsConnector::from(Arc::new(config))
@@ -596,14 +642,18 @@ impl CertificateCheck {
         now: UnixTime,
         signatures: WebPkiSupportedAlgorithms,
     ) -> Result<(), Error> {
+        let active;
         let (roots, chain, name) = match self.check {
             Check::Skip => return Ok(()),
             Check::ChainOnly(ref roots) => (Cow::Borrowed(roots), intermediates, None),
-            Check::Trusted => (
-                Cow::Borrowed(&*NATIVE_ROOTS),
-                intermediates,
-                Some(self.name.as_ref().unwrap_or(server_name)),
-            ),
+            Check::Trusted => {
+                active = active_roots();
+                (
+                    Cow::Borrowed(active.as_ref()),
+                    intermediates,
+                    Some(self.name.as_ref().unwrap_or(server_name)),
+                )
+            }
             Check::Pinned(expected) => {
                 if matches_fingerprint(end_entity, &expected) {
                     return Ok(());

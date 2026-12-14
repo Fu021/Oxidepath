@@ -122,6 +122,19 @@ struct RawConfig {
     external_ui_url: Option<String>,
     secret: String,
     tls: crate::controller::tls::Material,
+    experimental: RawExperimental,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct RawExperimental {
+    #[serde(rename = "fingerprints")]
+    _fingerprints: Vec<String>,
+    #[serde(rename = "quic-go-disable-gso")]
+    _quic_go_disable_gso: bool,
+    #[serde(rename = "quic-go-disable-ecn")]
+    _quic_go_disable_ecn: bool,
+    dialer_ip4p_convert: bool,
 }
 
 pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.34";
@@ -205,6 +218,7 @@ pub struct Config {
     pub(crate) global_ua: String,
     pub(crate) unified_delay: bool,
     pub(crate) connection_manager: Option<Arc<Manager>>,
+    custom_roots: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     dialing: RwLock<egress::Defaults>,
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
@@ -382,6 +396,7 @@ impl Config {
         tunnels.extend(named_tunnels);
         #[cfg(target_os = "linux")]
         let tun = raw.tun.parse(&raw.dns, ipv6)?;
+        let custom_roots = crate::outbound::parse_custom_certificates(&raw.tls.custom_certificates);
         Ok(Self {
             active_named: OnceLock::new(),
             named_listeners,
@@ -433,8 +448,10 @@ impl Config {
             outbounds,
             unified_delay: raw.unified_delay,
             connection_manager: None,
+            custom_roots,
             dialing: RwLock::new(egress::Defaults {
                 tcp_concurrent: raw.tcp_concurrent,
+                dialer_ip4p_convert: raw.experimental.dialer_ip4p_convert,
                 keep_alive_idle: raw.keep_alive_idle,
                 keep_alive_interval: raw.keep_alive_interval,
                 disable_keep_alive: raw.disable_keep_alive,
@@ -488,6 +505,7 @@ impl Config {
 
     pub(crate) fn configure_egress(&self) {
         egress::configure(&self.dialing.read().unwrap());
+        crate::outbound::set_custom_roots(&self.custom_roots);
     }
 
     pub fn log_level(&self) -> LogLevel {

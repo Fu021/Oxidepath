@@ -26,7 +26,7 @@
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
-| 全局连接与测速选项 | `tcp-concurrent` 并发拨号，可通过 `PATCH /configs` 切换。双栈测试覆盖默认地址族并发及偏好地址族卡住时的约 300 毫秒回退。代理节点解析使用静态 `hosts`。Linux TCP 入站和出站保活、默认出口网卡及路由标记的回环例外、控制器回显及 PATCH 生效范围。Linux mixed、命名 HTTP、DNS 和端口转发监听的 `inbound-tfo`、`inbound-mptcp`、内核禁用回退及重载后的套接字选项。`unified-delay` 在同一 HTTP/1.1 连接发送第二次 HEAD，连接关闭时沿用首次结果。 | 双栈拨号的更多失败顺序、保活包间隔及其他入站、非回环网卡绑定与路由标记组合、其他平台的套接字选项、测速 HTTPS 和连接异常边界 |
+| 全局连接与测速选项 | `tcp-concurrent` 并发拨号，可通过 `PATCH /configs` 切换。双栈测试覆盖默认地址族并发及偏好地址族卡住时的约 300 毫秒回退。代理节点解析使用静态 `hosts`。Linux TCP 入站和出站保活、默认出口网卡及路由标记的回环例外、控制器回显及 PATCH 生效范围。Linux mixed、命名 HTTP、DNS 和端口转发监听的 `inbound-tfo`、`inbound-mptcp`、内核禁用回退及重载后的套接字选项。`unified-delay` 在同一 HTTP/1.1 连接发送第二次 HEAD，连接关闭时沿用首次结果。`experimental.dialer-ip4p-convert` 对直连 IP4P 字面量、DNS AAAA 结果和 HTTP 代理节点地址的转换及关闭时不转换，`experimental` 其余字段的配置校验。`tls.custom-certifactes` 的有效与无效条目校验，自定义 CA 用于 DoH、DoT 与 HTTPS 规则集下载，重载移除后立即撤销信任。 | 双栈拨号的更多失败顺序、保活包间隔及其他入站、非回环网卡绑定与路由标记组合、其他平台的套接字选项、测速 HTTPS 和连接异常边界 |
 | 命名直连出站 | `type: direct` 经选择组转发 TCP 和 UDP。覆盖 IPv4/IPv6 地址族限制、Linux 节点级 TCP Fast Open、MPTCP 和内核回退、非回环套接字的出接口与路由标记、控制器回显、经命名直连的 TCP/UDP DNS 上游。 | 多地址偏好与并发拨号组合、跨平台选项及更多拨号链组合 |
 | 命名 DNS 和拒绝出站 | `type: dns` 和 `type: reject` 可经选择组应用。覆盖 TCP DNS 帧、UDP 应答源、DNS 禁用时的 `SERVFAIL`、拒绝后关闭 TCP、丢弃 UDP，以及控制器字段。 | 长连接跨重载、异常及大报文边界 |
 | HTTP CONNECT 和 SOCKS5 节点拨号 | 节点地址族、Linux TCP Fast Open、MPTCP 和禁用时回退、出口网卡与路由标记。覆盖内联订阅、SOCKS5 UDP 中继，以及 `dialer-proxy` 使用内置或命名直连时的套接字选项。 | 多地址并发及更多拨号链和平台组合 |

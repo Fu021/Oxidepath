@@ -123,7 +123,7 @@ impl ShadowQuic {
             .ok_or_else(|| invalid("invalid or missing port"))?;
         let versions = versions(&options.quic_versions)?;
         let roots = rustls::RootCertStore {
-            roots: super::tls::NATIVE_ROOTS.roots.clone(),
+            roots: super::tls::active_roots().roots.clone(),
         };
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         let hybrid = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
