@@ -366,6 +366,16 @@ async fn dial_chain(
     Ok((chained_stream(stream), remote))
 }
 
+// Capture the current path before moving an outbound dial to another task.
+pub(crate) fn with_dialer_path<F: Future>(
+    owner: &str,
+    future: F,
+) -> impl Future<Output = F::Output> + use<F> {
+    let mut path = DIALER_PATH.try_with(Clone::clone).unwrap_or_default();
+    path.push(owner.to_owned());
+    DIALER_PATH.scope(path, future)
+}
+
 pub(crate) fn dial_via_proxy<'a>(
     owner: &'a str,
     name: &'a str,
@@ -375,23 +385,19 @@ pub(crate) fn dial_via_proxy<'a>(
 ) -> BoxFuture<'a, io::Result<(BoxedProxyStream, IpAddr)>> {
     Box::pin(async move {
         check_dialer_cycle(owner)?;
-        let mut path = DIALER_PATH.try_with(Clone::clone).unwrap_or_default();
-        path.push(owner.to_owned());
-        DIALER_PATH
-            .scope(path, async {
-                let selected = select_dialer(config, name, target, Network::Tcp)?;
-                let mut target = target.clone();
-                if selected.policy.is_direct()
-                    && let Some(ip) = config.hosts.resolve(&target.host).1
-                {
-                    target.host = ip.to_string();
-                }
-                let (stream, remote) =
-                    dial_policy(&selected.policy, &target, config, resolver).await?;
-                let stream = inner::track_tcp(config, selected, &target, remote, Box::new(stream));
-                Ok((stream, remote))
-            })
-            .await
+        with_dialer_path(owner, async {
+            let selected = select_dialer(config, name, target, Network::Tcp)?;
+            let mut target = target.clone();
+            if selected.policy.is_direct()
+                && let Some(ip) = config.hosts.resolve(&target.host).1
+            {
+                target.host = ip.to_string();
+            }
+            let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
+            let stream = inner::track_tcp(config, selected, &target, remote, Box::new(stream));
+            Ok((stream, remote))
+        })
+        .await
     })
 }
 

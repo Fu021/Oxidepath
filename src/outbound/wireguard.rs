@@ -1,4 +1,5 @@
 mod amnezia;
+mod bind;
 mod workers;
 
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bind::{Binding, Transport};
 use boringtun::{
     noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
@@ -20,7 +22,7 @@ use boringtun::{
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
@@ -33,7 +35,6 @@ use crate::{
 
 use super::{
     Dialing, HealthHistory,
-    datagram::DatagramTransport,
     group::invalid,
     ip_dns::{RemoteDns, Stack, Tunnel},
     ip_udp::{UdpPorts, UdpSockets},
@@ -350,42 +351,28 @@ impl WireGuard {
         Ok(session)
     }
 
-    async fn open_transport(
-        &self,
-        endpoint: SocketAddr,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<DatagramTransport> {
-        let transport = DatagramTransport::open_with(
-            endpoint,
-            &self.dialer_proxy,
-            config,
-            resolver,
-            self.dialing.socket_options(),
-        )
-        .await?;
-        // A handshake can release a whole backlog before the peer task
-        // resumes. Match the WireGuard socket request, subject to OS limits.
-        if let DatagramTransport::Direct(socket) = &transport {
-            const BUFFER_SIZE: usize = 7 << 20;
-            let socket = socket2::SockRef::from(socket);
-            let _ = socket.set_recv_buffer_size(BUFFER_SIZE);
-            let _ = socket.set_send_buffer_size(BUFFER_SIZE);
-        }
-        Ok(transport)
-    }
-
     async fn refresh(
         &self,
         session: &Session,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<()> {
+        let Some(binding) = session.binding.opened() else {
+            return Ok(());
+        };
         let mut updates = Vec::new();
         for (peer, current) in self.peers.iter().zip(&session.peers) {
             let endpoint = peer.resolve(config, resolver).await?;
             if *current.endpoint.borrow() != endpoint {
-                let transport = self.open_transport(endpoint, config, resolver).await?;
+                let transport = Transport::open(
+                    &self.dialer_proxy,
+                    &self.dialing,
+                    binding.as_ref(),
+                    endpoint,
+                    config,
+                    resolver,
+                )
+                .await?;
                 updates.push((
                     current,
                     PeerUpdate {
@@ -448,7 +435,7 @@ impl WireGuard {
             .transpose()?
             .map(Arc::new);
         let legacy = amnezia.as_ref().is_some_and(|profile| !profile.is_v3());
-        let mut transports = Vec::with_capacity(self.peers.len());
+        let mut prepared = Vec::with_capacity(self.peers.len());
         let mut senders = Vec::with_capacity(self.peers.len());
         let mut routes = Vec::with_capacity(self.peers.len());
         for (index, peer) in self.peers.iter().enumerate() {
@@ -462,16 +449,14 @@ impl WireGuard {
                 routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
             }
             let endpoint = peer.resolve(config, resolver).await?;
-            let transport = self.open_transport(endpoint, config, resolver).await?;
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             let ready = Arc::new(AtomicBool::new(legacy));
             senders.push(PeerQueue {
                 sender,
                 ready: Arc::clone(&ready),
             });
-            transports.push((
+            prepared.push((
                 endpoint,
-                transport,
                 public_key,
                 preshared,
                 peer.reserved,
@@ -503,7 +488,7 @@ impl WireGuard {
             *incoming.for_ip_mut(local.addr()) = Some(input);
             *outgoing.for_ip_mut(local.addr()) = Some(output);
         }
-        let mut tasks = Vec::with_capacity(self.peers.len() + 1);
+        let mut tasks = Vec::with_capacity(3 * count + 2);
         let workers =
             workers::Workers::start(count, config.log_level() == LogLevel::Debug, &mut tasks);
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
@@ -524,8 +509,8 @@ impl WireGuard {
         // individual peer until the device configuration is complete.
         let peer_routes = Arc::clone(&routes);
         let (peers, sessions) = tokio::task::spawn_blocking(move || {
-            let mut peers = Vec::with_capacity(transports.len());
-            let mut sessions = Vec::with_capacity(transports.len());
+            let mut peers = Vec::with_capacity(prepared.len());
+            let mut sessions = Vec::with_capacity(prepared.len());
             let local_public = amnezia
                 .as_ref()
                 .map(|_| PublicKey::from(&StaticSecret::from(private_key)));
@@ -544,8 +529,8 @@ impl WireGuard {
                     };
                     Arc::new(RateLimiter::new(local, limit))
                 });
-            for (index, (endpoint, transport, public_key, preshared, reserved, packets, ready)) in
-                transports.into_iter().enumerate()
+            for (index, (endpoint, public_key, preshared, reserved, packets, ready)) in
+                prepared.into_iter().enumerate()
             {
                 let codec = amnezia
                     .as_ref()
@@ -566,35 +551,49 @@ impl WireGuard {
                     rate_limiter.clone(),
                 );
                 let (updates, changes) = mpsc::channel(1);
-                let (bound, endpoint) = watch::channel(endpoint);
-                peers.push(PeerHandle { updates, endpoint });
-                let peer = PeerSession {
-                    transport,
-                    crypto: workers::Crypto::new(tunnel, workers.clone()),
-                    configured_reserved: reserved,
-                    active_reserved: reserved,
-                    learned_ipv4_reserved,
-                    amnezia: codec,
-                    timers: amnezia
-                        .as_ref()
-                        .and_then(|profile| profile.timers(keepalive)),
-                    rate_limiter: rate_limiter.clone(),
-                    mtu,
-                    index,
-                    endpoint: bound,
-                    incoming: incoming.clone(),
-                    routes: Arc::clone(&peer_routes),
+                let (bound, current) = watch::channel(endpoint);
+                peers.push(PeerHandle {
+                    updates,
+                    endpoint: current,
+                });
+                let (offer, pending) = oneshot::channel();
+                let crypto = workers::Crypto::new(tunnel, workers.clone());
+                let timers = amnezia
+                    .as_ref()
+                    .and_then(|profile| profile.timers(keepalive));
+                let rate_limiter = rate_limiter.clone();
+                let incoming = incoming.clone();
+                let routes = Arc::clone(&peer_routes);
+                let start = async move {
+                    let transport = pending.await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    PeerSession {
+                        transport,
+                        crypto,
+                        configured_reserved: reserved,
+                        active_reserved: reserved,
+                        learned_ipv4_reserved,
+                        amnezia: codec,
+                        timers,
+                        rate_limiter,
+                        mtu,
+                        index,
+                        endpoint: bound,
+                        incoming,
+                        routes,
+                    }
+                    .run(packets, changes)
+                    .await
                 };
-                sessions.push((peer, packets, changes, ready));
+                sessions.push((endpoint, offer, ready, start));
             }
             (peers, sessions)
         })
         .await
         .map_err(io::Error::other)?;
-        for (peer, packets, changes, ready) in sessions {
-            tasks.push(tokio::spawn(peer.run(packets, changes, ready)));
-        }
+        let (binding, activation) = Binding::start(self, config, resolver, sessions);
+        tasks.push(activation);
         Ok(Session {
+            binding,
             stacks,
             peers,
             refreshed: Mutex::new(Instant::now()),
@@ -733,6 +732,7 @@ impl Routes {
 }
 
 struct Session {
+    binding: Arc<Binding>,
     stacks: Families<Stack>,
     peers: Vec<PeerHandle>,
     refreshed: Mutex<Instant>,
@@ -754,7 +754,7 @@ struct PeerHandle {
 
 struct PeerUpdate {
     endpoint: SocketAddr,
-    transport: DatagramTransport,
+    transport: Transport,
 }
 
 impl Drop for Session {
@@ -825,7 +825,7 @@ async fn next_packet(packets: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Ve
 }
 
 struct PeerSession {
-    transport: DatagramTransport,
+    transport: Transport,
     crypto: workers::Crypto,
     configured_reserved: [u8; 3],
     active_reserved: [u8; 3],
@@ -851,7 +851,6 @@ impl PeerSession {
         mut self,
         mut outgoing: mpsc::Receiver<OutboundPacket>,
         mut updates: mpsc::Receiver<PeerUpdate>,
-        ready: Arc<AtomicBool>,
     ) -> io::Result<()> {
         let mut receive_buffer = vec![0; MAX_PACKET];
         let mut send_buffer = vec![0; MAX_PACKET];
@@ -863,7 +862,6 @@ impl PeerSession {
         // first routed packet belongs to a different peer.
         self.crypto.local().defer_handshake_confirmation();
         let mut startup_keepalive = self.crypto.local().persistent_keepalive().is_some();
-        ready.store(true, Ordering::Release);
         if startup_keepalive {
             let result = self
                 .crypto
@@ -933,7 +931,7 @@ impl PeerSession {
                     if let Some(reserved) = self.learned_ipv4_reserved
                         && self.amnezia.is_none()
                         && source.is_ipv4()
-                        && matches!(self.transport, DatagramTransport::Direct(_))
+                        && self.transport.learns_mapped_ipv4()
                         && authenticated(packet[0], &result)
                     {
                         self.active_reserved = reserved;

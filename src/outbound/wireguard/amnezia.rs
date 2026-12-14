@@ -18,7 +18,7 @@ use chacha20::cipher::StreamCipher;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use subtle::ConstantTimeEq;
 
-use super::{DatagramTransport, invalid};
+use super::{Transport, invalid};
 use crate::outbound::scalar::Scalar;
 
 const INITIATION: u8 = 1;
@@ -359,7 +359,7 @@ impl Codec {
 
     pub(super) async fn send(
         &mut self,
-        transport: &mut DatagramTransport,
+        transport: &mut Transport,
         packet: &[u8],
         transport_prefix: usize,
     ) -> io::Result<()> {

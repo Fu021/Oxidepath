@@ -1246,15 +1246,17 @@ proxies:
 
 WireGuard 与 AmneziaWG 的 `workers` 指定每台设备每组工作任务的数量。省略或设为 `0` 时按可用 CPU 数量启动，Linux 优先读取 CPU 亲和性。设为 `2` 时，加密、解密和入站握手处理各启动 2 个任务，所有对端共用。调试日志可查看每组启动的任务编号。为限制资源占用，Oxidepath 在首次打开设备时拒绝负数和大于 1024 的显式值。
 
+同一 WireGuard 或 AmneziaWG 设备配置多个对端时，直连共用一个外层 UDP 源端口。通过 `dialer-proxy` 指定 SOCKS5 时，所有对端共用一次 UDP 关联。外层拨号与内层会话启动异步进行，控制器可能在代理应答前就显示内层 UDP 连接和上传字节数。确认隧道可用时，请检查实际回包。
+
 普通 WireGuard 和 AmneziaWG v3 首次使用时启动隧道。若转发任务读到报文时，最长前缀选中的对端还未就绪，该报文会被丢弃，启动后不会补发。排查 UDP 首包超时时，可分别测试直接发包和先通过同一节点完成一次 TCP 回显。
 
 对端就绪后，若尚未完成握手，WireGuard 和 AmneziaWG 为每个对端保留最近 128 个待发 IP 包。队列满时，新包会挤掉最早的包。握手成功后，保留下来的报文按入队顺序发送。首批 UDP 数据较多时，可先完成一次小流量回显再发送其余数据。
 
 同时设置 `ip` 和 `ipv6` 时，同一 UDP 关联访问 IPv4 和 IPv6 目标共用隧道内源端口，即使两个目标由不同对端转发也一样。不同客户端的活动关联使用独立端口。隧道内的 UDP DNS、DoQ 和 HTTP/3 DoH 也会避开占用中的端口。这里的端口是对端解封装后看到的源端口，由隧道自动分配。节点的 `port` 仍指定外层 WireGuard 服务器端口。
 
-`ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。`workers` 仅校验整数配置，Rust 按对端调度任务，无法通过该字段指定工作线程数。
+`ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。
 
-`refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。解析失败时保留旧对端。
+`refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。多对端设备更新对应的地址映射，保留共享的外层源端口。解析失败时保留旧对端。
 
 使用旧版 AmneziaWG 对端时，在 WireGuard 节点下添加 `amnezia-wg-option`。以下配置字段应与对端一致。
 

@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::egress::{AddressFamily, SocketOptions};
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct Dialing {
     interface_name: String,

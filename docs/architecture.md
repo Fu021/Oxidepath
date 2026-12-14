@@ -56,7 +56,9 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `hub/route/` | `controller.rs` |
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/` |
 
-## WireGuard 工作任务与会话确认
+## WireGuard 设备启动与会话确认
+
+`outbound/wireguard/bind.rs` 在设备配置完成后异步发起外层绑定。设备启动各对端任务后标记其就绪。若外层仍在等待代理应答，内层报文可先进入对端队列。启动任务继承拨号链的循环检查范围，拨号结束后释放配置引用。单对端使用已连接的传输。多对端共享双栈 UDP 套接字或 SOCKS5 UDP 关联，按报文来源分发给对端。IPv4 映射地址和原生 IPv4 共用索引，多个公钥共用一个地址时由各隧道分别验证。对端地址刷新后注销旧映射，设备关闭时一并取消接收任务与对端任务。
 
 `outbound/wireguard/workers.rs` 为每台设备建立加密、解密和入站握手三条有界队列。对端先处理 AmneziaWG 外层格式，再按还原后的报文类型分发。对端把 BoringTun 实例和缓冲区移交给工作任务，等待结果后再处理下一包。工作任务取出报文后即释放接收锁，不等待网络读写。不同对端可并行，同一对端的计时、确认和计数器更新保持有序。会话负责回收全部工作任务。
 

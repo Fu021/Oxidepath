@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -104,7 +105,7 @@ def probe(binary, fixture, mode):
     return {'mode': mode, 'steps': steps, 'raw': trace, 'peer': peer_events}
 
 
-def probe_peers(binary, fixture, mode):
+def probe_peers(binary, fixture, mode, *, reverse=False):
     # Only the first device read can have started before s4 was configured.
     # Probe both address families on independent peers in either order.
     warm = mode == 'tcp-first'
@@ -122,6 +123,8 @@ def probe_peers(binary, fixture, mode):
             {'server': LOOPBACK, 'port': port4, 'public-key': b64(PUBLIC), 'allowed-ips': [IPV4 + '/32']},
             {'server': LOOPBACK, 'port': port6, 'public-key': b64(SECOND_PUBLIC), 'allowed-ips': [IPV6 + '/128']},
         ]})
+        if reverse:
+            node['peers'].reverse()
         settings = {
             'mixed-port': proxy, 'proxies': [node],
             'rules': [f'IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve', 'MATCH,Amnezia'],
@@ -164,10 +167,12 @@ def check_peer_steps(row):
             raise AssertionError(f'Unexpected IPv{family} UDP writes: {events}')
 
 
-def observe_peers(label, binary, fixture, samples):
+def observe_peers(label, binary, fixture, samples, *, reverse=False):
     for trial in range(samples):
         for mode in ('ipv4-first', 'ipv6-first', 'tcp-first'):
-            row = probe_peers(binary, fixture, mode)
+            row = probe_peers(binary, fixture, mode, reverse=reverse)
+            if reverse:
+                row['peer_order'] = [6, 4]
             print(json.dumps({'run': label, 'sample': trial + 1, **row}), flush=True)
             check_peer_steps(row)
 
@@ -216,6 +221,9 @@ def main():
     probes = parser.add_mutually_exclusive_group()
     probes.add_argument('--peers', action='store_const', dest='observer', const=observe_peers,
                         help='交替探测两个对端，含 TCP 预热对照')
+    probes.add_argument('--peers-reversed', action='store_const', dest='observer',
+                        const=partial(observe_peers, reverse=True),
+                        help='沿用双对端探测顺序，只将 IPv6 对端移至配置首位')
     probes.add_argument('--protected', action='store_const', dest='observer', const=observe_protected,
                         help='双端启用头保护，仅按方向检查原始包长')
     parser.set_defaults(observer=observe)
