@@ -20,10 +20,18 @@ use tokio::{
 use tokio_util::either::Either;
 use url::{Position, Url};
 
-use super::{Dialer, UpstreamOptions, check_size, check_status, https_dns_config};
+use super::{
+    Dialer, MAX_REDIRECTS, UpstreamOptions, check_size, check_status, https_dns_config,
+    redirect_target,
+};
 use crate::{outbound::TlsClient, tunnel::Target};
 
 const MAX_IDLE_H1: usize = 8;
+
+enum Outcome {
+    Body(Vec<u8>),
+    Redirect(Url),
+}
 
 #[derive(Default)]
 pub(super) struct Client {
@@ -88,22 +96,51 @@ impl Client {
         options: &UpstreamOptions,
         dialer: &Dialer<'_>,
         target: Target,
-        url: Url,
+        mut url: Url,
     ) -> io::Result<Vec<u8>> {
+        let initial_target = target;
+        let mut current_target = initial_target.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            let outcome = if current_target == initial_target {
+                self.exchange_cached(options, dialer, &current_target, &url)
+                    .await?
+            } else {
+                let stream = dialer.tcp(&current_target).await?;
+                self.exchange_once(options, stream, &current_target.host, &url)
+                    .await?
+            };
+            match outcome {
+                Outcome::Body(packet) => return Ok(packet),
+                Outcome::Redirect(next) => {
+                    current_target = target_for_url(&next)?;
+                    url = next;
+                }
+            }
+        }
+        Err(io::Error::other("too many DoH redirects"))
+    }
+
+    async fn exchange_cached(
+        &self,
+        options: &UpstreamOptions,
+        dialer: &Dialer<'_>,
+        target: &Target,
+        url: &Url,
+    ) -> io::Result<Outcome> {
         // 1. Try reusing an active HTTP/2 session first.
         if let Some(session) = self.cached_h2().await {
-            match send_h2(session.sender.clone(), &url).await {
-                Ok(packet) => return Ok(packet),
+            match send_h2(session.sender.clone(), url).await {
+                Ok(outcome) => return Ok(outcome),
                 Err(Failure::Response(error)) => return Err(error),
                 Err(Failure::Transport(_)) => self.invalidate_h2(&session).await,
             }
         }
         // 2. Try reusing an idle HTTP/1.1 keep-alive session.
         while let Some(mut session) = self.pop_h1() {
-            match send_h1(&mut session, &url).await {
-                Ok(packet) => {
+            match send_h1(&mut session, url).await {
+                Ok(outcome) => {
                     self.push_h1(session);
-                    return Ok(packet);
+                    return Ok(outcome);
                 }
                 Err(Failure::Response(error)) => {
                     self.push_h1(session);
@@ -113,7 +150,7 @@ impl Client {
             }
         }
         // 3. Establish a fresh connection and cache it according to negotiated protocol.
-        let stream = dialer.tcp(&target).await?;
+        let stream = dialer.tcp(target).await?;
         let (stream, is_h2) = self
             .wrap_transport(options, stream, &target.host, url.scheme())
             .await?;
@@ -127,8 +164,8 @@ impl Client {
             });
             let session = Arc::new(H2Session { sender, driver });
             *self.h2.lock().await = Some(Arc::clone(&session));
-            match send_h2(session.sender.clone(), &url).await {
-                Ok(packet) => Ok(packet),
+            match send_h2(session.sender.clone(), url).await {
+                Ok(outcome) => Ok(outcome),
                 Err(Failure::Response(error)) => Err(error),
                 Err(Failure::Transport(error)) => {
                     self.invalidate_h2(&session).await;
@@ -141,10 +178,10 @@ impl Client {
                 let _ = connection.await;
             });
             let mut session = H1Session { sender, driver };
-            match send_h1(&mut session, &url).await {
-                Ok(packet) => {
+            match send_h1(&mut session, url).await {
+                Ok(outcome) => {
                     self.push_h1(session);
-                    Ok(packet)
+                    Ok(outcome)
                 }
                 Err(Failure::Response(error)) => {
                     self.push_h1(session);
@@ -162,21 +199,34 @@ impl Client {
         server: &str,
         url: Url,
     ) -> io::Result<Vec<u8>> {
+        match self.exchange_once(options, stream, server, &url).await? {
+            Outcome::Body(packet) => Ok(packet),
+            Outcome::Redirect(_) => Err(io::Error::other("unexpected DoH redirect")),
+        }
+    }
+
+    async fn exchange_once(
+        &self,
+        options: &UpstreamOptions,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        server: &str,
+        url: &Url,
+    ) -> io::Result<Outcome> {
         let (stream, is_h2) = self
             .wrap_transport(options, stream, server, url.scheme())
             .await?;
         let stream = TokioIo::new(stream);
-        let request = build_request(&url, is_h2)?;
+        let request = build_request(url, is_h2)?;
         if is_h2 {
             let (mut sender, driver) = http2::handshake(TokioExecutor::new(), stream)
                 .await
                 .map_err(io::Error::other)?;
-            exchange(sender.send_request(request), driver)
+            exchange(sender.send_request(request), driver, url)
                 .await
                 .map_err(Into::into)
         } else {
             let (mut sender, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
-            exchange(sender.send_request(request), driver)
+            exchange(sender.send_request(request), driver, url)
                 .await
                 .map_err(Into::into)
         }
@@ -257,34 +307,61 @@ fn build_request(url: &Url, is_h2: bool) -> io::Result<Request<Empty<Bytes>>> {
     .map_err(io::Error::other)
 }
 
+fn target_for_url(url: &Url) -> io::Result<Target> {
+    let host = match url.host().ok_or(io::ErrorKind::InvalidInput)? {
+        url::Host::Domain(host) => host.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    };
+    let port = url
+        .port_or_known_default()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(Target { host, port })
+}
+
 async fn send_h2(
     mut sender: http2::SendRequest<Empty<Bytes>>,
     url: &Url,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Outcome, Failure> {
     sender
         .ready()
         .await
         .map_err(|error| Failure::Transport(io::Error::other(error)))?;
     let request = build_request(url, true).map_err(Failure::Response)?;
-    read_response(sender.send_request(request)).await
+    read_response(sender.send_request(request), url).await
 }
 
-async fn send_h1(session: &mut H1Session, url: &Url) -> Result<Vec<u8>, Failure> {
+async fn send_h1(session: &mut H1Session, url: &Url) -> Result<Outcome, Failure> {
     session
         .sender
         .ready()
         .await
         .map_err(|error| Failure::Transport(io::Error::other(error)))?;
     let request = build_request(url, false).map_err(Failure::Response)?;
-    read_response(session.sender.send_request(request)).await
+    read_response(session.sender.send_request(request), url).await
 }
 
 async fn read_response(
     response: impl Future<Output = hyper::Result<Response<Incoming>>>,
-) -> Result<Vec<u8>, Failure> {
+    base: &Url,
+) -> Result<Outcome, Failure> {
     let response = response
         .await
         .map_err(|error| Failure::Transport(io::Error::other(error)))?;
+    if let Some(next) = redirect_target(
+        response.status(),
+        response
+            .headers()
+            .get(hyper::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        base,
+    ) {
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            let _ = frame;
+        }
+        return next.map(Outcome::Redirect).map_err(Failure::Response);
+    }
     check_status(response.status()).map_err(Failure::Response)?;
     let mut body = response.into_body();
     let mut packet = Vec::new();
@@ -295,14 +372,15 @@ async fn read_response(
             packet.extend_from_slice(&data);
         }
     }
-    Ok(packet)
+    Ok(Outcome::Body(packet))
 }
 
 async fn exchange(
     response: impl Future<Output = hyper::Result<Response<Incoming>>>,
     driver: impl Future<Output = hyper::Result<()>>,
-) -> Result<Vec<u8>, Failure> {
-    let receive = read_response(response);
+    base: &Url,
+) -> Result<Outcome, Failure> {
+    let receive = read_response(response, base);
     tokio::pin!(receive);
     tokio::select! {
         biased;

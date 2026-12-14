@@ -13,9 +13,14 @@ use crate::{
 };
 
 use super::{
-    super::quic::KEEP_ALIVE, Bootstrap, BootstrapResolver, Dialer, HttpServer, UpstreamOptions,
-    check_size, check_status,
+    super::quic::KEEP_ALIVE, Bootstrap, BootstrapResolver, Dialer, HttpServer, MAX_REDIRECTS,
+    UpstreamOptions, check_size, check_status, redirect_target,
 };
+
+enum Outcome {
+    Body(Vec<u8>),
+    Redirect(Url),
+}
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -108,28 +113,46 @@ impl Client {
         .await
     }
 
-    async fn exchange<Fut>(&self, url: Url, open: impl Fn() -> Fut) -> io::Result<Vec<u8>>
+    async fn exchange<Fut>(&self, mut url: Url, open: impl Fn() -> Fut) -> io::Result<Vec<u8>>
     where
         Fut: Future<Output = io::Result<(Endpoint, Connection)>>,
     {
-        let request = Request::get(url.as_str())
-            .header(ACCEPT, "application/dns-message")
-            .body(())
-            .map_err(io::Error::other)?;
-        let (session, reused) = self.session(&open).await?;
-        let result = session.exchange(request.clone()).await;
-        if result.as_ref().is_err_and(transport_failure) {
-            self.invalidate(&session).await;
-            if reused {
-                let (session, _) = self.session(&open).await?;
-                let result = session.exchange(request).await;
-                if result.as_ref().is_err_and(transport_failure) {
-                    self.invalidate(&session).await;
+        for _ in 0..=MAX_REDIRECTS {
+            let request = Request::get(url.as_str())
+                .header(ACCEPT, "application/dns-message")
+                .body(())
+                .map_err(io::Error::other)?;
+            let (session, reused) = self.session(&open).await?;
+            let result = session.exchange(request.clone(), &url).await;
+            let result = if result.as_ref().is_err_and(transport_failure) {
+                self.invalidate(&session).await;
+                if reused {
+                    let (session, _) = self.session(&open).await?;
+                    let retry = session.exchange(request, &url).await;
+                    if retry.as_ref().is_err_and(transport_failure) {
+                        self.invalidate(&session).await;
+                    }
+                    retry
+                } else {
+                    result
                 }
-                return result;
+            } else {
+                result
+            };
+            match result? {
+                Outcome::Body(packet) => return Ok(packet),
+                Outcome::Redirect(next) => {
+                    if next.scheme() != url.scheme()
+                        || next.host() != url.host()
+                        || next.port_or_known_default() != url.port_or_known_default()
+                    {
+                        return Err(io::Error::other("cross-origin HTTP/3 DoH redirect"));
+                    }
+                    url = next;
+                }
             }
         }
-        result
+        Err(io::Error::other("too many DoH redirects"))
     }
 
     async fn invalidate(&self, failed: &Arc<Session>) {
@@ -202,7 +225,7 @@ impl Client {
 }
 
 impl Session {
-    async fn exchange(&self, request: Request<()>) -> io::Result<Vec<u8>> {
+    async fn exchange(&self, request: Request<()>, base: &Url) -> io::Result<Outcome> {
         let mut stream = self
             .sender
             .clone()
@@ -211,6 +234,16 @@ impl Session {
             .map_err(stream_error)?;
         stream.finish().await.map_err(stream_error)?;
         let response = stream.recv_response().await.map_err(stream_error)?;
+        if let Some(next) = redirect_target(
+            response.status(),
+            response
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            base,
+        ) {
+            return next.map(Outcome::Redirect);
+        }
         check_status(response.status())?;
         let mut packet = Vec::new();
         while let Some(mut chunk) = stream.recv_data().await.map_err(stream_error)? {
@@ -218,7 +251,7 @@ impl Session {
             check_size(&packet, size)?;
             packet.extend_from_slice(&chunk.copy_to_bytes(size));
         }
-        Ok(packet)
+        Ok(Outcome::Body(packet))
     }
 }
 

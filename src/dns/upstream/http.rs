@@ -382,7 +382,7 @@ impl HttpServer {
         let mut builder = Client::builder()
             .no_proxy()
             .timeout(DNS_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
         #[cfg(target_os = "linux")]
         if let Some(interface) = interface {
             builder = builder.interface(interface);
@@ -405,6 +405,36 @@ impl HttpServer {
         }
         builder.build().map_err(request_error)
     }
+}
+
+const MAX_REDIRECTS: usize = 10;
+
+fn redirect_target(
+    status: StatusCode,
+    location: Option<&str>,
+    base: &Url,
+) -> Option<io::Result<Url>> {
+    if !matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    ) {
+        return None;
+    }
+    let Some(location) = location else {
+        return Some(Err(io::Error::other(format!(
+            "DoH redirect {status} missing Location header"
+        ))));
+    };
+    let next = match base.join(location) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
+        Ok(_) => Err(io::Error::other("unsupported DoH redirect scheme")),
+        Err(error) => Err(io::Error::other(error)),
+    };
+    Some(next)
 }
 
 fn check_status(status: StatusCode) -> io::Result<()> {
@@ -509,5 +539,17 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn redirect_target_resolves_relative_and_rejects_missing_location() {
+        let base = Url::parse("https://127.0.0.1:8443/old?dns=abc").unwrap();
+        assert!(redirect_target(StatusCode::OK, None, &base).is_none());
+        let next = redirect_target(StatusCode::FOUND, Some("/dns-query?dns=abc"), &base)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.as_str(), "https://127.0.0.1:8443/dns-query?dns=abc");
+        let missing = redirect_target(StatusCode::TEMPORARY_REDIRECT, None, &base).unwrap();
+        assert!(missing.is_err());
     }
 }

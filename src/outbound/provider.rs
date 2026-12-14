@@ -57,6 +57,8 @@ struct ExtraCheck {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 struct Overrides {
+    tfo: Option<OverrideFlag>,
+    mptcp: Option<OverrideFlag>,
     udp: Option<OverrideFlag>,
     udp_over_tcp: Option<OverrideFlag>,
     skip_cert_verify: Option<OverrideFlag>,
@@ -64,6 +66,11 @@ struct Overrides {
     dialer_proxy: Option<String>,
     #[serde(deserialize_with = "override_text")]
     name_cert_verify: Option<String>,
+    #[serde(deserialize_with = "override_text")]
+    interface_name: Option<String>,
+    routing_mark: Option<i64>,
+    #[serde(deserialize_with = "override_text")]
+    ip_version: Option<String>,
     #[serde(deserialize_with = "override_text")]
     up: Option<String>,
     #[serde(deserialize_with = "override_text")]
@@ -117,6 +124,21 @@ fn override_text<'de, Input: Deserializer<'de>>(
 
 impl Overrides {
     fn apply(&self, node: &mut Map<String, Value>, name: &str, kind: &str) -> io::Result<()> {
+        if let Some(flag) = self.tfo {
+            node.insert("tfo".into(), flag.value());
+        }
+        if let Some(flag) = self.mptcp {
+            node.insert("mptcp".into(), flag.value());
+        }
+        if let Some(interface) = &self.interface_name {
+            node.insert("interface-name".into(), interface.clone().into());
+        }
+        if let Some(mark) = self.routing_mark {
+            node.insert("routing-mark".into(), mark.into());
+        }
+        if let Some(version) = &self.ip_version {
+            node.insert("ip-version".into(), version.clone().into());
+        }
         if let Some(dialer) = &self.dialer_proxy {
             if dialer.is_empty() {
                 node.remove("dialer-proxy");
