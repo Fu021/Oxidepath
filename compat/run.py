@@ -158,7 +158,7 @@ from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension,
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
 from gost_relay_cases import exercise_gost_relay
 from shadowsocks_gost_plugin_cases import exercise_gost_plugin
-from masque_l4_cases import exercise_masque_l4
+from masque_l4_cases import exercise_masque_l4, exercise_masque_l4_dns
 from masque_ip_cases import exercise_masque_ip
 from openvpn_cases import exercise_openvpn
 from masque_quic_cases import exercise_masque_quic
@@ -1318,6 +1318,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_masque_l4(
         binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
+    results.update(exercise_masque_l4_dns(
+        binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
+    ))
     results.update(exercise_tuic(
         binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
@@ -1661,7 +1664,9 @@ def main():
                     return exercise_masque_dialer(
                         binary, reference, masque_ip_fixture, trusttunnel_fixture, running_service, socks_address,
                     )
-                return exercise_masque_l4(binary, trusttunnel_fixture, running_service, check_config)
+                return exercise_masque_l4(
+                    binary, trusttunnel_fixture, running_service, check_config,
+                ) | exercise_masque_l4_dns(binary, trusttunnel_fixture, running_service, check_config)
 
             observed = observe(reference)
             compare(observed, observe(reference), "reference repeat")

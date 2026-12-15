@@ -757,7 +757,7 @@ rules:
 
 `private-key` 使用 Base64 编码的 SEC1 DER 椭圆曲线私钥，用于生成客户端证书。`public-key` 使用服务器椭圆曲线公钥的 Base64 SPKI DER。默认以公钥校验服务器，可用 `skip-cert-verify: true` 关闭公钥校验。SNI 默认为 `consumer-masque-proxy.cloudflareclient.com`，也可用 `sni` 指定。
 
-`h3-l4proxy` 在共用的 QUIC 连接上对解析后的 IPv4 或 IPv6 目标发起 HTTP/3 CONNECT。该模式只承载 TCP，UDP 继续匹配后续规则。
+`h3-l4proxy` 在共用的 QUIC 连接上对解析后的 IPv4 或 IPv6 目标发起 HTTP/3 CONNECT。该模式只承载 TCP，UDP 继续匹配后续规则。设置 `remote-dns-resolve: true` 后，`dns` 中的 `tcp://`、`tls://` 和 `https://` 解析器也经该节点的 CONNECT 访问，`udp://`、`quic://` 和 HTTP/3 解析器无法使用。
 
 双栈 IP 隧道使用 CONNECT-IP。默认使用 HTTP/3，通过 QUIC 数据报传输 IP 包。设为 `network: h2` 可通过 HTTP/2 在 TCP 连接上发送数据报胶囊。两种模式都用 `ip` 和 `ipv6` 指定本地地址，可附带 CIDR 前缀。至少提供一个地址。省略前缀时分别按 `/32` 和 `/128` 处理。设置 `udp: true` 启用 UDP。`uri` 默认使用 `https://cloudflareaccess.com`。HTTP/2 请求使用其中的主机名与端口，HTTP/3 请求还使用路径与查询字符串。CONNECT-IP 的默认 SNI 为 `consumer-masque.cloudflareclient.com`，`mtu` 默认 1280。仅 IPv4 时最小为 68，配置 IPv6 时最小为 1280。
 

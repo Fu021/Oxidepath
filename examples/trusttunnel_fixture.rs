@@ -4,9 +4,15 @@
 //! the same port. Every request is printed as one JSON line; ordinary targets
 //! get `200` and an echo of the request body, `_check` gets `200` and an
 //! immediate end of stream, and `_udp2` gets `200` with the stream held open.
+//! Over HTTP/3, `192.0.2.53:53` answers DNS over TCP: `lookup.masque.invalid`
+//! resolves to `127.0.0.8` and every question is printed as a JSON line.
 
 use std::{error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
+use hickory_proto::{
+    op::{Message, MessageType, ResponseCode},
+    rr::{RData, Record, RecordType, rdata::A},
+};
 use hyper::{HeaderMap, Method, Response};
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
 use serde_json::json;
@@ -221,6 +227,29 @@ async fn serve_quic(endpoint: Endpoint) {
                         let _ = stream.finish().await;
                         return;
                     }
+                    if authority == DNS_AUTHORITY {
+                        let mut pending = Vec::new();
+                        while let Ok(Some(mut data)) = stream.recv_data().await {
+                            pending.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+                            while let Some(&[high, low]) = pending.get(..2) {
+                                let size = usize::from(u16::from_be_bytes([high, low]));
+                                if pending.len() < 2 + size {
+                                    break;
+                                }
+                                let query: Vec<u8> = pending.drain(..2 + size).skip(2).collect();
+                                let Some(reply) = dns_reply(&query) else {
+                                    return;
+                                };
+                                let mut frame = (reply.len() as u16).to_be_bytes().to_vec();
+                                frame.extend_from_slice(&reply);
+                                if stream.send_data(Bytes::from(frame)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = stream.finish().await;
+                        return;
+                    }
                     while let Ok(Some(mut data)) = stream.recv_data().await {
                         let data = data.copy_to_bytes(data.remaining());
                         if authority != "_udp2" && stream.send_data(data).await.is_err() {
@@ -233,4 +262,31 @@ async fn serve_quic(endpoint: Endpoint) {
             }
         });
     }
+}
+
+const DNS_AUTHORITY: &str = "192.0.2.53:53";
+
+fn dns_reply(packet: &[u8]) -> Option<Vec<u8>> {
+    let mut message = Message::from_vec(packet).ok()?;
+    message.metadata.message_type = MessageType::Response;
+    message.metadata.recursion_available = true;
+    message.answers.clear();
+    message.additionals.clear();
+    message.edns = None;
+    for question in &message.queries {
+        let name = question.name.to_ascii();
+        println!(
+            "{}",
+            json!({"dns": name, "type": question.query_type.to_string()})
+        );
+        if name != "lookup.masque.invalid." {
+            message.metadata.response_code = ResponseCode::NXDomain;
+        } else if question.query_type == RecordType::A {
+            let data = RData::A(A::new(127, 0, 0, 8));
+            message
+                .answers
+                .push(Record::from_rdata(question.name.clone(), 60, data));
+        }
+    }
+    message.to_vec().ok()
 }

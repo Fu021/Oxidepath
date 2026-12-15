@@ -109,3 +109,44 @@ def exercise_masque_l4(binary, trusttunnel_fixture, running_service, check_confi
                     if observed:
                         results[prefix + "-reuse"] = len({record["peer"] for record in observed}) == 1
     return results
+
+
+def exercise_masque_l4_dns(binary, trusttunnel_fixture, running_service, check_config):
+    """Tunnel DNS for L4 nodes goes through the node's own CONNECT streams."""
+    results = {}
+    with TemporaryDirectory() as temp, stream_origin() as ready:
+        certificate, key, private, public, _, client_pub = key_material(Path(temp))
+        base = {
+            "name": "L4", "type": "masque", "network": "h3-l4proxy", "server": LOOPBACK,
+            "private-key": private, "public-key": public,
+        }
+        bad = base | {"port": 443, "remote-dns-resolve": True, "dns": ["udp://["]}
+        results["masque-l4-dns-config-bad-url"] = check_config(binary, json.dumps({"proxies": [bad]}))
+        for label, options in (
+            ("tcp", {"remote-dns-resolve": True, "dns": ["tcp://192.0.2.53:53"]}),
+            ("udp", {"remote-dns-resolve": True, "dns": ["udp://192.0.2.53:53"]}),
+            ("disabled", {"dns": ["tcp://192.0.2.53:53"]}),
+            ("tcp-ipv4", {"remote-dns-resolve": True, "dns": ["tcp://192.0.2.53:53"], "ip-version": "ipv4"}),
+        ):
+            with recorder(trusttunnel_fixture, certificate, key, client_pub) as (upstream, records):
+                proxy, = available_ports(1)
+                config = {
+                    "mixed-port": proxy, "proxies": [base | {"port": upstream} | options],
+                    "hosts": {"static.masque.invalid": "127.0.0.8"},
+                    "dns": {"enable": True, "nameserver": ["rcode://name_error"]},
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,L4"],
+                }
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_stream(proxy, ready)
+                    outcomes = []
+                    for host in ("lookup.masque.invalid", "lookup.masque.invalid", "static.masque.invalid", "127.0.0.9", "::1"):
+                        try:
+                            outcomes.append(stream_probe(proxy, host, 8766, b"l4-dns", timeout=3))
+                        except (ConnectionError, TimeoutError):
+                            outcomes.append(False)
+                    seen = collect(records, 0.5)
+                    prefix = f"masque-l4-dns-{label}"
+                    results[prefix + "-tcp"] = outcomes
+                    results[prefix + "-connects"] = [record["authority"] for record in seen if "authority" in record]
+                    results[prefix + "-queries"] = sorted(f"{record['dns']} {record['type']}" for record in seen if "dns" in record)
+    return results

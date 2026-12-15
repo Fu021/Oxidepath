@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use futures_util::future::BoxFuture;
 use hickory_proto::op::Message;
 use tokio_smoltcp::Net;
 use url::Url;
@@ -16,7 +17,7 @@ use crate::{
         lookup_addresses_for, parse_response,
     },
     egress::AddressFamily,
-    tunnel::{Target, quic},
+    tunnel::{BoxedProxyStream, Target, quic},
 };
 
 use super::{
@@ -38,6 +39,18 @@ pub(super) struct Stack {
 
 pub(super) trait Tunnel: Send + Sync + 'static {
     fn dns_stack(&self, address: IpAddr) -> Option<&Stack>;
+
+    fn reaches(&self, address: IpAddr) -> bool {
+        self.dns_stack(address).is_some()
+    }
+
+    /// Opens a TCP stream to a nameserver for tunnels without an IP stack.
+    fn dns_stream(
+        &self,
+        _address: SocketAddr,
+    ) -> Option<BoxFuture<'_, io::Result<BoxedProxyStream>>> {
+        None
+    }
 }
 
 /// Address families queried through tunnel nameservers. Like mihomo, this
@@ -126,7 +139,7 @@ impl RemoteDns {
             {
                 let usable = addresses
                     .into_iter()
-                    .filter(|address| session.dns_stack(address.ip()).is_some());
+                    .filter(|address| session.reaches(address.ip()));
                 servers.extend(usable.map(|address| Endpoint {
                     address,
                     transport: server.transport.clone(),
@@ -236,9 +249,27 @@ impl Endpoint {
         request: &Message,
     ) -> io::Result<Message> {
         let address = self.address;
-        let stack = session
-            .dns_stack(address.ip())
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let Some(stack) = session.dns_stack(address.ip()) else {
+            // Stream-only tunnels such as MASQUE L4 cannot carry UDP upstreams.
+            let stream_based = match &self.transport {
+                Transport::Tcp | Transport::Tls(_) => true,
+                Transport::Http(server) => !server.uses_http3(),
+                Transport::Udp | Transport::Quic(_) => false,
+            };
+            if !stream_based {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let stream = session
+                .dns_stream(address)
+                .ok_or(io::ErrorKind::AddrNotAvailable)?
+                .await?;
+            return match self.transport {
+                Transport::Tcp => exchange_frame(stream, packet, request).await,
+                Transport::Tls(server) => server.exchange_on(stream, packet, request).await,
+                Transport::Http(server) => server.exchange_on(stream, request).await,
+                Transport::Udp | Transport::Quic(_) => unreachable!(),
+            };
+        };
         match &self.transport {
             Transport::Quic(server) => {
                 return server

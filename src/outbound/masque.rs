@@ -3,9 +3,15 @@ mod ip;
 
 use super::ip_session::Association;
 
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::future::BoxFuture;
 use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicClientConfig};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use serde::Deserialize;
@@ -28,8 +34,13 @@ use crate::{
 };
 
 use super::{
-    Dialing, HealthHistory, datagram::quic_socket, group::invalid, http3_connect as h3,
-    scalar::Scalar, wireguard::StackOptions,
+    Dialing, HealthHistory,
+    datagram::quic_socket,
+    group::invalid,
+    http3_connect as h3,
+    ip_dns::{RemoteDns, Stack, Tunnel, dial_order, query_families},
+    scalar::Scalar,
+    wireguard::StackOptions,
 };
 
 const L4_SNI: &str = "consumer-masque-proxy.cloudflareclient.com";
@@ -81,6 +92,50 @@ enum Transport {
 struct L4 {
     quic_config: quinn::ClientConfig,
     session: Mutex<Option<Arc<Session>>>,
+    remote_dns: Option<Arc<RemoteDns>>,
+}
+
+/// mihomo sends L4 tunnel DNS through the node itself, so TCP-based
+/// nameservers are reached with CONNECT streams.
+struct L4Dns(Arc<Session>);
+
+impl Tunnel for L4Dns {
+    fn dns_stack(&self, _address: IpAddr) -> Option<&Stack> {
+        None
+    }
+
+    fn reaches(&self, _address: IpAddr) -> bool {
+        true
+    }
+
+    fn dns_stream(
+        &self,
+        address: SocketAddr,
+    ) -> Option<BoxFuture<'_, io::Result<BoxedProxyStream>>> {
+        Some(Box::pin(async move {
+            Ok(Box::new(open_l4(&self.0, address).await?) as BoxedProxyStream)
+        }))
+    }
+}
+
+async fn open_l4(session: &Arc<Session>, target: SocketAddr) -> io::Result<h3::Tunnel> {
+    let (send, mut receive) = h3::connect(
+        &session.connection,
+        &target.to_string(),
+        &[
+            ("accept-encoding", b"gzip"),
+            ("user-agent", b"quic-go HTTP/3"),
+        ],
+    )
+    .await?;
+    let status = h3::read_response(&mut receive).await?;
+    if !(200..300).contains(&status) {
+        return Err(io::Error::other(format!(
+            "CONNECT rejected with status {status}"
+        )));
+    }
+    let session: Arc<dyn Send + Sync> = session.clone();
+    Ok(h3::Tunnel::new(send, receive, true, Some(session)))
 }
 
 struct Session {
@@ -125,6 +180,9 @@ impl Masque {
             Transport::L4(L4 {
                 quic_config: quic_config(tls)?,
                 session: Mutex::default(),
+                remote_dns: (options.remote_dns_resolve && !options.dns.is_empty())
+                    .then(|| RemoteDns::new(&options.dns).map(Arc::new))
+                    .transpose()?,
             })
         } else {
             Transport::ConnectIp(Box::new(ip::Client::new(&options, tls, h2)?))
@@ -257,33 +315,34 @@ impl Masque {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        let mut targets = config
-            .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
-            .await?;
-        self.dialing.order_addresses(&mut targets);
-        let session = self.dial_l4(l4, config, resolver).await?;
+        let (session, mut targets) = match &l4.remote_dns {
+            Some(dns) => {
+                let session = self.dial_l4(l4, config, resolver).await?;
+                let tunnel = Arc::new(L4Dns(Arc::clone(&session)));
+                let families = query_families(&self.dialing, config);
+                let targets = dns
+                    .resolve(target, &tunnel, families, config, resolver)
+                    .await?;
+                (session, targets)
+            }
+            None => {
+                let targets = config
+                    .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
+                    .await?;
+                (self.dial_l4(l4, config, resolver).await?, targets)
+            }
+        };
+        dial_order(
+            &mut targets,
+            target,
+            &self.dialing,
+            config,
+            l4.remote_dns.is_some(),
+        );
         let remote = session.remote;
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for target in targets {
-            let attempt = async {
-                let (send, mut receive) = h3::connect(
-                    &session.connection,
-                    &target.to_string(),
-                    &[
-                        ("accept-encoding", b"gzip"),
-                        ("user-agent", b"quic-go HTTP/3"),
-                    ],
-                )
-                .await?;
-                let status = h3::read_response(&mut receive).await?;
-                if !(200..300).contains(&status) {
-                    return Err(io::Error::other(format!(
-                        "CONNECT rejected with status {status}"
-                    )));
-                }
-                Ok(h3::Tunnel::new(send, receive, true, Some(session.clone())))
-            };
-            match attempt.await {
+            match open_l4(&session, target).await {
                 Ok(stream) => return Ok((Box::new(stream), remote)),
                 Err(error) => failure = error,
             }
