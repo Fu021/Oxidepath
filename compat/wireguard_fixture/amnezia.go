@@ -65,8 +65,8 @@ type amneziaTun struct {
 func (adapter amneziaTun) Events() <-chan awgTun.Event { return adapter.events }
 
 func runAmneziaFixture(args []string, versionThree bool) {
-	if len(args) != 3 && len(args) != 6 {
-		log.Fatal("usage: wireguard_fixture amnezia echo-port private-key-hex amnezia-uapi [initiation-padding cookie-padding cookie-type]")
+	if len(args) != 3 && len(args) != 6 && len(args) != 9 {
+		log.Fatal("usage: wireguard_fixture amnezia echo-port private-key-hex amnezia-uapi [initiation-padding cookie-padding cookie-type [hp-key-hex allow-trailers cookie-trailer]]")
 	}
 	port, err := strconv.ParseUint(args[0], 10, 16)
 	if err != nil {
@@ -89,7 +89,7 @@ func runAmneziaFixture(args []string, versionThree bool) {
 		}
 	}()
 	bind := amneziaBind{loopbackBind: &loopbackBind{}}
-	if len(args) == 6 {
+	if len(args) >= 6 {
 		bind.cookie, err = newAmneziaCookieChallenge(args[1], args[3:])
 		if err != nil {
 			log.Fatal(err)

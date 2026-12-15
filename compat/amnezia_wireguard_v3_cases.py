@@ -2,6 +2,7 @@ import base64
 import json
 import struct
 import subprocess
+import time
 
 from amnezia_wireguard_cases import LEGACY_NODE, amnezia_echo, tag
 from reload_cases import available_ports
@@ -13,17 +14,62 @@ KEY = bytes(range(1, 33))
 UP = b'amnezia-v3-udp'
 
 
-def read_type(packet, offset, key):
-    if len(packet) < offset + 4:
+def decrypt_v3(packet, offset, length, key):
+    if len(packet) < offset + length:
         return None
-    header = packet[offset:offset + 4]
+    body = packet[offset:offset + length]
     if key:
+        if len(packet) < 12:
+            return None
         nonce = bytes(4) + packet[:12]
-        header = subprocess.run(
+        body = subprocess.run(
             ['openssl', 'enc', '-chacha20', '-K', key.hex(), '-iv', nonce.hex()],
-            input=header, stdout=subprocess.PIPE, check=True,
+            input=body, stdout=subprocess.PIPE, check=True,
         ).stdout
-    return struct.unpack('<I', header)[0]
+    return body
+
+
+def read_type(packet, offset, key):
+    header = decrypt_v3(packet, offset, 4, key)
+    return None if header is None else struct.unpack('<I', header)[0]
+
+
+def v3_cookie_wire(trace, options):
+    key = base64.b64decode(options.get('header-protection-key', ''))
+    s1, s2, s3 = options.get('s1', 0), options.get('s2', 0), options.get('s3', 0)
+    h1, h2, h3 = tag(options.get('h1', 1)), tag(options.get('h2', 2)), tag(options.get('h3', 3))
+    trailers = bool(options.get('random-trailers'))
+    inits, cookies, responses = [], [], []
+    protected_ok = True
+    for direction, packet in trace:
+        if direction == 'out' and (len(packet) == s1 + 148 or (trailers and len(packet) > s1 + 148)):
+            body = decrypt_v3(packet, s1, 148, key)
+            if body and struct.unpack_from('<I', body, 0)[0] in h1:
+                inits.append(body)
+                if key:
+                    protected_ok &= read_type(packet, s1, None) not in h1
+        elif direction == 'in':
+            if len(packet) == s3 + 64 or (trailers and len(packet) > s3 + 64):
+                body = decrypt_v3(packet, s3, 64, key)
+                if body and struct.unpack_from('<I', body, 0)[0] in h3:
+                    cookies.append(body)
+                    if key:
+                        protected_ok &= read_type(packet, s3, None) not in h3
+            if len(packet) == s2 + 92 or (trailers and len(packet) > s2 + 92):
+                body = decrypt_v3(packet, s2, 92, key)
+                if body and struct.unpack_from('<I', body, 0)[0] in h2:
+                    responses.append(body)
+                    if key:
+                        protected_ok &= read_type(packet, s2, None) not in h2
+    shape = {
+        'cookie-for-first': bool(cookies and inits) and cookies[0][4:8] == inits[0][4:8],
+        'first-zero-mac2': bool(inits) and inits[0][-16:] == bytes(16),
+        'retry-mac2': any(packet[-16:] != bytes(16) for packet in inits[1:]),
+        'response': bool(responses),
+    }
+    if key:
+        shape['protected'] = protected_ok
+    return shape
 
 
 def v3_wire(trace, options, label):
@@ -106,5 +152,62 @@ def exercise_amnezia_wireguard_v3(binary, fixture, running_service, check_config
                         result[f'{prefix}-tcp-{family}'] = stream_probe(proxy, host, echo, b'amnezia v3 peer')
                         result[f'{prefix}-udp-{family}'] = echo_udp(sender, proxy, socks_address(host, echo), UP)
                 result[f'{prefix}-wire'] = v3_wire(trace, options, label)
+
+        ranged_headers = {
+            'h1': '31000000-31000001', 'h2': '32000000-32000001',
+            'h3': '33000000-33000001', 'h4': '34000000-34000001',
+        }
+        for label, overrides, cookie_trailer in (
+            ('protected', padded | ranged_headers | {'header-protection-key': b64(KEY), 'rekey-timeout': '1'}, 0),
+            ('trailers', padded | ranged_headers | {'header-protection-key': b64(KEY), 'random-trailers': True, 'rekey-timeout': '1'}, 23),
+            ('disable-cookies', padded | headers | {'header-protection-key': b64(KEY), 'disable-cookies': True, 'rekey-timeout': '1'}, 0),
+            ('equal-sizes', {'s1': 13, 's2': 69, 's3': 97, 's4': 16} | ranged_headers | {'header-protection-key': b64(KEY), 'rekey-timeout': '1'}, 0),
+        ):
+            options = {'version': 3} | overrides
+            prefix = f'wireguard-amnezia-v3-cookie-{label}'
+            with (
+                amnezia_echo(fixture, options, cookie=True, cookie_trailer=cookie_trailer) as (upstream, echo),
+                capture_datagrams(upstream) as (endpoint, trace),
+            ):
+                proxy, = available_ports(1, udp=True)
+                settings = {
+                    'mixed-port': proxy,
+                    'proxies': [LEGACY_NODE | {'port': endpoint, 'amnezia-wg-option': options}],
+                    'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+                }
+                with running_service(binary, json.dumps(settings), proxy), udp_socket(timeout=0.5) as sender:
+                    wait_for_stream(proxy, ready)
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        if echo_udp(sender, proxy, socks_address(IPV4, echo), b'v3 cookie response'):
+                            result[f'{prefix}-udp-ipv4'] = True
+                            break
+                    else:
+                        result[f'{prefix}-udp-ipv4'] = False
+                    result[f'{prefix}-tcp-ipv6'] = stream_probe(
+                        proxy, IPV6, echo, b'v3 cookie challenge', timeout=4,
+                    )
+                result[f'{prefix}-wire'] = v3_cookie_wire(trace, options)
+
+        for label, client_opt, peer_opt in (
+            ('short-s3', {'version': 3, 's1': 13, 's2': 21, 's3': 11, 's4': 16, 'header-protection-key': b64(KEY)},
+             {'version': 3, 's1': 13, 's2': 21, 's3': 12, 's4': 16, 'header-protection-key': b64(KEY)}),
+            ('zero-key', {'version': 3, 'header-protection-key': b64(bytes(32))}, {'version': 3}),
+        ):
+            result[f'wireguard-amnezia-v3-config-{label}'] = check_config(
+                binary, json.dumps({'proxies': [LEGACY_NODE | {'amnezia-wg-option': client_opt}]}),
+            )
+            with amnezia_echo(fixture, peer_opt) as (upstream, echo):
+                proxy, = available_ports(1, udp=True)
+                settings = {
+                    'mixed-port': proxy,
+                    'proxies': [LEGACY_NODE | {'port': upstream, 'amnezia-wg-option': client_opt}],
+                    'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+                }
+                with running_service(binary, json.dumps(settings), proxy):
+                    wait_for_stream(proxy, ready)
+                    result[f'wireguard-amnezia-v3-runtime-{label}'] = stream_probe(
+                        proxy, IPV4, echo, b'v3 hp check', timeout=8,
+                    )
     return result
 
