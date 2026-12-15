@@ -1365,7 +1365,7 @@ AmneziaWG v3 在同一配置下使用 `version: 3`。可继续使用 `h1` 至 `h
 
 未启用头保护时，v3 在开始读取内层 IP 报文时取一次 `s4`。启动期间若读取先于配置生效，首包可能缺少前缀。IPv4、IPv6 和多个对端共用同一读取任务，切换对端不会重新开始采样。排查首次 UDP 超时时，可分别检查请求和应答的前缀。启用头保护时始终保留生成随机 nonce 所需的前缀。
 
-v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-timeout` 分别设置握手重试、密钥刷新、密钥接收有效期和保活的秒数。用 `max-handshake-attempts` 调整握手尝试次数。可以填写固定整数或闭区间，例如 `"1-2"`。
+v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-timeout` 分别设置握手重试、密钥刷新、密钥接收有效期和保活的秒数。用 `max-handshake-attempts` 调整握手尝试次数，每轮最多发出该值加 2 个握手。重试期间有新数据待发时，尝试计数重新开始。可以填写固定整数或闭区间，例如 `"1-2"`。
 
 隧道建立后，`keepalive-timeout` 和 `persistent-keepalive` 触发的空保活包也应用内容填充。例如 `content-padding-addition: 17` 在窗口足够时将 32 字节的保活包填到 49 字节。若还设了 `s4: 9`，加上前缀共 58 字节。配置了非零内容填充范围时，`random-trailers` 不会再给保活包叠加随机长度。
 

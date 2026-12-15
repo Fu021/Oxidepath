@@ -898,6 +898,10 @@ impl PeerSession {
                         if let Some(timers) = &mut self.timers {
                             if timers.exhausted() {
                                 timers.allow_new_handshake();
+                            } else if timers.session_expired()
+                                || self.crypto.local().time_since_last_handshake().is_none()
+                            {
+                                timers.restart_attempts();
                             }
                             if timers.session_expired() {
                                 timers.request_refresh();

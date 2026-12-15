@@ -128,6 +128,18 @@ impl Timers {
         self.force = true;
     }
 
+    /// amneziawg-go clears the attempt counter whenever data or a key refresh
+    /// asks for a handshake, even when the initiation itself is rate-limited,
+    /// so a round in progress keeps retrying instead of giving up.
+    pub(in crate::outbound::wireguard) fn restart_attempts(&mut self) {
+        if let Some(retry) = &mut self.retry
+            && retry.deadline.is_some()
+        {
+            retry.remaining =
+                u64::from(choose_value(&self.profile.max_handshake_attempts, true)) + 1;
+        }
+    }
+
     pub(in crate::outbound::wireguard) fn session_expired(&self) -> bool {
         self.session
             .as_ref()
@@ -233,6 +245,15 @@ impl Timers {
         if std::mem::take(&mut self.force) {
             return Some(Action::Retry);
         }
+        if self.refresh
+            && self
+                .retry
+                .as_ref()
+                .is_some_and(|retry| retry.deadline.is_some())
+        {
+            self.refresh = false;
+            self.restart_attempts();
+        }
         if let Some(retry) = &mut self.retry
             && retry.deadline.is_some_and(|deadline| now >= deadline)
         {
@@ -329,6 +350,25 @@ mod tests {
         assert!(timers.tick().is_none());
         timers.request_refresh();
         assert!(matches!(timers.tick(), Some(Action::Handshake)));
+    }
+
+    #[test]
+    fn data_during_a_round_restarts_the_attempt_count() {
+        let options = Options {
+            rekey_timeout: "1".into(),
+            max_handshake_attempts: "1".into(),
+            ..Options::default()
+        };
+        let mut timers = Timers::new(options.compile().unwrap(), 0);
+        let mut initiation = [0; 148];
+        initiation[0] = super::super::INITIATION;
+        timers.sent(&initiation, false);
+        timers.retry.as_mut().unwrap().remaining = 0;
+        timers.restart_attempts();
+        assert_eq!(timers.retry.as_ref().unwrap().remaining, 2);
+        timers.retry.as_mut().unwrap().deadline = None;
+        timers.restart_attempts();
+        assert!(timers.exhausted());
     }
 
     #[test]

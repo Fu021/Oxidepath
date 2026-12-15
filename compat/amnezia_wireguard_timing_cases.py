@@ -105,6 +105,56 @@ def observe_keepalive(binary, fixture, running_service, socks_address, ready):
             return {'relay': result, 'keepalive': False}
 
 
+def observe_exhaustion(binary, running_service, socks_address, attempts, early):
+    """Counts initiations before and after a second packet, sent after or before the device gives up."""
+    node = LEGACY_NODE | {'amnezia-wg-option': BASE | {'rekey-timeout': '1', 'max-handshake-attempts': attempts}}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, udp_socket() as ready_udp:
+        peer.bind((LOOPBACK, 0))
+        peer.settimeout(0.1)
+        proxy, = available_ports(1, udp=True)
+        settings = {
+            'mixed-port': proxy,
+            'proxies': [node | {'port': peer.getsockname()[1]}],
+            'rules': [f'DST-PORT,{ready_udp.getsockname()[1]},DIRECT', 'MATCH,Amnezia'],
+        }
+        with running_service(binary, json.dumps(settings), proxy), udp_socket() as readiness, udp_socket() as sender:
+            wait_for_udp(readiness, proxy, ready_udp, socks_address(*ready_udp.getsockname()))
+            probe = b'\0\0\0' + socks_address(IPV4, 5151) + b'exhaustion probe'
+
+            def initiations(resend, until):
+                times = []
+                begin = time.monotonic()
+                while not until(begin, times):
+                    if resend and not times:
+                        sender.sendto(probe, (LOOPBACK, proxy))
+                    try:
+                        frame = peer.recv(65535)
+                    except TimeoutError:
+                        continue
+                    if len(frame) == 161 and struct.unpack_from('<I', frame, 13)[0] == INITIATION_HEADER:
+                        times.append(time.monotonic())
+                return begin, times
+
+            def quiet(begin, times):
+                now = time.monotonic()
+                return (times and now - times[-1] > 2.5) or (not times and now - begin > 5)
+
+            if early:
+                # The last retry has gone out; the device gives up one rekey timeout later.
+                total = int(attempts) + 2
+                _, first = initiations(True, lambda begin, times: len(times) >= total or time.monotonic() - begin > 12)
+                time.sleep(0.4)
+            else:
+                _, first = initiations(True, quiet)
+            sender.sendto(probe, (LOOPBACK, proxy))
+            begin, second = initiations(False, quiet)
+            return {
+                'first': len(first),
+                'second': len(second),
+                'second-immediate': bool(second) and second[0] - begin < 0.3,
+            }
+
+
 def exercise_amnezia_wireguard_timing(binary, fixture, running_service, check_config, socks_address):
     observed = {}
     for label, options, duration, tolerance in (
@@ -133,5 +183,10 @@ def exercise_amnezia_wireguard_timing(binary, fixture, running_service, check_co
         observed['keepalive-timeout'] = observe_keepalive(
             binary, fixture, running_service, socks_address, ready,
         )
+    for attempts in ('1', '3'):
+        for timing, early in (('before-give-up', True), ('after-give-up', False)):
+            observed[f'exhaustion-{timing}-{attempts}'] = observe_exhaustion(
+                binary, running_service, socks_address, attempts, early,
+            )
 
     return {f'wireguard-amnezia-v3-timing-{label}': value for label, value in observed.items()}
