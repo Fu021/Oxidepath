@@ -23,7 +23,7 @@ use crate::{
             PACKET_ADDR_HOST, ResponseHeader, decode_packet_address, encode_packet_address,
             encode_target, parse_uuid,
         },
-        xudp,
+        vless_encryption, xudp,
     },
 };
 
@@ -92,6 +92,7 @@ pub(crate) struct Vless {
     pub dialing: Arc<Dialing>,
     uuid: [u8; 16],
     vision: bool,
+    encryption: Option<Arc<vless_encryption::ClientInstance>>,
     tls: Option<Arc<tls::TransportClient>>,
     transport: Transport,
 }
@@ -129,9 +130,7 @@ impl Vless {
             Some(_) => return Err(invalid("invalid VLESS flow")),
             None => false,
         };
-        if !matches!(options.encryption.as_str(), "" | "none") {
-            return Err(invalid("VLESS encryption is not yet supported"));
-        }
+        let encryption = vless_encryption::ClientInstance::parse(&options.encryption)?;
         let xhttp_host = if options.servername.is_empty() {
             &options.server
         } else {
@@ -253,6 +252,7 @@ impl Vless {
             xudp,
             uuid: parse_uuid(&options.uuid),
             vision,
+            encryption,
             tls,
             transport,
         })
@@ -300,7 +300,7 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
-        if self.vision {
+        if self.vision && self.encryption.is_none() {
             return Err(invalid("VLESS Vision requires TLS over TCP"));
         }
         let Transport::Xhttp(client) = &self.transport else {
@@ -329,7 +329,12 @@ impl Vless {
             };
             (client.connect(socket, upload, &dialer).await?, remote)
         };
-        stream.write_all(&self.header(command, target)?).await?;
+        let header = self.header(command, target)?;
+        if let Some(enc) = &self.encryption {
+            let encrypted = self.finish_encrypted(enc, Box::new(stream), header).await?;
+            return Ok((encrypted, remote));
+        }
+        stream.write_all(&header).await?;
         Ok((
             Either::Left(UnpaddedStream {
                 stream: Either::Right(Either::Left(Box::new(stream))),
@@ -373,7 +378,7 @@ impl Vless {
         let resolver = resolver.map(Arc::as_ref);
         let header = self.header(command, target)?;
         if let Transport::Grpc(client) = &self.transport {
-            if self.vision {
+            if self.vision && self.encryption.is_none() {
                 return Err(invalid("VLESS Vision requires TLS over TCP"));
             }
             let (mut stream, remote) = client
@@ -385,6 +390,10 @@ impl Vless {
                     Some(&self.dialing),
                 )
                 .await?;
+            if let Some(enc) = &self.encryption {
+                let encrypted = self.finish_encrypted(enc, Box::new(stream), header).await?;
+                return Ok((encrypted, remote));
+            }
             stream.write_all(&header).await?;
             stream.flush().await?;
             return Ok((
@@ -399,7 +408,7 @@ impl Vless {
         }
         let (socket, remote) =
             dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
-        if self.vision {
+        if self.vision && self.encryption.is_none() {
             let stream = self.open_vision(socket, header, config, resolver).await?;
             return Ok((Either::Right(Either::Left(Box::new(stream))), remote));
         }
@@ -407,6 +416,11 @@ impl Vless {
             Some(tls) => tls.connect(socket, config, resolver).await?,
             None => Stream::Left(socket),
         };
+        if let Some(enc) = &self.encryption {
+            let transport = self.open_transport_raw(stream).await?;
+            let encrypted = self.finish_encrypted(enc, transport, header).await?;
+            return Ok((encrypted, remote));
+        }
         Ok((
             Either::Left(UnpaddedStream {
                 stream: Either::Left(self.open_transport(stream, &header).await?),
@@ -427,10 +441,35 @@ impl Vless {
         let header = self.header(command, target)?;
         let dns = resolver.map(Arc::as_ref);
         let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
-        if self.vision {
+        if self.vision && self.encryption.is_none() {
             let (socket, remote) = dial().await?;
             let stream = self.open_vision(socket, header, config, dns).await?;
             return Ok((Either::Right(Either::Right(Box::new(stream))), remote));
+        }
+        if let Some(enc) = &self.encryption {
+            let (transport, remote): (BoxedProxyStream, IpAddr) = if let Transport::Grpc(client) =
+                &self.transport
+            {
+                let (stream, remote) = client
+                    .connect_with(|| async {
+                        let (socket, remote) = dial().await?;
+                        Ok((
+                            grpc::secure_stream(socket, self.tls.as_deref(), config, dns).await?,
+                            remote,
+                        ))
+                    })
+                    .await?;
+                (Box::new(stream), remote)
+            } else {
+                let (socket, remote) = dial().await?;
+                let stream = match &self.tls {
+                    Some(tls) => tls.connect(socket, config, dns).await?,
+                    None => Stream::Left(socket),
+                };
+                (self.open_transport_raw(stream).await?, remote)
+            };
+            let encrypted = self.finish_encrypted(enc, transport, header).await?;
+            return Ok((encrypted, remote));
         }
         let (stream, remote): (BoxedProxyStream, IpAddr) =
             if let Transport::Grpc(client) = &self.transport {
@@ -464,6 +503,43 @@ impl Vless {
             }),
             remote,
         ))
+    }
+
+    async fn finish_encrypted(
+        &self,
+        enc: &Arc<vless_encryption::ClientInstance>,
+        stream: BoxedProxyStream,
+        mut header: Vec<u8>,
+    ) -> io::Result<VlessStream> {
+        let mut encrypted = enc.handshake(stream).await?;
+        if self.vision {
+            vision::append_initial(&mut header, &self.uuid);
+            encrypted.write_all(&header).await?;
+            encrypted.flush().await?;
+            Ok(Either::Right(Either::Right(Box::new(
+                vision::Stream::client_encrypted(encrypted, self.uuid),
+            ))))
+        } else {
+            encrypted.write_all(&header).await?;
+            encrypted.flush().await?;
+            Ok(Either::Left(UnpaddedStream {
+                stream: Either::Right(Either::Right(Box::new(encrypted))),
+                response: ResponseHeader::default(),
+            }))
+        }
+    }
+
+    async fn open_transport_raw<Io: ProxyIo + 'static>(
+        &self,
+        stream: Stream<Io>,
+    ) -> io::Result<BoxedProxyStream> {
+        Ok(match &self.transport {
+            Transport::Tcp => Box::new(stream),
+            Transport::WebSocket(websocket) => Box::new(websocket.connect(stream, &[]).await?),
+            Transport::Grpc(_) | Transport::Xhttp(_) => unreachable!(),
+            Transport::Http(client) => Box::new(client.connect(stream, &[]).await?),
+            Transport::H2(client) => Box::new(client.connect(stream).await?),
+        })
     }
 
     async fn open_vision<Io: ProxyIo>(

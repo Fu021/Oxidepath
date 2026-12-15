@@ -1601,7 +1601,9 @@ rules:
 
 `uuid` 填服务器分配的 UUID。TCP 传输可使用明文或 TLS。`tls: true` 时，`servername` 默认取 `server`，证书使用系统信任库校验，TCP 传输的 `alpn` 可按服务器配置指定。`udp: true` 默认使用 XUDP，设置 `packet-encoding: packetaddr` 可切换到 packetaddr。
 
-连接 Vision 服务端时，在 TCP 节点上设置 `flow: xtls-rprx-vision` 和 `tls: true`，服务端需支持 TLS 1.3。启用 `udp: true` 时使用 XUDP 转发 UDP。
+连接 Vision 服务端时，在 TCP 节点上设置 `flow: xtls-rprx-vision` 和 `tls: true`，服务端需支持 TLS 1.3。若已配置 VLESS 加密（`encryption`），也可在不启用外层 TLS 时直接使用 Vision。启用 `udp: true` 时使用 XUDP 转发 UDP。
+
+VLESS 加密支持 `mlkem768x25519plus` 套件，可用 `oxidepath generate vless-x25519` 或 `oxidepath generate vless-mlkem768` 生成密钥对与默认配置片段。出站节点设置 `encryption: "mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>[.<填充>].<公钥...>"`，命名 VLESS 入站监听器设置 `decryption: "mlkem768x25519plus.<native|xorpub|random>.<秒数或范围>[.<填充>].<私钥或种子...>"`。多把公钥或私钥按 `.` 串联顺序匹配；`0s` 禁用服务端 0-RTT 票据发放。配置了有效 `decryption` 的 VLESS 监听器无需证书或 `allow-insecure: true` 即可直接监听，无效 `decryption` 与 mihomo 一致在 `-t` 检查通过、运行期跳过绑定。可与明文 TCP、TLS、WebSocket、gRPC、XHTTP 及 Vision 组合，也支持 `vless://` 订阅链接中的 `encryption` 参数。
 
 WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.headers` 中填写服务端要求的路径及请求头。WSS 使用 HTTP/1.1 升级，SNI 默认取 `ws-opts.headers.Host`，未设置该头时用 `server`。HTTP Upgrade 节点设置 `ws-opts.v2ray-http-upgrade: true`，并可通过 `ws-opts.v2ray-http-upgrade-fast-open: true` 提前发送 VLESS 请求头。
 

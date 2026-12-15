@@ -38,7 +38,7 @@ use crate::{
         normalize_path,
     },
     runtime::Snapshot,
-    tunnel::statistics::Manager,
+    tunnel::{statistics::Manager, vless_encryption},
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, User, serve_request};
@@ -69,6 +69,7 @@ pub(super) struct Server {
     no_sse_header: bool,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
+    decryption: Option<Arc<vless_encryption::ServerInstance>>,
 }
 
 impl Server {
@@ -76,6 +77,7 @@ impl Server {
         options: Options,
         websocket_path: &str,
         grpc_path: Option<&Arc<str>>,
+        decryption: Option<Arc<vless_encryption::ServerInstance>>,
     ) -> io::Result<Option<Self>> {
         if options.path.is_empty() && options.mode.is_empty() && options.host.is_empty() {
             return Ok(None);
@@ -114,6 +116,7 @@ impl Server {
             no_sse_header: options.no_sse_header,
             websocket_path: websocket_path.to_owned(),
             grpc_path: grpc_path.cloned(),
+            decryption,
         }))
     }
 
@@ -397,6 +400,7 @@ impl Application {
         if let Err(error) = serve_request(
             transport,
             early_data,
+            self.server.decryption.as_ref(),
             &self.users,
             &self.peer,
             &self.snapshot,

@@ -111,6 +111,7 @@ pub(crate) struct RawListener {
     kcp_tun: Option<serde_json::Value>,
     simple_obfs: Option<shadowsocks::SimpleObfsOptions>,
     allow_insecure: Option<bool>,
+    decryption: Option<String>,
     padding_scheme: Option<String>,
     psk: Option<String>,
     version: Option<i64>,
@@ -694,6 +695,7 @@ impl NamedListener {
                 tls_options,
                 inner_plaintext,
                 vless::TransportOptions {
+                    decryption: raw.decryption.unwrap_or_default(),
                     websocket_path: raw.ws_path.unwrap_or_default(),
                     grpc_service: raw.grpc_service_name.unwrap_or_default(),
                     xhttp: raw.xhttp_config.unwrap_or_default(),

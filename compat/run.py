@@ -231,6 +231,7 @@ from vless_mtls_inbound_cases import exercise_vless_mtls_inbound
 from v2ray_mux_inbound_cases import exercise_vless_mux_inbound, exercise_vmess_mux_inbound
 from vless_reality_inbound_cases import exercise_vless_reality_inbound
 from vless_udp_inbound_cases import exercise_udp_inbound as exercise_vless_udp_inbound
+from vless_encryption_cases import exercise_vless_encryption
 from vless_vision_cases import exercise_vless_vision
 from vless_vision_inbound_cases import exercise_vless_vision_inbound
 from vless_vision_dialer_cases import exercise_vision_dialer
@@ -1370,6 +1371,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_vless_inbound(binary, reference, running_service, echo_origin, PAYLOAD))
     results.update(exercise_vless_mux_inbound(binary, running_service))
     results.update(exercise_vless_vision_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_vless_encryption(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_reality_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_xhttp_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vless_xhttp_upload(binary, reference, running_service, socks_address))

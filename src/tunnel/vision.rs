@@ -13,7 +13,7 @@ use tokio_util::either::Either;
 
 use crate::outbound::SecuredStream;
 
-use super::vless::ResponseHeader;
+use super::{vless::ResponseHeader, vless_encryption::EncryptedStream};
 
 pub(crate) const FLOW: &[u8; 16] = b"xtls-rprx-vision";
 const TLS_HEADER: usize = 5;
@@ -110,10 +110,58 @@ enum Mode {
     Direct,
 }
 
-type OuterTls<Io> = Either<SecuredStream<RecordStream<Io>>, Box<ServerTlsStream<RecordStream<Io>>>>;
+enum OuterStream<Io> {
+    ClientTls(Box<SecuredStream<RecordStream<Io>>>),
+    ServerTls(Box<ServerTlsStream<RecordStream<Io>>>),
+    Encrypted(Box<EncryptedStream<Io>>),
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for OuterStream<Io> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OuterStream::ClientTls(tls) => Pin::new(tls).poll_read(context, output),
+            OuterStream::ServerTls(tls) => Pin::new(tls).poll_read(context, output),
+            OuterStream::Encrypted(stream) => Pin::new(stream).poll_read(context, output),
+        }
+    }
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for OuterStream<Io> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            OuterStream::ClientTls(tls) => Pin::new(tls).poll_write(context, input),
+            OuterStream::ServerTls(tls) => Pin::new(tls).poll_write(context, input),
+            OuterStream::Encrypted(stream) => Pin::new(stream).poll_write(context, input),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OuterStream::ClientTls(tls) => Pin::new(tls).poll_flush(context),
+            OuterStream::ServerTls(tls) => Pin::new(tls).poll_flush(context),
+            OuterStream::Encrypted(stream) => Pin::new(stream).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OuterStream::ClientTls(tls) => Pin::new(tls).poll_shutdown(context),
+            OuterStream::ServerTls(tls) => Pin::new(tls).poll_shutdown(context),
+            OuterStream::Encrypted(stream) => Pin::new(stream).poll_shutdown(context),
+        }
+    }
+}
 
 pub(crate) struct Stream<Io = TcpStream> {
-    tls: OuterTls<Io>,
+    tls: OuterStream<Io>,
     uuid: [u8; 16],
     filter: TlsFilter,
     response: Option<ResponseHeader>,
@@ -132,14 +180,22 @@ pub(crate) struct Stream<Io = TcpStream> {
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
     pub fn new(tls: SecuredStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
-        Self::with_role(Either::Left(tls), uuid, false)
+        Self::with_role(OuterStream::ClientTls(Box::new(tls)), uuid, false)
     }
 
     pub(crate) fn server(tls: ServerTlsStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
-        Self::with_role(Either::Right(Box::new(tls)), uuid, true)
+        Self::with_role(OuterStream::ServerTls(Box::new(tls)), uuid, true)
     }
 
-    fn with_role(tls: OuterTls<Io>, uuid: [u8; 16], server: bool) -> Self {
+    pub(crate) fn client_encrypted(stream: EncryptedStream<Io>, uuid: [u8; 16]) -> Self {
+        Self::with_role(OuterStream::Encrypted(Box::new(stream)), uuid, false)
+    }
+
+    pub(crate) fn server_encrypted(stream: EncryptedStream<Io>, uuid: [u8; 16]) -> Self {
+        Self::with_role(OuterStream::Encrypted(Box::new(stream)), uuid, true)
+    }
+
+    fn with_role(tls: OuterStream<Io>, uuid: [u8; 16], server: bool) -> Self {
         Self {
             tls,
             uuid,
@@ -166,9 +222,12 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         }
         let socket = self.direct_read_socket()?;
         let wants_write = match &self.tls {
-            Either::Left(Either::Left(tls)) => tls.get_ref().1.wants_write(),
-            Either::Left(Either::Right(tls)) => tls.get_ref().1.wants_write(),
-            Either::Right(tls) => tls.get_ref().1.wants_write(),
+            OuterStream::ClientTls(tls) => match tls.as_ref() {
+                Either::Left(tls) => tls.get_ref().1.wants_write(),
+                Either::Right(tls) => tls.get_ref().1.wants_write(),
+            },
+            OuterStream::ServerTls(tls) => tls.get_ref().1.wants_write(),
+            OuterStream::Encrypted(_) => return None,
         };
         (!wants_write).then_some(socket)
     }
@@ -176,9 +235,12 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
     #[cfg(target_os = "linux")]
     pub(super) fn direct_read_socket(&self) -> Option<&Io> {
         let record = match &self.tls {
-            Either::Left(Either::Left(tls)) => tls.get_ref().0,
-            Either::Left(Either::Right(tls)) => tls.get_ref().0,
-            Either::Right(tls) => tls.get_ref().0,
+            OuterStream::ClientTls(tls) => match tls.as_ref() {
+                Either::Left(tls) => tls.get_ref().0,
+                Either::Right(tls) => tls.get_ref().0,
+            },
+            OuterStream::ServerTls(tls) => tls.get_ref().0,
+            OuterStream::Encrypted(_) => return None,
         };
         (self.read_mode == Mode::Direct
             && self.content_read == self.content.len()
@@ -193,16 +255,89 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
     }
 
-    fn record_mut(&mut self) -> &mut RecordStream<Io> {
+    fn allow_tls_buffering(&mut self) {
         match &mut self.tls {
-            Either::Left(Either::Left(tls)) => tls.get_mut().0,
-            Either::Left(Either::Right(tls)) => tls.get_mut().0,
-            Either::Right(tls) => tls.get_mut().0,
+            OuterStream::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => tls.get_mut().0.preserve_record_boundaries = false,
+                Either::Right(tls) => tls.get_mut().0.preserve_record_boundaries = false,
+            },
+            OuterStream::ServerTls(tls) => {
+                tls.get_mut().0.preserve_record_boundaries = false;
+            }
+            OuterStream::Encrypted(_) => {}
         }
     }
 
-    fn direct_socket_mut(&mut self) -> &mut Io {
-        &mut self.record_mut().socket
+    fn poll_read_direct(
+        &mut self,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.tls {
+            OuterStream::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => {
+                    Pin::new(&mut tls.get_mut().0.socket).poll_read(context, output)
+                }
+                Either::Right(tls) => {
+                    Pin::new(&mut tls.get_mut().0.socket).poll_read(context, output)
+                }
+            },
+            OuterStream::ServerTls(tls) => {
+                Pin::new(&mut tls.get_mut().0.socket).poll_read(context, output)
+            }
+            OuterStream::Encrypted(stream) => {
+                Pin::new(stream.inner_mut()).poll_read(context, output)
+            }
+        }
+    }
+
+    fn poll_write_direct(
+        &mut self,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.tls {
+            OuterStream::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => {
+                    Pin::new(&mut tls.get_mut().0.socket).poll_write(context, input)
+                }
+                Either::Right(tls) => {
+                    Pin::new(&mut tls.get_mut().0.socket).poll_write(context, input)
+                }
+            },
+            OuterStream::ServerTls(tls) => {
+                Pin::new(&mut tls.get_mut().0.socket).poll_write(context, input)
+            }
+            OuterStream::Encrypted(stream) => {
+                Pin::new(stream.inner_mut()).poll_write(context, input)
+            }
+        }
+    }
+
+    fn poll_flush_direct(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.tls {
+            OuterStream::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => Pin::new(&mut tls.get_mut().0.socket).poll_flush(context),
+                Either::Right(tls) => Pin::new(&mut tls.get_mut().0.socket).poll_flush(context),
+            },
+            OuterStream::ServerTls(tls) => {
+                Pin::new(&mut tls.get_mut().0.socket).poll_flush(context)
+            }
+            OuterStream::Encrypted(stream) => Pin::new(stream.inner_mut()).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown_direct(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.tls {
+            OuterStream::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => Pin::new(&mut tls.get_mut().0.socket).poll_shutdown(context),
+                Either::Right(tls) => Pin::new(&mut tls.get_mut().0.socket).poll_shutdown(context),
+            },
+            OuterStream::ServerTls(tls) => {
+                Pin::new(&mut tls.get_mut().0.socket).poll_shutdown(context)
+            }
+            OuterStream::Encrypted(stream) => Pin::new(stream.inner_mut()).poll_shutdown(context),
+        }
     }
 
     fn read_frame(&mut self) -> io::Result<Option<usize>> {
@@ -236,7 +371,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
         if mode == Mode::Tls {
-            self.record_mut().preserve_record_boundaries = false;
+            self.allow_tls_buffering();
         }
         Ok(None)
     }
@@ -289,28 +424,36 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<Io> {
                 Mode::Tls => return Pin::new(&mut stream.tls).poll_read(context, output),
                 Mode::Direct => {
                     if stream.drain_tls {
-                        let buffer = output.initialize_unfilled();
-                        let pending = match &mut stream.tls {
-                            Either::Left(Either::Left(tls)) => {
-                                tls.get_mut().1.reader().read(buffer)
-                            }
-                            Either::Left(Either::Right(tls)) => {
-                                tls.get_mut().1.reader().read(buffer)
-                            }
-                            Either::Right(tls) => tls.get_mut().1.reader().read(buffer),
-                        };
-                        match pending {
-                            Ok(count) if count > 0 => {
-                                output.advance(count);
+                        if let OuterStream::Encrypted(encrypted) = &mut stream.tls {
+                            if encrypted.take_pending_plain(output) > 0 {
                                 return Poll::Ready(Ok(()));
                             }
-                            Ok(_) => {}
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(error) => return Poll::Ready(Err(error)),
+                            stream.drain_tls = false;
+                        } else {
+                            let buffer = output.initialize_unfilled();
+                            let pending = match &mut stream.tls {
+                                OuterStream::ClientTls(tls) => match tls.as_mut() {
+                                    Either::Left(tls) => tls.get_mut().1.reader().read(buffer),
+                                    Either::Right(tls) => tls.get_mut().1.reader().read(buffer),
+                                },
+                                OuterStream::ServerTls(tls) => {
+                                    tls.get_mut().1.reader().read(buffer)
+                                }
+                                OuterStream::Encrypted(_) => unreachable!(),
+                            };
+                            match pending {
+                                Ok(count) if count > 0 => {
+                                    output.advance(count);
+                                    return Poll::Ready(Ok(()));
+                                }
+                                Ok(_) => {}
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                                Err(error) => return Poll::Ready(Err(error)),
+                            }
+                            stream.drain_tls = false;
                         }
-                        stream.drain_tls = false;
                     }
-                    return Pin::new(stream.direct_socket_mut()).poll_read(context, output);
+                    return stream.poll_read_direct(context, output);
                 }
                 Mode::Padded => {}
             }
@@ -343,7 +486,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
         ready!(stream.flush_pending(context))?;
         match stream.write_mode {
             Mode::Tls => Pin::new(&mut stream.tls).poll_write(context, input),
-            Mode::Direct => Pin::new(stream.direct_socket_mut()).poll_write(context, input),
+            Mode::Direct => stream.poll_write_direct(context, input),
             Mode::Padded => {
                 if input.is_empty() {
                     return Poll::Ready(Ok(0));
@@ -386,7 +529,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
         let stream = self.get_mut();
         ready!(stream.flush_pending(context))?;
         if stream.write_mode == Mode::Direct {
-            Pin::new(stream.direct_socket_mut()).poll_flush(context)
+            stream.poll_flush_direct(context)
         } else {
             Pin::new(&mut stream.tls).poll_flush(context)
         }
@@ -396,7 +539,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
         ready!(self.as_mut().poll_flush(context))?;
         let stream = self.get_mut();
         if stream.write_mode == Mode::Direct {
-            Pin::new(stream.direct_socket_mut()).poll_shutdown(context)
+            stream.poll_shutdown_direct(context)
         } else {
             Pin::new(&mut stream.tls).poll_shutdown(context)
         }

@@ -26,6 +26,7 @@ use crate::{
         statistics::Manager,
         vision,
         vless::{PACKET_ADDR_HOST, parse_uuid, read_target},
+        vless_encryption,
     },
 };
 
@@ -39,6 +40,7 @@ pub(super) struct Server {
     has_vision: bool,
     tls: Option<TlsAcceptor>,
     reality: Option<reality::Server>,
+    decryption: Option<Arc<vless_encryption::ServerInstance>>,
     websocket_path: String,
     grpc_path: Option<Arc<str>>,
     xhttp: Option<Arc<xhttp::Server>>,
@@ -46,6 +48,7 @@ pub(super) struct Server {
 }
 
 pub(super) struct TransportOptions {
+    pub decryption: String,
     pub websocket_path: String,
     pub grpc_service: String,
     pub xhttp: xhttp::Options,
@@ -66,6 +69,7 @@ impl Server {
         transport: TransportOptions,
     ) -> io::Result<Self> {
         let TransportOptions {
+            decryption,
             websocket_path,
             grpc_service,
             xhttp,
@@ -76,12 +80,21 @@ impl Server {
         }
         let grpc_path =
             (!grpc_service.is_empty()).then(|| Arc::from(grpc::service_path(&grpc_service)));
-        let xhttp = xhttp::Server::new(xhttp, &websocket_path, grpc_path.as_ref());
+        let decryption = vless_encryption::ServerInstance::parse(&decryption);
+        let decryption_ok = decryption.is_ok();
+        let decryption = decryption.ok().flatten();
+        let xhttp = xhttp::Server::new(
+            xhttp,
+            &websocket_path,
+            grpc_path.as_ref(),
+            decryption.clone(),
+        );
         let wants_reality = reality.enabled();
         let reality = reality::Server::new(reality);
         let configured_tls =
             !tls_options.certificate.is_empty() && !tls_options.private_key.is_empty();
-        let started = xhttp.is_ok() && reality.is_ok() && !(wants_reality && configured_tls);
+        let started =
+            xhttp.is_ok() && reality.is_ok() && decryption_ok && !(wants_reality && configured_tls);
         let xhttp = xhttp.ok().flatten().map(Arc::new);
         let reality = reality.ok().flatten();
         let mut alpn = Vec::new();
@@ -93,7 +106,8 @@ impl Server {
         }
         let tls = tls_options.acceptor(directory, alpn)?;
         // mihomo accepts this configuration in -t but skips binding an unprotected listener.
-        let started = started && (tls.is_some() || allow_insecure || wants_reality);
+        let started =
+            started && (tls.is_some() || allow_insecure || wants_reality || decryption.is_some());
         let flows: HashMap<_, _> = users
             .iter()
             .map(|(_, name, flow)| (name.as_str(), flow.as_bytes() == vision::FLOW))
@@ -116,6 +130,7 @@ impl Server {
             has_vision,
             tls,
             reality,
+            decryption,
             websocket_path,
             grpc_path,
             xhttp,
@@ -135,6 +150,7 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let vision = self.has_vision
+            && self.decryption.is_none()
             && self.grpc_path.is_none()
             && self.websocket_path.is_empty()
             && self.xhttp.is_none();
@@ -215,7 +231,16 @@ impl Server {
             .await??;
             (Either::Right(transport), early_data)
         };
-        serve_request(stream, early_data, &self.users, peer, snapshot, manager).await
+        serve_request(
+            stream,
+            early_data,
+            self.decryption.as_ref(),
+            &self.users,
+            peer,
+            snapshot,
+            manager,
+        )
+        .await
     }
 
     async fn serve_vision(
@@ -266,13 +291,23 @@ impl Server {
             let peer = peer.clone();
             let manager = Arc::clone(manager);
             let users = Arc::clone(&self.users);
+            let decryption = self.decryption.clone();
             let snapshot = Arc::clone(snapshot);
             tokio::spawn(async move {
                 let result = async {
                     let Some(stream) = grpc::accept(request, response, &path)? else {
                         return Ok(());
                     };
-                    serve_request(stream, Bytes::new(), &users, &peer, &snapshot, &manager).await
+                    serve_request(
+                        stream,
+                        Bytes::new(),
+                        decryption.as_ref(),
+                        &users,
+                        &peer,
+                        &snapshot,
+                        &manager,
+                    )
+                    .await
                 }
                 .await;
                 if let Err(error) = result
@@ -289,11 +324,46 @@ impl Server {
 async fn serve_request(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     early_data: Bytes,
+    decryption: Option<&Arc<vless_encryption::ServerInstance>>,
     users: &HashMap<[u8; 16], User>,
     peer: &Peer,
     snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
+    if let Some(decryption) = decryption {
+        let stream = Replay {
+            prefix: early_data,
+            stream,
+        };
+        let mut encrypted = timeout(HANDSHAKE_TIMEOUT, decryption.handshake(stream)).await??;
+        let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut encrypted, users)).await??;
+        if header.vision {
+            let stream = BufReader::new(vision::Stream::server_encrypted(encrypted, header.uuid));
+            return relay_request(
+                stream,
+                header.request,
+                peer,
+                snapshot,
+                manager,
+                &header.user.name,
+            )
+            .await;
+        }
+        let stream = BufReader::new(Response {
+            stream: encrypted,
+            early_data: Bytes::new(),
+            header_written: 0,
+        });
+        return relay_request(
+            stream,
+            header.request,
+            peer,
+            snapshot,
+            manager,
+            &header.user.name,
+        )
+        .await;
+    }
     let mut stream = BufReader::new(Response {
         stream,
         early_data,
