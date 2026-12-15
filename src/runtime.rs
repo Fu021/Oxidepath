@@ -453,6 +453,21 @@ impl Runtime {
                 .settings
                 .patched(std::mem::take(&mut patch.legacy));
             pending.extend(bind_legacy(&mut services, config, &runtime.directory, legacy).await);
+            #[cfg(target_os = "linux")]
+            if let Some(tun_patch) = patch.tun.take() {
+                let next = config.tun.read().unwrap().patched(tun_patch);
+                match next {
+                    Ok(next) => {
+                        *config.tun.write().unwrap() = next;
+                        runtime.replace_tun(&mut services).await;
+                    }
+                    Err(error) => {
+                        if config.log_level() >= LogLevel::Warning {
+                            eprintln!("oxidepath: patch TUN config: {error}");
+                        }
+                    }
+                }
+            }
             config.patch(patch);
             for (key, bound) in pending {
                 runtime.spawn_inbound(&mut services, key, bound);
@@ -818,7 +833,8 @@ impl Runtime {
     #[cfg(target_os = "linux")]
     async fn replace_tun(self: &Arc<Self>, services: &mut Services) {
         let snapshot = self.snapshot();
-        let config = snapshot.config.tun.as_ref();
+        let tun = snapshot.config.tun.read().unwrap().clone();
+        let config = tun.active();
         if services.tun.as_ref().map(|service| &service.config) != config {
             if let Some(service) = services.tun.take() {
                 service.stop().await;

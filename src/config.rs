@@ -220,7 +220,7 @@ pub struct Config {
     pub(crate) iptables: crate::iptables::Plan,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
-    pub(crate) tun: Option<crate::inbound::tun::Config>,
+    pub(crate) tun: RwLock<crate::inbound::tun::Config>,
     pub inbound: Access,
     pub(crate) inbound_tcp: TcpOptions,
     pub hosts: Arc<Hosts>,
@@ -268,6 +268,8 @@ pub struct SettingsPatch {
     pub(crate) listeners: ListenerPatch,
     #[serde(flatten)]
     pub(crate) legacy: legacy::Patch,
+    #[cfg(target_os = "linux")]
+    pub(crate) tun: Option<crate::inbound::tun::Patch>,
     mode: Option<Mode>,
     find_process_mode: Option<FindMode>,
     log_level: Option<LogLevel>,
@@ -423,7 +425,7 @@ impl Config {
         #[cfg(target_os = "linux")]
         let tun = raw.tun.parse(&raw.dns, ipv6)?;
         #[cfg(target_os = "linux")]
-        let tun_enabled = tun.is_some();
+        let tun_enabled = tun.enable;
         #[cfg(not(target_os = "linux"))]
         let tun_enabled = false;
         let iptables = crate::iptables::Plan::new(
@@ -449,7 +451,7 @@ impl Config {
             }),
             tunnels,
             #[cfg(target_os = "linux")]
-            tun,
+            tun: RwLock::new(tun),
             inbound,
             sniffer,
             hosts: Arc::clone(&hosts),

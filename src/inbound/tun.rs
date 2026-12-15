@@ -40,7 +40,7 @@ mod route;
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StackMode {
     System,
     Gvisor,
@@ -174,6 +174,7 @@ pub(crate) struct RawNamedTun {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
+    pub(crate) enable: bool,
     device: String,
     stack: StackMode,
     dns_mode: String,
@@ -203,7 +204,160 @@ pub(crate) struct Config {
     uid_exclusions: Vec<(u32, u32)>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct Patch {
+    enable: bool,
+    device: Option<String>,
+    stack: Option<StackMode>,
+    dns_mode: Option<String>,
+    dns_hijack: Option<Vec<String>>,
+    auto_route: Option<bool>,
+    auto_detect_interface: Option<bool>,
+    mtu: Option<u32>,
+    inet6_address: Option<Vec<Ipv6Net>>,
+    iproute2_table_index: Option<u32>,
+    iproute2_rule_index: Option<u32>,
+    auto_redirect: Option<bool>,
+    auto_redirect_input_mark: Option<u32>,
+    auto_redirect_output_mark: Option<u32>,
+    auto_redirect_iproute2_fallback_rule_index: Option<u32>,
+    strict_route: Option<bool>,
+    route_address: Option<Vec<IpNet>>,
+    route_address_set: Option<Vec<String>>,
+    route_exclude_address: Option<Vec<IpNet>>,
+    route_exclude_address_set: Option<Vec<String>>,
+    include_interface: Option<Vec<String>>,
+    exclude_interface: Option<Vec<String>>,
+    include_uid: Option<Vec<u32>>,
+    include_uid_range: Option<Vec<String>>,
+    exclude_uid: Option<Vec<u32>>,
+    exclude_uid_range: Option<Vec<String>>,
+    inet4_route_address: Option<Vec<Ipv4Net>>,
+    inet6_route_address: Option<Vec<Ipv6Net>>,
+    inet4_route_exclude_address: Option<Vec<Ipv4Net>>,
+    inet6_route_exclude_address: Option<Vec<Ipv6Net>>,
+}
+
 impl Config {
+    pub(crate) fn active(&self) -> Option<&Self> {
+        self.enable.then_some(self)
+    }
+
+    pub(crate) fn patched(&self, patch: Patch) -> Result<Self, String> {
+        let mut next = self.clone();
+        next.enable = patch.enable;
+        if let Some(device) = patch.device {
+            next.device = device;
+        }
+        if let Some(stack) = patch.stack {
+            next.stack = stack;
+        }
+        if let Some(dns_mode) = patch.dns_mode {
+            next.dns_mode = dns_mode;
+        }
+        if let Some(dns_hijack) = patch.dns_hijack {
+            next.dns_hijack = dns_hijack;
+        }
+        if let Some(auto_route) = patch.auto_route {
+            next.auto_route = auto_route;
+        }
+        if let Some(auto_detect_interface) = patch.auto_detect_interface {
+            next.auto_detect_interface = auto_detect_interface;
+        }
+        if let Some(mtu) = patch.mtu {
+            next.mtu = mtu;
+        }
+        if let Some(inet6_address) = patch.inet6_address {
+            next.ipv6 = inet6_address;
+        }
+        if let Some(index) = patch.iproute2_table_index {
+            next.iproute2_table_index = index;
+        }
+        if let Some(index) = patch.iproute2_rule_index {
+            next.iproute2_rule_index = index;
+        }
+        if let Some(auto_redirect) = patch.auto_redirect {
+            next.auto_redirect = auto_redirect;
+        }
+        if let Some(mark) = patch.auto_redirect_input_mark {
+            next.auto_redirect_input_mark = mark;
+        }
+        if let Some(mark) = patch.auto_redirect_output_mark {
+            next.auto_redirect_output_mark = mark;
+        }
+        if let Some(index) = patch.auto_redirect_iproute2_fallback_rule_index {
+            next.auto_redirect_iproute2_fallback_rule_index = index;
+        }
+        if let Some(strict_route) = patch.strict_route {
+            next.strict_route = strict_route;
+        }
+        if let Some(route_address) = patch.route_address {
+            next.route_address = route_address;
+        }
+        if let Some(v4) = patch.inet4_route_address {
+            next.route_address.extend(v4.into_iter().map(IpNet::V4));
+        }
+        if let Some(v6) = patch.inet6_route_address {
+            next.route_address.extend(v6.into_iter().map(IpNet::V6));
+        }
+        if let Some(route_address_set) = patch.route_address_set {
+            next.route_address_set = route_address_set;
+        }
+        if let Some(route_exclude_address) = patch.route_exclude_address {
+            next.route_exclude_address = route_exclude_address;
+        }
+        if let Some(v4) = patch.inet4_route_exclude_address {
+            next.route_exclude_address
+                .extend(v4.into_iter().map(IpNet::V4));
+        }
+        if let Some(v6) = patch.inet6_route_exclude_address {
+            next.route_exclude_address
+                .extend(v6.into_iter().map(IpNet::V6));
+        }
+        if let Some(route_exclude_address_set) = patch.route_exclude_address_set {
+            next.route_exclude_address_set = route_exclude_address_set;
+        }
+        if let Some(mut include_interface) = patch.include_interface {
+            include_interface.sort_unstable();
+            next.include_interface = include_interface;
+        }
+        if let Some(mut exclude_interface) = patch.exclude_interface {
+            exclude_interface.sort_unstable();
+            next.exclude_interface = exclude_interface;
+        }
+        let mut uid_changed = false;
+        if let Some(mut include_uid) = patch.include_uid {
+            include_uid.sort_unstable();
+            next.include_uid = include_uid;
+            uid_changed = true;
+        }
+        if let Some(mut include_uid_range) = patch.include_uid_range {
+            include_uid_range.sort_unstable();
+            next.include_uid_range = include_uid_range;
+            uid_changed = true;
+        }
+        if let Some(mut exclude_uid) = patch.exclude_uid {
+            exclude_uid.sort_unstable();
+            next.exclude_uid = exclude_uid;
+            uid_changed = true;
+        }
+        if let Some(mut exclude_uid_range) = patch.exclude_uid_range {
+            exclude_uid_range.sort_unstable();
+            next.exclude_uid_range = exclude_uid_range;
+            uid_changed = true;
+        }
+        if uid_changed {
+            next.uid_exclusions = route::uid_exclusions(
+                &next.include_uid,
+                &next.include_uid_range,
+                &next.exclude_uid,
+                &next.exclude_uid_range,
+            )?;
+        }
+        Ok(next)
+    }
+
     pub(crate) fn controller(&self) -> serde_json::Value {
         let stack = match self.stack {
             StackMode::System => "System",
@@ -212,13 +366,16 @@ impl Config {
             StackMode::Mips => "Mips",
         };
         let mut config = serde_json::json!({
-            "enable": true,
+            "enable": self.enable,
             "device": self.device,
             "stack": stack,
             "auto-route": self.auto_route,
             "auto-detect-interface": self.auto_detect_interface,
             "dns-hijack": self.dns_hijack,
         });
+        if self.mtu != 0 {
+            config["mtu"] = self.mtu.into();
+        }
         if self.strict_route {
             config["strict-route"] = true.into();
         }
@@ -357,30 +514,35 @@ impl RawTun {
         mut self,
         dns: &RawDnsConfig,
         ipv6_enabled: bool,
-    ) -> Result<Option<Config>, String> {
-        if !self.enable {
-            return Ok(None);
-        }
+    ) -> Result<Config, String> {
         let auto_route = self.auto_route.unwrap_or(true);
-        if auto_route && (253..=255).contains(&self.iproute2_table_index) {
-            return Err("TUN iproute2-table-index is reserved by Linux".into());
-        }
-        if auto_route && self.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
-            return Err(
-                "TUN iproute2-rule-index must leave room before the main routing table rule".into(),
-            );
-        }
-        let mtu = if self.mtu == 0 {
-            9000
-        } else {
-            u16::try_from(self.mtu).map_err(|_| "invalid TUN MTU")?
-        };
-        if mtu < 576 {
-            return Err("invalid TUN MTU".into());
+        if self.enable {
+            if auto_route && (253..=255).contains(&self.iproute2_table_index) {
+                return Err("TUN iproute2-table-index is reserved by Linux".into());
+            }
+            if auto_route && self.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
+                return Err(
+                    "TUN iproute2-rule-index must leave room before the main routing table rule"
+                        .into(),
+                );
+            }
+            if self.mtu != 0 {
+                let mtu = u16::try_from(self.mtu).map_err(|_| "invalid TUN MTU")?;
+                if mtu < 576 {
+                    return Err("invalid TUN MTU".into());
+                }
+            }
         }
         let ipv4 = match self.inet4_address {
             Some(addresses) => addresses,
-            None => vec![Ipv4Net::new(dns.tun_address()?, 30).unwrap()],
+            None => {
+                let addr = match dns.tun_address() {
+                    Ok(addr) => addr,
+                    Err(_) if !self.enable => Ipv4Addr::new(198, 18, 0, 1),
+                    Err(error) => return Err(error),
+                };
+                vec![Ipv4Net::new(addr, 30).unwrap()]
+            }
         };
         let ipv6 = if ipv6_enabled {
             self.inet6_address
@@ -406,17 +568,28 @@ impl RawTun {
         self.include_uid_range.sort_unstable();
         self.exclude_uid.sort_unstable();
         self.exclude_uid_range.sort_unstable();
-        let uid_exclusions = route::uid_exclusions(
-            &self.include_uid,
-            &self.include_uid_range,
-            &self.exclude_uid,
-            &self.exclude_uid_range,
-        )?;
-        Ok(Some(Config {
+        let uid_exclusions = if self.enable {
+            route::uid_exclusions(
+                &self.include_uid,
+                &self.include_uid_range,
+                &self.exclude_uid,
+                &self.exclude_uid_range,
+            )?
+        } else {
+            route::uid_exclusions(
+                &self.include_uid,
+                &self.include_uid_range,
+                &self.exclude_uid,
+                &self.exclude_uid_range,
+            )
+            .unwrap_or_default()
+        };
+        Ok(Config {
+            enable: self.enable,
             device: self.device,
             stack: self.stack,
             dns_mode: self.dns_mode,
-            mtu: u32::from(mtu),
+            mtu: self.mtu,
             ipv4,
             ipv6,
             dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
@@ -441,7 +614,7 @@ impl RawTun {
             exclude_uid: self.exclude_uid,
             exclude_uid_range: self.exclude_uid_range,
             uid_exclusions,
-        }))
+        })
     }
 }
 
@@ -475,6 +648,7 @@ impl RawNamedTun {
             &self.exclude_uid_range,
         )?;
         Ok(Config {
+            enable: true,
             device: self.device,
             stack: self.stack,
             dns_mode: self.dns_mode,
@@ -895,4 +1069,62 @@ async fn serve_udp(
     };
     tasks.shutdown().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_patch_keeps_omitted_fields_and_resets_enable() {
+        let raw: RawTun = serde_json::from_value(serde_json::json!({
+            "enable": false,
+            "device": "utun-a",
+            "stack": "gvisor",
+            "mtu": 1400,
+            "auto-route": false,
+            "auto-detect-interface": false,
+            "dns-hijack": ["198.18.0.2:53"],
+        }))
+        .unwrap();
+        let initial = raw.parse(&RawDnsConfig::default(), false).unwrap();
+        assert!(!initial.enable);
+        assert_eq!(initial.controller()["enable"], false);
+        assert_eq!(initial.controller()["device"], "utun-a");
+        assert_eq!(initial.controller()["mtu"], 1400);
+
+        let enabled = initial
+            .patched(serde_json::from_value(serde_json::json!({"enable": true})).unwrap())
+            .unwrap();
+        assert!(enabled.enable);
+        assert_eq!(enabled.device, "utun-a");
+        assert_eq!(enabled.mtu, 1400);
+        assert_eq!(enabled.stack, StackMode::Gvisor);
+
+        let switched = enabled
+            .patched(
+                serde_json::from_value(serde_json::json!({
+                    "enable": true,
+                    "device": "utun-b",
+                    "stack": "system",
+                    "mtu": 1440,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(switched.device, "utun-b");
+        assert_eq!(switched.stack, StackMode::System);
+        assert_eq!(switched.mtu, 1440);
+        assert_eq!(switched.dns_hijack, vec!["198.18.0.2:53"]);
+
+        // Omitting `enable` resets it to false while retaining patched fields.
+        let disabled = switched
+            .patched(serde_json::from_value(serde_json::json!({})).unwrap())
+            .unwrap();
+        assert!(!disabled.enable);
+        assert_eq!(disabled.device, "utun-b");
+        assert_eq!(disabled.mtu, 1440);
+        assert_eq!(disabled.controller()["enable"], false);
+        assert_eq!(disabled.controller()["stack"], "System");
+    }
 }

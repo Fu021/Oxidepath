@@ -135,13 +135,7 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     fields.insert("inbound-tfo".into(), json!(config.inbound_tcp.fast_open));
     fields.insert("inbound-mptcp".into(), json!(config.inbound_tcp.multipath));
     #[cfg(target_os = "linux")]
-    fields.insert(
-        "tun".into(),
-        config
-            .tun
-            .as_ref()
-            .map_or_else(|| json!({"enable": false}), |tun| tun.controller()),
-    );
+    fields.insert("tun".into(), config.tun.read().unwrap().controller());
     let lan = &defaults.lan;
     fields.insert("allow-lan".into(), json!(lan.enabled));
     fields.insert("bind-address".into(), json!(lan.bind_address));

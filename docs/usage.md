@@ -368,6 +368,8 @@ rules:
 
 `gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。长期运行留待实网验证。
 
+`PATCH /configs` 的 `tun` 字段可在运行中启用、关闭或改写顶层 TUN。未给出的字段沿用当前值，`enable` 省略时视为 `false`，因此 `{"tun": {}}` 会关闭 TUN。更换 `device`、`stack` 或 `mtu` 时先移除旧接口再创建新接口；`stack` 无效时返回 400，运行中的 TUN 保持不变。只修改 `mode` 等其他字段不会重建 TUN。配置文件未写 `tun` 时也可以这样启用，`GET /configs` 随即回显新的设置。
+
 也可在 `listeners` 中声明 `type: tun` 的命名 TUN 监听器，独立配置 `device`、`inet4-address`、`inet6-address`、`dns-hijack`、`proxy`、`rule` 和 `IN-NAME`。命名 TUN 监听器默认关闭 `auto-route` 与 `auto-detect-interface`，不写入顶层 `GET /configs` 的 `tun` 字段，支持普通 `PUT /configs` 热重载增删和更新。
 
 ## 配置端口转发
