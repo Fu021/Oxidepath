@@ -29,6 +29,8 @@ use crate::{
 };
 pub(super) use mrs::IpRanges;
 use mrs::MrsDomains;
+
+pub(crate) mod convert;
 use remote::{Download, RemoteProvider};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -110,37 +112,11 @@ impl Format {
         contents: &[u8],
         geodata: &Geodata,
     ) -> io::Result<(Rules, usize)> {
-        let text = || {
-            str::from_utf8(contents)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-        };
         let entries: Vec<String> = match self {
             Self::Mrs => return mrs::decode(contents, behavior.mrs_byte()),
-            Self::Text => text()?
-                .lines()
-                .map(str::trim)
-                .filter(|line| {
-                    !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
-                })
-                .map(str::to_owned)
-                .collect(),
-            Self::Yaml => {
-                #[derive(Deserialize)]
-                struct RuleFile {
-                    payload: Option<Vec<String>>,
-                    rules: Option<Vec<String>>,
-                }
-
-                let file: RuleFile = serde_saphyr::from_str(text()?).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
-                file.payload.or(file.rules).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "file must have a `payload` field",
-                    )
-                })?
-            }
+            Self::Text => convert::text_entries(contents),
+            Self::Yaml => convert::yaml_entries(contents)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         };
         Ok(behavior.compile(&entries, geodata))
     }

@@ -10,8 +10,13 @@ use super::Rules;
 use crate::dns::domain::lower_simple;
 
 const MAX_DECOMPRESSED: u64 = 128 * 1024 * 1024;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const MRS_MAGIC: &[u8; 4] = b"MRS\x01";
 
 pub fn decode(contents: &[u8], behavior: u8) -> io::Result<(Rules, usize)> {
+    if !contents.starts_with(&ZSTD_MAGIC) {
+        return Err(invalid("invalid input: magic number mismatch"));
+    }
     let mut decoder = zstd::stream::read::Decoder::new(contents)?;
     decoder.window_log_max(27)?;
     let mut decoded = Vec::new();
@@ -22,11 +27,11 @@ pub fn decode(contents: &[u8], behavior: u8) -> io::Result<(Rules, usize)> {
         return Err(invalid("MRS data exceeds the decompressed size limit"));
     }
     let mut input = Input(&decoded);
-    if input.take(4)? != b"MRS\x01" {
-        return Err(invalid("invalid MRS header"));
+    if input.take(4)? != MRS_MAGIC {
+        return Err(invalid("invalid MrsMagic bytes"));
     }
     if input.byte()? != behavior {
-        return Err(invalid("MRS behavior does not match the provider"));
+        return Err(invalid("invalid behavior"));
     }
     let count = input.size()?;
     let extra = input.size()?;
@@ -43,6 +48,88 @@ pub fn decode(contents: &[u8], behavior: u8) -> io::Result<(Rules, usize)> {
         return Err(invalid("unexpected data after MRS rules"));
     }
     Ok((rules, count))
+}
+
+/// A zstd-compressed MRS file around an encoded rule payload.
+pub(super) fn encode(behavior: u8, count: usize, payload: &[u8]) -> Vec<u8> {
+    let mut contents = Vec::with_capacity(payload.len() + 21);
+    contents.extend_from_slice(MRS_MAGIC);
+    contents.push(behavior);
+    contents.extend_from_slice(&(count as i64).to_be_bytes());
+    // Length of the reserved extra field.
+    contents.extend_from_slice(&0i64.to_be_bytes());
+    contents.extend_from_slice(payload);
+    zstd::stream::encode_all(contents.as_slice(), 0).expect("in-memory zstd encoding")
+}
+
+/// mihomo's `IpCidrSet` payload: `(ipv6, first, last)` ranges as 16-byte pairs.
+pub(super) fn encode_ranges(ranges: Vec<(bool, u128, u128)>) -> Vec<u8> {
+    let mut payload = vec![1];
+    payload.extend_from_slice(&(ranges.len() as i64).to_be_bytes());
+    for (ipv6, first, last) in ranges {
+        for value in [first, last] {
+            let address = if ipv6 {
+                Ipv6Addr::from(value)
+            } else {
+                std::net::Ipv4Addr::from(value as u32).to_ipv6_mapped()
+            };
+            payload.extend_from_slice(&address.octets());
+        }
+    }
+    payload
+}
+
+/// mihomo's succinct `DomainSet` payload, built breadth-first from reversed keys.
+pub(super) fn encode_domains(mut keys: Vec<Vec<u8>>) -> Vec<u8> {
+    fn set(bitmap: &mut Vec<u64>, index: usize, value: bool) {
+        // Go's setBit also grows the bitmap for zero bits.
+        if bitmap.len() <= index >> 6 {
+            bitmap.resize((index >> 6) + 1, 0);
+        }
+        bitmap[index >> 6] |= u64::from(value) << (index & 63);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let (mut leaves, mut bitmap, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut label_index, mut node) = (0, 0);
+    let mut queue = vec![(0, keys.len())];
+    let mut next = Vec::new();
+    let mut column = 0;
+    while !queue.is_empty() {
+        for &(mut start, end) in &queue {
+            if column == keys[start].len() {
+                start += 1;
+                set(&mut leaves, node, true);
+            }
+            let mut index = start;
+            while index < end {
+                let first = index;
+                while index < end && keys[index][column] == keys[first][column] {
+                    index += 1;
+                }
+                next.push((first, index));
+                labels.push(keys[first][column]);
+                set(&mut bitmap, label_index, false);
+                label_index += 1;
+            }
+            set(&mut bitmap, label_index, true);
+            label_index += 1;
+            node += 1;
+        }
+        std::mem::swap(&mut queue, &mut next);
+        next.clear();
+        column += 1;
+    }
+    let mut payload = vec![1];
+    for words in [&leaves, &bitmap] {
+        payload.extend_from_slice(&(words.len() as i64).to_be_bytes());
+        for word in words {
+            payload.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+    payload.extend_from_slice(&(labels.len() as i64).to_be_bytes());
+    payload.extend_from_slice(&labels);
+    payload
 }
 
 pub struct IpRanges(Vec<RangeInclusive<IpAddr>>);
@@ -65,25 +152,62 @@ impl IpRanges {
             let from =
                 IpAddr::from(Ipv6Addr::from(<[u8; 16]>::try_from(from).unwrap())).to_canonical();
             let to = IpAddr::from(Ipv6Addr::from(<[u8; 16]>::try_from(to).unwrap())).to_canonical();
-            if from.is_ipv4() != to.is_ipv4()
-                || from > to
-                || ranges.last().is_some_and(|range| *range.end() >= from)
-            {
-                return Err(invalid("invalid or unordered MRS IP ranges"));
-            }
+            // mihomo keeps ranges as stored. IPv4-mapped ranges written by
+            // its converter come back as IPv4 after IPv6 ranges and can be
+            // out of order.
             ranges.push(from..=to);
         }
         Ok(Self(ranges))
     }
 
     pub fn contains(&self, address: IpAddr) -> bool {
-        let index = self.0.partition_point(|range| *range.start() <= address);
-        index != 0 && self.0[index - 1].contains(&address)
+        // The same probes as Go's sort.Search, so unordered ranges from MRS
+        // files give mihomo's results.
+        let (mut low, mut high) = (0, self.0.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if address < *self.0[middle].start() {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low != 0 && self.0[low - 1].contains(&address)
     }
 
-    #[cfg(target_os = "linux")]
+    /// Ranges in stored order.
     pub(crate) fn ranges(&self) -> &[RangeInclusive<IpAddr>] {
         &self.0
+    }
+
+    /// Sorted ranges with overlaps joined, for consumers such as nftables
+    /// that reject overlapping intervals.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn normalized(&self) -> Vec<RangeInclusive<IpAddr>> {
+        let mut ranges: Vec<_> = self
+            .0
+            .iter()
+            .filter(|range| {
+                range.start().is_ipv4() == range.end().is_ipv4() && range.start() <= range.end()
+            })
+            .cloned()
+            .collect();
+        ranges.sort_unstable_by_key(|range| *range.start());
+        let mut merged: Vec<RangeInclusive<IpAddr>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last)
+                    if last.end().is_ipv4() == range.start().is_ipv4()
+                        && *last.end() >= *range.start() =>
+                {
+                    if range.end() > last.end() {
+                        *last = *last.start()..=*range.end();
+                    }
+                }
+                _ => merged.push(range),
+            }
+        }
+        merged
     }
 }
 
@@ -139,6 +263,33 @@ impl MrsDomains {
             labels: labels.to_vec(),
             edges,
         })
+    }
+
+    /// Stored keys in depth-first order, like mihomo's `DomainSet.keys`.
+    pub(super) fn keys(&self) -> Vec<Vec<u8>> {
+        let mut keys = Vec::new();
+        let mut key = Vec::new();
+        // (node, next label index); popping a node also drops its label.
+        let mut stack = vec![(0usize, self.edges[0] as usize)];
+        if bit(&self.leaves, 0) {
+            keys.push(Vec::new());
+        }
+        while let Some((node, label)) = stack.last_mut() {
+            if *label == self.edges[*node + 1] as usize {
+                stack.pop();
+                key.pop();
+                continue;
+            }
+            let index = *label;
+            *label += 1;
+            key.push(self.labels[index]);
+            let child = index + 1;
+            if bit(&self.leaves, child) {
+                keys.push(key.clone());
+            }
+            stack.push((child, self.edges[child] as usize));
+        }
+        keys
     }
 
     pub fn contains(&self, host: &str) -> bool {

@@ -122,6 +122,7 @@ from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
 from logical_rule_cases import exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
+from convert_ruleset_cases import exercise_convert_ruleset
 from named_switch_cases import exercise_named_switch, verify_partial_removal
 from named_listener_cases import exercise_named_listeners
 from named_listener_tls_cases import exercise_named_listener_tls
@@ -1123,6 +1124,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_service, echo_origin, wait_for_forwarding, probe
     )
     results.update(exercise_mrs(binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
+    results.update(exercise_convert_ruleset(binary))
     results.update(exercise_outbound(
         binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,

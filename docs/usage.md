@@ -101,7 +101,7 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 | `generate vless-x25519 [私钥]` | VLESS 加密的 X25519 私钥与公钥，以及对应配置片段 |
 | `generate sudoku-keypair` | Sudoku 的私钥与公钥 |
 
-`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
+`convert-ruleset` 的用法见[加载规则集](#加载规则集)。`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
 
 ## 入站认证与局域网监听
 
@@ -1748,9 +1748,16 @@ rules:
   - MATCH,DIRECT
 ```
 
-在配置目录下的 `domains.yaml` 中写入 YAML `payload` 列表。每行一条规则的文件可使用 `format: text`，也可用 `type: inline` 在主配置中直接填写 `payload`。支持 `domain`、`ipcidr` 和兼容性矩阵所列的 `classical` 规则类型。本地文件会自动刷新。`GET /providers/rules` 列出已加载的规则集，`PUT /providers/rules/local` 立即刷新示例中的规则集。
+在配置目录下的 `domains.yaml` 中写入 YAML `payload` 列表。与 mihomo 相同，YAML 规则文件按行读取：先找到以 `payload:` 或 `rules:` 开头的块列表，再逐行取条目，无法解析的行会被跳过。`payload: [a, b]` 这类单行写法读不到条目，只有一行且没有结尾换行时报 ``file must have a `payload` field``。每行一条规则的文件可使用 `format: text`，也可用 `type: inline` 在主配置中直接填写 `payload`。支持 `domain`、`ipcidr` 和兼容性矩阵所列的 `classical` 规则类型。本地文件会自动刷新。`GET /providers/rules` 列出已加载的规则集，`PUT /providers/rules/local` 立即刷新示例中的规则集。
 
 用 `format: mrs` 从本地文件或 HTTP(S) URL 加载二进制 `domain` 或 `ipcidr` 规则集。Oxidepath 读取 mihomo 生成的 MRS v1 文件，每个文件的解压上限是 128 MiB。刷新失败时保留活动规则和上一次有效下载。
+
+用 `oxidepath convert-ruleset <behavior> <format> <源文件> <目标文件>` 转换规则集。`behavior` 为 `domain` 或 `ipcidr`，`format` 为 `yaml`（可留空）或 `text` 时输出 MRS v1；`format` 为 `mrs` 时把 MRS 导出为每行一条的文本。导出域名时，同一域名的 `a` 和 `.a` 会合并为 `+.a`。IP 网段会合并相邻和重叠的范围，导出时拆成最少的 CIDR。无效条目以警告日志跳过；没有有效条目、格式错误或 `classical` 规则集时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。目标文件在转换前即被截断，失败时会留下空文件。
+
+```sh
+oxidepath convert-ruleset domain text domains.txt domains.mrs
+oxidepath convert-ruleset domain mrs domains.mrs domains.txt
+```
 
 远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
 

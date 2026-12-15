@@ -12,11 +12,17 @@ const USAGE: &str = "Using: generate uuid/ss-password/reality-keypair/wg-keypair
 /// Runs `generate` with the arguments after the subcommand and returns the
 /// exit status. Misuse ends like a Go panic: a message on stderr and status 2.
 pub(crate) fn generate(args: &[String]) -> i32 {
-    match run(args) {
-        Ok(output) => {
-            print!("{output}");
-            0
-        }
+    finish(run(args).map(|output| print!("{output}")))
+}
+
+/// Runs `convert-ruleset` with the arguments after the subcommand.
+pub(crate) fn convert_ruleset(args: &[String]) -> i32 {
+    finish(crate::rules::provider::convert::main(args))
+}
+
+fn finish(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
         Err(message) => {
             eprintln!("panic: {message}\n\ngoroutine 1 [running]:\nmain.main()");
             2

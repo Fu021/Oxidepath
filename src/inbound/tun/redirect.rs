@@ -300,7 +300,7 @@ impl RouteSet {
                 if let Rules::Ipcidr(networks) = &**source {
                     elements.extend(
                         networks
-                            .ranges()
+                            .normalized()
                             .iter()
                             .filter(|range| range.start().is_ipv4() == ipv4)
                             .map(|range| {

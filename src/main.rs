@@ -45,6 +45,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -ext-ctl-pipe  Accepted for mihomo compatibility\n\
                      -age-secret-key  Accepted for mihomo compatibility\n\
                      -v  Print the version\n\
+                     convert-ruleset <behavior> <format> <source> <target>  Convert a rule set to or from MRS\n\
                      generate <kind>  Print new keys (uuid, ss-password, reality-keypair, wg-keypair,\n\
                      \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair)";
 
@@ -292,12 +293,17 @@ fn read_configuration(
 
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
-    if arguments.first().and_then(|first| first.to_str()) == Some("generate") {
+    let subcommand = arguments.first().and_then(|first| first.to_str());
+    if let Some(command @ ("generate" | "convert-ruleset")) = subcommand {
         let rest: Vec<String> = arguments[1..]
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
-        std::process::exit(cli_tools::generate(&rest));
+        std::process::exit(if command == "generate" {
+            cli_tools::generate(&rest)
+        } else {
+            cli_tools::convert_ruleset(&rest)
+        });
     }
     let options = match parse_flags(arguments) {
         Ok(options) => options,

@@ -2,7 +2,7 @@
 
 [文档首页](README.md)
 
-Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 Go `flag` 语义处理命令行和配置检查，`cli_tools.rs` 实现 `generate` 子命令。`runtime.rs` 负责监听器生命周期和配置快照，控制器经同一运行时读取状态和重载配置。
+Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 Go `flag` 语义处理命令行和配置检查，`cli_tools.rs` 实现 `generate` 子命令，`rules/provider/convert.rs` 实现 `convert-ruleset` 及规则文件的逐行解析。`runtime.rs` 负责监听器生命周期和配置快照，控制器经同一运行时读取状态和重载配置。
 
 ## 流量与配置边界
 
