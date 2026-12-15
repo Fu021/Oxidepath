@@ -342,8 +342,8 @@ def exercise_restls(
                         }
                         with ExitStack() as services:
                             server_dir = services.enter_context(running_service(server_bin, json.dumps(server), mixed))
-                            # 固定版 VMess WebSocket 两端直连时也会偶发回显失败。
-                            if name == "vmess-ws" and not (direct_ws or default_script):
+                            # 固定版作为 WebSocket 服务端时，两端直连会偶发回显失败。
+                            if name.endswith("-ws") and not (direct_ws or default_script):
                                 hop = services.enter_context(forward_relay(WebSocketRelay))
                                 hop.upstream = upstream
                                 node["port"] = hop.server_address[1]

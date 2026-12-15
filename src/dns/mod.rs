@@ -222,6 +222,14 @@ struct FakeIpConfig {
 }
 
 impl RawDnsConfig {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enable
+    }
+
+    pub(crate) fn listen_text(&self) -> &str {
+        &self.listen
+    }
+
     pub(super) fn resolved_cache_max_size(&self) -> NonZeroUsize {
         usize::try_from(self.cache_max_size)
             .ok()

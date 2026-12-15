@@ -129,7 +129,7 @@ struct RawConfig {
     tuic_server: legacy::TuicServer,
     ntp: crate::ntp::Settings,
     #[serde(rename = "iptables")]
-    _iptables: RawIptables,
+    iptables: crate::iptables::Settings,
     #[serde(rename = "clash-for-android")]
     _clash_for_android: RawClashForAndroid,
     #[serde(rename = "external-controller-pipe")]
@@ -137,17 +137,7 @@ struct RawConfig {
 }
 
 // mihomo accepts these sections on every platform. Oxidepath parses them
-// for compatibility; iptables management is not implemented.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-#[allow(dead_code)]
-struct RawIptables {
-    enable: bool,
-    inbound_interface: String,
-    bypass: Vec<String>,
-    dns_redirect: bool,
-}
-
+// for compatibility.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 #[allow(dead_code)]
@@ -227,6 +217,7 @@ pub struct Config {
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
     pub(crate) legacy: RwLock<legacy::State>,
     pub(crate) ntp: crate::ntp::Settings,
+    pub(crate) iptables: crate::iptables::Plan,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Config>,
@@ -431,11 +422,23 @@ impl Config {
         tunnels.extend(named_tunnels);
         #[cfg(target_os = "linux")]
         let tun = raw.tun.parse(&raw.dns, ipv6)?;
+        #[cfg(target_os = "linux")]
+        let tun_enabled = tun.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let tun_enabled = false;
+        let iptables = crate::iptables::Plan::new(
+            raw.iptables,
+            raw.tproxy_port,
+            raw.dns.enabled(),
+            raw.dns.listen_text(),
+            tun_enabled,
+        );
         let custom_roots = crate::outbound::parse_custom_certificates(&raw.tls.custom_certificates);
         Ok(Self {
             active_named: OnceLock::new(),
             named_listeners,
             ntp: raw.ntp,
+            iptables,
             legacy: RwLock::new(legacy::State {
                 settings: legacy::Settings {
                     ss_config: raw.ss_config,

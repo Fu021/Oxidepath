@@ -273,7 +273,7 @@ tuic-server:
 
 三者的入站名称分别是 `DEFAULT-SHADOWSOCKS`、`DEFAULT-VMESS` 和 `DEFAULT-TUIC`，可用于 `IN-NAME` 规则。它们与默认端口一样，普通 `PUT /configs` 不会改动，需要强制重载、`SIGHUP` 或 `PATCH /configs` 才会更新；设置未变化的入站保持运行。`PATCH /configs` 的 `tuic-server` 中未给出的字段沿用上次的值，`enable` 省略时视为 `false`。`GET /configs` 以 mihomo 的格式返回运行中的入站，未运行时 `ss-config` 和 `vmess-config` 为空字符串。URL 或证书无效、端口被占用时，配置检查仍会通过，入站不启动并在日志中报告原因。
 
-配置中的 `iptables`、`clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
+配置中的 `clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
 
 ## Linux 透明代理
 
@@ -286,13 +286,33 @@ rules:
   - MATCH,DIRECT
 ```
 
-命名监听器可使用 `type: redir` 或 `type: tproxy`，并可设置 `proxy`、`rule` 和 `IN-NAME`。透明流量的目标地址由内核提供，也支持 fake-IP 域名还原。创建 TPROXY 监听套接字需要相应的网络权限，例如 `CAP_NET_ADMIN`。配置监听端口不会自动创建防火墙或策略路由；需要按网络拓扑配置 REDIRECT 或 TPROXY、标记和路由，并排除代理自身的出站流量以免形成环路。
+命名监听器可使用 `type: redir` 或 `type: tproxy`，并可设置 `proxy`、`rule` 和 `IN-NAME`。透明流量的目标地址由内核提供，也支持 fake-IP 域名还原。创建 TPROXY 监听套接字需要相应的网络权限，例如 `CAP_NET_ADMIN`。只配置监听端口不会创建防火墙或策略路由；可以按网络拓扑自行配置 REDIRECT 或 TPROXY、标记和路由，并排除代理自身的出站流量以免形成环路，也可以使用下文的 `iptables`。
 
 Linux TPROXY 的 IPv4 和 IPv6 UDP 会话使用首个数据报的 DSCP 选路。`DSCP,46,DIRECT` 匹配值 `46`，`DSCP,12/40-50,DIRECT` 支持斜杠和范围，`*` 匹配任意值。控制器在连接元数据中显示 `dscp`。TPROXY UDP 之外的流量当前使用默认值 `0`。
 
 REDIRECT TCP 与 TPROXY TCP/UDP 均支持 IPv4 和 IPv6。接收 IPv6 时，默认端口可配置 `allow-lan: true` 和 `bind-address: "*"`，命名监听器可将 `listen` 设为对应的 IPv6 地址。防火墙也需要匹配 IPv6 流量，TPROXY 另外需要 IPv6 策略路由。
 
 当前差分覆盖 Linux IPv4 和 IPv6，长期运行边界尚待验证。同一 UDP 客户端在一个会话中先后访问真实地址及映射到该地址的 fake IP 时，回包源地址可能无法还原；固定版 mihomo 在相同用例中也有此行为。
+
+### 自动 iptables 规则
+
+`iptables.enable: true` 时，Oxidepath 与 mihomo 一样调用 `iptables`、`ip` 和 `sysctl`，为 `tproxy-port` 安装 IPv4 TPROXY 规则和策略路由。进程需要 `CAP_NET_ADMIN`，并能在 `PATH` 中找到这些命令。
+
+```yaml
+tproxy-port: 7893
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+iptables:
+  enable: true
+  inbound-interface: lo     # 默认值
+  bypass: [10.9.0.0/16]     # 额外不代理的 IPv4 网段
+  dns-redirect: true        # 默认值，需要 dns.listen 为 IP:端口
+```
+
+规则包括 mangle 表的 `mihomo_prerouting`、`mihomo_output` 和 `mihomo_divert` 链，以及标记 `0x2d0` 对应的路由表 `0x2d0`。本地、保留和私有地址及 `bypass` 中的网段不会被代理。无效网段会被跳过；`ip`/`iptables` 不接受的写法（例如 IPv6 网段）只记录警告。`inbound-interface` 不是 `lo` 时还会开启 `net.ipv4.ip_forward`，并添加 FORWARD 和 MASQUERADE 规则。`dns-redirect` 会把 53 端口的查询重定向到 `dns.listen` 的端口。未设置 `routing-mark` 时，代理自身的出站连接使用标记 `2158`，控制器的 `routing-mark` 也显示该值。
+
+每次加载配置都会先删除本进程上次安装的规则，再按新配置重新安装；移除 `iptables` 后规则随即清理，正常退出时同样清理。进程被强制终止后规则会遗留，下次启动不会删除旧规则，而是在原链上追加。启动或重载时遇到以下情况，进程会记录原因并以状态 2 退出：同时启用 TUN、`tproxy-port` 为 0、`dns-redirect` 开启但 DNS 未启用或 `dns.listen` 不是 `IP:端口`、找不到 `iptables` 命令。配置检查 `-t` 不会改动规则。
 
 ## Linux TUN
 

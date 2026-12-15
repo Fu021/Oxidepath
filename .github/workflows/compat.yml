@@ -48,6 +48,10 @@ jobs:
           for module in dummy tun nft_tproxy nf_tproxy_ipv4 nf_tproxy_ipv6 nft_redir veth nft_chain_nat nft_nat nft_ct; do
             sudo modprobe "$module"
           done
+          # iptables-nft matches used by the iptables automation; unprivileged namespaces cannot load them.
+          for module in nft_compat xt_socket xt_TPROXY xt_addrtype xt_conntrack xt_multiport xt_mark xt_MASQUERADE xt_REDIRECT xt_tcpudp; do
+            sudo modprobe "$module" || echo "module $module unavailable"
+          done
           sudo mkdir -p /dev/net
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 666 /dev/net/tun
@@ -59,6 +63,9 @@ jobs:
       - name: Compare transparent proxy inbounds
         if: ${{ !cancelled() && steps.network.outcome == 'success' }}
         run: python3 compat/transparent_cases.py --candidate target/debug/oxidepath
+      - name: Compare iptables automation
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/iptables_cases.py --candidate target/debug/oxidepath
       - name: Compare TUN inbounds
         if: ${{ !cancelled() && steps.network.outcome == 'success' }}
         run: python3 compat/tun_cases.py --candidate target/debug/oxidepath

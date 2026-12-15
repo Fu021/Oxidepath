@@ -137,6 +137,9 @@ pub async fn run(
     if let Some(service) = runtime.services.lock().await.tun.take() {
         service.stop().await;
     }
+    if result.is_ok() {
+        crate::iptables::cleanup().await;
+    }
     result
 }
 
@@ -329,6 +332,7 @@ impl Runtime {
             let pending =
                 bind_listeners(&mut services, &snapshot.config, &runtime.directory, true).await;
             runtime.replace(&mut services, pending).await;
+            crate::iptables::apply(&snapshot.config.iptables).await;
             runtime.watch_providers(&mut services, &snapshot);
         }
         (runtime, receiver)
@@ -584,6 +588,7 @@ impl Runtime {
         self.restart_ntp(&snapshot);
         drop(previous);
         self.replace(&mut services, pending).await;
+        crate::iptables::apply(&snapshot.config.iptables).await;
         drop(services);
 
         snapshot.initialize_providers().await;

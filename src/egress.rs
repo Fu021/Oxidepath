@@ -102,6 +102,16 @@ fn default_mark() -> u32 {
     DEFAULT_MARK.load(Ordering::Relaxed)
 }
 
+/// The routing mark for new sockets, as shown by the controller.
+pub(crate) fn current_default_mark() -> u32 {
+    default_mark()
+}
+
+/// Swaps the default routing mark only when it still holds `from`.
+pub(crate) fn replace_default_mark(from: u32, to: u32) {
+    let _ = DEFAULT_MARK.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 /// Applies the configured TCP keep-alive to a dialed or accepted socket.
 pub(crate) fn keep_alive(socket: SockRef<'_>) {
     if KEEP_ALIVE_DISABLED.load(Ordering::Relaxed) {

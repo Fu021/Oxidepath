@@ -164,7 +164,11 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
         json!(dialing.disable_keep_alive),
     );
     fields.insert("interface-name".into(), json!(dialing.interface));
-    fields.insert("routing-mark".into(), json!(dialing.routing_mark as i32));
+    // Enabling iptables swaps an unset mark for 2158 while the rules are active.
+    fields.insert(
+        "routing-mark".into(),
+        json!(crate::egress::current_default_mark() as i32),
+    );
     fields.insert("geox-url".into(), json!(config.geodata.urls()));
     fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
     fields.insert(

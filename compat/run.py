@@ -1507,7 +1507,7 @@ def main():
     parser.add_argument("--restls-default-script", action="store_true",
                         help="With --restls-only, also use default response commands in transport and dialer tests.")
     parser.add_argument("--restls-direct-ws", action="store_true",
-                        help="With --restls-only, exercise VMess WebSocket without the loopback relay.")
+                        help="With --restls-only, exercise WebSocket transports without the loopback relay.")
     args = parser.parse_args()
     if args.restls_default_script and args.subset != "restls":
         parser.error("--restls-default-script requires --restls-only")

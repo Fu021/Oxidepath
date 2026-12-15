@@ -47,7 +47,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 处�
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs` 共用 `tunnel/sudoku/`。进程内复用与密钥无关的唯一题面，各表按密钥排列并按配置生成线缆字节。`tunnel/sudoku/mux.rs` 负责 KIP 复用帧和每条流的读写状态，出站维护共享会话，入站逐流分派目标。`tunnel/sudoku/websocket.rs` 将同一套握手消息放入 HTTP 升级请求与响应，升级后使用通用 WebSocket 字节流。`tunnel/sudoku/split/` 处理 HTTP 会话令牌、串行上传与分块下行。监听器按会话维护序号和下行读端，出站为每次请求沿用节点的拨号链 |
 | `adapter/outbound/mieru.go`、`listener/mieru/`、mieru 协议库 | `outbound/mieru.rs`、`inbound/mieru.rs`，共用 `tunnel/mieru/`（流量模式、密钥与元数据、TCP 流和 UDP 可靠传输底层），入站在底层 TCP 读写处记录活动并回收空闲连接，出站 UDP 可复用 `outbound/socks5.rs` 的关联与逐跳计量 |
 | `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
-| `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs` |
+| `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs`；`tproxy_iptables.go` 的自动规则对应 `iptables.rs`，按相同顺序调用 `ip`、`sysctl` 和 `iptables` |
 | `listener/sing_tun/` | `inbound/tun.rs` |
 | `listener/tunnel/`、`listener/config/tunnel.go` | `inbound/tunnel.rs` |
 | `tunnel/`、`tunnel/statistic/` | `tunnel/` |

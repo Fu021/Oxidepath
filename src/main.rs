@@ -4,6 +4,7 @@ mod dns;
 mod egress;
 mod http_files;
 mod inbound;
+mod iptables;
 mod ntp;
 mod outbound;
 mod process;
