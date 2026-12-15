@@ -1139,7 +1139,7 @@ rules:
 
 TrustTunnel 通过 TLS 上的 HTTP/2 发送 `CONNECT`，用 `Proxy-Authorization: Basic` 携带 `username` 和 `password`。`quic: true` 改用 HTTP/3。`alpn` 默认是 `h2`，启用 QUIC 时为 `h3`，自定义列表必须包含对应协议。`udp: true` 时，全部 UDP 数据报共用一条 `_udp2` 流。连接池默认最多 8 条连接，最空闲的连接已有 5 条流时才新建，可用 `max-connections`、`min-streams` 和 `max-streams` 调整。与 mihomo 一致，客户端半关闭 TCP 时会关闭整条隧道。`health-check: true` 时，连接空闲 7 秒会发送一次 `_check`，失败的连接会被丢弃。支持节点级拨号选项和 `dialer-proxy`；HTTP/3 需经支持 UDP 的代理串联。
 
-普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`edge` 和 `qq`。`random` 在进程内首次使用时从 Chrome、Safari、iOS 和 Firefox 中按权重选择一种，并在此后的连接中复用同一指纹。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN，实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。`android`、`360`、旧版 Chrome 变体和 `randomized` 仍待支持。
+普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时从 Chrome、Safari、iOS 和 Firefox 中按权重选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
 
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3，可配合 `chrome`、`chrome120`、`firefox` 和 `firefox120` 指纹使用。Safari、iOS、Edge 和 QQ 指纹与 ECH 同时启用时连接会失败。`random` 能否连接取决于进程选中的指纹。
 
@@ -1761,7 +1761,7 @@ oxidepath convert-ruleset domain text domains.txt domains.mrs
 oxidepath convert-ruleset domain mrs domains.mrs domains.txt
 ```
 
-远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
 
 本地文件与 HTTP 缓存的 `path`（包括 `rule-providers`、`proxy-providers` 与 `external-ui`）默认限制在 `-d` 指定的配置目录内，拒绝绝对外部路径或 `..` 越界。可通过环境变量 `SAFE_PATHS` 以平台路径分隔符（Linux 为 `:`）指定额外的允许目录白名单，或设置 `SKIP_SAFE_PATH_CHECK=true` 关闭路径限制。
 

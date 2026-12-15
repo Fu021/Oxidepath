@@ -11,7 +11,6 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Map, Value};
 use tokio::{
-    fs,
     sync::{Mutex, RwLock as AsyncRwLock},
     time::{self, Instant},
 };
@@ -724,10 +723,19 @@ impl ProxyProvider {
         snapshot: &Snapshot,
     ) -> io::Result<()> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
-        let mut etag = self.state.read().unwrap().etag.clone();
-        if etag.is_some() && !fs::try_exists(&cache.path).await? {
-            etag = None;
-        }
+        let etag = if remote.etag_support() {
+            let (mem_etag, hash) = {
+                let state = self.state.read().unwrap();
+                (state.etag.clone(), state.hash)
+            };
+            mem_etag.or_else(|| {
+                hash.and_then(|hash| {
+                    crate::rules::provider::lookup_etag(&self.directory, remote.url(), &hash)
+                })
+            })
+        } else {
+            None
+        };
         let downloaded = remote
             .download(snapshot, etag, async |headers| {
                 if let Some(info) = headers
@@ -745,14 +753,18 @@ impl ProxyProvider {
             .await?;
         let (contents, etag) = match downloaded {
             Download::NotModified => {
-                cache.touch().await?;
+                let _ = cache.touch().await;
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
                 return Ok(());
             }
             Download::Changed { contents, etag } => (contents, etag),
         };
         let entries = self.parse_bytes(&contents)?;
+        let hash = crate::rules::provider::content_hash(&contents);
         cache.write(&contents).await?;
+        if remote.etag_support() {
+            crate::rules::provider::store_etag(&self.directory, remote.url(), &hash, etag.as_ref());
+        }
         self.apply(entries, SystemTime::now(), None, etag, &contents);
         Ok(())
     }

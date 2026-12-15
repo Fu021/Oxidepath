@@ -132,6 +132,7 @@ from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
 from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
+from tls_fingerprint_extra_cases import exercise_tls_fingerprint_extra
 from tls_proxy_socket_cases import exercise_tls_proxy_socket_options
 from transport_shadowtls_cases import exercise_transport_shadowtls
 from trojan_cases import exercise_trojan
@@ -197,6 +198,7 @@ from remote_provider_cases import (
 )
 from rule_provider_cases import exercise_rule_providers
 from safe_paths_cases import exercise_safe_paths
+from provider_etag_redirect_cases import exercise_provider_etag_and_redirects
 from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
@@ -1120,6 +1122,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
     results.update(exercise_safe_paths(binary, running_service))
+    results.update(exercise_provider_etag_and_redirects(binary, running_service))
     results.update(exercise_remote_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
@@ -1200,6 +1203,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_outbound_tls_fingerprints(
         binary, reference, running_service, socks_address,
+    ))
+    results.update(exercise_tls_fingerprint_extra(
+        binary, reference, running_service,
     ))
     results.update(exercise_transport_shadowtls(
         binary, reference, running_service, check_config, socks_address,

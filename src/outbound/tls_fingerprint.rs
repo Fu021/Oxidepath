@@ -18,7 +18,8 @@ use rustls_shaped::{
         ClientHelloExactExtension, ClientHelloExactExtensions, ClientHelloExtensionOrder,
         ClientHelloExtensionPlan, ClientHelloForcedExtensions, ClientHelloGreaseExtension,
         ClientHelloGreasePlan, ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan,
-        ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloSignatureAlgorithms,
+        ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloRawKeyShare,
+        ClientHelloRawKeyShares, ClientHelloSessionId, ClientHelloSignatureAlgorithms,
         ClientHelloSupportedGroups,
     },
     compress::{BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR},
@@ -37,6 +38,12 @@ use super::tls;
 const CHROME_CIPHERS: [u16; 15] = [
     0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c,
     0x009d, 0x002f, 0x0035,
+];
+const ANDROID_CIPHERS: &[u16] = &[
+    0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+];
+const ANDROID_SIGNATURES: &[u16] = &[
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 ];
 const CHROME_SIGNATURES: [u16; 8] = [
     0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
@@ -68,24 +75,31 @@ const SAFARI16_SIGNATURES: &[u16] = &[
     0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 ];
 const NIST_GROUPS: &[u16] = &[29, 23, 24];
+const CHROME_PQ_GROUPS: &[u16] = &[25497, 29, 23, 24];
 const APPLE_GROUPS: &[u16] = &[29, 23, 24, 25];
 const FIREFOX_GROUPS: &[u16] = &[29, 23, 24, 25, 256, 257];
 const HYBRID: u16 = 4588;
+const KYBER768_DRAFT00: u16 = 0x6399;
 const ECH: u16 = 0xfe0d;
 const TLS12_AND_13: &[u16] = &[0x0304, 0x0303];
 const LEGACY_VERSIONS: &[u16] = &[0x0304, 0x0303, 0x0302, 0x0301];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Profile {
     Chrome,
     Chrome120,
+    ChromePskShuffle,
+    ChromePq,
     Firefox,
     Firefox120,
     Safari,
     Safari16,
     Ios,
+    Android,
     Edge,
     Qq,
+    Randomized,
+    UnsupportedPsk,
 }
 
 impl Profile {
@@ -93,13 +107,20 @@ impl Profile {
         match value {
             "chrome" => Ok(Some(Self::Chrome)),
             "chrome120" => Ok(Some(Self::Chrome120)),
+            "chrome_psk_shuffle" => Ok(Some(Self::ChromePskShuffle)),
+            "chrome_pq" => Ok(Some(Self::ChromePq)),
             "firefox" => Ok(Some(Self::Firefox)),
             "firefox120" => Ok(Some(Self::Firefox120)),
             "safari" => Ok(Some(Self::Safari)),
             "safari16" => Ok(Some(Self::Safari16)),
             "ios" => Ok(Some(Self::Ios)),
+            "android" => Ok(Some(Self::Android)),
             "edge" => Ok(Some(Self::Edge)),
             "qq" => Ok(Some(Self::Qq)),
+            "randomized" => Ok(Some(Self::Randomized)),
+            "chrome_psk" | "chrome_padding_psk_shuffle" | "chrome_pq_psk" => {
+                Ok(Some(Self::UnsupportedPsk))
+            }
             "random" => {
                 static PROFILE: OnceLock<Profile> = OnceLock::new();
                 Ok(Some(*PROFILE.get_or_init(|| {
@@ -111,14 +132,7 @@ impl Profile {
                     }
                 })))
             }
-            "android"
-            | "360"
-            | "randomized"
-            | "chrome_psk"
-            | "chrome_psk_shuffle"
-            | "chrome_padding_psk_shuffle"
-            | "chrome_pq"
-            | "chrome_pq_psk" => Err(io::Error::new(
+            "360" => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("TLS client fingerprint {value} is not supported"),
             )),
@@ -128,25 +142,72 @@ impl Profile {
 
     fn definition(self) -> Definition {
         match self {
-            Self::Chrome | Self::Chrome120 => Definition {
+            Self::Chrome | Self::Chrome120 | Self::ChromePskShuffle | Self::ChromePq => {
+                Definition {
+                    ciphers: &CHROME_CIPHERS,
+                    signatures: &CHROME_SIGNATURES,
+                    groups: if matches!(self, Self::ChromePq) {
+                        CHROME_PQ_GROUPS
+                    } else {
+                        NIST_GROUPS
+                    },
+                    order: match self {
+                        Self::Chrome => &[
+                            0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, ECH, 0xff01,
+                        ],
+                        Self::Chrome120 => &[
+                            0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17513, ECH, 0xff01,
+                        ],
+                        _ => &[
+                            0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17513, 0xff01,
+                        ],
+                    },
+                    decompressors: &[BROTLI_DECOMPRESSOR],
+                    hybrid_share: matches!(self, Self::Chrome),
+                    p256_share: false,
+                    raw_key_share: matches!(self, Self::ChromePq)
+                        .then_some((KYBER768_DRAFT00, 1216)),
+                    shuffle: true,
+                    grease: true,
+                    padding: matches!(self, Self::Chrome120 | Self::ChromePskShuffle),
+                    tls12_only: false,
+                    alpn: true,
+                    versions: TLS12_AND_13,
+                }
+            }
+            Self::Android => Definition {
+                ciphers: ANDROID_CIPHERS,
+                signatures: ANDROID_SIGNATURES,
+                groups: NIST_GROUPS,
+                order: &[0, 23, 0xff01, 10, 11, 5, 13, 43],
+                decompressors: &[],
+                hybrid_share: false,
+                p256_share: false,
+                raw_key_share: None,
+                shuffle: false,
+                grease: false,
+                padding: false,
+                tls12_only: true,
+                alpn: false,
+                versions: &[],
+            },
+            Self::Randomized => randomized_definition(),
+            Self::UnsupportedPsk => Definition {
                 ciphers: &CHROME_CIPHERS,
                 signatures: &CHROME_SIGNATURES,
                 groups: NIST_GROUPS,
-                order: if matches!(self, Self::Chrome) {
-                    &[
-                        0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, ECH, 0xff01,
-                    ]
-                } else {
-                    &[
-                        0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17513, ECH, 0xff01,
-                    ]
-                },
+                order: &[
+                    0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17513, 0xff01,
+                ],
                 decompressors: &[BROTLI_DECOMPRESSOR],
-                hybrid_share: matches!(self, Self::Chrome),
+                hybrid_share: false,
                 p256_share: false,
-                shuffle: true,
+                raw_key_share: None,
+                shuffle: false,
                 grease: true,
-                padding: matches!(self, Self::Chrome120),
+                padding: false,
+                tls12_only: false,
+                alpn: true,
                 versions: TLS12_AND_13,
             },
             Self::Firefox | Self::Firefox120 => Definition {
@@ -169,9 +230,12 @@ impl Profile {
                 },
                 hybrid_share: matches!(self, Self::Firefox),
                 p256_share: true,
+                raw_key_share: None,
                 shuffle: false,
                 grease: false,
                 padding: false,
+                tls12_only: false,
+                alpn: true,
                 versions: TLS12_AND_13,
             },
             Self::Safari | Self::Safari16 | Self::Ios => Definition {
@@ -198,9 +262,12 @@ impl Profile {
                 },
                 hybrid_share: matches!(self, Self::Safari),
                 p256_share: false,
+                raw_key_share: None,
                 shuffle: false,
                 grease: true,
                 padding: !matches!(self, Self::Safari),
+                tls12_only: false,
+                alpn: true,
                 versions: if matches!(self, Self::Safari) {
                     TLS12_AND_13
                 } else {
@@ -221,12 +288,87 @@ impl Profile {
                 decompressors: &[BROTLI_DECOMPRESSOR],
                 hybrid_share: false,
                 p256_share: false,
+                raw_key_share: None,
                 shuffle: false,
                 grease: true,
                 padding: true,
+                tls12_only: false,
+                alpn: true,
                 versions: LEGACY_VERSIONS,
             },
         }
+    }
+}
+
+struct RandomizedSpec {
+    ciphers: Vec<u16>,
+    signatures: Vec<u16>,
+    order: Vec<u16>,
+    hybrid_share: bool,
+    p256_share: bool,
+    padding: bool,
+    versions: &'static [u16],
+}
+
+fn randomized_definition() -> Definition {
+    static SPEC: OnceLock<RandomizedSpec> = OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        let mut rng = rand::rng();
+        let mut tls12 = vec![
+            0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f,
+            0x0035, 0xc009, 0xc00a, 0xc023, 0xc024, 0x003c, 0x003d,
+        ];
+        tls12.shuffle(&mut rng);
+        let keep = rng.random_range(12..=tls12.len());
+        tls12.truncate(keep);
+        let mut ciphers = vec![0x1301, 0x1302, 0x1303];
+        ciphers.extend(tls12);
+
+        let mut signatures = FIREFOX_SIGNATURES.to_vec();
+        signatures.shuffle(&mut rng);
+
+        let mut order = vec![0, 5, 10, 11, 13, 16, 23, 35, 43, 45, 51, 0xff01];
+        if rng.random_bool(0.5) {
+            order.push(18);
+        }
+        if rng.random_bool(0.5) {
+            order.push(17513);
+        }
+        order.shuffle(&mut rng);
+
+        let hybrid_share = rng.random_bool(0.25);
+        let p256_share = !hybrid_share && rng.random_bool(0.5);
+        let padding = rng.random_bool(0.5);
+        let versions = if rng.random_bool(0.5) {
+            TLS12_AND_13
+        } else {
+            LEGACY_VERSIONS
+        };
+        RandomizedSpec {
+            ciphers,
+            signatures,
+            order,
+            hybrid_share,
+            p256_share,
+            padding,
+            versions,
+        }
+    });
+    Definition {
+        ciphers: &spec.ciphers,
+        signatures: &spec.signatures,
+        groups: NIST_GROUPS,
+        order: &spec.order,
+        decompressors: &[],
+        hybrid_share: spec.hybrid_share,
+        p256_share: spec.p256_share,
+        raw_key_share: None,
+        shuffle: false,
+        grease: false,
+        padding: spec.padding,
+        tls12_only: false,
+        alpn: true,
+        versions: spec.versions,
     }
 }
 
@@ -238,9 +380,12 @@ struct Definition {
     decompressors: &'static [&'static dyn CertDecompressor],
     hybrid_share: bool,
     p256_share: bool,
+    raw_key_share: Option<(u16, usize)>,
     shuffle: bool,
     grease: bool,
     padding: bool,
+    tls12_only: bool,
+    alpn: bool,
     versions: &'static [u16],
 }
 
@@ -264,19 +409,18 @@ impl ClientHelloCustomizer for ClientHello {
         &self,
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
+        if self.profile == Profile::UnsupportedPsk {
+            return Err(Error::General(
+                "TLS PSK fingerprint requires a client session cache".into(),
+            ));
+        }
         let definition = self.profile.definition();
         let ech = self.mode == Mode::Ech;
         let shadow_v2 = self.mode == Mode::ShadowTlsV2;
         let shadow_v3 = self.mode == Mode::ShadowTlsV3;
-        let hybrid =
-            definition.hybrid_share && !shadow_v2 && self.mode != (Mode::Reality { hybrid: false });
-        let mut shares = vec![NamedGroup::X25519];
-        if hybrid {
-            shares.insert(0, NamedGroup::X25519MLKEM768);
-        }
-        if definition.p256_share {
-            shares.push(NamedGroup::secp256r1);
-        }
+        let allow_pq = !shadow_v2 && self.mode != (Mode::Reality { hybrid: false });
+        let hybrid = definition.hybrid_share && allow_pq;
+        let raw_key_share = definition.raw_key_share.filter(|_| !ech && allow_pq);
 
         let mut rng = rand::rng();
         let ciphers = definition
@@ -316,8 +460,29 @@ impl ClientHelloCustomizer for ClientHello {
             .collect::<Result<Vec<_>, _>>()?;
         let mut plan = ClientHelloPlan::new()
             .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(ciphers)?)
-            .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?)
             .with_forced_extensions(forced);
+        if definition.tls12_only {
+            let mut session_id = vec![0u8; 32];
+            rng.fill(session_id.as_mut_slice());
+            plan = plan.with_session_id(ClientHelloSessionId::try_from(session_id)?);
+        } else {
+            let mut shares = vec![NamedGroup::X25519];
+            if hybrid {
+                shares.insert(0, NamedGroup::X25519MLKEM768);
+            }
+            if definition.p256_share {
+                shares.push(NamedGroup::secp256r1);
+            }
+            plan = plan.with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?);
+            if let Some((group, length)) = raw_key_share {
+                let mut payload = vec![0u8; length];
+                rng.fill(payload.as_mut_slice());
+                let raw_share =
+                    ClientHelloRawKeyShare::new_at(0, NamedGroup::from(group), payload)?;
+                plan =
+                    plan.with_raw_key_shares(ClientHelloRawKeyShares::try_from(vec![raw_share])?);
+            }
+        }
         if ech {
             let selectable = &context.crypto_provider.kx_groups;
             let groups = groups
@@ -343,13 +508,6 @@ impl ClientHelloCustomizer for ClientHello {
                 .with_supported_groups(ClientHelloSupportedGroups::try_from(groups)?)
                 .with_signature_algorithms(ClientHelloSignatureAlgorithms::try_from(signatures)?);
         } else {
-            let versions = definition
-                .grease
-                .then(|| grease(rng.random()))
-                .into_iter()
-                .chain(definition.versions.iter().copied())
-                .map(ProtocolVersion::from)
-                .collect::<Vec<_>>();
             let mut exact = vec![signature_extension(13, definition.signatures)?];
             if shadow_v3 {
                 exact.push(signature_extension(
@@ -370,10 +528,19 @@ impl ClientHelloCustomizer for ClientHello {
                     grease_ech(&mut rng, aead, length)?,
                 )?);
             }
-            plan = plan
-                .with_advertised_supported_versions(
+            if !definition.tls12_only {
+                let versions = definition
+                    .grease
+                    .then(|| grease(rng.random()))
+                    .into_iter()
+                    .chain(definition.versions.iter().copied())
+                    .map(ProtocolVersion::from)
+                    .collect::<Vec<_>>();
+                plan = plan.with_advertised_supported_versions(
                     ClientHelloAdvertisedSupportedVersions::try_from(versions)?,
-                )
+                );
+            }
+            plan = plan
                 .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
                     groups,
                 )?)
@@ -382,7 +549,7 @@ impl ClientHelloCustomizer for ClientHello {
         if !raw.is_empty() {
             plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(raw)?);
         }
-        if !definition.order.contains(&45) {
+        if !definition.tls12_only && !definition.order.contains(&45) {
             plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![45])?);
         }
         let mut order = if shadow_v3 {
@@ -533,7 +700,11 @@ impl Client {
         ech: Option<&[u8]>,
         http1_only: bool,
     ) -> io::Result<Arc<ClientConfig>> {
-        let mut config = settings.config(ech)?;
+        let mut config = if profile.definition().tls12_only && ech.is_none() {
+            settings.config_tls12()?
+        } else {
+            settings.config(ech)?
+        };
         let mode = if ech.is_some() { Mode::Ech } else { Mode::Tls };
         configure(&mut config, profile, mode);
         if http1_only {
@@ -626,9 +797,14 @@ fn client_settings(
 }
 
 pub(super) fn configure(config: &mut ClientConfig, profile: Profile, mode: Mode) {
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let definition = profile.definition();
+    config.alpn_protocols = if definition.alpn {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        Vec::new()
+    };
     if mode != Mode::ShadowTlsV3 {
-        config.cert_decompressors = profile.definition().decompressors.to_vec();
+        config.cert_decompressors = definition.decompressors.to_vec();
     }
     config.client_hello_customizer = Some(Arc::new(ClientHello { profile, mode }));
 }

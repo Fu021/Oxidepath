@@ -32,6 +32,7 @@ use mrs::MrsDomains;
 
 pub(crate) mod convert;
 use remote::{Download, RemoteProvider};
+pub(crate) use remote::{content_hash, lookup_etag, store_etag};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -205,11 +206,13 @@ struct State {
     updated_at: Option<SystemTime>,
     observed_file: Option<FileVersion>,
     etag: Option<HeaderValue>,
+    hash: Option<[u8; 32]>,
 }
 
 pub struct RuleProvider {
     behavior: Behavior,
     geodata: Geodata,
+    directory: PathBuf,
     source: Source,
     state: RwLock<State>,
     refresh: Mutex<()>,
@@ -255,6 +258,7 @@ impl RuleProvider {
         Ok(Self {
             behavior: raw.behavior,
             geodata,
+            directory: directory.to_owned(),
             source,
             state: RwLock::new(State {
                 rules: Arc::new(rules),
@@ -262,6 +266,7 @@ impl RuleProvider {
                 updated_at,
                 observed_file: None,
                 etag: None,
+                hash: None,
             }),
             refresh: Mutex::new(()),
         })
@@ -333,9 +338,9 @@ impl RuleProvider {
             Source::File(store) | Source::Http { cache: store, .. } => store,
         };
         match store.read(self.behavior, &self.geodata).await {
-            Ok((version, compiled)) => {
+            Ok((version, hash, compiled)) => {
                 let updated_at = version.modified;
-                self.apply(compiled, updated_at, Some(version), None);
+                self.apply(compiled, updated_at, Some(version), None, Some(hash));
                 Ok(())
             }
             Err(error) => {
@@ -419,8 +424,8 @@ impl RuleProvider {
     }
 
     async fn refresh_file(&self, store: &Store) -> io::Result<()> {
-        let (version, compiled) = store.read(self.behavior, &self.geodata).await?;
-        self.apply(compiled, SystemTime::now(), Some(version), None);
+        let (version, hash, compiled) = store.read(self.behavior, &self.geodata).await?;
+        self.apply(compiled, SystemTime::now(), Some(version), None, Some(hash));
         Ok(())
     }
 
@@ -431,14 +436,21 @@ impl RuleProvider {
         snapshot: &Snapshot,
     ) -> io::Result<()> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
-        let mut etag = self.state.read().unwrap().etag.clone();
-        if etag.is_some() && !fs::try_exists(&cache.path).await? {
-            etag = None;
-        }
+        let etag = if remote.etag_support() {
+            let (mem_etag, hash) = {
+                let state = self.state.read().unwrap();
+                (state.etag.clone(), state.hash)
+            };
+            mem_etag.or_else(|| {
+                hash.and_then(|hash| remote::lookup_etag(&self.directory, remote.url(), &hash))
+            })
+        } else {
+            None
+        };
         let (contents, etag) = match remote.download(snapshot, etag, async |_| {}).await? {
             Download::Changed { contents, etag } => (contents, etag),
             Download::NotModified => {
-                cache.touch().await?;
+                let _ = cache.touch().await;
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
                 return Ok(());
             }
@@ -446,8 +458,12 @@ impl RuleProvider {
         let compiled = cache
             .format
             .compile(self.behavior, &contents, &self.geodata)?;
+        let hash = remote::content_hash(&contents);
         cache.write(&contents).await?;
-        self.apply(compiled, SystemTime::now(), None, etag);
+        if remote.etag_support() {
+            remote::store_etag(&self.directory, remote.url(), &hash, etag.as_ref());
+        }
+        self.apply(compiled, SystemTime::now(), None, etag, Some(hash));
         Ok(())
     }
 
@@ -457,6 +473,7 @@ impl RuleProvider {
         updated_at: SystemTime,
         observed_file: Option<FileVersion>,
         etag: Option<HeaderValue>,
+        hash: Option<[u8; 32]>,
     ) {
         *self.state.write().unwrap() = State {
             rules: Arc::new(rules),
@@ -464,6 +481,7 @@ impl RuleProvider {
             updated_at: Some(updated_at),
             observed_file,
             etag,
+            hash,
         };
     }
 }
@@ -510,9 +528,14 @@ impl Store {
         &self,
         behavior: Behavior,
         geodata: &Geodata,
-    ) -> io::Result<(FileVersion, (Rules, usize))> {
+    ) -> io::Result<(FileVersion, [u8; 32], (Rules, usize))> {
         let (version, contents) = self.read_bytes().await?;
-        Ok((version, self.format.compile(behavior, &contents, geodata)?))
+        let hash = remote::content_hash(&contents);
+        Ok((
+            version,
+            hash,
+            self.format.compile(behavior, &contents, geodata)?,
+        ))
     }
 
     pub(crate) async fn write(&self, contents: &[u8]) -> io::Result<()> {

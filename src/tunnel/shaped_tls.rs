@@ -69,6 +69,28 @@ impl ClientSettings {
         Ok(config)
     }
 
+    pub(crate) fn config_tls12(&self) -> io::Result<ClientConfig> {
+        let builder = ClientConfig::builder_with_details(
+            Arc::clone(&self.provider),
+            crate::ntp::time_provider(),
+        )
+        .with_protocol_versions(&[&rustls_shaped::version::TLS12])
+        .map_err(invalid)?
+        .dangerous()
+        .with_custom_certificate_verifier(self.verifier.clone());
+        let mut config = match &self.credentials {
+            Some(credentials) => builder
+                .with_client_auth_cert(
+                    credentials.certificates.clone(),
+                    credentials.private_key.clone_key(),
+                )
+                .map_err(invalid)?,
+            None => builder.with_no_client_auth(),
+        };
+        config.resumption = Resumption::disabled();
+        Ok(config)
+    }
+
     pub(crate) fn config(&self, ech: Option<&[u8]>) -> io::Result<ClientConfig> {
         let builder = ClientConfig::builder_with_details(
             Arc::clone(&self.provider),

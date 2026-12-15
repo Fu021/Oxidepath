@@ -1,6 +1,14 @@
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    net::IpAddr,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use async_compression::tokio::bufread::GzipDecoder;
+use aws_lc_rs::digest::{SHA256, digest};
 use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
 use hyper::{
@@ -10,6 +18,7 @@ use hyper::{
         HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, PROXY_AUTHORIZATION, RANGE, USER_AGENT,
     },
 };
+use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncReadExt, time};
 use tokio_util::io::StreamReader;
 use url::Url;
@@ -70,6 +79,14 @@ impl RemoteProvider {
             limit,
             etag_support,
         })
+    }
+
+    pub(crate) fn etag_support(&self) -> bool {
+        self.etag_support
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        self.url.as_str()
     }
 
     pub async fn download(
@@ -159,7 +176,10 @@ impl RemoteProvider {
                 return Err(io::Error::other("invalid provider redirect"));
             }
             if url.origin() != next.origin() {
-                for field in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, HOST] {
+                headers.remove(HOST);
+            }
+            if !same_redirect_domain(&url, &next) {
+                for field in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
                     headers.remove(field);
                 }
             }
@@ -203,4 +223,87 @@ impl RemoteProvider {
 
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host().is_some()
+}
+
+fn same_redirect_domain(previous: &Url, next: &Url) -> bool {
+    let (Some(prev), Some(curr)) = (previous.host_str(), next.host_str()) else {
+        return false;
+    };
+    let prev = prev.trim_end_matches('.');
+    let curr = curr.trim_end_matches('.');
+    if prev.eq_ignore_ascii_case(curr) {
+        return true;
+    }
+    if prev.parse::<IpAddr>().is_ok() || curr.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let prev = prev.to_ascii_lowercase();
+    let curr = curr.to_ascii_lowercase();
+    curr.ends_with(&prev) && curr.as_bytes().get(curr.len() - prev.len() - 1) == Some(&b'.')
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct EtagEntry {
+    hash: String,
+    etag: String,
+}
+
+static ETAG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub(crate) fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    digest(&SHA256, bytes).as_ref().try_into().unwrap()
+}
+
+fn hash_hex(hash: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) fn lookup_etag(directory: &Path, url: &str, hash: &[u8; 32]) -> Option<HeaderValue> {
+    let _guard = ETAG_LOCK.get_or_init(Mutex::default).lock().unwrap();
+    let path = directory.join("oxidepath-etag.json");
+    let data = fs::read(path).ok()?;
+    let map: BTreeMap<String, EtagEntry> = serde_json::from_slice(&data).ok()?;
+    let entry = map.get(url)?;
+    if entry.hash != hash_hex(hash) || entry.etag.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&entry.etag).ok()
+}
+
+pub(crate) fn store_etag(directory: &Path, url: &str, hash: &[u8; 32], etag: Option<&HeaderValue>) {
+    let _guard = ETAG_LOCK.get_or_init(Mutex::default).lock().unwrap();
+    let path = directory.join("oxidepath-etag.json");
+    let mut map: BTreeMap<String, EtagEntry> = fs::read(&path)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default();
+    let etag_text = etag
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    map.insert(
+        url.to_owned(),
+        EtagEntry {
+            hash: hash_hex(hash),
+            etag: etag_text,
+        },
+    );
+    let Ok(bytes) = serde_json::to_vec(&map) else {
+        return;
+    };
+    let Ok(()) = fs::create_dir_all(directory) else {
+        return;
+    };
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(directory) else {
+        return;
+    };
+    use std::io::Write;
+    if temp.write_all(&bytes).is_ok() && temp.as_file().sync_all().is_ok() {
+        let _ = temp.persist(path);
+    }
 }
