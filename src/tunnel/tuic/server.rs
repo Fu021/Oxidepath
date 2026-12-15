@@ -58,7 +58,8 @@ pub(crate) struct Options {
 }
 
 impl Server {
-    pub(crate) fn new(tls: ServerConfig, options: Options) -> io::Result<Self> {
+    pub(crate) fn new(mut tls: ServerConfig, options: Options) -> io::Result<Self> {
+        tls.max_early_data_size = u32::MAX;
         let mut transport = TransportConfig::default();
         transport
             .max_idle_timeout(Some(
@@ -170,13 +171,20 @@ impl Server {
     pub(crate) async fn authenticate(
         &self,
         connection: &Connection,
+        zero_rtt: Option<quinn::ZeroRttAccepted>,
     ) -> io::Result<(Session, Commands)> {
         let mut commands = Commands::default();
         let mut queued = VecDeque::new();
+        let mut zero_rtt = zero_rtt;
         let authorize = async {
             loop {
                 let message = commands.next(connection).await?;
                 if message.get(1) == Some(&AUTHENTICATE) {
+                    if message.first() == Some(&VERSION_V5)
+                        && let Some(accepted) = zero_rtt.take()
+                    {
+                        let _ = accepted.await;
+                    }
                     return self.verify_user(connection, &message);
                 }
                 if queued.len() < MAX_INCOMING_STREAMS && message.get(1) == Some(&PACKET) {

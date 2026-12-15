@@ -55,7 +55,23 @@ pub(crate) async fn listen(
                 let Some(listener) = binding.listener(&snapshot) else { continue; };
                 let manager = manager.clone();
                 tasks.spawn(async move {
-                    let Ok(connection) = incoming.await else { return; };
+                    let is_tuic = matches!(
+                        &listener,
+                        Listener::Named(named) if matches!(&named.server, Some(Server::Tuic(_)))
+                    );
+                    let (connection, zero_rtt) = if is_tuic {
+                        let Ok(connecting) = incoming.accept() else { return; };
+                        match connecting.into_0rtt() {
+                            Ok((conn, accepted)) => (conn, Some(accepted)),
+                            Err(connecting) => {
+                                let Ok(conn) = connecting.await else { return; };
+                                (conn, None)
+                            }
+                        }
+                    } else {
+                        let Ok(conn) = incoming.await else { return; };
+                        (conn, None)
+                    };
                     let peer = Peer {
                         source: connection.remote_address(),
                         inbound: local,
@@ -68,7 +84,7 @@ pub(crate) async fn listen(
                             let _ = server.serve(&connection, &peer, &snapshot, &manager).await;
                         }
                         Some(Server::Tuic(server)) => {
-                            let _ = server.serve(&connection, &peer, &snapshot, &manager).await;
+                            let _ = server.serve(&connection, zero_rtt, &peer, &snapshot, &manager).await;
                         }
                         Some(Server::TrustTunnel(server)) => {
                             let _ = server.serve_quic(&connection, &peer, &snapshot, &manager).await;

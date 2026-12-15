@@ -49,10 +49,15 @@ pub(crate) struct TuicOptions {
     _udp: Option<IgnoredAny>,
     udp_relay_mode: String,
     max_udp_relay_packet_size: usize,
+    max_datagram_frame_size: usize,
     congestion_controller: String,
+    cwnd: i64,
+    bbr_profile: String,
     heartbeat_interval: u64,
     request_timeout: u64,
+    reduce_rtt: bool,
     fast_open: bool,
+    max_open_streams: i64,
     recv_window_conn: Option<Scalar>,
     recv_window: Option<Scalar>,
     disable_mtu_discovery: bool,
@@ -115,6 +120,7 @@ impl Tuic {
             tls.alpn_protocols.push(b"h3".to_vec());
         }
         tls.enable_sni = !options.disable_sni;
+        tls.enable_early_data = options.reduce_rtt;
         let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
         let mut config = quinn::ClientConfig::new(Arc::new(tls));
         let mut transport = TransportConfig::default();
@@ -133,7 +139,15 @@ impl Tuic {
         } else {
             options.heartbeat_interval
         };
+        let max_open_streams = if options.max_open_streams <= 0 {
+            100usize
+        } else {
+            options.max_open_streams as usize
+        };
+        let quic_max_streams = (max_open_streams + max_open_streams.div_ceil(10)) as u32;
         transport
+            .max_concurrent_bidi_streams(quic_max_streams.into())
+            .max_concurrent_uni_streams(quic_max_streams.into())
             .stream_receive_window(stream_window)
             .receive_window(connection_window)
             .receive_window_limits(
@@ -144,10 +158,26 @@ impl Tuic {
             .keep_alive_interval(Some(Duration::from_millis(heartbeat)));
         match options.congestion_controller.as_str() {
             "" | "cubic" => {}
-            "bbr" => {
-                transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+            "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
+                let profile = match options.bbr_profile.as_str() {
+                    "conservative" => congestion::BbrProfile::Conservative,
+                    "aggressive" => congestion::BbrProfile::Aggressive,
+                    _ => congestion::BbrProfile::Standard,
+                };
+                let mut bbr = congestion::BbrConfig::default();
+                bbr.profile(profile);
+                let cwnd = if options.cwnd == 0 {
+                    32
+                } else {
+                    options.cwnd.max(4)
+                };
+                let initial = (cwnd as u64)
+                    .saturating_mul(1280)
+                    .min(u64::MAX / 1_000_000_000);
+                bbr.initial_window(initial);
+                transport.congestion_controller_factory(Arc::new(bbr));
             }
-            "new_reno" => {
+            "new_reno" | "new-reno" => {
                 transport
                     .congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()));
             }
@@ -179,6 +209,19 @@ impl Tuic {
         } else {
             options.request_timeout
         });
+        let packet_overhead = if options.token.is_empty() { 36 } else { 29 };
+        let max_datagram = if options.max_datagram_frame_size == 0 {
+            let base = if options.max_udp_relay_packet_size == 0 {
+                1252
+            } else {
+                options.max_udp_relay_packet_size
+            };
+            base.saturating_add(packet_overhead)
+        } else {
+            options.max_datagram_frame_size
+        }
+        .min(1400);
+        let max_udp_packet = max_datagram.saturating_sub(packet_overhead);
         let _ = options.fast_open;
         Ok(Self {
             name: options.name,
@@ -200,8 +243,10 @@ impl Tuic {
                 config,
                 auth,
                 mode,
-                options.max_udp_relay_packet_size,
+                max_udp_packet,
                 request_timeout,
+                max_open_streams,
+                options.reduce_rtt,
             ),
         })
     }
@@ -212,9 +257,17 @@ impl Tuic {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(quic::Stream, IpAddr)> {
-        let session = self.session(config, resolver).await?;
+        let session = self.session(false, config, resolver).await?;
         let remote = session.remote_ip();
-        Ok((session.connect(target).await?, remote))
+        match session.connect(target).await {
+            Ok(stream) => Ok((stream, remote)),
+            Err(_) if session.is_closed() => {
+                let session = self.session(false, config, resolver).await?;
+                let remote = session.remote_ip();
+                Ok((session.connect(target).await?, remote))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn associate(
@@ -229,19 +282,26 @@ impl Tuic {
                 stream, version, address,
             )))
         } else {
-            Ok(TuicAssociation::Native(
-                self.session(config, resolver).await?.associate()?,
-            ))
+            let session = self.session(true, config, resolver).await?;
+            match session.associate() {
+                Ok(association) => Ok(TuicAssociation::Native(association)),
+                Err(_) if session.is_closed() => Ok(TuicAssociation::Native(
+                    self.session(true, config, resolver).await?.associate()?,
+                )),
+                Err(error) => Err(error),
+            }
         }
     }
 
     async fn session(
         &self,
+        udp: bool,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
         self.client
             .session(
+                udp,
                 self.addresses(config, resolver.map(Arc::as_ref)),
                 &self.server_name,
                 |address| self.endpoint(address, config, resolver),

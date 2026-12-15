@@ -5,8 +5,11 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -39,6 +42,9 @@ const MAX_NATIVE_FRAGMENT: usize = 1168;
 const RECEIVE_QUEUE: usize = 64;
 const MAX_PACKET_STREAMS: usize = 32;
 
+const IDLE_POOL_TTL: Duration = Duration::from_secs(30 * 60);
+const STREAM_RELEASE_DELAY: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     V4,
@@ -67,11 +73,14 @@ pub(crate) enum RelayMode {
 
 pub(crate) struct Client {
     config: quinn::ClientConfig,
-    session: AsyncMutex<Option<Arc<Session>>>,
+    tcp_sessions: AsyncMutex<Vec<Arc<Session>>>,
+    udp_sessions: AsyncMutex<Vec<Arc<Session>>>,
     auth: Auth,
     mode: RelayMode,
     max_fragment: usize,
     request_timeout: Duration,
+    max_open_streams: usize,
+    reduce_rtt: bool,
 }
 
 pub(crate) struct Session {
@@ -83,6 +92,34 @@ pub(crate) struct Session {
     mode: RelayMode,
     max_fragment: usize,
     request_timeout: Duration,
+    open_streams: AtomicUsize,
+    last_visited: Mutex<Instant>,
+}
+
+struct StreamGuard {
+    session: Arc<Session>,
+    delay: bool,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        release_stream(&self.session, self.delay);
+    }
+}
+
+fn release_stream(session: &Arc<Session>, delay: bool) {
+    if delay
+        && !session.is_closed()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let session = Arc::clone(session);
+        handle.spawn(async move {
+            tokio::time::sleep(STREAM_RELEASE_DELAY).await;
+            session.open_streams.fetch_sub(1, Ordering::Relaxed);
+        });
+        return;
+    }
+    session.open_streams.fetch_sub(1, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -106,10 +143,13 @@ impl Client {
         mode: RelayMode,
         max_fragment: usize,
         request_timeout: Duration,
+        max_open_streams: usize,
+        reduce_rtt: bool,
     ) -> Self {
         Self {
             config,
-            session: AsyncMutex::new(None),
+            tcp_sessions: AsyncMutex::new(Vec::new()),
+            udp_sessions: AsyncMutex::new(Vec::new()),
             auth,
             mode,
             max_fragment: if max_fragment == 0 {
@@ -118,11 +158,14 @@ impl Client {
                 max_fragment.min(MAX_NATIVE_FRAGMENT)
             },
             request_timeout,
+            max_open_streams: max_open_streams.max(2),
+            reduce_rtt,
         }
     }
 
     pub async fn session<Open>(
         &self,
+        udp: bool,
         addresses: impl Future<Output = io::Result<impl Iterator<Item = SocketAddr>>>,
         server_name: &str,
         endpoint: impl Fn(SocketAddr) -> Open + Send + Sync,
@@ -130,11 +173,30 @@ impl Client {
     where
         Open: Future<Output = io::Result<Endpoint>> + Send,
     {
-        let mut current = self.session.lock().await;
-        if let Some(session) = current.as_ref()
-            && session.connection.close_reason().is_none()
-        {
-            return Ok(Arc::clone(session));
+        let pool = if udp {
+            &self.udp_sessions
+        } else {
+            &self.tcp_sessions
+        };
+        let mut sessions = pool.lock().await;
+        sessions.retain(|session| session.connection.close_reason().is_none());
+        let now = Instant::now();
+        let best = sessions
+            .iter()
+            .min_by_key(|session| session.open_streams.load(Ordering::Relaxed))
+            .cloned();
+        if let Some(best_session) = &best {
+            sessions.retain(|session| {
+                Arc::ptr_eq(session, best_session)
+                    || session.open_streams.load(Ordering::Relaxed) > 0
+                    || now.saturating_duration_since(*session.last_visited.lock().unwrap())
+                        <= IDLE_POOL_TTL
+            });
+            // Match mihomo: openStreams + 1 < max_open_streams fits on this session.
+            if best_session.open_streams.load(Ordering::Relaxed) + 1 < self.max_open_streams {
+                *best_session.last_visited.lock().unwrap() = now;
+                return Ok(Arc::clone(best_session));
+            }
         }
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
         for address in addresses.await? {
@@ -143,7 +205,11 @@ impl Client {
                 self.authenticate(endpoint, address, server_name).await
             };
             match result.await {
-                Ok(session) => return Ok(Arc::clone(current.insert(Arc::new(session)))),
+                Ok(session) => {
+                    let session = Arc::new(session);
+                    sessions.push(Arc::clone(&session));
+                    return Ok(session);
+                }
                 Err(error) => failure = error,
             }
         }
@@ -156,17 +222,39 @@ impl Client {
         address: SocketAddr,
         server_name: &str,
     ) -> io::Result<Session> {
-        let (endpoint, connection) =
-            quic::connect_endpoint(endpoint, &self.config, address, server_name).await?;
+        let (connection, zero_rtt) = if self.reduce_rtt {
+            let connecting = endpoint
+                .connect_with(self.config.clone(), address, server_name)
+                .map_err(io::Error::other)?;
+            match connecting.into_0rtt() {
+                Ok((conn, accepted)) => (conn, Some(accepted)),
+                Err(connecting) => (connecting.await.map_err(io::Error::other)?, None),
+            }
+        } else {
+            let (_, conn) =
+                quic::connect_endpoint(endpoint.clone(), &self.config, address, server_name)
+                    .await?;
+            (conn, None)
+        };
         let protocol = match &self.auth {
             Auth::V4(token) => {
                 let mut frame = [0; 34];
                 frame[..2].copy_from_slice(&[VERSION_V4, AUTHENTICATE]);
                 frame[2..].copy_from_slice(token);
-                send_stream(&connection, &frame).await?;
+                if let Some(accepted) = zero_rtt {
+                    let early_ok = send_stream(&connection, &frame).await.is_ok();
+                    if !accepted.await || !early_ok {
+                        send_stream(&connection, &frame).await?;
+                    }
+                } else {
+                    send_stream(&connection, &frame).await?;
+                }
                 Protocol::V4
             }
             Auth::V5 { uuid, password } => {
+                if let Some(accepted) = zero_rtt {
+                    let _ = accepted.await;
+                }
                 let mut token = [0; 32];
                 connection
                     .export_keying_material(&mut token, uuid, password.as_bytes())
@@ -203,6 +291,8 @@ impl Client {
             mode,
             max_fragment: self.max_fragment,
             request_timeout: self.request_timeout,
+            open_streams: AtomicUsize::new(0),
+            last_visited: Mutex::new(Instant::now()),
         })
     }
 }
@@ -212,7 +302,16 @@ impl Session {
         self.connection.remote_address().ip().to_canonical()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub async fn connect(self: &Arc<Self>, target: &Target) -> io::Result<quic::Stream> {
+        self.open_streams.fetch_add(1, Ordering::Relaxed);
+        let mut guard = StreamGuard {
+            session: Arc::clone(self),
+            delay: false,
+        };
         let mut request = vec![self.protocol.version(), CONNECT];
         if let Ok(ip) = target.host.parse::<IpAddr>() {
             encode_packet_address(
@@ -241,10 +340,11 @@ impl Session {
                 return Err(io::Error::other("TUIC v4 connect rejected"));
             }
         }
+        guard.delay = true;
         Ok(quic::Stream::new(
             send,
             receive,
-            Arc::clone(self) as Arc<dyn Send + Sync>,
+            Arc::new(guard) as Arc<dyn Send + Sync>,
             8 * 1024,
         ))
     }
@@ -264,6 +364,7 @@ impl Session {
         associations.next_id = id.wrapping_add(1);
         let (sender, receiver) = mpsc::channel(RECEIVE_QUEUE);
         associations.receivers.insert(id, sender);
+        self.open_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Association {
             session: Arc::clone(self),
             id,
@@ -333,6 +434,7 @@ impl Association {
 
 impl Drop for Association {
     fn drop(&mut self) {
+        release_stream(&self.session, true);
         self.session
             .associations
             .lock()

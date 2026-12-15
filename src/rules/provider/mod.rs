@@ -165,7 +165,7 @@ enum Source {
 }
 
 pub(crate) struct Store {
-    directory: PathBuf,
+    root: Option<PathBuf>,
     pub(crate) path: PathBuf,
     format: Format,
 }
@@ -470,16 +470,8 @@ impl RuleProvider {
 
 impl Store {
     fn new(directory: &Path, path: &Path, format: Format) -> io::Result<Self> {
-        let directory = clean_path(&std::path::absolute(directory)?);
-        let path = clean_path(&directory.join(path));
-        if !path.starts_with(&directory) {
-            return Err(outside_directory(&path));
-        }
-        Ok(Self {
-            directory,
-            path,
-            format,
-        })
+        let (path, root) = crate::controller::ui::check_safe_path(directory, path)?;
+        Ok(Self { root, path, format })
     }
 
     pub(crate) fn for_proxies(directory: &Path, path: &Path) -> io::Result<Self> {
@@ -491,7 +483,9 @@ impl Store {
     }
 
     pub(crate) async fn read_bytes(&self) -> io::Result<(FileVersion, Vec<u8>)> {
-        ensure_no_symlinks(&self.directory, &self.path).await?;
+        if let Some(root) = &self.root {
+            ensure_no_symlinks(root, &self.path).await?;
+        }
         if !fs::metadata(&self.path).await?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -525,22 +519,34 @@ impl Store {
         let parent = self
             .path
             .parent()
-            .filter(|parent| parent.starts_with(&self.directory))
+            .filter(|parent| {
+                self.root
+                    .as_ref()
+                    .is_none_or(|root| parent.starts_with(root))
+            })
             .ok_or_else(|| outside_directory(&self.path))?;
-        ensure_no_symlinks(&self.directory, &self.path).await?;
+        if let Some(root) = &self.root {
+            ensure_no_symlinks(root, &self.path).await?;
+        }
         fs::create_dir_all(parent).await?;
-        ensure_no_symlinks(&self.directory, &self.path).await?;
+        if let Some(root) = &self.root {
+            ensure_no_symlinks(root, &self.path).await?;
+        }
         let (file, path) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
         let mut file = fs::File::from_std(file);
         file.write_all(contents).await?;
         file.sync_all().await?;
         drop(file);
-        ensure_no_symlinks(&self.directory, &self.path).await?;
+        if let Some(root) = &self.root {
+            ensure_no_symlinks(root, &self.path).await?;
+        }
         path.persist(&self.path).map_err(|error| error.error)
     }
 
     pub(crate) async fn touch(&self) -> io::Result<()> {
-        ensure_no_symlinks(&self.directory, &self.path).await?;
+        if let Some(root) = &self.root {
+            ensure_no_symlinks(root, &self.path).await?;
+        }
         let file = fs::File::open(&self.path).await?.into_std().await;
         file.set_modified(SystemTime::now())
     }
@@ -569,18 +575,6 @@ async fn ensure_no_symlinks(directory: &Path, path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn clean_path(path: &Path) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        if component == Component::ParentDir {
-            clean.pop();
-        } else {
-            clean.push(component);
-        }
-    }
-    clean
 }
 
 fn outside_directory(path: &Path) -> io::Error {

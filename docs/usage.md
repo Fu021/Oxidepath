@@ -1476,7 +1476,7 @@ rules:
   - MATCH,REJECT
 ```
 
-同一 UDP 监听端口可用 `token` 列表认证 TUIC v4 客户端，并使用 `users` 中的 UUID 和密码认证 v5 客户端。可只配置需要的版本。v5 的 UUID 用作连接元数据和 `IN-USER` 的入站用户名。客户端可选择原生数据报、QUIC 单向流或 UoT v1/v2。
+同一 UDP 监听端口可用 `token` 列表认证 TUIC v4 客户端，并使用 `users` 中的 UUID 和密码认证 v5 客户端，支持接受 0-RTT 早期 QUIC 连接。可只配置需要的版本。v5 的 UUID 用作连接元数据和 `IN-USER` 的入站用户名。客户端可选择原生数据报、QUIC 单向流或 UoT v1/v2。
 
 ## 配置 TUIC 出站
 
@@ -1500,7 +1500,7 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 `recv-window-conn` 设置每条 QUIC 流的接收窗口，`recv-window` 设置整个连接的接收窗口，单位均为字节。省略或设为 `0` 时，相应窗口从默认上限的十分之一开始并自动增长，流上限为 15 MiB，连接上限为 64 MiB。指定正值时，初始窗口和上限均使用该值。配置校验会拒绝负数与超出 QUIC 范围的整数。
 
-设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。0-RTT 和 QUIC 连接池仍待支持。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
+设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。客户端按 TCP 和 UDP 分别维护 QUIC 连接池，用 `max-open-streams` 控制单条连接的并发流上限（默认 `100`），流关闭后与 mihomo 一致延迟 5 秒归还计数，空闲超过 30 分钟的多余连接自动回收。设置 `reduce-rtt: true` 启用 0-RTT 握手，服务端拒绝 0-RTT 时自动回退 1-RTT 重发认证。另支持 `cwnd`、`bbr-profile` 和 `max-datagram-frame-size`。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
 
 ## 配置 ShadowQUIC 出入站
 
@@ -1762,6 +1762,8 @@ oxidepath convert-ruleset domain mrs domains.mrs domains.txt
 ```
 
 远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证和 ETag 条件请求。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+
+本地文件与 HTTP 缓存的 `path`（包括 `rule-providers`、`proxy-providers` 与 `external-ui`）默认限制在 `-d` 指定的配置目录内，拒绝绝对外部路径或 `..` 越界。可通过环境变量 `SAFE_PATHS` 以平台路径分隔符（Linux 为 `:`）指定额外的允许目录白名单，或设置 `SKIP_SAFE_PATH_CHECK=true` 关闭路径限制。
 
 ## GeoSite、GeoIP 和 ASN 规则
 

@@ -173,6 +173,7 @@ from tuic_cases import exercise_tuic
 from tuic_inbound_cases import exercise_tuic_inbound
 from tuic_uot_cases import exercise_tuic_uot
 from tuic_v4_cases import exercise_tuic_v4
+from tuic_pool_0rtt_cases import exercise_tuic_pool_0rtt
 from proxy_provider_cases import (
     exercise_hysteria2_provider_links,
     exercise_proxy_provider_bandwidth, exercise_proxy_provider_cache, exercise_proxy_provider_https,
@@ -195,6 +196,7 @@ from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
 )
 from rule_provider_cases import exercise_rule_providers
+from safe_paths_cases import exercise_safe_paths
 from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
@@ -1117,6 +1119,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_rule_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
+    results.update(exercise_safe_paths(binary, running_service))
     results.update(exercise_remote_providers(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
@@ -1310,6 +1313,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(exercise_tuic_v4(
         binary, reference, running_service, check_config, socks_address,
+    ))
+    results.update(exercise_tuic_pool_0rtt(
+        binary, reference, running_service, socks_address,
     ))
     results.update(exercise_quic_ech(
         binary, reference, running_service, check_config, socks_address,

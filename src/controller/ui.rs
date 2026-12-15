@@ -38,34 +38,47 @@ pub(crate) fn configured_path(
     let Some(root) = root.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(None);
     };
+    let (root, _) = check_safe_path(directory, root)?;
+    Ok(Some(root))
+}
+
+pub(crate) fn check_safe_path(
+    directory: &Path,
+    path: &Path,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let directory = normalize(&path::absolute(directory)?);
-    let root = normalize(&directory.join(root));
+    let resolved = normalize(&directory.join(path));
     let skip_check = matches!(
         env::var("SKIP_SAFE_PATH_CHECK").as_deref(),
         Ok("1" | "t" | "T" | "true" | "TRUE" | "True")
     );
-    let safe_paths = env::var_os("SAFE_PATHS").unwrap_or_default();
-    if skip_check
-        || root.starts_with(&directory)
-        || env::split_paths(&safe_paths).any(|allowed| {
-            let allowed = allowed
-                .to_str()
-                .map(str::trim)
-                .map(PathBuf::from)
-                .unwrap_or(allowed);
-            allowed.is_absolute() && root.starts_with(normalize(&allowed))
-        })
-    {
-        Ok(Some(root))
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "path is not subpath of home directory or SAFE_PATHS: {}",
-                root.display()
-            ),
-        ))
+    if skip_check {
+        return Ok((resolved, None));
     }
+    if resolved.starts_with(&directory) {
+        return Ok((resolved, Some(directory)));
+    }
+    let safe_paths = env::var_os("SAFE_PATHS").unwrap_or_default();
+    for allowed in env::split_paths(&safe_paths) {
+        let allowed = allowed
+            .to_str()
+            .map(str::trim)
+            .map(PathBuf::from)
+            .unwrap_or(allowed);
+        if allowed.is_absolute() {
+            let allowed = normalize(&allowed);
+            if resolved.starts_with(&allowed) {
+                return Ok((resolved, Some(allowed)));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "path is not subpath of home directory or SAFE_PATHS: {}",
+            resolved.display()
+        ),
+    ))
 }
 
 fn normalize(path: &Path) -> PathBuf {

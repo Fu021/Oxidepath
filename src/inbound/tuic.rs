@@ -70,11 +70,12 @@ impl Server {
     pub(super) async fn serve(
         &self,
         connection: &Connection,
+        zero_rtt: Option<quinn::ZeroRttAccepted>,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (session, commands) = self.wire.authenticate(connection).await?;
+        let (session, commands) = self.wire.authenticate(connection, zero_rtt).await?;
         let session = Arc::new(session);
         tokio::select! {
             result = serve_tcp(&session, connection, peer, snapshot, manager) => result,
