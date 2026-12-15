@@ -258,7 +258,7 @@ impl Client {
     ) -> io::Result<Association> {
         self.session(proxy, config, resolver)
             .await?
-            .associate(&proxy.dialing, self.remote_dns.as_ref(), config)
+            .associate(&proxy.dialing, self.remote_dns.as_ref())
             .await
     }
 }

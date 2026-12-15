@@ -186,3 +186,50 @@ def exercise_wireguard_dns_cache(binary, fixture, running_service, socks_address
                         outcomes.append(False)
                     results[f"{prefix}families-{label}"] = [*outcomes, count(name)]
     return results
+
+
+def exercise_masque_dns_families(binary, masque_ip_fixture, running_service, socks_address):
+    """IP targets follow ip-version and the global ipv6 switch only when TCP goes through tunnel DNS."""
+    results = {}
+    with TemporaryDirectory() as temp, stream_origin() as ready:
+        cert, key, private, public, _, _ = key_material(Path(temp))
+        v6 = {"network": "h3", "ip": "", "ipv6": "2001:db8::1/64"}
+        for label, remote, prefix, local, general, options in (
+            ("ipv6-off-remote", "2001:db8::2", 64, v6, {"ipv6": False}, {"remote-dns-resolve": True}),
+            ("ipv6-off-local", "2001:db8::2", 64, v6, {"ipv6": False}, {"remote-dns-resolve": False}),
+            ("ipv4-only-remote", "2001:db8::2", 64, v6, {}, {"remote-dns-resolve": True, "ip-version": "ipv4"}),
+            ("ipv4-only-local", "2001:db8::2", 64, v6, {}, {"remote-dns-resolve": False, "ip-version": "ipv4"}),
+            ("ipv6-only-ipv4-server", "192.0.2.2", 24, {"network": "h2", "ip": "192.0.2.1/24"}, {},
+             {"remote-dns-resolve": True, "ip-version": "ipv6"}),
+        ):
+            nameserver = f"udp://[{remote}]:15353" if ":" in remote else f"udp://{remote}:15353"
+            with (
+                recorder(masque_ip_fixture, cert, key, f"{remote}/{prefix}") as (upstream, _),
+                udp_socket(timeout=2) as sender,
+            ):
+                proxy, = available_ports(1, udp=True)
+                node = {
+                    "name": "IP", "type": "masque", "server": LOOPBACK, "port": upstream,
+                    "private-key": private, "public-key": public, "udp": True, "dns": [nameserver],
+                } | local | options
+                config = {
+                    "mixed-port": proxy, "ipv6": True, "proxies": [node],
+                    "dns": {"enable": True, "ipv6": True, "nameserver": ["rcode://name_error"]},
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,IP"],
+                } | general
+                with running_service(binary, json.dumps(config), proxy):
+                    wait_for_stream(proxy, ready)
+                    outcomes = []
+                    for host in (remote, domain("resolve")):
+                        try:
+                            outcomes.append(stream_probe(proxy, host, 8766, b"family", greeting=b"connect-ip", timeout=3))
+                        except (ConnectionError, TimeoutError):
+                            outcomes.append(False)
+                    payload = b"family-udp"
+                    sender.sendto(b"\0\0\0" + socks_address(remote, 8767) + payload, (LOOPBACK, proxy))
+                    try:
+                        outcomes.append(sender.recvfrom(65535)[0].endswith(b"echo" + payload))
+                    except TimeoutError:
+                        outcomes.append(False)
+                    results[f"masque-dns-family-{label}"] = outcomes
+    return results

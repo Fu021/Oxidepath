@@ -37,7 +37,7 @@ use crate::{
 use super::{
     Dialing, HealthHistory,
     group::invalid,
-    ip_dns::{RemoteDns, Stack, Tunnel, query_families},
+    ip_dns::{RemoteDns, Stack, Tunnel, dial_order, query_families},
     ip_udp::{UdpPorts, UdpSockets},
     scalar::{Scalar, default_on_null, flag, strings, text},
 };
@@ -611,9 +611,6 @@ impl WireGuard {
     }
 }
 
-// mihomo dials domain targets with the node's ip-version and the global ipv6
-// switch, and TCP sends IP targets through the same dialer once tunnel DNS is
-// configured.
 async fn resolve(
     remote_dns: Option<&RemoteDns>,
     target: &Target,
@@ -623,9 +620,9 @@ async fn resolve(
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<Vec<SocketAddr>> {
-    let families = query_families(dialing, config);
     let mut addresses = match remote_dns {
         Some(remote) => {
+            let families = query_families(dialing, config);
             remote
                 .resolve(target, session, families, config, resolver)
                 .await?
@@ -636,13 +633,13 @@ async fn resolve(
                 .await?
         }
     };
-    if target.host.parse::<IpAddr>().is_err() || (stream && remote_dns.is_some()) {
-        addresses.retain(|address| match address {
-            SocketAddr::V4(_) => families.0,
-            SocketAddr::V6(_) => families.1,
-        });
-        dialing.order_addresses(&mut addresses);
-    }
+    dial_order(
+        &mut addresses,
+        target,
+        dialing,
+        config,
+        stream && remote_dns.is_some(),
+    );
     Ok(addresses)
 }
 

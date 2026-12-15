@@ -326,7 +326,7 @@ impl OpenVpn {
     ) -> io::Result<Association> {
         self.session(config, resolver)
             .await?
-            .associate(&self.dialing, self.remote_dns.as_ref(), config)
+            .associate(&self.dialing, self.remote_dns.as_ref())
             .await
     }
 }

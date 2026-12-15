@@ -50,6 +50,25 @@ pub(super) fn query_families(dialing: &Dialing, config: &Config) -> (bool, bool)
     }
 }
 
+/// Applies mihomo's dialer to resolved targets. It filters and orders domain
+/// targets by `ip-version` and the global `ipv6` switch. TCP also passes IP
+/// targets through it once tunnel DNS is configured; other IP targets are sent
+/// as given.
+pub(super) fn dial_order(
+    addresses: &mut Vec<SocketAddr>,
+    target: &Target,
+    dialing: &Dialing,
+    config: &Config,
+    stream_via_dns: bool,
+) {
+    if target.host.parse::<IpAddr>().is_ok() && !stream_via_dns {
+        return;
+    }
+    let (ipv4, ipv6) = query_families(dialing, config);
+    addresses.retain(|address| if address.is_ipv4() { ipv4 } else { ipv6 });
+    dialing.order_addresses(addresses);
+}
+
 pub(super) struct RemoteDns {
     servers: Vec<NameServer>,
     cache: QueryCache,

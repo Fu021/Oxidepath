@@ -1,7 +1,7 @@
 //! Shared userspace IP stacks, TCP streams, UDP sockets and tunnel DNS.
 use super::{
     Dialing,
-    ip_dns::{RemoteDns, Stack, Tunnel, query_families},
+    ip_dns::{RemoteDns, Stack, Tunnel, dial_order, query_families},
     ip_udp::{UdpPorts, UdpSockets},
 };
 use crate::{
@@ -105,7 +105,13 @@ impl Session {
             resolver,
         )
         .await?;
-        dialing.order_addresses(&mut addresses);
+        dial_order(
+            &mut addresses,
+            target,
+            dialing,
+            config,
+            remote_dns.is_some(),
+        );
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
             let Some(stack) = session.stack(address.ip()) else {
@@ -126,7 +132,6 @@ impl Session {
         self: Arc<Self>,
         dialing: &Dialing,
         remote_dns: Option<&Arc<RemoteDns>>,
-        config: &Arc<Config>,
     ) -> io::Result<Association> {
         let session = self;
         Ok(Association {
@@ -136,7 +141,7 @@ impl Session {
             )
             .await?,
             remote_dns: remote_dns.cloned(),
-            families: query_families(dialing, config),
+            dialing: dialing.clone(),
             session,
         })
     }
@@ -178,7 +183,7 @@ impl Drop for Session {
 pub(crate) struct Association {
     sockets: UdpSockets,
     remote_dns: Option<Arc<RemoteDns>>,
-    families: (bool, bool),
+    dialing: Dialing,
     session: Arc<Session>,
 }
 
@@ -189,15 +194,17 @@ impl Association {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Vec<SocketAddr>> {
-        resolve(
+        let mut addresses = resolve(
             self.remote_dns.as_deref(),
             target,
             &self.session,
-            self.families,
+            query_families(&self.dialing, config),
             config,
             resolver,
         )
-        .await
+        .await?;
+        dial_order(&mut addresses, target, &self.dialing, config, false);
+        Ok(addresses)
     }
 
     pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
