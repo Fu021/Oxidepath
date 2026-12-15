@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio_rustls::TlsAcceptor;
 
 use super::{
@@ -89,9 +89,28 @@ enum Token {
     List(Vec<String>),
 }
 
+pub(crate) enum RawListener {
+    Standard(Box<StandardListener>),
+    #[cfg(target_os = "linux")]
+    Tun(Box<super::tun::RawNamedTun>),
+}
+
+impl<'de> Deserialize<'de> for RawListener {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        #[cfg(target_os = "linux")]
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("tun") {
+            let tun = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            return Ok(Self::Tun(Box::new(tun)));
+        }
+        let standard = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self::Standard(Box::new(standard)))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub(crate) struct RawListener {
+pub(crate) struct StandardListener {
     #[serde(default)]
     name: String,
     #[serde(rename = "type")]
@@ -220,6 +239,8 @@ pub(crate) struct NamedListener {
     protocol: Protocol,
     udp: bool,
     pub(crate) tunnels: Vec<Tunnel>,
+    #[cfg(target_os = "linux")]
+    pub(crate) tun: Option<super::tun::Config>,
 }
 
 impl NamedListener {
@@ -245,6 +266,11 @@ impl NamedListener {
     }
 
     fn parse(raw: RawListener, directory: &Path) -> Result<Self, String> {
+        let raw = match raw {
+            RawListener::Standard(standard) => *standard,
+            #[cfg(target_os = "linux")]
+            RawListener::Tun(tun) => return Self::parse_tun(*tun),
+        };
         let address = match raw.listen.as_deref().filter(|listen| !listen.is_empty()) {
             Some(listen) => listen
                 .parse::<IpAddr>()
@@ -904,12 +930,43 @@ impl NamedListener {
                 || udp_only
                 || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
+            #[cfg(target_os = "linux")]
+            tun: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_tun(raw: super::tun::RawNamedTun) -> Result<Self, String> {
+        let name: Arc<str> = raw.name.clone().into();
+        let proxy = raw.proxy.clone();
+        let rule = raw.rule.clone();
+        let config = raw.parse()?;
+        Ok(Self {
+            name,
+            users: None,
+            server: None,
+            jls: None,
+            restls: None,
+            shadow_tls: None,
+            tls: None,
+            mux: Default::default(),
+            proxy,
+            rule,
+            addresses: Vec::new(),
+            protocol: Protocol::Tun,
+            udp: false,
+            tunnels: Vec::new(),
+            tun: Some(config),
         })
     }
 
     /// Tunnel listeners have no inbound binding of their own; the runtime
     /// starts their forwards next to the top-level `tunnels`.
-    fn parse_tunnel(raw: RawListener, address: IpAddr, ports: Vec<u16>) -> Result<Self, String> {
+    fn parse_tunnel(
+        raw: StandardListener,
+        address: IpAddr,
+        ports: Vec<u16>,
+    ) -> Result<Self, String> {
         let networks = raw.network.ok_or("tunnel listener requires network")?;
         let target = raw.target.ok_or("tunnel listener requires target")?;
         let name: Arc<str> = raw.name.into();
@@ -950,6 +1007,8 @@ impl NamedListener {
             protocol: Protocol::Mixed,
             udp: false,
             tunnels,
+            #[cfg(target_os = "linux")]
+            tun: None,
         })
     }
 
@@ -979,11 +1038,16 @@ impl NamedListener {
     }
 
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        let same_tun = self.tun == other.tun;
+        #[cfg(not(target_os = "linux"))]
+        let same_tun = true;
         self.bindings().eq(other.bindings())
             && self.proxy == other.proxy
             && self.rule == other.rule
             && self.users == other.users
             && self.tls.is_some() == other.tls.is_some()
+            && same_tun
     }
 
     pub(crate) fn same_realm(&self, previous: &Self) -> bool {

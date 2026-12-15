@@ -7,9 +7,9 @@ use std::{
 
 use etherparse::PacketBuilder;
 use futures_util::{SinkExt, StreamExt};
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, TcpStream, UdpSocket};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio::{
     io::{BufReader, copy_bidirectional},
     sync::{Mutex, Semaphore, mpsc},
@@ -40,8 +40,7 @@ mod route;
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StackMode {
     System,
     Gvisor,
@@ -50,12 +49,46 @@ enum StackMode {
     Mips,
 }
 
+impl<'de> Deserialize<'de> for StackMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.to_ascii_lowercase().as_str() {
+            "" | "mips" => Ok(Self::Mips),
+            "system" => Ok(Self::System),
+            "gvisor" => Ok(Self::Gvisor),
+            "mixed" => Ok(Self::Mixed),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid TUN stack {value:?}"
+            ))),
+        }
+    }
+}
+
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value<T> {
+        One(T),
+        Many(Vec<T>),
+    }
+    match Option::<Value<T>>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(Value::One(item)) => Ok(vec![item]),
+        Some(Value::Many(items)) => Ok(items),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct RawTun {
     enable: bool,
     device: String,
     stack: StackMode,
+    dns_mode: String,
     mtu: u32,
     auto_route: Option<bool>,
     auto_redirect: bool,
@@ -77,15 +110,75 @@ pub(crate) struct RawTun {
     exclude_uid: Vec<u32>,
     exclude_uid_range: Vec<String>,
     dns_hijack: Option<Vec<String>>,
+    inet4_address: Option<Vec<Ipv4Net>>,
     inet6_address: Option<Vec<Ipv6Net>>,
+    inet4_route_address: Vec<Ipv4Net>,
+    inet6_route_address: Vec<Ipv6Net>,
+    inet4_route_exclude_address: Vec<Ipv4Net>,
+    inet6_route_exclude_address: Vec<Ipv6Net>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct RawNamedTun {
+    pub(super) name: String,
+    pub(super) proxy: String,
+    pub(super) rule: String,
+    device: String,
+    stack: StackMode,
+    dns_mode: String,
+    mtu: u32,
+    auto_route: Option<bool>,
+    auto_redirect: bool,
+    auto_redirect_input_mark: u32,
+    auto_redirect_output_mark: u32,
+    auto_redirect_iproute2_fallback_rule_index: u32,
+    auto_detect_interface: Option<bool>,
+    strict_route: bool,
+    iproute2_table_index: u32,
+    iproute2_rule_index: u32,
+    #[serde(deserialize_with = "one_or_many")]
+    route_address: Vec<IpNet>,
+    #[serde(deserialize_with = "one_or_many")]
+    route_exclude_address: Vec<IpNet>,
+    #[serde(deserialize_with = "one_or_many")]
+    route_address_set: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    route_exclude_address_set: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    include_interface: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_interface: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    include_uid: Vec<u32>,
+    #[serde(deserialize_with = "one_or_many")]
+    include_uid_range: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_uid: Vec<u32>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_uid_range: Vec<String>,
+    dns_hijack: Option<Vec<String>>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet4_address: Vec<Ipv4Net>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet6_address: Vec<Ipv6Net>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet4_route_address: Vec<Ipv4Net>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet6_route_address: Vec<Ipv6Net>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet4_route_exclude_address: Vec<Ipv4Net>,
+    #[serde(deserialize_with = "one_or_many")]
+    inet6_route_exclude_address: Vec<Ipv6Net>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     device: String,
     stack: StackMode,
-    mtu: u16,
-    ipv4: Ipv4Addr,
+    dns_mode: String,
+    mtu: u32,
+    ipv4: Vec<Ipv4Net>,
     ipv6: Vec<Ipv6Net>,
     dns_hijack: Vec<String>,
     auto_route: bool,
@@ -245,8 +338,10 @@ impl Config {
                 )
             })?);
         }
-        if let Some(next) = self.ipv4.to_bits().checked_add(1) {
-            targets.push(SocketAddr::from((Ipv4Addr::from_bits(next), 53)));
+        for network in &self.ipv4 {
+            if let Some(next) = network.addr().to_bits().checked_add(1) {
+                targets.push(SocketAddr::from((Ipv4Addr::from_bits(next), 53)));
+            }
         }
         for network in &self.ipv6 {
             if let Some(next) = network.addr().to_bits().checked_add(1) {
@@ -283,12 +378,28 @@ impl RawTun {
         if mtu < 576 {
             return Err("invalid TUN MTU".into());
         }
+        let ipv4 = match self.inet4_address {
+            Some(addresses) => addresses,
+            None => vec![Ipv4Net::new(dns.tun_address()?, 30).unwrap()],
+        };
         let ipv6 = if ipv6_enabled {
             self.inet6_address
                 .unwrap_or_else(|| vec!["fdfe:dcba:9876::1/126".parse().unwrap()])
         } else {
             Vec::new()
         };
+        self.route_address.extend(
+            self.inet4_route_address
+                .into_iter()
+                .map(IpNet::V4)
+                .chain(self.inet6_route_address.into_iter().map(IpNet::V6)),
+        );
+        self.route_exclude_address.extend(
+            self.inet4_route_exclude_address
+                .into_iter()
+                .map(IpNet::V4)
+                .chain(self.inet6_route_exclude_address.into_iter().map(IpNet::V6)),
+        );
         self.include_interface.sort_unstable();
         self.exclude_interface.sort_unstable();
         self.include_uid.sort_unstable();
@@ -304,8 +415,9 @@ impl RawTun {
         Ok(Some(Config {
             device: self.device,
             stack: self.stack,
-            mtu,
-            ipv4: dns.tun_address()?,
+            dns_mode: self.dns_mode,
+            mtu: u32::from(mtu),
+            ipv4,
             ipv6,
             dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
             auto_route,
@@ -333,6 +445,68 @@ impl RawTun {
     }
 }
 
+impl RawNamedTun {
+    pub(super) fn parse(mut self) -> Result<Config, String> {
+        if self.name.is_empty() {
+            return Err("TUN listener requires a name".into());
+        }
+        self.route_address.extend(
+            self.inet4_route_address
+                .into_iter()
+                .map(IpNet::V4)
+                .chain(self.inet6_route_address.into_iter().map(IpNet::V6)),
+        );
+        self.route_exclude_address.extend(
+            self.inet4_route_exclude_address
+                .into_iter()
+                .map(IpNet::V4)
+                .chain(self.inet6_route_exclude_address.into_iter().map(IpNet::V6)),
+        );
+        self.include_interface.sort_unstable();
+        self.exclude_interface.sort_unstable();
+        self.include_uid.sort_unstable();
+        self.include_uid_range.sort_unstable();
+        self.exclude_uid.sort_unstable();
+        self.exclude_uid_range.sort_unstable();
+        let uid_exclusions = route::uid_exclusions(
+            &self.include_uid,
+            &self.include_uid_range,
+            &self.exclude_uid,
+            &self.exclude_uid_range,
+        )?;
+        Ok(Config {
+            device: self.device,
+            stack: self.stack,
+            dns_mode: self.dns_mode,
+            mtu: self.mtu,
+            ipv4: self.inet4_address,
+            ipv6: self.inet6_address,
+            dns_hijack: self.dns_hijack.unwrap_or_else(|| vec!["0.0.0.0:53".into()]),
+            auto_route: self.auto_route.unwrap_or(false),
+            auto_redirect: self.auto_redirect,
+            auto_redirect_input_mark: self.auto_redirect_input_mark,
+            auto_redirect_output_mark: self.auto_redirect_output_mark,
+            auto_redirect_iproute2_fallback_rule_index: self
+                .auto_redirect_iproute2_fallback_rule_index,
+            auto_detect_interface: self.auto_detect_interface.unwrap_or(false),
+            strict_route: self.strict_route,
+            iproute2_table_index: self.iproute2_table_index,
+            iproute2_rule_index: self.iproute2_rule_index,
+            route_address: self.route_address,
+            route_exclude_address: self.route_exclude_address,
+            route_address_set: self.route_address_set,
+            route_exclude_address_set: self.route_exclude_address_set,
+            include_interface: self.include_interface,
+            exclude_interface: self.exclude_interface,
+            include_uid: self.include_uid,
+            include_uid_range: self.include_uid_range,
+            exclude_uid: self.exclude_uid,
+            exclude_uid_range: self.exclude_uid_range,
+            uid_exclusions,
+        })
+    }
+}
+
 pub(crate) struct Bound {
     redirect: Option<redirect::Redirect>,
     _routes: Option<route::Routes>,
@@ -352,6 +526,39 @@ pub(crate) fn bind(
     config: &Config,
     providers: &HashMap<String, RuleProvider>,
 ) -> io::Result<Bound> {
+    if !matches!(
+        config.dns_mode.as_str(),
+        "" | "disabled" | "native" | "hijack"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TUN dns-mode {:?}", config.dns_mode),
+        ));
+    }
+    let mtu = if config.mtu == 0 {
+        9000
+    } else {
+        u16::try_from(config.mtu)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN MTU"))?
+    };
+    if mtu < 576 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TUN MTU",
+        ));
+    }
+    if config.auto_route && (253..=255).contains(&config.iproute2_table_index) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUN iproute2-table-index is reserved by Linux",
+        ));
+    }
+    if config.auto_route && config.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUN iproute2-rule-index must leave room before the main routing table rule",
+        ));
+    }
     if config.auto_redirect && !config.auto_route {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -378,18 +585,21 @@ pub(crate) fn bind(
     } else {
         &config.device
     };
-    let mut builder = DeviceBuilder::new()
-        .name(name)
-        .mtu(config.mtu)
-        .ipv4(config.ipv4, 30u8, None);
+    let mut builder = DeviceBuilder::new().name(name).mtu(mtu);
+    if let Some(first) = config.ipv4.first() {
+        builder = builder.ipv4(first.addr(), first.prefix_len(), None);
+    }
     for network in &config.ipv6 {
         builder = builder.ipv6(network.addr(), network.prefix_len());
     }
     let device = Arc::new(builder.build_async()?);
+    for extra in config.ipv4.iter().skip(1) {
+        device.add_address_v4(extra.addr(), extra.prefix_len())?;
+    }
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
-        .mtu(usize::from(config.mtu))
+        .mtu(usize::from(mtu))
         .tcp_recv_buffer_size(64 * 1024)
         .tcp_send_buffer_size(64 * 1024)
         .build()?;
@@ -417,7 +627,7 @@ pub(crate) fn bind(
         runner: runner.ok_or_else(|| io::Error::other("missing TUN stack runner"))?,
         udp: udp.ok_or_else(|| io::Error::other("missing TUN UDP listener"))?,
         tcp: tcp.ok_or_else(|| io::Error::other("missing TUN TCP listener"))?,
-        mtu: usize::from(config.mtu),
+        mtu: usize::from(mtu),
         drop_empty_udp: config.stack == StackMode::System,
         dns_targets,
     })
@@ -437,6 +647,7 @@ pub(crate) async fn serve(
     bound: Bound,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    listener_name: Option<Arc<str>>,
     stop: CancellationToken,
 ) -> io::Result<()> {
     let (mut input, mut output) = bound.stack.split();
@@ -460,22 +671,21 @@ pub(crate) async fn serve(
         Err(io::ErrorKind::BrokenPipe.into())
     });
     tasks.spawn(bound.runner);
-    tasks.spawn(serve_tcp(
-        bound.tcp,
-        Arc::clone(&runtime),
-        Arc::clone(&manager),
-        Arc::clone(&bound.dns_targets),
-    ));
+    let context = ServeContext {
+        runtime: Arc::clone(&runtime),
+        manager: Arc::clone(&manager),
+        listener_name: listener_name.clone(),
+        dns_targets: Arc::clone(&bound.dns_targets),
+    };
+    tasks.spawn(serve_tcp(bound.tcp, context.clone()));
     if let Some(redirect) = bound.redirect {
-        tasks.spawn(redirect.serve(Arc::clone(&runtime), Arc::clone(&manager)));
+        tasks.spawn(redirect.serve(runtime, manager, listener_name));
     }
     let udp = serve_udp(
         bound.udp,
         Arc::clone(&bound.device),
-        runtime,
-        manager,
+        context,
         bound.drop_empty_udp,
-        bound.dns_targets,
         stop.clone(),
     );
     let refresh = async {
@@ -503,12 +713,17 @@ pub(crate) async fn serve(
     result
 }
 
-fn peer(source: SocketAddr) -> Peer {
+fn resolve_listener(snapshot: &crate::runtime::Snapshot, name: Option<&str>) -> Listener {
+    name.and_then(|name| snapshot.config.named_listeners.get(name).cloned())
+        .map_or(Listener::Default(Protocol::Tun), Listener::Named)
+}
+
+fn peer(source: SocketAddr, listener: Listener) -> Peer {
     Peer {
         source,
         inbound: SocketAddr::from(([0, 0, 0, 0], 0)),
         dscp: 0,
-        listener: Listener::Default(Protocol::Tun),
+        listener,
     }
 }
 
@@ -518,12 +733,15 @@ fn hijacks_dns(targets: &[SocketAddr], target: SocketAddr) -> bool {
         .any(|address| *address == target || (address.ip().is_unspecified() && target.port() == 53))
 }
 
-async fn serve_tcp(
-    mut listener: TcpListener,
+#[derive(Clone)]
+struct ServeContext {
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    listener_name: Option<Arc<str>>,
     dns_targets: Arc<[SocketAddr]>,
-) -> io::Result<()> {
+}
+
+async fn serve_tcp(mut listener: TcpListener, context: ServeContext) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut tasks = JoinSet::new();
     while let Some((stream, source, target)) = listener.next().await {
@@ -531,19 +749,20 @@ async fn serve_tcp(
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
-        if hijacks_dns(&dns_targets, target) {
-            let runtime = Arc::clone(&runtime);
+        if hijacks_dns(&context.dns_targets, target) {
+            let runtime = Arc::clone(&context.runtime);
             tasks.spawn(async move {
                 let _permit = permit;
                 dns::serve_connection(stream, &runtime, true).await;
             });
             continue;
         }
-        let snapshot = runtime.snapshot();
-        let manager = Arc::clone(&manager);
+        let snapshot = context.runtime.snapshot();
+        let manager = Arc::clone(&context.manager);
+        let resolved = resolve_listener(&snapshot, context.listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
-            let inbound = peer(source);
+            let inbound = peer(source, resolved);
             let _ = inbound
                 .relay(
                     BufReader::new(stream),
@@ -587,10 +806,8 @@ impl DatagramReply for Reply {
 async fn serve_udp(
     socket: UdpSocket,
     device: Arc<AsyncDevice>,
-    runtime: Arc<Runtime>,
-    manager: Arc<Manager>,
+    context: ServeContext,
     drop_empty: bool,
-    dns_targets: Arc<[SocketAddr]>,
     stop: CancellationToken,
 ) -> io::Result<()> {
     let (mut receiver, _writer) = socket.split();
@@ -612,9 +829,9 @@ async fn serve_udp(
             continue;
         }
         while tasks.try_join_next().is_some() {}
-        if hijacks_dns(&dns_targets, target) {
+        if hijacks_dns(&context.dns_targets, target) {
             if let Ok(permit) = Arc::clone(&dns_slots).try_acquire_owned() {
-                let snapshot = runtime.snapshot();
+                let snapshot = context.runtime.snapshot();
                 let mut reply = Reply {
                     device: Arc::clone(&device),
                     peer: source,
@@ -649,8 +866,9 @@ async fn serve_udp(
         session_map.insert(source, sender.clone());
         let sessions = Arc::clone(&sessions);
         let device = Arc::clone(&device);
-        let snapshot = runtime.snapshot();
-        let manager = Arc::clone(&manager);
+        let snapshot = context.runtime.snapshot();
+        let manager = Arc::clone(&context.manager);
+        let resolved = resolve_listener(&snapshot, context.listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
             let reply = Reply {
@@ -661,7 +879,7 @@ async fn serve_udp(
                 receiver,
                 reply,
                 &snapshot,
-                &peer(source),
+                &peer(source, resolved),
                 &manager,
                 ("Tun", ""),
             )

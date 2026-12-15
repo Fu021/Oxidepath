@@ -168,8 +168,14 @@ pub async fn run(
     ticker.abort();
     drop(controllers);
     #[cfg(target_os = "linux")]
-    if let Some(service) = runtime.services.lock().await.tun.take() {
-        service.stop().await;
+    {
+        let mut services = runtime.services.lock().await;
+        if let Some(service) = services.tun.take() {
+            service.stop().await;
+        }
+        for (_, service) in services.named_tuns.drain() {
+            service.service.stop().await;
+        }
     }
     if result.is_ok() {
         crate::iptables::cleanup().await;
@@ -265,6 +271,8 @@ struct Services {
     tunnels: HashMap<Tunnel, TunnelService>,
     #[cfg(target_os = "linux")]
     tun: Option<TunService>,
+    #[cfg(target_os = "linux")]
+    named_tuns: HashMap<Arc<str>, NamedTunService>,
     dns: Option<(dns::ListenAddress, Vec<JoinHandle<()>>)>,
     providers: JoinSet<()>,
 }
@@ -274,6 +282,13 @@ struct TunService {
     config: crate::inbound::tun::Config,
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct NamedTunService {
+    proxy: String,
+    rule: String,
+    service: TunService,
 }
 
 #[cfg(target_os = "linux")]
@@ -354,6 +369,8 @@ impl Runtime {
                 tunnels: HashMap::new(),
                 #[cfg(target_os = "linux")]
                 tun: None,
+                #[cfg(target_os = "linux")]
+                named_tuns: HashMap::new(),
                 dns: None,
                 providers: JoinSet::new(),
             })),
@@ -802,38 +819,103 @@ impl Runtime {
     async fn replace_tun(self: &Arc<Self>, services: &mut Services) {
         let snapshot = self.snapshot();
         let config = snapshot.config.tun.as_ref();
-        if services.tun.as_ref().map(|service| &service.config) == config {
-            return;
-        }
-        if let Some(service) = services.tun.take() {
-            service.stop().await;
-        }
-        if let Some(config) = config {
-            match crate::inbound::tun::bind(config, &snapshot.config.rule_providers) {
-                Ok(bound) => {
-                    let stop = CancellationToken::new();
-                    let cancelled = stop.clone();
-                    let runtime = Arc::clone(self);
-                    let manager = Arc::clone(&self.manager);
-                    let events = self.events.clone();
-                    let task = tokio::spawn(async move {
-                        if let Err(error) =
-                            crate::inbound::tun::serve(bound, runtime, manager, cancelled).await
-                        {
-                            let _ = events.send(RuntimeEvent::Failure(error));
-                        }
-                    });
-                    services.tun = Some(TunService {
-                        config: config.clone(),
-                        stop,
-                        task,
-                    });
-                }
-                Err(error) if snapshot.config.log_level() >= LogLevel::Error => {
-                    eprintln!("oxidepath: start TUN: {error}");
-                }
-                Err(_) => {}
+        if services.tun.as_ref().map(|service| &service.config) != config {
+            if let Some(service) = services.tun.take() {
+                service.stop().await;
             }
+            if let Some(config) = config {
+                services.tun = self.start_tun(config, &snapshot, None);
+            }
+        }
+        let stale = services
+            .named_tuns
+            .iter()
+            .filter(|(name, active)| {
+                !snapshot
+                    .config
+                    .named_listeners
+                    .get(*name)
+                    .is_some_and(|listener| {
+                        listener.tun.as_ref() == Some(&active.service.config)
+                            && listener.proxy == active.proxy
+                            && listener.rule == active.rule
+                    })
+            })
+            .map(|(name, _)| Arc::clone(name))
+            .collect::<Vec<_>>();
+        for name in stale {
+            if let Some(active) = services.named_tuns.remove(&name) {
+                active.service.stop().await;
+            }
+        }
+        let mut pending = snapshot
+            .config
+            .named_listeners
+            .iter()
+            .filter(|(name, listener)| {
+                listener.tun.is_some() && !services.named_tuns.contains_key(*name)
+            })
+            .map(|(name, listener)| (Arc::clone(name), Arc::clone(listener)))
+            .collect::<Vec<_>>();
+        pending.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (name, listener) in pending {
+            let Some(tun_config) = listener.tun.as_ref() else {
+                continue;
+            };
+            if let Some(service) = self.start_tun(tun_config, &snapshot, Some(Arc::clone(&name))) {
+                services.named_tuns.insert(
+                    name,
+                    NamedTunService {
+                        proxy: listener.proxy.clone(),
+                        rule: listener.rule.clone(),
+                        service,
+                    },
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_tun(
+        self: &Arc<Self>,
+        config: &crate::inbound::tun::Config,
+        snapshot: &Snapshot,
+        listener_name: Option<Arc<str>>,
+    ) -> Option<TunService> {
+        match crate::inbound::tun::bind(config, &snapshot.config.rule_providers) {
+            Ok(bound) => {
+                let stop = CancellationToken::new();
+                let cancelled = stop.clone();
+                let runtime = Arc::clone(self);
+                let manager = Arc::clone(&self.manager);
+                let events = self.events.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(error) = crate::inbound::tun::serve(
+                        bound,
+                        runtime,
+                        manager,
+                        listener_name,
+                        cancelled,
+                    )
+                    .await
+                    {
+                        let _ = events.send(RuntimeEvent::Failure(error));
+                    }
+                });
+                Some(TunService {
+                    config: config.clone(),
+                    stop,
+                    task,
+                })
+            }
+            Err(error) if snapshot.config.log_level() >= LogLevel::Error => {
+                match listener_name {
+                    Some(name) => eprintln!("oxidepath: start TUN listener {name:?}: {error}"),
+                    None => eprintln!("oxidepath: start TUN: {error}"),
+                }
+                None
+            }
+            Err(_) => None,
         }
     }
 

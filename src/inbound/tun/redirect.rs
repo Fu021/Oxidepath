@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{Config, MAX_CLIENTS};
-use crate::inbound::{Listener, Protocol, tcp};
+use crate::inbound::tcp;
 
 static NEXT_TABLE: AtomicU32 = AtomicU32::new(0);
 
@@ -119,9 +119,10 @@ impl Redirect {
         mut self,
         runtime: Arc<Runtime>,
         manager: Arc<Manager>,
+        listener_name: Option<Arc<str>>,
     ) -> io::Result<()> {
         tokio::select! {
-            result = serve_tcp(self.listener, Arc::clone(&runtime), manager) => result,
+            result = serve_tcp(self.listener, Arc::clone(&runtime), manager, listener_name) => result,
             () = self.table.refresh(&runtime) => unreachable!(),
         }
     }
@@ -131,6 +132,7 @@ async fn serve_tcp(
     listener: TcpListener,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
+    listener_name: Option<Arc<str>>,
 ) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut tasks = JoinSet::new();
@@ -142,15 +144,10 @@ async fn serve_tcp(
         };
         let snapshot = runtime.snapshot();
         let manager = Arc::clone(&manager);
+        let resolved = super::resolve_listener(&snapshot, listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
-            tcp::serve_redirected(
-                stream,
-                Listener::Default(Protocol::Tun),
-                &snapshot,
-                &manager,
-            )
-            .await
+            tcp::serve_redirected(stream, resolved, &snapshot, &manager).await
         });
     }
 }
@@ -503,8 +500,8 @@ fn gateways(config: &Config) -> [(&'static str, &'static str, Option<String>); 2
             "ipv4_addr",
             config
                 .ipv4
-                .to_bits()
-                .checked_add(1)
+                .first()
+                .and_then(|network| network.addr().to_bits().checked_add(1))
                 .map(|bits| Ipv4Addr::from_bits(bits).to_string()),
         ),
         (

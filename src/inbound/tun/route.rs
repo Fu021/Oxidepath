@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::egress::{ip, ip_json};
@@ -42,9 +42,12 @@ impl Routes {
     pub(super) fn install(config: &Config, device: &str) -> io::Result<Self> {
         let table = config.table_index();
         let priority = config.rule_index();
-        let ipv4 = Ipv4Net::new(config.ipv4, 30).unwrap().trunc();
+        let ipv4 = config.ipv4.first().map(|network| network.trunc());
         let ipv6 = config.ipv6.first();
-        for (family, used) in [("-4", true), ("-6", ipv6.is_some() || config.strict_route)] {
+        for (family, used) in [
+            ("-4", ipv4.is_some()),
+            ("-6", ipv6.is_some() || config.strict_route),
+        ] {
             if !used {
                 continue;
             }
@@ -63,7 +66,7 @@ impl Routes {
                     ),
                 ));
             }
-            if (family == "-4" || ipv6.is_some())
+            if (family == "-4" && ipv4.is_some() || family == "-6" && ipv6.is_some())
                 && !ip_json::<serde_json::Value>(
                     family,
                     &["route", "show", "table", &table.to_string()],
@@ -79,18 +82,20 @@ impl Routes {
         let mut routes = Self {
             applied: Vec::new(),
         };
-        let gateway = config.ipv4.to_bits().checked_add(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TUN IPv4 route gateway overflows",
-            )
-        })?;
-        routes.add_networks(
-            "-4",
-            IpAddr::V4(Ipv4Addr::from_bits(gateway)),
-            config,
-            device,
-        )?;
+        if let Some(network) = config.ipv4.first() {
+            let gateway = network.addr().to_bits().checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TUN IPv4 route gateway overflows",
+                )
+            })?;
+            routes.add_networks(
+                "-4",
+                IpAddr::V4(Ipv4Addr::from_bits(gateway)),
+                config,
+                device,
+            )?;
+        }
         if let Some(network) = ipv6 {
             let gateway = network.addr().to_bits().checked_add(1).ok_or_else(|| {
                 io::Error::new(
@@ -111,10 +116,10 @@ impl Routes {
             let skip = (priority + 2).to_string();
             let input = config.input_mark().to_string();
             let output = config.output_mark().to_string();
-            for family in ["-4", "-6"]
-                .into_iter()
-                .take(if ipv6.is_some() { 2 } else { 1 })
-            {
+            for (family, enabled) in [("-4", ipv4.is_some()), ("-6", ipv6.is_some())] {
+                if !enabled {
+                    continue;
+                }
                 routes.add_rule(family, priority + 2, &["nop"])?;
                 routes.add_rule(family, priority, &["fwmark", &output, "goto", &skip])?;
                 routes.add_rule(family, priority + 1, &["fwmark", &input, "lookup", &table])?;
@@ -135,22 +140,24 @@ impl Routes {
             "suppress_prefixlength",
             "0",
         ];
-        let ipv4 = ipv4.to_string();
-        let base = routes.add_filters("-4", priority, &finish, config)?;
-        let next = base + 1;
-        let lookup = base + 2;
-        for (priority, rule) in [
-            (base, &["to", &ipv4, "lookup", &table][..]),
-            (next, &main),
-            (next, &["iif", device, "goto", &finish]),
-            (lookup, &["not", "iif", "lo", "lookup", &table]),
-            (
-                lookup,
-                &["from", "0.0.0.0/32", "iif", "lo", "lookup", &table],
-            ),
-            (lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
-        ] {
-            routes.add_rule("-4", priority, rule)?;
+        if let Some(ipv4) = ipv4 {
+            let ipv4 = ipv4.to_string();
+            let base = routes.add_filters("-4", priority, &finish, config)?;
+            let next = base + 1;
+            let lookup = base + 2;
+            for (priority, rule) in [
+                (base, &["to", &ipv4, "lookup", &table][..]),
+                (next, &main),
+                (next, &["iif", device, "goto", &finish]),
+                (lookup, &["not", "iif", "lo", "lookup", &table]),
+                (
+                    lookup,
+                    &["from", "0.0.0.0/32", "iif", "lo", "lookup", &table],
+                ),
+                (lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
+            ] {
+                routes.add_rule("-4", priority, rule)?;
+            }
         }
         if ipv6.is_some() {
             let base = routes.add_filters("-6", priority, &finish, config)?;

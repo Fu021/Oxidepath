@@ -19,10 +19,15 @@ UP = b"tun\x00up"
 DOWN = b"\xfftun down"
 
 
-def exercise_tun(binary, stack="gvisor", *, auto_route=False):
-    script = Path(__file__).with_name("tun_auto_route_cases.py") if auto_route else Path(__file__)
+def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False):
+    if named:
+        script = Path(__file__).with_name("tun_named_cases.py")
+    elif auto_route:
+        script = Path(__file__).with_name("tun_auto_route_cases.py")
+    else:
+        script = Path(__file__)
     arguments = [str(Path(binary).resolve())]
-    if not auto_route:
+    if not auto_route and not named:
         arguments = ["--inside", *arguments, "--stack", stack]
     result = subprocess.run(
         ["unshare", "-rn", sys.executable, "-B", str(script.resolve()), *arguments],
@@ -431,6 +436,12 @@ def main():
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, auto_route=True), "auto-route candidate")
             observations["auto-route"] = observed
+            observed = exercise_tun(reference, named=True)
+            run.compare(observed, exercise_tun(reference, named=True), "named reference repeat")
+            run.compare(golden["named"], observed, "named reference")
+            if args.candidate:
+                run.compare(observed, exercise_tun(args.candidate, named=True), "named candidate")
+            observations["named"] = observed
     if args.observe:
         print(json.dumps(observations, ensure_ascii=False, indent=2))
     total = sum(map(len, observations.values()))

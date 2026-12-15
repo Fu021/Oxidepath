@@ -368,6 +368,8 @@ rules:
 
 `gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。长期运行留待实网验证。
 
+也可在 `listeners` 中声明 `type: tun` 的命名 TUN 监听器，独立配置 `device`、`inet4-address`、`inet6-address`、`dns-hijack`、`proxy`、`rule` 和 `IN-NAME`。命名 TUN 监听器默认关闭 `auto-route` 与 `auto-detect-interface`，不写入顶层 `GET /configs` 的 `tun` 字段，支持普通 `PUT /configs` 热重载增删和更新。
+
 ## 配置端口转发
 
 端口转发把本机端口收到的 TCP 连接或 UDP 数据报转发到固定目标，适合让不支持代理的程序经规则或指定节点访问某个服务。顶层 `tunnels` 支持两种写法：
