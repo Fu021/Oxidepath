@@ -154,12 +154,18 @@ impl RemoteDns {
             let session = Arc::clone(session);
             async move {
                 self.cache
-                    .query(&request, move |request| async move {
-                        first_response(&servers, &request, |server, packet, request| {
-                            let session = Arc::clone(&session);
-                            async move { server.exchange(session.as_ref(), &packet, &request).await }
-                        })
-                        .await
+                    .query(&request, move |request| {
+                        let servers = Arc::clone(&servers);
+                        let session = Arc::clone(&session);
+                        async move {
+                            first_response(&servers, &request, |server, packet, request| {
+                                    let session = Arc::clone(&session);
+                                    async move {
+                                        server.exchange(session.as_ref(), &packet, &request).await
+                                    }
+                                })
+                                .await
+                        }
                     })
                     .await
             }

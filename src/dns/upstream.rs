@@ -9,7 +9,7 @@ use std::{
 };
 
 use hickory_proto::{
-    op::{Message, MessageType, ResponseCode},
+    op::{Message, ResponseCode},
     rr::{DNSClass, RecordType},
 };
 use tokio::{
@@ -573,7 +573,6 @@ where
                 ResponseCode::ServFail | ResponseCode::Refused
             )
         {
-            response.edns = None;
             response.signature = None;
             return Some(response);
         }
@@ -679,14 +678,11 @@ pub(crate) async fn exchange_frame(
     parse_response(&read_frame(&mut stream).await?, request)
 }
 
+/// Like the miekg/dns client used by mihomo, only the message ID ties a reply to its query.
 pub(crate) fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream DNS response");
     let response = Message::from_vec(packet).map_err(|_| invalid())?;
-    if response.metadata.id != request.metadata.id
-        || response.metadata.op_code != request.metadata.op_code
-        || response.metadata.message_type != MessageType::Response
-        || response.queries != request.queries
-    {
+    if response.metadata.id != request.metadata.id {
         return Err(invalid());
     }
     Ok(response)

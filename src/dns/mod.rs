@@ -601,13 +601,13 @@ fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {
     Ok(())
 }
 
+/// mihomo keys its message cache by `Question.String()`: the owner name as written, the
+/// class and the type. Header bits and EDNS options of the request are not part of the key.
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     name: String,
     kind: RecordType,
     class: DNSClass,
-    checking_disabled: bool,
-    dnssec_ok: bool,
 }
 
 pub(crate) struct QueryCache(Arc<Mutex<LruCache<CacheKey, Cached>>>);
@@ -621,10 +621,12 @@ impl QueryCache {
         self.0.lock().unwrap().clear();
     }
 
+    /// Answers from the cache or exchanges the request. A failed exchange is retried once in
+    /// the background, like mihomo's resolver, and a successful retry fills the cache.
     pub(crate) async fn query<Exchange>(
         &self,
         request: &Message,
-        exchange: impl FnOnce(Message) -> Exchange,
+        exchange: impl Fn(Message) -> Exchange,
     ) -> Option<Message>
     where
         Exchange: Future<Output = Option<Message>> + Send + 'static,
@@ -634,60 +636,80 @@ impl QueryCache {
             name: question.name.to_ascii(),
             kind: question.query_type,
             class: question.query_class,
-            checking_disabled: request.metadata.checking_disabled,
-            dnssec_ok: request
-                .edns
-                .as_ref()
-                .is_some_and(|edns| edns.flags().dnssec_ok),
         };
-        let cacheable = request
-            .edns
-            .as_ref()
-            .is_none_or(|edns| edns.options().as_ref().is_empty())
-            && !(key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge."));
-        if !cacheable {
-            return exchange(request.clone()).await;
-        }
+        let cacheable = !(key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge."));
 
-        let cached = self.0.lock().unwrap().get_mut(&key).map(|entry| {
-            let elapsed = entry.stored.elapsed();
-            let expired = elapsed >= entry.lifetime;
-            let refresh = (expired && !entry.refreshing).then_some(entry.stored);
-            entry.refreshing |= expired;
-            (entry.response(elapsed), refresh)
-        });
+        let cached = cacheable
+            .then(|| {
+                self.0.lock().unwrap().get_mut(&key).map(|entry| {
+                    let elapsed = entry.stored.elapsed();
+                    let expired = elapsed >= entry.lifetime;
+                    let refresh = (expired && !entry.refreshing).then_some(entry.stored);
+                    entry.refreshing |= expired;
+                    (entry.response(elapsed), refresh)
+                })
+            })
+            .flatten();
         if let Some((response, refresh)) = cached {
             if let Some(stored) = refresh {
-                self.refresh(key, stored, exchange(request.clone()));
+                self.background(
+                    cacheable.then_some((key, Some(stored))),
+                    exchange(request.clone()),
+                    exchange(request.clone()),
+                );
             }
             return Some(response);
         }
 
-        let response = exchange(request.clone()).await?;
-        if let Some(entry) = Cached::new(&response) {
+        let Some(response) = exchange(request.clone()).await else {
+            self.background(
+                cacheable.then_some((key, None)),
+                std::future::ready(None),
+                exchange(request.clone()),
+            );
+            return None;
+        };
+        if cacheable && let Some(entry) = Cached::new(&response) {
             self.0.lock().unwrap().put(key, entry);
         }
         Some(response)
     }
 
-    fn refresh(
+    /// Runs `first`, then `retry` if it fails, and stores a successful answer. With a stored
+    /// instant, only the expired entry that started the refresh is replaced.
+    fn background(
         &self,
-        key: CacheKey,
-        stored: Instant,
-        exchange: impl Future<Output = Option<Message>> + Send + 'static,
+        target: Option<(CacheKey, Option<Instant>)>,
+        first: impl Future<Output = Option<Message>> + Send + 'static,
+        retry: impl Future<Output = Option<Message>> + Send + 'static,
     ) {
         let entries = Arc::clone(&self.0);
         let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
         tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
-            let response = timeout(DNS_TIMEOUT, exchange).await.ok().flatten();
+            let mut response = timeout(DNS_TIMEOUT, first).await.ok().flatten();
+            if response.is_none() {
+                response = timeout(DNS_TIMEOUT, retry).await.ok().flatten();
+            }
+            let Some((key, stored)) = target else {
+                return;
+            };
+            let updated = response.as_ref().and_then(Cached::new);
             let mut entries = entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&key)
-                && entry.stored == stored
-            {
-                if let Some(updated) = response.as_ref().and_then(Cached::new) {
-                    *entry = updated;
-                } else {
-                    entry.refreshing = false;
+            match stored {
+                Some(stored) => {
+                    if let Some(entry) = entries.get_mut(&key)
+                        && entry.stored == stored
+                    {
+                        match updated {
+                            Some(updated) => *entry = updated,
+                            None => entry.refreshing = false,
+                        }
+                    }
+                }
+                None => {
+                    if let Some(updated) = updated {
+                        entries.put(key, updated);
+                    }
                 }
             }
         }));
@@ -704,11 +726,17 @@ struct Cached {
 impl Cached {
     fn new(response: &Message) -> Option<Self> {
         let ttl = response.all_sections().map(|record| record.ttl).min()?;
-        (!response.metadata.truncation && ttl > 0).then(|| Self {
-            response: response.clone(),
-            stored: Instant::now(),
-            lifetime: Duration::from_secs(u64::from(ttl)),
-            refreshing: false,
+        (!response.metadata.truncation && ttl > 0).then(|| {
+            // OPT is a per-hop record: fresh answers pass the upstream one through, cached
+            // answers drop it.
+            let mut response = response.clone();
+            response.edns = None;
+            Self {
+                response,
+                stored: Instant::now(),
+                lifetime: Duration::from_secs(u64::from(ttl)),
+                refreshing: false,
+            }
         })
     }
 
@@ -959,12 +987,15 @@ impl Resolver {
             _ => (&self.cache, Lookup::Default),
         };
         cache
-            .query(request, move |request| async move {
-                let upstreams = &resolver.config.dns.as_ref()?.upstreams;
-                match lookup {
-                    Lookup::Direct => upstreams.query_direct(&request, &resolver).await,
-                    Lookup::Proxy => upstreams.query_proxy(&request, &resolver).await,
-                    Lookup::Default => upstreams.query(&request, &resolver).await,
+            .query(request, move |request| {
+                let resolver = Arc::clone(&resolver);
+                async move {
+                    let upstreams = &resolver.config.dns.as_ref()?.upstreams;
+                    match lookup {
+                        Lookup::Direct => upstreams.query_direct(&request, &resolver).await,
+                        Lookup::Proxy => upstreams.query_proxy(&request, &resolver).await,
+                        Lookup::Default => upstreams.query(&request, &resolver).await,
+                    }
                 }
             })
             .await
@@ -975,13 +1006,26 @@ impl Resolver {
         packet: &[u8],
         config: &Config,
         udp_limit: Option<u16>,
+        listener: bool,
     ) -> Option<Vec<u8>> {
-        let request = Message::from_vec(packet).ok()?;
+        if listener && let Err(reply) = screen_header(packet) {
+            return reply;
+        }
+        let request = if listener {
+            match parse_request(packet) {
+                Ok(request) => request,
+                Err(reply) => return Some(reply),
+            }
+        } else {
+            Message::from_vec(packet).ok()?
+        };
         if request.metadata.message_type != MessageType::Query {
             return None;
         }
         let dns = config.dns.as_ref()?;
-        let mut response = if request.metadata.op_code != OpCode::Query {
+        let accepted = request.metadata.op_code == OpCode::Query
+            || listener && request.metadata.op_code == OpCode::Notify;
+        let mut response = if !accepted {
             empty_response(&request, ResponseCode::NotImp)
         } else if request.queries.len() != 1 {
             empty_response(&request, ResponseCode::FormErr)
@@ -995,15 +1039,14 @@ impl Resolver {
             .await
         };
         prepare_reply(&request, &mut response);
-        let payload = response.to_vec().ok()?;
+        let Some(maximum) = udp_limit else {
+            return response.to_vec().ok();
+        };
         let limit = request
             .edns
             .as_ref()
-            .map_or(512, |edns| edns.max_payload().clamp(512, 65507));
-        if udp_limit.is_some_and(|maximum| payload.len() > usize::from(limit.min(maximum))) {
-            return response.truncate().to_vec().ok();
-        }
-        Some(payload)
+            .map_or(512, |edns| edns.max_payload().max(512));
+        encode_truncated(response, limit.min(maximum))
     }
 
     async fn answer(
@@ -1313,10 +1356,113 @@ pub(crate) fn is_unicast(ip: IpAddr) -> bool {
         }
 }
 
+/// Mirrors miekg/dns `SetReply`: RD and CD follow the request only for standard queries.
 fn set_request_metadata(request: &Message, response: &mut Message) {
     response.metadata.id = request.metadata.id;
-    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.op_code = request.metadata.op_code;
+    if request.metadata.op_code == OpCode::Query {
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.checking_disabled = request.metadata.checking_disabled;
+    }
     response.queries.clone_from(&request.queries);
+}
+
+/// Mirrors miekg/dns's default accept function used by the DNS listener: responses are
+/// ignored, opcodes other than QUERY and NOTIFY get NOTIMP, and unexpected section counts
+/// get FORMERR. Rejections echo only the request header.
+fn screen_header(packet: &[u8]) -> Result<(), Option<Vec<u8>>> {
+    let Some(header) = packet.get(..12) else {
+        return Err(None);
+    };
+    let flags = u16::from_be_bytes([header[2], header[3]]);
+    if flags & 0x8000 != 0 {
+        return Err(None);
+    }
+    let count = |offset: usize| u16::from_be_bytes([header[offset], header[offset + 1]]);
+    let op_code = OpCode::from_u8(((flags >> 11) & 0xf) as u8);
+    if !matches!(op_code, OpCode::Query | OpCode::Notify) {
+        return Err(Some(header_reply(packet, op_code, ResponseCode::NotImp)));
+    }
+    if count(4) != 1 || count(6) > 1 || count(8) > 1 || count(10) > 2 {
+        return Err(Some(header_reply(
+            packet,
+            OpCode::Query,
+            ResponseCode::FormErr,
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes a listener request as leniently as miekg/dns: a question cut short after its
+/// name reads the missing type or class as zero, and section counts larger than the
+/// records present are lowered. Undecodable requests yield the reply to send instead.
+fn parse_request(packet: &[u8]) -> Result<Message, Vec<u8>> {
+    if let Ok(message) = Message::from_vec(packet) {
+        return Ok(message);
+    }
+    let form_error = |question: Option<&[u8]>| {
+        let mut reply = header_reply(packet, OpCode::Query, ResponseCode::FormErr);
+        if let Some(question) = question {
+            reply[5] = 1;
+            reply.extend_from_slice(question);
+        }
+        reply
+    };
+    if packet.len() == 12 {
+        // A bare header carries no question; mihomo answers SERVFAIL without one.
+        let flags = u16::from_be_bytes([packet[2], packet[3]]);
+        let op_code = (flags >> 11) & 0xf;
+        let copied = if op_code == 0 { flags & 0x0110 } else { 0 };
+        let flags = 0x8000 | op_code << 11 | copied | u16::from(ResponseCode::ServFail);
+        let mut reply = packet[..2].to_vec();
+        reply.extend_from_slice(&flags.to_be_bytes());
+        reply.extend_from_slice(&[0; 8]);
+        return Err(reply);
+    }
+    let mut decoder = BinDecoder::new(packet).clone(12);
+    Name::read(&mut decoder).map_err(|_| form_error(None))?;
+    let name_end = decoder.index();
+    let mut question = packet[12..name_end].to_vec();
+    let fixed = &packet[name_end..];
+    match fixed.len() {
+        0 => question.extend_from_slice(&[0; 4]),
+        1 => return Err(form_error(None)),
+        2 | 3 => {
+            question.extend_from_slice(&fixed[..2]);
+            question.extend_from_slice(&[0; 2]);
+        }
+        _ => question.extend_from_slice(&fixed[..4]),
+    }
+    let records_start = (name_end + 4).min(packet.len());
+    let mut decoder = BinDecoder::new(packet).clone(records_start as u16);
+    let mut counts = [0_u16; 3];
+    for (section, count) in counts.iter_mut().enumerate() {
+        let declared = u16::from_be_bytes([packet[6 + 2 * section], packet[7 + 2 * section]]);
+        while *count < declared && !decoder.is_empty() {
+            Record::read(&mut decoder).map_err(|_| form_error(Some(&question)))?;
+            *count += 1;
+        }
+    }
+    let mut rebuilt = packet[..4].to_vec();
+    rebuilt.extend_from_slice(&1_u16.to_be_bytes());
+    for count in counts {
+        rebuilt.extend_from_slice(&count.to_be_bytes());
+    }
+    rebuilt.extend_from_slice(&question);
+    rebuilt.extend_from_slice(&packet[records_start..decoder.index()]);
+    Message::from_vec(&rebuilt).map_err(|_| form_error(Some(&question)))
+}
+
+/// Builds a header-only reply that keeps the request's RD, TC, RA, AD and CD bits.
+fn header_reply(packet: &[u8], op_code: OpCode, code: ResponseCode) -> Vec<u8> {
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let kept = flags & 0x03b0;
+    let flags = 0x8000 | u16::from(u8::from(op_code)) << 11 | kept | (u16::from(code) & 0xf);
+    let mut reply = Vec::with_capacity(12);
+    reply.extend_from_slice(&packet[..2]);
+    reply.extend_from_slice(&flags.to_be_bytes());
+    reply.extend_from_slice(&[0; 8]);
+    reply
 }
 
 fn prepare_reply(request: &Message, response: &mut Message) {
@@ -1340,8 +1486,12 @@ fn empty_response(request: &Message, code: ResponseCode) -> Message {
     message
 }
 
+/// Hosts and fake-IP answers start from a copy of the request in mihomo, so the request's
+/// AD and TC bits and its OPT record carry over.
 fn hosts_response(request: &Message, records: impl IntoIterator<Item = Record>) -> Message {
     let mut response = empty_response(request, ResponseCode::NoError);
+    response.metadata.authentic_data = request.metadata.authentic_data;
+    response.metadata.truncation = request.metadata.truncation;
     response.edns.clone_from(&request.edns);
     response.answers.extend(records);
     response
@@ -1388,7 +1538,9 @@ pub(crate) async fn serve_connection(
         if hijacked {
             respond_hijacked(&request, &snapshot, false).await
         } else if let Some(resolver) = &snapshot.resolver {
-            resolver.respond(&request, &snapshot.config, None).await
+            resolver
+                .respond(&request, &snapshot.config, None, true)
+                .await
         } else {
             None
         }
@@ -1452,7 +1604,7 @@ async fn relay_message(
     if let Some(resolver) = resolver
         && let Ok(response) = timeout(
             DNS_TIMEOUT,
-            resolver.respond(packet, config, udp.then_some(HIJACK_UDP_LIMIT)),
+            resolver.respond(packet, config, udp.then_some(HIJACK_UDP_LIMIT), false),
         )
         .await
     {
@@ -1508,7 +1660,7 @@ pub(crate) async fn respond_doh(
         .edns
         .as_ref()
         .map_or(512, |edns| edns.max_payload().clamp(512, HIJACK_UDP_LIMIT));
-    encode_doh_reply(response, limit).ok_or("dns: packing failed")
+    encode_truncated(response, limit).ok_or("dns: packing failed")
 }
 
 fn decode_doh_message(packet: &[u8]) -> Result<Message, &'static str> {
@@ -1533,7 +1685,7 @@ fn decode_doh_message(packet: &[u8]) -> Result<Message, &'static str> {
     Message::from_vec(&padded).map_err(|_| OVERFLOW)
 }
 
-fn encode_doh_reply(mut response: Message, limit: u16) -> Option<Vec<u8>> {
+fn encode_truncated(mut response: Message, limit: u16) -> Option<Vec<u8>> {
     let complete = response.to_vec().ok()?;
     if complete.len() <= usize::from(limit) {
         return Some(complete);
@@ -1568,7 +1720,7 @@ pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) ->
                 let snapshot = runtime.snapshot();
                 queries.push(async move {
                     let resolver = snapshot.resolver.as_ref()?;
-                    let response = resolver.respond(&request, &snapshot.config, Some(u16::MAX)).await?;
+                    let response = resolver.respond(&request, &snapshot.config, Some(u16::MAX), true).await?;
                     Some((peer, response))
                 });
             }
