@@ -6,8 +6,8 @@ use std::{
 use hickory_proto::{
     op::{Message, MessageType, ResponseCode},
     rr::{
-        RData, Record, RecordType,
-        rdata::{A, AAAA},
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA, SOA},
     },
 };
 use tokio::{
@@ -74,8 +74,17 @@ fn answer(packet: &[u8], local: IpAddr, transport: &str) -> io::Result<Vec<u8>> 
                 "dns": name, "transport": transport, "type": question.query_type.to_string(),
             })
         );
-        match name.as_str() {
-            "resolve.masque.invalid." | "truncated.masque.invalid." => {
+        // Cache tests vary the answer TTL by name.
+        let ttl = match name.as_str() {
+            "resolve.masque.invalid." | "truncated.masque.invalid." | "dual.masque.invalid." => {
+                Some(60)
+            }
+            "ttl3.masque.invalid." => Some(3),
+            "ttl0.masque.invalid." => Some(0),
+            _ => None,
+        };
+        match ttl {
+            Some(ttl) => {
                 message.metadata.truncation = transport == "udp" && name.starts_with("truncated.");
                 if !message.metadata.truncation {
                     let answer = match (question.query_type, local) {
@@ -86,11 +95,20 @@ fn answer(packet: &[u8], local: IpAddr, transport: &str) -> io::Result<Vec<u8>> 
                     if let Some(data) = answer {
                         message
                             .answers
-                            .push(Record::from_rdata(question.name.clone(), 60, data));
+                            .push(Record::from_rdata(question.name.clone(), ttl, data));
                     }
                 }
             }
-            _ => message.metadata.response_code = ResponseCode::NXDomain,
+            None => {
+                message.metadata.response_code = ResponseCode::NXDomain;
+                if name == "negative.masque.invalid." {
+                    let zone = Name::from_ascii("masque.invalid.").map_err(io::Error::other)?;
+                    let soa = SOA::new(zone.clone(), zone.clone(), 1, 60, 60, 60, 60);
+                    message
+                        .authorities
+                        .push(Record::from_rdata(zone, 60, RData::SOA(soa)));
+                }
+            }
         }
     }
     message.to_vec().map_err(io::Error::other)

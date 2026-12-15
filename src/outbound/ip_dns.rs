@@ -1,6 +1,7 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -11,18 +12,23 @@ use url::Url;
 use crate::{
     config::Config,
     dns::{
-        DohServer, DoqServer, DotServer, Resolver, exchange_frame, first_response,
+        DohServer, DoqServer, DotServer, QueryCache, Resolver, exchange_frame, first_response,
         lookup_addresses_for, parse_response,
     },
+    egress::AddressFamily,
     tunnel::{Target, quic},
 };
 
 use super::{
+    Dialing,
     group::invalid,
     ip_udp::{UdpPort, UdpPorts},
 };
 
 const MAX_PACKET: usize = u16::MAX as usize;
+// mihomo gives each tunnel's nameservers their own resolver with the default
+// 4096-entry stale-serving LRU cache.
+const CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 pub(super) struct Stack {
     pub(super) address: IpAddr,
@@ -34,7 +40,20 @@ pub(super) trait Tunnel: Send + Sync + 'static {
     fn dns_stack(&self, address: IpAddr) -> Option<&Stack>;
 }
 
-pub(super) struct RemoteDns(Vec<NameServer>);
+/// Address families queried through tunnel nameservers. Like mihomo, this
+/// follows `ip-version` and the global `ipv6` switch, not the tunnel addresses.
+pub(super) fn query_families(dialing: &Dialing, config: &Config) -> (bool, bool) {
+    match dialing.address_family() {
+        Some(AddressFamily::Ipv4) => (true, false),
+        Some(AddressFamily::Ipv6) => (false, config.settings().ipv6),
+        None => (true, config.settings().ipv6),
+    }
+}
+
+pub(super) struct RemoteDns {
+    servers: Vec<NameServer>,
+    cache: QueryCache,
+}
 
 struct NameServer {
     target: Target,
@@ -56,7 +75,10 @@ impl RemoteDns {
             .iter()
             .map(|server| NameServer::parse(server))
             .collect::<io::Result<Vec<_>>>()
-            .map(|servers| Self(servers.into_iter().flatten().collect()))
+            .map(|servers| Self {
+                servers: servers.into_iter().flatten().collect(),
+                cache: QueryCache::new(CACHE_SIZE),
+            })
     }
 
     pub(super) async fn resolve(
@@ -77,7 +99,7 @@ impl RemoteDns {
                 .collect());
         }
         let mut servers = Vec::new();
-        for server in &self.0 {
+        for server in &self.servers {
             let target = &server.target;
             if let Ok(addresses) = config
                 .lookup_proxy(&target.host, target.port, resolver.map(Arc::as_ref))
@@ -92,13 +114,21 @@ impl RemoteDns {
                 }));
             }
         }
-        let servers = &servers;
-        let results = lookup_addresses_for(&target.host, families, |request| async move {
-            first_response(servers, &request, |server, packet, request| {
-                let session = Arc::clone(session);
-                async move { server.exchange(session.as_ref(), &packet, &request).await }
-            })
-            .await
+        let servers: Arc<[Endpoint]> = servers.into();
+        let results = lookup_addresses_for(&target.host, families, |request| {
+            let servers = Arc::clone(&servers);
+            let session = Arc::clone(session);
+            async move {
+                self.cache
+                    .query(&request, move |request| async move {
+                        first_response(&servers, &request, |server, packet, request| {
+                            let session = Arc::clone(&session);
+                            async move { server.exchange(session.as_ref(), &packet, &request).await }
+                        })
+                        .await
+                    })
+                    .await
+            }
         })
         .await;
         Ok(results

@@ -39,23 +39,30 @@ def b64(data):
 
 
 @contextmanager
-def wireguard_echo(fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=(), udp_trace=None):
+def wireguard_echo(
+    fixture, preshared=b"", *, private=FIXTURE_PRIVATE, reserved=bytes(3), dns_tls=(), udp_trace=None, dns_log=None,
+):
     echo, = available_ports(1)
     while echo in (DNS_PORT, DOT_PORT, DOH_PORT, DOQ_PORT, DOH3_PORT):
         echo, = available_ports(1)
     command = [fixture, str(echo), private.hex(), preshared.hex(), reserved.hex(), *dns_tls]
-    with wireguard_process(command, udp_trace=udp_trace) as port:
+    with wireguard_process(command, udp_trace=udp_trace, dns_log=dns_log) as port:
         yield port, echo
 
 
 @contextmanager
-def wireguard_process(command, *, udp_trace=None):
+def wireguard_process(command, *, udp_trace=None, dns_log=None):
+    environment = {}
+    if udp_trace is not None:
+        environment["OXIDEPATH_FIXTURE_UDP_TRACE"] = "1"
+    if dns_log is not None:
+        environment["OXIDEPATH_FIXTURE_DNS_LOG"] = str(dns_log)
     with TemporaryDirectory() as temp:
         log = Path(temp) / "wireguard.log"
         with log.open("w") as output:
             process = subprocess.Popen(
                 command,
-                env=None if udp_trace is None else {**os.environ, "OXIDEPATH_FIXTURE_UDP_TRACE": "1"},
+                env={**os.environ, **environment} if environment else None,
                 stdout=output, stderr=output, stdin=subprocess.DEVNULL,
             )
             try:

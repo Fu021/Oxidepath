@@ -8,11 +8,36 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 )
+
+var dnsLog struct {
+	sync.Mutex
+	file *os.File
+}
+
+// logQuery appends each question to OXIDEPATH_FIXTURE_DNS_LOG so cache tests can count queries.
+func logQuery(question dnsmessage.Question) {
+	path := os.Getenv("OXIDEPATH_FIXTURE_DNS_LOG")
+	if path == "" {
+		return
+	}
+	dnsLog.Lock()
+	defer dnsLog.Unlock()
+	if dnsLog.file == nil {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		dnsLog.file = file
+	}
+	_, _ = dnsLog.file.WriteString(question.Name.String() + " " + question.Type.String() + "\n")
+}
 
 func answerDNS(packet []byte) ([]byte, error) {
 	var message dnsmessage.Message
@@ -24,10 +49,16 @@ func answerDNS(packet []byte) ([]byte, error) {
 	message.Answers = nil
 	message.Additionals = nil
 	for _, question := range message.Questions {
+		logQuery(question)
 		header := dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}
 		var body dnsmessage.ResourceBody
 		switch question.Name.String() {
-		case "wireguard-dns4.invalid.":
+		case "wireguard-dns4.invalid.", "wireguard-ttl3.invalid.", "wireguard-ttl0.invalid.":
+			if question.Name.String() == "wireguard-ttl3.invalid." {
+				header.TTL = 3
+			} else if question.Name.String() == "wireguard-ttl0.invalid." {
+				header.TTL = 0
+			}
 			if question.Type == dnsmessage.TypeA {
 				body = &dnsmessage.AResource{A: [4]byte{10, 88, 0, 1}}
 			}

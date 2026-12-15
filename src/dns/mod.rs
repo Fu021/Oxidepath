@@ -610,10 +610,10 @@ struct CacheKey {
     dnssec_ok: bool,
 }
 
-struct QueryCache(Arc<Mutex<LruCache<CacheKey, Cached>>>);
+pub(crate) struct QueryCache(Arc<Mutex<LruCache<CacheKey, Cached>>>);
 
 impl QueryCache {
-    fn new(capacity: NonZeroUsize) -> Self {
+    pub(crate) fn new(capacity: NonZeroUsize) -> Self {
         Self(Arc::new(Mutex::new(LruCache::new(capacity))))
     }
 
@@ -621,7 +621,7 @@ impl QueryCache {
         self.0.lock().unwrap().clear();
     }
 
-    async fn query<Exchange>(
+    pub(crate) async fn query<Exchange>(
         &self,
         request: &Message,
         exchange: impl FnOnce(Message) -> Exchange,

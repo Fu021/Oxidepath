@@ -163,6 +163,7 @@ from masque_ip_cases import exercise_masque_ip
 from openvpn_cases import exercise_openvpn
 from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
+from remote_dns_cache_cases import exercise_masque_dns_cache, exercise_wireguard_dns_cache
 from masque_dialer_cases import exercise_masque_dialer
 from sudoku_cases import exercise_sudoku, exercise_sudoku_mux, exercise_sudoku_sing
 from sudoku_split_cases import exercise_sudoku_http
@@ -949,6 +950,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     results.update(exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
     results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(exercise_wireguard_dns_cache(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
     results.update(exercise_wireguard_refresh(binary, wireguard_fixture, running_service, socks_address))
     return results
@@ -1301,6 +1303,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_masque_dns(
         binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
+    results.update(exercise_masque_dns_cache(
+        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, socks_address,
+    ))
     results.update(exercise_masque_dialer(
         binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"),
         Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
@@ -1642,7 +1647,9 @@ def main():
                 if args.subset == "masque-quic":
                     return exercise_masque_quic(binary, masque_ip_fixture, running_service, check_config, socks_address)
                 if args.subset == "masque-dns":
-                    return exercise_masque_dns(binary, masque_ip_fixture, running_service, check_config, socks_address)
+                    return exercise_masque_dns(
+                        binary, masque_ip_fixture, running_service, check_config, socks_address,
+                    ) | exercise_masque_dns_cache(binary, masque_ip_fixture, running_service, socks_address)
                 if args.subset == "masque-dialer":
                     return exercise_masque_dialer(
                         binary, reference, masque_ip_fixture, trusttunnel_fixture, running_service, socks_address,

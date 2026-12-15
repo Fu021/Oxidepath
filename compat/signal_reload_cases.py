@@ -1,6 +1,6 @@
 import base64
 from contextlib import closing
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 import json
 import signal
 import socket
@@ -22,7 +22,8 @@ def wait_for(observe, expected, *, process=None):
             last = observe()
             if last == expected:
                 return last
-        except (FileNotFoundError, ConnectionError):
+        # Reloading recreates the controller and may cut a response mid-body.
+        except (FileNotFoundError, ConnectionError, IncompleteRead):
             pass
         time.sleep(0.02)
     raise AssertionError(f'SIGHUP observation expected {expected!r}, got {last!r}')

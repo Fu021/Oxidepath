@@ -1,13 +1,12 @@
 //! Shared userspace IP stacks, TCP streams, UDP sockets and tunnel DNS.
 use super::{
     Dialing,
-    ip_dns::{RemoteDns, Stack, Tunnel},
+    ip_dns::{RemoteDns, Stack, Tunnel, query_families},
     ip_udp::{UdpPorts, UdpSockets},
 };
 use crate::{
     config::Config,
     dns::Resolver,
-    egress::AddressFamily,
     tunnel::{BoxedProxyStream, Target, ip_device, ip_stream::TunnelStream},
 };
 use ipnet::IpNet;
@@ -140,14 +139,6 @@ impl Session {
             families: query_families(dialing, config),
             session,
         })
-    }
-}
-
-fn query_families(dialing: &Dialing, config: &Config) -> (bool, bool) {
-    match dialing.address_family() {
-        Some(AddressFamily::Ipv4) => (true, false),
-        Some(AddressFamily::Ipv6) => (false, config.settings().ipv6),
-        None => (true, config.settings().ipv6),
     }
 }
 

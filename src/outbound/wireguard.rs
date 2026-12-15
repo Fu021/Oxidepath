@@ -37,7 +37,7 @@ use crate::{
 use super::{
     Dialing, HealthHistory,
     group::invalid,
-    ip_dns::{RemoteDns, Stack, Tunnel},
+    ip_dns::{RemoteDns, Stack, Tunnel, query_families},
     ip_udp::{UdpPorts, UdpSockets},
     scalar::{Scalar, default_on_null, flag, strings, text},
 };
@@ -146,16 +146,20 @@ struct Peer {
 impl Peer {
     async fn resolve(
         &self,
+        dialing: &Dialing,
         config: &Config,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<SocketAddr> {
-        config
+        let mut addresses = config
             .lookup_proxy(
                 &self.endpoint.host,
                 self.endpoint.port,
                 resolver.map(Arc::as_ref),
             )
-            .await?
+            .await?;
+        // mihomo resolves peer endpoints with the node's ip-version.
+        dialing.order_addresses(&mut addresses);
+        addresses
             .into_iter()
             .find(|address| !config.listens_on(*address, true))
             .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
@@ -277,6 +281,8 @@ impl WireGuard {
             self.remote_dns.as_deref(),
             target,
             &session,
+            &self.dialing,
+            true,
             config,
             resolver,
         )
@@ -310,6 +316,7 @@ impl WireGuard {
             sockets: UdpSockets::bind(session.stacks.ipv4.as_ref(), session.stacks.ipv6.as_ref())
                 .await?,
             remote_dns: self.remote_dns.clone(),
+            dialing: self.dialing.clone(),
             session,
         })
     }
@@ -363,7 +370,7 @@ impl WireGuard {
         };
         let mut updates = Vec::new();
         for (peer, current) in self.peers.iter().zip(&session.peers) {
-            let endpoint = peer.resolve(config, resolver).await?;
+            let endpoint = peer.resolve(&self.dialing, config, resolver).await?;
             if *current.endpoint.borrow() != endpoint {
                 let transport = Transport::open(
                     &self.dialer_proxy,
@@ -449,7 +456,7 @@ impl WireGuard {
             for prefix in &peer.allowed_ips {
                 routes.push((prefix.parse::<IpNet>().map_err(invalid)?, index));
             }
-            let endpoint = peer.resolve(config, resolver).await?;
+            let endpoint = peer.resolve(&self.dialing, config, resolver).await?;
             let (sender, packets) = mpsc::channel(QUEUE_SIZE);
             let ready = Arc::new(AtomicBool::new(legacy));
             senders.push(PeerQueue {
@@ -604,31 +611,39 @@ impl WireGuard {
     }
 }
 
+// mihomo dials domain targets with the node's ip-version and the global ipv6
+// switch, and TCP sends IP targets through the same dialer once tunnel DNS is
+// configured.
 async fn resolve(
     remote_dns: Option<&RemoteDns>,
     target: &Target,
     session: &Arc<Session>,
+    dialing: &Dialing,
+    stream: bool,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<Vec<SocketAddr>> {
-    match remote_dns {
+    let families = query_families(dialing, config);
+    let mut addresses = match remote_dns {
         Some(remote) => {
             remote
-                .resolve(
-                    target,
-                    session,
-                    (true, session.stacks.ipv6.is_some()),
-                    config,
-                    resolver,
-                )
-                .await
+                .resolve(target, session, families, config, resolver)
+                .await?
         }
         None => {
             config
                 .lookup(&target.host, target.port, resolver.map(Arc::as_ref))
-                .await
+                .await?
         }
+    };
+    if target.host.parse::<IpAddr>().is_err() || (stream && remote_dns.is_some()) {
+        addresses.retain(|address| match address {
+            SocketAddr::V4(_) => families.0,
+            SocketAddr::V6(_) => families.1,
+        });
+        dialing.order_addresses(&mut addresses);
     }
+    Ok(addresses)
 }
 
 fn decode_key(key: &str) -> io::Result<Vec<u8>> {
@@ -1100,6 +1115,7 @@ fn authenticated(kind: u8, result: &TunnResult<'_>) -> bool {
 pub(crate) struct Association {
     sockets: UdpSockets,
     remote_dns: Option<Arc<RemoteDns>>,
+    dialing: Dialing,
     session: Arc<Session>,
 }
 
@@ -1114,6 +1130,8 @@ impl Association {
             self.remote_dns.as_deref(),
             target,
             &self.session,
+            &self.dialing,
+            false,
             config,
             resolver,
         )

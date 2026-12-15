@@ -761,7 +761,7 @@ rules:
 
 双栈 IP 隧道使用 CONNECT-IP。默认使用 HTTP/3，通过 QUIC 数据报传输 IP 包。设为 `network: h2` 可通过 HTTP/2 在 TCP 连接上发送数据报胶囊。两种模式都用 `ip` 和 `ipv6` 指定本地地址，可附带 CIDR 前缀。至少提供一个地址。省略前缀时分别按 `/32` 和 `/128` 处理。设置 `udp: true` 启用 UDP。`uri` 默认使用 `https://cloudflareaccess.com`。HTTP/2 请求使用其中的主机名与端口，HTTP/3 请求还使用路径与查询字符串。CONNECT-IP 的默认 SNI 为 `consumer-masque.cloudflareclient.com`，`mtu` 默认 1280。仅 IPv4 时最小为 68，配置 IPv6 时最小为 1280。
 
-CONNECT-IP 支持隧道内域名解析。设置 `remote-dns-resolve: true`，并在 `dns` 中填写可通过隧道访问的解析器，例如 `udp://192.0.2.53:53` 或 `tcp://192.0.2.53:53`。若 UDP 应答标记为截断，会对同一解析器重试 TCP。静态 `hosts` 条目优先。
+CONNECT-IP 支持隧道内域名解析。设置 `remote-dns-resolve: true`，并在 `dns` 中填写可通过隧道访问的解析器，例如 `udp://192.0.2.53:53` 或 `tcp://192.0.2.53:53`。若 UDP 应答标记为截断，会对同一解析器重试 TCP。静态 `hosts` 条目优先。每个节点单独缓存隧道内解析结果，最多 4096 条，按应答中最小的 TTL 保留。过期后先使用旧结果，同时在后台重新查询。`POST /cache/dns/flush` 不清空这部分缓存，重载配置后重新建立。
 
 MASQUE 的 `dialer-proxy` 指定用于访问节点服务器的代理或代理组。HTTP/2 可经 HTTP CONNECT 或 SOCKS5 拨号。HTTP/3 CONNECT-IP 和 L4 均可经支持 UDP 的 SOCKS5 节点建立 QUIC 连接。
 
@@ -1330,7 +1330,7 @@ proxies:
     persistent-keepalive: 25
 ```
 
-`ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://`、`tcp://`、`tls://`、`quic://` 或 `https://` 上游地址通过 WireGuard 隧道访问。HTTPS 地址可加 `#h3=true` 使用 HTTP/3。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。
+`ip` 和 `ipv6` 至少填写一项。单个顶层对端通告已配置地址族的默认路由。使用 `peers` 列出多个对端时，每项需要自己的 `server`、`port`、`public-key` 和 `allowed-ips`。目的地址匹配最长前缀。`pre-shared-key` 可为对应对端额外设置 Base64 预共享密钥。`mtu` 默认为 1408，`persistent-keepalive` 以秒为单位。可通过启用 UDP 的 SOCKS5 节点设置 `dialer-proxy`。启用 `remote-dns-resolve` 后，`dns` 中的 `udp://`、`tcp://`、`tls://`、`quic://` 或 `https://` 上游地址通过 WireGuard 隧道访问。HTTPS 地址可加 `#h3=true` 使用 HTTP/3。可以使用对端可达的 IPv4 或 IPv6 DNS 地址，静态 `hosts` 仍生效。解析结果的缓存规则与 MASQUE 相同。查询的地址族由 `ip-version` 和全局 `ipv6` 决定，与是否配置隧道 IPv6 地址无关。`ip-version` 也用于解析外层 `server`，设为 `ipv6` 时需要 IPv6 对端地址。启用隧道 DNS 后，TCP 的 IP 目标也须属于允许的地址族。
 
 WireGuard 与 AmneziaWG 的 `workers` 指定每台设备每组工作任务的数量。省略或设为 `0` 时按可用 CPU 数量启动，Linux 优先读取 CPU 亲和性。设为 `2` 时，加密、解密和入站握手处理各启动 2 个任务，所有对端共用。调试日志可查看每组启动的任务编号。为限制资源占用，Oxidepath 在首次打开设备时拒绝负数和大于 1024 的显式值。
 
