@@ -1705,7 +1705,7 @@ TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询
           target: '东区 ${1}'
 ```
 
-订阅按原名筛选和去重，再覆写字段、顺序应用改名规则，最后加前后缀。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`、Hysteria2 的 `up` 和 `down`，以及拨号选项 `tfo`、`mptcp`、`interface-name`、`routing-mark` 和 `ip-version`。`override-expr` 仍待支持。
+订阅按原名筛选和去重，再覆写字段、顺序应用改名规则、加前后缀，最后按顺序执行 `override-expr` 表达式列表。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`、Hysteria2 的 `up` 和 `down`，以及拨号选项 `tfo`、`mptcp`、`interface-name`、`routing-mark` 和 `ip-version`。`override-expr` 支持 yq 风格的赋值（`=`、`|=`、`+=`、`-=`、`*=`）、删除（`del(...)`）、条件路径（`(select(...) | .field) = ...`）、管道、字符串插值、常用集合与正则函数及顶层过滤；表达式语法错误在配置检查阶段报错，文件或远程订阅刷新时运行期报错则保留已加载节点。
 
 HTTP(S) 订阅可通过 `Subscription-Userinfo` 响应头上报流量和到期时间。控制器在 `GET /providers/proxies` 和 `GET /providers/proxies/{name}` 的 `subscriptionInfo` 中显示 `Upload`、`Download`、`Total` 和 `Expire`。用量按订阅名称保存，离线重启时可随已缓存的节点恢复。
 

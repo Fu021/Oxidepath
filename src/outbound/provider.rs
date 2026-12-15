@@ -1,3 +1,5 @@
+mod override_expr;
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -79,6 +81,7 @@ struct Overrides {
     #[serde(deserialize_with = "override_text")]
     additional_suffix: Option<String>,
     proxy_name: Option<Vec<NameOverride>>,
+    override_expr: Option<Vec<override_expr::OverrideExpr>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -173,18 +176,31 @@ impl Overrides {
         let rules = self.proxy_name.as_deref().unwrap_or_default();
         let prefix = self.additional_prefix.as_deref().unwrap_or_default();
         let suffix = self.additional_suffix.as_deref().unwrap_or_default();
-        if rules.is_empty() && prefix.is_empty() && suffix.is_empty() {
-            return Ok(());
+        if !rules.is_empty() || !prefix.is_empty() || !suffix.is_empty() {
+            let mut name = name.to_owned();
+            for rule in rules {
+                name = rule
+                    .pattern
+                    .try_replacen(&name, 0, rule.target.as_deref().unwrap_or_default())
+                    .map_err(invalid)?
+                    .into_owned();
+            }
+            node.insert("name".into(), format!("{prefix}{name}{suffix}").into());
         }
-        let mut name = name.to_owned();
-        for rule in rules {
-            name = rule
-                .pattern
-                .try_replacen(&name, 0, rule.target.as_deref().unwrap_or_default())
-                .map_err(invalid)?
-                .into_owned();
+        for (index, expr) in self
+            .override_expr
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            expr.apply(node).map_err(|error| {
+                invalid(format!(
+                    "override-expr[{index}] {:?}: {error}",
+                    expr.source()
+                ))
+            })?;
         }
-        node.insert("name".into(), format!("{prefix}{name}{suffix}").into());
         Ok(())
     }
 }

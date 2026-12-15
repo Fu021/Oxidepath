@@ -180,7 +180,8 @@ from proxy_provider_cases import (
     exercise_hysteria2_provider_links,
     exercise_proxy_provider_bandwidth, exercise_proxy_provider_cache, exercise_proxy_provider_https,
     exercise_proxy_provider_links,
-    exercise_proxy_provider_outbound_tls, exercise_proxy_provider_overrides, exercise_proxy_providers,
+    exercise_proxy_provider_outbound_tls, exercise_proxy_provider_override_expr,
+    exercise_proxy_provider_overrides, exercise_proxy_providers,
     exercise_proxy_provider_subscription_info,
     exercise_trojan_provider_links,
     exercise_tuic_provider_links,
@@ -1427,6 +1428,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
     results.update(exercise_proxy_provider_overrides(binary, running_service, check_config))
+    results.update(exercise_proxy_provider_override_expr(
+        binary, running_service, check_config, socks_address,
+    ))
     results.update(exercise_proxy_provider_outbound_tls(binary, running_service))
     results.update(exercise_proxy_provider_bandwidth(
         binary, xhttp_h3_fixture, running_service, check_config,

@@ -652,6 +652,157 @@ def exercise_proxy_provider_overrides(binary, running_service, check_config):
     return results
 
 
+def socks5_udp_ok(sender, proxy, relay, address, payload):
+    frame = b"\0\0\0" + address + payload
+    sender.sendto(frame, (LOOPBACK, proxy))
+    received, peer = relay.recvfrom(65535)
+    assert received == frame, (received, frame)
+    reply = b"\0\0\0" + address + b"ok:" + payload
+    relay.sendto(reply, peer)
+    got, _ = sender.recvfrom(65535)
+    return got == reply
+
+
+def exercise_proxy_provider_override_expr(binary, running_service, check_config, socks_address):
+    results = {}
+    base = {"name": "hk-01", "type": "socks5", "server": LOOPBACK, "port": 1080, "udp": False}
+    for label, override in (
+        ("null", {"override-expr": None}),
+        ("single-string", {"override-expr": ".udp = true"}),
+        ("valid-list", {"override-expr": [".udp = true", '.name = "[P] " + .name']}),
+        ("syntax-error", {"override-expr": [".udp ="]}),
+        ("empty-expr", {"override-expr": [""]}),
+        ("del-root", {"override-expr": ["del(.)"]}),
+        ("unknown-func", {"override-expr": [".name |= bogus()"]}),
+        ("runtime-error-inline", {"override-expr": [".port += [1]"]}),
+        ("multi-result-inline", {"override-expr": [".x = (.name, .type)"]}),
+        ("filter-non-map-inline", {"override-expr": ["123"]}),
+    ):
+        cfg = {"proxy-providers": {"P": {"type": "inline", "payload": [base], "override": override}}}
+        results[f"proxy-provider-override-expr-config-{label}"] = check_config(
+            binary, json.dumps(cfg),
+        )
+
+    with (
+        udp_socket(LOOPBACK, timeout=4) as relay,
+        socks_upstream(udp_relay=relay) as upstream,
+        rule_origin() as remote,
+        stream_origin() as origin,
+        udp_socket(timeout=4) as sender,
+    ):
+        port = upstream.server_address[1]
+        proxy, controller = available_ports(2, udp=True)
+        inline_provider = {
+            "type": "inline",
+            "payload": [
+                {
+                    "name": "hk-01", "type": "socks5", "server": LOOPBACK, "port": port - 1,
+                    "udp": False, "username": "drop", "password": "drop",
+                },
+                proxy_definition("jp-02", upstream, type="http"),
+            ],
+            "override": {
+                "udp": False,
+                "additional-prefix": "[Raw] ",
+                "override-expr": [
+                    '.name |= sub("^\\[Raw\\] ([a-z]+)-(\\d+)$", "$1-$2")',
+                    '(select(.type == "socks5") | .port) += 1 | (select(.type == "socks5") | .udp) = true',
+                    '(select(.type == "socks5") | .name) = "[\\(.type)] \\(.name | upcase):\\(.port)"',
+                    '(select(.type == "http") | .name) |= upcase',
+                    "del(.username, .password)",
+                    '. | with_entries(select(.key != "unused"))',
+                ],
+            },
+        }
+        file_provider = {
+            "type": "file",
+            "path": "expr.txt",
+            "override": {
+                "override-expr": [
+                    '.name |= trim | .name |= sub("^node-", "Link-")',
+                    ".udp = true",
+                    f"(select(.port == {port - 1}) | .port) = {port}",
+                ],
+            },
+        }
+        http_provider = {
+            "type": "http",
+            "url": f"http://{LOOPBACK}:{remote.server_address[1]}/expr",
+            "path": "http_expr.yaml",
+            "proxy": "DIRECT",
+            "override": {
+                "override-expr": [
+                    '.name = ((.name | split("-") | reverse | join("_")) // "fallback")',
+                    '(select(["socks5", "ss"] | any_c(. == "socks5")) | .udp) = true',
+                    "del(.extra)",
+                ],
+            },
+        }
+        set_response(
+            remote, "/expr",
+            proxy_file(proxy_definition("alpha-beta", upstream, udp=False, extra="remove-me")),
+            '"v1"',
+        )
+        files = {"expr.txt": f"socks5://{LOOPBACK}:{port - 1}#%20node-link%20\n"}
+        cfg = {
+            "mixed-port": proxy,
+            "external-controller": f"{LOOPBACK}:{controller}",
+            "secret": SECRET,
+            "proxy-providers": {"Inline": inline_provider, "File": file_provider, "Web": http_provider},
+            "proxy-groups": [selector("Choice", [], use=["Inline", "File", "Web"])],
+            "rules": ["MATCH,Choice"],
+        }
+
+        def inventory(name):
+            response = request(controller, f"/providers/proxies/{name}")
+            assert response["status"] == 200, response
+            return [[node["name"], node["type"], node["udp"]] for node in response["body"]["proxies"]]
+
+        with running_service(binary, json.dumps(cfg), proxy, files=files) as directory:
+            wait_for_controller(controller)
+            hk_name = f"[socks5] HK-01:{port}"
+            expected_members = [hk_name, "JP-02", "Link-link", "beta_alpha"]
+            results["proxy-provider-override-expr-members"] = wait_for_members(
+                controller, "Choice", expected_members,
+            ).replace(str(port), "PORT")
+            results["proxy-provider-override-expr-view-Inline"] = [
+                [node[0].replace(str(port), "PORT"), node[1], node[2]] for node in inventory("Inline")
+            ]
+            results["proxy-provider-override-expr-view-File"] = inventory("File")
+            results["proxy-provider-override-expr-view-Web"] = inventory("Web")
+
+            results["proxy-provider-override-expr-select-inline"] = request(
+                controller, "/proxies/Choice", "PUT", value={"name": hk_name},
+            )["status"]
+            results["proxy-provider-override-expr-inline-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+            address = socks_address(LOOPBACK, 9999)
+            results["proxy-provider-override-expr-inline-udp"] = socks5_udp_ok(
+                sender, proxy, relay, address, PAYLOAD,
+            )
+
+            results["proxy-provider-override-expr-select-file"] = request(
+                controller, "/proxies/Choice", "PUT", value={"name": "Link-link"},
+            )["status"]
+            results["proxy-provider-override-expr-file-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+            results["proxy-provider-override-expr-file-udp"] = socks5_udp_ok(
+                sender, proxy, relay, address, PAYLOAD,
+            )
+
+            results["proxy-provider-override-expr-select-web"] = request(
+                controller, "/proxies/Choice", "PUT", value={"name": "beta_alpha"},
+            )["status"]
+            results["proxy-provider-override-expr-web-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)
+
+            (directory / "expr.txt").write_text(
+                "proxies:\n  - {name: broken, type: socks5, server: 127.0.0.1, port: [1, 2]}\n"
+            )
+            results["proxy-provider-override-expr-bad-refresh"] = request(
+                controller, "/providers/proxies/File", "PUT",
+            )["status"]
+            results["proxy-provider-override-expr-kept-after-bad-refresh"] = inventory("File")
+    return results
+
+
 def exercise_proxy_provider_outbound_tls(binary, running_service):
     results = {}
     with tempfile.TemporaryDirectory() as temporary, stream_origin() as ready:
