@@ -44,11 +44,38 @@ pub(crate) struct SignalReload {
     pub overrides: ControllerOverrides,
 }
 
+/// Shell commands mihomo runs after startup and before a signalled exit.
+pub struct Scripts {
+    pub post_up: Option<String>,
+    pub post_down: Option<String>,
+}
+
+/// mihomo's `cmd.ExecShell`: `sh -c`, with the combined output in errors.
+async fn shell(script: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Err(format!("{}, {text}", output.status))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub async fn run(
     config: Config,
     directory: PathBuf,
     config_path: PathBuf,
     reload: SignalReload,
+    scripts: Scripts,
 ) -> io::Result<Option<PathBuf>> {
     #[cfg(unix)]
     let (shutdown, mut hangup) = {
@@ -100,6 +127,13 @@ pub async fn run(
     }
     drop(snapshot);
     runtime.initialize_ui().await;
+    if let Some(script) = scripts.post_up
+        && let Err(error) = shell(script).await
+    {
+        // mihomo treats this as fatal and skips post-down.
+        eprintln!("oxidepath: post-up script error: {error}");
+        std::process::exit(1);
+    }
     let ticker = tokio::spawn(Arc::clone(&manager).tick());
     let result = loop {
         let reload_requested = async {
@@ -139,6 +173,13 @@ pub async fn run(
     }
     if result.is_ok() {
         crate::iptables::cleanup().await;
+    }
+    // Listeners are still open, as when mihomo runs post-down.
+    if matches!(result, Ok(None))
+        && let Some(script) = scripts.post_down
+        && let Err(error) = shell(script).await
+    {
+        eprintln!("oxidepath: post-down script error: {error}");
     }
     result
 }

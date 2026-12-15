@@ -1,3 +1,4 @@
+mod cli_tools;
 mod config;
 mod controller;
 mod dns;
@@ -38,7 +39,14 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -ext-ctl-routing-mark  Override the controller socket mark\n\
                      -ext-ui  Override the external UI directory\n\
                      -secret  Override the controller secret\n\
-                     -v  Print the version";
+                     -post-up  Run a shell command after startup\n\
+                     -post-down  Run a shell command before exit\n\
+                     -m  Accepted for mihomo compatibility\n\
+                     -ext-ctl-pipe  Accepted for mihomo compatibility\n\
+                     -age-secret-key  Accepted for mihomo compatibility\n\
+                     -v  Print the version\n\
+                     generate <kind>  Print new keys (uuid, ss-password, reality-keypair, wg-keypair,\n\
+                     \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair)";
 
 #[derive(Default)]
 struct Options {
@@ -51,21 +59,148 @@ struct Options {
     controller_routing_mark: Option<i64>,
     external_ui: Option<PathBuf>,
     secret: Option<String>,
+    post_up: Option<String>,
+    post_down: Option<String>,
     check: bool,
+    version: bool,
 }
 
-fn next_path(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<PathBuf> {
-    arguments
-        .next()
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} needs a path")))
+/// How argument parsing ends, following Go's `flag.ExitOnError`.
+enum FlagOutcome {
+    Help,
+    /// Status 2 after printing the message and usage.
+    Invalid(String),
 }
 
-fn next_text(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<String> {
-    arguments
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} needs a value")))
+/// Go's `strconv.ParseBool`.
+fn go_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Go's `strconv.ParseInt(value, 0, 64)`: optional sign, then a 0x, 0o, 0b
+/// or leading-zero octal prefix; underscores only after a prefix.
+fn go_int(value: &str) -> Option<i64> {
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let lower = digits.to_ascii_lowercase();
+    let (radix, body, prefixed) = if let Some(rest) = lower.strip_prefix("0x") {
+        (16, rest.to_owned(), true)
+    } else if let Some(rest) = lower.strip_prefix("0o") {
+        (8, rest.to_owned(), true)
+    } else if let Some(rest) = lower.strip_prefix("0b") {
+        (2, rest.to_owned(), true)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (8, lower[1..].to_owned(), true)
+    } else {
+        (10, lower.clone(), false)
+    };
+    if body.contains('_') && !prefixed {
+        return None;
+    }
+    let body = body.replace('_', "");
+    if body.is_empty() || body.starts_with(['+', '-']) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(&body, radix).ok()?;
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+/// Parses flags like Go's `flag` package: parsing stops at the first
+/// argument that is not a flag, or after `--`, and later arguments are ignored.
+fn parse_flags(arguments: Vec<OsString>) -> Result<Options, FlagOutcome> {
+    let mut options = Options::default();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument.to_string_lossy().into_owned();
+        if text.len() < 2 || !text.starts_with('-') {
+            break;
+        }
+        let dashes = if text.starts_with("--") { 2 } else { 1 };
+        if text == "--" {
+            break;
+        }
+        let body = &text[dashes..];
+        if body.is_empty() || body.starts_with(['-', '=']) {
+            return Err(FlagOutcome::Invalid(format!("bad flag syntax: {text}")));
+        }
+        let (name, inline) = match body.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (body, None),
+        };
+        let boolean = |target: &mut bool| -> Result<(), FlagOutcome> {
+            *target = match &inline {
+                Some(value) => go_bool(value).ok_or_else(|| {
+                    FlagOutcome::Invalid(format!(
+                        "invalid boolean value {value:?} for -{name}: parse error"
+                    ))
+                })?,
+                None => true,
+            };
+            Ok(())
+        };
+        match name {
+            "t" => boolean(&mut options.check)?,
+            "v" => boolean(&mut options.version)?,
+            "m" => boolean(&mut false)?,
+            "h" | "help" => return Err(FlagOutcome::Help),
+            "d"
+            | "f"
+            | "config"
+            | "age-secret-key"
+            | "ext-ui"
+            | "ext-ctl"
+            | "ext-ctl-tls"
+            | "ext-ctl-unix"
+            | "ext-ctl-pipe"
+            | "ext-ctl-routing-mark"
+            | "secret"
+            | "post-up"
+            | "post-down" => {
+                let value = match inline {
+                    Some(value) => OsString::from(value),
+                    None => arguments.next().ok_or_else(|| {
+                        FlagOutcome::Invalid(format!("flag needs an argument: -{name}"))
+                    })?,
+                };
+                let text = value.to_string_lossy().into_owned();
+                match name {
+                    "d" => options.directory = Some(value.into()),
+                    "f" => options.file = Some(value.into()),
+                    "config" => options.config = Some(value),
+                    "ext-ui" => options.external_ui = Some(value.into()),
+                    "ext-ctl" => options.controller = Some(text),
+                    "ext-ctl-tls" => options.controller_tls = Some(text),
+                    "ext-ctl-unix" => options.controller_unix = Some(value.into()),
+                    "ext-ctl-routing-mark" => {
+                        options.controller_routing_mark = Some(go_int(&text).ok_or_else(|| {
+                            FlagOutcome::Invalid(format!(
+                                "invalid value {text:?} for flag -{name}: parse error"
+                            ))
+                        })?);
+                    }
+                    "secret" => options.secret = Some(text),
+                    "post-up" => options.post_up = Some(text),
+                    "post-down" => options.post_down = Some(text),
+                    // Named pipes and age-encrypted configurations are not
+                    // available here; mihomo also ignores pipes on Linux.
+                    _ => {}
+                }
+            }
+            _ => {
+                return Err(FlagOutcome::Invalid(format!(
+                    "flag provided but not defined: -{name}"
+                )));
+            }
+        }
+    }
+    Ok(options)
 }
 
 fn default_directory() -> PathBuf {
@@ -156,77 +291,28 @@ fn read_configuration(
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut options = Options::default();
-    let mut arguments = env::args_os().skip(1);
-    while let Some(argument) = arguments.next() {
-        match argument.to_str() {
-            Some("-h" | "--help") => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            Some("-v" | "--version") => {
-                println!("oxidepath {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            Some("--") => break,
-            Some("-t" | "--t") => options.check = true,
-            Some("-d" | "--d") => options.directory = Some(next_path(&mut arguments, "-d")?),
-            Some("-f" | "--f") => options.file = Some(next_path(&mut arguments, "-f")?),
-            Some("-config" | "--config") => {
-                options.config = Some(
-                    arguments
-                        .next()
-                        .ok_or("-config needs a Base64-encoded configuration")?,
-                );
-            }
-            Some("-ext-ctl" | "--ext-ctl") => {
-                options.controller = Some(next_text(&mut arguments, "-ext-ctl")?);
-            }
-            Some("-ext-ctl-tls" | "--ext-ctl-tls") => {
-                options.controller_tls = Some(next_text(&mut arguments, "-ext-ctl-tls")?);
-            }
-            Some("-ext-ctl-unix" | "--ext-ctl-unix") => {
-                options.controller_unix = Some(next_path(&mut arguments, "-ext-ctl-unix")?);
-            }
-            Some("-ext-ui" | "--ext-ui") => {
-                options.external_ui = Some(next_path(&mut arguments, "-ext-ui")?);
-            }
-            Some("-ext-ctl-routing-mark" | "--ext-ctl-routing-mark") => {
-                let mark = next_text(&mut arguments, "-ext-ctl-routing-mark")?;
-                options.controller_routing_mark = Some(mark.parse()?);
-            }
-            Some("-secret" | "--secret") => {
-                options.secret = Some(next_text(&mut arguments, "-secret")?);
-            }
-            Some(value) => match value.split_once('=') {
-                Some(("-t" | "--t", value)) => {
-                    options.check = match value {
-                        "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
-                        "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
-                        _ => return Err(format!("-t expects a boolean, got {value:?}").into()),
-                    };
-                }
-                Some(("-d" | "--d", value)) => options.directory = Some(value.into()),
-                Some(("-f" | "--f", value)) => options.file = Some(value.into()),
-                Some(("-config" | "--config", value)) => options.config = Some(value.into()),
-                Some(("-ext-ctl" | "--ext-ctl", value)) => {
-                    options.controller = Some(value.to_owned())
-                }
-                Some(("-ext-ctl-tls" | "--ext-ctl-tls", value)) => {
-                    options.controller_tls = Some(value.to_owned())
-                }
-                Some(("-ext-ctl-unix" | "--ext-ctl-unix", value)) => {
-                    options.controller_unix = Some(value.into())
-                }
-                Some(("-ext-ui" | "--ext-ui", value)) => options.external_ui = Some(value.into()),
-                Some(("-ext-ctl-routing-mark" | "--ext-ctl-routing-mark", value)) => {
-                    options.controller_routing_mark = Some(value.parse()?);
-                }
-                Some(("-secret" | "--secret", value)) => options.secret = Some(value.to_owned()),
-                _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
-            },
-            _ => return Err(format!("Unknown argument {argument:?}\n{USAGE}").into()),
+    let arguments: Vec<OsString> = env::args_os().skip(1).collect();
+    if arguments.first().and_then(|first| first.to_str()) == Some("generate") {
+        let rest: Vec<String> = arguments[1..]
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        std::process::exit(cli_tools::generate(&rest));
+    }
+    let options = match parse_flags(arguments) {
+        Ok(options) => options,
+        Err(FlagOutcome::Help) => {
+            eprintln!("{USAGE}");
+            return Ok(());
         }
+        Err(FlagOutcome::Invalid(message)) => {
+            eprintln!("{message}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if options.version {
+        println!("oxidepath {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
 
     let (directory, mut path) = configuration_location(&options);
@@ -292,6 +378,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime::SignalReload {
                 contents: from_memory.then_some(input),
                 overrides,
+            },
+            runtime::Scripts {
+                post_up: options
+                    .post_up
+                    .or_else(|| env::var("CLASH_POST_UP").ok())
+                    .filter(|script| !script.is_empty()),
+                post_down: options
+                    .post_down
+                    .or_else(|| env::var("CLASH_POST_DOWN").ok())
+                    .filter(|script| !script.is_empty()),
             },
         ))?;
     if let Some(executable) = restart {

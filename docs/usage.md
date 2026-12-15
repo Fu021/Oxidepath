@@ -78,6 +78,31 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 规则选中 `type: rematch` 出站时，会从规则表开头重新匹配。`target-rematch-name` 设置供 `REMATCH-NAME` 匹配的名称，`target-sub-rule` 可改用指定的子规则表，至少填写其中一项。`REMATCH-NAME` 区分大小写，支持用斜杠分隔多个名称。代理组选择了 `rematch` 出站时，先重选，再检查最终出站的 UDP 支持。再次选中同一个重选出站时结束本次转发。
 
+### 命令行解析、启动脚本和密钥生成
+
+命令行参数按 Go `flag` 的规则解析：单短横线和双短横线等价，取值可写在等号后或下一个参数中，布尔参数接受 `true`、`false`、`1`、`0` 等写法。`-ext-ctl-routing-mark` 可用 `0x`、`0o` 或 `0` 前缀写其他进制。遇到第一个非参数或 `--` 后停止解析，余下内容会被忽略。`-h` 打印用法并以状态 `0` 退出；未知参数、缺少取值或取值无效时打印错误和用法，以状态 `2` 退出。`-v` 打印版本。`-m`、`-ext-ctl-pipe` 和 `-age-secret-key` 只为兼容而接受，不改变运行行为。
+
+`-post-up` 和 `-post-down` 用 `sh -c` 执行命令，也可设置 `CLASH_POST_UP` 和 `CLASH_POST_DOWN`。命令行参数优先，空值视为未设置。`-post-up` 在监听器和控制器启动后执行，失败时打印命令输出并以状态 `1` 退出，此时不执行 `-post-down`。`-post-down` 在收到 `SIGINT` 或 `SIGTERM` 正常退出时执行，执行时代理监听端口仍保持打开。`-t` 检查配置时不执行这两个命令。
+
+```sh
+oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'ip rule del fwmark 1 table 100'
+```
+
+`generate` 子命令生成与 mihomo 相同格式的随机标识和密钥：
+
+| 命令 | 输出 |
+| --- | --- |
+| `generate uuid` | UUID v4 |
+| `generate ss-password <128\|256\|512>` | 指定位数的标准 Base64 随机密码，用于 Shadowsocks 2022 |
+| `generate reality-keypair` | REALITY 的 X25519 私钥和公钥，无填充 Base64URL |
+| `generate wg-keypair` | WireGuard 私钥和公钥，标准 Base64 |
+| `generate ech-keypair <服务器名>` | ECH 配置列表和 PEM 格式的 `ECH KEYS`，可分别用于客户端 `ech-opts.config` 和服务端 `ech-key` |
+| `generate vless-mlkem768 [种子]` | VLESS 加密的 ML-KEM-768 种子与客户端公钥，以及对应的服务端和客户端配置片段 |
+| `generate vless-x25519 [私钥]` | VLESS 加密的 X25519 私钥与公钥，以及对应配置片段 |
+| `generate sudoku-keypair` | Sudoku 的私钥与公钥 |
+
+`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
+
 ## 入站认证与局域网监听
 
 开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`。

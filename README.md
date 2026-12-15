@@ -37,7 +37,7 @@ TUN 的实网长测、透明代理的更多平台及边界，以及部分协议�
 
 从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
 
-开发版可用 `oxidepath -t --f=config.yaml` 检查配置。
+开发版可用 `oxidepath -t --f=config.yaml` 检查配置。`oxidepath generate` 可生成 UUID、Shadowsocks 2022 密码以及 REALITY、WireGuard、ECH、VLESS 加密和 Sudoku 密钥，`-post-up` 和 `-post-down` 可在启动后和退出前执行命令。
 
 ## 开发和贡献
 
