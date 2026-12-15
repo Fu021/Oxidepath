@@ -59,7 +59,7 @@ impl Options<'_> {
             .map_err(io::Error::other)?;
         let private_key = tls_material(directory, private_key)?;
         let key = PrivateKeyDer::from_pem_slice(&private_key).map_err(io::Error::other)?;
-        let mut config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_details(provider, crate::ntp::time_provider())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_client_cert_verifier(verifier)

@@ -9,7 +9,6 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rand::Rng;
@@ -41,10 +40,7 @@ fn random_bytes(buffer: &mut Vec<u8>, count: usize) {
 }
 
 fn unix_time() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as u32
+    crate::ntp::unix_seconds() as u32
 }
 
 pub(crate) struct Settings<'a> {

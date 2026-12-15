@@ -85,11 +85,14 @@ impl Client {
         let roots = rustls::RootCertStore {
             roots: super::tls::active_roots().roots.clone(),
         };
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(invalid)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_details(
+            Arc::new(provider),
+            crate::ntp::time_provider(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(invalid)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         config.resumption = rustls::client::Resumption::disabled();
         config.alpn_protocols = jls::alpn(alpn);
         config.jls_config = rustls::jls::JlsClientConfig::new(&password, &username);

@@ -163,6 +163,25 @@ rules:
 
 Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
+### 时间同步
+
+`ntp` 向指定服务器查询时间，并把本机时钟的偏差应用到依赖时间的协议上，系统时钟不变。
+
+```yaml
+ntp:
+  enable: true
+  server: time.apple.com   # 默认值
+  port: 123                # 默认值，须为整数
+  interval: 30             # 同步间隔，单位为分钟，默认 30
+  dialer-proxy: ""         # 留空时直连
+```
+
+启动后立即同步一次，之后按间隔重复。每次查询的回复等待 5 秒，失败后最多再试两次；三次均失败时保留原偏差，等下一个间隔再试。`enable` 为 `false` 或 `interval` 不大于 0 时不查询。每次重载配置都会重新开始同步；关闭或移除 `ntp` 后偏差立即清零。服务器名称通过 `hosts` 和 DNS 解析。
+
+偏差作用于 VMess 与 Shadowsocks 2022 出站的时间戳、SSR 和 simple-obfs 的时间字段、REALITY 会话标识，以及 TLS、REALITY、JLS、ShadowQUIC 和 ResTLS 的证书有效期检查。Shadowsocks 2022 入站和 VMess `alterId` 认证按校正后的时间校验客户端；与 mihomo 相同，VMess AEAD 入站仍按系统时间校验。
+
+`dialer-proxy` 指定节点或代理组时，查询经该出站的 UDP 发送；名称不存在或指向 `REJECT` 时不发出查询，偏差保持为 0。`write-to-system: true` 不会修改系统时间，只在日志中提示。
+
 ## 流量复用
 
 节点可通过 `smux.enabled: true` 使用默认的 `h2mux`，把多个 TCP 连接和 UDP 会话放在同一条出站连接上。对端需要支持 sing-mux 入站。`protocol` 可另外选择 `smux` v1 或 `yamux`。
@@ -254,7 +273,7 @@ tuic-server:
 
 三者的入站名称分别是 `DEFAULT-SHADOWSOCKS`、`DEFAULT-VMESS` 和 `DEFAULT-TUIC`，可用于 `IN-NAME` 规则。它们与默认端口一样，普通 `PUT /configs` 不会改动，需要强制重载、`SIGHUP` 或 `PATCH /configs` 才会更新；设置未变化的入站保持运行。`PATCH /configs` 的 `tuic-server` 中未给出的字段沿用上次的值，`enable` 省略时视为 `false`。`GET /configs` 以 mihomo 的格式返回运行中的入站，未运行时 `ss-config` 和 `vmess-config` 为空字符串。URL 或证书无效、端口被占用时，配置检查仍会通过，入站不启动并在日志中报告原因。
 
-配置中的 `ntp`、`iptables`、`clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
+配置中的 `iptables`、`clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
 
 ## Linux 透明代理
 

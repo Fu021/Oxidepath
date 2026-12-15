@@ -60,12 +60,13 @@ impl Server {
         let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])
             .map_err(io::Error::other)?;
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_single_cert(vec![pair.cert.der().clone()], key.into())
-            .map_err(io::Error::other)?;
+        let mut tls =
+            rustls::ServerConfig::builder_with_details(provider, crate::ntp::time_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(io::Error::other)?
+                .with_no_client_auth()
+                .with_single_cert(vec![pair.cert.der().clone()], key.into())
+                .map_err(io::Error::other)?;
         tls.alpn_protocols = jls::alpn(options.alpn.filter(|v| !v.is_empty()));
         tls.send_tls13_tickets = 0;
         let sni = if options.sni.is_empty() {

@@ -1,0 +1,288 @@
+//! mihomo's top-level `ntp` section.
+//!
+//! A background task queries the configured SNTP server and stores the
+//! clock offset. Protocol timestamps and TLS certificate validity use
+//! [`now`], which adds that offset to the system clock.
+
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde::Deserialize;
+use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
+use tokio_rustls::rustls::pki_types::UnixTime;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    egress,
+    outbound::{Policy, SelectionContext},
+    runtime::Snapshot,
+};
+
+static OFFSET_NANOS: AtomicI64 = AtomicI64::new(0);
+
+const PACKET: usize = 48;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ATTEMPTS: usize = 3;
+const NTP_UNIX_OFFSET: i128 = 2_208_988_800;
+const NANOS: i128 = 1_000_000_000;
+
+/// The system clock corrected by the last NTP offset.
+pub(crate) fn now() -> SystemTime {
+    let offset = OFFSET_NANOS.load(Ordering::Relaxed);
+    let now = SystemTime::now();
+    if offset >= 0 {
+        now + Duration::from_nanos(offset as u64)
+    } else {
+        now - Duration::from_nanos(offset.unsigned_abs())
+    }
+}
+
+pub(crate) fn unix_seconds() -> u64 {
+    now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+pub(crate) fn unix_time() -> UnixTime {
+    UnixTime::since_unix_epoch(now().duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+fn set_offset(nanos: i64) {
+    OFFSET_NANOS.store(nanos, Ordering::Relaxed);
+    shadowsocks::clock::set_offset_nanos(nanos);
+}
+
+/// Supplies the corrected clock to rustls certificate checks.
+#[derive(Debug)]
+pub(crate) struct TimeProvider;
+
+impl tokio_rustls::rustls::time_provider::TimeProvider for TimeProvider {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(unix_time())
+    }
+}
+
+impl rustls_shaped::time_provider::TimeProvider for TimeProvider {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(unix_time())
+    }
+}
+
+impl quinn_jls::rustls::time_provider::TimeProvider for TimeProvider {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(unix_time())
+    }
+}
+
+pub(crate) fn time_provider() -> Arc<TimeProvider> {
+    Arc::new(TimeProvider)
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct Settings {
+    enable: bool,
+    server: String,
+    port: i64,
+    interval: i64,
+    dialer_proxy: String,
+    write_to_system: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            server: "time.apple.com".into(),
+            port: 123,
+            interval: 30,
+            dialer_proxy: String::new(),
+            write_to_system: false,
+        }
+    }
+}
+
+pub(crate) struct Service {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Service {
+    /// Starts querying when the section is enabled with a positive interval
+    /// in minutes. The first query runs immediately.
+    pub(crate) fn start(snapshot: &Arc<Snapshot>) -> Option<Self> {
+        let settings = snapshot.config.ntp.clone();
+        if !settings.enable || settings.interval <= 0 {
+            return None;
+        }
+        if settings.write_to_system {
+            eprintln!(
+                "oxidepath: ntp write-to-system is not supported; only the offset is applied"
+            );
+        }
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            let snapshot = Arc::clone(snapshot);
+            let interval = Duration::from_secs(settings.interval as u64 * 60);
+            async move {
+                loop {
+                    if let Err(error) = synchronize(&settings, &snapshot, &stop).await {
+                        eprintln!("oxidepath: ntp: sync time failed: {error}");
+                    }
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(interval) => {}
+                    }
+                }
+            }
+        });
+        Some(Self { stop, task })
+    }
+
+    /// Stops the task and returns to the system clock.
+    pub(crate) fn stop(self) {
+        self.stop.cancel();
+        self.task.abort();
+        set_offset(0);
+    }
+}
+
+async fn synchronize(
+    settings: &Settings,
+    snapshot: &Snapshot,
+    stop: &CancellationToken,
+) -> io::Result<()> {
+    let mut last = io::Error::other("no attempt");
+    for _ in 0..ATTEMPTS {
+        let exchange = exchange(settings, snapshot);
+        let result = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = exchange => result,
+        };
+        match result {
+            Ok(offset) => {
+                if !stop.is_cancelled() {
+                    set_offset(offset);
+                }
+                return Ok(());
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<i64> {
+    let port = u16::try_from(settings.port)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ntp port"))?;
+    let config = &snapshot.config;
+    let resolver = snapshot.resolver.as_ref();
+    let address = *config
+        .lookup(&settings.server, port, resolver.map(Arc::as_ref))
+        .await?
+        .first()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+    let mut request = [0; PACKET];
+    // Leap indicator "not in sync", version 4, client mode. The transmit
+    // timestamp is random, as in sing's client.
+    request[0] = 0xe3;
+    rand::fill(&mut request[40..]);
+    let sent = SystemTime::now();
+    let response = if settings.dialer_proxy.is_empty() {
+        exchange_direct(address, &request).await?
+    } else {
+        let selection = config.outbounds.resolve(
+            &settings.dialer_proxy,
+            SelectionContext {
+                destination: Some(address.ip()),
+                ..Default::default()
+            },
+        );
+        match selection.policy {
+            Policy::Direct | Policy::Compatible => exchange_direct(address, &request).await?,
+            Policy::Proxy(entry) if selection.udp => timeout(
+                READ_TIMEOUT,
+                crate::dns::proxy_datagram_exchange(config, resolver, &entry, address, &request),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "ntp dialer-proxy {} cannot carry UDP",
+                        settings.dialer_proxy
+                    ),
+                ));
+            }
+        }
+    };
+    let received = SystemTime::now();
+    if response.len() < PACKET {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short ntp reply",
+        ));
+    }
+    Ok(offset(sent, received, &response))
+}
+
+async fn exchange_direct(address: SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
+    let socket: UdpSocket = egress::udp(address, None).await?;
+    socket.connect(address).await?;
+    socket.send(request).await?;
+    let mut buffer = vec![0; 512];
+    let size = timeout(READ_TIMEOUT, socket.recv(&mut buffer))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    buffer.truncate(size);
+    Ok(buffer)
+}
+
+/// `((receive - origin) + (transmit - destination)) / 2`, using the local
+/// send and receive times as origin and destination.
+fn offset(sent: SystemTime, received: SystemTime, response: &[u8]) -> i64 {
+    let stamp = |index: usize| {
+        let raw = u64::from_be_bytes(response[index..index + 8].try_into().unwrap());
+        let seconds = i128::from(raw >> 32) - NTP_UNIX_OFFSET;
+        let fraction = (i128::from(raw & 0xffff_ffff) * NANOS + (1 << 31)) >> 32;
+        seconds * NANOS + fraction
+    };
+    let local = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as i128)
+    };
+    let offset = ((stamp(32) - local(sent)) + (stamp(40) - local(received))) / 2;
+    offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ntp(unix_nanos: i128) -> [u8; 8] {
+        let seconds = unix_nanos.div_euclid(NANOS) + NTP_UNIX_OFFSET;
+        let fraction = (unix_nanos.rem_euclid(NANOS) << 32) / NANOS;
+        (((seconds as u64) << 32) | fraction as u64).to_be_bytes()
+    }
+
+    #[test]
+    fn offset_averages_both_legs() {
+        let sent = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let received = sent + Duration::from_millis(20);
+        let base = 1_000_000 * NANOS;
+        let mut response = [0; PACKET];
+        response[32..40].copy_from_slice(&ntp(base + 600 * NANOS + 10_000_000));
+        response[40..48].copy_from_slice(&ntp(base + 600 * NANOS + 10_000_000));
+        let offset = offset(sent, received, &response);
+        assert!((offset - 600 * NANOS as i64).abs() < 1_000, "{offset}");
+    }
+}

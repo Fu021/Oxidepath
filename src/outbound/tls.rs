@@ -100,7 +100,7 @@ static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
 fn origin_connector(alpn: Vec<Vec<u8>>) -> TlsConnector {
     let provider = Arc::new(default_provider());
     let signatures = provider.signature_verification_algorithms;
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_details(provider, crate::ntp::time_provider())
         .with_safe_default_protocol_versions()
         .expect("TLS provider supports the default versions")
         .dangerous()
@@ -583,7 +583,8 @@ impl ClientSettings {
         versions: &[&'static SupportedProtocolVersion],
         ech: Option<EchConfig>,
     ) -> io::Result<ClientConfig> {
-        let builder = ClientConfig::builder_with_provider(self.provider.clone());
+        let builder =
+            ClientConfig::builder_with_details(self.provider.clone(), crate::ntp::time_provider());
         let builder = match ech {
             Some(ech) => builder.with_ech(ech.into()),
             None => builder.with_protocol_versions(versions),

@@ -31,7 +31,7 @@ fn tls(settings: &Settings) -> io::Result<ClientConnection> {
     }
     let provider = Arc::new(default_provider());
     let verifier = chain_verifier(roots, provider.signature_verification_algorithms);
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_details(provider, crate::ntp::time_provider())
         .with_safe_default_protocol_versions()
         .map_err(invalid)?
         .dangerous()

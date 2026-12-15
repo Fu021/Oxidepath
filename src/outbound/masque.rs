@@ -339,7 +339,7 @@ fn tls_config(private: &str, public: &str, insecure: bool, h2: bool) -> io::Resu
     } else {
         &[&TLS13][..]
     };
-    ClientConfig::builder_with_provider(provider)
+    ClientConfig::builder_with_details(provider, crate::ntp::time_provider())
         .with_protocol_versions(versions)
         .map_err(invalid)?
         .dangerous()

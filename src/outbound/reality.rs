@@ -4,7 +4,6 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::{
@@ -134,12 +133,13 @@ impl Client {
             Arc::clone(&self.cover),
             provider.signature_verification_algorithms,
         )?);
-        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls_shaped::version::TLS13])
-            .map_err(invalid)?
-            .dangerous()
-            .with_custom_certificate_verifier(session.clone())
-            .with_no_client_auth();
+        let mut config =
+            ClientConfig::builder_with_details(Arc::new(provider), crate::ntp::time_provider())
+                .with_protocol_versions(&[&rustls_shaped::version::TLS13])
+                .map_err(invalid)?
+                .dangerous()
+                .with_custom_certificate_verifier(session.clone())
+                .with_no_client_auth();
         let mode = Mode::Reality {
             hybrid: self.config.hybrid,
         };
@@ -258,11 +258,8 @@ impl FinalizesClientHello for Session {
         let key = authentication_key(&self.exchange, &random).map_err(|_| invalid())?;
         self.key.set(key).map_err(|_| invalid())?;
         let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| invalid())?);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| invalid())?;
         let mut payload = [0; 16];
-        payload[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+        payload[..8].copy_from_slice(&crate::ntp::unix_seconds().to_be_bytes());
         payload[..3].copy_from_slice(&[1, 8, 2]);
         payload[8..].copy_from_slice(&self.short_id);
         let nonce = Nonce::try_assume_unique_for_key(&random[20..]).map_err(|_| invalid())?;

@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::Mutex,
     task::{Context, Poll, ready},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use aws_lc_rs::{
@@ -146,11 +146,7 @@ impl Client {
         let checksum = checksum(&header);
         header.extend_from_slice(&checksum.to_be_bytes());
 
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs()
-            .to_be_bytes();
+        let timestamp = crate::ntp::unix_seconds().to_be_bytes();
         let (request, response_key, response_iv, response_cipher) = match &self.authentication {
             Authentication::Aead(auth_key) => (
                 self.aead_request(auth_key, timestamp, &header)?,
@@ -954,8 +950,13 @@ impl Server {
         let mut request = vec![0; minimum];
         transport.read_exact(&mut request).await?;
         let auth: [u8; 16] = request[..16].try_into().unwrap();
-        let now = unix_time()?;
-        let (index, header, legacy) = match self.aead_user(&auth, now)? {
+        // sing-vmess checks AEAD auth IDs against the system clock and only
+        // feeds the NTP-adjusted clock to the legacy alterId window.
+        let system = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let (index, header, legacy) = match self.aead_user(&auth, system)? {
             Some(index) => {
                 let identity = &self.identities[index];
                 let header =
@@ -964,7 +965,7 @@ impl Server {
             }
             None => {
                 let (index, timestamp) = self
-                    .legacy_user(&auth, now)
+                    .legacy_user(&auth, unix_time()?)
                     .ok_or_else(|| denied("unknown VMess user"))?;
                 let identity = &self.identities[index];
                 let header = read_legacy_header(
@@ -1275,10 +1276,7 @@ fn aead_response(key: &[u8; 16], iv: &[u8; 16], header: [u8; 4]) -> io::Result<V
 }
 
 fn unix_time() -> io::Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs())
+    Ok(crate::ntp::unix_seconds())
 }
 
 fn denied(message: &'static str) -> io::Error {

@@ -127,8 +127,7 @@ struct RawConfig {
     ss_config: String,
     vmess_config: String,
     tuic_server: legacy::TuicServer,
-    #[serde(rename = "ntp")]
-    _ntp: RawNtp,
+    ntp: crate::ntp::Settings,
     #[serde(rename = "iptables")]
     _iptables: RawIptables,
     #[serde(rename = "clash-for-android")]
@@ -138,19 +137,7 @@ struct RawConfig {
 }
 
 // mihomo accepts these sections on every platform. Oxidepath parses them
-// for compatibility; NTP and iptables management are not implemented.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-#[allow(dead_code)]
-struct RawNtp {
-    enable: bool,
-    server: String,
-    port: i64,
-    interval: i64,
-    dialer_proxy: String,
-    write_to_system: bool,
-}
-
+// for compatibility; iptables management is not implemented.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 #[allow(dead_code)]
@@ -239,6 +226,7 @@ pub struct Config {
     pub(crate) active_named: OnceLock<Vec<Binding>>,
     pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
     pub(crate) legacy: RwLock<legacy::State>,
+    pub(crate) ntp: crate::ntp::Settings,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Config>,
@@ -447,6 +435,7 @@ impl Config {
         Ok(Self {
             active_named: OnceLock::new(),
             named_listeners,
+            ntp: raw.ntp,
             legacy: RwLock::new(legacy::State {
                 settings: legacy::Settings {
                     ss_config: raw.ss_config,

@@ -33,6 +33,7 @@ use crate::{
         tunnel::{self, Bound, Tunnel},
         vmess as vmess_inbound,
     },
+    ntp,
     outbound::SelectError,
     rules::geodata::Geodata,
     tunnel::statistics::Manager,
@@ -281,6 +282,7 @@ pub struct Runtime {
     services: Arc<Mutex<Services>>,
     provider_updates: Arc<AsyncRwLock<()>>,
     ui_updates: Mutex<()>,
+    ntp: std::sync::Mutex<Option<ntp::Service>>,
     pub(crate) storage: Arc<Store>,
     manager: Arc<Manager>,
     events: mpsc::UnboundedSender<RuntimeEvent>,
@@ -313,6 +315,7 @@ impl Runtime {
             })),
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
+            ntp: std::sync::Mutex::default(),
             storage,
             manager,
             events,
@@ -320,6 +323,7 @@ impl Runtime {
             config_path,
         });
         let snapshot = runtime.snapshot();
+        runtime.restart_ntp(&snapshot);
         {
             let mut services = runtime.services.lock().await;
             let pending =
@@ -577,6 +581,7 @@ impl Runtime {
             snapshot.config.restore_proxy_selection();
             *current = Arc::clone(&snapshot);
         }
+        self.restart_ntp(&snapshot);
         drop(previous);
         self.replace(&mut services, pending).await;
         drop(services);
@@ -584,6 +589,15 @@ impl Runtime {
         snapshot.initialize_providers().await;
         let mut services = self.services.lock().await;
         self.watch_providers(&mut services, &snapshot);
+    }
+
+    /// mihomo rebuilds the NTP service whenever a configuration is applied.
+    fn restart_ntp(&self, snapshot: &Arc<Snapshot>) {
+        let mut service = self.ntp.lock().unwrap();
+        if let Some(previous) = service.take() {
+            previous.stop();
+        }
+        *service = ntp::Service::start(snapshot);
     }
 
     fn supervise<F>(&self, task: F) -> JoinHandle<()>

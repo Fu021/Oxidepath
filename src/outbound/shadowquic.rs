@@ -132,11 +132,14 @@ impl ShadowQuic {
             .kx_groups
             .retain(|group| group.name() != hybrid.name());
         provider.kx_groups.insert(0, hybrid);
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(invalid)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls = rustls::ClientConfig::builder_with_details(
+            Arc::new(provider),
+            crate::ntp::time_provider(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(invalid)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tls.alpn_protocols = options
             .alpn
             .unwrap_or_else(|| vec!["h3".into()])

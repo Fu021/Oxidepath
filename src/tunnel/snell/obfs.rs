@@ -2,7 +2,6 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::rand;
@@ -274,10 +273,7 @@ fn client_hello(data: &[u8], host: &str) -> io::Result<Vec<u8>> {
     frame.extend_from_slice(&[1, 0]);
     frame.extend_from_slice(&length(208 + data.len() + host.len())?.to_be_bytes());
     frame.extend_from_slice(&[0x03, 0x03]);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    frame.extend_from_slice(&(now.as_secs() as u32).to_be_bytes());
+    frame.extend_from_slice(&(crate::ntp::unix_seconds() as u32).to_be_bytes());
     let mut random = [0; 60];
     rand::fill(&mut random).map_err(io::Error::other)?;
     frame.extend_from_slice(&random[..28]);
@@ -658,10 +654,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerSocket<Io> {
 fn server_hello(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut frame = Vec::with_capacity(107 + data.len());
     frame.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 91, 2, 0, 0, 87, 0x03, 0x03]);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    frame.extend_from_slice(&(now.as_secs() as u32).to_be_bytes());
+    frame.extend_from_slice(&(crate::ntp::unix_seconds() as u32).to_be_bytes());
     let mut random = [0u8; 60];
     rand::fill(&mut random).map_err(io::Error::other)?;
     frame.extend_from_slice(&random[..28]);

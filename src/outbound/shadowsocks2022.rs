@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll, ready},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use base64::{
@@ -417,10 +417,7 @@ fn decode_chacha8<'a>(
 }
 
 fn unix_timestamp() -> io::Result<u64> {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .map_err(io::Error::other)
+    Ok(crate::ntp::unix_seconds())
 }
 
 #[derive(Default)]

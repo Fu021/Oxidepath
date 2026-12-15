@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     io,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use aws_lc_rs::{
@@ -169,11 +169,12 @@ impl Server {
             vec![certificate(&self.public_key, &key)],
             Arc::new(RealitySigningKey(Arc::clone(&self.signing_key))),
         );
-        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
+        let mut config =
+            ServerConfig::builder_with_details(Arc::new(provider), crate::ntp::time_provider())
+                .with_protocol_versions(&[&TLS13])
+                .map_err(io::Error::other)?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
         config.send_tls13_tickets = 0;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let stream = RecordStream::new(Replay {
@@ -212,7 +213,7 @@ impl Server {
             return true;
         }
         let time = UNIX_EPOCH + Duration::from_secs(u64::from(timestamp));
-        let now = SystemTime::now();
+        let now = crate::ntp::now();
         let distance = now
             .duration_since(time)
             .unwrap_or_else(|error| error.duration());

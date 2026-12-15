@@ -632,6 +632,20 @@ impl NumericServer {
     }
 }
 
+/// Sends one datagram to `address` through `entry` and returns the first
+/// reply from that address.
+pub(crate) async fn proxy_datagram_exchange(
+    config: &Arc<crate::config::Config>,
+    resolver: Option<&Arc<Resolver>>,
+    entry: &crate::outbound::Entry,
+    address: SocketAddr,
+    packet: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mut datagram = Box::pin(Datagram::open_with(config, resolver, entry, address)).await?;
+    datagram.send(packet).await?;
+    datagram.receive().await
+}
+
 pub(crate) async fn exchange_frame(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     packet: &[u8],
