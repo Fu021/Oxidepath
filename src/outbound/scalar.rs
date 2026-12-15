@@ -121,3 +121,48 @@ pub(super) fn strings<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>
         })
         .collect()
 }
+
+/// mihomo decodes proxy ports weakly: integers, floats and numeric strings all load. A
+/// missing or empty port is an error for most outbounds, see [`require_port`]; the range is
+/// only checked when dialing.
+pub(super) fn port<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    match Option::<Scalar>::deserialize(input)? {
+        None => Ok(MISSING_PORT),
+        Some(value) => value
+            .integer()
+            .ok_or_else(|| D::Error::custom("invalid port")),
+    }
+}
+
+const MISSING_PORT: i64 = i64::MIN;
+
+/// Weak port decoding for outbounds that validate a zero port themselves (Mieru, Sudoku).
+pub(super) fn port_or_zero<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    port(input).map(optional_port)
+}
+
+pub(super) fn missing_port() -> i64 {
+    MISSING_PORT
+}
+
+pub(super) fn require_port(port: i64) -> std::io::Result<()> {
+    if port == MISSING_PORT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing port",
+        ));
+    }
+    Ok(())
+}
+
+/// Ports declared `omitempty` in the reference (Hysteria and Hysteria2) read as zero when
+/// missing.
+pub(super) fn optional_port(port: i64) -> i64 {
+    if port == MISSING_PORT { 0 } else { port }
+}
+
+/// Narrows a configured port for dialing. Values outside the socket range dial port 0,
+/// which fails like the reference's invalid-port error.
+pub(super) fn dial_port(port: i64) -> u16 {
+    u16::try_from(port).unwrap_or(0)
+}

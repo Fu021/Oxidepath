@@ -32,7 +32,11 @@ use crate::{
 pub(crate) struct Hysteria2Options {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     #[serde(deserialize_with = "range_argument")]
     ports: String,
     #[serde(deserialize_with = "range_argument")]
@@ -104,13 +108,8 @@ enum Tls {
 impl Hysteria2 {
     pub fn new(options: Hysteria2Options, directory: &Path) -> io::Result<Self> {
         let hopping = PortHopping::parse(&options.ports, &options.hop_interval)?;
-        if options.name.is_empty()
-            || options.server.is_empty()
-            || options.port == 0 && hopping.is_none()
-        {
-            return Err(invalid(
-                "Hysteria2 outbounds require a name, server and port or ports",
-            ));
+        if super::scalar::optional_port(options.port) == 0 && hopping.is_none() {
+            return Err(invalid("Hysteria2 outbounds require a port or ports"));
         }
         let realm = realm::Client::new(options.realm_opts, directory, hopping.is_some())?;
         let obfuscation = Obfuscation::new(
@@ -124,10 +123,13 @@ impl Hysteria2 {
         } else {
             options.sni
         };
-        ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        if !server_name.is_empty() {
+            ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        }
         let mut password = HeaderValue::from_str(&options.password)
             .map_err(|_| invalid("invalid Hysteria2 password header"))?;
         password.set_sensitive(true);
+        tls::validate_fingerprint(&options.fingerprint)?;
         let default_alpn = ["h3".to_owned()];
         let tls_options = tls::Options {
             skip_cert_verify: options.skip_cert_verify,
@@ -161,7 +163,7 @@ impl Hysteria2 {
             upstream: Arc::new(Upstream {
                 server: Target {
                     host: options.server,
-                    port: options.port,
+                    port: super::scalar::dial_port(options.port),
                 },
                 password,
                 server_name,

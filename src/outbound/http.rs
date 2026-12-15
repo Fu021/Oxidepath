@@ -23,7 +23,11 @@ const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
 pub(crate) struct HttpOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     username: String,
     password: String,
     tls: bool,
@@ -52,14 +56,13 @@ pub(crate) struct Http {
 
 impl Http {
     pub fn new(options: HttpOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "HTTP outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         for (name, value) in &options.headers {
             HeaderName::from_bytes(name.as_bytes()).map_err(invalid)?;
             HeaderValue::from_str(value).map_err(invalid)?;
+        }
+        if options.tls {
+            tls::validate_fingerprint(&options.fingerprint)?;
         }
         let tls = options
             .tls
@@ -102,7 +105,7 @@ impl Http {
             health: Default::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             dialing: options.dialing,
             dialer_proxy: options.dialer_proxy,

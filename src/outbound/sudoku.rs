@@ -43,6 +43,7 @@ struct HttpMaskOptions {
 pub(crate) struct SudokuOptions {
     name: String,
     server: String,
+    #[serde(deserialize_with = "super::scalar::port_or_zero")]
     port: i64,
     key: String,
     aead_method: String,
@@ -122,9 +123,6 @@ impl Sudoku {
             .ok_or_else(|| invalid(format!("invalid port: {}", options.port)))?;
         if options.key.is_empty() {
             return Err(invalid("key is required"));
-        }
-        if options.name.is_empty() {
-            return Err(invalid("Sudoku outbounds require a name"));
         }
         table::normalize_table_type(&options.table_type)?;
         let padding = (options.padding_min, options.padding_max);

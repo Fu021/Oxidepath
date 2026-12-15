@@ -41,12 +41,6 @@ pub(crate) struct Local {
 
 impl Local {
     pub(super) fn new(options: Options, kind: LocalKind) -> io::Result<Self> {
-        if options.name.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} requires a name", kind.label()),
-            ));
-        }
         Ok(Self {
             name: options.name,
             id: make_id(),

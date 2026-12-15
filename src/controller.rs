@@ -270,6 +270,7 @@ impl Proxies {
                 | Entry::Mieru(_)
                 | Entry::Snell(_)
                 | Entry::Sudoku(_)
+                | Entry::Trojan(_)
                 | Entry::TrustTunnel(_) => view["uot"] = true.into(),
                 Entry::Shadowsocks(proxy) if proxy.uot.is_some() => view["uot"] = true.into(),
                 _ => {}

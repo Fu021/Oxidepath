@@ -35,7 +35,11 @@ const MAX_DATAGRAM: usize = 65507;
 pub(crate) struct ShadowsocksOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     password: String,
     cipher: String,
     #[serde(default)]
@@ -104,7 +108,7 @@ impl Plugin {
                 Ok(Self::Obfs(obfs::Mode::from_shadowsocks(
                     &parsed.mode,
                     parsed.host,
-                    options.port,
+                    super::scalar::dial_port(options.port),
                 )?))
             }
             "restls" => Ok(Self::ResTls(super::restls::plugin(
@@ -221,14 +225,9 @@ pub(crate) type ShadowsocksStream =
 
 impl Shadowsocks {
     pub fn new(options: ShadowsocksOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty()
-            || options.server.is_empty()
-            || options.port == 0
-            || options.password.is_empty()
-        {
-            return Err(invalid(
-                "Shadowsocks outbounds require a name, server, nonzero port and password",
-            ));
+        super::scalar::require_port(options.port)?;
+        if options.password.is_empty() {
+            return Err(invalid("Shadowsocks outbounds require a password"));
         }
         let plugin = Plugin::parse(&options, directory)?;
         let uot_version = match options.udp_over_tcp_version {
@@ -242,7 +241,7 @@ impl Shadowsocks {
         };
         let server = Target {
             host: options.server,
-            port: options.port,
+            port: super::scalar::dial_port(options.port),
         };
         let credentials = match Cipher::parse_exact(&options.cipher, &options.password) {
             Some(cipher) => CipherCredentials::Legacy(cipher),

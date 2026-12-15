@@ -31,7 +31,11 @@ const DEFAULT_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 pub(crate) struct TuicOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     ip: String,
     token: String,
     uuid: String,
@@ -87,23 +91,22 @@ pub(crate) enum TuicAssociation {
 
 impl Tuic {
     pub fn new(options: TuicOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "TUIC outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let server_name = if options.sni.is_empty() {
             options.server.clone()
         } else {
             options.sni
         };
-        ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        if !server_name.is_empty() {
+            ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        }
         let _ = options.ech_opts.parse(&server_name)?;
         let version = match options.udp_over_stream_version {
             0 | 1 => uot::Version::V1,
             2 => uot::Version::V2,
             _ => return Err(invalid("unsupported TUIC UDP over Stream version")),
         };
+        tls::validate_fingerprint(&options.fingerprint)?;
         let mut tls = tls::client_config(
             directory,
             tls::Options {
@@ -233,7 +236,7 @@ impl Tuic {
                 } else {
                     options.ip
                 },
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             server_name,
             dialer_proxy: options.dialer_proxy,

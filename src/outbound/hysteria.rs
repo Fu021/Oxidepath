@@ -34,7 +34,11 @@ use super::{
 pub(crate) struct HysteriaOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     #[serde(deserialize_with = "range_argument")]
     ports: String,
     hop_interval: i64,
@@ -94,9 +98,6 @@ impl Hysteria {
     }
 
     pub(crate) fn new(options: HysteriaOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() {
-            return Err(invalid("Hysteria nodes require a name and server"));
-        }
         if options.up == 0 || options.down == 0 {
             return Err(invalid(
                 "Hysteria nodes require nonzero up and down bandwidth",
@@ -127,7 +128,10 @@ impl Hysteria {
         } else {
             options.sni
         };
-        ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        if !server_name.is_empty() {
+            ServerName::try_from(server_name.as_str()).map_err(invalid)?;
+        }
+        tls::validate_fingerprint(&options.fingerprint)?;
         let default_alpn = ["hysteria".to_owned()];
         let tls_options = tls::Options {
             skip_cert_verify: options.skip_cert_verify,
@@ -156,7 +160,7 @@ impl Hysteria {
             health: HealthHistory::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             dialer_proxy: options.dialer_proxy,
             server_name,

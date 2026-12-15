@@ -38,7 +38,11 @@ use super::{
 pub(crate) struct VlessOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     uuid: String,
     flow: String,
     tls: bool,
@@ -120,11 +124,7 @@ pub(crate) struct VlessAssociation {
 
 impl Vless {
     pub fn new(options: VlessOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "VLESS outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let vision = match options.flow.as_bytes().get(..vision::FLOW.len()) {
             Some(prefix) if prefix == vision::FLOW => true,
             Some(_) => return Err(invalid("invalid VLESS flow")),
@@ -160,7 +160,7 @@ impl Vless {
             )?),
             "grpc" => Transport::Grpc(grpc::Client::new(
                 &options.server,
-                options.port,
+                super::scalar::dial_port(options.port),
                 &options.servername,
                 options.grpc_opts,
             )?),
@@ -244,7 +244,7 @@ impl Vless {
             health: Default::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
@@ -611,7 +611,7 @@ impl VlessOptions {
         xhttp::h3::H3Endpoint::new(
             Target {
                 host: self.server.clone(),
-                port: self.port,
+                port: super::scalar::dial_port(self.port),
             },
             servername,
             self.tls && !self.reality_opts.enabled(),
@@ -634,7 +634,7 @@ impl VlessOptions {
         directory: &Path,
     ) -> io::Result<xhttp::DownloadEndpoint> {
         let server = settings.server.as_deref().unwrap_or(&self.server);
-        let port = settings.port.unwrap_or(self.port);
+        let port = settings.port.unwrap_or(super::scalar::dial_port(self.port));
         let servername = settings.servername.as_deref().unwrap_or(&self.servername);
         let servername = if servername.is_empty() {
             server

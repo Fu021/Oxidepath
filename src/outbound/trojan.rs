@@ -49,7 +49,11 @@ pub(crate) fn password_key(password: &str) -> [u8; 56] {
 pub(crate) struct TrojanOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     password: String,
     sni: String,
     skip_cert_verify: bool,
@@ -117,12 +121,7 @@ pub(crate) struct TrojanAssociation {
 
 impl Trojan {
     pub fn new(options: TrojanOptions, directory: &Path) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "Trojan outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let server_name = if options.sni.is_empty() {
             &options.server
         } else {
@@ -137,7 +136,7 @@ impl Trojan {
             )?)),
             "grpc" => Transport::Grpc(Box::new(grpc::Client::new(
                 &options.server,
-                options.port,
+                super::scalar::dial_port(options.port),
                 &options.sni,
                 options.grpc_opts,
             )?)),
@@ -195,7 +194,7 @@ impl Trojan {
             name: options.name,
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,

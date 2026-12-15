@@ -46,6 +46,7 @@ const CLEAN_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) struct MieruOptions {
     name: String,
     server: String,
+    #[serde(deserialize_with = "super::scalar::port_or_zero")]
     port: i64,
     port_range: String,
     transport: String,

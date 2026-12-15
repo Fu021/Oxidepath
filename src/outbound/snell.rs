@@ -20,7 +20,11 @@ use super::{Dialing, group::invalid, shadowtls, tls};
 pub(crate) struct SnellOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     psk: String,
     version: u8,
     udp: bool,
@@ -102,9 +106,10 @@ impl SnellTransport {
         }
         let obfs_options: obfs::Options = serde_json::from_value(options.obfs_opts.clone())
             .map_err(|error| invalid(format!("invalid Snell obfs options: {error}")))?;
-        Ok(Self::Obfs(
-            obfs_options.mode(options.port, options.version)?,
-        ))
+        Ok(Self::Obfs(obfs_options.mode(
+            super::scalar::dial_port(options.port),
+            options.version,
+        )?))
     }
 
     async fn wrap<Io: ProxyIo + 'static>(
@@ -142,11 +147,7 @@ pub(crate) struct Snell {
 
 impl Snell {
     pub fn new(options: SnellOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "Snell outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let version = match options.version {
             0 | 1 if !options.udp => Version::V1,
             2 if !options.udp => Version::V2,
@@ -171,7 +172,7 @@ impl Snell {
             health: Default::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,

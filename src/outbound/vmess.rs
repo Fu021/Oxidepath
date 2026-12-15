@@ -36,7 +36,11 @@ use super::{
 pub(crate) struct VmessOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     uuid: String,
     #[serde(rename = "alterId")]
     alter_id: Option<i64>,
@@ -119,11 +123,7 @@ pub(crate) struct VmessAssociation {
 
 impl Vmess {
     pub fn new(options: VmessOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "VMess outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let cipher = match options.cipher.to_ascii_lowercase().as_str() {
             "auto"
                 if cfg!(any(
@@ -152,7 +152,7 @@ impl Vmess {
             )?),
             "grpc" => Transport::Grpc(grpc::Client::new(
                 &options.server,
-                options.port,
+                super::scalar::dial_port(options.port),
                 &options.servername,
                 options.grpc_opts,
             )?),
@@ -161,7 +161,13 @@ impl Vmess {
             _ => Transport::Tcp,
         };
         let mekya = (options.network == "mekya")
-            .then(|| mekya::Client::new(&options.server, options.port, options.mekya_opts))
+            .then(|| {
+                mekya::Client::new(
+                    &options.server,
+                    super::scalar::dial_port(options.port),
+                    options.mekya_opts,
+                )
+            })
             .transpose()?
             .map(Arc::new);
         let (host_override, alpn) = match &transport {
@@ -255,7 +261,7 @@ impl Vmess {
             health: Default::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,

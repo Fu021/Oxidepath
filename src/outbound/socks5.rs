@@ -36,7 +36,11 @@ use super::{
 pub(crate) struct Socks5Options {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     #[serde(default)]
     username: String,
     #[serde(default)]
@@ -216,14 +220,13 @@ async fn wait_for_close(control: &mut (impl AsyncRead + Unpin)) {
 
 impl Socks5 {
     pub fn new(options: Socks5Options, directory: &Path) -> io::Result<Self> {
+        super::scalar::require_port(options.port)?;
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "SOCKS5 outbounds require a name, server and nonzero port",
-            ));
-        }
         if options.username.len() > 255 || options.password.len() > 255 {
             return Err(invalid("SOCKS5 credentials exceed 255 bytes"));
+        }
+        if options.tls {
+            tls::validate_fingerprint(&options.fingerprint)?;
         }
         let tls = options
             .tls
@@ -248,7 +251,7 @@ impl Socks5 {
             name: options.name,
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,

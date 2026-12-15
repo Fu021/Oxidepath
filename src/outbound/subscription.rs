@@ -186,7 +186,8 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     let mut parsed = Url::parse(&format!("proxy://{link}")).ok()?;
     if scheme == "ss" && parsed.port().is_none() {
         let encoded = authority.split('/').next()?;
-        let decoded = decode(encoded, false)?;
+        // The reference decodes the legacy whole-link form with unpadded standard Base64 only.
+        let decoded = String::from_utf8(STANDARD_NO_PAD.decode(encoded).ok()?).ok()?;
         parsed = Url::parse(&format!("proxy://{decoded}")).ok()?;
     }
     let decoded_endpoint = if scheme == "vless" && parsed.port().is_none() {

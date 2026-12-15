@@ -201,7 +201,8 @@ pub(super) struct Options<'a> {
 
 pub(crate) struct Client {
     connector: TlsConnector,
-    server_name: ServerName<'static>,
+    /// `None` for an empty server: the reference loads such nodes and fails when dialing.
+    server_name: Option<ServerName<'static>>,
 }
 
 pub(super) struct SecurityOptions<'a> {
@@ -513,7 +514,9 @@ impl Client {
 
     pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {
         Ok(Self {
-            server_name: parse_name(server)?,
+            server_name: (!server.is_empty())
+                .then(|| parse_name(server))
+                .transpose()?,
             connector: TlsConnector::from(Arc::new(config)),
         })
     }
@@ -531,9 +534,11 @@ impl Client {
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
-        self.connector
-            .connect(self.server_name.clone(), stream)
-            .await
+        let name = self
+            .server_name
+            .clone()
+            .ok_or_else(|| invalid("either ServerName or InsecureSkipVerify must be specified"))?;
+        self.connector.connect(name, stream).await
     }
 }
 
@@ -611,6 +616,9 @@ enum Check {
     Trusted,
     ChainOnly(RootCertStore),
     Pinned([u8; 32]),
+    /// An unusable pin. The reference only builds the TLS configuration when dialing, so
+    /// such nodes load and every handshake fails.
+    Invalid,
     Skip,
 }
 
@@ -626,7 +634,7 @@ impl CertificateCheck {
             .then(|| parse_name(verify_name))
             .transpose()?;
         let check = if !fingerprint.is_empty() {
-            Check::Pinned(parse_fingerprint(fingerprint)?)
+            parse_fingerprint(fingerprint).map_or(Check::Invalid, Check::Pinned)
         } else if skip_verify && name.is_none() {
             Check::Skip
         } else {
@@ -646,6 +654,9 @@ impl CertificateCheck {
         let active;
         let (roots, chain, name) = match self.check {
             Check::Skip => return Ok(()),
+            Check::Invalid => {
+                return Err(CertificateError::ApplicationVerificationFailure.into());
+            }
             Check::ChainOnly(ref roots) => (Cow::Borrowed(roots), intermediates, None),
             Check::Trusted => {
                 active = active_roots();
@@ -739,6 +750,15 @@ impl ServerCertVerifier for Verifier {
 
 fn parse_name(name: &str) -> io::Result<ServerName<'static>> {
     ServerName::try_from(name.to_owned()).map_err(invalid)
+}
+
+/// Rejects an unusable certificate pin for outbounds that build their TLS configuration
+/// while loading, as HTTP, SOCKS5, Hysteria, Hysteria2, TUIC and Restls do in mihomo.
+pub(crate) fn validate_fingerprint(value: &str) -> io::Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    parse_fingerprint(value).map(drop)
 }
 
 fn parse_fingerprint(value: &str) -> io::Result<[u8; 32]> {

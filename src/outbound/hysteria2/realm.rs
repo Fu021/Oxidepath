@@ -98,6 +98,7 @@ impl Client {
             return Err(invalid("Realm control server URL is required"));
         }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+        tls::validate_fingerprint(&options.fingerprint)?;
         let tls = tls::client_config(
             directory,
             tls::Options {

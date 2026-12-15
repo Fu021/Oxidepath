@@ -42,6 +42,7 @@ struct Plugin {
 pub(super) fn plugin(raw: Value, profile: &str) -> io::Result<Client> {
     let plugin: Plugin =
         serde_json::from_value(raw).map_err(|e| invalid(format!("invalid ResTLS options: {e}")))?;
+    super::tls::validate_fingerprint(&plugin.fingerprint)?;
     let check = CertificateCheck::new(
         plugin.skip_cert_verify,
         &plugin.name_cert_verify,

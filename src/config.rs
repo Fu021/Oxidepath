@@ -635,6 +635,10 @@ impl Config {
         resolver: Option<&Resolver>,
         lookup: Lookup,
     ) -> io::Result<Vec<SocketAddr>> {
+        if host.is_empty() {
+            // A node without a server loads in mihomo and fails when resolving it.
+            return Err(io::Error::new(io::ErrorKind::NotFound, "couldn't find ip"));
+        }
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
         }

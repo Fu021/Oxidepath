@@ -50,7 +50,11 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(7);
 pub(crate) struct TrustTunnelOptions {
     name: String,
     server: String,
-    port: u16,
+    #[serde(
+        default = "super::scalar::missing_port",
+        deserialize_with = "super::scalar::port"
+    )]
+    port: i64,
     username: String,
     password: String,
     alpn: Option<Vec<String>>,
@@ -140,11 +144,7 @@ impl Drop for Lease {
 
 impl TrustTunnel {
     pub fn new(options: TrustTunnelOptions, directory: &Path) -> io::Result<Self> {
-        if options.name.is_empty() || options.server.is_empty() || options.port == 0 {
-            return Err(invalid(
-                "TrustTunnel outbounds require a name, server and nonzero port",
-            ));
-        }
+        super::scalar::require_port(options.port)?;
         let protocol = if options.quic { "h3" } else { "h2" };
         let alpn = options
             .alpn
@@ -206,7 +206,7 @@ impl TrustTunnel {
             health: HealthHistory::default(),
             server: Target {
                 host: options.server,
-                port: options.port,
+                port: super::scalar::dial_port(options.port),
             },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
