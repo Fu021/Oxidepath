@@ -1886,7 +1886,7 @@ DNS 查询命中过期缓存时先返回 TTL 为一秒的旧记录，再在后�
 
 DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853`，两者均支持连接复用与断线重连。DoT 可附加 `#disable-reuse=true` 关闭复用。DoQ 使用 TLS 1.3、`doq` ALPN 和 RFC 9250 报文格式。
 
-DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游，并默认跟随最多 10 次 HTTP 301/302/303/307/308 重定向（HTTP/3 目前跟随同源重定向）。设置 `dns.prefer-h3: true` 时，所有 HTTPS DoH 上游会并行探测 QUIC 与 TLS，优先使用更快的 HTTP/3 并在不可用时自动回退到 HTTP/2 或 HTTP/1.1；附加 `#h3=true` 则强制仅使用 HTTP/3（不回退）并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。多个 URL 片段选项用 `&` 拼接。
+DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游，并默认跟随最多 10 次 HTTP 301/302/303/307/308 重定向（HTTP/3 目前跟随同源重定向）。设置 `dns.prefer-h3: true` 时，所有 HTTPS DoH 上游会并行探测 QUIC 与 TLS，优先使用更快的 HTTP/3 并在不可用时自动回退到 HTTP/2 或 HTTP/1.1；附加 `#h3=true` 则强制仅使用 HTTP/3（不回退）并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。所有 DNS 上游（含隧道内远端 DNS）还支持 `#ecs=<IP或CIDR>`（注入 EDNS0 Client Subnet，单 IP 自动补 `/32` 或 `/128`，非法值忽略）、`#ecs-override=true`（覆写客户端已携带的 ECS，否则保留原 ECS），以及 `#disable-ipv4=true`、`#disable-ipv6=true` 和 `#disable-qtype-<编号>=true`（匹配查询类型时直接返回空权威 NOERROR 应答，并在响应中剔除被屏蔽的记录类型）。多个 URL 片段选项用 `&` 拼接。
 
 `nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
 

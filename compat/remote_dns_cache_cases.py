@@ -1,6 +1,7 @@
 """Caching and address families of DNS answers resolved through tunnel nameservers."""
 
 import json
+import socket
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from trusttunnel_wire_cases import collect, recorder
 from udp_cases import udp_socket
 from wireguard_cases import DNS_PORT, IPV4, IPV6, PRIVATE, PUBLIC, b64, wait_for_wireguard, wireguard_echo
+from wireguard_resilience_cases import ControlledSocks, socks_udp_bridge
 
 
 def domain(label):
@@ -185,6 +187,84 @@ def exercise_wireguard_dns_cache(binary, fixture, running_service, socks_address
                     except TimeoutError:
                         outcomes.append(False)
                     results[f"{prefix}families-{label}"] = [*outcomes, count(name)]
+
+        # Tunnel DNS cache across outer SOCKS5 outage and reconnect.
+        log = Path(temp) / "reconnect-dns.log"
+        with wireguard_echo(fixture, dns_log=log) as (endpoint, echo):
+            relay_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            relay_sock.bind((LOOPBACK, 0))
+            socks = ControlledSocks(relay_sock)
+            try:
+                with socks_udp_bridge([relay_sock], [endpoint], socks_address) as (_, state):
+                    proxy, = available_ports(1, udp=True)
+                    rconfig = {
+                        "mixed-port": proxy,
+                        "proxies": [
+                            {"name": "Socks", "type": "socks5", "server": LOOPBACK, "port": socks.port, "udp": True},
+                            node | {
+                                "port": endpoint,
+                                "dialer-proxy": "Socks",
+                                "persistent-keepalive": 2,
+                                "ip-version": "ipv4",
+                            },
+                        ],
+                        "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Relay"],
+                    }
+                    with running_service(binary, json.dumps(rconfig), proxy):
+                        wait_for_stream(proxy, ready)
+                        wait_for_wireguard(proxy, echo)
+                        results[f"{prefix}reconnect-warm-ttl60"] = [
+                            stream_probe(proxy, "wireguard-dns4.invalid", echo, b"w1"),
+                            count("wireguard-dns4.invalid"),
+                        ]
+                        results[f"{prefix}reconnect-warm-ttl3"] = [
+                            stream_probe(proxy, "wireguard-ttl3.invalid", echo, b"w2"),
+                            count("wireguard-ttl3.invalid"),
+                        ]
+                        state["active"].clear()
+                        socks.reject_until = time.monotonic() + 4.5
+                        socks.close_all_controls()
+                        time.sleep(3.5)
+                        outage_probe_at = time.monotonic()
+                        try:
+                            outage_ok = stream_probe(proxy, "wireguard-ttl3.invalid", echo, b"o1", timeout=0.8)
+                        except (ConnectionError, TimeoutError):
+                            outage_ok = False
+                        results[f"{prefix}reconnect-outage-ttl3"] = [outage_ok, count("wireguard-ttl3.invalid", 0.2)]
+                        time.sleep(1.3)
+                        state["active"].add(relay_sock)
+                        reconnected = False
+                        for _ in range(30):
+                            try:
+                                if stream_probe(proxy, IPV4, echo, b"ping", timeout=1):
+                                    reconnected = True
+                                    break
+                            except (ConnectionError, TimeoutError):
+                                time.sleep(0.3)
+                        results[f"{prefix}reconnect-recovered"] = reconnected
+                        # Wait past the 5s background DNS timeout triggered during the outage.
+                        remaining = 5.4 - (time.monotonic() - outage_probe_at)
+                        if remaining > 0:
+                            time.sleep(remaining)
+                        results[f"{prefix}reconnect-after-ttl60"] = [
+                            stream_probe(proxy, "wireguard-dns4.invalid", echo, b"a1"),
+                            count("wireguard-dns4.invalid"),
+                        ]
+                        results[f"{prefix}reconnect-after-ttl0"] = [
+                            stream_probe(proxy, "wireguard-ttl0.invalid", echo, b"a2"),
+                            count("wireguard-ttl0.invalid"),
+                        ]
+                        results[f"{prefix}reconnect-after-ttl3-refresh"] = [
+                            stream_probe(proxy, "wireguard-ttl3.invalid", echo, b"a3"),
+                            count("wireguard-ttl3.invalid", 0.6),
+                        ]
+                        results[f"{prefix}reconnect-after-ttl3-cached"] = [
+                            stream_probe(proxy, "wireguard-ttl3.invalid", echo, b"a4"),
+                            count("wireguard-ttl3.invalid", 0.4),
+                        ]
+            finally:
+                socks.close()
+                relay_sock.close()
     return results
 
 

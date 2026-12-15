@@ -31,6 +31,7 @@ mod policy;
 mod quic;
 mod route;
 mod tls;
+mod wrapper;
 
 use fallback::Fallback;
 pub(super) use fallback::RawFallbackFilter;
@@ -40,6 +41,7 @@ pub(super) use policy::RawPolicy;
 pub(crate) use quic::QuicServer;
 use route::{Dialer, Selector, Udp, datagram::Datagram};
 pub(crate) use tls::TlsServer;
+pub(crate) use wrapper::UpstreamWrapper;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -67,6 +69,7 @@ enum Endpoint {
 struct Server {
     endpoint: Endpoint,
     selector: Selector,
+    wrapper: UpstreamWrapper,
 }
 
 impl Endpoint {
@@ -143,21 +146,33 @@ impl Server {
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
+        if self.wrapper.blocks_request(request) {
+            return Ok(UpstreamWrapper::empty_answer(request));
+        }
+        let modified_request = self.wrapper.apply_ecs(request);
+        let modified_packet = match &modified_request {
+            Some(msg) => Some(msg.to_vec().map_err(io::Error::other)?),
+            None => None,
+        };
+        let req = modified_request.as_ref().unwrap_or(request);
+        let pkt = modified_packet.as_deref().unwrap_or(packet);
         let dialer = Dialer {
             selector: &self.selector,
             bootstrap: &bootstrap,
             resolver: &resolver,
         };
-        match &self.endpoint {
-            Endpoint::Numeric(server) => server.exchange(&dialer, packet, request).await,
-            Endpoint::Tls(server) => server.exchange(&dialer, packet, request).await,
-            Endpoint::Http(server) => server.exchange(&dialer, request).await,
-            Endpoint::Quic(server) => server.exchange(&dialer, request).await,
-            Endpoint::Rcode(code) => Ok(rcode_response(request, *code)),
-            Endpoint::System => system_exchange(request, bootstrap.listen)
+        let mut response = match &self.endpoint {
+            Endpoint::Numeric(server) => server.exchange(&dialer, pkt, req).await?,
+            Endpoint::Tls(server) => server.exchange(&dialer, pkt, req).await?,
+            Endpoint::Http(server) => server.exchange(&dialer, req).await?,
+            Endpoint::Quic(server) => server.exchange(&dialer, req).await?,
+            Endpoint::Rcode(code) => rcode_response(req, *code),
+            Endpoint::System => system_exchange(req, bootstrap.listen)
                 .await
-                .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into()),
-        }
+                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
+        };
+        self.wrapper.filter_response(&mut response);
+        Ok(response)
     }
 }
 
@@ -396,6 +411,9 @@ impl Upstreams {
     ) -> Option<Message> {
         for server in servers {
             if let Endpoint::Rcode(code) = server.endpoint {
+                if server.wrapper.blocks_request(request) {
+                    return Some(UpstreamWrapper::empty_answer(request));
+                }
                 return Some(rcode_response(request, code));
             }
         }
@@ -451,9 +469,14 @@ fn parse_servers(
     for value in values {
         let fragment = value.split_once('#').map_or("", |(_, fragment)| fragment);
         let selector = Selector::parse(fragment, respect_rules)?;
+        let wrapper = UpstreamWrapper::parse(fragment)?;
         let endpoint = Endpoint::parse(value, prefer_h3)?;
         endpoint.check_listen(listen, field)?;
-        let server = Arc::new(Server { endpoint, selector });
+        let server = Arc::new(Server {
+            endpoint,
+            selector,
+            wrapper,
+        });
         if !servers.contains(&server) {
             servers.push(server);
         }

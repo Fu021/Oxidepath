@@ -44,8 +44,8 @@ use crate::{
 use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
 pub(crate) use upstream::{
-    HttpServer as DohServer, QuicServer as DoqServer, TlsServer as DotServer, exchange_frame,
-    first_response, parse_response, proxy_datagram_exchange,
+    HttpServer as DohServer, QuicServer as DoqServer, TlsServer as DotServer, UpstreamWrapper,
+    exchange_frame, first_response, parse_response, proxy_datagram_exchange,
 };
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 

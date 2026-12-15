@@ -13,8 +13,8 @@ use url::Url;
 use crate::{
     config::Config,
     dns::{
-        DohServer, DoqServer, DotServer, QueryCache, Resolver, exchange_frame, first_response,
-        lookup_addresses_for, parse_response,
+        DohServer, DoqServer, DotServer, QueryCache, Resolver, UpstreamWrapper, exchange_frame,
+        first_response, lookup_addresses_for, parse_response,
     },
     egress::AddressFamily,
     tunnel::{BoxedProxyStream, Target, quic},
@@ -90,6 +90,7 @@ pub(super) struct RemoteDns {
 struct NameServer {
     target: Target,
     transport: Transport,
+    wrapper: UpstreamWrapper,
 }
 
 #[derive(Clone)]
@@ -143,6 +144,7 @@ impl RemoteDns {
                 servers.extend(usable.map(|address| Endpoint {
                     address,
                     transport: server.transport.clone(),
+                    wrapper: server.wrapper.clone(),
                 }));
             }
         }
@@ -172,9 +174,8 @@ impl RemoteDns {
 
 impl NameServer {
     fn parse(server: &str) -> io::Result<Option<Self>> {
-        let address = server
-            .split_once('#')
-            .map_or(server, |(address, _)| address);
+        let (address, fragment) = server.split_once('#').unwrap_or((server, ""));
+        let wrapper = UpstreamWrapper::parse(fragment)?;
         let (scheme, input) = address.split_once("://").unwrap_or(("udp", address));
         let transport = match scheme {
             "udp" => Transport::Udp,
@@ -184,6 +185,7 @@ impl NameServer {
                 return Ok(Some(Self {
                     target: upstream.target(),
                     transport: Transport::Tls(Arc::new(upstream)),
+                    wrapper,
                 }));
             }
             "http" | "https" => {
@@ -191,6 +193,7 @@ impl NameServer {
                 return Ok(Some(Self {
                     target: upstream.target()?,
                     transport: Transport::Http(Arc::new(upstream)),
+                    wrapper,
                 }));
             }
             "quic" => {
@@ -198,6 +201,7 @@ impl NameServer {
                 return Ok(Some(Self {
                     target: upstream.target(),
                     transport: Transport::Quic(Arc::new(upstream)),
+                    wrapper,
                 }));
             }
             "dhcp" | "rcode" | "system" => {
@@ -231,6 +235,7 @@ impl NameServer {
         Ok(Some(Self {
             target: endpoint,
             transport,
+            wrapper,
         }))
     }
 }
@@ -239,11 +244,33 @@ impl NameServer {
 struct Endpoint {
     address: SocketAddr,
     transport: Transport,
+    wrapper: UpstreamWrapper,
 }
 
 impl Endpoint {
     async fn exchange(
         self,
+        session: &impl Tunnel,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        if self.wrapper.blocks_request(request) {
+            return Ok(UpstreamWrapper::empty_answer(request));
+        }
+        let modified_request = self.wrapper.apply_ecs(request);
+        let modified_packet = match &modified_request {
+            Some(msg) => Some(msg.to_vec().map_err(io::Error::other)?),
+            None => None,
+        };
+        let request = modified_request.as_ref().unwrap_or(request);
+        let packet = modified_packet.as_deref().unwrap_or(packet);
+        let mut response = self.exchange_raw(session, packet, request).await?;
+        self.wrapper.filter_response(&mut response);
+        Ok(response)
+    }
+
+    async fn exchange_raw(
+        &self,
         session: &impl Tunnel,
         packet: &[u8],
         request: &Message,
@@ -263,7 +290,7 @@ impl Endpoint {
                 .dns_stream(address)
                 .ok_or(io::ErrorKind::AddrNotAvailable)?
                 .await?;
-            return match self.transport {
+            return match &self.transport {
                 Transport::Tcp => exchange_frame(stream, packet, request).await,
                 Transport::Tls(server) => server.exchange_on(stream, packet, request).await,
                 Transport::Http(server) => server.exchange_on(stream, request).await,
@@ -305,7 +332,7 @@ impl Endpoint {
             }
         }
         let stream = stack.net.tcp_connect(address).await?;
-        match self.transport {
+        match &self.transport {
             Transport::Udp | Transport::Tcp => exchange_frame(stream, packet, request).await,
             Transport::Tls(server) => server.exchange_on(stream, packet, request).await,
             Transport::Http(server) => server.exchange_on(stream, request).await,
