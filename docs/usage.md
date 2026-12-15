@@ -474,7 +474,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。AEAD-2022 AES-GCM 可配置 `users` 映射识别用户（客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
+Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。传统 AEAD 和 AEAD-2022 AES-GCM 均可配置 `users` 映射识别用户（传统 AEAD 启用 `users` 时需省略或置空顶层 `password`，AEAD-2022 客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
 ## 使用 Shadowsocks 的 gost-plugin
 
@@ -1680,7 +1680,7 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess 和 TUIC v4/v5 链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。其他协议仍可使用 YAML 配置已支持的出站。
+文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。`mierus://` 链接按成对的 `port` 与 `protocol` 查询参数展开为多个节点（支持端口范围），默认名称按 `#片段`、`profile`、服务器地址的优先级拼成 `<基名>:<端口>/<协议>`，支持 `multiplexing`、`handshake-mode` 与 `traffic-pattern`。其他协议仍可使用 YAML 配置已支持的出站。
 
 Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 

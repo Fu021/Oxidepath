@@ -410,6 +410,9 @@ impl NamedListener {
                 kcp.map(|cfg| cfg.options),
             )
             .map_err(|error| error.to_string())?;
+            if !server.enabled() {
+                ports.clear();
+            }
             (None, Some(Server::Shadowsocks(server)), None)
         } else if protocol == Protocol::Hysteria2Realm {
             let token = match raw.token {

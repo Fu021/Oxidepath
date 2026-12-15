@@ -144,6 +144,7 @@ from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
 from ssh_cases import exercise_ssh, exercise_ssh_dialer
 from mieru_cases import exercise_mieru, exercise_mieru_dialer, exercise_mieru_idle
+from mieru_sub_cases import exercise_mierus_links
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
 from kcptun_cases import exercise_kcptun
@@ -199,6 +200,7 @@ from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
 from shadowsocks_early_cases import exercise_shadowsocks_early
 from shadowsocks_inbound_cases import exercise_shadowsocks_inbound
+from ss_legacy_multi_cases import exercise_ss_legacy_multi_user
 from vmess_inbound_cases import exercise_vmess_inbound
 from shadowsocks_plugin_cases import exercise_shadowsocks_plugins
 from shadowsocks_v2ray_plugin_cases import exercise_shadowsocks_v2ray_plugin
@@ -1329,6 +1331,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_shadowsocks_plugins(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_v2ray_plugin(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_shadowsocks_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(exercise_ss_legacy_multi_user(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_vmess_mux_inbound(binary, running_service, wireguard_fixture))
     results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
@@ -1388,6 +1391,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_trojan_provider_links(binary, reference, running_service, socks_address))
     results.update(exercise_hysteria2_provider_links(binary, reference, running_service, socks_address))
     results.update(exercise_vless_provider_links(binary, reference, running_service, socks_address))
+    results.update(exercise_mierus_links(binary, reference, running_service, socks_address))
     results.update(exercise_vmess_provider_links(binary, reference, running_service, socks_address))
     results.update(exercise_xhttp_provider_download(binary, reference, running_service, socks_address))
     results.update(exercise_tuic_provider_links(binary, reference, running_service, socks_address))

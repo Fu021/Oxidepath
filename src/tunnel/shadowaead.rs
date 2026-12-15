@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MAX_KEY: usize = 32;
 const MAX_CHUNK: usize = 0x3fff;
-const LENGTH_RECORD: usize = 2 + MAX_TAG_LEN;
+pub(crate) const LENGTH_RECORD: usize = 2 + MAX_TAG_LEN;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -63,7 +63,7 @@ impl KeyType for KeyLength {
 }
 
 #[derive(Default)]
-struct Sequence(u128);
+pub(crate) struct Sequence(u128);
 
 impl NonceSequence for Sequence {
     fn advance(&mut self) -> Result<Nonce, Unspecified> {
@@ -148,6 +148,51 @@ impl Cipher {
                 key: None,
                 phase: Phase::Salt,
                 frame: vec![0; self.key_len()],
+                offset: 0,
+            },
+            destination: None,
+            flushing_destination: false,
+            writer: StreamWriter {
+                key: None,
+                frame: Vec::new(),
+                offset: 0,
+            },
+        }
+    }
+
+    pub fn try_open_header(
+        &self,
+        salt: &[u8],
+        length_record: &[u8],
+    ) -> Option<(OpeningKey<Sequence>, usize)> {
+        if length_record.len() != LENGTH_RECORD {
+            return None;
+        }
+        let unbound = self.session_key(salt).ok()?;
+        let mut key = OpeningKey::new(unbound, Sequence::default());
+        let mut copy = [0u8; LENGTH_RECORD];
+        copy.copy_from_slice(length_record);
+        let data = key.open_in_place(Aad::empty(), &mut copy).ok()?;
+        let length = usize::from(u16::from_be_bytes(data.try_into().ok()?));
+        if length > MAX_CHUNK {
+            return None;
+        }
+        Some((key, length))
+    }
+
+    pub fn stream_after_header<S>(
+        &self,
+        socket: S,
+        key: OpeningKey<Sequence>,
+        payload_len: usize,
+    ) -> Stream<S> {
+        Stream {
+            socket,
+            cipher: self.clone(),
+            reader: StreamReader {
+                key: Some(key),
+                phase: Phase::Payload,
+                frame: vec![0; payload_len + MAX_TAG_LEN],
                 offset: 0,
             },
             destination: None,

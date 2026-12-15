@@ -38,7 +38,7 @@ use crate::{
     runtime::{Runtime, Snapshot},
     tunnel::{
         Target, kcptun,
-        shadowaead::{Cipher as LegacyCipher, zero_nonce},
+        shadowaead::{Cipher as LegacyCipher, LENGTH_RECORD, crypto_error, zero_nonce},
         snell::obfs,
         statistics::Manager,
     },
@@ -71,6 +71,10 @@ pub(super) struct SimpleObfsOptions {
 #[derive(Clone)]
 enum CipherMode {
     Legacy(LegacyCipher),
+    LegacyMulti {
+        key_len: usize,
+        users: Arc<Vec<(String, LegacyCipher)>>,
+    },
     Aead2022 {
         method: CipherKind,
         key: Arc<[u8]>,
@@ -86,6 +90,7 @@ pub(super) struct Server {
     pub(super) kcptun: Option<Arc<kcptun::Config>>,
     mode: CipherMode,
     simple_obfs: Option<obfs::ServerMode>,
+    started: bool,
 }
 
 impl Server {
@@ -112,13 +117,31 @@ impl Server {
             },
             _ => None,
         };
+        let mut started = true;
         let mode = if let Some(legacy) = LegacyCipher::parse_exact(cipher, password) {
             if !users.is_empty() {
-                return Err(invalid(
-                    "Shadowsocks legacy AEAD multi-user inbound is not yet supported",
-                ));
+                if !password.is_empty() {
+                    // mihomo accepts this configuration in -t and reports a listen error at startup.
+                    started = false;
+                }
+                let key_len = legacy.key_len();
+                let multi = users
+                    .into_iter()
+                    .map(|(name, user_password)| {
+                        (
+                            name,
+                            LegacyCipher::parse_exact(cipher, &user_password)
+                                .expect("valid legacy AEAD cipher"),
+                        )
+                    })
+                    .collect();
+                CipherMode::LegacyMulti {
+                    key_len,
+                    users: Arc::new(multi),
+                }
+            } else {
+                CipherMode::Legacy(legacy)
             }
-            CipherMode::Legacy(legacy)
         } else {
             let method = parse_2022_method(cipher)?;
             let normalized = normalize_2022_key(password, method)?;
@@ -164,7 +187,12 @@ impl Server {
             mode,
             simple_obfs: obfs_mode,
             kcptun: kcptun.map(kcptun::Config::new).transpose()?,
+            started,
         })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.started
     }
 
     pub async fn serve(
@@ -188,6 +216,40 @@ impl Server {
                 })
                 .await??;
                 dispatch_stream(client, target, peer, snapshot, manager, outer_user).await
+            }
+            CipherMode::LegacyMulti { key_len, users } => {
+                let mut transport = transport;
+                let (matched_name, matched_cipher, opening_key, payload_len) =
+                    timeout(HANDSHAKE_TIMEOUT, async {
+                        let mut salt = vec![0u8; *key_len];
+                        transport.read_exact(&mut salt).await?;
+                        let mut length_record = [0u8; LENGTH_RECORD];
+                        transport.read_exact(&mut length_record).await?;
+                        for (name, cipher) in users.iter() {
+                            if let Some((key, len)) = cipher.try_open_header(&salt, &length_record)
+                            {
+                                return Ok::<_, io::Error>((
+                                    name.clone(),
+                                    cipher.clone(),
+                                    key,
+                                    len,
+                                ));
+                            }
+                        }
+                        Err(crypto_error())
+                    })
+                    .await??;
+                let mut client = BufReader::new(matched_cipher.stream_after_header(
+                    transport,
+                    opening_key,
+                    payload_len,
+                ));
+                let target = timeout(HANDSHAKE_TIMEOUT, async {
+                    let address_type = client.read_u8().await?;
+                    read_socks_target(&mut client, address_type).await
+                })
+                .await??;
+                dispatch_stream(client, target, peer, snapshot, manager, matched_name).await
             }
             CipherMode::Aead2022 {
                 method,
@@ -480,7 +542,19 @@ pub(crate) async fn listen_udp(
                 socket,
                 local,
                 binding,
-                cipher.clone(),
+                vec![(String::new(), cipher.clone())],
+                runtime,
+                manager,
+                stop,
+            )
+            .await
+        }
+        CipherMode::LegacyMulti { users, .. } => {
+            listen_udp_legacy(
+                socket,
+                local,
+                binding,
+                users.as_ref().clone(),
                 runtime,
                 manager,
                 stop,
@@ -511,21 +585,25 @@ async fn listen_udp_legacy(
     socket: UdpSocket,
     local: SocketAddr,
     binding: Binding,
-    cipher: LegacyCipher,
+    users: Vec<(String, LegacyCipher)>,
     runtime: Arc<Runtime>,
     manager: Arc<Manager>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    let Some((_, first_cipher)) = users.first() else {
+        return Ok(());
+    };
     let socket = Arc::new(socket);
-    let mut sessions: HashMap<SocketAddr, mpsc::Sender<Packet>> = HashMap::new();
-    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SocketAddr>();
+    let mut sessions: HashMap<(SocketAddr, usize), mpsc::Sender<Packet>> = HashMap::new();
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(SocketAddr, usize)>();
     let mut buffer = vec![0u8; usize::from(u16::MAX) + 1];
-    let salt_len = cipher.key_len();
+    let mut scratch = Vec::new();
+    let salt_len = first_cipher.key_len();
 
     loop {
-        while let Ok(addr) = closed_rx.try_recv() {
-            if sessions.get(&addr).is_some_and(|tx| tx.is_closed()) {
-                sessions.remove(&addr);
+        while let Ok(key) = closed_rx.try_recv() {
+            if sessions.get(&key).is_some_and(|tx| tx.is_closed()) {
+                sessions.remove(&key);
             }
         }
         let received = tokio::select! {
@@ -538,27 +616,55 @@ async fn listen_udp_legacy(
         if count < salt_len + MAX_TAG_LEN {
             continue;
         }
-        let (salt, ciphertext) = buffer[..count].split_at_mut(salt_len);
-        let Ok(unbound) = cipher.session_key(salt) else {
+        let matched = if users.len() == 1 {
+            let (salt, ciphertext) = buffer[..count].split_at_mut(salt_len);
+            users[0]
+                .1
+                .session_key(salt)
+                .ok()
+                .and_then(|unbound| {
+                    LessSafeKey::new(unbound)
+                        .open_in_place(zero_nonce(), Aad::empty(), ciphertext)
+                        .ok()
+                })
+                .and_then(|plain| {
+                    decode_socks_datagram(plain).map(|(t, p)| (0usize, t, p.to_vec()))
+                })
+        } else {
+            let salt = &buffer[..salt_len];
+            let ciphertext = &buffer[salt_len..count];
+            let mut found = None;
+            for (index, (_, cipher)) in users.iter().enumerate() {
+                let Ok(unbound) = cipher.session_key(salt) else {
+                    continue;
+                };
+                scratch.clear();
+                scratch.extend_from_slice(ciphertext);
+                let Ok(plaintext) = LessSafeKey::new(unbound).open_in_place(
+                    zero_nonce(),
+                    Aad::empty(),
+                    &mut scratch,
+                ) else {
+                    continue;
+                };
+                if let Some((target, payload)) = decode_socks_datagram(plaintext) {
+                    found = Some((index, target, payload.to_vec()));
+                }
+                break;
+            }
+            found
+        };
+        let Some((user_index, target, payload)) = matched else {
             continue;
         };
-        let key = LessSafeKey::new(unbound);
-        let Ok(plaintext) = key.open_in_place(zero_nonce(), Aad::empty(), ciphertext) else {
-            continue;
-        };
-        let Some((target, payload)) = decode_socks_datagram(plaintext) else {
-            continue;
-        };
-        let mut packet = Packet {
-            target,
-            payload: payload.to_vec(),
-        };
-        if let Some(sender) = sessions.get(&client) {
+        let mut packet = Packet { target, payload };
+        let session_key = (client, user_index);
+        if let Some(sender) = sessions.get(&session_key) {
             match sender.try_send(packet) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
                 Err(mpsc::error::TrySendError::Closed(returned)) => {
                     packet = returned;
-                    sessions.remove(&client);
+                    sessions.remove(&session_key);
                 }
             }
         }
@@ -577,6 +683,8 @@ async fn listen_udp_legacy(
         };
         let (sender, receiver) = mpsc::channel(SESSION_QUEUE);
         let _ = sender.try_send(packet);
+        let (user_name, cipher) = &users[user_index];
+        let user_name = user_name.clone();
         let reply = LegacyUdpReply {
             socket: Arc::clone(&socket),
             client,
@@ -591,12 +699,12 @@ async fn listen_udp_legacy(
                 &snapshot,
                 &peer,
                 &manager,
-                ("ShadowSocks", ""),
+                ("ShadowSocks", &user_name),
             )
             .await;
-            let _ = closed_tx.send(client);
+            let _ = closed_tx.send(session_key);
         });
-        sessions.insert(client, sender);
+        sessions.insert(session_key, sender);
     }
     Ok(())
 }

@@ -55,28 +55,28 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
             continue;
         };
         let scheme = scheme.to_ascii_lowercase();
-        if scheme == "mierus" {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported subscription link scheme {scheme:?}"),
-            ));
-        }
-        let Some(mut node) = parse_link(&scheme, body) else {
-            continue;
-        };
-        let Some(name) = node.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let name = name.to_owned();
-        let count = names.entry(name.clone()).or_default();
-        let unique = if *count == 0 {
-            name
+        let parsed_nodes = if scheme == "mierus" {
+            parse_mierus(body)
+        } else if let Some(node) = parse_link(&scheme, body) {
+            vec![node]
         } else {
-            format!("{name}-{count:02}")
+            continue;
         };
-        *count += 1;
-        node.insert("name".into(), unique.into());
-        nodes.push(Value::Object(node));
+        for mut node in parsed_nodes {
+            let Some(name) = node.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = name.to_owned();
+            let count = names.entry(name.clone()).or_default();
+            let unique = if *count == 0 {
+                name
+            } else {
+                format!("{name}-{count:02}")
+            };
+            *count += 1;
+            node.insert("name".into(), unique.into());
+            nodes.push(Value::Object(node));
+        }
     }
     if nodes.is_empty() {
         return Err(io::Error::new(
@@ -85,6 +85,84 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
         ));
     }
     Ok(nodes)
+}
+
+fn parse_mierus(body: &str) -> Vec<Map<String, Value>> {
+    let Ok(parsed) = Url::parse(&format!("http://{body}")) else {
+        return Vec::new();
+    };
+    let server = match parsed.host() {
+        Some(url::Host::Ipv6(address)) => address.to_string(),
+        Some(host) => host.to_string(),
+        None => return Vec::new(),
+    };
+    if server.is_empty() {
+        return Vec::new();
+    }
+    let username = unescape(parsed.username());
+    let password = parsed.password().map(unescape).unwrap_or_default();
+    let fragment = parsed.fragment().map(unescape).unwrap_or_default();
+
+    let mut profile = String::new();
+    let mut multiplexing = String::new();
+    let mut handshake_mode = String::new();
+    let mut traffic_pattern = String::new();
+    let mut ports = Vec::new();
+    let mut protocols = Vec::new();
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "profile" if profile.is_empty() => profile = value.into_owned(),
+            "multiplexing" if multiplexing.is_empty() => multiplexing = value.into_owned(),
+            "handshake-mode" if handshake_mode.is_empty() => handshake_mode = value.into_owned(),
+            "traffic-pattern" if traffic_pattern.is_empty() => traffic_pattern = value.into_owned(),
+            "port" => ports.push(value.into_owned()),
+            "protocol" => protocols.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    if ports.is_empty() || ports.len() != protocols.len() {
+        return Vec::new();
+    }
+    let base_name = if !fragment.is_empty() {
+        fragment
+    } else if !profile.is_empty() {
+        profile
+    } else {
+        server.clone()
+    };
+
+    let mut nodes = Vec::with_capacity(ports.len());
+    for (port, protocol) in ports.into_iter().zip(protocols) {
+        let mut node = Map::new();
+        node.insert(
+            "name".into(),
+            format!("{base_name}:{port}/{protocol}").into(),
+        );
+        node.insert("type".into(), "mieru".into());
+        node.insert("server".into(), server.clone().into());
+        node.insert("transport".into(), protocol.into());
+        node.insert("udp".into(), true.into());
+        node.insert("username".into(), username.clone().into());
+        node.insert("password".into(), password.clone().into());
+        if port.contains('-') {
+            node.insert("port-range".into(), port.into());
+        } else if let Ok(port_num) = port.parse::<i64>() {
+            node.insert("port".into(), port_num.into());
+        } else {
+            continue;
+        }
+        if !multiplexing.is_empty() {
+            node.insert("multiplexing".into(), multiplexing.clone().into());
+        }
+        if !handshake_mode.is_empty() {
+            node.insert("handshake-mode".into(), handshake_mode.clone().into());
+        }
+        if !traffic_pattern.is_empty() {
+            node.insert("traffic-pattern".into(), traffic_pattern.clone().into());
+        }
+        nodes.push(node);
+    }
+    nodes
 }
 
 fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
