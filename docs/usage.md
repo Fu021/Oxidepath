@@ -178,7 +178,7 @@ ntp:
 
 启动后立即同步一次，之后按间隔重复。每次查询的回复等待 5 秒，失败后最多再试两次；三次均失败时保留原偏差，等下一个间隔再试。`enable` 为 `false` 或 `interval` 不大于 0 时不查询。每次重载配置都会重新开始同步；关闭或移除 `ntp` 后偏差立即清零。服务器名称通过 `hosts` 和 DNS 解析。
 
-偏差作用于 VMess 与 Shadowsocks 2022 出站的时间戳、SSR 和 simple-obfs 的时间字段、REALITY 会话标识，以及 TLS、REALITY、JLS、ShadowQUIC 和 ResTLS 的证书有效期检查。Shadowsocks 2022 入站和 VMess `alterId` 认证按校正后的时间校验客户端；与 mihomo 相同，VMess AEAD 入站仍按系统时间校验。
+偏差作用于 VMess 与 Shadowsocks 2022 出站的时间戳、SSR 和 simple-obfs 的时间字段、REALITY 会话标识，以及 TLS、REALITY、JLS、ShadowQUIC 和 ResTLS 的证书有效期检查。Shadowsocks 2022 入站和 VMess `alterId` 认证按校正后的时间校验客户端；与 mihomo 相同，VMess AEAD 入站仍按系统时间校验。VMess AEAD 允许客户端时间相差 120 秒，Shadowsocks 2022 允许 30 秒。`alterId` 认证在入站启动后的前 10 秒接受前后 120 秒；之后每 10 秒更新一次窗口，过去方向只保留到上次更新，约 10 至 20 秒。
 
 `dialer-proxy` 指定节点或代理组时，查询经该出站的 UDP 发送；名称不存在或指向 `REJECT` 时不发出查询，偏差保持为 0。`write-to-system: true` 不会修改系统时间，只在日志中提示。
 

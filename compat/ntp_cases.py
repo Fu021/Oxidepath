@@ -255,3 +255,75 @@ def exercise_ntp(binary, reference, running_service, check_config):
                         synced(server)
                         results[f"ntp-tls-{label}"] = dns_query(port, "forward.test.", "A", "tcp")["flags"]
     return results
+
+
+def exercise_clock_skew(binary, reference, running_service):
+    """Clock skew windows: VMess AEAD 120 s, legacy alterId keys, Shadowsocks 2022 30 s.
+
+    The skewed side learns its offset from the SNTP fixture; the other side keeps the system clock.
+    sing-vmess regenerates legacy keys every 10 seconds from the previous run onwards, so past
+    timestamps are only checked once the server has been up for more than 10 seconds.
+    """
+    results = {}
+    offsets = (-130, -110, -40, -20, -5, 20, 40, 60, 110, 130)
+    with stream_origin() as origin, stream_origin() as ready:
+        vmess_port, legacy_port, ss_port, server_ready = available_ports(4)
+        server = {
+            "mixed-port": server_ready,
+            "listeners": [
+                {"name": "vmess-in", "type": "vmess", "listen": LOOPBACK, "port": vmess_port,
+                 "users": [{"username": "u", "uuid": UUID, "alterId": 0}]},
+                {"name": "legacy-in", "type": "vmess", "listen": LOOPBACK, "port": legacy_port,
+                 "users": [{"username": "u", "uuid": UUID, "alterId": 1}]},
+                {"name": "ss-in", "type": "shadowsocks", "listen": LOOPBACK, "port": ss_port,
+                 "cipher": "2022-blake3-aes-128-gcm", "password": SS_KEY},
+            ],
+            "rules": ["MATCH,DIRECT"],
+        }
+        nodes = [
+            {"name": "VMess", "type": "vmess", "server": LOOPBACK, "port": vmess_port,
+             "uuid": UUID, "alterId": 0, "cipher": "aes-128-gcm"},
+            {"name": "Legacy", "type": "vmess", "server": LOOPBACK, "port": legacy_port,
+             "uuid": UUID, "alterId": 1, "cipher": "aes-128-gcm"},
+            {"name": "SS2022", "type": "ss", "server": LOOPBACK, "port": ss_port,
+             "cipher": "2022-blake3-aes-128-gcm", "password": SS_KEY},
+        ]
+
+        def skewed_client(client_binary, ntp, port):
+            config = {
+                "mixed-port": port, "ntp": ntp, "proxies": nodes,
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT",
+                          "DOMAIN,ss.invalid,SS2022", "DOMAIN,legacy.invalid,Legacy", "MATCH,VMess"],
+                "hosts": {"vmess.invalid": LOOPBACK, "ss.invalid": LOOPBACK, "legacy.invalid": LOOPBACK},
+            }
+            return running_service(client_binary, json.dumps(config), port)
+
+        def probe(port, *hosts):
+            return {host.split(".")[0]: not rejects(port, host, origin) for host in hosts}
+
+        all_hosts = ("vmess.invalid", "legacy.invalid", "ss.invalid")
+        for direction, client_binary, server_binary in (("inbound", reference, binary),
+                                                        ("outbound", binary, reference)):
+            with running_service(server_binary, json.dumps(server), server_ready):
+                # Past legacy timestamps narrow after the first 10-second key refresh.
+                time.sleep(11)
+                for offset in offsets:
+                    with ntp_server(offset) as clock:
+                        port, = available_ports(1)
+                        with skewed_client(client_binary, ntp_section(clock), port):
+                            wait_for_stream(port, ready)
+                            synced(clock)
+                            results[f"clock-skew-{direction}-{offset}"] = probe(port, *all_hosts)
+            # A legacy client 60 seconds behind is accepted only before the first key refresh.
+            for label, wait in (("fresh", 0), ("idle", 11)):
+                with ntp_server(-60) as clock:
+                    port, = available_ports(1)
+                    with running_service(server_binary, json.dumps(server), server_ready):
+                        time.sleep(wait)
+                        with skewed_client(client_binary, ntp_section(clock), port):
+                            wait_for_stream(port, ready)
+                            synced(clock)
+                            results[f"clock-skew-{direction}-legacy-behind-60-{label}"] = probe(
+                                port, "legacy.invalid",
+                            )
+    return results

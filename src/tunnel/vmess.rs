@@ -860,6 +860,8 @@ pub(crate) struct Server {
     legacy: bool,
     replay: Mutex<ReplayFilter>,
     legacy_ids: Mutex<LegacyIds>,
+    /// Monotonic and NTP-adjusted Unix time when the keys were first generated.
+    created: (Instant, u64),
 }
 
 #[derive(Default)]
@@ -894,7 +896,7 @@ impl ReplayFilter {
 /// Legacy auth IDs for every alter ID and accepted timestamp.
 #[derive(Default)]
 struct LegacyIds {
-    refreshed: Option<u64>,
+    window: Option<(u64, u64)>,
     ids: HashMap<[u8; 16], (usize, u64)>,
 }
 
@@ -933,6 +935,7 @@ impl Server {
             identities,
             replay: Mutex::default(),
             legacy_ids: Mutex::default(),
+            created: (Instant::now(), unix_time()?),
         })
     }
 
@@ -1099,21 +1102,13 @@ impl Server {
         if !self.legacy {
             return None;
         }
+        let window = self.legacy_window(now);
         let mut legacy = self.legacy_ids.lock().unwrap();
-        if legacy
-            .refreshed
-            .is_none_or(|refreshed| now < refreshed || now - refreshed >= LEGACY_REFRESH)
-        {
-            // Like sing-vmess, a refresh keeps timestamps from the previous
-            // refresh onwards instead of the full past window.
-            let begin = legacy
-                .refreshed
-                .unwrap_or(0)
-                .max(now.saturating_sub(TIMESTAMP_WINDOW));
+        if legacy.window != Some(window) {
             let mut ids = HashMap::new();
             for (index, identity) in self.identities.iter().enumerate() {
                 for alter_id in &identity.alter_ids {
-                    for timestamp in begin..=now + TIMESTAMP_WINDOW {
+                    for timestamp in window.0..=window.1 {
                         ids.insert(
                             legacy_auth(alter_id, timestamp.to_be_bytes()),
                             (index, timestamp),
@@ -1122,11 +1117,31 @@ impl Server {
                 }
             }
             *legacy = LegacyIds {
-                refreshed: Some(now),
+                window: Some(window),
                 ids,
             };
         }
         legacy.ids.get(auth).copied()
+    }
+
+    /// The timestamps sing-vmess accepts at `now`. It generates the keys when
+    /// the service starts and again on a 10-second ticker; each run covers
+    /// 120 seconds ahead and only goes back to the previous run.
+    fn legacy_window(&self, now: u64) -> (u64, u64) {
+        let (started, created) = self.created;
+        let elapsed = started.elapsed().as_secs();
+        if elapsed < LEGACY_REFRESH {
+            return (
+                created.saturating_sub(TIMESTAMP_WINDOW),
+                created + TIMESTAMP_WINDOW,
+            );
+        }
+        // Unix time at the latest tick, then the tick before it.
+        let generated = now.saturating_sub(elapsed % LEGACY_REFRESH);
+        (
+            generated.saturating_sub(LEGACY_REFRESH),
+            generated + TIMESTAMP_WINDOW,
+        )
     }
 }
 
