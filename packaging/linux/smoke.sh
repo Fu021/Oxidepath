@@ -51,7 +51,7 @@ binary="$HOME/.local/bin/oxidepath"
 install -Dm 0755 -- "$test_root/bundle/oxidepath" "$binary"
 config="$XDG_CONFIG_HOME/oxidepath/config.yaml"
 install -Dm 0644 -- "$test_root/bundle/config.example.yaml" "$config"
-"$binary" --version
+"$binary" -v
 "$binary" -t
 
 read -r origin_port proxy_port < <(python3 -c '

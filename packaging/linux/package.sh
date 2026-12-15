@@ -16,7 +16,7 @@ case "$architecture" in
     *) echo "Unsupported architecture: $architecture" >&2; exit 1 ;;
 esac
 
-version=$("$binary" --version)
+version=$("$binary" -v)
 if [[ ! "$version" =~ ^oxidepath\ ([[:alnum:].+-]+)$ ]]; then
     echo "Unexpected oxidepath version: $version" >&2
     exit 1
