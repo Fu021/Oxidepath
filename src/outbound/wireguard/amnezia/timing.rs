@@ -289,8 +289,9 @@ impl Timers {
     }
 
     fn session_established(&mut self, initiator: bool, now: Instant, receiver: u32) {
-        let reject = seconds(choose_value(&self.profile.reject_after_time, true));
-        let expiry = now + reject;
+        // amneziawg-go expires keys at the upper bound of the range, while the
+        // receive-side refresh threshold picks a random value from it.
+        let expiry = now + seconds(*self.profile.reject_after_time.end());
         self.session = Some(Session {
             since: now,
             expiry,
@@ -369,6 +370,22 @@ mod tests {
         timers.retry.as_mut().unwrap().deadline = None;
         timers.restart_attempts();
         assert!(timers.exhausted());
+    }
+
+    #[test]
+    fn keys_expire_at_the_upper_bound_of_a_range() {
+        let options = Options {
+            reject_after_time: "1-4".into(),
+            ..Options::default()
+        };
+        let mut timers = Timers::new(options.compile().unwrap(), 0);
+        let now = std::time::Instant::now();
+        for _ in 0..16 {
+            timers.session_established(true, now, 1);
+            let expiry = timers.session.as_ref().unwrap().expiry;
+            assert_eq!(expiry, now + std::time::Duration::from_secs(4));
+            assert_eq!(timers.receive_keys.back(), Some(&(1, expiry)));
+        }
     }
 
     #[test]

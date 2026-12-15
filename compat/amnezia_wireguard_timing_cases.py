@@ -1,6 +1,9 @@
+from contextlib import contextmanager
 import json
+import select
 import socket
 import struct
+from threading import Event, Thread
 import time
 
 from amnezia_wireguard_cases import LEGACY_NODE, amnezia_echo
@@ -155,6 +158,82 @@ def observe_exhaustion(binary, running_service, socks_address, attempts, early):
             }
 
 
+def initiation(frame):
+    return len(frame) == 161 and struct.unpack_from('<I', frame, 13)[0] == INITIATION_HEADER
+
+
+@contextmanager
+def first_handshake_only(endpoint):
+    """Relays with timestamps but drops every initiation after the first one."""
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as inbound,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as outbound,
+    ):
+        inbound.bind((LOOPBACK, 0))
+        outbound.connect((LOOPBACK, endpoint))
+        trace = []
+        stopped = Event()
+
+        def relay():
+            peer, passed = None, 0
+            while not stopped.is_set():
+                ready, _, _ = select.select([inbound, outbound], [], [], 0.05)
+                for sock in ready:
+                    if sock is inbound:
+                        packet, peer = inbound.recvfrom(65535)
+                        trace.append((time.monotonic(), 'out', packet))
+                        if initiation(packet):
+                            passed += 1
+                            if passed > 1:
+                                continue
+                        outbound.send(packet)
+                    elif peer is not None:
+                        packet = outbound.recv(65535)
+                        trace.append((time.monotonic(), 'in', packet))
+                        inbound.sendto(packet, peer)
+
+        worker = Thread(target=relay, daemon=True)
+        worker.start()
+        try:
+            yield inbound.getsockname()[1], trace
+        finally:
+            stopped.set()
+            worker.join()
+
+
+def observe_key_expiry(binary, fixture, running_service, socks_address, ready, reject, age):
+    """Sends data once the first session reaches a given age, with every later handshake dropped."""
+    node = LEGACY_NODE | {'amnezia-wg-option': BASE | {'reject-after-time': reject, 'rekey-timeout': '1'}}
+    with amnezia_echo(fixture, BASE) as (upstream, echo), first_handshake_only(upstream) as (endpoint, trace):
+        proxy, = available_ports(1, udp=True)
+        settings = {
+            'mixed-port': proxy,
+            'proxies': [node | {'port': endpoint}],
+            'rules': [f'AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT', 'MATCH,Amnezia'],
+        }
+        with running_service(binary, json.dumps(settings), proxy), udp_socket(timeout=1) as sender:
+            wait_for_stream(proxy, ready)
+            target = socks_address(IPV4, echo)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if echo_udp(sender, proxy, target, b'initial UDP'):
+                    break
+            else:
+                raise RuntimeError('v3 UDP session did not become ready')
+            established = next(at for at, direction, _ in trace if direction == 'in')
+            time.sleep(max(0, established + age - time.monotonic()))
+            start = len(trace)
+            sent = time.monotonic()
+            echoed = echo_udp(sender, proxy, target, b'expiry probe')
+            time.sleep(max(0, sent + 1.2 - time.monotonic()))
+            later = trace[start:]
+            return {
+                'echo': echoed,
+                'transport': any(d == 'out' and f[:4] == b'\x04\0\0\0' and len(f) > 32 for _, d, f in later),
+                'initiation': any(d == 'out' and initiation(f) and at - sent < 0.5 for at, d, f in later),
+            }
+
+
 def exercise_amnezia_wireguard_timing(binary, fixture, running_service, check_config, socks_address):
     observed = {}
     for label, options, duration, tolerance in (
@@ -183,6 +262,17 @@ def exercise_amnezia_wireguard_timing(binary, fixture, running_service, check_co
         observed['keepalive-timeout'] = observe_keepalive(
             binary, fixture, running_service, socks_address, ready,
         )
+        for label, reject, age, rounds in (
+            ('3-before', '3', 2.0, 1),
+            ('3-after', '3', 3.6, 1),
+            ('range-before', '1-4', 2.5, 4),
+            ('range-after', '1-4', 4.6, 1),
+        ):
+            results = [
+                observe_key_expiry(binary, fixture, running_service, socks_address, ready, reject, age)
+                for _ in range(rounds)
+            ]
+            observed[f'expiry-{label}'] = results[0] if rounds == 1 else results
     for attempts in ('1', '3'):
         for timing, early in (('before-give-up', True), ('after-give-up', False)):
             observed[f'exhaustion-{timing}-{attempts}'] = observe_exhaustion(
