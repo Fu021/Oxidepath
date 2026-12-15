@@ -39,8 +39,20 @@ async fn main() -> Result<(), Failure> {
     {
         return serve_ip_peer(port.parse()?, address.parse()?).await;
     }
-    let [certificate, key, address] = args.as_slice() else {
-        return Err("usage: masque_ip_fixture CERTIFICATE KEY CIDR".into());
+    let (certificate, key, address, dns_tls) = match args.as_slice() {
+        [certificate, key, address] => (certificate, key, address, None),
+        [certificate, key, address, dns_cert, dns_key] => (
+            certificate,
+            key,
+            address,
+            Some(Arc::new(dns::TlsMaterial {
+                cert: dns_cert.clone(),
+                key: dns_key.clone(),
+            })),
+        ),
+        _ => {
+            return Err("usage: masque_ip_fixture CERTIFICATE KEY CIDR [DNS_CERT DNS_KEY]".into());
+        }
     };
     let local: IpNet = address.parse()?;
     let chain = CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
@@ -55,20 +67,28 @@ async fn main() -> Result<(), Failure> {
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let endpoint = Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), address)?;
+    let mut server_transport = quinn::TransportConfig::default();
+    server_transport.initial_mtu(1452);
+    let mut quic_server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    quic_server.transport_config(Arc::new(server_transport));
+    let endpoint = Endpoint::server(quic_server, address)?;
     println!("{}", address.port());
-    tokio::spawn(serve_quic(endpoint, local));
+    tokio::spawn(serve_quic(endpoint, local, dns_tls.clone()));
     loop {
         let (stream, _) = listener.accept().await?;
         let acceptor = acceptor.clone();
+        let dns_tls = dns_tls.clone();
         tokio::spawn(async move {
             let outcome: Result<(), Failure> = async {
                 let stream = acceptor.accept(stream).await?;
                 let mut h2 = h2::server::handshake(stream).await?;
                 while let Some(request) = h2.accept().await {
                     let (request, response) = request?;
+                    let dns_tls = dns_tls.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = serve_capsules(request, response, local).await {
+                        if let Err(error) =
+                            serve_capsules(request, response, local, dns_tls.as_deref()).await
+                        {
                             eprintln!("MASQUE CONNECT-IP fixture stream: {error}");
                         }
                     });
@@ -87,7 +107,7 @@ async fn main() -> Result<(), Failure> {
 async fn serve_ip_peer(port: u16, local: IpNet) -> Result<(), Failure> {
     let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await?;
     socket.connect(("127.0.0.1", port)).await?;
-    let (incoming, mut outgoing, _services) = stack(local).await?;
+    let (incoming, mut outgoing, _services, _close) = stack(local, None).await?;
     println!("{}", socket.local_addr()?.port());
     let mut packet = vec![0; 65535];
     loop {
@@ -105,6 +125,7 @@ async fn serve_capsules(
     request: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     local: IpNet,
+    dns_tls: Option<&dns::TlsMaterial>,
 ) -> Result<(), Failure> {
     let headers: serde_json::Map<_, _> = request
         .headers()
@@ -124,7 +145,7 @@ async fn serve_capsules(
             "headers": headers,
         })
     );
-    let (incoming, mut outgoing, mut services) = stack(local).await?;
+    let (incoming, mut outgoing, mut services, close_tunnel) = stack(local, dns_tls).await?;
     let mut send = respond.send_response(Response::builder().status(200).body(())?, false)?;
     send.send_data(Bytes::from_static(&[0x3f, 2, 0x00, 0x01]), false)?;
     let body = request.into_body();
@@ -172,26 +193,35 @@ async fn serve_capsules(
         result = receive => result?,
         result = transmit => result?,
         result = services.join_next() => if let Some(result) = result { result??; },
+        () = close_tunnel.notified() => {}
     }
     Ok(())
 }
 
 async fn stack(
     local: IpNet,
+    dns_tls: Option<&dns::TlsMaterial>,
 ) -> io::Result<(
     tokio::sync::mpsc::Sender<Vec<u8>>,
     tokio::sync::mpsc::Receiver<Vec<u8>>,
     JoinSet<io::Result<()>>,
+    Arc<tokio::sync::Notify>,
 )> {
     let (net, incoming, outgoing) = device::stack(local, 1280, Default::default()).await?;
     let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
     let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
+    let close_tunnel = Arc::new(tokio::sync::Notify::new());
     let mut services = JoinSet::new();
-    dns::serve(&net, local.addr(), &mut services).await?;
+    dns::serve(&net, local.addr(), dns_tls, &mut services).await?;
+    let close_trigger = Arc::clone(&close_tunnel);
     services.spawn(async move {
         let mut buffer = [0; 2048];
         loop {
             let (size, source) = udp.recv_from(&mut buffer).await?;
+            if &buffer[..size] == b"__close_tunnel__" {
+                close_trigger.notify_one();
+                continue;
+            }
             println!(
                 "{}",
                 serde_json::json!({"udp-source": source.ip(), "payload-size": size})
@@ -226,14 +256,15 @@ async fn stack(
         #[allow(unreachable_code)]
         Ok::<(), io::Error>(())
     });
-    Ok((incoming, outgoing, services))
+    Ok((incoming, outgoing, services, close_tunnel))
 }
 
-async fn serve_quic(endpoint: Endpoint, local: IpNet) {
+async fn serve_quic(endpoint: Endpoint, local: IpNet, dns_tls: Option<Arc<dns::TlsMaterial>>) {
     while let Some(incoming) = endpoint.accept().await {
+        let dns_tls = dns_tls.clone();
         tokio::spawn(async move {
             let result: Result<(), Failure> =
-                async { serve_datagrams(incoming.await?, local).await }.await;
+                async { serve_datagrams(incoming.await?, local, dns_tls.as_deref()).await }.await;
             if let Err(error) = result {
                 eprintln!("MASQUE CONNECT-IP QUIC fixture: {error}");
             }
@@ -241,8 +272,12 @@ async fn serve_quic(endpoint: Endpoint, local: IpNet) {
     }
 }
 
-async fn serve_datagrams(connection: Connection, local: IpNet) -> Result<(), Failure> {
-    let (incoming, mut outgoing, mut services) = stack(local).await?;
+async fn serve_datagrams(
+    connection: Connection,
+    local: IpNet,
+    dns_tls: Option<&dns::TlsMaterial>,
+) -> Result<(), Failure> {
+    let (incoming, mut outgoing, mut services, close_tunnel) = stack(local, dns_tls).await?;
     let mut control = connection.open_uni().await?;
     // HTTP/3 control stream, SETTINGS_ENABLE_CONNECT_PROTOCOL, H3_DATAGRAM.
     control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
@@ -315,7 +350,10 @@ async fn serve_datagrams(connection: Connection, local: IpNet) -> Result<(), Fai
         while let Some(packet) = outgoing.recv().await {
             let mut datagram = header.to_vec();
             datagram.extend_from_slice(&packet);
-            connection.send_datagram_wait(Bytes::from(datagram)).await?;
+            match connection.send_datagram_wait(Bytes::from(datagram)).await {
+                Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok::<(), quinn::SendDatagramError>(())
     };
@@ -328,6 +366,9 @@ async fn serve_datagrams(connection: Connection, local: IpNet) -> Result<(), Fai
         outcome = transmit => outcome?,
         () = receive_capsules => {}
         result = services.join_next() => if let Some(result) = result { result??; },
+        () = close_tunnel.notified() => {
+            connection.close(0u32.into(), b"peer closed");
+        }
     }
     Ok(())
 }

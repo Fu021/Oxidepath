@@ -1,6 +1,7 @@
 """Loopback MASQUE CONNECT-IP carried by HTTP/2 capsules."""
 
 import json
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -76,4 +77,43 @@ def exercise_masque_ip(binary, masque_ip_fixture, running_service, check_config,
                         "udp": sorted({item["udp-source"] for item in observed if "udp-source" in item}),
                         "udp-sizes": sorted({item["payload-size"] for item in observed if "payload-size" in item}),
                     }
+
+        remote = "192.0.2.2"
+        address = socks_address(remote, 8767)
+        with (
+            recorder(masque_ip_fixture, cert, key, f"{remote}/24") as (upstream, records),
+            udp_socket(timeout=3) as old_udp,
+            udp_socket(timeout=3) as new_udp,
+        ):
+            proxy, = available_ports(1, udp=True)
+            config = {
+                "mixed-port": proxy, "proxies": [node(upstream)],
+                "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,IP"],
+            }
+            with running_service(binary, json.dumps(config), proxy):
+                wait_for_stream(proxy, ready)
+                results["masque-ip-h2-reconnect-before-tcp"] = stream_probe(
+                    proxy, remote, 8766, b"before", greeting=b"connect-ip",
+                )
+                old_udp.sendto(b"\0\0\0" + address + b"u1", (LOOPBACK, proxy))
+                results["masque-ip-h2-reconnect-before-udp"] = (
+                    old_udp.recvfrom(65535)[0] == b"\0\0\0" + address + b"echou1"
+                )
+                old_udp.sendto(b"\0\0\0" + address + b"__close_tunnel__", (LOOPBACK, proxy))
+                time.sleep(0.4)
+                results["masque-ip-h2-reconnect-after-tcp"] = stream_probe(
+                    proxy, remote, 8766, b"after", greeting=b"connect-ip",
+                )
+                new_udp.sendto(b"\0\0\0" + address + b"u2", (LOOPBACK, proxy))
+                results["masque-ip-h2-reconnect-after-new-udp"] = (
+                    new_udp.recvfrom(65535)[0] == b"\0\0\0" + address + b"echou2"
+                )
+                old_udp.sendto(b"\0\0\0" + address + b"u3", (LOOPBACK, proxy))
+                results["masque-ip-h2-reconnect-after-old-udp"] = (
+                    old_udp.recvfrom(65535)[0] == b"\0\0\0" + address + b"echou3"
+                )
+                observed = collect(records)
+                results["masque-ip-h2-reconnect-tunnels"] = sum(
+                    1 for item in observed if "authority" in item
+                )
     return results

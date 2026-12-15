@@ -13,19 +13,54 @@ use ipnet::IpNet;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 pub(super) type IpPacketSender = (bool, mpsc::Sender<Vec<u8>>);
-pub(super) type IpPacketReceiver = mpsc::Receiver<Vec<u8>>;
+
+pub(super) struct IpPacketReceiver(OwnedMutexGuard<mpsc::Receiver<Vec<u8>>>);
+
+impl IpPacketReceiver {
+    pub(super) async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.0.recv().await
+    }
+}
+
+struct CarrierState {
+    running: AtomicBool,
+    generation: AtomicU64,
+}
+
+struct CarrierGuard {
+    state: Arc<CarrierState>,
+    alive: watch::Sender<bool>,
+    generation: u64,
+}
+
+impl Drop for CarrierGuard {
+    fn drop(&mut self) {
+        if self.state.generation.load(Ordering::Acquire) == self.generation {
+            self.state.running.store(false, Ordering::Release);
+            let _ = self.alive.send(false);
+        }
+    }
+}
 
 pub(super) struct Session {
     stacks: Vec<Stack>,
-    worker: JoinHandle<io::Result<()>>,
-    remote: IpAddr,
+    inputs: Vec<IpPacketSender>,
+    outgoing: Arc<AsyncMutex<mpsc::Receiver<Vec<u8>>>>,
+    alive: watch::Sender<bool>,
+    state: Arc<CarrierState>,
+    pump: JoinHandle<()>,
+    carrier: Mutex<Option<JoinHandle<io::Result<()>>>>,
+    remote: Mutex<IpAddr>,
 }
 
 impl Session {
@@ -36,7 +71,105 @@ impl Session {
     }
 
     pub(super) fn running(&self) -> bool {
-        !self.worker.is_finished()
+        self.state.running.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn new(
+        networks: &[IpNet],
+        mtu: usize,
+        first_udp_port: u16,
+        remote: IpAddr,
+    ) -> io::Result<Arc<Self>> {
+        let mut stacks = Vec::with_capacity(networks.len());
+        let mut inputs = Vec::with_capacity(networks.len());
+        let mut sources = Vec::with_capacity(networks.len());
+        let udp_ports = UdpPorts::new(first_udp_port);
+        for local in networks {
+            let (net, to_stack, from_stack) =
+                ip_device::stack(*local, mtu, Default::default()).await?;
+            stacks.push(Stack {
+                net,
+                address: local.addr(),
+                udp_ports: udp_ports.clone(),
+            });
+            inputs.push((local.addr().is_ipv4(), to_stack));
+            sources.push(from_stack);
+        }
+        let (output, packets) = mpsc::channel::<Vec<u8>>(128);
+        let (alive, alive_rx) = watch::channel(false);
+        let pump = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            for mut source in sources {
+                let output = output.clone();
+                let mut alive_rx = alive_rx.clone();
+                tasks.spawn(async move {
+                    while let Some(packet) = source.recv().await {
+                        if !*alive_rx.borrow_and_update() {
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            sent = output.send(packet) => {
+                                if sent.is_err() {
+                                    break;
+                                }
+                            }
+                            changed = alive_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            drop(output);
+            while tasks.join_next().await.is_some() {}
+        });
+        Ok(Arc::new(Session {
+            stacks,
+            inputs,
+            outgoing: Arc::new(AsyncMutex::new(packets)),
+            alive,
+            state: Arc::new(CarrierState {
+                running: AtomicBool::new(false),
+                generation: AtomicU64::new(0),
+            }),
+            pump,
+            carrier: Mutex::new(None),
+            remote: Mutex::new(remote),
+        }))
+    }
+
+    pub(super) fn attach<F, Fut>(&self, remote: IpAddr, transfer: F)
+    where
+        F: FnOnce(Vec<IpPacketSender>, IpPacketReceiver) -> Fut + Send + 'static,
+        Fut: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        if let Some(previous) = self.carrier.lock().unwrap().take() {
+            previous.abort();
+        }
+        let _ = self.alive.send(false);
+        if let Ok(mut rx) = self.outgoing.try_lock() {
+            while rx.try_recv().is_ok() {}
+        }
+        *self.remote.lock().unwrap() = remote;
+        let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.state.running.store(true, Ordering::Release);
+        let _ = self.alive.send(true);
+        let inputs = self.inputs.clone();
+        let outgoing = Arc::clone(&self.outgoing);
+        let guard = CarrierGuard {
+            state: Arc::clone(&self.state),
+            alive: self.alive.clone(),
+            generation,
+        };
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let rx = outgoing.lock_owned().await;
+            transfer(inputs, IpPacketReceiver(rx)).await
+        });
+        *self.carrier.lock().unwrap() = Some(handle);
     }
 
     pub(super) async fn start<F, Fut>(
@@ -50,42 +183,9 @@ impl Session {
         F: FnOnce(Vec<IpPacketSender>, IpPacketReceiver) -> Fut + Send + 'static,
         Fut: Future<Output = io::Result<()>> + Send + 'static,
     {
-        let mut stacks = Vec::with_capacity(networks.len());
-        let mut input = Vec::with_capacity(networks.len());
-        let mut sources = Vec::with_capacity(networks.len());
-        let udp_ports = UdpPorts::new(first_udp_port);
-        for local in networks {
-            let (net, to_stack, from_stack) =
-                ip_device::stack(*local, mtu, Default::default()).await?;
-            stacks.push(Stack {
-                net,
-                address: local.addr(),
-                udp_ports: udp_ports.clone(),
-            });
-            input.push((local.addr().is_ipv4(), to_stack));
-            sources.push(from_stack);
-        }
-        let worker = tokio::spawn(async move {
-            let (output, packets) = mpsc::channel::<Vec<u8>>(128);
-            let mut tasks = JoinSet::new();
-            for mut source in sources {
-                let output = output.clone();
-                tasks.spawn(async move {
-                    while let Some(packet) = source.recv().await {
-                        if output.send(packet).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(output);
-            transfer(input, packets).await
-        });
-        Ok(Arc::new(Session {
-            stacks,
-            worker,
-            remote,
-        }))
+        let session = Self::new(networks, mtu, first_udp_port, remote).await?;
+        session.attach(remote, transfer);
+        Ok(session)
     }
     pub(super) async fn connect(
         self: Arc<Self>,
@@ -119,7 +219,7 @@ impl Session {
             };
             match stack.net.tcp_connect(address).await {
                 Ok(stream) => {
-                    let remote = session.remote;
+                    let remote = *session.remote.lock().unwrap();
                     return Ok((Box::new(TunnelStream::new(stream, session)), remote));
                 }
                 Err(error) => last = error,
@@ -176,7 +276,10 @@ impl Tunnel for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.worker.abort();
+        self.pump.abort();
+        if let Some(carrier) = self.carrier.get_mut().unwrap().take() {
+            carrier.abort();
+        }
     }
 }
 
