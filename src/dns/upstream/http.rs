@@ -308,7 +308,8 @@ impl HttpServer {
     {
         let mut outgoing = request.clone();
         outgoing.metadata.id = 0;
-        let encoded = URL_SAFE_NO_PAD.encode(outgoing.to_vec().map_err(io::Error::other)?);
+        let encoded = URL_SAFE_NO_PAD
+            .encode(crate::dns::payload::encode_query(&outgoing).map_err(io::Error::other)?);
         let mut url = self.endpoint.clone();
         url.query_pairs_mut().append_pair("dns", &encoded);
         let packet = exchange(url).await?;

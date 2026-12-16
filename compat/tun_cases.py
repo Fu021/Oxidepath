@@ -19,8 +19,10 @@ UP = b"tun\x00up"
 DOWN = b"\xfftun down"
 
 
-def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch=False):
-    if patch:
+def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch=False, dns_wire=False):
+    if dns_wire:
+        script = Path(__file__).with_name("tun_dns_wire_cases.py")
+    elif patch:
         script = Path(__file__).with_name("tun_patch_cases.py")
     elif named:
         script = Path(__file__).with_name("tun_named_cases.py")
@@ -29,11 +31,11 @@ def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch
     else:
         script = Path(__file__)
     arguments = [str(Path(binary).resolve())]
-    if not auto_route and not named and not patch:
+    if not auto_route and not named and not patch and not dns_wire:
         arguments = ["--inside", *arguments, "--stack", stack]
     result = subprocess.run(
         ["unshare", "-rn", sys.executable, "-B", str(script.resolve()), *arguments],
-        capture_output=True, text=True, timeout=180, cwd=Path(__file__).resolve().parent,
+        capture_output=True, text=True, timeout=600 if dns_wire else 180, cwd=Path(__file__).resolve().parent,
     )
     if result.returncode:
         raise RuntimeError(f"TUN cases failed:\n{result.stdout}\n{result.stderr}")
@@ -450,6 +452,12 @@ def main():
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, patch=True), "patch candidate")
             observations["patch"] = observed
+            observed = exercise_tun(reference, dns_wire=True)
+            run.compare(observed, exercise_tun(reference, dns_wire=True), "DNS wire reference repeat")
+            run.compare(golden["dns-wire"], observed, "DNS wire reference")
+            if args.candidate:
+                run.compare(observed, exercise_tun(args.candidate, dns_wire=True), "DNS wire candidate")
+            observations["dns-wire"] = observed
     if args.observe:
         print(json.dumps(observations, ensure_ascii=False, indent=2))
     total = sum(map(len, observations.values()))

@@ -24,7 +24,7 @@
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景和 33 项 `PATCH /configs` 动态启停场景。可用 `--stack` 选定一个配置，自动路由、重定向及命名监听器场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` �
 
 代理订阅和规则集的 User-Agent 差分覆盖 `global-ua` 的默认值、自定义值、空值、配置重载和逐订阅请求头覆盖，并在回环源站核对真实请求。
 
-节点宽松性用例对 18 种出站类型分别检查空名称、空服务器、端口 0、超出范围、负数、字符串、空字符串和缺省端口的配置检查结果。与固定版一致，空名称和空服务器可以加载（Mieru 除外，Sudoku 要求服务器），端口按弱类型读取，范围到拨号时才检查；缺省或空字符串端口报错，Hysteria 与 Hysteria2 的端口可省略。空名称节点出现在控制器列表中，可被代理组引用并转发。空服务器在解析时失败，超出范围的端口按 0 端口拨号失败；固定版对后者直接报告无效端口而不发起连接。证书指纹无效（含浏览器名称）时，HTTP、SOCKS5 的 TLS、Hysteria、Hysteria2、TUIC 和 Restls 插件在配置检查时报错，Trojan、VLESS、VMess、AnyTLS、TrustTunnel、GOST Relay 及 Shadowsocks 的 v2ray-plugin、shadow-tls 插件照常加载，连接时失败。固定版在 TCP 连通后、TLS 握手前断开，Oxidepath 在收到服务端证书后中止握手。另有 82 条分享链接逐条作为文件订阅加载，比较控制器给出的节点名称、类型及 UDP、UoT 等字段，覆盖无名称链接的空名称与 `-01` 序号、Trojan 恒报告 UoT 和旧式整段 Base64 Shadowsocks 链接只接受无填充的标准字母表。
+节点宽松性用例对 18 种出站类型分别检查空名称、空服务器、端口 0、超出范围、负数、字符串、空字符串和缺省端口的配置检查结果。与固定版一致，空名称和空服务器可以加载（Mieru 除外，Sudoku 要求服务器），端口按弱类型读取，范围到拨号时才检查；缺省或空字符串端口报错，Hysteria 与 Hysteria2 的端口可省略。空名称节点出现在控制器列表中，可被代理组引用并转发。空服务器在解析时失败。经记录请求的 HTTP CONNECT 拨号代理连接时，13 种出站对 0、65535、65536、70000 和 -1 端口的请求与固定版一致：超出范围或负数的端口按 0 端口发起 CONNECT，AnyTLS 按 16 位回绕（70000 为 4464，-1 为 65535），Mieru 与 Sudoku 在配置检查时拒绝 0 及超出范围的端口。不经拨号代理时，固定版对超出范围的端口报告无效端口，Oxidepath 向 0 端口拨号，两者都不建立连接。证书指纹无效（含浏览器名称）时，HTTP、SOCKS5 的 TLS、Hysteria、Hysteria2、TUIC 和 Restls 插件在配置检查时报错，Trojan、VLESS、VMess、AnyTLS、TrustTunnel、GOST Relay 及 Shadowsocks 的 v2ray-plugin、shadow-tls 插件照常加载，连接时与固定版一样在 TCP 连通后、发出 ClientHello 前断开；格式有效但不匹配的指纹照常握手，不走 TLS 的节点忽略该字段。另有 82 条分享链接逐条作为文件订阅加载，比较控制器给出的节点名称、类型及 UDP、UoT 等字段，覆盖无名称链接的空名称与 `-01` 序号、Trojan 恒报告 UoT 和旧式整段 Base64 Shadowsocks 链接只接受无填充的标准字母表。
 
 Trojan 订阅链接用例从明文和 Base64 文件加载节点，验证百分号编码的密码和名称、控制器列表，以及 TCP、WebSocket、HTTP Upgrade 和 gRPC 各自的 TCP 与 UDP 转发。
 
@@ -140,7 +140,7 @@ TUIC 订阅链接用例覆盖 v5（`UUID:密码`）与 v4（`token`）认证信�
 
 DNS 过期缓存用例阻塞上游刷新响应，检查 UDP 和 TCP 查询继续得到 TTL 为 1 的旧记录，随后读取后台刷新写入的新记录。
 
-DNS 报文用例在 `redir-host` 与 `fake-ip` 模式下，以 UDP 和 TCP 向监听器发送 70 种报文，记录应答和上游实际收到的查询。监听器沿用 miekg/dns 的默认接收规则：QR 置位的报文不回应；QUERY 和 NOTIFY 以外的 opcode 回 NOTIMP，问题数不为 1、回答或授权记录超过 1 条、附加记录超过 2 条时回 FORMERR，这两种拒绝只回带请求 RD、TC、RA、AD、CD 位的报头。NOTIFY 按普通查询转发上游。问题段在名称后截断时，缺少的类型或类按 0 处理，各段记录数多于实际记录时按实际数量处理；只有报头时回 SERVFAIL。应答的 RD、CD 仅在 QUERY 时沿用请求；hosts 与 fake-IP 应答另保留请求的 AD、TC 位和 OPT 记录。新鲜的上游应答原样带回上游的 OPT，缓存后不再带。缓存只按问题的名称、类型和类区分，带 DO、CD 位或 Cookie 等 EDNS 选项的查询与普通查询共用缓存。上游返回 SERVFAIL 或 REFUSED 时客户端收到 SERVFAIL，后台再重试一次，重试成功的应答写入缓存。上游应答只按报文 ID 匹配。UDP 应答超过客户端缓冲区（无 OPT 时 512 字节）时按压缩后的长度逐条保留能放下的记录并置 TC 位。客户端通告的 EDNS 缓冲区小于 512 字节时，Oxidepath 按 RFC 6891 视为 512，fake-IP 应答回显和转发上游时也写 512；固定版原样回显和转发，此差异未对齐。TUN 劫持的 DNS 不经过上述接收规则，其 opcode 与问题数边界尚未对照。
+DNS 报文用例在 `redir-host` 与 `fake-ip` 模式下，以 UDP 和 TCP 向监听器发送 80 种报文，记录应答和上游实际收到的查询。监听器沿用 miekg/dns 的默认接收规则：QR 置位的报文不回应；QUERY 和 NOTIFY 以外的 opcode 回 NOTIMP，问题数不为 1、回答或授权记录超过 1 条、附加记录超过 2 条时回 FORMERR，这两种拒绝只回带请求 RD、TC、RA、AD、CD 位的报头。NOTIFY 按普通查询转发上游。问题段在名称后截断时，缺少的类型或类按 0 处理，各段记录数多于实际记录时按实际数量处理；只有报头时回 SERVFAIL。应答的 RD、CD 仅在 QUERY 时沿用请求；hosts 与 fake-IP 应答另保留请求的 AD、TC 位和 OPT 记录。新鲜的上游应答原样带回上游的 OPT，缓存后不再带。缓存只按问题的名称、类型和类区分，带 DO、CD 位或 Cookie 等 EDNS 选项的查询与普通查询共用缓存。上游返回 SERVFAIL 或 REFUSED 时客户端收到 SERVFAIL，后台再重试一次，重试成功的应答写入缓存。上游应答只按报文 ID 匹配。UDP 应答超过客户端缓冲区（无 OPT 时 512 字节）时按压缩后的长度逐条保留能放下的记录并置 TC 位。客户端通告的 EDNS 缓冲区小于 512 字节（含 0）时，hosts、fake-IP 应答回显的 OPT 和转发上游的查询都保留原值，截断仍按 512 字节计算，上游应答和缓存应答的 OPT 不受影响。TUN 劫持的 DNS 用同样 80 种报文对照：不经过上述接收规则，QR 置位的报文和任意 opcode 都按查询转发并保留 opcode，RD、CD 仅在 QUERY 时沿用请求（hosts 与 fake-IP 应答始终沿用）；没有问题时回 SERVFAIL，多个问题按第一个应答并把全部问题以不压缩的名称转发上游；记录数多于实际时按实际数量处理，声明的问题缺失或报文无法解码时不回应。
 
 DNS 回退用例以不同地址响应区分主上游和回退上游，记录实际查询路径。覆盖策略优先、仅回退域名、IPv4 映射地址、CNAME、主上游静默和错误响应，以及通过回退解析发起的代理连接。启用回退需显式设置 `fallback-filter.geoip: false`。
 

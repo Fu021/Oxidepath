@@ -74,7 +74,7 @@ pub(super) enum Client {
     V1(tls::Client),
     V2(tls::Client, Box<hmac::Key>),
     V2Fingerprint(tls_fingerprint::ShadowV2Client, Box<hmac::Key>),
-    V3(shadowtls::v3::Client),
+    V3(shadowtls::v3::Client, tls::PinGate),
 }
 
 impl Client {
@@ -121,13 +121,14 @@ impl Client {
                     .map(|protocol| protocol.as_bytes().to_vec())
                     .collect();
             }
-            return Ok(Self::V3(shadowtls::v3::Client::new(
-                shadowtls::v3::Options {
+            return Ok(Self::V3(
+                shadowtls::v3::Client::new(shadowtls::v3::Options {
                     name: options.server,
                     config,
                     password: options.password,
-                },
-            )?));
+                })?,
+                tls::PinGate::new(options.tls.fingerprint),
+            ));
         }
         let tls_options = tls::Options {
             alpn: Some(alpn),
@@ -153,7 +154,8 @@ impl Client {
         };
         let mut config = tls::client_config(directory, tls_options, versions)?;
         config.resumption = Resumption::disabled();
-        let client = tls::Client::with_config(options.server, config)?;
+        let client = tls::Client::with_config(options.server, config)?
+            .with_pin(tls::PinGate::new(options.tls.fingerprint));
         if options.version == 1 {
             Ok(Self::V1(client))
         } else {
@@ -187,9 +189,12 @@ impl Client {
                     client.connect(handshake).await?,
                 ))))
             }
-            Self::V3(client) => Ok(Either::Right(Either::Right(Box::new(
-                client.connect(socket).await?,
-            )))),
+            Self::V3(client, pin) => {
+                pin.check()?;
+                Ok(Either::Right(Either::Right(Box::new(
+                    client.connect(socket).await?,
+                ))))
+            }
         }
     }
 }

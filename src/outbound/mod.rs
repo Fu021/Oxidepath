@@ -332,7 +332,7 @@ impl Entry {
             Self::Trojan(proxy) => &proxy.server,
             Self::Tuic(proxy) => &proxy.server,
             Self::Shadowsocks(proxy) => &proxy.server,
-            Self::Ssr(proxy) => return proxy.server.as_ref(),
+            Self::Ssr(proxy) => &proxy.server,
             Self::GostRelay(proxy) => &proxy.server,
             Self::Masque(proxy) => &proxy.server,
             Self::OpenVpn(proxy) => &proxy.server,

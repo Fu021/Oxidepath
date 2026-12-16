@@ -260,6 +260,16 @@ CASES = [
     ("bigtxt-cached", lambda: q("bigtxt.test", 16)),
     ("cookie-cache", lambda: q("ck.test", 1, edns=(1232, 0, struct.pack("!HH", 10, 8) + b"\x02" * 8))),
     ("cookie-cache-plain", lambda: q("ck.test", 1)),
+    ("edns-small-fwd", lambda: q("es1.test", 1, edns=(100, 0, b""))),
+    ("edns-small-cached", lambda: q("es1.test", 1, edns=(100, 0, b""))),
+    ("edns-zero-fwd", lambda: q("es0.test", 1, edns=(0, 0x8000, b""))),
+    ("edns-511-fwd", lambda: q("es511.test", 28, edns=(511, 0, b""))),
+    ("edns-512-fwd", lambda: q("es512.test", 1, edns=(512, 0, b""))),
+    ("edns-small-hosts", lambda: q("h.test", 1, edns=(100, 0, b""))),
+    ("edns-small-ptr-fake", lambda: q("5.0.18.198.in-addr.arpa", 12, edns=(200, 0, b""))),
+    ("edns-small-bigtxt", lambda: q("bigtxt.es.test", 16, edns=(100, 0, b""))),
+    ("edns-small-bigtxt-cached", lambda: q("bigtxt.es.test", 16, edns=(300, 0, b""))),
+    ("edns-small-nx", lambda: q("nx.test", 1, edns=(256, 0, b""))),
 ]
 
 

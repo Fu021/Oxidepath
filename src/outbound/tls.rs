@@ -203,6 +203,30 @@ pub(crate) struct Client {
     connector: TlsConnector,
     /// `None` for an empty server: the reference loads such nodes and fails when dialing.
     server_name: Option<ServerName<'static>>,
+    pin: PinGate,
+}
+
+/// Rejects dials for an unusable certificate pin, one that is neither empty nor a SHA-256
+/// fingerprint. The reference builds its TLS configuration only when dialing, so such nodes
+/// load, and each dial closes once TCP connects, before the TLS handshake starts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PinGate {
+    unusable: bool,
+}
+
+impl PinGate {
+    pub(super) fn new(fingerprint: &str) -> Self {
+        Self {
+            unusable: !fingerprint.is_empty() && parse_fingerprint(fingerprint).is_err(),
+        }
+    }
+
+    pub(super) fn check(self) -> io::Result<()> {
+        if self.unusable {
+            return Err(invalid("expected a SHA-256 TLS certificate fingerprint"));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct SecurityOptions<'a> {
@@ -409,6 +433,7 @@ pub(super) struct EchClient {
     server_name: ServerName<'static>,
     settings: ClientSettings,
     source: EchSource,
+    pin: PinGate,
 }
 
 impl EchClient {
@@ -420,6 +445,7 @@ impl EchClient {
     ) -> io::Result<Self> {
         Ok(Self {
             server_name: parse_name(server)?,
+            pin: PinGate::new(options.fingerprint),
             settings: ClientSettings::new(directory, options)?,
             source,
         })
@@ -445,6 +471,7 @@ impl EchClient {
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
+        self.pin.check()?;
         let config = self.config(config, resolver).await?;
         let connector = TlsConnector::from(Arc::new(config));
         connector.connect(self.server_name.clone(), stream).await
@@ -497,7 +524,11 @@ pub(super) fn client_credentials(
 
 impl Client {
     pub(super) fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
-        Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)
+        let pin = PinGate::new(options.fingerprint);
+        Ok(
+            Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)?
+                .with_pin(pin),
+        )
     }
 
     pub(super) fn new_with_hybrid_share(
@@ -505,11 +536,12 @@ impl Client {
         directory: &Path,
         options: Options<'_>,
     ) -> io::Result<Self> {
+        let pin = PinGate::new(options.fingerprint);
         let mut settings = ClientSettings::new(directory, options)?;
         Arc::make_mut(&mut settings.provider)
             .kx_groups
             .sort_by_key(|group| group.name() != NamedGroup::X25519MLKEM768);
-        Self::with_config(server, settings.config(DEFAULT_VERSIONS, None)?)
+        Ok(Self::with_config(server, settings.config(DEFAULT_VERSIONS, None)?)?.with_pin(pin))
     }
 
     pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {
@@ -518,7 +550,12 @@ impl Client {
                 .then(|| parse_name(server))
                 .transpose()?,
             connector: TlsConnector::from(Arc::new(config)),
+            pin: PinGate::default(),
         })
+    }
+
+    pub(super) fn with_pin(self, pin: PinGate) -> Self {
+        Self { pin, ..self }
     }
 
     pub async fn connect<Io: AsyncRead + AsyncWrite + Unpin>(
@@ -534,6 +571,7 @@ impl Client {
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
+        self.pin.check()?;
         let name = self
             .server_name
             .clone()

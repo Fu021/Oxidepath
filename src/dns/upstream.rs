@@ -151,7 +151,7 @@ impl Server {
         }
         let modified_request = self.wrapper.apply_ecs(request);
         let modified_packet = match &modified_request {
-            Some(msg) => Some(msg.to_vec().map_err(io::Error::other)?),
+            Some(msg) => Some(super::payload::encode_query(msg).map_err(io::Error::other)?),
             None => None,
         };
         let req = modified_request.as_ref().unwrap_or(request);
@@ -560,7 +560,7 @@ where
 {
     let mut request = request.clone();
     request.metadata.id = rand::random();
-    let packet: Arc<[u8]> = request.to_vec().ok()?.into();
+    let packet: Arc<[u8]> = super::payload::encode_query(&request).ok()?.into();
     let mut exchanges = JoinSet::new();
     for server in servers {
         let response = exchange(server.clone(), Arc::clone(&packet), request.clone());

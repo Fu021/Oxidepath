@@ -43,7 +43,7 @@ pub(crate) struct Ssr {
     pub name: String,
     pub id: String,
     pub health: HealthHistory,
-    pub server: Option<Target>,
+    pub server: Target,
     pub udp: bool,
     pub dialer_proxy: String,
     pub dialing: Dialing,
@@ -82,9 +82,10 @@ impl Ssr {
             name: options.name,
             id: make_id(),
             health: HealthHistory::default(),
-            // The reference accepts an out-of-range integer in config checks,
-            // then fails dialing because it cannot represent a socket port.
-            server: u16::try_from(port).ok().map(|port| Target { host, port }),
+            server: Target {
+                host,
+                port: super::scalar::dial_port(port),
+            },
             udp: options.udp,
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing,
@@ -98,7 +99,7 @@ impl Ssr {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        let server = self.server.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let server = &self.server;
         let (socket, remote) = if self.dialer_proxy.is_empty() {
             let (socket, remote) = dial_endpoint_with(
                 server,
@@ -134,7 +135,7 @@ impl Ssr {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
-        let server = self.server.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let server = &self.server;
         let mut addresses = config
             .lookup_proxy(&server.host, server.port, resolver.map(Arc::as_ref))
             .await?;

@@ -33,6 +33,7 @@ use tokio::{
 pub(crate) mod domain;
 mod fake_ip_filter;
 pub(crate) mod hosts;
+mod payload;
 mod upstream;
 
 use crate::{
@@ -1013,21 +1014,30 @@ impl Resolver {
         }
         let request = if listener {
             match parse_request(packet) {
-                Ok(request) => request,
+                Ok(mut request) => {
+                    payload::keep(packet, &mut request);
+                    request
+                }
                 Err(reply) => return Some(reply),
             }
         } else {
-            Message::from_vec(packet).ok()?
+            let mut request = parse_relayed(packet)?;
+            payload::keep(packet, &mut request);
+            request
         };
-        if request.metadata.message_type != MessageType::Query {
+        // Relayed messages skip the listener's screening: mihomo answers any opcode, and
+        // responses, from the first question, and only a missing question fails.
+        if listener && request.metadata.message_type != MessageType::Query {
             return None;
         }
         let dns = config.dns.as_ref()?;
-        let accepted = request.metadata.op_code == OpCode::Query
-            || listener && request.metadata.op_code == OpCode::Notify;
+        let accepted =
+            !listener || matches!(request.metadata.op_code, OpCode::Query | OpCode::Notify);
         let mut response = if !accepted {
             empty_response(&request, ResponseCode::NotImp)
-        } else if request.queries.len() != 1 {
+        } else if request.queries.is_empty() && !listener {
+            empty_response(&request, ResponseCode::ServFail)
+        } else if listener && request.queries.len() != 1 {
             empty_response(&request, ResponseCode::FormErr)
         } else {
             self.answer(
@@ -1040,7 +1050,7 @@ impl Resolver {
         };
         prepare_reply(&request, &mut response);
         let Some(maximum) = udp_limit else {
-            return response.to_vec().ok();
+            return payload::encode(&response).ok();
         };
         let limit = request
             .edns
@@ -1364,7 +1374,7 @@ fn set_request_metadata(request: &Message, response: &mut Message) {
         response.metadata.recursion_desired = request.metadata.recursion_desired;
         response.metadata.checking_disabled = request.metadata.checking_disabled;
     }
-    response.queries.clone_from(&request.queries);
+    response.queries = request.queries.iter().take(1).cloned().collect();
 }
 
 /// Mirrors miekg/dns's default accept function used by the DNS listener: responses are
@@ -1453,6 +1463,55 @@ fn parse_request(packet: &[u8]) -> Result<Message, Vec<u8>> {
     Message::from_vec(&rebuilt).map_err(|_| form_error(Some(&question)))
 }
 
+/// Decodes a relayed request as leniently as miekg/dns `Msg.Unpack`, which mihomo's TUN DNS
+/// hijack uses without the listener's screening. A bare header has no question, a question
+/// cut short after its name or type reads the missing fields as zero, and section counts
+/// larger than the records present are lowered. Other undecodable requests get no reply.
+fn parse_relayed(packet: &[u8]) -> Option<Message> {
+    if let Ok(message) = Message::from_vec(packet) {
+        return Some(message);
+    }
+    let header = packet.get(..12)?;
+    let declared =
+        |index: usize| u16::from_be_bytes([header[4 + 2 * index], header[5 + 2 * index]]);
+    let mut counts = [0_u16; 4];
+    let mut questions = Vec::new();
+    let mut offset = 12;
+    if packet.len() > 12 {
+        while counts[0] < declared(0) {
+            let mut decoder = BinDecoder::new(packet).clone(u16::try_from(offset).ok()?);
+            Name::read(&mut decoder).ok()?;
+            questions.extend_from_slice(&packet[offset..decoder.index()]);
+            let fixed = &packet[decoder.index()..];
+            match fixed.len() {
+                0 => questions.extend_from_slice(&[0; 4]),
+                1 => return None,
+                2 | 3 => {
+                    questions.extend_from_slice(&fixed[..2]);
+                    questions.extend_from_slice(&[0; 2]);
+                }
+                _ => questions.extend_from_slice(&fixed[..4]),
+            }
+            offset = decoder.index() + fixed.len().min(4);
+            counts[0] += 1;
+        }
+    }
+    let mut decoder = BinDecoder::new(packet).clone(u16::try_from(offset).ok()?);
+    for (section, kept) in counts.iter_mut().enumerate().skip(1) {
+        while *kept < declared(section) && !decoder.is_empty() {
+            Record::read(&mut decoder).ok()?;
+            *kept += 1;
+        }
+    }
+    let mut rebuilt = header[..4].to_vec();
+    for count in counts {
+        rebuilt.extend_from_slice(&count.to_be_bytes());
+    }
+    rebuilt.extend_from_slice(&questions);
+    rebuilt.extend_from_slice(&packet[offset..decoder.index()]);
+    Message::from_vec(&rebuilt).ok()
+}
+
 /// Builds a header-only reply that keeps the request's RD, TC, RA, AD and CD bits.
 fn header_reply(packet: &[u8], op_code: OpCode, code: ResponseCode) -> Vec<u8> {
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
@@ -1487,11 +1546,13 @@ fn empty_response(request: &Message, code: ResponseCode) -> Message {
 }
 
 /// Hosts and fake-IP answers start from a copy of the request in mihomo, so the request's
-/// AD and TC bits and its OPT record carry over.
+/// AD and TC bits and its OPT record carry over, as do RD and CD for opcodes other than QUERY.
 fn hosts_response(request: &Message, records: impl IntoIterator<Item = Record>) -> Message {
     let mut response = empty_response(request, ResponseCode::NoError);
     response.metadata.authentic_data = request.metadata.authentic_data;
     response.metadata.truncation = request.metadata.truncation;
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.checking_disabled = request.metadata.checking_disabled;
     response.edns.clone_from(&request.edns);
     response.answers.extend(records);
     response
@@ -1610,10 +1671,7 @@ async fn relay_message(
     {
         return response;
     }
-    let request = Message::from_vec(packet).ok()?;
-    if request.metadata.message_type != MessageType::Query {
-        return None;
-    }
+    let request = parse_relayed(packet)?;
     let mut response = empty_response(&request, ResponseCode::ServFail);
     set_request_metadata(&request, &mut response);
     response.to_vec().ok()
@@ -1686,8 +1744,10 @@ fn decode_doh_message(packet: &[u8]) -> Result<Message, &'static str> {
 }
 
 fn encode_truncated(mut response: Message, limit: u16) -> Option<Vec<u8>> {
-    let complete = response.to_vec().ok()?;
+    let size = payload::take(&mut response);
+    let mut complete = response.to_vec().ok()?;
     if complete.len() <= usize::from(limit) {
+        payload::restore(&mut complete, size);
         return Some(complete);
     }
     let edns = response.edns.take();
@@ -1706,7 +1766,9 @@ fn encode_truncated(mut response: Message, limit: u16) -> Option<Vec<u8>> {
     response.emit(&mut encoder).ok()?;
     let mut message = Message::from_vec(&limited).ok()?;
     message.edns = edns;
-    message.to_vec().ok()
+    let mut packet = message.to_vec().ok()?;
+    payload::restore(&mut packet, size);
+    Some(packet)
 }
 
 pub async fn serve_udp(udp: UdpSocket, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {

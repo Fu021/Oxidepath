@@ -1,8 +1,11 @@
 """Observe how proxies with empty names or servers, odd ports and unusable certificate pins load,
-and which share links become provider nodes."""
+which share links become provider nodes, and which server ports proxies dial."""
 
 import base64
 import json
+import socket
+import threading
+import time
 
 from controller_cases import LOOPBACK, SECRET, request
 from reload_cases import available_ports
@@ -178,6 +181,15 @@ PINNED = {
     "ss-restls": {"type": "ss", "cipher": "aes-128-gcm", "password": "a", "plugin": "restls",
                   "plugin-opts": {"host": "a.com", "password": "x", "version-hint": "tls13", "fingerprint": PIN}},
 }
+DIAL_PORTS = {"zero": 0, "max": 65535, "wrap": 65536, "large": 70000, "negative": -1}
+DIAL_PROTOCOLS = (
+    "trojan", "ss", "vless", "vmess", "socks5", "http", "anytls", "snell", "sudoku", "ssh", "mieru", "trusttunnel", "ssr",
+)
+PIN_DIALS = (
+    "trojan", "trojan-ws", "trojan-grpc", "trojan-colon", "vless-tls", "vless-plain", "vless-browser",
+    "vless-client-fingerprint", "vmess-tls", "anytls", "anytls-client-fingerprint", "trusttunnel", "gost-relay",
+    "ss-v2ray", "ss-shadow-tls", "http-plain",
+)
 NODE_FIELDS = ("name", "type", "udp", "uot", "xudp", "tfo", "mptcp", "smux", "interface", "routing-mark", "dialer-proxy")
 
 
@@ -198,6 +210,143 @@ def _provider_nodes(binary, running_service, payload):
     with running_service(binary, json.dumps(cfg), proxy, files={"links.txt": payload}):
         body = request(controller, "/providers/proxies/p").get("body") or {}
     return [{key: node.get(key) for key in NODE_FIELDS} for node in body.get("proxies", [])]
+
+
+class ConnectRecorder:
+    """An HTTP proxy that records each CONNECT request line and refuses it."""
+
+    def __init__(self):
+        self.server = socket.create_server((LOOPBACK, 0))
+        self.port = self.server.getsockname()[1]
+        self.lines = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
+
+    def answer(self, connection):
+        with connection:
+            connection.settimeout(2)
+            data = b""
+            try:
+                while b"\r\n\r\n" not in data:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.lines.append(data.split(b"\r\n", 1)[0].decode(errors="replace"))
+                connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.server.close()
+
+
+class FirstByteRecorder:
+    """A TCP server that records the first byte of each connection, or "" when it closes first."""
+
+    def __init__(self):
+        self.server = socket.create_server((LOOPBACK, 0))
+        self.port = self.server.getsockname()[1]
+        self.lines = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
+
+    def answer(self, connection):
+        with connection:
+            connection.settimeout(2)
+            try:
+                self.lines.append(connection.recv(1).hex())
+            except TimeoutError:
+                self.lines.append("silent")
+            except OSError:
+                self.lines.append("")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.server.close()
+
+
+def _connect_status(proxy, port, recorder):
+    """Sends a CONNECT and keeps the client open until the dialer proxy sees a request."""
+    try:
+        with socket.create_connection((LOOPBACK, proxy), timeout=5) as client:
+            client.sendall(f"CONNECT 198.51.100.9:{port} HTTP/1.1\r\nHost: 198.51.100.9:{port}\r\n\r\n".encode())
+            status = client.recv(64).split(b"\r\n", 1)[0].decode(errors="replace").split(" ")[1]
+            deadline = time.monotonic() + 3
+            while not recorder.lines and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return status
+    except (OSError, IndexError):
+        return None
+
+
+def exercise_dial_ports(binary, running_service, check_config):
+    """Dial each server port through a recording HTTP CONNECT dialer proxy."""
+    results = {}
+    with stream_origin() as ready:
+        for variant, port in DIAL_PORTS.items():
+            for protocol in DIAL_PROTOCOLS:
+                with ConnectRecorder() as recorder:
+                    proxy, = available_ports(1)
+                    cfg = json.dumps({
+                        "mixed-port": proxy,
+                        "proxies": [
+                            {"name": "rec", "type": "http", "server": LOOPBACK, "port": recorder.port},
+                            {"name": "x", "server": LOOPBACK, "port": port, "dialer-proxy": "rec", **PROTOCOLS[protocol]},
+                        ],
+                        "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,x"],
+                    })
+                    key = f"leniency-dial-{variant}-{protocol}"
+                    checked = check_config(binary, cfg)
+                    if checked["exit"]:
+                        results[key] = {"config": checked["exit"]}
+                        continue
+                    with running_service(binary, cfg, proxy):
+                        wait_for_stream(proxy, ready)
+                        status = _connect_status(proxy, 80, recorder)
+                    # Retries repeat the same request a varying number of times, and a dial cut
+                    # short by shutdown may connect without a request.
+                    results[key] = {"status": status, "connects": sorted(set(filter(None, recorder.lines)))}
+    return results
+
+
+def exercise_pin_dials(binary, running_service):
+    """Record what a server sees from proxies whose certificate pin is unusable."""
+    results = {}
+    with stream_origin() as ready:
+        for label in PIN_DIALS:
+            with FirstByteRecorder() as recorder:
+                proxy, = available_ports(1)
+                cfg = json.dumps({
+                    "mixed-port": proxy,
+                    "proxies": [{"name": "x", "server": LOOPBACK, "port": recorder.port, **PINNED[label]}],
+                    "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,x"],
+                })
+                with running_service(binary, cfg, proxy):
+                    wait_for_stream(proxy, ready)
+                    _connect_status(proxy, 80, recorder)
+                    time.sleep(0.3)
+                results[f"leniency-pin-dial-{label}"] = sorted(set(recorder.lines))
+    return results
 
 
 def exercise_proxy_leniency(binary, running_service, check_config):
@@ -234,4 +383,6 @@ def exercise_proxy_leniency(binary, running_service, check_config):
                 "group": proxies.get("g", {}).get("all"),
                 "type": proxies.get("", {}).get("type"),
             }
+    results.update(exercise_dial_ports(binary, running_service, check_config))
+    results.update(exercise_pin_dials(binary, running_service))
     return results

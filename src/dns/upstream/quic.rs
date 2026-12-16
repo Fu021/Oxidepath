@@ -106,7 +106,7 @@ impl QuicServer {
     {
         let mut outgoing = request.clone();
         outgoing.metadata.id = 0;
-        let payload = outgoing.to_vec().map_err(io::Error::other)?;
+        let payload = crate::dns::payload::encode_query(&outgoing).map_err(io::Error::other)?;
         if payload.len() > MAX_DNS_PACKET {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

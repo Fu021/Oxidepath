@@ -658,6 +658,7 @@ impl CertDecompressor for ZstdDecompressor {
 pub(super) struct Client {
     transport: Transport,
     name: ServerName<'static>,
+    pin: tls::PinGate,
 }
 
 enum Transport {
@@ -681,6 +682,7 @@ impl Client {
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let pin = tls::PinGate::new(options.fingerprint);
         let settings = client_settings(directory, &options)?;
         let transport = match ech {
             Some(source) => Transport::Ech {
@@ -691,7 +693,11 @@ impl Client {
             },
             None => Transport::Tls(Self::config(&settings, profile, None, http1_only)?),
         };
-        Ok(Self { transport, name })
+        Ok(Self {
+            transport,
+            name,
+            pin,
+        })
     }
 
     fn config(
@@ -722,6 +728,7 @@ impl Client {
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
+        self.pin.check()?;
         let tls = match &self.transport {
             Transport::Tls(config) => Arc::clone(config),
             Transport::Ech {
@@ -747,6 +754,7 @@ impl Client {
 pub(super) struct ShadowV2Client {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
+    pin: tls::PinGate,
 }
 
 impl ShadowV2Client {
@@ -768,6 +776,7 @@ impl ShadowV2Client {
         Ok(Self {
             config: Arc::new(config),
             name,
+            pin: tls::PinGate::new(options.fingerprint),
         })
     }
 
@@ -775,6 +784,7 @@ impl ShadowV2Client {
         &self,
         stream: shadowtls::V2Handshake<Io>,
     ) -> io::Result<shadowtls::V2Stream<Io>> {
+        self.pin.check()?;
         let stream =
             shaped_tls::Stream::connect(stream, Arc::clone(&self.config), self.name.clone())
                 .await?;
