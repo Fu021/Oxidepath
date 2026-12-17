@@ -1,3 +1,4 @@
+mod age;
 mod cli_tools;
 mod config;
 mod controller;
@@ -43,8 +44,9 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -post-down  Run a shell command before exit\n\
                      -m  Accepted for mihomo compatibility\n\
                      -ext-ctl-pipe  Accepted for mihomo compatibility\n\
-                     -age-secret-key  Accepted for mihomo compatibility\n\
+                     -age-secret-key  Set age secret keys that decrypt the configuration\n\
                      -v  Print the version\n\
+                     age keygen|keygen-pq|convert|decrypt|encrypt  Manage age keys and encrypted files\n\
                      convert-ruleset <behavior> <format> <source> <target>  Convert a rule set to or from MRS\n\
                      generate <kind>  Print new keys (uuid, ss-password, reality-keypair, wg-keypair,\n\
                      \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair)";
@@ -62,6 +64,7 @@ struct Options {
     secret: Option<String>,
     post_up: Option<String>,
     post_down: Option<String>,
+    age_secret_key: Option<String>,
     check: bool,
     version: bool,
 }
@@ -189,8 +192,8 @@ fn parse_flags(arguments: Vec<OsString>) -> Result<Options, FlagOutcome> {
                     "secret" => options.secret = Some(text),
                     "post-up" => options.post_up = Some(text),
                     "post-down" => options.post_down = Some(text),
-                    // Named pipes and age-encrypted configurations are not
-                    // available here; mihomo also ignores pipes on Linux.
+                    "age-secret-key" => options.age_secret_key = Some(text),
+                    // mihomo also ignores named pipes on Linux.
                     _ => {}
                 }
             }
@@ -294,15 +297,15 @@ fn read_configuration(
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let subcommand = arguments.first().and_then(|first| first.to_str());
-    if let Some(command @ ("generate" | "convert-ruleset")) = subcommand {
+    if let Some(command @ ("generate" | "convert-ruleset" | "age")) = subcommand {
         let rest: Vec<String> = arguments[1..]
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
-        std::process::exit(if command == "generate" {
-            cli_tools::generate(&rest)
-        } else {
-            cli_tools::convert_ruleset(&rest)
+        std::process::exit(match command {
+            "generate" => cli_tools::generate(&rest),
+            "age" => cli_tools::age(&rest),
+            _ => cli_tools::convert_ruleset(&rest),
         });
     }
     let options = match parse_flags(arguments) {
@@ -319,6 +322,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     if options.version {
         println!("oxidepath {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    // As in mihomo, keys that fail to parse are still kept and make encrypted
+    // configurations fail to decrypt.
+    let age_secret_key = options
+        .age_secret_key
+        .clone()
+        .or_else(|| env::var("CLASH_AGE_SECRET_KEY").ok())
+        .filter(|key| !key.is_empty());
+    if let Some(key) = age_secret_key {
+        if let Err(error) = age::verify_secret_key(&key) {
+            eprintln!("Parse age-secret-key error: {error}");
+        }
+        age::set_global_secret_keys(vec![key]);
     }
 
     let (directory, mut path) = configuration_location(&options);

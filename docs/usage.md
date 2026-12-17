@@ -80,7 +80,7 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 ### 命令行解析、启动脚本和密钥生成
 
-命令行参数按 Go `flag` 的规则解析：单短横线和双短横线等价，取值可写在等号后或下一个参数中，布尔参数接受 `true`、`false`、`1`、`0` 等写法。`-ext-ctl-routing-mark` 可用 `0x`、`0o` 或 `0` 前缀写其他进制。遇到第一个非参数或 `--` 后停止解析，余下内容会被忽略。`-h` 打印用法并以状态 `0` 退出；未知参数、缺少取值或取值无效时打印错误和用法，以状态 `2` 退出。`-v` 打印版本。`-m`、`-ext-ctl-pipe` 和 `-age-secret-key` 只为兼容而接受，不改变运行行为。
+命令行参数按 Go `flag` 的规则解析：单短横线和双短横线等价，取值可写在等号后或下一个参数中，布尔参数接受 `true`、`false`、`1`、`0` 等写法。`-ext-ctl-routing-mark` 可用 `0x`、`0o` 或 `0` 前缀写其他进制。遇到第一个非参数或 `--` 后停止解析，余下内容会被忽略。`-h` 打印用法并以状态 `0` 退出；未知参数、缺少取值或取值无效时打印错误和用法，以状态 `2` 退出。`-v` 打印版本。`-m` 和 `-ext-ctl-pipe` 只为兼容而接受，不改变运行行为。`-age-secret-key` 的用法见[加密配置和订阅](#加密配置和订阅)。
 
 `-post-up` 和 `-post-down` 用 `sh -c` 执行命令，也可设置 `CLASH_POST_UP` 和 `CLASH_POST_DOWN`。命令行参数优先，空值视为未设置。`-post-up` 在监听器和控制器启动后执行，失败时打印命令输出并以状态 `1` 退出，此时不执行 `-post-down`。`-post-down` 在收到 `SIGINT` 或 `SIGTERM` 正常退出时执行，执行时代理监听端口仍保持打开。`-t` 检查配置时不执行这两个命令。
 
@@ -101,7 +101,37 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 | `generate vless-x25519 [私钥]` | VLESS 加密的 X25519 私钥与公钥，以及对应配置片段 |
 | `generate sudoku-keypair` | Sudoku 的私钥与公钥 |
 
-`convert-ruleset` 的用法见[加载规则集](#加载规则集)。`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
+`convert-ruleset` 的用法见[加载规则集](#加载规则集)，`age` 子命令见[加密配置和订阅](#加密配置和订阅)。`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
+
+### 加密配置和订阅
+
+主配置和代理订阅可用 [age](https://age-encryption.org) 加密为 ASCII 封装格式，以 `-----BEGIN AGE ENCRYPTED FILE-----` 开头。先生成密钥，再用公钥加密：
+
+```sh
+oxidepath age keygen > key.txt          # X25519 身份，输出创建时间、公钥和私钥
+oxidepath age keygen-pq > key-pq.txt    # ML-KEM-768 与 X25519 混合身份
+oxidepath age convert "$(cat key.txt)"  # 由私钥推导公钥
+oxidepath age encrypt age1... config.yaml config.age
+oxidepath age decrypt "$(cat key.txt)" config.age -
+```
+
+`encrypt` 与 `decrypt` 的源文件和目标文件都可用 `-` 表示标准输入或输出，写出的文件权限为 `0644`。公钥或私钥参数可包含多行，空行和 `#` 开头的行会被忽略。混合身份与 X25519 公钥不能用于同一个文件。参数缺失或密钥、文件无效时，程序打印 `panic:` 开头的错误并以状态 `2` 退出；未知动作不输出任何内容。
+
+启动时用 `-age-secret-key` 或环境变量 `CLASH_AGE_SECRET_KEY` 提供私钥，命令行参数优先。加密的配置文件、标准输入、`-config` 与 `CLASH_CONFIG_STRING`，以及 `PUT /configs` 的 `payload` 和 `path` 都会先解密再解析。未以封装头开头的内容按明文处理。私钥无法解析时只打印错误并继续启动，但遇到加密内容会解密失败。
+
+```sh
+oxidepath -f config.age -age-secret-key "$(cat key.txt)"
+```
+
+文件和 HTTP(S) 订阅可用 `age-secret-key` 指定订阅自己的私钥，解密时先尝试该私钥，再尝试启动时提供的私钥。订阅私钥无效时配置检查失败。解密失败的订阅不会替换已加载的节点。HTTP(S) 缓存保存下载时的加密内容。
+
+```yaml
+proxy-providers:
+  nodes:
+    type: file
+    path: nodes.age
+    age-secret-key: AGE-SECRET-KEY-1...
+```
 
 ## 入站认证与局域网监听
 

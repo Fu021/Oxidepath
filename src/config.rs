@@ -296,6 +296,9 @@ impl Config {
         geodata: Geodata,
         overrides: Option<&ControllerOverrides>,
     ) -> Result<Self, Box<dyn Error>> {
+        let input = crate::age::decrypt(input.as_bytes(), &[])
+            .map_err(|error| format!("decrypt config error: {error}"))?;
+        let input = std::str::from_utf8(&input)?;
         let mut raw: RawConfig = serde_saphyr::from_str(input)?;
         if let Some(overrides) = overrides {
             if let Some(address) = &overrides.address {

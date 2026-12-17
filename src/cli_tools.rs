@@ -20,6 +20,98 @@ pub(crate) fn convert_ruleset(args: &[String]) -> i32 {
     finish(crate::rules::provider::convert::main(args))
 }
 
+/// Runs `age` with the arguments after the subcommand; unknown actions do nothing.
+pub(crate) fn age(args: &[String]) -> i32 {
+    finish(run_age(args))
+}
+
+fn run_age(args: &[String]) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let index_error = |index: usize| {
+        format!(
+            "runtime error: index out of range [{index}] with length {}",
+            args.len()
+        )
+    };
+    let Some(action) = args.first() else {
+        return Err("Using: age keygen/keygen-pq/convert/decrypt/encrypt".into());
+    };
+    match action.as_str() {
+        "keygen" | "keygen-pq" => {
+            let (secret, public) = if action == "keygen" {
+                crate::age::generate_x25519()
+            } else {
+                crate::age::generate_hybrid()
+            };
+            let created = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            print!("# created: {created}\n# public key: {public}\n{secret}\n");
+        }
+        "convert" => {
+            let secret = args.get(1).ok_or_else(|| index_error(1))?;
+            for public in crate::age::public_keys(secret)? {
+                println!("{public}");
+            }
+        }
+        "decrypt" | "encrypt" => {
+            if args.len() < 3 {
+                return Err(if action == "decrypt" {
+                    "Using: age decrypt <secret_key> <source_file> <target_file>".into()
+                } else {
+                    "Using: age encrypt <public_key> <source_file> <target_file>".into()
+                });
+            }
+            let data = if args[2] == "-" {
+                let mut data = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut data)
+                    .map_err(|error| error.to_string())?;
+                data
+            } else {
+                std::fs::read(&args[2]).map_err(|error| go_path_error("open", &args[2], &error))?
+            };
+            let result = if action == "decrypt" {
+                crate::age::decrypt(&data, &[&args[1]])?.into_owned()
+            } else {
+                crate::age::encrypt(&data, &args[1])?
+            };
+            let target = args.get(3).ok_or_else(|| index_error(3))?;
+            if target == "-" {
+                std::io::stdout()
+                    .write_all(&result)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                write_file(target, &result)
+                    .map_err(|error| go_path_error("open", target, &error))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Writes like Go's `os.WriteFile(name, data, 0644)`.
+fn write_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    options.open(path)?.write_all(data)
+}
+
+/// Formats an I/O error like Go's `*PathError`.
+fn go_path_error(operation: &str, path: &str, error: &std::io::Error) -> String {
+    let message = match error.kind() {
+        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        std::io::ErrorKind::IsADirectory => "is a directory".to_owned(),
+        _ => error.to_string(),
+    };
+    format!("{operation} {path}: {message}")
+}
+
 fn finish(result: Result<(), String>) -> i32 {
     match result {
         Ok(()) => 0,

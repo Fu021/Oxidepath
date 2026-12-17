@@ -236,6 +236,8 @@ pub(crate) struct RawProvider {
     health_check: HealthCheck,
     #[serde(rename = "override")]
     overrides: Option<Overrides>,
+    #[serde(default)]
+    age_secret_key: String,
 }
 
 #[derive(Default)]
@@ -402,6 +404,7 @@ pub(crate) struct ProxyProvider {
     directory: PathBuf,
     filters: Filters,
     overrides: Overrides,
+    age_secret_key: String,
     state: RwLock<State>,
     refresh: Mutex<()>,
 }
@@ -417,6 +420,10 @@ impl ProxyProvider {
             return Err(invalid("invalid proxy provider name"));
         }
         let filters = Filters::new(&raw.filter, &raw.exclude_filter, &raw.exclude_type)?;
+        if !raw.age_secret_key.is_empty() {
+            crate::age::verify_secret_key(&raw.age_secret_key)
+                .map_err(|error| invalid(format!("invalid age-secret-key: {error}")))?;
+        }
         let mut overrides = raw.overrides.unwrap_or_default();
         if overrides.dialer_proxy.is_none() && !raw.dialer_proxy.is_empty() {
             overrides.dialer_proxy = Some(raw.dialer_proxy);
@@ -486,6 +493,7 @@ impl ProxyProvider {
             directory: directory.to_owned(),
             filters,
             overrides,
+            age_secret_key: raw.age_secret_key,
             state: RwLock::new(State {
                 entries,
                 generation: 0,
@@ -537,7 +545,9 @@ impl ProxyProvider {
         struct ProxyFile {
             proxies: Vec<serde_json::Value>,
         }
-        let contents = str::from_utf8(contents).map_err(invalid)?;
+        let contents = crate::age::decrypt(contents, &[&self.age_secret_key])
+            .map_err(|error| invalid(format!("decrypt config error: {error}")))?;
+        let contents = str::from_utf8(&contents).map_err(invalid)?;
         let values = match serde_saphyr::from_str::<ProxyFile>(contents) {
             Ok(file) => file.proxies,
             Err(_) => super::subscription::parse(contents)?,
