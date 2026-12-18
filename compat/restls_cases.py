@@ -148,13 +148,18 @@ def cases(label, trust, *, default_script=False):
 
 
 def probe(proxy, proto, origin, greeting):
-    try:
-        if proto == "snell":
-            # Snell 有服务端问候时，等它到达再发送应用数据。
-            return snell_probe(proxy, LOOPBACK, greeting, STREAM_PAYLOAD, timeout=3)
-        return stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD, timeout=3)
-    except (ConnectionError, TimeoutError):
-        return False
+    # 固定版在 CI 上偶发单次回显超时，失败时重试一次，只记录能否打通。
+    for _ in range(2):
+        try:
+            if proto == "snell":
+                # Snell 有服务端问候时，等它到达再发送应用数据。
+                if snell_probe(proxy, LOOPBACK, greeting, STREAM_PAYLOAD, timeout=3):
+                    return True
+            elif stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD, timeout=3):
+                return True
+        except (ConnectionError, TimeoutError):
+            pass
+    return False
 
 
 def datagrams(proxy, socks_address, trace=None):

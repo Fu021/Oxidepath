@@ -7,6 +7,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 
 from controller_cases import LOOPBACK, SECRET, request as controller_request
 from dns_cases import dns_query, dns_upstream, upstream_response
@@ -138,6 +139,16 @@ def _try_connect(proxy_port, host, target_port):
             return buf == REPLY
     except Exception:
         return False
+
+
+def _wait_running(proxy_port, ready_port):
+    # 固定版先开监听，tunnel 进入 Running 前到达的连接会被直接丢弃。
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if _try_connect(proxy_port, LOOPBACK, ready_port):
+            return
+        time.sleep(0.05)
+    raise RuntimeError("proxy did not start forwarding")
 
 
 def exercise_tls_ca_and_experimental(binary, running_service, check_config, echo_origin):
@@ -272,7 +283,8 @@ def exercise_tls_ca_and_experimental(binary, running_service, check_config, echo
             rule_thread.join(2)
 
         # 4. experimental.dialer-ip4p-convert (direct literal, DNS AAAA, and proxy server)
-        with echo_origin() as origin:
+        with echo_origin() as origin, echo_origin() as ready:
+            ready_port = ready.server_address[1]
             relay = _SimpleHttpRelay()
             try:
                 origin_ip4p = _encode_ip4p(LOOPBACK, origin.server_address[1])
@@ -293,6 +305,7 @@ def exercise_tls_ca_and_experimental(binary, running_service, check_config, echo
                             "rules": ["MATCH,DIRECT"],
                         }
                         with running_service(binary, json.dumps(cfg), mixed):
+                            _wait_running(mixed, ready_port)
                             lit_ok = _try_connect(mixed, origin_ip4p, 9)
                             dns_ok = _try_connect(mixed, "ip4p.test", 9)
 
@@ -306,9 +319,10 @@ def exercise_tls_ca_and_experimental(binary, running_service, check_config, echo
                                 "server": relay_ip4p,
                                 "port": 9,
                             }],
-                            "rules": ["MATCH,Ip4pRelay"],
+                            "rules": [f"DST-PORT,{ready_port},DIRECT", "MATCH,Ip4pRelay"],
                         }
                         with running_service(binary, json.dumps(cfg2), mixed):
+                            _wait_running(mixed, ready_port)
                             proxy_ok = _try_connect(mixed, LOOPBACK, origin.server_address[1])
 
                         results[f"experimental-ip4p-{str(enabled).lower()}"] = {
