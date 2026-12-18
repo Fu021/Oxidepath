@@ -1,6 +1,7 @@
 import hashlib
 import shutil
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -22,8 +23,16 @@ def cached_archive(cache, name, url, sha256):
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as download:
         temporary = Path(download.name)
     try:
-        with urllib.request.urlopen(url, timeout=60) as response, temporary.open("wb") as download:
-            shutil.copyfileobj(response, download)
+        # CI 网络偶有超时，下载失败时重试两次。
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=60) as response, temporary.open("wb") as download:
+                    shutil.copyfileobj(response, download)
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(5)
         verify_archive(temporary, sha256)
         temporary.replace(archive)
     finally:

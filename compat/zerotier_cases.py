@@ -438,7 +438,7 @@ def observe(binary):
                     f"ip addr add {ROOT_IP}/24 dev d0", "ip link set d0 up"):
         subprocess.run(command.split(), check=True)
     results = {}
-    with tempfile.TemporaryDirectory(dir=ROOT.parent / "tmp") as temporary, echo_servers() as echo:
+    with tempfile.TemporaryDirectory() as temporary, echo_servers() as echo:
         directory = Path(temporary)
         with zerotier_node(directory) as (controller, network, planet), dns_server(PEER_IP):
             controller.authorize(network, IDENTITY_A.split(":")[0], SELF_IP)

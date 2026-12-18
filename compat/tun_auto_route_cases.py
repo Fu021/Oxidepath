@@ -283,6 +283,17 @@ def redirect_tcp(namespace, target, port, controller):
             assert client.wait(timeout=10) == 0
 
 
+def first_redirect_tcp(namespace, target, port, controller):
+    """The first redirected connection after start; mihomo installs the redirect table before
+    its tunnel runs and drops connections that arrive in between."""
+    for attempt in range(3):
+        try:
+            return redirect_tcp(namespace, target, port, controller)
+        except AssertionError:
+            if attempt == 2:
+                raise
+
+
 def nft_tables():
     result = subprocess.run(["nft", "-j", "list", "tables"], check=True, capture_output=True)
     return {(entry["table"]["family"], entry["table"]["name"])
@@ -310,6 +321,7 @@ def auto_redirect_cases(binary, settings, mixed, controller):
             wait_for_controller(controller)
             wait_for_redirect_table(before)
             result["redirect-enabled"] = request(controller, "/configs")["body"]["tun"].get("auto-redirect")
+            first_redirect_tcp([], IPV4, port, controller)
             for label, target, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
                 result[f"redirect-{label}-local-tcp"] = redirect_tcp([], target, service, controller)
                 result[f"redirect-{label}-forwarded-tcp"] = redirect_tcp(namespace, target, service, controller)
@@ -326,7 +338,7 @@ def auto_redirect_cases(binary, settings, mixed, controller):
         with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
             wait_for_controller(controller)
             wait_for_redirect_table(before)
-            assert redirect_tcp([], IPV4, port, controller)["egress"] == f"{EGRESS4} echo"
+            assert first_redirect_tcp([], IPV4, port, controller)["egress"] == f"{EGRESS4} echo"
             response = update(controller, payload=json.dumps(settings))
             result["redirect-disable"] = response
             result["redirect-tables-after-reload"] = nft_tables() == before
@@ -377,6 +389,7 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
             _, table = (nft_tables() - before).pop()
             result["mark-included-ipv4"] = wait_for_redirect_set(table, "inet4_route_address_set", [IPV4])
             result["mark-included-ipv6"] = wait_for_redirect_set(table, "inet6_route_address_set", [IPV6])
+            first_redirect_tcp([], IPV4, port, controller)
             for label, address, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
                 result[f"mark-{label}-local-tcp"] = redirect_tcp([], address, service, controller)
                 result[f"mark-{label}-forwarded-tcp"] = redirect_tcp(namespace, address, service, controller)
@@ -448,7 +461,7 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
             }
             result["mark-excluded-tcp"] = echo(IPV4, port, "tcp")
             result["mark-default-udp"] = echo(IPV4, port, "udp")
-            assert redirect_tcp([], IPV6, port6, controller)["egress"] == f"{EGRESS6} echo"
+            assert first_redirect_tcp([], IPV6, port6, controller)["egress"] == f"{EGRESS6} echo"
         assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
     return result
 

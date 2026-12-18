@@ -317,7 +317,7 @@ def observe(binary):
                     f"ip addr add {SUBNET_IP}/24 dev d0", "ip link set d0 up"):
         subprocess.run(command.split(), check=True)
     results = {}
-    with tempfile.TemporaryDirectory(dir=ROOT.parent / "tmp") as temporary, echo_servers() as echo:
+    with tempfile.TemporaryDirectory() as temporary, echo_servers() as echo:
         directory = Path(temporary)
         peer = install_peer(directory)
         listen, mixed, dns, controller = available_ports(4)
