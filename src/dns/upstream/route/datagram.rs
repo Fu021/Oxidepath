@@ -150,7 +150,7 @@ impl Datagram {
                 Transport::WireGuard(Box::new(proxy.associate(config, routed).await?))
             }
             Entry::EasyTier(proxy) => {
-                Transport::EasyTier(Box::new(proxy.associate(config, routed).await?))
+                Transport::EasyTier(Box::new(Box::pin(proxy.associate(config, routed)).await?))
             }
             Entry::Mieru(proxy) => {
                 Transport::Mieru(Box::new(proxy.associate(config, routed).await?))

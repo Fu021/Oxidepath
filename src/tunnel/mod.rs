@@ -635,7 +635,9 @@ async fn dial_policy_endpoint(
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
             if let Entry::EasyTier(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                // 装箱避免 EasyTier 的大型 future 撑大所有出站拨号的状态机。
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {

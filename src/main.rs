@@ -391,7 +391,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("configuration test is successful");
         return Ok(());
     }
+    // 调试构建中深层入站→出站 future 链会超过 tokio 默认 2 MiB 的工作线程栈；
+    // 只保留虚拟地址空间，未触及的页不占用内存。
     let restart = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(WORKER_STACK_SIZE)
         .enable_all()
         .build()?
         .block_on(runtime::run(
@@ -439,6 +442,8 @@ fn execute_restart(executable: PathBuf) -> io::Result<()> {
         command.spawn().map(|_| ())
     }
 }
+
+const WORKER_STACK_SIZE: usize = 8 << 20;
 
 fn main() -> ExitCode {
     match run() {

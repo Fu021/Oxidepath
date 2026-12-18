@@ -178,7 +178,13 @@ impl Server {
             Endpoint::Quic(server) => server.exchange(&dialer, req).await?,
             Endpoint::Rcode(code) => rcode_response(req, *code),
             Endpoint::EasyTier(name) => {
-                crate::outbound::easytier_dns(name, req, &resolver.config, Some(&resolver)).await?
+                Box::pin(crate::outbound::easytier_dns(
+                    name,
+                    req,
+                    &resolver.config,
+                    Some(&resolver),
+                ))
+                .await?
             }
             Endpoint::System => system_exchange(req, bootstrap.listen)
                 .await
