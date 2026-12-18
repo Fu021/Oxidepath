@@ -65,6 +65,7 @@ from legacy_inbound_cases import exercise_legacy_inbound
 from ntp_cases import exercise_clock_skew, exercise_ntp
 from cli_tools_cases import exercise_cli_tools
 from age_cases import exercise_age
+from easytier_cases import exercise_easytier, exercise_easytier_config
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import (
@@ -980,6 +981,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_config_string(binary))
     results.update(exercise_cli_tools(binary))
     results.update(exercise_age(binary, running_service))
+    results.update(exercise_easytier_config(binary))
+    results.update(exercise_easytier(binary))
     results.update(exercise_controller_overrides(binary))
     results.update(exercise_controller_unix(binary, running_process, check_config))
     results.update(exercise_controller_tls(binary, running_process, check_config))

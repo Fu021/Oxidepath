@@ -389,7 +389,8 @@ async fn read_loop(
                 }
             }
             (_, Some(session)) => {
-                if session.send(segment).await.is_err() {
+                let sent = session.send(segment).await;
+                if sent.is_err() {
                     underlay.unregister(id);
                 }
             }

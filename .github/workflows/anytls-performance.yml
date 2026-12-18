@@ -88,12 +88,14 @@ jobs:
             ~/.cargo/git/db
             ${{ runner.temp }}/oxidepath-relay-baseline-target/release
             ${{ runner.temp }}/oxidepath-relay-target/release
-          key: encrypted-relay-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: encrypted-relay-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            encrypted-relay-${{ matrix.os }}-rust1.89.0-
+            encrypted-relay-${{ matrix.os }}-rust1.95.0-
       - name: Build main and relay experiment
         run: |
-          rustup toolchain install 1.89.0 --profile minimal
+          rustup toolchain install 1.95.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
           features=(--features bench-anytls-relay)
           default_baseline=74b9571ee0d7302a6771b8dc574cd0511ed2c483
           if [[ "$PROFILE" != full && "$PROFILE" != x86-stress ]]; then
@@ -112,10 +114,10 @@ jobs:
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/oxidepath-main"
           baseline_target="$RUNNER_TEMP/oxidepath-relay-baseline-target"
           candidate_target="$RUNNER_TEMP/oxidepath-relay-target"
-          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.95.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-main/Cargo.toml"
           cp "$baseline_target/release/oxidepath" "$RUNNER_TEMP/oxidepath-main-bin"
-          CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked "${features[@]}"
+          CARGO_TARGET_DIR="$candidate_target" cargo +1.95.0 build --release --locked "${features[@]}"
           baseline_hash=$(sha256sum "$RUNNER_TEMP/oxidepath-main-bin" | cut -d ' ' -f1)
           candidate_hash=$(sha256sum "$candidate_target/release/oxidepath" | cut -d ' ' -f1)
           jq --arg baseline "$baseline" --arg candidate "$GITHUB_SHA" \

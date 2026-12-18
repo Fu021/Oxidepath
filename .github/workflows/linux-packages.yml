@@ -32,9 +32,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install 1.89.0 --profile minimal
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
       - name: Build release binary
-        run: cargo +1.89.0 build --locked --release --bin oxidepath
+        run: cargo +1.95.0 build --locked --release --bin oxidepath
       - name: Package binary and checksum
         env:
           ARCH: ${{ matrix.arch }}

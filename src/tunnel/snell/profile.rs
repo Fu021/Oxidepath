@@ -272,7 +272,7 @@ impl Profile {
     pub fn padding_length(&self, seq: u32, payload: usize, prefix: usize, first: bool) -> usize {
         let mut padding = if seq < self.pad_count
             || payload > 0 && payload <= self.small_limit
-            || seq % self.pad_interval == 0
+            || seq.is_multiple_of(self.pad_interval)
         {
             pick(
                 self.ns.prf(34, seq, payload as u32),

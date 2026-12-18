@@ -10,11 +10,11 @@ use crate::{
     dns::upstream::{MAX_DNS_PACKET, parse_response},
     egress,
     outbound::{
-        AnyTlsAssociation, Entry, GostRelayAssociation, IpAssociation, LocalKind, MieruAssociation,
-        MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation, Socks5Association,
-        SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
-        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
-        encode_socks_address,
+        AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
+        LocalKind, MieruAssociation, MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation,
+        Socks5Association, SsrAssociation, SudokuAssociation, TrojanAssociation,
+        TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
+        WireGuardAssociation, encode_socks_address,
     },
     tunnel::{Target, hysteria, hysteria2, quic, snell},
 };
@@ -55,6 +55,7 @@ enum Transport {
     Vless(Box<VlessAssociation>),
     Vmess(Box<VmessAssociation>),
     WireGuard(Box<WireGuardAssociation>),
+    EasyTier(Box<EasyTierAssociation>),
 }
 
 struct Socks {
@@ -148,6 +149,9 @@ impl Datagram {
             Entry::WireGuard(proxy) => {
                 Transport::WireGuard(Box::new(proxy.associate(config, routed).await?))
             }
+            Entry::EasyTier(proxy) => {
+                Transport::EasyTier(Box::new(proxy.associate(config, routed).await?))
+            }
             Entry::Mieru(proxy) => {
                 Transport::Mieru(Box::new(proxy.associate(config, routed).await?))
             }
@@ -198,6 +202,7 @@ impl Datagram {
             Transport::Vless(proxy) => proxy.send(address, packet).await,
             Transport::Vmess(proxy) => proxy.send(address, packet).await,
             Transport::WireGuard(proxy) => proxy.send(address, packet).await,
+            Transport::EasyTier(proxy) => proxy.send(address, packet).await,
         }
     }
 
@@ -229,6 +234,7 @@ impl Datagram {
                 Transport::Vless(proxy) => proxy.receive().await?,
                 Transport::Vmess(proxy) => proxy.receive().await?,
                 Transport::WireGuard(proxy) => proxy.receive().await?,
+                Transport::EasyTier(proxy) => proxy.receive().await?,
             };
             if source == self.address {
                 return Ok(data);

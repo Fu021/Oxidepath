@@ -634,6 +634,10 @@ async fn dial_policy_endpoint(
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
+            if let Entry::EasyTier(proxy) = proxy.as_ref() {
+                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                return Ok((chained_stream(Box::new(stream)), remote));
+            }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -734,6 +738,7 @@ async fn dial_policy_endpoint(
             | Entry::Vless(_)
             | Entry::Vmess(_)
             | Entry::WireGuard(_)
+            | Entry::EasyTier(_)
             | Entry::Mux(_)
             | Entry::Rematch(_) => unreachable!(),
         },

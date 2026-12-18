@@ -54,25 +54,27 @@ jobs:
             ~/.cargo/git/db
             ${{ runner.temp }}/oxidepath-baseline-target/release
             ${{ runner.temp }}/oxidepath-candidate-target/release
-          key: perf-v2-${{ matrix.os }}-rust1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: perf-v2-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            perf-v2-${{ matrix.os }}-rust1.89.0-
+            perf-v2-${{ matrix.os }}-rust1.95.0-
       - name: Build baseline and candidate
         id: build
         run: |
-          rustup toolchain install 1.89.0 --profile minimal
+          rustup toolchain install 1.95.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
           mkdir -p "$RUNNER_TEMP/oxidepath-baseline"
           baseline_commit=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
           git archive "$baseline_commit" | tar -x -C "$RUNNER_TEMP/oxidepath-baseline"
           baseline_target="$RUNNER_TEMP/oxidepath-baseline-target"
           candidate_target="$RUNNER_TEMP/oxidepath-candidate-target"
-          CARGO_TARGET_DIR="$baseline_target" cargo +1.89.0 build --release --locked \
+          CARGO_TARGET_DIR="$baseline_target" cargo +1.95.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
           baseline_binary="$baseline_target/release/oxidepath"
           candidate_binary="$baseline_binary"
           candidate_commit="$baseline_commit"
           if [[ "$COMPARE_CANDIDATE" == true ]]; then
-            CARGO_TARGET_DIR="$candidate_target" cargo +1.89.0 build --release --locked
+            CARGO_TARGET_DIR="$candidate_target" cargo +1.95.0 build --release --locked
             candidate_binary="$candidate_target/release/oxidepath"
             candidate_commit="$GITHUB_SHA"
             if cmp -s "$baseline_binary" "$candidate_binary"; then

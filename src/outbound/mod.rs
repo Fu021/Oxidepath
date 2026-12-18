@@ -2,6 +2,7 @@ mod anytls;
 mod datagram;
 mod dialing;
 mod disguise;
+mod easytier;
 mod gost_relay;
 mod group;
 mod grpc;
@@ -76,6 +77,8 @@ type V2rayHttpTransport<Io> =
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};
+pub(crate) use easytier::{Association as EasyTierAssociation, exchange_dns as easytier_dns};
+use easytier::{EasyTier, EasyTierOptions};
 pub(crate) use gost_relay::Association as GostRelayAssociation;
 use gost_relay::{GostRelay, GostRelayOptions};
 use group::{DEFAULT_TEST_URL, invalid};
@@ -178,6 +181,8 @@ enum RawAdapter {
     Vless(VlessOptions),
     Vmess(Box<VmessOptions>),
     WireGuard(WireGuardOptions),
+    #[serde(rename = "easytier")]
+    EasyTier(Box<EasyTierOptions>),
     Rematch(RematchOptions),
 }
 
@@ -231,6 +236,7 @@ pub(crate) enum Entry {
     Vless(Vless),
     Vmess(Box<Vmess>),
     WireGuard(Box<WireGuard>),
+    EasyTier(Box<EasyTier>),
     Rematch(Rematch),
     Mux(Box<mux::Mux>),
 }
@@ -260,6 +266,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
             Self::WireGuard(proxy) => &proxy.name,
+            Self::EasyTier(proxy) => &proxy.name,
             Self::Rematch(proxy) => &proxy.name,
             Self::Mux(proxy) => proxy.inner.name(),
         }
@@ -289,6 +296,7 @@ impl Entry {
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
             Self::WireGuard(_) => "WireGuard",
+            Self::EasyTier(_) => "EasyTier",
             Self::Rematch(_) => "Rematch",
             Self::Mux(proxy) => proxy.inner.kind(),
         }
@@ -316,6 +324,7 @@ impl Entry {
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
             Self::WireGuard(proxy) => proxy.udp,
+            Self::EasyTier(proxy) => proxy.udp,
             Self::Rematch(_) => true,
             Self::Mux(proxy) => !proxy.only_tcp || proxy.inner.supports_udp(),
         }
@@ -345,6 +354,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
             Self::WireGuard(proxy) => &proxy.server,
+            Self::EasyTier(proxy) => &proxy.server,
             Self::Rematch(_) => return None,
             Self::Mux(proxy) => return proxy.inner.server(),
         })
@@ -369,6 +379,7 @@ impl Entry {
             Self::TrustTunnel(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
             Self::WireGuard(proxy) => &proxy.dialer_proxy,
+            Self::EasyTier(proxy) => &proxy.dialer_proxy,
             Self::Vless(proxy) => &proxy.dialer_proxy,
             Self::Hysteria(proxy) => &proxy.dialer_proxy,
             Self::Hysteria2(proxy) => proxy.dialer_proxy(),
@@ -410,6 +421,7 @@ impl Entry {
             Self::Hysteria2(node) => Some(node.dialing()),
             Self::Hysteria(node) => Some(node.dialing()),
             Self::WireGuard(node) => Some(&node.dialing),
+            Self::EasyTier(node) => Some(&node.dialing),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }
@@ -439,6 +451,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
             Self::WireGuard(proxy) => &proxy.id,
+            Self::EasyTier(proxy) => &proxy.id,
             Self::Rematch(proxy) => &proxy.id,
             Self::Mux(proxy) => proxy.inner.id(),
         }
@@ -468,6 +481,7 @@ impl Entry {
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
             Self::WireGuard(proxy) => &proxy.health,
+            Self::EasyTier(proxy) => &proxy.health,
             Self::Rematch(proxy) => &proxy.health,
             Self::Mux(proxy) => proxy.inner.health(),
         }
@@ -522,6 +536,9 @@ impl Entry {
             RawAdapter::Vless(options) => Self::Vless(Vless::new(options, directory)?),
             RawAdapter::Vmess(options) => Self::Vmess(Box::new(Vmess::new(*options, directory)?)),
             RawAdapter::WireGuard(options) => Self::WireGuard(Box::new(WireGuard::new(options)?)),
+            RawAdapter::EasyTier(options) => {
+                Self::EasyTier(Box::new(EasyTier::new(*options, directory)?))
+            }
             RawAdapter::Rematch(options) => {
                 if options.name.is_empty()
                     || (options.target_rematch_name.is_none() && options.target_sub_rule.is_none())

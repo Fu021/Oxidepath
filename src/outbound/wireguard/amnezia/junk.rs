@@ -311,12 +311,12 @@ fn decode_bytes(value: &str) -> io::Result<Vec<u8>> {
 
 fn decode_hex(hex: &str, legacy: bool) -> io::Result<Vec<u8>> {
     if !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || (!legacy && (hex.is_empty() || hex.len() % 2 != 0))
+        || (!legacy && (hex.is_empty() || !hex.len().is_multiple_of(2)))
     {
         return Err(invalid("invalid AmneziaWG junk packet hex"));
     }
     let padded;
-    let hex = if hex.len() % 2 == 0 {
+    let hex = if hex.len().is_multiple_of(2) {
         hex
     } else {
         padded = format!("0{hex}");

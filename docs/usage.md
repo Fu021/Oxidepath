@@ -6,7 +6,7 @@
 
 从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
 
-使用 Rust 1.89 或更高版本，从本仓库安装开发版。
+使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要 `protoc`（Debian/Ubuntu 软件包 `protobuf-compiler`）。
 
 ```sh
 cargo install --path . --locked
@@ -1406,6 +1406,35 @@ v3 的 `rekey-timeout`、`rekey-after-time`、`reject-after-time`、`keepalive-t
 握手完成时，有待发送的数据可以直接作为确认。启用 `persistent-keepalive` 后，隧道启动时也会主动与尚无业务流量的对端握手。v3 在没有待发数据时发送的空确认沿用保活包的填充设置。
 
 v3 的重试耗尽与密钥过期边界、冷启动时的 `s4` 前缀和 Cookie 边界仍待验证。
+
+## 配置 EasyTier 出站
+
+EasyTier 出站使用上游 `easytier-core` 加入覆盖网络，通过其用户态协议栈转发 IPv4 TCP 和 UDP，不创建 TUN 网卡。`network-name` 必填，`network-secret` 为网络密码。`listeners` 和 `no-listener` 都省略时不监听；`no-listener: false` 时监听 `tcp://0.0.0.0:11010`。`peers` 和监听地址不能同时为空，不会隐式连接公共节点。
+
+```yaml
+proxies:
+  - name: et
+    type: easytier
+    network-name: office
+    network-secret: <网络密码>
+    ipv4: 10.144.0.2/24
+    hostname: laptop
+    peers:
+      - tcp://203.0.113.10:11010
+    udp: true
+
+dns:
+  nameserver:
+    - easytier://et
+```
+
+省略 `ipv4` 或设置 `dhcp: true` 时由网络分配地址。`proxy-networks` 声明本节点代理的子网，`exit-nodes`、`mapped-listeners` 以及 `enable-encryption`、`encryption-algorithm`、`private-mode`、`latency-first`、`disable-p2p`、KCP 与 QUIC 代理等开关会写入 EasyTier 配置。对端 URI 中的 `peer-public-key` 查询参数会转为对端公钥。设置 `local-private-key`、`local-public-key` 或对端公钥时自动启用安全模式；显式 `secure-mode: false` 与密钥同时出现会导致配置检查失败。
+
+实例在首次拨号或 DNS 查询时启动，失败后按 1 秒到 30 秒退避重试。首次拨号需等待对端路由，可能超时。实例编号保存在 `state-dir` 中的 `instance_id`，默认目录为主目录下的 `easytier/<节点名>`，路径须通过安全路径检查。
+
+目标可以是 IPv4 地址、对端主机名或 `<主机名>.et.net`。`tld-dns-zone` 可更换后缀。后缀内找不到的名称直接失败，其他域名通过 `proxy-server-nameserver` 解析为 IPv4。IPv6 目标不受支持。`easytier://<节点名>`（或 `et://`）上游按覆盖网络主机名应答 A 和 PTR 记录，TTL 为 60 秒，未知名称返回 NXDOMAIN。
+
+外层连接使用节点的 `interface-name` 和 `routing-mark`。设置 `dialer-proxy` 时，TCP 对端经该代理拨号，UDP 外层套接字和直连、手动监听不可用。不支持 FakeTCP。
 
 ## 配置 Hysteria2 入站
 

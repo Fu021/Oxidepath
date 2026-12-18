@@ -341,8 +341,11 @@ impl Direction {
     pub fn decode(&self, hints: [u8; 4]) -> Option<u8> {
         let sets = hints.map(|hint| &self.hint_sets[usize::from(hint & 127)]);
         let mut found = None;
-        for word in 0..5 {
-            let shared = sets[0][word] & sets[1][word] & sets[2][word] & sets[3][word];
+        let [first, second, third, fourth] = sets;
+        for (word, shared) in (first.iter().zip(second).zip(third).zip(fourth))
+            .map(|(((a, b), c), d)| a & b & c & d)
+            .enumerate()
+        {
             if shared == 0 {
                 continue;
             }

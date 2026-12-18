@@ -13,17 +13,17 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
-use tokio_util::{either::Either, sync::CancellationToken};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
     dns, egress,
     outbound::{
-        AnyTlsAssociation, Entry, GostRelayAssociation, IpAssociation, MieruAssociation,
-        MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation, Socks5Association,
-        Socks5Controls, Socks5Datagrams, SsrAssociation, SudokuAssociation, TrojanAssociation,
-        TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
-        WireGuardAssociation,
+        AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
+        MieruAssociation, MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation,
+        Socks5Association, Socks5Controls, Socks5Datagrams, SsrAssociation, SudokuAssociation,
+        TrojanAssociation, TrustTunnelAssociation, TuicAssociation, VlessAssociation,
+        VmessAssociation, WireGuardAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -186,13 +186,22 @@ enum PacketAssociation {
     ShadowQuic(Box<ShadowQuicAssociation>),
     Tuic(TuicAssociation),
     WireGuard(Box<WireGuardAssociation>),
+    EasyTier(Box<EasyTierAssociation>),
+}
+
+/// Associations that resolve targets inside their own IP tunnel.
+enum IpTunnel<'a> {
+    Ip(&'a IpAssociation),
+    WireGuard(&'a WireGuardAssociation),
+    EasyTier(&'a EasyTierAssociation),
 }
 
 impl PacketAssociation {
-    fn ip_tunnel(&self) -> Option<Either<&IpAssociation, &WireGuardAssociation>> {
+    fn ip_tunnel(&self) -> Option<IpTunnel<'_>> {
         match self {
-            Self::Ip(association) => Some(Either::Left(association)),
-            Self::WireGuard(association) => Some(Either::Right(association)),
+            Self::Ip(association) => Some(IpTunnel::Ip(association)),
+            Self::WireGuard(association) => Some(IpTunnel::WireGuard(association)),
+            Self::EasyTier(association) => Some(IpTunnel::EasyTier(association)),
             _ => None,
         }
     }
@@ -205,6 +214,7 @@ impl PacketAssociation {
             Self::ShadowQuic(association) => association.send(address, payload).await,
             Self::Tuic(association) => association.send(address, payload).await,
             Self::WireGuard(association) => association.send(address, payload).await,
+            Self::EasyTier(association) => association.send(address, payload).await,
         }
     }
 
@@ -216,6 +226,7 @@ impl PacketAssociation {
             Self::ShadowQuic(association) => association.receive().await,
             Self::Tuic(association) => association.receive().await,
             Self::WireGuard(association) => association.receive().await,
+            Self::EasyTier(association) => association.receive().await,
         }
     }
 }
@@ -632,13 +643,14 @@ pub(super) async fn run_session(
                 }
                 let ip_tunnel = if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::OpenVpn(_) | Entry::WireGuard(_))
+                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::OpenVpn(_) | Entry::WireGuard(_) | Entry::EasyTier(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
                             Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::OpenVpn(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
+                            Entry::EasyTier(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::EasyTier),
                             _ => unreachable!(),
                         }
                     };
@@ -677,8 +689,9 @@ pub(super) async fn run_session(
                     let ip_tunnel_resolver = ip_tunnel.as_ref().or(packet_association.as_ref()).and_then(PacketAssociation::ip_tunnel);
                     let lookup = tokio::time::timeout(Duration::from_secs(10), async {
                         match ip_tunnel_resolver {
-                            Some(Either::Left(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
-                            Some(Either::Right(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
+                            Some(IpTunnel::Ip(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
+                            Some(IpTunnel::WireGuard(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
+                            Some(IpTunnel::EasyTier(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             None if direct_route => config.lookup_direct(&target.host, target.port, resolver).await,
                             None => config.lookup(&target.host, target.port, resolver).await,
                         }

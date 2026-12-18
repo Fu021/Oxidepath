@@ -825,7 +825,8 @@ async fn websocket_stream<Report: Serialize>(
             message = socket.recv() => {
                 match message {
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() { break; }
+                        let sent = socket.send(Message::Pong(payload)).await;
+                        if sent.is_err() { break; }
                     }
                     Some(Ok(Message::Close(_))) => {
                         let _ = futures_util::SinkExt::flush(&mut socket).await;

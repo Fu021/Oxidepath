@@ -42,7 +42,7 @@
 ```sh
 mkdir -p .cache/benchmark-b576746
 git archive b576746 | tar -x -C .cache/benchmark-b576746
-cargo +1.89.0 build --release --locked \
+cargo +1.95.0 build --release --locked \
   --manifest-path .cache/benchmark-b576746/Cargo.toml \
   --target-dir .cache/benchmark-b576746/target
 for suite in direct anytls; do
@@ -65,7 +65,7 @@ done
 
 [独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。
 
-本地复跑先执行 `cargo +1.89.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计套接字读写调用的大小和次数。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计，x86 补测目录加 `--streams 8 64`。
+本地复跑先执行 `cargo +1.95.0 build --release --locked --features bench-anytls-relay`，再给 `benchmarks/bench.py --suite anytls --scenario anytls-tcp` 传入 `--anytls-relay-size 8 --anytls-relay-size 32 --anytls-relay-size 64`、各发布二进制和对应并发数。`benchmarks/bench_anytls_syscalls.py` 单独统计套接字读写调用的大小和次数。用 `benchmarks/plot_anytls_relay.py` 对归档目录复绘简体图并生成审计，x86 补测目录加 `--streams 8 64`。
 
 ### 加密协议对照
 

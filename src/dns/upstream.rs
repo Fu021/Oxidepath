@@ -63,6 +63,8 @@ enum Endpoint {
     Quic(Arc<QuicServer>),
     Rcode(ResponseCode),
     System,
+    /// The overlay DNS of the named EasyTier outbound.
+    EasyTier(String),
 }
 
 #[derive(PartialEq, Eq)]
@@ -91,6 +93,14 @@ impl Endpoint {
                 )?)));
             }
             "quic" => return Ok(Self::Quic(Arc::new(QuicServer::parse(value)?))),
+            "et" | "easytier" => {
+                let endpoint = url::Url::parse(address_only)?;
+                let name = endpoint.host_str().unwrap_or_default();
+                if name.is_empty() {
+                    return Err("missing EasyTier proxy name".into());
+                }
+                return Ok(Self::EasyTier(name.to_owned()));
+            }
             "rcode" => {
                 let endpoint = url::Url::parse(value)?;
                 let code = match endpoint.host_str() {
@@ -129,7 +139,7 @@ impl Endpoint {
             Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
             Self::Quic(server) => server.address(),
-            Self::Rcode(_) | Self::System => None,
+            Self::Rcode(_) | Self::System | Self::EasyTier(_) => None,
         };
         if address.is_some() && address == listen {
             return Err(format!("dns.{field} points to dns.listen").into());
@@ -167,6 +177,9 @@ impl Server {
             Endpoint::Http(server) => server.exchange(&dialer, req).await?,
             Endpoint::Quic(server) => server.exchange(&dialer, req).await?,
             Endpoint::Rcode(code) => rcode_response(req, *code),
+            Endpoint::EasyTier(name) => {
+                crate::outbound::easytier_dns(name, req, &resolver.config, Some(&resolver)).await?
+            }
             Endpoint::System => system_exchange(req, bootstrap.listen)
                 .await
                 .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
@@ -236,7 +249,7 @@ impl Upstreams {
                 Endpoint::Tls(tls) => tls.address().is_some(),
                 Endpoint::Http(http) => http.address().is_some(),
                 Endpoint::Quic(quic) => quic.address().is_some(),
-                Endpoint::Rcode(_) => false,
+                Endpoint::Rcode(_) | Endpoint::EasyTier(_) => false,
             };
             if !valid {
                 return Err("dns.default-nameserver requires numeric addresses".into());

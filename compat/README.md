@@ -6,7 +6,7 @@
 
 行为基准为 mihomo `v1.19.34`，提交 `0455d0d28c4526937380505153e65a843d8612e8`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
-使用 Python 3.11 或更高版本及 OpenSSL。ShadowsocksR 和 OpenVPN 回环夹具另需 Python 的 `cryptography`（Ubuntu 软件包 `python3-cryptography`）。运行 `cargo +1.89.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard、AmneziaWG 对端和 VMess Mux 客户端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径；`trusttunnel_fixture`、`masque_ip_fixture` 和 `shadowquic_fixture` 需与 `doh_h2_fixture` 位于同一目录。SSH 用例需要 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`，以当前用户在回环端口启动无特权 sshd。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
+使用 Python 3.11 或更高版本及 OpenSSL。ShadowsocksR 和 OpenVPN 回环夹具另需 Python 的 `cryptography`（Ubuntu 软件包 `python3-cryptography`）。运行 `cargo +1.95.0 build --locked --examples` 编译 Rust 回环夹具，并用 Go 1.23.1 或更高版本运行 `go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .` 编译 WireGuard、AmneziaWG 对端和 VMess Mux 客户端。再运行 `python3 compat/run.py` 检查官方二进制的行为是否符合 `expected.json`。传入 `--candidate target/debug/oxidepath`，可将 Rust 构建与同一版基准的实测结果比较。使用自定义构建目录时，可用 `--xhttp-h3-fixture`、`--doq-fixture`、`--doh-h2-fixture` 和 `--wireguard-fixture` 指定夹具路径；`trusttunnel_fixture`、`masque_ip_fixture` 和 `shadowquic_fixture` 需与 `doh_h2_fixture` 位于同一目录。SSH 用例需要 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`，以当前用户在回环端口启动无特权 sshd。传入 `--observe` 可输出基准观测结果。测试程序会先运行两次基准以检查结果是否稳定，再与记录的结果比较。
 
 固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
@@ -47,6 +47,7 @@
 | Hysteria v1 出站 | `type: hysteria`，QUIC 二进制协商，普通 UDP、XPlus 和 WeChat UDP 封装，`auth-str` 和 Base64 `auth`、TLS 名称验证、TCP IPv4/IPv6/域名、并行流和 Fast Open、UDP IPv6、会话隔离、分片上行和空载荷、普通 UDP 与 XPlus 的本地及服务端端口跳跃 | FakeTCP、下载分片差分、测速节奏、ECH、经代理的端口跳跃和更多拨号组合 |
 | Hysteria2 出站 | QUIC 与 HTTP/3 密码认证、流和连接的初始接收窗口及自动增长上限、低窗口下的双流丢包恢复、`cwnd` 初始拥塞窗口、三档 `bbr-profile` 的配置与转发、`up`/`down` 带宽协商与上行节奏控制、`handshake-timeout` 共享握手和超时重试、IPv4/IPv6 和 TCP 域名、并发流、证书名称与指纹校验、客户端证书、内联和 DNS HTTPS 记录配置的 ECH、Salamander 与 Gecko、端口跳跃、Realm 出站的 HTTP/HTTPS 信令及 IPv4/IPv6 STUN、UDP 多目标与会话隔离、空载荷及双向分片和重组、控制器列表 | 各 BBR 档位的带宽采样、ACK 聚合与丢包恢复细节、极小 `cwnd` 下的初始发包细节、Realm 经 UDP 拨号代理及实网 NAT 差分、持续丢包和多流争用时的窗口调整、更多重连边界 |
 | WireGuard 出站 | IPv4/IPv6 TCP 和 UDP、并行 TCP 和半关闭、静态 `hosts` 目标、空 UDP、双栈 UDP 源端口复用和客户端隔离、预共享密钥、握手确认包与传输计数器、握手队列溢出和集中 UDP 回显、设备级 `workers` 数量和双对端收发、外层双栈源端口共享、SOCKS5 应答前的内层 UDP 计数、控制连接关闭及超过 10 秒离线后持续重拨并保留内层会话、首次拨号失败延迟恢复、`select` 组切换与控制器关闭内层连接重拨、两级 SOCKS5 串联、多对端直连及 SOCKS5 对端漫游与伪造包免疫、单对端 SOCKS5 源地址变更兼容、单对端与多对端的保留字节（Base64 或数组）、多对端最长前缀路由、经 SOCKS5 拨号的内层 TCP/UDP、`remote-dns-resolve` 的 UDP、TCP、DoT、DoQ、HTTP/2 与 HTTP/3 DoH、隧道内 DNS 缓存及外层 SOCKS5 断连重连期间未过期缓存保留与离线刷新失败恢复、按 `ip-version` 和全局 `ipv6` 选择解析地址族与外层对端地址、`refresh-server-ip-interval` 域名对端迁移及已有 TCP/UDP 会话保留、AmneziaWG 旧版固定或范围头、填充、随机杂包、握手模板与 Cookie 应答、AmneziaWG v3 头保护、Cookie 挑战（含头保护、随机尾部、`disable-cookies` 与等长包头）、内容填充、随机尾部、I 模板、定时保活包填充、双栈多对端读取时的 `s4` 采样、握手重试和重协商计时、密钥过期、UDP 开关及配置校验 | 普通 WireGuard 和 AmneziaWG v3 未预热时的首包时序、单对端并行度与高负载调度、头保护模式冷启动时的 `s4` 前缀（Oxidepath 保留完整随机 nonce）、实网 NAT 复杂切换、IP 栈及拥塞配置细节、UDP 分片和更多拨号路径 |
+| EasyTier 出站 | 配置检查（必填网络名、监听与对端组合、对端 URI 按 Go `net/url` 校验与 `peer-public-key` 提取、安全模式密钥、`state-dir` 安全路径、弱类型开关与整数）、经官方 easytier-core v2.7.1 对端的 IPv4 TCP 与 UDP（子网代理、覆盖网络地址、主机名与 `.et.net` 后缀名、大小写和末尾点、后缀内未知名称、IPv6 字面目标）、`easytier://` 与 `et://` DNS 的 A、PTR、NXDOMAIN 与其他类型、控制器类型显示 | 经 `dialer-proxy` 的 UDP 外层套接字、监听端口入站、出口节点、安全模式实际握手、实网 NAT 打洞与对端重启后的实例重建 |
 | TUIC 出站 | TUIC v4（`token` 认证、`request-timeout`）与 v5（UUID 和密码认证），QUIC/TLS、`ip` 覆盖拨号地址、证书名称校验、流与连接接收窗口、`max-open-streams` QUIC 连接池与复用（含流关闭延迟归还）、`reduce-rtt` 0-RTT 与拒绝回退、服务端重启重连、`cwnd`/`bbr-profile`/`max-datagram-frame-size`、TCP IPv4/IPv6/域名和并发流、UDP `native` 数据报、`quic` 单向流及 UDP over Stream v1/v2、UDP 多目标与会话隔离、空载荷和大数据报、`ech-opts` 配置解析、控制器列表 | 更多拥塞控制细节、证书和长空闲重连边界 |
 | VMess 出站 | AEAD 与老式 `alterId` 认证、UUID 映射，`auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none`、`zero`，帧填充和长度认证，TCP/TLS、WebSocket/WSS 与 early data、HTTP、HTTP Upgrade Fast Open、原生 HTTP/2 和 gRPC 明文与 TLS，普通 TLS 浏览器指纹及其与 ECH 的组合，ECH 内联配置和 DNS HTTPS 记录，TCP/WebSocket/gRPC 的 ShadowTLS v1–v3（含浏览器指纹），TCP 和 gRPC 的 Reality，固定目标 UDP、packetaddr 和 XUDP 多目标 UDP，控制器列表 | Reality 的其他传输与指纹边界、其他传输及 TLS 扩展 |
 | Snell 出站 | v1–v6，v6 默认整形、`unshaped` 和 `unsafe-raw`，IPv4、IPv6 和 TCP 域名，v3 起支持 UDP 多目标，非复用连接关闭、v2、v4 及 v6 `reuse` 的半关闭与连接复用，v4 的 HTTP 和 TLS simple-obfs、默认及自定义主机名，v4 和 v6 的 ShadowTLS v1–v3（含浏览器指纹和连接复用），JLS（v4）、控制器列表 | v6 `reuse` 与连接池异常和过期边界 |
@@ -470,6 +471,8 @@ NTP 用例使用回环 SNTP 夹具返回指定偏差，对照出站与入站的 
 
 时钟偏差用例让一端经 SNTP 夹具偏移 ±5、±20、±40、60、±110、±130 秒，另一端保持系统时间，分别核对 VMess AEAD、`alterId` 1 与 Shadowsocks 2022 是否接受。固定版的 sing-vmess 在服务启动时生成 `alterId` 认证表，此后每 10 秒按定时器重建，新表只回溯到上一次生成的时间。因此服务运行超过 10 秒后，落后 20 秒以上的 `alterId` 客户端会被拒绝，刚启动时落后 60 秒仍可接受。Oxidepath 原先只在收到请求时刷新，空闲后仍接受落后 60 秒的请求，现已按启动时间和 10 秒周期推算同样的窗口。落后少于 10 秒的结果取决于刷新相位，用例只取 5 秒和 20 秒以上的偏差。
 
+EasyTier 用例按 [`easytier_reference.json`](easytier_reference.json) 下载并校验官方 easytier-core v2.7.1 发行包，在 `unshare -rn` 中以 TUN 模式运行对端：覆盖网络地址 `10.144.0.1`、主机名 `peer-a`，并代理哑网卡上的 `192.0.2.10`。被测程序连接该对端后，先重复 TCP 回显直到子网与主机名路由可用，再记录结果，避免首包等待路由的时序差异。固定版拨号前回复 SOCKS5 成功，失败目标表现为回复 0 后断开。对端 URI 校验沿用固定版 Go 的较新规则：方括号内必须是 IPv6 地址，括号不在主机开头时拒绝。Oxidepath 直接链接上游 Rust `easytier-core`（与固定版 WASM 内核同一提交），在独立线程的单线程运行时中运行实例。经 `dialer-proxy` 时 UDP 外层套接字不可用，固定版会改走代理的 UDP。
+
 ## Linux 日用验证
 
 用 `compat/linux_live.py` 在 Linux x86-64 或 ARM64 上验证已安装的内核与实际节点。需要 Python 3.11 和 curl。脚本使用临时配置和独立回环端口，只允许探测经指定节点转发。现有实例可继续运行。
@@ -490,7 +493,7 @@ python3 compat/linux_live.py --candidate "$HOME/.local/bin/oxidepath" \
 
 ## Rust Anything 组件回放
 
-在仓库根目录运行以下命令。需要 Linux x86-64 或 AArch64、Python 3.11 以上、C 编译器，以及带 `rustfmt` 和 `clippy` 的 Rust `1.89.0` 工具链。
+在仓库根目录运行以下命令。需要 Linux x86-64 或 AArch64、Python 3.11 以上、C 编译器，带 `rustfmt` 和 `clippy` 的 Rust `1.95.0` 工具链，以及 `protoc`。
 
 ```sh
 python3 -m compat.rust_anything.check

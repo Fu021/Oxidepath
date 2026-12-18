@@ -19,14 +19,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt,clippy
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
       - name: Check and build
         id: build
         run: |
-          cargo +1.89.0 fmt --all -- --check
-          cargo +1.89.0 clippy --locked --all-targets -- -D warnings
-          cargo +1.89.0 test --locked
-          cargo +1.89.0 build --locked --bins --examples
+          cargo +1.95.0 fmt --all -- --check
+          cargo +1.95.0 clippy --locked --all-targets -- -D warnings
+          cargo +1.95.0 test --locked
+          cargo +1.95.0 build --locked --bins --examples
       - name: Build the WireGuard loopback fixture
         id: wireguard
         run: go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .
