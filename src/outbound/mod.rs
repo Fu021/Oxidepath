@@ -35,6 +35,7 @@ mod ssh;
 mod ssr;
 mod subscription;
 mod sudoku;
+mod tailscale;
 mod tls;
 mod tls_fingerprint;
 mod trojan;
@@ -109,6 +110,8 @@ pub(crate) use ssr::Association as SsrAssociation;
 use ssr::{Ssr, SsrOptions};
 pub(crate) use sudoku::Association as SudokuAssociation;
 use sudoku::{Sudoku, SudokuOptions};
+pub(crate) use tailscale::exchange_dns as tailscale_dns;
+use tailscale::{Tailscale, TailscaleOptions};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{
     CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
@@ -187,6 +190,8 @@ enum RawAdapter {
     EasyTier(Box<EasyTierOptions>),
     #[serde(rename = "zerotier")]
     ZeroTier(Box<ZeroTierOptions>),
+    #[serde(rename = "tailscale")]
+    Tailscale(Box<TailscaleOptions>),
     Rematch(RematchOptions),
 }
 
@@ -242,6 +247,7 @@ pub(crate) enum Entry {
     WireGuard(Box<WireGuard>),
     EasyTier(Box<EasyTier>),
     ZeroTier(Box<ZeroTier>),
+    Tailscale(Box<Tailscale>),
     Rematch(Rematch),
     Mux(Box<mux::Mux>),
 }
@@ -273,6 +279,7 @@ impl Entry {
             Self::WireGuard(proxy) => &proxy.name,
             Self::EasyTier(proxy) => &proxy.name,
             Self::ZeroTier(proxy) => &proxy.name,
+            Self::Tailscale(proxy) => &proxy.name,
             Self::Rematch(proxy) => &proxy.name,
             Self::Mux(proxy) => proxy.inner.name(),
         }
@@ -304,6 +311,7 @@ impl Entry {
             Self::WireGuard(_) => "WireGuard",
             Self::EasyTier(_) => "EasyTier",
             Self::ZeroTier(_) => "ZeroTier",
+            Self::Tailscale(_) => "Tailscale",
             Self::Rematch(_) => "Rematch",
             Self::Mux(proxy) => proxy.inner.kind(),
         }
@@ -333,6 +341,7 @@ impl Entry {
             Self::WireGuard(proxy) => proxy.udp,
             Self::EasyTier(proxy) => proxy.udp,
             Self::ZeroTier(proxy) => proxy.udp,
+            Self::Tailscale(proxy) => proxy.udp,
             Self::Rematch(_) => true,
             Self::Mux(proxy) => !proxy.only_tcp || proxy.inner.supports_udp(),
         }
@@ -364,6 +373,7 @@ impl Entry {
             Self::WireGuard(proxy) => &proxy.server,
             Self::EasyTier(proxy) => &proxy.server,
             Self::ZeroTier(proxy) => &proxy.server,
+            Self::Tailscale(proxy) => &proxy.server,
             Self::Rematch(_) => return None,
             Self::Mux(proxy) => return proxy.inner.server(),
         })
@@ -390,6 +400,7 @@ impl Entry {
             Self::WireGuard(proxy) => &proxy.dialer_proxy,
             Self::EasyTier(proxy) => &proxy.dialer_proxy,
             Self::ZeroTier(proxy) => &proxy.dialer_proxy,
+            Self::Tailscale(proxy) => &proxy.dialer_proxy,
             Self::Vless(proxy) => &proxy.dialer_proxy,
             Self::Hysteria(proxy) => &proxy.dialer_proxy,
             Self::Hysteria2(proxy) => proxy.dialer_proxy(),
@@ -433,6 +444,7 @@ impl Entry {
             Self::WireGuard(node) => Some(&node.dialing),
             Self::EasyTier(node) => Some(&node.dialing),
             Self::ZeroTier(node) => Some(&node.dialing),
+            Self::Tailscale(node) => Some(&node.dialing),
             Self::Mux(node) => node.inner.dialing(),
             _ => None,
         }
@@ -464,6 +476,7 @@ impl Entry {
             Self::WireGuard(proxy) => &proxy.id,
             Self::EasyTier(proxy) => &proxy.id,
             Self::ZeroTier(proxy) => &proxy.id,
+            Self::Tailscale(proxy) => &proxy.id,
             Self::Rematch(proxy) => &proxy.id,
             Self::Mux(proxy) => proxy.inner.id(),
         }
@@ -495,6 +508,7 @@ impl Entry {
             Self::WireGuard(proxy) => &proxy.health,
             Self::EasyTier(proxy) => &proxy.health,
             Self::ZeroTier(proxy) => &proxy.health,
+            Self::Tailscale(proxy) => &proxy.health,
             Self::Rematch(proxy) => &proxy.health,
             Self::Mux(proxy) => proxy.inner.health(),
         }
@@ -554,6 +568,9 @@ impl Entry {
             }
             RawAdapter::ZeroTier(options) => {
                 Self::ZeroTier(Box::new(ZeroTier::new(*options, directory)?))
+            }
+            RawAdapter::Tailscale(options) => {
+                Self::Tailscale(Box::new(Tailscale::new(*options, directory)?))
             }
             RawAdapter::Rematch(options) => {
                 if options.name.is_empty()

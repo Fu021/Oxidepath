@@ -165,6 +165,9 @@ impl Datagram {
             Entry::ZeroTier(proxy) => {
                 Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
             }
+            Entry::Tailscale(proxy) => {
+                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
+            }
             Entry::ShadowQuic(proxy) => {
                 Transport::ShadowQuic(Box::new(proxy.associate(config, routed).await?))
             }

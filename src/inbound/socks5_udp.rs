@@ -643,13 +643,14 @@ pub(super) async fn run_session(
                 }
                 let ip_tunnel = if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::OpenVpn(_) | Entry::WireGuard(_) | Entry::EasyTier(_) | Entry::ZeroTier(_))
+                    && matches!(entry.udp_adapter(), Entry::Masque(_) | Entry::OpenVpn(_) | Entry::WireGuard(_) | Entry::EasyTier(_) | Entry::ZeroTier(_) | Entry::Tailscale(_))
                 {
                     let open = async {
                         match entry.udp_adapter() {
                             Entry::Masque(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::OpenVpn(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::ZeroTier(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Ip),
+                            Entry::Tailscale(proxy) => Box::pin(proxy.associate(config, snapshot.resolver.as_ref())).await.map(Box::new).map(PacketAssociation::Ip),
                             Entry::WireGuard(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::WireGuard),
                             Entry::EasyTier(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::EasyTier),
                             _ => unreachable!(),

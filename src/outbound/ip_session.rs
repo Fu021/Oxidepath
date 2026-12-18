@@ -11,8 +11,10 @@ use crate::{
 };
 use ipnet::IpNet;
 use std::{
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,6 +25,16 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 pub(super) type IpPacketSender = (bool, mpsc::Sender<Vec<u8>>);
+
+/// A tunnel's own name resolution for UDP targets, given the wanted families.
+pub(super) type Lookup = Arc<
+    dyn Fn(
+            Target,
+            (bool, bool),
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub(super) struct IpPacketReceiver(OwnedMutexGuard<mpsc::Receiver<Vec<u8>>>);
 
@@ -261,6 +273,17 @@ impl Session {
         remote_dns: Option<&Arc<RemoteDns>>,
         check: Option<Arc<dyn Fn(IpAddr) -> io::Result<()> + Send + Sync>>,
     ) -> io::Result<Association> {
+        self.associate_with(dialing, remote_dns, check, None).await
+    }
+
+    /// Like [`Self::associate_checked`], resolving domain targets with `lookup`.
+    pub(super) async fn associate_with(
+        self: Arc<Self>,
+        dialing: &Dialing,
+        remote_dns: Option<&Arc<RemoteDns>>,
+        check: Option<Arc<dyn Fn(IpAddr) -> io::Result<()> + Send + Sync>>,
+        lookup: Option<Lookup>,
+    ) -> io::Result<Association> {
         let session = self;
         Ok(Association {
             sockets: UdpSockets::bind(
@@ -272,6 +295,7 @@ impl Session {
             dialing: dialing.clone(),
             session,
             check,
+            lookup,
         })
     }
 }
@@ -318,6 +342,7 @@ pub(crate) struct Association {
     dialing: Dialing,
     session: Arc<Session>,
     check: Option<Arc<dyn Fn(IpAddr) -> io::Result<()> + Send + Sync>>,
+    lookup: Option<Lookup>,
 }
 
 impl Association {
@@ -327,15 +352,23 @@ impl Association {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Vec<SocketAddr>> {
-        let mut addresses = resolve(
-            self.remote_dns.as_deref(),
-            target,
-            &self.session,
-            query_families(&self.dialing, config),
-            config,
-            resolver,
-        )
-        .await?;
+        let families = query_families(&self.dialing, config);
+        let mut addresses = match &self.lookup {
+            Some(lookup) if target.host.parse::<IpAddr>().is_err() => {
+                lookup(target.clone(), families).await?
+            }
+            _ => {
+                resolve(
+                    self.remote_dns.as_deref(),
+                    target,
+                    &self.session,
+                    families,
+                    config,
+                    resolver,
+                )
+                .await?
+            }
+        };
         dial_order(&mut addresses, target, &self.dialing, config, false);
         Ok(addresses)
     }

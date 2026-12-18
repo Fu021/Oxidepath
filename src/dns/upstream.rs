@@ -65,6 +65,8 @@ enum Endpoint {
     System,
     /// The overlay DNS of the named EasyTier outbound.
     EasyTier(String),
+    /// MagicDNS of the named Tailscale outbound.
+    Tailscale(String),
 }
 
 #[derive(PartialEq, Eq)]
@@ -100,6 +102,14 @@ impl Endpoint {
                     return Err("missing EasyTier proxy name".into());
                 }
                 return Ok(Self::EasyTier(name.to_owned()));
+            }
+            "ts" | "tailscale" => {
+                let endpoint = url::Url::parse(address_only)?;
+                let name = endpoint.host_str().unwrap_or_default();
+                if name.is_empty() {
+                    return Err("missing Tailscale proxy name".into());
+                }
+                return Ok(Self::Tailscale(name.to_owned()));
             }
             "rcode" => {
                 let endpoint = url::Url::parse(value)?;
@@ -139,7 +149,7 @@ impl Endpoint {
             Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
             Self::Quic(server) => server.address(),
-            Self::Rcode(_) | Self::System | Self::EasyTier(_) => None,
+            Self::Rcode(_) | Self::System | Self::EasyTier(_) | Self::Tailscale(_) => None,
         };
         if address.is_some() && address == listen {
             return Err(format!("dns.{field} points to dns.listen").into());
@@ -179,6 +189,15 @@ impl Server {
             Endpoint::Rcode(code) => rcode_response(req, *code),
             Endpoint::EasyTier(name) => {
                 Box::pin(crate::outbound::easytier_dns(
+                    name,
+                    req,
+                    &resolver.config,
+                    Some(&resolver),
+                ))
+                .await?
+            }
+            Endpoint::Tailscale(name) => {
+                Box::pin(crate::outbound::tailscale_dns(
                     name,
                     req,
                     &resolver.config,
@@ -255,7 +274,7 @@ impl Upstreams {
                 Endpoint::Tls(tls) => tls.address().is_some(),
                 Endpoint::Http(http) => http.address().is_some(),
                 Endpoint::Quic(quic) => quic.address().is_some(),
-                Endpoint::Rcode(_) | Endpoint::EasyTier(_) => false,
+                Endpoint::Rcode(_) | Endpoint::EasyTier(_) | Endpoint::Tailscale(_) => false,
             };
             if !valid {
                 return Err("dns.default-nameserver requires numeric addresses".into());

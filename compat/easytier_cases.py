@@ -107,7 +107,8 @@ def exercise_easytier_config(binary):
     return results
 
 
-def install_peer(directory):
+def peer_archive():
+    """The pinned EasyTier release archive, cached in .cache/easytier and verified."""
     lock = json.loads((ROOT / "easytier_reference.json").read_text(encoding="utf-8"))
     machine = f"{platform.system().lower()}-{platform.machine().lower()}"
     asset = lock["assets"].get(machine)
@@ -116,6 +117,12 @@ def install_peer(directory):
     base = f"https://github.com/{lock['repository']}/releases/download/{lock['version']}"
     archive = cached_archive(ROOT.parent / ".cache" / "easytier", asset["name"], f"{base}/{asset['name']}", asset["sha256"])
     verify_archive(archive, asset["sha256"])
+    return archive
+
+
+def install_peer(directory):
+    lock = json.loads((ROOT / "easytier_reference.json").read_text(encoding="utf-8"))
+    archive = peer_archive()
     binary = directory / "easytier-core"
     with zipfile.ZipFile(archive) as bundle:
         member = next(name for name in bundle.namelist() if name.endswith("/easytier-core"))
@@ -129,6 +136,8 @@ def install_peer(directory):
 
 
 def exercise_easytier(binary):
+    # 网络命名空间内无法下载，先在外部缓存发行包。
+    peer_archive()
     command = ["unshare", "-rn", sys.executable, "-B", str(Path(__file__).resolve()), str(Path(binary).resolve())]
     completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
     if completed.returncode:

@@ -1456,6 +1456,33 @@ proxies:
 
 外层 UDP 使用节点的 `interface-name` 和 `routing-mark`；设置 `dialer-proxy` 时，每个远端经该代理建立 UDP 关联。`secondary-port`、`tcp-fallback-mode`、`tcp-fallback-relay`、`low-bandwidth`、`encrypted-hello` 及远程跟踪参数会按固定版校验，其中 TCP 回退中继、副端口和远程跟踪尚未实现。
 
+## 配置 Tailscale 出站
+
+Tailscale 出站以 tsnet 节点身份登录尾网，经私有用户态协议栈转发 TCP 和 UDP，不创建 TUN 网卡。`control-url` 默认为官方控制面，也可指向 Headscale。
+
+```yaml
+proxies:
+  - name: ts
+    type: tailscale
+    hostname: edge
+    auth-key: tskey-auth-xxxx
+    udp: true
+    accept-routes: true
+    exit-node: auto:any
+dns:
+  enable: true
+  nameserver:
+    - tailscale://ts
+rules:
+  - IP-CIDR,100.64.0.0/10,ts
+```
+
+节点在首次拨号或首次 `tailscale://` 查询时启动。登录状态以 tsnet 的文件布局保存在 `state-dir`（默认为主目录下的 `tailscale`，须通过安全路径检查），其中 `tailscaled.state` 与 `tailscaled.log.conf` 权限为 `0600`，重启后沿用同一节点，无需再次提供 `auth-key`。未提供 `auth-key` 且尚未登录时，日志输出认证链接。`hostname` 默认为可执行文件名，`ephemeral: true` 注册临时节点。
+
+目标可以是尾网 IP、MagicDNS 全名或短名，域名经尾网 DNS 解析；无法解析的名称立即失败。`accept-routes: true` 才使用其他节点通告的子网路由，每次启动都按当前配置决定。`exit-node` 可写对端的尾网 IP、节点名或 `auto:any`，该对端须通告出口节点。`exit-node-allow-lan-access` 与固定版一样不改变用户态转发。名称服务器 `tailscale://<节点名>` 或 `ts://<节点名>` 经同名出站回答 MagicDNS，尾网外名称转给控制面下发的解析器，没有解析器时返回 SERVFAIL。
+
+控制面连接只信任系统根证书，自签证书可用 `SSL_CERT_FILE` 指定，`tls.custom-certificates` 不生效。控制面与 DERP 连接使用节点的 `interface-name`、`routing-mark` 和 `dialer-proxy`。节点不通告直连端点，与对端的流量始终经 DERP 中继，吞吐受中继限制。
+
 ## 配置 Hysteria2 入站
 
 ```yaml

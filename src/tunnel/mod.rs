@@ -339,8 +339,9 @@ where
             )
             .await?
         }
-        // mihomo retries every ZeroTier dial error except unresolvable or rejected targets.
-        Entry::ZeroTier(_) => {
+        // mihomo retries every ZeroTier and Tailscale dial error except unresolvable or
+        // rejected targets.
+        Entry::ZeroTier(_) | Entry::Tailscale(_) => {
             timeout(
                 DIAL_BUDGET,
                 retry_dial(
@@ -664,6 +665,11 @@ async fn dial_policy_endpoint(
                     Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Tailscale(proxy) = proxy.as_ref() {
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -766,6 +772,7 @@ async fn dial_policy_endpoint(
             | Entry::WireGuard(_)
             | Entry::EasyTier(_)
             | Entry::ZeroTier(_)
+            | Entry::Tailscale(_)
             | Entry::Mux(_)
             | Entry::Rematch(_) => unreachable!(),
         },
