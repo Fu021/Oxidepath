@@ -339,6 +339,25 @@ where
             )
             .await?
         }
+        // mihomo retries every ZeroTier dial error except unresolvable or rejected targets.
+        Entry::ZeroTier(_) => {
+            timeout(
+                DIAL_BUDGET,
+                retry_dial(
+                    attempt,
+                    |error| {
+                        !matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::AddrNotAvailable
+                                | io::ErrorKind::PermissionDenied
+                        )
+                    },
+                    None,
+                ),
+            )
+            .await?
+        }
         _ => attempt().await,
     }
 }
@@ -640,6 +659,11 @@ async fn dial_policy_endpoint(
                     Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
+            if let Entry::ZeroTier(proxy) = proxy.as_ref() {
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {
                 let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
                 return Ok((chained_stream(stream), remote));
@@ -741,6 +765,7 @@ async fn dial_policy_endpoint(
             | Entry::Vmess(_)
             | Entry::WireGuard(_)
             | Entry::EasyTier(_)
+            | Entry::ZeroTier(_)
             | Entry::Mux(_)
             | Entry::Rematch(_) => unreachable!(),
         },

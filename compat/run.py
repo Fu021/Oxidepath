@@ -277,6 +277,7 @@ from wireguard_encrypted_dns_cases import exercise_wireguard_encrypted_dns
 from wireguard_options_cases import exercise_wireguard_options
 from wireguard_peer_reserved_cases import exercise_wireguard_peer_reserved
 from wireguard_refresh_cases import exercise_wireguard_refresh
+from zerotier_cases import exercise_zerotier, exercise_zerotier_config
 
 
 ROOT = Path(__file__).resolve().parent
@@ -983,6 +984,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_age(binary, running_service))
     results.update(exercise_easytier_config(binary))
     results.update(exercise_easytier(binary))
+    results.update(exercise_zerotier_config(binary))
+    results.update(exercise_zerotier(binary))
     results.update(exercise_controller_overrides(binary))
     results.update(exercise_controller_unix(binary, running_process, check_config))
     results.update(exercise_controller_tls(binary, running_process, check_config))

@@ -82,6 +82,14 @@ impl StackOptions {
         }
     }
 
+    pub(super) fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub(super) fn congestion(&self) -> &str {
+        &self.congestion_controller
+    }
+
     pub(super) fn valid_mode(&self) -> bool {
         matches!(
             self.mode.to_ascii_lowercase().as_str(),

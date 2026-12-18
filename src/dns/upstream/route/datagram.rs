@@ -162,6 +162,9 @@ impl Datagram {
             Entry::OpenVpn(proxy) => {
                 Transport::Ip(Box::new(proxy.associate(config, routed).await?))
             }
+            Entry::ZeroTier(proxy) => {
+                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
+            }
             Entry::ShadowQuic(proxy) => {
                 Transport::ShadowQuic(Box::new(proxy.associate(config, routed).await?))
             }

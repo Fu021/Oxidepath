@@ -1436,6 +1436,26 @@ dns:
 
 外层连接使用节点的 `interface-name` 和 `routing-mark`。设置 `dialer-proxy` 时，TCP 对端经该代理拨号，UDP 外层套接字和直连、手动监听不可用。不支持 FakeTCP。
 
+## 配置 ZeroTier 出站
+
+ZeroTier 出站以叶节点身份加入一个网络，经私有用户态协议栈转发 TCP 和 UDP，不创建 TUN 网卡。`network` 为 16 位十六进制网络 ID，私有网络需在控制器上授权本节点。
+
+```yaml
+proxies:
+  - name: zt
+    type: zerotier
+    network: 8056c2e21c000001
+    identity-secret: <地址:0:公钥:私钥>
+    udp: true
+    remote-dns-resolve: true
+```
+
+省略 `identity-secret` 时，首次拨号生成身份并以 `0600` 权限写入 `state-dir` 下的 `identity.secret` 和 `identity.public`；日志中的节点地址即需授权的成员 ID。`state-dir` 默认为主目录下的 `zerotier/<网络 ID>-<节点名哈希>`，同时缓存 `networks.d/<网络 ID>.conf`，路径须通过安全路径检查。`planet` 指向自定义根节点文件，默认使用官方 Earth；`orbit` 列出要加入的月球世界（`world` 与 `seed`）。
+
+节点在首次拨号时启动并请求网络配置，拨号等待控制器分配地址。目标须落在控制器下发的托管路由内，否则拨号失败。`remote-dns-resolve: true` 时，域名经隧道用 `dns` 解析，未设置 `dns` 时使用控制器下发的 DNS 服务器。`mtu` 可调低网络 MTU（1280–10000），`physical-mtu` 设置外层 UDP 分片大小（510–10324），`ip-stack` 与 WireGuard 相同。`primary-port` 为外层 UDP 端口，默认由系统分配。
+
+外层 UDP 使用节点的 `interface-name` 和 `routing-mark`；设置 `dialer-proxy` 时，每个远端经该代理建立 UDP 关联。`secondary-port`、`tcp-fallback-mode`、`tcp-fallback-relay`、`low-bandwidth`、`encrypted-hello` 及远程跟踪参数会按固定版校验，其中 TCP 回退中继、副端口和远程跟踪尚未实现。
+
 ## 配置 Hysteria2 入站
 
 ```yaml

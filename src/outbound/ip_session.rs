@@ -195,6 +195,20 @@ impl Session {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        self.connect_checked(dialing, remote_dns, target, config, resolver, &|_| Ok(()))
+            .await
+    }
+
+    /// Like [`Self::connect`], skipping resolved addresses `check` rejects.
+    pub(super) async fn connect_checked(
+        self: Arc<Self>,
+        dialing: &Dialing,
+        remote_dns: Option<&Arc<RemoteDns>>,
+        target: &Target,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        check: &(dyn Fn(IpAddr) -> io::Result<()> + Send + Sync),
+    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let session = self;
         let mut addresses = resolve(
             remote_dns.map(Arc::as_ref),
@@ -214,6 +228,10 @@ impl Session {
         );
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
+            if let Err(error) = check(address.ip()) {
+                last = error;
+                continue;
+            }
             let Some(stack) = session.stack(address.ip()) else {
                 continue;
             };
@@ -233,6 +251,16 @@ impl Session {
         dialing: &Dialing,
         remote_dns: Option<&Arc<RemoteDns>>,
     ) -> io::Result<Association> {
+        self.associate_checked(dialing, remote_dns, None).await
+    }
+
+    /// Like [`Self::associate`], rejecting sends to destinations `check` refuses.
+    pub(super) async fn associate_checked(
+        self: Arc<Self>,
+        dialing: &Dialing,
+        remote_dns: Option<&Arc<RemoteDns>>,
+        check: Option<Arc<dyn Fn(IpAddr) -> io::Result<()> + Send + Sync>>,
+    ) -> io::Result<Association> {
         let session = self;
         Ok(Association {
             sockets: UdpSockets::bind(
@@ -243,6 +271,7 @@ impl Session {
             remote_dns: remote_dns.cloned(),
             dialing: dialing.clone(),
             session,
+            check,
         })
     }
 }
@@ -288,6 +317,7 @@ pub(crate) struct Association {
     remote_dns: Option<Arc<RemoteDns>>,
     dialing: Dialing,
     session: Arc<Session>,
+    check: Option<Arc<dyn Fn(IpAddr) -> io::Result<()> + Send + Sync>>,
 }
 
 impl Association {
@@ -311,6 +341,9 @@ impl Association {
     }
 
     pub async fn send(&self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        if let Some(check) = &self.check {
+            check(address.ip())?;
+        }
         self.sockets
             .socket(address.ip())
             .ok_or(io::ErrorKind::InvalidInput)?

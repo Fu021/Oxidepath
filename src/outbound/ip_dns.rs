@@ -106,7 +106,8 @@ impl RemoteDns {
     pub(super) fn new(servers: &[String]) -> io::Result<Self> {
         servers
             .iter()
-            .map(|server| NameServer::parse(server))
+            .enumerate()
+            .map(|(index, server)| NameServer::parse(index, server))
             .collect::<io::Result<Vec<_>>>()
             .map(|servers| Self {
                 servers: servers.into_iter().flatten().collect(),
@@ -179,7 +180,7 @@ impl RemoteDns {
 }
 
 impl NameServer {
-    fn parse(server: &str) -> io::Result<Option<Self>> {
+    fn parse(index: usize, server: &str) -> io::Result<Option<Self>> {
         let (address, fragment) = server.split_once('#').unwrap_or((server, ""));
         let wrapper = UpstreamWrapper::parse(fragment)?;
         let (scheme, input) = address.split_once("://").unwrap_or(("udp", address));
@@ -214,7 +215,11 @@ impl NameServer {
                 Url::parse(server).map_err(invalid)?;
                 return Ok(None);
             }
-            _ => return Err(invalid("unsupported tunnel DNS nameserver scheme")),
+            _ => {
+                return Err(invalid(format!(
+                    "DNS NameServer[{index}] unsupport scheme: {scheme}"
+                )));
+            }
         };
         if input == "system" && scheme == "udp" {
             return Ok(None);
