@@ -14,7 +14,7 @@
 Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.19.34` 为基准进行复刻。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.3">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
@@ -35,7 +35,7 @@ TUN 的实网长测、透明代理的更多平台及边界，以及部分协议�
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.2) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.3) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
 
 开发版可用 `oxidepath -t --f=config.yaml` 检查配置。`oxidepath convert-ruleset` 可在文本、YAML 规则集与 MRS 之间转换，`oxidepath generate` 可生成 UUID、Shadowsocks 2022 密码以及 REALITY、WireGuard、ECH、VLESS 加密和 Sudoku 密钥，`oxidepath age` 可生成 age 密钥并加解密文件，`-post-up` 和 `-post-down` 可在启动后和退出前执行命令。
 
