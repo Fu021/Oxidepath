@@ -23,10 +23,14 @@ def cached_archive(cache, name, url, sha256):
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as download:
         temporary = Path(download.name)
     try:
+        # ZeroTier 下载站会拒绝 urllib 的默认标识。
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "Oxidepath-compat/1.0 (+https://github.com/Fu021/Oxidepath)"},
+        )
         # CI 网络偶有超时，下载失败时重试两次。
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(url, timeout=60) as response, temporary.open("wb") as download:
+                with urllib.request.urlopen(request, timeout=60) as response, temporary.open("wb") as download:
                     shutil.copyfileobj(response, download)
                 break
             except OSError:
