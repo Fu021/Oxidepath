@@ -39,8 +39,6 @@ def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch
     )
     if result.returncode:
         raise RuntimeError(f"TUN cases failed:\n{result.stdout}\n{result.stderr}")
-    if dns_wire and result.stderr:
-        print(result.stderr, file=sys.stderr, end="")
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 

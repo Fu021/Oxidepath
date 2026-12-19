@@ -24,7 +24,7 @@
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。首次 IPv4 或 IPv6 PTR 查询若 UDP 无应答且上游未收到请求，会记录并重发一次，两次发送的上游记录合并核对。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |

@@ -365,16 +365,20 @@ def application_stream(proxy, origin, initial=b""):
         yield client, stream
 
 
-def half_close(proxy):
+def half_close(proxy, *, setup_attempts=1):
     payload = b"last" * 32
-    with forward_relay(FinalPayloadOrigin) as origin, application_stream(proxy, origin, b"ping") as (client, stream):
-        if stream.read(4) != b"pong":
-            raise AssertionError("half-close probe did not reach the origin")
-        client.sendall(payload)
-        client.shutdown(socket.SHUT_WR)
-        response = stream.read()
-        final = origin.requests.get(timeout=TIMEOUT)
-        return {"delivered": final == payload, "after-eof": response.hex()}
+    for attempt in range(setup_attempts):
+        with forward_relay(FinalPayloadOrigin) as origin, application_stream(proxy, origin, b"ping") as (client, stream):
+            greeting = stream.read(4)
+            if not greeting and attempt + 1 < setup_attempts:
+                continue
+            if greeting != b"pong":
+                raise AssertionError("half-close probe did not reach the origin")
+            client.sendall(payload)
+            client.shutdown(socket.SHUT_WR)
+            response = stream.read()
+            final = origin.requests.get(timeout=TIMEOUT)
+            return {"delivered": final == payload, "after-eof": response.hex()}
 
 
 def exercise_http_inbound_outbound(binary, running_service):

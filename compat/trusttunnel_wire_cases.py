@@ -23,11 +23,23 @@ HEALTH_WINDOW = 9.5
 
 @contextmanager
 def recorder(fixture, certificate, key, *arguments):
-    process = subprocess.Popen(
-        [fixture, certificate, key, *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
+    # TCP 与 QUIC 共用端口。若 UDP 端口已占用，让夹具重新分配，其他启动错误直接报告。
+    for attempt in range(3):
+        with tempfile.TemporaryFile(mode="w+") as errors:
+            process = subprocess.Popen(
+                [fixture, certificate, key, *arguments], stdout=subprocess.PIPE, stderr=errors, text=True,
+            )
+            line = process.stdout.readline()
+            if line:
+                break
+            process.stdout.close()
+            status = process.wait(timeout=TIMEOUT)
+            errors.seek(0)
+            detail = errors.read()
+            if "AddrInUse" not in detail or attempt == 2:
+                raise RuntimeError(f"{fixture} exited before reporting its port ({status}): {detail}")
     try:
-        port = int(process.stdout.readline())
+        port = int(line)
         records = queue.Queue()
 
         def drain():

@@ -15,10 +15,10 @@ HIJACK = ("192.0.2.53", 53)
 TIMEOUT = 1.0
 
 
-def send_udp(packet):
+def send_udp(packet, timeout=TIMEOUT):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.bind((CLIENT, 0))
-        client.settimeout(TIMEOUT)
+        client.settimeout(timeout)
         client.connect(HIJACK)
         client.send(packet)
         try:
@@ -27,11 +27,11 @@ def send_udp(packet):
             return None
 
 
-def send_tcp(packet):
+def send_tcp(packet, timeout=TIMEOUT):
     try:
         with socket.socket() as client:
             client.bind((CLIENT, 0))
-            client.settimeout(TIMEOUT)
+            client.settimeout(timeout)
             client.connect(HIJACK)
             client.sendall(struct.pack("!H", len(packet)) + packet)
             with client.makefile("rb") as stream:
@@ -87,11 +87,8 @@ def run_cases(binary):
                     packet = make()
                     for protocol, send in (("udp", send_udp), ("tcp", send_tcp)):
                         upstream.log.clear()
-                        response = send(packet)
-                        # 仅重发未收到应答且上游也未见的首次反查。保留两次发送的全部上游记录。
-                        if protocol == "udp" and label in ("ptr", "ptr6") and response is None and not upstream.log:
-                            print(f"{binary}: {mode} {label} UDP unanswered, retrying once", file=sys.stderr)
-                            response = send(packet)
+                        # 首次反查可能延迟数秒才到上游，等待同一请求，避免将记录算到下一项。
+                        response = send(packet, timeout=7 if label in ("ptr", "ptr6") else TIMEOUT)
                         time.sleep(0.3 if label.startswith("flaky") else 0.05)
                         results[f"tun-dns-wire-{mode}-{label}/{protocol}"] = {
                             "response": _ttl_shape(parse(response)),

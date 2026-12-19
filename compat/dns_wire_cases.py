@@ -104,10 +104,17 @@ class Upstream:
 
     def __init__(self):
         self.log = []
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.udp.bind((LO, 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(); self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind((LO, self.port)); self.tcp.listen(16)
+        # UDP 临时端口可能已被 TCP 连接占用。先为两种协议选定可用的监听端口。
+        self.port, = available_ports(1, udp=True)
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.tcp = socket.socket()
+        try:
+            self.udp.bind((LO, self.port))
+            self.tcp.bind((LO, self.port))
+            self.tcp.listen(16)
+        except OSError:
+            self.close()
+            raise
         threading.Thread(target=self.serve_udp, daemon=True).start()
         threading.Thread(target=self.serve_tcp, daemon=True).start()
     def record(self, proto, pkt):

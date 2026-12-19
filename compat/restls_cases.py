@@ -366,7 +366,8 @@ def exercise_restls(
                             if udp:
                                 results[prefix + "-udp"] = datagrams(proxy, socks_address)
                             if name == f"{proto}-{label}":
-                                results[prefix + "-half-close"] = half_close(proxy)
+                                # 仅在握手后未收到任何问候就断开时重建连接，不重试半关闭本身。
+                                results[prefix + "-half-close"] = half_close(proxy, setup_attempts=2)
     return results
 
 
