@@ -24,7 +24,7 @@
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。首次 IPv4 或 IPv6 PTR 查询若 UDP 无应答且上游未收到请求，会记录并重发一次，两次发送的上游记录合并核对。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
@@ -68,7 +68,7 @@
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，支持 0-RTT 早期连接接入与认证，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据 | ECH、拥塞与窗口的细节、其他配置和重连边界 |
 | TrustTunnel 入站 | `type: trusttunnel` 命名监听器，TLS 上的 HTTP/2 与 HTTP/1.1（不协商 ALPN，按 HTTP/2 前言识别），`network` 含 `udp` 时同端口提供 HTTP/3，仅 `udp` 时不监听 TCP；Basic 认证先于方法检查（407、405），`_check` 返回 200、`_icmp` 返回 501，未配置用户时全部拒绝；HTTP/1.1 的 `CONNECT` 请求体立即结束、回包以分块编码返回并保持长连接；TCP 域名及 IPv4/IPv6、问候数据、半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据，`_udp2` 的 IPv4/IPv6、空数据报、同一会话与客户端隔离；缺少证书时配置检查通过、监听启动失败 | ECH、ICMP 处理、拥塞控制选项、0-RTT、空闲超时与 GOAWAY 时序、sing-mux 子流、证书文件自动刷新 |
 | Sudoku 入站 | `type: sudoku` 命名监听器，与出站相同的密钥、记录层、表、下行与填充组合，多表时按握手探测并按客户端提示切换下行表；legacy 伪装头可有可无，关闭伪装后拒绝带头的客户端；TCP 与 UoT、KIP 会话内并行 TCP 流与半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据；握手失败时把已读字节转发给 `fallback`（经规则选路），未配置时断开；仅缺少 `key` 时配置检查失败，表配置错误时监听启动失败，其余选项错误时监听照常启动、逐个拒绝连接；`ws` 和 `auto` 监听器的 WebSocket 升级、认证头和查询参数、提前握手、拒绝响应及回退转发；HTTP 流式与轮询隧道的会话授权、分块读写、重复上传、序号跳跃、下行替换、FIN、关闭与回退转发；sing-mux 及带填充的 h2mux | 无令牌单连接 POST 的完整双向传输、长时间空闲与回收、外部 TLS 终止器互通、`handshake-timeout` 超时时序 |
-| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。TCP 空闲超时回收未握手连接和已建立的静默会话，收到半包或写出数据时刷新计时 | 多条复用会话共享空闲计时的边界、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
+| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。TCP 空闲超时回收未握手连接和已建立的静默会话，收到半包或写出数据时刷新计时 | 固定版另有随主机名变化的单段读取期限，Oxidepath 未复现该期限对半包的提前关闭；多条复用会话共享空闲计时的边界、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识及 `IN-USER`/`IN-NAME`/`IN-TYPE`、JLS（v4） | 超时与负载边界、配置诊断文案 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持传统 AEAD（AES-128/192/256-GCM、ChaCha20-IETF-Poly1305）和 AEAD-2022（AES-128/256-GCM、ChaCha20-Poly1305），传统 AEAD 与 AEAD-2022 AES-GCM `users` 多用户识别与 `IN-USER` 路由（传统 AEAD 配置 `users` 且同时设置 `password` 时 `-t` 通过、运行期跳过绑定），原生 UDP（`udp: true`）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据、TCP JLS | 更多重载与边界组合 |
 | Trojan 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、接收 `Sec-WebSocket-Protocol` 中的 early data、gRPC（含与 WebSocket 共用监听端口）、`ss-option`（Trojan-Go Shadowsocks AEAD 加密层及无证书监听）、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块 | Reality、ECH 及更多重载边界 |
@@ -193,7 +193,7 @@ TCP Brutal 用例通过独立的 smux v1 回环对端检查带宽交换子流、
 
 运行 `python3 compat/run.py --ssh-only --candidate target/debug/oxidepath` 可复验 38 项 SSH 行为，使用本机 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`。回环对端只用临时生成的密钥，按客户端标识行计数已建立的 SSH 传输。
 
-运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 125 项 Mieru 行为，包括 29 项拨号链和 10 项 TCP 空闲超时观测。空闲测试每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
+运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 125 项 Mieru 行为，包括 29 项拨号链和 10 项 TCP 空闲超时观测。空闲测试通过 `unshare -ru` 在独立 UTS 命名空间中将服务端主机名固定为 `oxidepath-compat`，使固定版的单段读取期限（112 秒）晚于空闲检查。每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
 
 OpenVPN 可用 `python3 compat/run.py --openvpn-only --candidate target/debug/oxidepath` 复验 248 项。每轮包含一组持续 62 秒的换钥验证。Python 对端用内存 TLS 读写控制通道，独立校验和解密数据包。解出的 IP 包经回环交给 `masque_ip_fixture --ip-peer` 的隔离 TCP、UDP、DNS 服务。使用更新后的夹具，编译命令为 `cargo +1.89.0 build --locked --example masque_ip_fixture`。不需要 OpenVPN 守护进程或系统 TUN 权限。
 

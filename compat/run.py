@@ -575,9 +575,9 @@ def open_local(port):
 
 
 @contextmanager
-def running_service(binary, contents, ready_port, files=None, environment=None, *, directory=None):
+def running_service(binary, contents, ready_port, files=None, environment=None, *, directory=None, command_prefix=()):
     with running_process(
-        binary, contents, ready_port, files, environment, directory=directory
+        binary, contents, ready_port, files, environment, directory=directory, command_prefix=command_prefix
     ) as (service_directory, _):
         yield service_directory
 
@@ -585,7 +585,7 @@ def running_service(binary, contents, ready_port, files=None, environment=None, 
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
-    extra_args=(), stdin_config=False,
+    extra_args=(), stdin_config=False, command_prefix=(),
 ):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
@@ -598,7 +598,7 @@ def running_process(
                 seed_file.write_bytes(value)
             else:
                 seed_file.write_text(value, encoding="utf-8")
-        arguments = [binary, "-d", directory, "-f", "-" if stdin_config else path, *extra_args]
+        arguments = [*command_prefix, binary, "-d", directory, "-f", "-" if stdin_config else path, *extra_args]
         if config_string is not None:
             arguments.extend(["-config", config_string])
         with (directory / "proxy.log").open("w+", encoding="utf-8") as logs:

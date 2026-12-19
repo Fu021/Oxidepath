@@ -88,6 +88,10 @@ def run_cases(binary):
                     for protocol, send in (("udp", send_udp), ("tcp", send_tcp)):
                         upstream.log.clear()
                         response = send(packet)
+                        # 仅重发未收到应答且上游也未见的首次反查。保留两次发送的全部上游记录。
+                        if protocol == "udp" and label in ("ptr", "ptr6") and response is None and not upstream.log:
+                            print(f"{binary}: {mode} {label} UDP unanswered, retrying once", file=sys.stderr)
+                            response = send(packet)
                         time.sleep(0.3 if label.startswith("flaky") else 0.05)
                         results[f"tun-dns-wire-{mode}-{label}/{protocol}"] = {
                             "response": _ttl_shape(parse(response)),

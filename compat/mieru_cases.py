@@ -483,7 +483,9 @@ def exercise_mieru_idle(binary, reference, running_service):
             "proxies": [node("Relay", "TCP", timed, multiplexing="MULTIPLEXING_OFF")],
             "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
         }
-        stack.enter_context(running_service(binary, json.dumps(server), mixed))
+        # Mieru 的单段读取期限随主机名变化。固定为 112 秒，避免干扰第 68 秒的空闲检查。
+        prefix = ("unshare", "-ru", "sh", "-ec", 'hostname oxidepath-compat; exec "$@"', "sh")
+        stack.enter_context(running_service(binary, json.dumps(server), mixed, command_prefix=prefix))
         stack.enter_context(running_service(reference, json.dumps(client), proxy))
         wait_for_stream(mixed, ready)
         wait_for_stream(proxy, ready)
