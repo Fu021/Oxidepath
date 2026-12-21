@@ -398,6 +398,8 @@ rules:
   - MATCH,DIRECT
 ```
 
+未写 `device` 时与 mihomo 一样使用设备名 `Meta`，已有同名的空闲 TUN 设备时直接接管，`GET /configs` 回显实际设备名。启动成功后记录 `[TUN] Tun adapter listening at: <设备>(<IPv4>,<IPv6>), mtu: …` 一行，开启 `auto-route` 或 `auto-detect-interface` 时还会记录探测到的默认出口；命名 TUN 监听器记为 `Tun[<名称>] proxy listening at: …`。
+
 `dns-mode` 的值无法识别时，`-t` 检查仍会通过。启动 TUN 时会记录警告并忽略该值，命名 TUN 监听器也会继续创建设备。
 
 自动路由默认使用路由表 `2022` 和规则优先级 `9000`，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用空闲编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。

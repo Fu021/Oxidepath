@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     dns::{self, RawDnsConfig},
-    egress::{Monitor, RoutingMark},
+    egress::{Monitor, RoutingMark, default_interface_name},
     rules::provider::RuleProvider,
     runtime::Runtime,
     tunnel::{
@@ -569,13 +569,18 @@ impl Config {
         Ok(next)
     }
 
-    pub(crate) fn controller(&self) -> serde_json::Value {
-        let stack = match self.stack {
+    /// `running` 为运行中的顶层 TUN 网卡名；未设置 `device` 时与固定版一样回显实际名称。
+    fn stack_label(&self) -> &'static str {
+        match self.stack {
             StackMode::System => "System",
             StackMode::Gvisor => "gVisor",
             StackMode::Mixed => "Mixed",
             StackMode::Mips => "Mips",
-        };
+        }
+    }
+
+    pub(crate) fn controller(&self, running: Option<&str>) -> serde_json::Value {
+        let stack = self.stack_label();
         fn sorted<T: Clone + Ord>(items: &[T]) -> Vec<T> {
             let mut items = items.to_vec();
             items.sort();
@@ -584,7 +589,13 @@ impl Config {
         let mut config = serde_json::to_value(&self.extra).unwrap();
         for (key, value) in [
             ("enable", self.enable.into()),
-            ("device", self.device.clone().into()),
+            (
+                "device",
+                match running {
+                    Some(name) if self.device.is_empty() => name.into(),
+                    _ => self.device.clone().into(),
+                },
+            ),
             ("stack", stack.into()),
             ("dns-mode", self.dns_mode.clone().into()),
             ("auto-route", self.auto_route.into()),
@@ -945,6 +956,8 @@ impl RawNamedTun {
     }
 }
 
+pub(crate) const DEFAULT_DEVICE: &str = "Meta";
+
 pub(crate) struct Bound {
     redirect: Option<redirect::Redirect>,
     _routes: Option<route::Routes>,
@@ -958,6 +971,18 @@ pub(crate) struct Bound {
     mtu: usize,
     drop_empty_udp: bool,
     dns_targets: Arc<[SocketAddr]>,
+    address: String,
+}
+
+impl Bound {
+    pub(crate) fn device_name(&self) -> io::Result<String> {
+        self.device.name()
+    }
+
+    /// 与固定版 `[TUN] Tun adapter listening at:` 之后的文本相同。
+    pub(crate) fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 pub(crate) fn bind(
@@ -1019,8 +1044,9 @@ pub(crate) fn bind(
         }
     }
     let dns_targets = config.dns_targets()?;
+    // mihomo v1.19.35 names an unnamed TUN `Meta` and attaches to an idle device of that name.
     let name = if config.device.is_empty() {
-        "Meta%d"
+        DEFAULT_DEVICE
     } else {
         &config.device
     };
@@ -1042,9 +1068,39 @@ pub(crate) fn bind(
         .tcp_recv_buffer_size(64 * 1024)
         .tcp_send_buffer_size(64 * 1024)
         .build()?;
+    let device_name = device.name()?;
+    // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the
+    // default interface it finds.
+    if config.auto_route || config.auto_detect_interface {
+        match default_interface_name(&device_name) {
+            Some(name) => crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("[TUN] default interface changed by monitor, => {name}"),
+            ),
+            None => crate::logging::print(
+                crate::config::LogLevel::Error,
+                "[TUN] default interface lost by monitor",
+            ),
+        }
+    }
+    let prefixes = |items: Vec<String>| format!("[{}]", items.join(" "));
+    let address = format!(
+        "{device_name}({},{}), mtu: {mtu}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
+        prefixes(config.ipv4.iter().map(ToString::to_string).collect()),
+        prefixes(config.ipv6.iter().map(ToString::to_string).collect()),
+        config.auto_route,
+        config.auto_redirect,
+        config.stack_label(),
+        // An ignored dns-mode is reported as empty.
+        if matches!(config.dns_mode.as_str(), "disabled" | "native" | "hijack") {
+            config.dns_mode.as_str()
+        } else {
+            ""
+        },
+    );
     let monitor = config
         .auto_detect_interface
-        .then(|| Monitor::start(device.name()?))
+        .then(|| Monitor::start(device_name.clone()))
         .transpose()?;
     let routes = config
         .auto_route
@@ -1069,6 +1125,7 @@ pub(crate) fn bind(
         mtu: usize::from(mtu),
         drop_empty_udp: config.stack == StackMode::System,
         dns_targets,
+        address,
     })
 }
 
@@ -1354,9 +1411,9 @@ mod tests {
         .unwrap();
         let initial = raw.parse(&RawDnsConfig::default(), false).unwrap();
         assert!(!initial.enable);
-        assert_eq!(initial.controller()["enable"], false);
-        assert_eq!(initial.controller()["device"], "utun-a");
-        assert_eq!(initial.controller()["mtu"], 1400);
+        assert_eq!(initial.controller(None)["enable"], false);
+        assert_eq!(initial.controller(None)["device"], "utun-a");
+        assert_eq!(initial.controller(None)["mtu"], 1400);
 
         let enabled = initial
             .patched(serde_json::from_value(serde_json::json!({"enable": true})).unwrap())
@@ -1389,7 +1446,7 @@ mod tests {
         assert!(!disabled.enable);
         assert_eq!(disabled.device, "utun-b");
         assert_eq!(disabled.mtu, 1440);
-        assert_eq!(disabled.controller()["enable"], false);
-        assert_eq!(disabled.controller()["stack"], "System");
+        assert_eq!(disabled.controller(None)["enable"], false);
+        assert_eq!(disabled.controller(None)["stack"], "System");
     }
 }

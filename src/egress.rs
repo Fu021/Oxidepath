@@ -446,7 +446,9 @@ pub(crate) fn uses_socket_options() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Monitor, RoutingMark, interface, ip, ip_json, uses_socket_options};
+pub(crate) use linux::{
+    Monitor, RoutingMark, default_interface_name, interface, ip, ip_json, uses_socket_options,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -593,6 +595,21 @@ mod linux {
                 })
                 .map(|route| Arc::clone(&route.device))
         }
+    }
+
+    /// 主路由表中 IPv4 优先、度量最小的默认路由出口，排除 TUN 自身和断开的网卡。
+    pub(crate) fn default_interface_name(tun: &str) -> Option<String> {
+        ["-4", "-6"].into_iter().find_map(|family| {
+            ip_json::<IpRoute>(family, &["route", "show", "table", "main", "default"])
+                .ok()?
+                .into_iter()
+                .filter(|route| route.dst == "default")
+                .filter(|route| !route.flags.iter().any(|flag| flag == "linkdown"))
+                .filter_map(|route| Some((route.metric, route.dev?)))
+                .filter(|(_, device)| device != tun)
+                .min_by_key(|(metric, _)| *metric)
+                .map(|(_, device)| device)
+        })
     }
 
     impl Monitor {

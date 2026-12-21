@@ -218,7 +218,24 @@ def warning_case():
     return ports, config, [("busy", socket.SOCK_STREAM)]
 
 
-def clean(output, ports, directory):
+ANCHORS = (
+    # UDP 与 TCP 的 DNS 监听提示先后不固定，只取先出现的一条。
+    "info Initial configuration complete", "info DNS server(",
+    "info Start initial compatible provider default", "warning <core> shutting down",
+)
+
+
+def order(lines):
+    """固定版按顺序完成解析、DNS 与订阅初始化，这几条提示的先后次序可以比较。"""
+    seen = []
+    for line in lines:
+        anchor = next((anchor for anchor in ANCHORS if line.startswith(anchor)), None)
+        if anchor and anchor not in seen:
+            seen.append(anchor)
+    return seen
+
+
+def clean(output, ports, directory, *, ordered=False):
     lines = []
     for raw in output.splitlines():
         match = LINE.match(raw)
@@ -232,7 +249,7 @@ def clean(output, ports, directory):
         # 退出提示带各自的程序名。
         message = re.sub(r"^(?:Mihomo|Oxidepath) shutting down$", "<core> shutting down", message)
         lines.append(f"{match['level']} {ports.normalize(message)}")
-    return sorted(lines)
+    return lines if ordered else sorted(lines)
 
 
 def run_case(binary, config, ports, *, busy=(), check=False, reload=None):
@@ -273,6 +290,7 @@ def run_case(binary, config, ports, *, busy=(), check=False, reload=None):
                     process.communicate()
             result["exit"] = process.returncode
             result["lines"] = clean(output, ports, directory)
+            result["order"] = order(clean(output, ports, directory, ordered=True))
             return result
         finally:
             for holder in holders:

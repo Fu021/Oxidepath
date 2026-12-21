@@ -330,6 +330,7 @@ struct Services {
 #[cfg(target_os = "linux")]
 struct TunService {
     config: crate::inbound::tun::Config,
+    device: Option<String>,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -391,6 +392,9 @@ pub struct Runtime {
     services: Arc<Mutex<Services>>,
     provider_updates: Arc<AsyncRwLock<()>>,
     ui_updates: Mutex<()>,
+    /// 运行中的顶层 TUN 网卡名，供控制器回显。
+    #[cfg(target_os = "linux")]
+    tun_device: std::sync::Mutex<Option<String>>,
     ntp: std::sync::Mutex<Option<ntp::Service>>,
     pub(crate) storage: Arc<Store>,
     manager: Arc<Manager>,
@@ -400,6 +404,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_device(&self) -> Option<String> {
+        self.tun_device.lock().unwrap().clone()
+    }
+
     async fn start(
         config: Config,
         manager: Arc<Manager>,
@@ -408,7 +417,6 @@ impl Runtime {
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
         let snapshot = Snapshot::new(config, &manager, Arc::default());
-        snapshot.initialize_providers().await;
         let storage = Arc::new(Store::open(&directory).await);
         let runtime = Arc::new(Self {
             current: RwLock::new(Arc::new(snapshot)),
@@ -427,6 +435,8 @@ impl Runtime {
             })),
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            tun_device: std::sync::Mutex::default(),
             ntp: std::sync::Mutex::default(),
             storage,
             manager,
@@ -442,8 +452,10 @@ impl Runtime {
                 bind_listeners(&mut services, &snapshot.config, &runtime.directory, true).await;
             runtime.replace(&mut services, pending).await;
             crate::iptables::apply(&snapshot.config.iptables).await;
-            runtime.watch_providers(&mut services, &snapshot);
         }
+        // mihomo loads providers after listeners, DNS, TUN, iptables and tunnels are applied.
+        snapshot.initialize_providers().await;
+        runtime.watch_providers(&mut *runtime.services.lock().await, &snapshot);
         (runtime, receiver)
     }
 
@@ -977,6 +989,10 @@ impl Runtime {
             if let Some(config) = config {
                 services.tun = self.start_tun(config, &snapshot, None);
             }
+            *self.tun_device.lock().unwrap() = services
+                .tun
+                .as_ref()
+                .and_then(|service| service.device.clone());
         }
         let stale = services
             .named_tuns
@@ -1035,6 +1051,16 @@ impl Runtime {
     ) -> Option<TunService> {
         match crate::inbound::tun::bind(config, &snapshot.config.rule_providers) {
             Ok(bound) => {
+                let device = bound.device_name().ok();
+                logging::print(
+                    LogLevel::Info,
+                    &match &listener_name {
+                        Some(name) => {
+                            format!("Tun[{name}] proxy listening at: {}", bound.address())
+                        }
+                        None => format!("[TUN] Tun adapter listening at: {}", bound.address()),
+                    },
+                );
                 let stop = CancellationToken::new();
                 let cancelled = stop.clone();
                 let runtime = Arc::clone(self);
@@ -1055,6 +1081,7 @@ impl Runtime {
                 });
                 Some(TunService {
                     config: config.clone(),
+                    device,
                     stop,
                     task,
                 })

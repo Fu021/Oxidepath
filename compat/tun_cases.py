@@ -216,6 +216,91 @@ def dns_and_ipv6_cases(binary, config, mixed, controller):
     return results
 
 
+def tun_devices():
+    links = json.loads(subprocess.run(
+        ["ip", "-j", "-d", "link", "show"], capture_output=True, text=True, check=True,
+    ).stdout)
+    return sorted(
+        link["ifname"] for link in links if link.get("linkinfo", {}).get("info_kind") == "tun"
+    )
+
+
+def default_device_cases(binary, config, mixed, controller):
+    """未设置 `device` 时的网卡名，以及同名空闲网卡已存在时的处理。"""
+    import run
+    from controller_cases import request
+    from reload_cases import wait_for_controller
+
+    tun = {key: value for key, value in config["tun"].items() if key != "device"}
+    results = {}
+    for name, existing in (("tun-default-device", None), ("tun-default-device-existing", "Meta")):
+        if existing:
+            command("ip", "tuntap", "add", "dev", existing, "mode", "tun")
+        try:
+            with run.running_service(binary, json.dumps(config | {"tun": tun}), mixed):
+                wait_for_controller(controller)
+                deadline = time.monotonic() + 5
+                while not (devices := tun_devices()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if existing:
+                    time.sleep(0.5)
+                    devices = tun_devices()
+                results[name] = {
+                    "devices": devices,
+                    "controller": request(controller, "/configs")["body"].get("tun", {}).get("device"),
+                }
+            results[name]["after"] = tun_devices()
+        finally:
+            if existing:
+                subprocess.run(["ip", "link", "del", existing], capture_output=True)
+    return results
+
+
+def tun_log_cases(binary, config, controller):
+    """TUN 启动时的提示日志：监听地址、默认网卡探测、无效 `dns-mode` 与命名 TUN 监听器。"""
+    import re
+    import signal
+    from reload_cases import wait_for_controller
+
+    tun = config["tun"] | {"device": "ltun0"}
+    named = {
+        "name": "nt", "type": "tun", "device": "ntun9", "stack": "gvisor",
+        "inet4-address": ["198.19.0.1/30"], "auto-route": False, "auto-detect-interface": False,
+    }
+    line = re.compile(r'level=(\w+) msg=(".*"|\S+)$')
+    results = {}
+    for name, option, listeners in (
+        ("plain", tun, []),
+        ("detect", tun | {"auto-detect-interface": True}, []),
+        ("dns-mode", tun | {"dns-mode": "bogus", "mtu": 1400}, []),
+        ("named", tun | {"enable": False}, [named]),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            contents = config | {"log-level": "info", "tun": option, "listeners": listeners}
+            Path(directory, "config.yaml").write_text(json.dumps(contents))
+            process = subprocess.Popen(
+                [str(binary), "-d", directory], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                wait_for_controller(controller)
+                time.sleep(1)
+            finally:
+                process.send_signal(signal.SIGTERM)
+                output, _ = process.communicate(timeout=10)
+        lines = []
+        for raw in output.splitlines():
+            match = line.search(raw)
+            if not match:
+                continue
+            message = match[2]
+            if message.startswith('"'):
+                message = json.loads(message)
+            if "TUN" in message or "Tun[" in message:
+                lines.append(f"{match[1]} {message}")
+        results[f"tun-log-{name}"] = lines
+    return results
+
+
 def run_cases(binary, stack):
     import run
     from connection_cases import wait_snapshot
@@ -400,6 +485,9 @@ def run_cases(binary, stack):
         ["ip", "link", "show", "dev", DEVICE], capture_output=True,
     ).returncode != 0
     results.update(dns_and_ipv6_cases(binary, config, mixed, controller))
+    if stack == "gvisor":
+        results.update(default_device_cases(binary, config, mixed, controller))
+        results.update(tun_log_cases(binary, config, controller))
     return results
 
 
