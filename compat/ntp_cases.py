@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import socket
 import struct
 from tempfile import TemporaryDirectory
@@ -103,6 +104,86 @@ def request_shape(packet):
         "zero-until-transmit": not any(packet[1:40]),
         "transmit-set": any(packet[40:48]),
     }
+
+
+LOG_LINE = re.compile(r'level=(\w+) msg=(".*"|\S+)$')
+NTP_MESSAGES = ("NTP service ", "System clock is ", "Sync system time", "Write time to system", "Sync time failed")
+GO_DURATION = re.compile(r"(\d+(?:\.\d+)?)(h|m|s)")
+
+
+def ntp_log(directory):
+    """NTP log lines with offsets rounded to whole seconds and ports replaced."""
+    lines = []
+    for raw in (Path(directory) / "proxy.log").read_text(encoding="utf-8", errors="replace").splitlines():
+        match = LOG_LINE.search(raw)
+        if not match:
+            continue
+        message = json.loads(match[2]) if match[2].startswith('"') else match[2]
+        if not message.startswith(NTP_MESSAGES):
+            continue
+        head, by, duration = message.partition(" by ")
+        if by:
+            seconds = sum(float(value) * {"h": 3600, "m": 60, "s": 1}[unit]
+                          for value, unit in GO_DURATION.findall(duration))
+            message = f"{head} by ~{round(seconds)}s"
+        lines.append(f"{match[1]} {re.sub(r':[0-9]+', ':<port>', message)}")
+    return lines
+
+
+def exercise_ntp_log(binary, running_service):
+    results = {}
+
+    def config(port, ntp, controller=None):
+        value = {"mixed-port": port, "ntp": ntp, "rules": ["MATCH,DIRECT"],
+                 "proxies": [{"name": "Relay", "type": "direct", "udp": True}]}
+        if controller:
+            value |= {"external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET}
+        return value
+
+    # Offsets in both directions, a write without CAP_SYS_TIME, an unknown or
+    # rejecting dialer-proxy, and three lost replies.
+    for label, offset, extra, prefix, drop in (
+        ("ahead", 600, {}, (), 0),
+        ("behind", -600, {}, (), 0),
+        ("write-denied", 600, {"write-to-system": True}, ("unshare", "-r"), 0),
+        ("dialer-missing", 600, {"dialer-proxy": "Missing"}, (), 0),
+        ("dialer-reject", 600, {"dialer-proxy": "REJECT"}, (), 0),
+        ("timeout", 600, {}, (), 3),
+    ):
+        with ntp_server(offset, drop) as server:
+            port, = available_ports(1)
+            body = json.dumps(config(port, ntp_section(server, **extra)))
+            with running_service(binary, body, port, command_prefix=prefix) as directory:
+                if label.startswith("dialer"):
+                    time.sleep(1)
+                elif drop:
+                    # The last attempt fails after its 5 second read timeout.
+                    server.wait(drop, timeout=SYNC_TIMEOUT + 5)
+                    time.sleep(6)
+                else:
+                    synced(server)
+                results[f"ntp-log-{label}"] = ntp_log(directory)
+
+    # Every applied configuration restarts the service; removing ntp stops it.
+    with ntp_server(600) as server:
+        port, controller = available_ports(2)
+        body = config(port, ntp_section(server), controller)
+        with running_service(binary, json.dumps(body), port) as directory:
+            wait_for_controller(controller)
+            synced(server)
+            for change in ("same", "interval", "remove"):
+                if change == "interval":
+                    body["ntp"] = ntp_section(server, interval=5)
+                elif change == "remove":
+                    del body["ntp"]
+                count = len(server.requests)
+                request(controller, "/configs", method="PUT", value={"payload": json.dumps(body)})
+                if change != "remove":
+                    synced(server, count + 1)
+                else:
+                    time.sleep(0.3)
+            results["ntp-log-reload"] = ntp_log(directory)
+    return results
 
 
 def exercise_ntp(binary, reference, running_service, check_config):

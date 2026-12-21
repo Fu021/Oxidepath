@@ -20,10 +20,28 @@ use tokio_rustls::rustls::pki_types::UnixTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    config::LogLevel,
     egress,
     outbound::{Policy, SelectionContext},
     runtime::Snapshot,
 };
+
+fn log(level: LogLevel, message: &str) {
+    crate::logging::print(level, message);
+}
+
+/// sing's `ntp.TimeLayout` in local time, `2006-01-02 15:04:05 -0700`.
+fn time_layout(unix_nanos: i128) -> String {
+    let seconds = unix_nanos.div_euclid(NANOS) as i64;
+    let nanos = unix_nanos.rem_euclid(NANOS) as u32;
+    chrono::DateTime::from_timestamp(seconds, nanos)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S %z")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
 
 static OFFSET_NANOS: AtomicI64 = AtomicI64::new(0);
 
@@ -122,6 +140,13 @@ impl Service {
         if !settings.enable || settings.interval <= 0 {
             return None;
         }
+        log(
+            LogLevel::Info,
+            &format!(
+                "NTP service start, sync system time is {}",
+                settings.write_to_system
+            ),
+        );
         let stop = CancellationToken::new();
         let task = tokio::spawn({
             let stop = stop.clone();
@@ -132,7 +157,7 @@ impl Service {
                 let mut write = settings.write_to_system;
                 loop {
                     if let Err(error) = synchronize(&settings, &snapshot, &stop, &mut write).await {
-                        eprintln!("oxidepath: ntp: sync time failed: {error}");
+                        log(LogLevel::Warning, &format!("Sync time failed: {error}"));
                     }
                     tokio::select! {
                         () = stop.cancelled() => return,
@@ -146,6 +171,7 @@ impl Service {
 
     /// Stops the task and returns to the system clock.
     pub(crate) fn stop(self) {
+        log(LogLevel::Info, "NTP service stop");
         self.stop.cancel();
         self.task.abort();
         set_offset(0);
@@ -168,12 +194,34 @@ async fn synchronize(
         match result {
             Ok((offset, transmit)) => {
                 if !stop.is_cancelled() {
+                    // mihomo's wording: a positive offset means the NTP clock is ahead.
+                    let magnitude = crate::logging::go_duration(offset.unsigned_abs());
+                    match offset.cmp(&0) {
+                        std::cmp::Ordering::Greater => log(
+                            LogLevel::Info,
+                            &format!("System clock is ahead of NTP time by {magnitude}"),
+                        ),
+                        std::cmp::Ordering::Less => log(
+                            LogLevel::Info,
+                            &format!("System clock is behind NTP time by {magnitude}"),
+                        ),
+                        std::cmp::Ordering::Equal => {}
+                    }
                     set_offset(offset);
                     if *write {
                         match set_system_time(transmit) {
-                            Ok(()) => eprintln!("oxidepath: ntp: sync system time success"),
+                            Ok(()) => log(
+                                LogLevel::Info,
+                                &format!("Sync system time success: {}", time_layout(transmit)),
+                            ),
                             Err(error) => {
-                                eprintln!("oxidepath: ntp: write time to system: {error}");
+                                log(
+                                    LogLevel::Error,
+                                    &format!(
+                                        "Write time to system: {}",
+                                        crate::logging::go_errno(&error)
+                                    ),
+                                );
                                 *write = false;
                             }
                         }
@@ -225,6 +273,11 @@ async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<(i64, 
     let sent = SystemTime::now();
     let response = if settings.dialer_proxy.is_empty() {
         exchange_direct(address, &request).await?
+    } else if !config.outbounds.contains(&settings.dialer_proxy) {
+        return Err(io::Error::other(format!(
+            "proxyName[{}] not found",
+            settings.dialer_proxy
+        )));
     } else {
         let selection = config.outbounds.resolve(
             &settings.dialer_proxy,
@@ -235,6 +288,8 @@ async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<(i64, 
         );
         match selection.policy {
             Policy::Direct | Policy::Compatible => exchange_direct(address, &request).await?,
+            // mihomo's REJECT packet connection reads EOF.
+            Policy::Reject => return Err(io::Error::other("EOF")),
             Policy::Proxy(entry) if selection.udp => timeout(
                 READ_TIMEOUT,
                 crate::dns::proxy_datagram_exchange(config, resolver, &entry, address, &request),
@@ -277,7 +332,16 @@ async fn exchange_direct(address: SocketAddr, request: &[u8]) -> io::Result<Vec<
     let mut buffer = vec![0; 512];
     let size = timeout(READ_TIMEOUT, socket.recv(&mut buffer))
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        .map_err(|_| {
+            // Go's `*net.OpError` for the read deadline.
+            let local = socket
+                .local_addr()
+                .map_or_else(|_| String::new(), |local| format!("{local}->"));
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("read udp {local}{address}: i/o timeout"),
+            )
+        })??;
     buffer.truncate(size);
     Ok(buffer)
 }

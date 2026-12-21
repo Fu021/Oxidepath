@@ -712,6 +712,8 @@ impl Runtime {
             Arc::clone(&previous.loading),
         ));
         let _loading = ReloadGuard::begin(&snapshot.loading);
+        // mihomo rebuilds NTP before it applies listeners.
+        self.restart_ntp(&snapshot);
         let pending = bind_listeners(&mut services, &snapshot.config, &self.directory, force).await;
         if let (Some(resolver), Some(previous)) = (&snapshot.resolver, &previous.resolver) {
             resolver.inherit(previous, snapshot.config.log_level() >= LogLevel::Warning);
@@ -721,7 +723,6 @@ impl Runtime {
             snapshot.config.restore_proxy_selection();
             *current = Arc::clone(&snapshot);
         }
-        self.restart_ntp(&snapshot);
         drop(previous);
         self.replace(&mut services, pending).await;
         crate::iptables::apply(&snapshot.config.iptables).await;

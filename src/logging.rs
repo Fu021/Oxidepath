@@ -113,6 +113,40 @@ fn logrus_value(value: &str) -> String {
     }
 }
 
+/// Go's `time.Duration.String` for a non-negative duration, such as
+/// `9m59.999996295s` or `1.5ms`.
+pub(crate) fn go_duration(nanos: u64) -> String {
+    fn fraction(whole: u64, rest: u64, digits: usize) -> String {
+        let rest = format!("{rest:0digits$}");
+        let rest = rest.trim_end_matches('0');
+        if rest.is_empty() {
+            whole.to_string()
+        } else {
+            format!("{whole}.{rest}")
+        }
+    }
+    match nanos {
+        0 => "0s".into(),
+        1..1_000 => format!("{nanos}ns"),
+        1_000..1_000_000 => format!("{}µs", fraction(nanos / 1_000, nanos % 1_000, 3)),
+        1_000_000..1_000_000_000 => {
+            format!("{}ms", fraction(nanos / 1_000_000, nanos % 1_000_000, 6))
+        }
+        _ => {
+            let total = nanos / 1_000_000_000;
+            let seconds = fraction(total % 60, nanos % 1_000_000_000, 9);
+            let (minutes, hours) = (total / 60 % 60, total / 3600);
+            if hours > 0 {
+                format!("{hours}h{minutes}m{seconds}s")
+            } else if minutes > 0 {
+                format!("{minutes}m{seconds}s")
+            } else {
+                format!("{seconds}s")
+            }
+        }
+    }
+}
+
 /// The text of a Go `syscall.Errno`, such as `address already in use`.
 pub(crate) fn go_errno(error: &std::io::Error) -> String {
     let text = error.to_string();
@@ -169,6 +203,24 @@ mod tests {
     use chrono::{FixedOffset, TimeZone, Utc};
 
     use super::*;
+
+    #[test]
+    fn durations_match_go() {
+        for (nanos, text) in [
+            (0, "0s"),
+            (999, "999ns"),
+            (1_500, "1.5µs"),
+            (1_000_000, "1ms"),
+            (1_234_567, "1.234567ms"),
+            (1_000_000_000, "1s"),
+            (599_999_996_295, "9m59.999996295s"),
+            (600_000_009_446, "10m0.000009446s"),
+            (3_600_000_000_000, "1h0m0s"),
+            (90_061_500_000_000, "25h1m1.5s"),
+        ] {
+            assert_eq!(go_duration(nanos), text);
+        }
+    }
 
     #[test]
     fn formats_like_logrus() {

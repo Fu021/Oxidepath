@@ -497,8 +497,11 @@ pub async fn listen(
             } else {
                 connection.await
             };
+            // A client that closes before its first request, such as a port
+            // probe, leaves no log in mihomo.
             if let Err(error) = result
                 && debug
+                && error.kind() != io::ErrorKind::UnexpectedEof
             {
                 eprintln!("oxidepath: {peer}: {error}");
             }

@@ -62,7 +62,7 @@ from proxy_leniency_cases import exercise_proxy_leniency
 from group_resilience_cases import exercise_group_resilience
 from tls_ca_and_experimental_cases import exercise_tls_ca_and_experimental
 from legacy_inbound_cases import exercise_legacy_inbound
-from ntp_cases import exercise_clock_skew, exercise_ntp
+from ntp_cases import exercise_clock_skew, exercise_ntp, exercise_ntp_log
 from cli_tools_cases import exercise_cli_tools
 from age_cases import exercise_age
 from easytier_cases import exercise_easytier, exercise_easytier_config
@@ -1092,6 +1092,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_legacy_inbound(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_ntp(binary, reference, running_service, check_config))
     results.update(exercise_clock_skew(binary, reference, running_service))
+    results.update(exercise_ntp_log(binary, running_service))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
     results.update(exercise_fake_ip_rules(binary, running_service, check_config))
