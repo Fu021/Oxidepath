@@ -245,9 +245,12 @@ def default_device_cases(binary, config, mixed, controller):
                 if existing:
                     time.sleep(0.5)
                     devices = tun_devices()
+                echo = request(controller, "/configs")["body"].get("tun", {})
                 results[name] = {
                     "devices": devices,
-                    "controller": request(controller, "/configs")["body"].get("tun", {}).get("device"),
+                    "controller": echo.get("device"),
+                    # The whole echo while running, including values the listener fills in.
+                    "echo": echo,
                 }
             results[name]["after"] = tun_devices()
         finally:

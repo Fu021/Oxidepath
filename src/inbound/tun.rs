@@ -604,6 +604,10 @@ impl Config {
         ] {
             config[key] = value;
         }
+        // A running mihomo TUN echoes the GSO size it filled in.
+        if running.is_some() && self.extra.gso_max_size == 0 {
+            config["gso-max-size"] = 65536.into();
+        }
         let routes = &self.routes;
         for (key, value) in [
             ("inet4-address", serde_json::json!(sorted(&self.ipv4))),

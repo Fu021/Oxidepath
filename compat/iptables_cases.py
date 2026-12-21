@@ -154,8 +154,30 @@ class Process:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+                LOGS.extend(iptables_log(self.directory / "proxy.log"))
                 return "hung"
+        LOGS.extend(iptables_log(self.directory / "proxy.log"))
         return self.process.returncode
+
+
+# iptables 相关日志：固定版在同一个 goroutine 中依次执行命令，行序可以比较。
+LOGS = []
+LOG_LINE = re.compile(r'level=(\w+) msg=(".*"|\S+)$')
+
+
+def iptables_log(path):
+    """Log lines about iptables; lines outside the logrus format are kept raw."""
+    lines = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = LOG_LINE.search(raw)
+        if not match:
+            if "iptables" in raw.lower():
+                lines.append(f"raw {core_chains(raw.strip())}")
+            continue
+        message = json.loads(match[2]) if match[2].startswith('"') else match[2]
+        if "iptables" in message.lower():
+            lines.append(f"{match[1]} {core_chains(message)}")
+    return lines
 
 
 def installed():
@@ -247,6 +269,12 @@ def direct_attempt():
 def run_scenario(binary, scenario):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     setup_network()
+    results = run_scenario_steps(binary, scenario)
+    results["log"] = LOGS
+    return results
+
+
+def run_scenario_steps(binary, scenario):
     results = {}
     with tempfile.TemporaryDirectory() as directory:
         if scenario == "lo-default":

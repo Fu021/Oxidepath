@@ -381,7 +381,7 @@ iptables:
 
 规则包括 mangle 表的 `oxidepath_prerouting`、`oxidepath_output` 和 `oxidepath_divert` 链，以及标记 `0x2d0` 对应的路由表 `0x2d0`。本地、保留和私有地址及 `bypass` 中的网段不会被代理。无效网段会被跳过；`ip`/`iptables` 不接受的写法（例如 IPv6 网段）只记录警告。`inbound-interface` 不是 `lo` 时还会开启 `net.ipv4.ip_forward`，并添加 FORWARD 和 MASQUERADE 规则。`dns-redirect` 会把 53 端口的查询重定向到 `dns.listen` 的端口。未设置 `routing-mark` 时，代理自身的出站连接使用标记 `2158`，控制器的 `routing-mark` 也显示该值。
 
-每次加载配置都会先删除本进程上次安装的规则，再按新配置重新安装；移除 `iptables` 后规则随即清理，正常退出时同样清理。进程被强制终止后规则会遗留，下次启动不会删除旧规则，而是在原链上追加。启动或重载时遇到以下情况，进程会记录原因并以状态 2 退出：同时启用 TUN、`tproxy-port` 为 0、`dns-redirect` 开启但 DNS 未启用或 `dns.listen` 不是 `IP:端口`、找不到 `iptables` 命令。配置检查 `-t` 不会改动规则。
+每次加载配置都会先删除本进程上次安装的规则，再按新配置重新安装；移除 `iptables` 后规则随即清理，正常退出时同样清理。进程被强制终止后规则会遗留，下次启动不会删除旧规则，而是在原链上追加。启动或重载时遇到以下情况，进程会记录原因并以状态 2 退出：同时启用 TUN、`tproxy-port` 为 0、`dns-redirect` 开启但 DNS 未启用或 `dns.listen` 不是 `IP:端口`、找不到 `iptables` 命令。配置检查 `-t` 不会改动规则。`log-level: debug` 时，每条执行的命令都会以 `[IPTABLES]` 开头写入日志；命令失败时记录 warning，内容为退出状态和命令输出，安装完成后记录 `[IPTABLES] Setting iptables completed`。
 
 ## Linux TUN
 

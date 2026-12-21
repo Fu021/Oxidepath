@@ -5,6 +5,8 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 
+use crate::config::LogLevel;
+
 /// The mark and table used by the policy route for diverted packets.
 const PROXY_FWMARK: &str = "0x2d0";
 const PROXY_ROUTE_TABLE: &str = "0x2d0";
@@ -120,19 +122,29 @@ pub(crate) async fn apply(plan: &Plan) {
             fail(reason);
         }
     };
+    let installing = install.is_some();
     let result = tokio::task::spawn_blocking(move || {
         cleanup_blocking();
         install.map_or(Ok(()), |install| install_rules(&install))
     })
     .await
     .unwrap_or(Ok(()));
-    if let Err(reason) = result {
-        fail(&reason);
+    match result {
+        Err(reason) => fail(&reason),
+        Ok(()) if installing => log(LogLevel::Info, "[IPTABLES] Setting iptables completed"),
+        Ok(()) => {}
     }
 }
 
+fn log(level: LogLevel, message: &str) {
+    crate::logging::print(level, message);
+}
+
 fn fail(reason: &str) -> ! {
-    eprintln!("oxidepath: [IPTABLES] setting iptables failed: {reason}");
+    log(
+        LogLevel::Error,
+        &format!("[IPTABLES] setting iptables failed: {reason}"),
+    );
     std::process::exit(2)
 }
 
@@ -274,7 +286,7 @@ fn cleanup_blocking() {
     if active.interface.is_empty() || active.tproxy_port == 0 {
         return;
     }
-    eprintln!("oxidepath: cleanup tproxy linux iptables");
+    log(LogLevel::Warning, "Cleanup tproxy linux iptables");
     crate::egress::replace_default_mark(DEFAULT_ROUTING_MARK, 0);
     if command("iptables -t mangle -L oxidepath_divert").is_err() {
         return;
@@ -343,7 +355,10 @@ fn cleanup_blocking() {
 fn add_local_networks(chain: &str, bypass: &[String]) {
     for network in bypass {
         if network.parse::<ipnet::IpNet>().is_err() {
-            eprintln!("oxidepath: [IPTABLES] invalid CIDR address: {network}");
+            log(
+                LogLevel::Warning,
+                &format!("[IPTABLES] invalid CIDR address: {network}"),
+            );
             continue;
         }
         run(&format!(
@@ -384,8 +399,9 @@ fn go_hex(mark: u32) -> String {
 }
 
 fn run(line: &str) {
+    log(LogLevel::Debug, &format!("[IPTABLES] {line}"));
     if let Err(error) = command(line) {
-        eprintln!("oxidepath: [IPTABLES] exec cmd: {error}");
+        log(LogLevel::Warning, &format!("[IPTABLES] exec cmd: {error}"));
     }
 }
 
@@ -397,14 +413,27 @@ fn command(line: &str) -> Result<String, String> {
         .args(words)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error.kind() {
+            // Go's `exec.Command` reports a missing program from its PATH lookup.
+            std::io::ErrorKind::NotFound => {
+                format!("exec: {program:?}: executable file not found in $PATH, ")
+            }
+            _ => format!("{error}, "),
+        })?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {
-        Ok(text)
-    } else {
-        Err(format!("{}, {text}", output.status))
+        return Ok(text);
     }
+    // Go's `*exec.ExitError`, then the combined output.
+    let status = match output.status.code() {
+        Some(code) => format!("exit status {code}"),
+        None => {
+            use std::os::unix::process::ExitStatusExt;
+            format!("signal: {}", output.status.signal().unwrap_or_default())
+        }
+    };
+    Err(format!("{status}, {text}"))
 }
 
 #[cfg(test)]
