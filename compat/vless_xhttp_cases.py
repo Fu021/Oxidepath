@@ -1,4 +1,5 @@
 import json
+import re
 from queue import Empty
 import select
 import socket
@@ -108,6 +109,7 @@ def exercise_vless_xhttp(binary, reference, running_service, check_config, socks
         }
         results[f"vless-xhttp-config-{name}"] = check_config(binary, json.dumps({"proxies": [node]}))
     results.update(exercise_http1_requests(binary, reference, running_service))
+    results.update(exercise_browser_headers(binary, reference, running_service))
     results.update(exercise_custom_layout(binary, reference, running_service, check_config, socks_address))
     results.update(exercise_download_settings(binary, reference, running_service, check_config, socks_address))
     return results
@@ -332,6 +334,8 @@ class HttpTap(BaseRequestHandler):
                 }
                 if name := getattr(self.server, "inspect", None):
                     record.update(header=headers.get(name), tls=bool(context))
+                if getattr(self.server, "browser", False):
+                    record["browser"] = browser_headers(headers)
                 self.server.requests.put(record)
                 upstream.sendall(data)
                 peers = {self.request: upstream, upstream: self.request}
@@ -394,4 +398,76 @@ def exercise_http1_requests(binary, reference, running_service):
                                 requests.setdefault(request["method"], request)
                             label = f"{mode}-{'no-grpc' if no_grpc else 'default'}"
                             results[f"vless-xhttp-wire-{label}"] = requests
+    return results
+
+
+BROWSER_HEADERS = (
+    "user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "dnt",
+    "accept-language", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site", "priority",
+    "cache-control", "pragma", "accept",
+)
+
+
+def browser_headers(headers):
+    """Browser headers with version numbers masked: mihomo draws them per process."""
+    record = {name: headers.get(name) for name in BROWSER_HEADERS}
+    if agent := record["user-agent"]:
+        record["user-agent"] = re.sub(r"\d+", "N", agent)
+        versions = set(re.findall(r"(?:Chrome|Edg|Firefox|rv:)/?(\d+)", agent))
+        if hints := record["sec-ch-ua"]:
+            brands = re.findall(r'"([^"]+)";v="(\d+)"', hints)
+            # The GREASE brand and the brand order derive from the major version.
+            record["sec-ch-ua"] = sorted(
+                "Not-A-Brand" if name.startswith("Not") else f"{name}/N" for name, _ in brands
+            )
+            versions |= {version for name, version in brands if not name.startswith("Not")}
+        record["one-version"] = len(versions) <= 1
+    return record
+
+
+def exercise_browser_headers(binary, reference, running_service):
+    """Requests mihomo's XHTTP client dresses as a browser `fetch()` unless given a custom agent."""
+    results = {}
+    with stream_origin() as origin, stream_origin() as ready:
+        host = "xhttp-browser.test"
+        upstream, proxy, upstream_ready = available_ports(3, udp=True)
+        listener = {
+            "name": "Server", "type": "vless", "listen": LOOPBACK, "port": upstream,
+            "users": [{"uuid": UUID}], "allow-insecure": True,
+            "xhttp-config": {"mode": "auto", "host": host, "path": PATH},
+        }
+        server = {
+            "listeners": [listener], "hosts": {TARGET: LOOPBACK}, "rules": ["MATCH,DIRECT"],
+            "mixed-port": upstream_ready,
+        }
+        with running_service(reference, json.dumps(server), upstream, environment=SERVER_ENV):
+            wait_for_stream(upstream_ready, ready)
+            for label, headers in (
+                ("default", {}), ("chrome", {"User-Agent": "chrome"}),
+                ("edge", {"user-agent": "edge"}), ("firefox", {"User-Agent": "firefox"}),
+                ("safari", {"User-Agent": "safari"}), ("curl", {"User-Agent": "curl"}),
+                ("golang", {"User-Agent": "golang"}), ("custom", {"User-Agent": "custom/1"}),
+                ("empty", {"User-Agent": ""}),
+                ("overrides", {"Accept": "text/plain", "Cache-Control": "max-age=5", "Priority": "u=2"}),
+            ):
+                with forward_relay(HttpTap) as wire:
+                    wire.upstream, wire.browser = upstream, True
+                    node = {
+                        "name": "Relay", "type": "vless", "server": LOOPBACK,
+                        "port": wire.server_address[1], "uuid": UUID, "network": "xhttp",
+                        "alpn": ["http/1.1"],
+                        "xhttp-opts": {"mode": "stream-up", "path": PATH, "host": host, "headers": headers},
+                    }
+                    config = {
+                        "mixed-port": proxy, "proxies": [node],
+                        "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                    }
+                    with running_service(binary, json.dumps(config), proxy):
+                        wait_for_stream(proxy, ready)
+                        assert stream_probe(proxy, TARGET, origin, b"xhttp browser")
+                        requests = {}
+                        while len(requests) < 2:
+                            request = wire.requests.get(timeout=TIMEOUT)
+                            requests.setdefault(request["method"], request["browser"])
+                        results[f"vless-xhttp-browser-{label}"] = requests
     return results

@@ -567,7 +567,8 @@ impl Arq {
         if wire::is_data(protocol) {
             self.acknowledge(segment.metadata.unack, segment.metadata.window);
         }
-        if protocol == wire::OPEN_SESSION_RESPONSE && self.opening {
+        // Since mieru v3.40 (mihomo v1.19.35) a server data segment also confirms the session.
+        if self.opening && (protocol == wire::OPEN_SESSION_RESPONSE || wire::is_data(protocol)) {
             self.opening = false;
         }
         self.request_ack();

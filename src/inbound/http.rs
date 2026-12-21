@@ -1,6 +1,5 @@
 use std::{convert::Infallible, io, num::NonZeroUsize, sync::Arc};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
@@ -16,7 +15,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lru::LruCache;
 use tokio::{
-    io::{BufReader, copy_bidirectional},
+    io::{AsyncBufReadExt, BufReader, copy_bidirectional},
     sync::{Mutex, watch},
     time::timeout,
 };
@@ -30,8 +29,16 @@ use crate::{
 
 use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream};
 
+mod head;
+
+use head::Gate;
+
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const MAX_IDLE_ORIGINS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_SIZE: usize = 32 * 1024;
+
+type Client<Stream> = TokioIo<Gate<BufReader<Stream>>>;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 struct Upstream {
@@ -65,7 +72,7 @@ fn authenticate(headers: &HeaderMap, proxy: &Proxy) -> (Option<StatusCode>, Stri
         .and_then(|value| value.as_bytes().split_at_checked(6))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Basic "))
         .map_or(&[][..], |(_, value)| value);
-    let decoded = STANDARD.decode(encoded).ok();
+    let decoded = crate::go_base64::STD.decode(encoded).ok();
     let offered = decoded.as_deref().and_then(|value| {
         let separator = value.iter().position(|byte| *byte == b':')?;
         let user = std::str::from_utf8(&value[..separator]).ok()?;
@@ -220,16 +227,19 @@ impl Proxy {
         let upgraded = upgrade::on(request);
         tokio::spawn(async move {
             if let Ok(client) = upgraded.await
-                && let Ok(parts) = client.downcast::<TokioIo<BufReader<Stream>>>()
+                && let Ok(parts) = client.downcast::<Client<Stream>>()
             {
+                let (stream, unread) = parts.io.into_inner().into_parts();
+                let mut pending = parts.read_buf.to_vec();
+                pending.extend_from_slice(&unread);
                 let _ = peer
                     .relay(
-                        parts.io.into_inner(),
+                        stream,
                         target,
                         &snapshot,
                         &manager,
                         ("HTTPS", &user),
-                        parts.read_buf.to_vec(),
+                        pending,
                     )
                     .await;
             }
@@ -276,6 +286,9 @@ impl Proxy {
         mut request: Request<Incoming>,
         state: &mut State,
     ) -> Result<Response<Body>, StatusCode> {
+        if request.headers().contains_key(head::UNSENDABLE) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         let upgrade = header_has_token(request.headers(), header::CONNECTION, "upgrade")
             && request.headers().contains_key(header::UPGRADE);
         let uri_authority = request
@@ -382,12 +395,33 @@ fn upgrade_relay(client: OnUpgrade, origin: OnUpgrade, upstream: Upstream) {
     });
 }
 
+/// Reads the first request head like mihomo, which closes the connection without the automatic
+/// `400` hyper would send when a complete line is malformed.
+async fn first_head(client: &mut BufReader<impl RelayStream>) -> io::Result<Bytes> {
+    let mut head = Vec::new();
+    loop {
+        let available = client.fill_buf().await?;
+        if available.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let count = available.len();
+        head.extend_from_slice(available);
+        client.consume(count);
+        match head::parse(&head, MAX_HEADER_SIZE) {
+            head::Head::Incomplete => {}
+            head::Head::Invalid => return Err(io::ErrorKind::InvalidData.into()),
+            head::Head::Oversized | head::Head::Ready { .. } => return Ok(head.into()),
+        }
+    }
+}
+
 pub(super) async fn serve<Stream: RelayStream>(
-    client: BufReader<Stream>,
+    mut client: BufReader<Stream>,
     peer: Peer,
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
 ) -> io::Result<()> {
+    let prefix = timeout(HANDSHAKE_TIMEOUT, first_head(&mut client)).await??;
     let proxy = Proxy {
         peer,
         snapshot,
@@ -402,11 +436,12 @@ pub(super) async fn serve<Stream: RelayStream>(
         .timer(TokioTimer::new())
         .header_read_timeout(HANDSHAKE_TIMEOUT)
         .half_close(true)
-        .max_headers(128)
-        .max_header_size(32 * 1024)
+        .title_case_headers(true)
+        .max_headers(MAX_HEADERS)
+        .max_header_size(MAX_HEADER_SIZE)
         .auto_date_header(false)
         .serve_connection(
-            TokioIo::new(client),
+            TokioIo::new(Gate::new(client, prefix, MAX_HEADER_SIZE)),
             service_fn(|request| async {
                 Ok::<_, Infallible>(proxy.respond::<Stream>(request).await)
             }),

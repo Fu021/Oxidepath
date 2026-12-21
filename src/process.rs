@@ -19,7 +19,7 @@ impl Owner {
         Self {
             uid: 0,
             path: String::new(),
-            name_override: Some("mihomo"),
+            name_override: Some("oxidepath"),
         }
     }
 

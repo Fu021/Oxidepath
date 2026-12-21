@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import hmac
 import os
+import re
 import select
 import socket
 import ssl
@@ -200,7 +201,10 @@ class Peer:
             self.observed["token"] = [username, password == f"token-{self.epoch}"]
             self.observed.setdefault("credentials", []).append(self.observed["token"])
         self.observed.update({
-            "options": options, "peer": info.splitlines(), "username": username,
+            "options": options, "peer": [
+                # IV_VER 带各自的程序名。
+                re.sub(r"^IV_VER=(?:mihomo|oxidepath)-", "IV_VER=<core>-", line) for line in info.splitlines()
+            ], "username": username,
             "password": password == self.options.get("password", "pass"),
             "client-cert": bool(self.tls.getpeercert()),
         })

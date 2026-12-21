@@ -1,47 +1,26 @@
 use std::{borrow::Cow, collections::HashMap, io};
 
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
-};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use serde_json::{Map, Value, json};
-use url::{Position, Url};
+
+use crate::go_url::{self, Url};
 
 use super::disguise;
 
-const USERINFO_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b',')
-    .remove(b';')
-    .remove(b'=');
-
 fn decode(value: &str, url_safe: bool) -> Option<String> {
-    let value = value.replace(['\r', '\n'], "");
-    let bytes = STANDARD_NO_PAD
-        .decode(&value)
-        .or_else(|_| STANDARD.decode(&value))
+    let bytes = crate::go_base64::RAW_STD
+        .decode(value)
+        .or_else(|_| crate::go_base64::STD.decode(value))
         .or_else(|error| {
             if url_safe {
-                URL_SAFE_NO_PAD
-                    .decode(&value)
-                    .or_else(|_| URL_SAFE.decode(&value))
+                crate::go_base64::RAW_URL
+                    .decode(value)
+                    .or_else(|_| crate::go_base64::URL.decode(value))
             } else {
                 Err(error)
             }
         })
         .ok()?;
     String::from_utf8(bytes).ok()
-}
-
-fn unescape(value: &str) -> String {
-    percent_decode_str(value).decode_utf8_lossy().into_owned()
 }
 
 pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
@@ -55,18 +34,24 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
             continue;
         };
         let scheme = scheme.to_ascii_lowercase();
-        let parsed_nodes = if scheme == "mierus" {
+        let links = if scheme == "mierus" {
             parse_mierus(body)
-        } else if let Some(node) = parse_link(&scheme, body) {
-            vec![node]
+        } else if let Some(link) = parse_link(&scheme, body) {
+            vec![link]
         } else {
             continue;
         };
-        for mut node in parsed_nodes {
-            let Some(name) = node.get("name").and_then(Value::as_str) else {
-                continue;
+        for link in links {
+            let (name, node) = match link {
+                Link::Node(node) => {
+                    let Some(name) = node.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    (name.to_owned(), Some(node))
+                }
+                Link::Consumed(name) => (name, None),
             };
-            let name = name.to_owned();
+            // `uniqueName`: a rejected link that already took its name still counts.
             let count = names.entry(name.clone()).or_default();
             let unique = if *count == 0 {
                 name
@@ -74,8 +59,10 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
                 format!("{name}-{count:02}")
             };
             *count += 1;
-            node.insert("name".into(), unique.into());
-            nodes.push(Value::Object(node));
+            if let Some(mut node) = node {
+                node.insert("name".into(), unique.into());
+                nodes.push(Value::Object(node));
+            }
         }
     }
     if nodes.is_empty() {
@@ -87,39 +74,45 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
     Ok(nodes)
 }
 
-fn parse_mierus(body: &str) -> Vec<Map<String, Value>> {
-    let Ok(parsed) = Url::parse(&format!("http://{body}")) else {
+/// A converted link, or the name of a link the reference rejected after naming it, which still
+/// advances its duplicate-name counter.
+enum Link {
+    Node(Map<String, Value>),
+    Consumed(String),
+}
+
+fn parse_mierus(body: &str) -> Vec<Link> {
+    let Some(parsed) = Url::parse(&format!("mierus://{body}")) else {
         return Vec::new();
     };
-    let server = match parsed.host() {
-        Some(url::Host::Ipv6(address)) => address.to_string(),
-        Some(host) => host.to_string(),
-        None => return Vec::new(),
-    };
+    let server = parsed.hostname().to_owned();
     if server.is_empty() {
         return Vec::new();
     }
-    let username = unescape(parsed.username());
-    let password = parsed.password().map(unescape).unwrap_or_default();
-    let fragment = parsed.fragment().map(unescape).unwrap_or_default();
-
-    let mut profile = String::new();
-    let mut multiplexing = String::new();
-    let mut handshake_mode = String::new();
-    let mut traffic_pattern = String::new();
-    let mut ports = Vec::new();
-    let mut protocols = Vec::new();
-    for (key, value) in parsed.query_pairs() {
-        match key.as_ref() {
-            "profile" if profile.is_empty() => profile = value.into_owned(),
-            "multiplexing" if multiplexing.is_empty() => multiplexing = value.into_owned(),
-            "handshake-mode" if handshake_mode.is_empty() => handshake_mode = value.into_owned(),
-            "traffic-pattern" if traffic_pattern.is_empty() => traffic_pattern = value.into_owned(),
-            "port" => ports.push(value.into_owned()),
-            "protocol" => protocols.push(value.into_owned()),
-            _ => {}
-        }
-    }
+    let username = parsed.username().to_owned();
+    let password = parsed.password().unwrap_or_default().to_owned();
+    let fragment = parsed.fragment.clone();
+    let query = parsed.query();
+    let first = |name: &str| {
+        query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    let all = |name: &str| {
+        query
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>()
+    };
+    let profile = first("profile");
+    let multiplexing = first("multiplexing");
+    let handshake_mode = first("handshake-mode");
+    let traffic_pattern = first("traffic-pattern");
+    let ports = all("port");
+    let protocols = all("protocol");
     if ports.is_empty() || ports.len() != protocols.len() {
         return Vec::new();
     }
@@ -133,11 +126,9 @@ fn parse_mierus(body: &str) -> Vec<Map<String, Value>> {
 
     let mut nodes = Vec::with_capacity(ports.len());
     for (port, protocol) in ports.into_iter().zip(protocols) {
+        let name = format!("{base_name}:{port}/{protocol}");
         let mut node = Map::new();
-        node.insert(
-            "name".into(),
-            format!("{base_name}:{port}/{protocol}").into(),
-        );
+        node.insert("name".into(), name.clone().into());
         node.insert("type".into(), "mieru".into());
         node.insert("server".into(), server.clone().into());
         node.insert("transport".into(), protocol.into());
@@ -149,6 +140,7 @@ fn parse_mierus(body: &str) -> Vec<Map<String, Value>> {
         } else if let Ok(port_num) = port.parse::<i64>() {
             node.insert("port".into(), port_num.into());
         } else {
+            nodes.push(Link::Consumed(name));
             continue;
         }
         if !multiplexing.is_empty() {
@@ -160,22 +152,22 @@ fn parse_mierus(body: &str) -> Vec<Map<String, Value>> {
         if !traffic_pattern.is_empty() {
             node.insert("traffic-pattern".into(), traffic_pattern.clone().into());
         }
-        nodes.push(node);
+        nodes.push(Link::Node(node));
     }
     nodes
 }
 
-fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
+fn parse_link(scheme: &str, body: &str) -> Option<Link> {
     if scheme == "ssr" {
-        return parse_ssr(body);
+        return parse_ssr(body).map(Link::Node);
     }
     if scheme == "vmess"
-        && let Some(decoded) = decode(body, false)
+        && let Ok(decoded) = crate::go_base64::RAW_STD
+            .decode(body)
+            .or_else(|_| crate::go_base64::STD.decode(body))
     {
-        return parse_vmess_json(&decoded);
+        return parse_vmess_json(&decoded).map(Link::Node);
     }
-    let (authority, fragment) = body.split_once('#').unwrap_or((body, ""));
-    let name = unescape(fragment);
     let realm = matches!(scheme, "hysteria2+realm" | "hy2+realm");
     let hysteria2 = realm || matches!(scheme, "hysteria2" | "hy2");
     let (link, ports) = if hysteria2 {
@@ -183,43 +175,66 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     } else {
         (Cow::Borrowed(body), None)
     };
-    let mut parsed = Url::parse(&format!("proxy://{link}")).ok()?;
-    if scheme == "ss" && parsed.port().is_none() {
-        let encoded = authority.split('/').next()?;
-        // The reference decodes the legacy whole-link form with unpadded standard Base64 only.
-        let decoded = String::from_utf8(STANDARD_NO_PAD.decode(encoded).ok()?).ok()?;
-        parsed = Url::parse(&format!("proxy://{decoded}")).ok()?;
+    let parsed = Url::parse(&format!("{scheme}://{link}"))?;
+    let name = parsed.fragment.clone();
+    match convert_link(scheme, parsed, name.clone(), hysteria2, realm, ports) {
+        Some(node) => Some(Link::Node(node)),
+        // These schemes take the name before validating the rest of the link.
+        None if matches!(scheme, "ss" | "vless" | "vmess") => Some(Link::Consumed(name)),
+        None => None,
     }
-    let decoded_endpoint = if scheme == "vless" && parsed.port().is_none() {
-        let decoded = decode(parsed.host_str()?, false)?;
-        Some(Url::parse(&format!("proxy://{decoded}")).ok()?)
-    } else {
-        None
-    };
-    let endpoint = decoded_endpoint.as_ref().unwrap_or(&parsed);
-    let server = match endpoint.host()? {
-        url::Host::Ipv6(address) => address.to_string(),
-        host => host.to_string(),
-    };
-    let port = if hysteria2 {
-        parsed.port().unwrap_or(443)
-    } else {
-        endpoint.port()?
-    };
+}
+
+fn convert_link(
+    scheme: &str,
+    mut parsed: Url,
+    mut name: String,
+    hysteria2: bool,
+    realm: bool,
+    ports: Option<&str>,
+) -> Option<Map<String, Value>> {
+    if scheme == "ss" && parsed.port().is_empty() {
+        // The reference decodes the legacy whole-link form with unpadded standard Base64 only.
+        let decoded = crate::go_base64::RAW_STD.decode(&parsed.host).ok()?;
+        parsed = Url::parse(&format!("ss://{}", String::from_utf8_lossy(&decoded)))?;
+    }
+    if scheme == "vless"
+        && let Ok(decoded) = crate::go_base64::RAW_STD
+            .decode(&parsed.host)
+            .or_else(|_| crate::go_base64::STD.decode(&parsed.host))
+    {
+        parsed.host = String::from_utf8_lossy(&decoded).into_owned();
+    }
+    let server = parsed.hostname().to_owned();
+    let port = parsed.port().to_owned();
     let mut node = Map::new();
-    let mut name = name;
+    match scheme {
+        "socks" | "socks5" | "socks5h" | "http" | "https" | "anytls"
+            if server.is_empty() || port.is_empty() =>
+        {
+            return None;
+        }
+        "vless" | "vmess" if server.is_empty() || port.is_empty() => return None,
+        _ => {}
+    }
     node.insert("server".into(), server.clone().into());
-    node.insert("port".into(), port.into());
+    node.insert(
+        "port".into(),
+        if hysteria2 && port.is_empty() {
+            "443".into()
+        } else {
+            port.clone()
+        }
+        .into(),
+    );
     match scheme {
         "socks" | "socks5" | "socks5h" | "http" | "https" => {
             if name.is_empty() {
                 name = format!("{server}:{port}");
             }
-            let auth = match parsed.password() {
-                Some(password) => format!("{}:{password}", parsed.username()),
-                None => parsed.username().to_owned(),
-            };
-            let auth = decode(&unescape(&auth), false).unwrap_or(auth);
+            // The reference splits the escaped user info, decoded from Base64 when it can be.
+            let auth = parsed.escaped_user();
+            let auth = decode(&auth, false).unwrap_or(auth);
             let parts = auth.split(':').collect::<Vec<_>>();
             node.insert(
                 "username".into(),
@@ -238,23 +253,19 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
         }
         "ss" => {
             let (cipher, password) = match parsed.password() {
-                Some(password) => (unescape(parsed.username()), unescape(password)),
-                None => {
-                    let decoded = decode(&unescape(parsed.username()), true)?;
-                    let (cipher, password) = decoded.split_once(':')?;
-                    (cipher.to_owned(), password.to_owned())
-                }
+                Some(password) => (parsed.username().to_owned(), password.to_owned()),
+                None => decode_shadowsocks_userinfo(parsed.username())?,
             };
             node.insert("type".into(), "ss".into());
             node.insert("cipher".into(), cipher.into());
             node.insert("password".into(), password.into());
             node.insert("udp".into(), true.into());
-            for (key, value) in parsed.query_pairs() {
-                if key == "uot" && value == "1" || key == "udp-over-tcp" && value == "true" {
-                    node.insert("udp-over-tcp".into(), true.into());
-                } else if key == "plugin" && value.contains(';') {
-                    parse_shadowsocks_plugin(&value, &mut node);
-                }
+            if parsed.query_get("udp-over-tcp") == "true" || parsed.query_get("uot") == "1" {
+                node.insert("udp-over-tcp".into(), true.into());
+            }
+            let plugin = parsed.query_get("plugin");
+            if plugin.contains(';') {
+                parse_shadowsocks_plugin(&plugin, &mut node);
             }
         }
         "anytls" => {
@@ -263,29 +274,21 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
             }
             let password = parsed.password().unwrap_or_else(|| parsed.username());
             node.insert("type".into(), "anytls".into());
-            node.insert("password".into(), unescape(password).into());
+            node.insert("password".into(), password.into());
             node.insert("udp".into(), true.into());
-            for (key, value) in parsed.query_pairs() {
-                match key.as_ref() {
-                    "insecure" => {
-                        node.insert("skip-cert-verify".into(), (value == "1").into());
-                    }
-                    "sni" => {
-                        node.insert("sni".into(), value.into_owned().into());
-                    }
-                    "hpkp" => {
-                        node.insert("fingerprint".into(), value.into_owned().into());
-                    }
-                    _ => {}
-                }
-            }
+            node.insert(
+                "skip-cert-verify".into(),
+                (parsed.query_get("insecure") == "1").into(),
+            );
+            node.insert("sni".into(), parsed.query_get("sni").into());
+            node.insert("fingerprint".into(), parsed.query_get("hpkp").into());
         }
         "hysteria" => parse_hysteria(&parsed, &mut node),
         "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
-            parse_hysteria2(&parsed, body, ports, realm, &mut node);
+            parse_hysteria2(&parsed, ports, realm, &mut node)?;
         }
         "trojan" => parse_trojan(&parsed, &mut node),
-        "tuic" => parse_tuic(&parsed, body, &mut node)?,
+        "tuic" => parse_tuic(&parsed, &mut node),
         "vless" | "vmess" => parse_xray_share(scheme, &parsed, &mut node)?,
         _ => return None,
     }
@@ -293,11 +296,90 @@ fn parse_link(scheme: &str, body: &str) -> Option<Map<String, Value>> {
     Some(node)
 }
 
+/// The reference decodes the user info as unpadded URL-safe Base64, else as padded standard
+/// Base64 with its error ignored, keeping the bytes decoded before it. A method and password
+/// that fail the method check are decoded again as unpadded standard Base64, errors ignored.
+fn decode_shadowsocks_userinfo(userinfo: &str) -> Option<(String, String)> {
+    let decoded = crate::go_base64::RAW_URL
+        .decode(userinfo)
+        .unwrap_or_else(|_| crate::go_base64::STD.decode_prefix(userinfo));
+    let (cipher, password) = String::from_utf8_lossy(&decoded)
+        .split_once(':')
+        .map(|(cipher, password)| (cipher.to_owned(), password.to_owned()))?;
+    if verify_method(&cipher, &password) {
+        return Some((cipher, password));
+    }
+    let text =
+        String::from_utf8_lossy(&crate::go_base64::RAW_STD.decode_prefix(userinfo)).into_owned();
+    Some(match text.split_once(':') {
+        Some((cipher, password)) => (cipher.to_owned(), password.to_owned()),
+        None => (text, String::new()),
+    })
+}
+
+/// sing-shadowsocks `shadowimpl.FetchMethod`, as the reference checks a decoded share link:
+/// a known method with a password, and AEAD-2022 keys in standard Base64 that are long enough.
+fn verify_method(cipher: &str, password: &str) -> bool {
+    const STREAM: &[&str] = &[
+        "aes-128-ctr",
+        "aes-192-ctr",
+        "aes-256-ctr",
+        "aes-128-cfb",
+        "aes-192-cfb",
+        "aes-256-cfb",
+        "rc4-md5",
+        "chacha20-ietf",
+        "xchacha20",
+        "chacha20",
+    ];
+    const AEAD: &[&str] = &[
+        "aes-128-gcm",
+        "aes-192-gcm",
+        "aes-256-gcm",
+        "chacha20-ietf-poly1305",
+        "xchacha20-ietf-poly1305",
+        "chacha8-ietf-poly1305",
+        "xchacha8-ietf-poly1305",
+        "rabbit128-poly1305",
+        "aes-128-ccm",
+        "aes-192-ccm",
+        "aes-256-ccm",
+        "aes-128-gcm-siv",
+        "aes-256-gcm-siv",
+        "aegis-128l",
+        "aegis-256",
+        "aez-384",
+        "deoxys-ii-256-128",
+        "lea-128-gcm",
+        "lea-192-gcm",
+        "lea-256-gcm",
+        "ascon128",
+        "ascon128a",
+    ];
+    if matches!(cipher, "none" | "plain" | "dummy") {
+        return true;
+    }
+    if STREAM.contains(&cipher) || AEAD.contains(&cipher) {
+        return !password.is_empty();
+    }
+    let (size, single_key) = match cipher {
+        "2022-blake3-aes-128-gcm" | "2022-blake3-aes-128-ccm" => (16, false),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-aes-256-ccm" => (32, false),
+        "2022-blake3-chacha20-poly1305" | "2022-blake3-chacha8-poly1305" => (32, true),
+        _ => return false,
+    };
+    let keys: Option<Vec<_>> = password
+        .split(':')
+        .map(|key| crate::go_base64::STD.decode(key).ok())
+        .collect();
+    !password.is_empty()
+        && keys.is_some_and(|keys| {
+            !(single_key && keys.len() > 1) && keys.iter().all(|key| key.len() >= size)
+        })
+}
+
 fn query_value<'url>(url: &'url Url, name: &str) -> Cow<'url, str> {
-    url.query_pairs()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value)
-        .unwrap_or_default()
+    Cow::Owned(url.query_get(name))
 }
 
 fn query_bool(value: &str) -> bool {
@@ -309,23 +391,19 @@ fn parse_ssr(body: &str) -> Option<Map<String, Value>> {
     let (authority, query) = decoded.split_once("/?")?;
     let [server, port, protocol, cipher, obfs, password]: [&str; 6] =
         authority.split(':').collect::<Vec<_>>().try_into().ok()?;
-    let port = port.parse::<u16>().ok()?;
 
     fn decode_param(value: &str) -> String {
-        let normalized = value
-            .replace(['\r', '\n'], "")
-            .replace('+', "-")
-            .replace('/', "_");
-        URL_SAFE_NO_PAD
+        let normalized = value.replace('+', "-").replace('/', "_");
+        crate::go_base64::RAW_URL
             .decode(normalized)
             .ok()
             .and_then(|data| String::from_utf8(data).ok())
             .unwrap_or_default()
     }
 
-    let query = query.replace('+', "-").replace('/', "_");
-    let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    let parameter = |name| {
+    // The reference skips the link when its query has a `;` or a bad escape.
+    let params = go_url::parse_query_strict(&query.replace('+', "-").replace('/', "_"))?;
+    let parameter = |name: &str| {
         params
             .iter()
             .find(|(key, _)| key == name)
@@ -356,12 +434,12 @@ fn parse_ssr(body: &str) -> Option<Map<String, Value>> {
 
 fn parse_shadowsocks_plugin(plugin: &str, node: &mut Map<String, Value>) {
     let encoded = format!("pluginName={}", plugin.replace(';', "&"));
-    let pairs: Vec<_> = url::form_urlencoded::parse(encoded.as_bytes()).collect();
+    let pairs = go_url::parse_query(&encoded);
     let get = |name: &str| {
         pairs
             .iter()
             .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_ref())
+            .map(|(_, value)| value.as_str())
             .unwrap_or_default()
     };
     let name = get("pluginName");
@@ -400,8 +478,9 @@ fn split_hysteria2_ports(body: &str) -> (Cow<'_, str>, Option<&str>) {
     let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
     let (authority, suffix) = body.split_at(authority_end);
     let host = authority.rsplit('@').next().unwrap_or_default();
-    if let Some((_, ports)) = host.rsplit_once(':')
-        && !host.contains(']')
+    // Since mihomo v1.19.35 a bracketed IPv6 host keeps its port range.
+    if let Some((before, ports)) = host.rsplit_once(':')
+        && host.rfind(']').is_none_or(|bracket| bracket < before.len())
         && let Some((first, _)) = ports.split_once([',', '-'])
         && !first.is_empty()
     {
@@ -440,30 +519,29 @@ fn parse_hysteria(url: &Url, node: &mut Map<String, Value>) {
 
 fn parse_hysteria2(
     url: &Url,
-    body: &str,
     ports: Option<&str>,
     realm: bool,
     node: &mut Map<String, Value>,
-) {
+) -> Option<()> {
     let query = |name| query_value(url, name);
     node.insert("type".into(), "hysteria2".into());
-    let authority = body.split(['/', '?', '#']).next().unwrap_or_default();
-    let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
     if realm {
-        let token = userinfo.map(unescape).unwrap_or_default();
-        let path = url.path().strip_prefix('/').unwrap_or(url.path());
-        let authority = &url[Position::BeforeHost..Position::AfterPort];
+        let token = go_url::path_unescape(&url.escaped_user()).unwrap_or_default();
+        let path = url.escaped_path();
+        let realm_id =
+            go_url::path_unescape(path.strip_prefix('/').unwrap_or(&path)).unwrap_or_default();
         let stun_servers: Vec<_> = url
-            .query_pairs()
+            .query()
+            .into_iter()
             .filter_map(|(key, value)| (key == "stun").then_some(value))
             .collect();
         node.insert(
             "realm-opts".into(),
             json!({
                 "enable": true,
-                "server-url": format!("https://{authority}"),
+                "server-url": format!("https://{}", url.host),
                 "token": token,
-                "realm-id": unescape(path),
+                "realm-id": realm_id,
                 "stun-servers": stun_servers,
             }),
         );
@@ -471,16 +549,12 @@ fn parse_hysteria2(
         if !password.is_empty() {
             node.insert("password".into(), password.into_owned().into());
         }
-    } else if let Some(userinfo) = userinfo {
-        let escape = |part: &str| {
-            let decoded = percent_decode_str(part).collect::<Vec<_>>();
-            percent_encode(&decoded, USERINFO_ESCAPE).to_string()
-        };
-        let password = match userinfo.split_once(':') {
-            Some((username, password)) => format!("{}:{}", escape(username), escape(password)),
-            None => escape(userinfo),
-        };
-        node.insert("password".into(), password.into());
+    } else {
+        let password = url.escaped_user();
+        if !password.is_empty() {
+            // mihomo v1.19.35 decodes the user info and skips the link when that fails.
+            node.insert("password".into(), go_url::path_unescape(&password)?.into());
+        }
     }
     if let Some(ports) = ports {
         node.insert("ports".into(), ports.into());
@@ -506,12 +580,13 @@ fn parse_hysteria2(
     if !alpn.is_empty() {
         node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
     }
+    Some(())
 }
 
 fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
     let query = |name| query_value(url, name);
     node.insert("type".into(), "trojan".into());
-    node.insert("password".into(), unescape(url.username()).into());
+    node.insert("password".into(), url.username().into());
     node.insert("udp".into(), true.into());
     node.insert(
         "skip-cert-verify".into(),
@@ -564,18 +639,16 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
     }
 }
 
-fn parse_tuic(url: &Url, body: &str, node: &mut Map<String, Value>) -> Option<()> {
-    let authority = body.split(['/', '?', '#']).next()?;
-    let (userinfo, _) = authority.rsplit_once('@')?;
+fn parse_tuic(url: &Url, node: &mut Map<String, Value>) {
     let query = |name| query_value(url, name);
     node.insert("type".into(), "tuic".into());
-    match userinfo.split_once(':') {
-        Some((uuid, password)) => {
-            node.insert("uuid".into(), unescape(uuid).into());
-            node.insert("password".into(), unescape(password).into());
+    match url.password() {
+        Some(password) => {
+            node.insert("uuid".into(), url.username().into());
+            node.insert("password".into(), password.into());
         }
         None => {
-            node.insert("token".into(), unescape(userinfo).into());
+            node.insert("token".into(), url.username().into());
         }
     }
     node.insert("udp".into(), true.into());
@@ -594,13 +667,12 @@ fn parse_tuic(url: &Url, body: &str, node: &mut Map<String, Value>) -> Option<()
     if !alpn.is_empty() {
         node.insert("alpn".into(), json!(alpn.split(',').collect::<Vec<_>>()));
     }
-    Some(())
 }
 
 fn parse_xray_share(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> Option<()> {
     let query = |name| query_value(url, name);
     node.insert("type".into(), scheme.into());
-    node.insert("uuid".into(), unescape(url.username()).into());
+    node.insert("uuid".into(), url.username().into());
     node.insert("udp".into(), true.into());
     let security = query("security").to_ascii_lowercase();
     if security.ends_with("tls") || security == "reality" {
@@ -939,8 +1011,12 @@ fn xhttp_download(input: &Map<String, Value>) -> Map<String, Value> {
     output
 }
 
-fn parse_vmess_json(contents: &str) -> Option<Map<String, Value>> {
-    let values: Map<String, Value> = serde_json::from_str(contents).ok()?;
+fn parse_vmess_json(contents: &[u8]) -> Option<Map<String, Value>> {
+    // `json.Decoder.Decode` reads the first value and ignores whatever follows it.
+    let values: Map<String, Value> = serde_json::Deserializer::from_slice(contents)
+        .into_iter()
+        .next()?
+        .ok()?;
     let text = |name| values.get(name).and_then(Value::as_str).unwrap_or_default();
     let number = |name: &str, fallback: i64| {
         values.get(name).map_or(Some(fallback), |value| {
@@ -1005,39 +1081,48 @@ fn parse_vmess_json(contents: &str) -> Option<Map<String, Value>> {
             node.insert("h2-opts".into(), json!({"path": path, "host": hosts}));
         }
         "ws" | "httpupgrade" => {
-            let mut path = Url::parse("http://localhost/").ok()?.join(path).ok()?;
-            let early = path
-                .query_pairs()
-                .find(|(key, _)| key == "ed")
-                .and_then(|(_, value)| value.parse::<i64>().ok());
-            let header = path
-                .query_pairs()
-                .find(|(key, _)| key == "eh")
-                .map(|(_, value)| value.into_owned());
-            if early.is_some() {
-                let pairs: Vec<_> = path
-                    .query_pairs()
-                    .filter(|(key, _)| key != "ed")
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect();
-                path.set_query(None);
-                if !pairs.is_empty() {
-                    path.query_pairs_mut().extend_pairs(pairs);
-                }
-            }
-            let path = path[url::Position::BeforePath..].to_owned();
+            // The reference rewrites the path with Go `net/url`: an integer `ed` is dropped and
+            // the rest of the query re-encoded in key order; `eh` names the early data header.
             let upgrade = network == "httpupgrade";
+            let mut path = path.to_owned();
+            let mut early = 0;
+            let mut fast_open = false;
+            let mut header = "";
+            let mut header_name = String::new();
+            if let Some(mut url) = Url::parse(&path) {
+                let mut pairs = url.query();
+                let get = |pairs: &[(String, String)], key: &str| {
+                    pairs
+                        .iter()
+                        .find(|(name, _)| name == key)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default()
+                };
+                if let Ok(value) = get(&pairs, "ed").parse::<i64>() {
+                    if upgrade {
+                        fast_open = true;
+                    } else {
+                        early = value;
+                        header = "Sec-WebSocket-Protocol";
+                    }
+                    pairs.retain(|(name, _)| name != "ed");
+                    url.raw_query = go_url::encode_query(&pairs);
+                    path = url.to_go_string();
+                }
+                header_name = get(&pairs, "eh");
+            }
+            if header_name.is_empty() {
+                header_name = header.to_owned();
+            }
             node.insert(
                 "ws-opts".into(),
                 json!({
                     "path": path,
                     "headers": {"Host": host},
-                    "max-early-data": if upgrade { 0 } else { early.unwrap_or_default() },
-                    "early-data-header-name": header.as_deref().unwrap_or(
-                        if early.is_some() && !upgrade { "Sec-WebSocket-Protocol" } else { "" },
-                    ),
+                    "max-early-data": early,
+                    "early-data-header-name": header_name,
                     "v2ray-http-upgrade": upgrade,
-                    "v2ray-http-upgrade-fast-open": upgrade && early.is_some(),
+                    "v2ray-http-upgrade-fast-open": fast_open,
                 }),
             );
         }
@@ -1072,9 +1157,9 @@ mod tests {
              hysteria2://fixture@[::1]#Default",
         )
         .unwrap();
-        assert_eq!(nodes[0]["port"], 11000);
+        assert_eq!(nodes[0]["port"], "11000");
         assert_eq!(nodes[0]["ports"], "11000-11005,12000");
-        assert_eq!(nodes[1]["port"], 443);
+        assert_eq!(nodes[1]["port"], "443");
         assert!(nodes[1].get("ports").is_none());
     }
 }

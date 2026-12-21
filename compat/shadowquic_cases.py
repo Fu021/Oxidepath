@@ -8,6 +8,7 @@ import socketserver
 import struct
 import subprocess
 import time
+from pathlib import Path
 
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -49,6 +50,11 @@ class Negotiation(socketserver.BaseRequestHandler):
             udp.sendto(header + offered + data[1:5], self.client_address)
         if self.server.label not in ("partial-list", "original-listed"):
             udp.sendto(header + offered, self.client_address)
+
+
+def core_name(binary):
+    """内部连接的进程名取内核自身名称：mihomo 为 `mihomo`，Oxidepath 为 `oxidepath`。"""
+    return "mihomo" if "mihomo" in Path(binary).name else "oxidepath"
 
 
 @contextmanager
@@ -256,7 +262,7 @@ def observe_fallback(binary, reference, running_service, listener):
                         "jls-upstream": {"addr": f"{LOOPBACK}:{upstream.getsockname()[1]}", "sni": NAME} | options,
                     }],
                     "proxies": [{"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop, "udp": True}],
-                    "rules": (["AND,((IN-TYPE,INNER),(PROCESS-NAME,mihomo)),DIRECT"] if label == "inner" else [])
+                    "rules": ([f"AND,((IN-TYPE,INNER),(PROCESS-NAME,{core_name(binary)})),DIRECT"] if label == "inner" else [])
                     + [f"MATCH,{policy}"],
                 }
                 with running_service(binary, json.dumps(server), mixed):
@@ -289,6 +295,8 @@ def observe_fallback(binary, reference, running_service, listener):
                                 "inboundName", "process", "specialProxy",
                             )
                         }
+                        if results[prefix + "metadata"]["process"] == core_name(binary):
+                            results[prefix + "metadata"]["process"] = "<core>"
                     upstream.sendto(negotiation, peer)
                     results[prefix + "returned"] = client.recvfrom(65535) == (negotiation, address)
                     client.sendto(initial, address)

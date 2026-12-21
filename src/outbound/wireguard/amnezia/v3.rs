@@ -1,6 +1,5 @@
 use std::{io, ops::RangeInclusive};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20::{
     ChaCha20,
     cipher::{KeyIvInit, StreamCipher},
@@ -35,7 +34,7 @@ impl Options {
     }
 
     pub(super) fn validate_config(&self) -> io::Result<()> {
-        STANDARD
+        crate::go_base64::STD
             .decode(&self.header_protection_key)
             .map(|_| ())
             .map_err(invalid)
@@ -45,7 +44,7 @@ impl Options {
         let key = if self.header_protection_key.is_empty() {
             None
         } else {
-            let bytes: [u8; 32] = STANDARD
+            let bytes: [u8; 32] = crate::go_base64::STD
                 .decode(&self.header_protection_key)
                 .map_err(invalid)?
                 .try_into()

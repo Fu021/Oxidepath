@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock, RwLock},
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -14,11 +17,12 @@ use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, RwLock as AsyncRwLock, Semaphore},
-    time::{self, Instant},
+    time,
 };
 
 pub(crate) static DOWNLOAD_LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
 
+mod bundle;
 mod mrs;
 pub(crate) mod remote;
 
@@ -132,7 +136,7 @@ enum Vehicle {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct RawProvider {
     #[serde(rename = "type")]
     vehicle: Vehicle,
@@ -153,6 +157,8 @@ pub struct RawProvider {
     header: HashMap<String, Vec<String>>,
     #[serde(default)]
     size_limit: i64,
+    #[serde(default)]
+    path_in_bundle: String,
 }
 
 enum Source {
@@ -214,8 +220,11 @@ pub struct RuleProvider {
     geodata: Geodata,
     directory: PathBuf,
     source: Source,
+    bundle: Option<String>,
     state: RwLock<State>,
     refresh: Mutex<()>,
+    /// 远程下载连续失败的次数，成功后归零。
+    failures: AtomicU32,
 }
 
 impl RuleProvider {
@@ -259,6 +268,8 @@ impl RuleProvider {
             behavior: raw.behavior,
             geodata,
             directory: directory.to_owned(),
+            bundle: (!matches!(source, Source::Inline(_)) && !raw.path_in_bundle.is_empty())
+                .then_some(raw.path_in_bundle),
             source,
             state: RwLock::new(State {
                 rules: Arc::new(rules),
@@ -269,6 +280,7 @@ impl RuleProvider {
                 hash: None,
             }),
             refresh: Mutex::new(()),
+            failures: AtomicU32::new(0),
         })
     }
 
@@ -344,6 +356,9 @@ impl RuleProvider {
                 Ok(())
             }
             Err(error) => {
+                if self.load_bundle(store).await.is_ok() {
+                    return Ok(());
+                }
                 if let Source::Http { cache, remote, .. } = &self.source {
                     return self.fetch(cache, remote, snapshot).await;
                 }
@@ -352,6 +367,32 @@ impl RuleProvider {
                 Err(error)
             }
         }
+    }
+
+    /// 本地内容不可用时从规则包载入，并写入订阅路径。更新时间取包内条目的修改时间。
+    async fn load_bundle(&self, store: &Store) -> io::Result<()> {
+        let Some(path) = self.bundle.clone() else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let directory = self.directory.clone();
+        let (contents, modified) =
+            tokio::task::spawn_blocking(move || bundle::read(&directory, &path))
+                .await
+                .map_err(io::Error::other)??;
+        let compiled = store
+            .format
+            .compile(self.behavior, &contents, &self.geodata)?;
+        store.write(&contents).await?;
+        let version = store.version().await.ok();
+        self.apply(
+            compiled,
+            SystemTime::now(),
+            version,
+            None,
+            Some(remote::content_hash(&contents)),
+        );
+        self.state.write().unwrap().updated_at = modified;
+        Ok(())
     }
 
     pub async fn refresh(&self, snapshot: &Snapshot) -> io::Result<()> {
@@ -401,25 +442,34 @@ impl RuleProvider {
         snapshot: &Snapshot,
         active: &AsyncRwLock<()>,
     ) {
-        let first_retry = Instant::now() + interval;
-        let mut retry_at = None;
-        loop {
-            let updated_at = self.state.read().unwrap().updated_at;
-            let now = Instant::now();
-            let deadline = updated_at.map_or(first_retry, |updated| {
-                now + interval.saturating_sub(updated.elapsed().unwrap_or_default())
-            });
-            time::sleep_until(deadline.max(retry_at.unwrap_or(now))).await;
+        // mihomo 的首个定时器按启动时的更新时间计算。本地内容早于一个间隔时先强制刷新一次，
+        // 随后定时器按负的剩余时间立即到期，因此启动时连续下载两次。
+        let updated_at = self.state.read().unwrap().updated_at;
+        let mut wait = remote::first_wait(interval, updated_at);
+        let stale = updated_at
+            .is_some_and(|updated| updated.elapsed().is_ok_and(|elapsed| elapsed > interval));
+        if stale {
             let _active = active.read().await;
             let _refresh = self.refresh.lock().await;
-            if self.state.read().unwrap().updated_at != updated_at {
+            let _ = self.fetch(cache, remote, snapshot).await;
+        }
+        loop {
+            let failures = self.failures.load(Ordering::Acquire);
+            if let Some(backoff) = remote::backoff(interval, failures) {
+                wait = wait.min(backoff);
+            }
+            let updated_at = self.state.read().unwrap().updated_at;
+            time::sleep(wait).await;
+            let _active = active.read().await;
+            let _refresh = self.refresh.lock().await;
+            let current = self.state.read().unwrap().updated_at;
+            if current != updated_at {
+                // 期间已手动刷新，按新的更新时间重新计时。
+                wait = remote::first_wait(interval, current);
                 continue;
             }
-            retry_at = self
-                .fetch(cache, remote, snapshot)
-                .await
-                .err()
-                .map(|_| Instant::now() + interval);
+            let _ = self.fetch(cache, remote, snapshot).await;
+            wait = interval;
         }
     }
 
@@ -430,6 +480,21 @@ impl RuleProvider {
     }
 
     async fn fetch(
+        &self,
+        cache: &Store,
+        remote: &RemoteProvider,
+        snapshot: &Snapshot,
+    ) -> io::Result<()> {
+        let result = self.download(cache, remote, snapshot).await;
+        if result.is_ok() {
+            self.failures.store(0, Ordering::Release);
+        } else {
+            self.failures.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    async fn download(
         &self,
         cache: &Store,
         remote: &RemoteProvider,

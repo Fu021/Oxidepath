@@ -14,7 +14,6 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncWriteExt, copy_bidirectional},
@@ -44,9 +43,9 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Replay, invalid};
+use super::{HANDSHAKE_TIMEOUT, websocket::Replay};
 
-type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
+pub(super) type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -81,14 +80,34 @@ impl Server {
         if !options.enabled() {
             return Ok(None);
         }
-        let key = URL_SAFE_NO_PAD
-            .decode(options.private_key.replace(['\r', '\n'], ""))
-            .map_err(io::Error::other)?;
+        // Errors read like mihomo's `listener/reality` builder.
+        let key = crate::go_base64::RAW_URL
+            .decode(&options.private_key)
+            .map_err(|_| {
+                invalid(format!(
+                    "decode private key: illegal base64 data at input byte {}",
+                    raw_url_error_offset(&options.private_key)
+                ))
+            })?;
+        if key.len() != 32 {
+            return Err(invalid("invalid private key"));
+        }
         let private_key = PrivateKey::from_private_key(&X25519, &key).map_err(io::Error::other)?;
         let short_ids = options
             .short_id
             .iter()
-            .map(|value| short_id(value).ok_or_else(|| invalid("invalid REALITY short ID")))
+            .enumerate()
+            .map(|(index, value)| {
+                if value.len() / 2 > 8 {
+                    return Err(invalid(format!("invalid short_id[{index}]: {value}")));
+                }
+                short_id(value).ok_or_else(|| {
+                    invalid(format!(
+                        "decode short_id[{index}] '{value}': {}",
+                        hex_error(value)
+                    ))
+                })
+            })
             .collect::<io::Result<_>>()?;
         let pkcs8 =
             Ed25519KeyPair::generate_pkcs8v1(&SystemRandom::new()).map_err(io::Error::other)?;
@@ -240,6 +259,10 @@ impl SigningKey for RealitySigningKey {
     }
 }
 
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
 // REALITY places HMAC-SHA512 of the public key in the certificate signature.
 // The TLS CertificateVerify message still uses the Ed25519 private key.
 fn certificate(public: &[u8], key: &[u8; 32]) -> CertificateDer<'static> {
@@ -252,4 +275,27 @@ fn certificate(public: &[u8], key: &[u8; 32]) -> CertificateDer<'static> {
     der.extend_from_slice(BEFORE_SIGNATURE);
     der.extend_from_slice(mac.as_ref());
     CertificateDer::from(der)
+}
+
+/// The offset Go's `base64.RawURLEncoding` reports for text it cannot decode.
+fn raw_url_error_offset(text: &str) -> usize {
+    let valid = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    text.bytes()
+        .position(|byte| !valid(byte))
+        .unwrap_or_else(|| text.len().saturating_sub(1))
+}
+
+/// Go's `encoding/hex` error for a short ID that does not decode.
+fn hex_error(text: &str) -> String {
+    // `%#U` of the offending byte; Go adds the quoted character when it prints.
+    match text.bytes().find(|byte| !byte.is_ascii_hexdigit()) {
+        Some(byte) if byte.is_ascii_graphic() || byte == b' ' => {
+            format!(
+                "encoding/hex: invalid byte: U+{byte:04X} '{}'",
+                char::from(byte)
+            )
+        }
+        Some(byte) => format!("encoding/hex: invalid byte: U+{byte:04X}"),
+        None => "encoding/hex: odd length hex string".into(),
+    }
 }

@@ -13,15 +13,24 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 ## 与 mihomo 的对应关系
 
-参考范围为 [mihomo v1.19.34 源码树](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8)。
+参考范围为 [mihomo v1.19.35 源码树](https://github.com/MetaCubeX/mihomo/tree/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0)。
 
 | mihomo 目录 | Oxidepath 对应模块 |
 | --- | --- |
 | `config/`、`hub/executor/` | `config.rs`、`runtime.rs` |
-| `listener/http/`、`listener/socks/`、`listener/mixed/` | `inbound/` |
+| `log/`（logrus 文本格式） | `logging.rs` 按 `log-level` 写标准输出，`fatal` 不受级别过滤，并把 Go 的 `syscall.Errno` 与监听失败的 `*net.OpError` 写成相同文本。启动、监听、订阅初始化和退出日志的文案与固定版一致。 |
+| `common/yaml/`（go-yaml v3） | `config/yaml.rs`，在 YAML 事件流上按 go-yaml v3 的规则解析标量、映射、合并键与文档，配置文件、代理订阅文件和 YAML 规则集都经由它读取。 |
+| Go `encoding/base64` | `go_base64.rs` 提供标准与 URL 字母表、有无填充四种解码，按 Go 非严格模式忽略换行并接受末位非零填充位，认证头、密钥、分享链接和传输载荷的解码都经由它。 |
+| `github.com/dlclark/regexp2` | `regexp2/` 移植 .NET 风格正则的解析、语法树化简、字节码生成和回溯执行，以及替换串展开，供 `DOMAIN-REGEX`、`PROCESS-*-REGEX`、代理组与订阅的名称筛选和 `proxy-name` 改名使用。`regexp2/unicode_tables.rs` 由 `compat/regexp2_unicode.go` 用固定版构建所用的 Go 工具链（Unicode 15.0.0）生成。 |
+| Go `regexp`（RE2） | `go_regexp/` 移植 Go 1.26 `regexp/syntax` 的解析器和 `ReplaceAllString`/`Expand`，按 Go 的规则校验语法、展开字符类与大小写折叠，再交给 `regex` crate 匹配，供 `override-expr` 的 `test`/`sub`、GeoSite 正则域名和 Hysteria2 Realm 名称模式使用。`go_regexp/tables.rs` 由 `compat/go_regexp_unicode.go` 生成，区间表与 `regexp2/` 共用。 |
+| Go `net/url` | `go_url.rs` 移植 Go 1.26 `url.Parse`、`Userinfo.String`、`EscapedPath`、`ParseQuery` 与 `PathUnescape`，代理订阅的分享链接按它解析主机、端口、用户信息、片段和查询参数。 |
+| `common/structure/` | `config/structure.rs`。字段表 `config/structure/schema.rs` 由 `compat/structure_schema.py` 从固定版源码生成，节点、命名监听器、代理组和订阅在类型化解析前按它规范化键名与取值。 |
+| `listener/http/`、`listener/socks/`、`listener/mixed/` | `inbound/`。`inbound/http/head.rs` 按 Go 请求读取器的规则检查每个 HTTP 请求头，并跟踪请求体边界后再交给 hyper。 |
 | `listener/inbound/`、`listener.PatchInboundListeners` | `inbound/named.rs` 解析命名监听器。`runtime.rs` 管理按名称替换和移除的顺序，配置快照按实际绑定的 TCP、UDP 地址检查回环。 |
+| `component/ca/`、`component/ech/` 的服务端部分 | `inbound/tls.rs` 构建监听器和 HTTPS 控制器的 TLS 配置，处理客户端证书认证，读取 `ech-key`，并在握手时按文件修改时间重新加载证书对与 ECH 密钥（至多每 400 毫秒检查一次） |
 | `listener/sing_vless/`、`listener/trojan/`、`transport/vless/encryption/` | `inbound/vless.rs`、`inbound/trojan.rs`，VLESS 出入站共用 `tunnel/vless_encryption.rs` 与 `tunnel/vision.rs` |
 | `listener/sing_vmess/`、`listener/sing_shadowsocks/` | `inbound/vmess.rs`（握手在 `tunnel/vmess.rs`）、`inbound/shadowsocks.rs`。VMess 与 VLESS 共用 `inbound/v2ray_mux.rs`。 |
+| `sing-shadowsocks` 与 `sing-shadowsocks2` 的传统方法 | `tunnel/shadowaead.rs` 负责传统 AEAD、流加密和 `none` 的流与数据报，出入站共用。`tunnel/shadowaead/methods.rs` 列出方法并封装各原语，`aez.rs` 和 `lea.rs` 分别实现 AEZ v5 与 LEA。AEAD-2022 由 `vendor/shadowsocks/` 和 `vendor/shadowsocks-crypto/` 处理。 |
 | `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`tunnel/ip_device.rs` 连接用户态 TCP/UDP 栈 |
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
@@ -33,6 +42,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `transport/mkcp/` | `tunnel/mkcp/` 解析数据报、维护会话、处理确认和重传。客户端从 `outbound/vmess.rs` 接入直接或 SOCKS5 拨号，服务端由 `inbound/vmess.rs` 按来源地址和会话编号分发到同一套 VMess 握手。 |
 | `listener/tlsmirror/`、`transport/tlsmirror/` | `inbound/vmess.rs` 连接 TLS 目标，`outbound/vmess.rs` 负责 TLS 握手与内层传输。两端共用 `tunnel/tlsmirror/` 的记录分流、认证、填充和序列水印。`traffic.rs` 在外层 TLS 连接上执行 HTTP 步骤。`enrollment.rs` 管理握手登记和 HTTP/2 确认，VMess 认证通过后按控制域名和端口分流。 |
 | `listener/shadowtls/`、`transport/shadowtls/` | `inbound/shadowtls.rs` 选择握手目标并处理回退，`tunnel/shadowtls/server.rs` 处理服务端记录和握手切换，`tunnel/shadowtls/v3.rs` 复用双向认证记录编解码。`inbound/tcp.rs` 将 JLS 和 ShadowTLS 的连接统一分发给内层协议。 |
+| `listener/reality/` | `inbound/reality.rs` 与 `inbound/reality/handshake.rs` 认证客户端并把其余连接转给覆盖站点。VLESS 在 `inbound/vless.rs` 中直接调用以读取 Vision 记录，Trojan、VMess、HTTP、SOCKS 和混合监听器由 `inbound/tcp.rs` 先完成 Reality 握手再交给原协议。 |
 | `listener/restls/`、`transport/restls/` | `inbound/restls.rs` 负责目标拨号与回退，`outbound/restls.rs` 解析各协议的选项，`tunnel/restls.rs` 和 `tunnel/restls/` 处理双向握手、记录认证和分片脚本 |
 | `listener/jls/`、`transport/jls/` | `inbound/jls.rs` 处理 TCP 认证、用户名和回退，`outbound/jls.rs` 配置客户端。两端经 `tunnel/jls.rs` 复用 `tunnel/shaped_tls.rs` 的异步 TLS 读写 |
 | `listener/snell/`、`transport/snell/` | `inbound/snell.rs`、`tunnel/snell/` |
@@ -40,7 +50,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `adapter/outbound/openvpn.go`、`transport/openvpn/` | `outbound/openvpn.rs` 解析内联配置、选择 TCP 或 UDP 并复用隧道。`outbound/openvpn/` 下的 `control.rs` 负责控制包确认、排序、重传和新旧数据密钥切换，`exchange.rs` 验证 TLS 证书并处理初次握手、地址下发、服务端软重置与令牌更新，`crypto.rs` 与 `data.rs` 分别处理控制保护和数据加解密。与 MASQUE CONNECT-IP 共用 `outbound/ip_session.rs` 的双栈会话、UDP 关联与 DNS 调度 |
 | `adapter/outbound/masque.go`、`transport/masque/l4proxy.go` | `outbound/masque.rs` 负责 TLS 公钥验证、QUIC 连接复用与目标解析，和 TrustTunnel 共用 `outbound/http3_connect.rs`。CONNECT-IP 的 HTTP/2 胶囊和 IP 转发在 `outbound/masque/ip.rs`，HTTP/3 控制交换和 QUIC 数据报在 `outbound/masque/ip/quic.rs`。两个模式均和 WireGuard 共用 `tunnel/ip_device.rs` 的用户态 IP 设备和 `outbound/ip_dns.rs` 的隧道内 DNS。WireGuard、CONNECT-IP 和 OpenVPN 通过 `outbound/ip_udp.rs` 为每条隧道管理 UDP 源端口。两个地址族共用一个端口预留表，套接字释放后归还端口 |
 | `transport/gost/websocket.go` | `outbound/v2ray_plugin.rs` 为 Shadowsocks 的 `gost-plugin` 建立 WebSocket 或 WSS 连接。与 GOST Relay 共用 `outbound/mux/smux.rs` 中的单流会话。 |
-| `adapter/outbound/gost_relay.go`、`transport/gost/relay.go` | `outbound/gost_relay.rs` 复用 TLS 客户端、smux 和拨号选项，处理 Relay 请求及定长前缀 UDP 帧 |
+| `adapter/outbound/gost_relay.go`、`transport/gost/relay.go` | `outbound/gost_relay.rs` 复用 TLS 客户端、WebSocket 客户端、smux 和拨号选项，处理 Relay 请求及定长前缀 UDP 帧。`RelayStream` 在首次读取时解析中继回复，拨号只写出请求 |
 | `adapter/outbound/shadowsocksr.go`、`transport/ssr/` | `outbound/ssr.rs` 负责节点拨号和 UDP 关联，`tunnel/ssr/` 负责流加密、混淆和认证帧 |
 | `adapter/outbound/ssh.go` | `outbound/ssh.rs`（基于 russh） |
 | `adapter/outbound/singmux.go`、`listener/inbound/mux.go` | `outbound/mux.rs` 管理复用会话和出站子流，`inbound/mux.rs` 解析入站子流并分发 TCP 与 UDP。两端共用 `outbound/mux/` 的填充和 smux v1 传输适配，等待读取时驱动底层缓冲区刷新。`outbound/mux/brutal.rs` 处理带宽交换子流和 TCP 套接字选项，协商参数与 QUIC 拥塞控制相互独立。 |
@@ -52,8 +62,12 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `listener/tunnel/`、`listener/config/tunnel.go` | `inbound/tunnel.rs` |
 | `tunnel/`、`tunnel/statistic/` | `tunnel/` |
 | `rules/`、`rules/provider/` | `rules/`、`rules/provider/` |
+| `rules/bundle/`、`component/resource/` 的规则包回退 | `rules/provider/bundle.rs` 用 `sevenz-rust2` 读取 `BundleMRS.7z`，`rules/provider/mod.rs` 在本地缓存不可用时载入并写回缓存 |
+| `component/loopback/` | `outbound/loopback.rs` 为每个直连实例记录本地地址和端口，`tunnel/mod.rs` 的 TCP 拨号与 `inbound/socks5_udp.rs` 的 UDP 会话据此拒绝环路，登记随连接记录或会话释放 |
 | `dns/`、`component/resolver/`、`component/fakeip/` | `dns/` |
 | `hub/route/` | `controller.rs` |
+| `component/profile/cachefile/` | `cachefile.rs` 只读解析 bbolt 和 MessagePack，启动时把 mihomo `cache.db` 导入尚不存在的 Oxidepath 状态文件 |
+| `component/updater/update_core.go` | `controller/upgrade.rs` 查询 Oxidepath 发布、校验并替换可执行文件，下载经 `rules/provider/remote.rs` 走规则并只信任 `outbound/tls.rs` 内嵌的 Mozilla 根证书 |
 | `ntp/`、`ntp/ntp/` | `ntp.rs` 保存时钟偏差并运行同步任务，经 `dns::proxy_datagram_exchange` 走拨号代理。协议时间戳与 rustls 证书检查通过 `ntp::unix_seconds` 和 `ntp::time_provider` 读取校正后的时间 |
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/` |
 
@@ -71,12 +85,22 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
+`vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。发布到 crates.io 前需改用包含该能力的可发布依赖。
+
+`vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
+
 ## QUIC 接收窗口
 
 Hysteria2 和 TUIC 通过 `TransportConfig::receive_window_limits` 设置接收窗口上限。QUIC 协议层根据已消费字节与平滑 RTT 调整流和连接窗口，流增长时也会抬高连接窗口的目标下限。XHTTP 使用 Quinn 的默认窗口逻辑。
 
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
 
+`vendor/quinn-proto/` 与 `vendor/quinn-proto-jls/` 另增 `process_switches` 模块，对应 quic-go 的 `QUIC_GO_DISABLE_ECN` 与 `QUIC_GO_DISABLE_GSO` 环境变量。`config.rs` 在应用配置时按 `experimental` 设置，只会从启用改为禁用。新建路径据此决定是否标记 ECT(0)，发送时据此限制每次只发一个数据报。
+
 ## 时钟校正
 
 `vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。发布到 crates.io 前需使用提供该接口的可发布依赖。
+
+`vendor/rustls/` 来自 `rustls 0.23.46`，上游提交为 `f04804fa13341a9b1dc02b5d1dd8a746f2c4b7fb`，crate 的 SHA-256 为 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`。新增服务端 ECH：`src/server/ech.rs` 依次试用 `ServerConfig.ech` 中的密钥解密外层 ClientHello 并重建内层 ClientHello，`hs.rs` 改用内层消息继续握手，`tls13.rs` 在 ServerHello 随机数和 HelloRetryRequest 扩展中写入接受确认，HelloRetryRequest 后的第二次 ClientHello 沿用同一 HPKE 上下文。行为参照 mihomo 所用 `metacubex/tls` 的 Go 服务端：不检查配置 ID，解密失败时回到外层握手且不发送重试配置。TCP TLS 与 QUIC 入站共用此实现。
+
+`vendor/shadowsocks-crypto/` 来自 `shadowsocks-crypto 0.6.2`，上游提交为 `86dbc757e7c51c9d072aeabbcc758d50622f1db5`，crate 的 SHA-256 为 `3d038a3d17586f1c1ab3c1c3b9e4d5ef8fba98fb3890ad740c8487038b2e2ca5`。新增 `2022-blake3-aes-128-ccm` 与 `2022-blake3-aes-256-ccm`，UDP 分离头和身份头沿用 AES 路径。XChaCha8-Poly1305 改为与 sing-shadowsocks 相同，用 20 轮 HChaCha 派生子密钥。`vendor/shadowsocks/` 的 `aead-cipher-2022` 特性随之启用 `v2-extra`，发布到 crates.io 前同样需要可发布的依赖。

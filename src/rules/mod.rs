@@ -10,7 +10,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fancy_regex::{Regex, RegexBuilder};
 use ipnet::IpNet;
 use tokio::{task, time::timeout};
 
@@ -20,6 +19,7 @@ use crate::{
     outbound::{Entry, Outbounds, Policy, Selection, SelectionContext},
     process::{self, FindMode, Owner},
     ranges::{U8Ranges, U16Ranges, U32Ranges},
+    regexp2::{self, Regex},
     tunnel::{Network, RouteSource},
 };
 
@@ -104,7 +104,7 @@ impl ProcessMatcher {
         match self {
             Self::Exact => payload.to_lowercase() == target.to_lowercase(),
             Self::Wildcard(pattern) => wildcard_matches(pattern, &target.to_lowercase()),
-            Self::Regex(regex) => regex.is_match(target).unwrap_or(false),
+            Self::Regex(regex) => regex.is_match(target),
         }
     }
 }
@@ -410,9 +410,7 @@ impl Condition {
             | "PROCESS-PATH-REGEX" => Self::Process {
                 path: kind.starts_with("PROCESS-PATH"),
                 matcher: if kind.ends_with("-REGEX") {
-                    ProcessMatcher::Regex(Box::new(
-                        RegexBuilder::new(payload).case_insensitive(true).build()?,
-                    ))
+                    ProcessMatcher::Regex(Box::new(Regex::new(payload, regexp2::IGNORE_CASE)?))
                 } else if kind.ends_with("-WILDCARD") {
                     ProcessMatcher::Wildcard(payload.to_lowercase())
                 } else {
@@ -446,12 +444,12 @@ impl Condition {
             "DOMAIN" => Self::Domain(lower_simple(payload)),
             "DOMAIN-SUFFIX" => Self::DomainSuffix(lower_simple(payload)),
             "DOMAIN-KEYWORD" => Self::DomainKeyword(lower_simple(payload)),
-            "DOMAIN-REGEX" => Self::DomainRegex(Box::new(
-                RegexBuilder::new(payload).case_insensitive(true).build()?,
-            )),
+            "DOMAIN-REGEX" => {
+                Self::DomainRegex(Box::new(Regex::new(payload, regexp2::IGNORE_CASE)?))
+            }
             "DOMAIN-WILDCARD" => Self::DomainWildcard(lower_simple(payload)),
             "GEOSITE" => Self::GeoSite(geodata.site(payload)?),
-            _ => return Err(format!("unsupported rule type {kind:?}").into()),
+            _ => return Err(format!("unsupported rule type: {kind}").into()),
         })
     }
 
@@ -482,7 +480,7 @@ impl Condition {
             | Self::DomainKeyword(_)
             | Self::DomainRegex(_)
             | Self::DomainWildcard(_)
-            | Self::GeoSite(_) => self.matches_domain(flow.rule_host()),
+            | Self::GeoSite(_) => self.matches_domain(&flow.rule_domain),
             Self::Inbound { kind, values, .. } => {
                 values.iter().any(|value| kind.matches(value, flow))
             }
@@ -552,7 +550,7 @@ impl Condition {
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
             Self::DomainKeyword(keyword) => host.contains(keyword),
-            Self::DomainRegex(pattern) => pattern.is_match(host).unwrap_or(false),
+            Self::DomainRegex(pattern) => pattern.is_match(host),
             Self::DomainWildcard(pattern) => wildcard_matches(pattern, host),
             Self::GeoSite(site) => site.matches(host),
             _ => false,
@@ -685,15 +683,36 @@ impl Rule {
         text: &str,
         sources: RuleSources<'_>,
         outbounds: &Outbounds,
+        sub_rules: &HashSet<&str>,
     ) -> Result<Self, Box<dyn Error>> {
         let fields = text.split(',').map(str::trim).collect::<Vec<_>>();
         let kind = fields[0].to_ascii_uppercase();
+        // mihomo 先按 `ParseRulePayload` 取出目标并检查，再解析条件。
+        let target = match kind.as_str() {
+            _ if fields.len() < 2 => "",
+            "MATCH" => fields[1],
+            "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX" => fields[fields.len() - 1],
+            _ => fields.get(2).copied().unwrap_or_default(),
+        };
+        if target.is_empty() {
+            return Err("format invalid".into());
+        }
+        if !outbounds.contains(target) {
+            if kind != "SUB-RULE" {
+                return Err(format!("proxy [{target}] not found").into());
+            }
+            if !sub_rules.contains(target) {
+                return Err(format!("sub-rule [{target}] not found").into());
+            }
+        }
         let (condition, target) = match kind.as_str() {
             "MATCH" => (
                 Match::Condition(Condition::Any),
                 *fields.get(1).ok_or("missing target")?,
             ),
-            "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX" => {
+            "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX" => {
                 let (&target, payload) = fields[1..].split_last().ok_or("missing target")?;
                 let condition = Match::parse(&kind, &payload.join(","), &[], sources)?;
                 (condition, target)
@@ -705,11 +724,6 @@ impl Rule {
                 (condition, target)
             }
         };
-        if target.is_empty()
-            || (!matches!(condition, Match::SubRule { .. }) && !outbounds.contains(target))
-        {
-            return Err(format!("unsupported policy {target:?}").into());
-        }
         Ok(Self {
             condition,
             policy: target.to_owned(),
@@ -740,7 +754,10 @@ impl Rule {
                 continue;
             }
             if let Some(target) = rule.sub_rule_target() {
-                pending.push(tables[target].0.iter());
+                // 指向节点而非子规则的 SUB-RULE 在 mihomo 中没有可匹配的规则。
+                if let Some(table) = tables.get(target) {
+                    pending.push(table.0.iter());
+                }
             } else {
                 let selection = outbounds.resolve(&rule.policy, flow.selection_context());
                 if !matches!(selection.policy, Policy::PassRule) {
@@ -761,24 +778,24 @@ impl RuleTable {
         sources: RuleSources<'_>,
         outbounds: &Outbounds,
     ) -> Result<(Self, HashMap<String, Self>), String> {
-        let main = Self::parse(main, sources, outbounds)?;
-        let tables = sub_rules
-            .into_iter()
-            .map(|(name, rules)| {
-                if name.is_empty() {
-                    return Err("sub-rule name is empty".into());
-                }
-                let table = Self::parse(&rules, sources, outbounds)
-                    .map_err(|error| format!("sub-rules[{name}]: {error}"))?;
-                Ok((name, table))
-            })
-            .collect::<Result<HashMap<_, _>, String>>()?;
-        for target in main.0.iter().filter_map(Rule::sub_rule_target) {
-            if !tables.contains_key(target) && !outbounds.contains(target) {
-                return Err(format!("sub-rule {target:?} not found"));
+        // 与 mihomo 相同，先解析子规则，再解析顶层规则。
+        let names = sub_rules.keys().map(String::as_str).collect::<HashSet<_>>();
+        let mut tables = HashMap::with_capacity(sub_rules.len());
+        for (name, rules) in &sub_rules {
+            if name.is_empty() {
+                return Err("sub-rule name is empty".into());
             }
+            let table = Self::parse(
+                rules,
+                sources,
+                outbounds,
+                &names,
+                &format!("sub-rules[{name}]"),
+            )?;
+            tables.insert(name.clone(), table);
         }
         Self::validate_sub_rule_graph(&tables)?;
+        let main = Self::parse(main, sources, outbounds, &names, "rules")?;
         Ok((main, tables))
     }
 
@@ -786,12 +803,15 @@ impl RuleTable {
         texts: &[String],
         sources: RuleSources<'_>,
         outbounds: &Outbounds,
+        sub_rules: &HashSet<&str>,
+        format: &str,
     ) -> Result<Self, String> {
         texts
             .iter()
-            .map(|text| {
-                Rule::parse(text, sources, outbounds)
-                    .map_err(|error| format!("rule {text:?}: {error}"))
+            .enumerate()
+            .map(|(index, text)| {
+                Rule::parse(text, sources, outbounds, sub_rules)
+                    .map_err(|error| format!("{format}[{index}] [{text}] error: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Self)
@@ -812,20 +832,29 @@ impl RuleTable {
                 if visited.contains(name) {
                     continue;
                 }
+                let Some(table) = tables.get(name) else {
+                    visited.insert(name);
+                    continue;
+                };
                 if !visiting.insert(name) {
                     return Err(format!("sub-rule cycle involving {name:?}"));
                 }
-                let table = tables
-                    .get(name)
-                    .ok_or_else(|| format!("sub-rule {name:?} not found"))?;
                 pending.push((name, true));
-                pending.extend(
-                    table
-                        .0
-                        .iter()
-                        .filter_map(Rule::sub_rule_target)
-                        .map(|target| (target, false)),
-                );
+                for (index, target) in table
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, rule)| Some((index, rule.sub_rule_target()?)))
+                {
+                    // mihomo 的 `verifySubRuleCircularReferences` 要求子规则内的
+                    // SUB-RULE 指向已定义的子规则，指向节点时同样报错。
+                    if !tables.contains_key(target) {
+                        return Err(format!(
+                            "sub-rule[{index}:{name}] error: [{target}] not found"
+                        ));
+                    }
+                    pending.push((target, false));
+                }
             }
         }
         Ok(())
@@ -879,6 +908,11 @@ impl RuleTable {
             config,
             resolver,
             host,
+            rule_domain: rule_domain(if source.sniff_host.is_empty() {
+                host
+            } else {
+                source.sniff_host
+            }),
             port,
             source,
             network,
@@ -972,6 +1006,7 @@ struct RuleContext<'a> {
     config: &'a Config,
     resolver: Option<&'a Resolver>,
     host: &'a str,
+    rule_domain: std::borrow::Cow<'a, str>,
     port: u16,
     source: RouteSource<'a>,
     network: Network,
@@ -985,15 +1020,19 @@ struct RuleContext<'a> {
     special_rules: String,
 }
 
-impl RuleContext<'_> {
-    fn rule_host(&self) -> &str {
-        if self.source.sniff_host.is_empty() {
-            self.host
-        } else {
-            self.source.sniff_host
-        }
+/// Apply mihomo's strings.ToLower once per routing decision or DNS filter lookup.
+pub(crate) fn rule_domain(host: &str) -> std::borrow::Cow<'_, str> {
+    if host
+        .bytes()
+        .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+    {
+        std::borrow::Cow::Owned(lower_simple(host))
+    } else {
+        std::borrow::Cow::Borrowed(host)
     }
+}
 
+impl RuleContext<'_> {
     /// Looks up the client process once, the first time a rule needs it.
     async fn process(&mut self) -> Option<Arc<Owner>> {
         if self.process.is_none() {
@@ -1061,10 +1100,10 @@ impl RuleContext<'_> {
     async fn matches_set(&mut self, rules: &Rules, swap: bool, allow_resolve: bool) -> bool {
         match rules {
             Rules::Domain(domains) => {
-                !self.rule_host().is_empty() && domains.contains(self.rule_host())
+                !self.rule_domain.is_empty() && domains.contains(&self.rule_domain)
             }
             Rules::MrsDomain(domains) => {
-                !self.rule_host().is_empty() && domains.contains(self.rule_host())
+                !self.rule_domain.is_empty() && domains.contains(&self.rule_domain)
             }
             Rules::Ipcidr(networks) => {
                 if allow_resolve {

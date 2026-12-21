@@ -1,5 +1,4 @@
 //! TLS control records, key method 2 and PUSH_REPLY negotiation.
-use base64::{Engine, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
 use std::{
     fmt::Write as _,
@@ -83,7 +82,7 @@ impl Settings {
         let version = self
             .peer_info
             .get("IV_VER")
-            .map_or("mihomo-openvpn", String::as_str);
+            .map_or("oxidepath-openvpn", String::as_str);
         let ciphers = if self.offered.is_empty() {
             primary.clone()
         } else {
@@ -191,7 +190,7 @@ impl Push {
                 ["auth-token", value, ..] => self.token = Some(value.to_string()),
                 ["auth-token-user", value, ..] => {
                     self.user = Some(
-                        String::from_utf8(STANDARD.decode(value).map_err(invalid)?)
+                        String::from_utf8(crate::go_base64::STD.decode(value).map_err(invalid)?)
                             .map_err(invalid)?,
                     )
                 }

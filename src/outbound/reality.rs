@@ -12,7 +12,6 @@ use aws_lc_rs::{
     hmac::{HMAC_SHA512, Key, verify},
     rand as secure_random,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls_shaped::{
     ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
     client::{
@@ -42,7 +41,7 @@ use super::{
 };
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
     public_key: String,
     short_id: String,
@@ -83,9 +82,8 @@ impl Options {
         if !self.enabled() {
             return Ok(None);
         }
-        let encoded = self.public_key.replace(['\r', '\n'], "");
-        let public_key = URL_SAFE_NO_PAD
-            .decode(encoded)
+        let public_key = crate::go_base64::RAW_URL
+            .decode(&self.public_key)
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| invalid("invalid REALITY public key"))?;

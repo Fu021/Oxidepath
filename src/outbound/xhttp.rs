@@ -1,3 +1,4 @@
+mod browser;
 pub(super) mod h3;
 mod http1_upload;
 pub(crate) mod layout;
@@ -56,6 +57,7 @@ pub(super) struct Options {
     uplink_http_method: String,
     sc_max_each_post_bytes: RangeOption,
     sc_min_posts_interval_ms: RangeOption,
+    max_receive_buffer_per_stream: i64,
     reuse_settings: Option<reuse::Options>,
     pub download_settings: Option<DownloadSettings>,
     #[serde(flatten)]
@@ -85,6 +87,7 @@ pub(super) struct DownloadSettings {
     pub servername: Option<String>,
     pub client_fingerprint: Option<String>,
     reuse_settings: Option<reuse::Options>,
+    max_receive_buffer_per_stream: Option<i64>,
 }
 
 pub(super) struct DownloadEndpoint {
@@ -258,7 +261,15 @@ impl Download {
             DownloadTransport::Tcp { target, tls } => {
                 let (socket, remote) = dialer.stream(target, tls.as_ref()).await?;
                 Ok((
-                    h3::Link::Tcp(handshake(socket, self.requests.http1, keep_alive).await?),
+                    h3::Link::Tcp(
+                        handshake(
+                            socket,
+                            self.requests.http1,
+                            keep_alive,
+                            self.requests.receive_window,
+                        )
+                        .await?,
+                    ),
                     remote,
                 ))
             }
@@ -275,6 +286,10 @@ struct Requests {
     no_grpc_header: bool,
     layout: Arc<Layout>,
     http1: bool,
+    /// The `User-Agent` Go's client adds when `golang` removed the header.
+    go_agent: Option<&'static str>,
+    /// HTTP/2 `MaxReceiveBufferPerStream`; zero keeps Go's 4 MiB default.
+    receive_window: u32,
 }
 
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
@@ -318,14 +333,18 @@ impl Client {
         } else {
             Method::from_bytes(options.uplink_http_method.as_bytes()).map_err(io::Error::other)?
         };
+        let window = receive_window(options.max_receive_buffer_per_stream, "")?;
+        let (headers, go_agent) = request_headers(options.headers, protocol(alpn))?;
         let requests = Arc::new(Requests {
             host,
             path,
             method,
-            headers: request_headers(options.headers)?,
+            headers,
             no_grpc_header: options.no_grpc_header,
             layout,
             http1,
+            go_agent,
+            receive_window: window,
         });
         let download_reuse = options.reuse_settings.clone();
         let pool = options.reuse_settings.map(reuse::Pool::new).transpose()?;
@@ -337,10 +356,17 @@ impl Client {
                 if let Some(path) = settings.path {
                     requests.path = normalize_path(path, requests.layout.uses_path());
                 }
+                let download_protocol = protocol(settings.alpn.as_deref().or(alpn));
                 if let Some(headers) = settings.headers {
-                    requests.headers = request_headers(headers)?;
+                    (requests.headers, requests.go_agent) =
+                        request_headers(headers, download_protocol)?;
+                } else if requests.go_agent.is_some() {
+                    requests.go_agent = Some(browser::go_default(download_protocol));
                 }
-                requests.http1 = protocol(settings.alpn.as_deref().or(alpn)) == "http/1.1";
+                requests.http1 = download_protocol == "http/1.1";
+                if let Some(window) = settings.max_receive_buffer_per_stream {
+                    requests.receive_window = receive_window(window, "download-settings.")?;
+                }
                 let download_pool = if pool.is_some() {
                     settings
                         .reuse_settings
@@ -421,7 +447,16 @@ impl Client {
                     return Ok(reuse::Link::H3(session, remote));
                 }
                 let (socket, remote) = dialer.stream(target, tls.map(Arc::as_ref)).await?;
-                reuse::Link::h2(handshake(socket, false, pool.keep_alive()).await?, remote)
+                reuse::Link::h2(
+                    handshake(
+                        socket,
+                        false,
+                        pool.keep_alive(),
+                        self.requests.receive_window,
+                    )
+                    .await?,
+                    remote,
+                )
             })
             .await?;
         let (upload, remote) = if self.requests.http1 {
@@ -443,7 +478,7 @@ impl Client {
             }
             None if self.requests.http1 => {
                 let (socket, _) = dialer.stream(target, tls.map(Arc::as_ref)).await?;
-                let connection = handshake(socket, true, 0).await?;
+                let connection = handshake(socket, true, 0, 0).await?;
                 (
                     Some((h3::Link::Tcp(connection), self.requests.as_ref())),
                     None,
@@ -491,7 +526,9 @@ impl Client {
                         (&download.requests, connection, Some(socket), lease)
                     }
                     connection @ h3::Link::Quic(_) => {
-                        let upload = handshake(socket, self.requests.http1, 0).await?;
+                        let upload =
+                            handshake(socket, self.requests.http1, 0, self.requests.receive_window)
+                                .await?;
                         let mut stream = h3::Stream::connect(
                             h3::Link::Tcp(upload),
                             Some((connection, &download.requests)),
@@ -506,7 +543,7 @@ impl Client {
             }
             None => (
                 self.requests.as_ref(),
-                handshake(socket, self.requests.http1, 0).await?,
+                handshake(socket, self.requests.http1, 0, self.requests.receive_window).await?,
                 upload_socket,
                 None,
             ),
@@ -521,7 +558,10 @@ impl Client {
             }
             mode => {
                 let mut upload = match upload_socket {
-                    Some(socket) => handshake(socket, self.requests.http1, 0).await?,
+                    Some(socket) => {
+                        handshake(socket, self.requests.http1, 0, self.requests.receive_window)
+                            .await?
+                    }
                     None => match &download {
                         Either::Right(client) => Either::Right(client.clone()),
                         Either::Left(_) => unreachable!(),
@@ -598,7 +638,11 @@ pub(crate) fn normalize_path(mut path: String, uses_path: bool) -> String {
     path
 }
 
-fn request_headers(values: BTreeMap<String, String>) -> io::Result<HeaderMap> {
+/// Builds the configured headers plus mihomo's browser headers for `protocol`.
+fn request_headers(
+    values: BTreeMap<String, String>,
+    protocol: &str,
+) -> io::Result<(HeaderMap, Option<&'static str>)> {
     let mut headers = HeaderMap::new();
     for (name, value) in values {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
@@ -612,7 +656,9 @@ fn request_headers(values: BTreeMap<String, String>) -> io::Result<HeaderMap> {
             );
         }
     }
-    Ok(headers)
+    let go_agent = (browser::apply(&mut headers) == browser::Agent::GoDefault)
+        .then(|| browser::go_default(protocol));
+    Ok((headers, go_agent))
 }
 
 impl Requests {
@@ -637,6 +683,11 @@ impl Requests {
         let base = format!("https://{}{}", self.host, escape_path(&self.path));
         self.layout.apply(&mut fields, &base, session, sequence)?;
         let (path, mut headers) = fields.finish();
+        if let Some(agent) = self.go_agent {
+            headers
+                .entry(header::USER_AGENT)
+                .or_insert(HeaderValue::from_static(agent));
+        }
         let uri = if self.http1 {
             path.parse::<Uri>().map_err(io::Error::other)?
         } else {
@@ -661,10 +712,23 @@ impl Requests {
     }
 }
 
+/// Validates `max-receive-buffer-per-stream` like mihomo v1.19.35.
+fn receive_window(value: i64, prefix: &str) -> io::Result<u32> {
+    u32::try_from(value)
+        .ok()
+        .filter(|value| *value <= i32::MAX as u32)
+        .ok_or_else(|| {
+            invalid(format!(
+                "xhttp {prefix}max-receive-buffer-per-stream must be between 0 and 2147483647 bytes"
+            ))
+        })
+}
+
 async fn handshake(
     stream: BoxedProxyStream,
     http1: bool,
     keep_alive: i64,
+    receive_window: u32,
 ) -> io::Result<Connection> {
     let stream = TokioIo::new(stream);
     if http1 {
@@ -674,6 +738,12 @@ async fn handshake(
     } else {
         let mut builder = http2::Builder::new(TokioExecutor::new());
         builder.timer(TokioTimer::new());
+        // Go's transport defaults the stream window to 4 MiB.
+        builder.initial_stream_window_size(if receive_window == 0 {
+            4 << 20
+        } else {
+            receive_window
+        });
         if keep_alive >= 0 {
             let seconds = if keep_alive == 0 {
                 45

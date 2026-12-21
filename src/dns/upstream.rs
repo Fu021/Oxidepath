@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{egress, rules::RuleSources, tunnel::Target};
 
+mod dhcp;
 mod encrypted;
 mod fallback;
 mod http;
@@ -67,6 +68,8 @@ enum Endpoint {
     EasyTier(String),
     /// MagicDNS of the named Tailscale outbound.
     Tailscale(String),
+    /// DNS servers offered by DHCP on the named interface.
+    Dhcp(Arc<dhcp::DhcpServer>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -81,6 +84,11 @@ impl Endpoint {
         let address_only = value.split_once('#').map_or(value, |(address, _)| address);
         if matches!(address_only, "system" | "system://" | "dhcp://system") {
             return Ok(Self::System);
+        }
+        // mihomo 把 `dhcp://` 之后的全部文本（含 `#` 片段）作为网卡名。
+        if let Some(interface) = value.strip_prefix("dhcp://") {
+            url::Url::parse(value)?;
+            return Ok(Self::Dhcp(Arc::new(dhcp::DhcpServer::new(interface))));
         }
         let (transport, address) = address_only
             .split_once("://")
@@ -127,7 +135,7 @@ impl Endpoint {
                 }
                 return Ok(Self::Rcode(code));
             }
-            _ => return Err(format!("unsupported DNS upstream transport {transport:?}").into()),
+            _ => return Err(UnsupportedScheme(transport.to_owned()).into()),
         };
         let bare = address
             .strip_prefix('[')
@@ -149,7 +157,11 @@ impl Endpoint {
             Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
             Self::Quic(server) => server.address(),
-            Self::Rcode(_) | Self::System | Self::EasyTier(_) | Self::Tailscale(_) => None,
+            Self::Rcode(_)
+            | Self::System
+            | Self::EasyTier(_)
+            | Self::Tailscale(_)
+            | Self::Dhcp(_) => None,
         };
         if address.is_some() && address == listen {
             return Err(format!("dns.{field} points to dns.listen").into());
@@ -208,6 +220,42 @@ impl Server {
             Endpoint::System => system_exchange(req, bootstrap.listen)
                 .await
                 .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
+            Endpoint::Dhcp(server) => {
+                let addresses = server.servers().await?;
+                // 与 mihomo 相同，以网卡名作为出站名：存在同名出站时走该出站，否则绑定网卡。
+                let selector = Selector::Named(server.interface.clone());
+                let dialer = Dialer {
+                    selector: &selector,
+                    bootstrap: &bootstrap,
+                    resolver: &resolver,
+                };
+                let mut exchanges = addresses
+                    .into_iter()
+                    .map(|address| {
+                        NumericServer {
+                            address,
+                            transport: Transport::Udp,
+                        }
+                        .exchange(&dialer, pkt, req)
+                    })
+                    .collect::<futures_util::stream::FuturesUnordered<_>>();
+                let mut last_error = io::Error::from(io::ErrorKind::NotFound);
+                loop {
+                    match futures_util::StreamExt::next(&mut exchanges).await {
+                        Some(Ok(response))
+                            if !matches!(
+                                response.metadata.response_code,
+                                ResponseCode::ServFail | ResponseCode::Refused
+                            ) =>
+                        {
+                            break response;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => last_error = error,
+                        None => return Err(last_error),
+                    }
+                }
+            }
         };
         self.wrapper.filter_response(&mut response);
         Ok(response)
@@ -274,7 +322,10 @@ impl Upstreams {
                 Endpoint::Tls(tls) => tls.address().is_some(),
                 Endpoint::Http(http) => http.address().is_some(),
                 Endpoint::Quic(quic) => quic.address().is_some(),
-                Endpoint::Rcode(_) | Endpoint::EasyTier(_) | Endpoint::Tailscale(_) => false,
+                Endpoint::Rcode(_)
+                | Endpoint::EasyTier(_)
+                | Endpoint::Tailscale(_)
+                | Endpoint::Dhcp(_) => false,
             };
             if !valid {
                 return Err("dns.default-nameserver requires numeric addresses".into());
@@ -496,6 +547,17 @@ async fn system_exchange(request: &Message, listen: Option<SocketAddr>) -> Optio
     .await
 }
 
+#[derive(Debug)]
+struct UnsupportedScheme(String);
+
+impl std::fmt::Display for UnsupportedScheme {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unsupport scheme: {}", self.0)
+    }
+}
+
+impl Error for UnsupportedScheme {}
+
 fn parse_servers(
     values: &[String],
     listen: Option<SocketAddr>,
@@ -504,11 +566,18 @@ fn parse_servers(
     prefer_h3: bool,
 ) -> Result<Vec<Arc<Server>>, Box<dyn Error>> {
     let mut servers = Vec::new();
-    for value in values {
+    for (index, value) in values.iter().enumerate() {
         let fragment = value.split_once('#').map_or("", |(_, fragment)| fragment);
         let selector = Selector::parse(fragment, respect_rules)?;
         let wrapper = UpstreamWrapper::parse(fragment)?;
-        let endpoint = Endpoint::parse(value, prefer_h3)?;
+        // mihomo 给每一项的解析错误加上序号。
+        let endpoint = Endpoint::parse(value, prefer_h3).map_err(|error| {
+            if error.is::<UnsupportedScheme>() {
+                format!("DNS NameServer[{index}] {error}")
+            } else {
+                format!("DNS NameServer[{index}] format error: {error}")
+            }
+        })?;
         endpoint.check_listen(listen, field)?;
         let server = Arc::new(Server {
             endpoint,

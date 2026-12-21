@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import queue
+import re
 import subprocess
 import tempfile
 from threading import Thread
@@ -68,6 +69,11 @@ def describe(record, tcp_peer):
     authorization = "Basic " + base64.b64encode(f"{USERNAME}:{PASSWORD}".encode()).decode()
     headers = dict(record["headers"])
     headers["proxy-authorization"] = headers.get("proxy-authorization") == authorization
+    if "user-agent" in headers:
+        # 客户端标识为“平台 程序名/版本”，程序名与版本各取自身。
+        headers["user-agent"] = re.sub(
+            r"^(\S+) (?:mihomo|oxidepath)/\S+$", r"\1 <core>/<version>", headers["user-agent"]
+        )
     return {
         "method": record["method"], "authority": record["authority"], "headers": headers,
         "tcp-connection": record["peer"] == tcp_peer,

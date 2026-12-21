@@ -43,6 +43,33 @@ mod bloom_token_log;
 pub use bloom_token_log::BloomTokenLog;
 
 mod connection;
+
+/// Process-wide switches mirroring quic-go's `QUIC_GO_DISABLE_ECN` and
+/// `QUIC_GO_DISABLE_GSO` environment variables.
+pub mod process_switches {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ECN_DISABLED: AtomicBool = AtomicBool::new(false);
+    static GSO_DISABLED: AtomicBool = AtomicBool::new(false);
+
+    /// Stops marking packets of new paths with ECT(0).
+    pub fn set_ecn_disabled(disabled: bool) {
+        ECN_DISABLED.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Limits every transmit to a single datagram.
+    pub fn set_gso_disabled(disabled: bool) {
+        GSO_DISABLED.store(disabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ecn_enabled() -> bool {
+        !ECN_DISABLED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn gso_enabled() -> bool {
+        !GSO_DISABLED.load(Ordering::Relaxed)
+    }
+}
 pub use crate::connection::{
     Chunk, Chunks, ClosedStream, Connection, ConnectionError, ConnectionStats, Datagrams, Event,
     FinishError, FrameStats, PathStats, ReadError, ReadableError, RecvStream, RttEstimator,

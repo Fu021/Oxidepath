@@ -1,12 +1,12 @@
 use std::{
     borrow::Cow,
     fs, io,
-    path::Path,
-    sync::{Arc, LazyLock, RwLock},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, RwLock},
+    time::SystemTime,
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -19,7 +19,7 @@ use tokio_rustls::{
         CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error, NamedGroup,
         RootCertStore, SignatureScheme, SupportedProtocolVersion,
         client::{
-            EchConfig,
+            EchConfig, ResolvesClientCert,
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             verify_server_cert_signed_by_trust_anchor, verify_server_name,
         },
@@ -32,6 +32,7 @@ use tokio_rustls::{
             CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime, pem::PemObject,
         },
         server::ParsedCertificate,
+        sign::CertifiedKey,
         version::TLS13,
     },
 };
@@ -50,9 +51,28 @@ pub(crate) type Stream<Io = TcpStream> =
     Either<Io, Box<Either<SecuredStream<Io>, TcpStreamWrapper<Io>>>>;
 type TcpStreamWrapper<Io> = Either<shadowtls::Stream<Io>, crate::tunnel::WrappedStream<Io>>;
 
-pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
+/// 只含系统根证书，供按官方客户端行为只信任系统证书的 Tailscale 控制面使用。
+pub(super) static SYSTEM_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots
+});
+
+/// 与 mihomo 一致，基础信任池是系统根证书（受 `SSL_CERT_FILE`、`SSL_CERT_DIR` 影响）与内嵌
+/// Mozilla 根证书的并集；`DISABLE_SYSTEM_CA`、`DISABLE_EMBED_CA` 按 Go `strconv.ParseBool`
+/// 解析，为真时分别去掉对应来源。
+pub(super) static NATIVE_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
+    let disabled = |name| {
+        std::env::var(name)
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"))
+    };
+    let mut roots = RootCertStore::empty();
+    if !disabled("DISABLE_SYSTEM_CA") {
+        roots.roots.extend(SYSTEM_ROOTS.roots.iter().cloned());
+    }
+    if !disabled("DISABLE_EMBED_CA") {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     roots
 });
 
@@ -93,11 +113,24 @@ pub(crate) fn set_custom_roots(certificates: &[CertificateDer<'static>]) {
     *ACTIVE_ROOTS.write().unwrap() = Arc::new(roots);
 }
 
-static ORIGIN_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| origin_connector(Vec::new()));
-static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
-    LazyLock::new(|| origin_connector(vec![b"h2".to_vec(), b"http/1.1".to_vec()]));
+/// Mozilla roots compiled into the binary. Like mihomo's zero-trust pool for core
+/// upgrades, they ignore system stores, `SSL_CERT_FILE` and `custom-certificates`.
+static EMBEDDED_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| RootCertStore {
+    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+});
 
-fn origin_connector(alpn: Vec<Vec<u8>>) -> TlsConnector {
+static ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
+    LazyLock::new(|| origin_connector(Vec::new(), Check::Trusted));
+static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
+    LazyLock::new(|| origin_connector(http_alpn(), Check::Trusted));
+static ZERO_TRUST_HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
+    LazyLock::new(|| origin_connector(http_alpn(), Check::Embedded));
+
+fn http_alpn() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
+
+fn origin_connector(alpn: Vec<Vec<u8>>, check: Check) -> TlsConnector {
     let provider = Arc::new(default_provider());
     let signatures = provider.signature_verification_algorithms;
     let mut config = ClientConfig::builder_with_details(provider, crate::ntp::time_provider())
@@ -105,10 +138,7 @@ fn origin_connector(alpn: Vec<Vec<u8>>) -> TlsConnector {
         .expect("TLS provider supports the default versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier {
-            certificates: CertificateCheck {
-                check: Check::Trusted,
-                name: None,
-            },
+            certificates: CertificateCheck { check, name: None },
             signatures,
         }))
         .with_no_client_auth();
@@ -134,6 +164,19 @@ where
     Stream: AsyncRead + AsyncWrite + Unpin,
 {
     HTTP_ORIGIN_CONNECTOR
+        .connect(parse_name(name)?, stream)
+        .await
+}
+
+/// Connects to an HTTPS origin trusting only [`EMBEDDED_ROOTS`].
+pub(crate) async fn connect_zero_trust_http_origin<Stream>(
+    stream: Stream,
+    name: &str,
+) -> io::Result<TlsStream<Stream>>
+where
+    Stream: AsyncRead + AsyncWrite + Unpin,
+{
+    ZERO_TRUST_HTTP_ORIGIN_CONNECTOR
         .connect(parse_name(name)?, stream)
         .await
 }
@@ -201,29 +244,43 @@ pub(super) struct Options<'a> {
 
 pub(crate) struct Client {
     connector: TlsConnector,
-    /// `None` for an empty server: the reference loads such nodes and fails when dialing.
-    server_name: Option<ServerName<'static>>,
+    /// `None` for an empty server: the reference loads such nodes and fails when dialing, as it
+    /// does for names that are not valid DNS names, such as non-ASCII ones.
+    server_name: Option<Result<ServerName<'static>, String>>,
     pin: PinGate,
 }
 
 /// Rejects dials for an unusable certificate pin, one that is neither empty nor a SHA-256
 /// fingerprint. The reference builds its TLS configuration only when dialing, so such nodes
 /// load, and each dial closes once TCP connects, before the TLS handshake starts.
-#[derive(Clone, Copy, Default)]
+///
+/// Transports that the reference wraps per connection also reload the client certificate
+/// files then, so with `credentials` set, files that no longer load fail the dial.
+#[derive(Clone, Default)]
 pub(crate) struct PinGate {
     unusable: bool,
+    credentials: Option<ClientCredentials>,
 }
 
 impl PinGate {
     pub(super) fn new(fingerprint: &str) -> Self {
         Self {
             unusable: !fingerprint.is_empty() && parse_fingerprint(fingerprint).is_err(),
+            credentials: None,
         }
     }
 
-    pub(super) fn check(self) -> io::Result<()> {
+    pub(super) fn with_credentials(mut self, credentials: Option<ClientCredentials>) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
         if self.unusable {
             return Err(invalid("expected a SHA-256 TLS certificate fingerprint"));
+        }
+        if let Some(credentials) = &self.credentials {
+            credentials.usable()?;
         }
         Ok(())
     }
@@ -309,16 +366,26 @@ impl TransportClient {
         if let Some(client) = security {
             return Ok(Self::Tcp(client));
         }
+        // The reference wraps these transports per connection and reloads the client
+        // certificate each time.
+        let gate = PinGate::new(options.fingerprint).with_credentials(client_credentials(
+            directory,
+            options.certificate,
+            options.private_key,
+        )?);
         if let Some(profile) = tls_fingerprint::Profile::parse(client_fingerprint)? {
-            return Ok(Self::Fingerprint(Box::new(tls_fingerprint::Client::new(
-                server, directory, options, profile, ech, http1_only,
-            )?)));
+            return Ok(Self::Fingerprint(Box::new(
+                tls_fingerprint::Client::new(server, directory, options, profile, ech, http1_only)?
+                    .with_pin(gate),
+            )));
         }
         match ech {
-            Some(source) => Ok(Self::Ech(Box::new(EchClient::new(
-                server, directory, options, source,
-            )?))),
-            None => Ok(Self::Standard(Client::new(server, directory, options)?)),
+            Some(source) => Ok(Self::Ech(Box::new(
+                EchClient::new(server, directory, options, source)?.with_pin(gate),
+            ))),
+            None => Ok(Self::Standard(
+                Client::new(server, directory, options)?.with_pin(gate),
+            )),
         }
     }
 
@@ -373,7 +440,7 @@ impl TransportClient {
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(super) struct EchOptions {
     enable: bool,
     config: String,
@@ -411,12 +478,11 @@ impl EchOptions {
             return Ok(None);
         }
         let source = if !self.config.is_empty() {
-            let encoded: Vec<_> = self
-                .config
-                .bytes()
-                .filter(|byte| !matches!(byte, b'\r' | b'\n'))
-                .collect();
-            EchSource::Inline(STANDARD.decode(encoded).map_err(invalid)?)
+            EchSource::Inline(
+                crate::go_base64::STD
+                    .decode(&self.config)
+                    .map_err(invalid)?,
+            )
         } else {
             let name = if self.query_server_name.is_empty() {
                 name.to_owned()
@@ -437,6 +503,11 @@ pub(super) struct EchClient {
 }
 
 impl EchClient {
+    fn with_pin(mut self, pin: PinGate) -> Self {
+        self.pin = pin;
+        self
+    }
+
     pub fn new(
         server: &str,
         directory: &Path,
@@ -492,9 +563,129 @@ impl EchClient {
     }
 }
 
-pub(crate) struct ClientCredentials {
-    pub certificates: Vec<CertificateDer<'static>>,
-    pub private_key: PrivateKeyDer<'static>,
+/// A TLS client certificate and private key. Like mihomo, a pair read from files is
+/// reloaded when the files change, and a pair that does not load keeps the previous one.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientCredentials(Arc<CredentialSource>);
+
+#[derive(Debug)]
+struct CredentialSource {
+    files: Option<(PathBuf, String, String)>,
+    state: Mutex<CredentialState>,
+}
+
+#[derive(Debug)]
+struct CredentialState {
+    versions: Option<CredentialVersions>,
+    /// Versions of the files that last failed to load.
+    broken: Option<CredentialVersions>,
+    generation: u64,
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+}
+
+type CredentialVersions = [(SystemTime, u64); 2];
+
+impl ClientCredentials {
+    /// Rereads the files when they changed. Returns whether the files as they are now load.
+    fn refresh(&self, state: &mut CredentialState) -> bool {
+        let Some((directory, certificate, private_key)) = &self.0.files else {
+            return true;
+        };
+        let Ok(current) = credential_versions(directory, certificate, private_key) else {
+            return false;
+        };
+        if Some(current) == state.versions {
+            return true;
+        }
+        if Some(current) == state.broken {
+            return false;
+        }
+        match load_credentials(directory, certificate, private_key) {
+            Ok((certificates, key)) => {
+                state.certificates = certificates;
+                state.private_key = key;
+                state.versions = Some(current);
+                state.broken = None;
+                state.generation += 1;
+                true
+            }
+            Err(_) => {
+                state.broken = Some(current);
+                false
+            }
+        }
+    }
+
+    /// Fails when the certificate files as they are now do not load.
+    pub(crate) fn usable(&self) -> io::Result<()> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.refresh(&mut state) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "the TLS client certificate or private key does not load",
+            ))
+        }
+    }
+
+    /// Returns the current pair when its generation differs from `known`. Files that no
+    /// longer load keep the previous pair.
+    pub(crate) fn changed_since(
+        &self,
+        known: u64,
+    ) -> Option<(u64, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.refresh(&mut state);
+        (state.generation != known).then(|| {
+            (
+                state.generation,
+                state.certificates.clone(),
+                state.private_key.clone_key(),
+            )
+        })
+    }
+}
+
+fn credential_versions(
+    directory: &Path,
+    certificate: &str,
+    private_key: &str,
+) -> io::Result<CredentialVersions> {
+    let stamp = |path: &str| -> io::Result<(SystemTime, u64)> {
+        let info = fs::metadata(directory.join(path))?;
+        Ok((info.modified()?, info.len()))
+    };
+    Ok([stamp(certificate)?, stamp(private_key)?])
+}
+
+fn load_credentials(
+    directory: &Path,
+    certificate: &str,
+    private_key: &str,
+) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let certificate = material(directory, certificate)?;
+    let certificates = CertificateDer::pem_slice_iter(&certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let private_key = material(directory, private_key)?;
+    let private_key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
+    // mihomo only accepts a pair whose key matches the certificate.
+    CertifiedKey::from_der(
+        certificates.clone(),
+        private_key.clone_key(),
+        &default_provider(),
+    )
+    .map_err(invalid)?;
+    Ok((certificates, private_key))
 }
 
 pub(super) fn client_credentials(
@@ -508,17 +699,55 @@ pub(super) fn client_credentials(
             "TLS client authentication requires certificate and private-key",
         )),
         (certificate, private_key) => {
-            let certificate = material(directory, certificate)?;
-            let certificates = CertificateDer::pem_slice_iter(&certificate)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(invalid)?;
-            let private_key = material(directory, private_key)?;
-            let private_key = PrivateKeyDer::from_pem_slice(&private_key).map_err(invalid)?;
-            Ok(Some(ClientCredentials {
-                certificates,
-                private_key,
-            }))
+            let versions = credential_versions(directory, certificate, private_key).ok();
+            let (certificates, key) = load_credentials(directory, certificate, private_key)?;
+            let inline = |value: &str| value.contains("-----BEGIN ");
+            let files = (!inline(certificate) && !inline(private_key)).then(|| {
+                (
+                    directory.to_owned(),
+                    certificate.to_owned(),
+                    private_key.to_owned(),
+                )
+            });
+            Ok(Some(ClientCredentials(Arc::new(CredentialSource {
+                files,
+                state: Mutex::new(CredentialState {
+                    versions,
+                    broken: None,
+                    generation: 1,
+                    certificates,
+                    private_key: key,
+                }),
+            }))))
         }
+    }
+}
+
+/// Presents the current client certificate in each handshake.
+#[derive(Debug)]
+struct WatchedClientCertificate {
+    credentials: ClientCredentials,
+    provider: Arc<CryptoProvider>,
+    key: Mutex<(u64, Option<Arc<CertifiedKey>>)>,
+}
+
+impl ResolvesClientCert for WatchedClientCertificate {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let mut key = self.key.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((generation, certificates, private_key)) = self.credentials.changed_since(key.0)
+            && let Ok(loaded) = CertifiedKey::from_der(certificates, private_key, &self.provider)
+        {
+            *key = (generation, Some(Arc::new(loaded)));
+        }
+        key.1.clone()
+    }
+
+    fn has_certs(&self) -> bool {
+        true
     }
 }
 
@@ -547,8 +776,7 @@ impl Client {
     pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {
         Ok(Self {
             server_name: (!server.is_empty())
-                .then(|| parse_name(server))
-                .transpose()?,
+                .then(|| parse_name(server).map_err(|error| error.to_string())),
             connector: TlsConnector::from(Arc::new(config)),
             pin: PinGate::default(),
         })
@@ -572,10 +800,15 @@ impl Client {
         Io: AsyncRead + AsyncWrite + Unpin,
     {
         self.pin.check()?;
-        let name = self
-            .server_name
-            .clone()
-            .ok_or_else(|| invalid("either ServerName or InsecureSkipVerify must be specified"))?;
+        let name = match &self.server_name {
+            Some(Ok(name)) => name.clone(),
+            Some(Err(error)) => return Err(invalid(error.clone())),
+            None => {
+                return Err(invalid(
+                    "either ServerName or InsecureSkipVerify must be specified",
+                ));
+            }
+        };
         self.connector.connect(name, stream).await
     }
 }
@@ -637,12 +870,13 @@ impl ClientSettings {
         .with_custom_certificate_verifier(self.verifier.clone());
         let mut config = match &self.credentials {
             None => builder.with_no_client_auth(),
-            Some(credentials) => builder
-                .with_client_auth_cert(
-                    credentials.certificates.clone(),
-                    credentials.private_key.clone_key(),
-                )
-                .map_err(invalid)?,
+            Some(credentials) => {
+                builder.with_client_cert_resolver(Arc::new(WatchedClientCertificate {
+                    credentials: credentials.clone(),
+                    provider: self.provider.clone(),
+                    key: Mutex::new((0, None)),
+                }))
+            }
         };
         config.alpn_protocols = self.alpn.clone();
         Ok(config)
@@ -652,6 +886,7 @@ impl ClientSettings {
 #[derive(Debug)]
 enum Check {
     Trusted,
+    Embedded,
     ChainOnly(RootCertStore),
     Pinned([u8; 32]),
     /// An unusable pin. The reference only builds the TLS configuration when dialing, so
@@ -704,6 +939,11 @@ impl CertificateCheck {
                     Some(self.name.as_ref().unwrap_or(server_name)),
                 )
             }
+            Check::Embedded => (
+                Cow::Borrowed(&*EMBEDDED_ROOTS),
+                intermediates,
+                Some(self.name.as_ref().unwrap_or(server_name)),
+            ),
             Check::Pinned(expected) => {
                 if matches_fingerprint(end_entity, &expected) {
                     return Ok(());

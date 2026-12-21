@@ -23,8 +23,12 @@ impl Lan {
         if !self.enabled {
             return Ok(Ipv4Addr::LOCALHOST.into());
         }
-        if self.bind_address == "*" {
-            return Ok(Ipv6Addr::UNSPECIFIED.into());
+        match self.bind_address.as_str() {
+            "*" => return Ok(Ipv6Addr::UNSPECIFIED.into()),
+            // mihomo resolves only `localhost` before listening; other host names fail
+            // when the listeners start.
+            "localhost" => return Ok(Ipv4Addr::LOCALHOST.into()),
+            _ => {}
         }
         let address = self
             .bind_address

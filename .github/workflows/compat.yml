@@ -63,6 +63,171 @@ jobs:
         run: |
           unshare --map-current-user --pid --fork --mount-proc --kill-child \
             python3 compat/run.py --candidate target/debug/oxidepath
+      - name: Compare loopback detection
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/loopback_cases.py --candidate target/debug/oxidepath
+      - name: Compare mihomo cache migration
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/cachefile_cases.py --candidate target/debug/oxidepath
+      - name: Compare Shadowsocks methods
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/shadowsocks_cipher_cases.py --candidate target/debug/oxidepath
+      - name: Compare REALITY inbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/reality_inbound_cases.py --candidate target/debug/oxidepath
+      - name: Compare ECH inbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/ech_inbound_cases.py --candidate target/debug/oxidepath
+      - name: Compare listener certificate reloads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/listener_certificate_reload_cases.py --candidate target/debug/oxidepath
+      - name: Compare VMess client certificates
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/vmess_mtls_inbound_cases.py --candidate target/debug/oxidepath
+      - name: Compare legacy inbound addresses
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/legacy_addresses_cases.py --candidate target/debug/oxidepath
+      - name: Compare listen hostnames
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/listen_hostname_cases.py --candidate target/debug/oxidepath
+      - name: Compare HTTP request heads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/http_request_head_cases.py --candidate target/debug/oxidepath
+      - name: Compare named listener port contention
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/named_port_contention_cases.py --candidate target/debug/oxidepath
+      - name: Compare REJECT-DROP holds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/reject_drop_hold_cases.py --candidate target/debug/oxidepath
+      - name: Compare direct dial retries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/direct_dial_retry_cases.py --candidate target/debug/oxidepath
+      - name: Compare proxy dial retries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/proxy_dial_retry_cases.py --candidate target/debug/oxidepath
+      - name: Compare proxy handshake replies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/proxy_handshake_reply_cases.py --candidate target/debug/oxidepath
+      - name: Compare proxy UDP dial retries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/proxy_udp_dial_retry_cases.py --candidate target/debug/oxidepath
+      - name: Compare SOCKS5 UDP replies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/socks5_udp_reply_cases.py --candidate target/debug/oxidepath
+      - name: Compare inbound handshake edges
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/inbound_handshake_edge_cases.py --candidate target/debug/oxidepath
+      - name: Compare UDP session timeouts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/udp_session_timeout_cases.py --candidate target/debug/oxidepath
+      - name: Compare url-test tolerance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/url_test_tolerance_cases.py --candidate target/debug/oxidepath
+      - name: Compare nested group selection
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/nested_group_cases.py --candidate target/debug/oxidepath
+      - name: Compare sniffer failure counting
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/sniffer_failure_cases.py --candidate target/debug/oxidepath
+      - name: Compare regexp2 syntax
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/regex_syntax_cases.py --candidate target/debug/oxidepath
+      - name: Compare Go regexp syntax
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/go_regexp_cases.py --candidate target/debug/oxidepath
+      - name: Compare share link URL parsing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/share_link_url_cases.py --candidate target/debug/oxidepath
+      - name: Compare VMess link WebSocket paths
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/vmess_link_path_cases.py --candidate target/debug/oxidepath
+      - name: Compare Shadowsocks link user info decoding
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/ss_link_userinfo_cases.py --candidate target/debug/oxidepath
+      - name: Compare provider entry handling
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/provider_entry_cases.py --candidate target/debug/oxidepath
+      - name: Compare share link name counting
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/share_link_name_cases.py --candidate target/debug/oxidepath
+      - name: Compare delay test failures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/delay_failure_cases.py --candidate target/debug/oxidepath
+      - name: Compare controller configuration and proxy views
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/configs_echo_cases.py --candidate target/debug/oxidepath
+      - name: Compare proxies served by the process's own listeners
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/self_listener_cases.py --candidate target/debug/oxidepath
+      - name: Compare outbound TLS trust pools
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/ca_pool_cases.py --candidate target/debug/oxidepath
+      - name: Compare UDP session expiry over TCP-carried outbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/udp_session_timeout_tcp_cases.py --candidate target/debug/oxidepath
+      - name: Compare standard output logs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/stdout_log_cases.py --candidate target/debug/oxidepath
+      - name: Compare UDP sessions shared across inbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/udp_nat_shared_cases.py --candidate target/debug/oxidepath
+      - name: Compare startup, reload and shutdown logs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/startup_log_cases.py --candidate target/debug/oxidepath
+      - name: Compare configuration check output
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/check_output_cases.py --candidate target/debug/oxidepath
+      - name: Compare sniffing failure expiry
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/sniffer_failure_age_cases.py --candidate target/debug/oxidepath
+      - name: Compare WebSocket upgrade replies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/websocket_upgrade_cases.py --candidate target/debug/oxidepath
+      - name: Compare fake-ip reverse mapping
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/fake_ip_mapping_cases.py --candidate target/debug/oxidepath
+      - name: Compare HTTPS delay tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/delay_https_cases.py --candidate target/debug/oxidepath
+      - name: Compare provider retry intervals
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/provider_retry_cases.py --candidate target/debug/oxidepath
+      - name: Compare outbound certificate reloads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/outbound_certificate_reload_cases.py --candidate target/debug/oxidepath
+      - name: Compare delay queries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/delay_query_cases.py --candidate target/debug/oxidepath
+      - name: Compare unknown config fields
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/unknown_fields_cases.py --candidate target/debug/oxidepath
+      - name: Compare listener certificate errors
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/listener_certificate_errors_cases.py --candidate target/debug/oxidepath
+      - name: Compare listener field scope
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/listener_field_scope_cases.py --candidate target/debug/oxidepath
+      - name: Compare structure decoding
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/structure_decode_cases.py --candidate target/debug/oxidepath
+      - name: Compare YAML boundaries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/yaml_boundary_cases.py --candidate target/debug/oxidepath
+      - name: Compare HTTP keep-alive request heads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/http_keepalive_head_cases.py --candidate target/debug/oxidepath
+      - name: Compare rule bundles
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/bundle_cases.py --candidate target/debug/oxidepath
+      - name: Compare QUIC ECN marking
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/quic_ecn_cases.py --candidate target/debug/oxidepath
+      - name: Compare DHCP DNS upstreams
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/dhcp_cases.py --candidate target/debug/oxidepath
+      - name: Compare core upgrade failures
+        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
+        run: python3 compat/upgrade_cases.py --candidate target/debug/oxidepath
       - name: Compare transparent proxy inbounds
         if: ${{ !cancelled() && steps.network.outcome == 'success' }}
         run: python3 compat/transparent_cases.py --candidate target/debug/oxidepath

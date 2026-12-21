@@ -96,7 +96,7 @@ fn protocols<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct ShadowTlsOptions {
     version: i32,
     password: String,

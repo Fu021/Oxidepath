@@ -10,7 +10,6 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     http::{Request, Response, StatusCode},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::stream;
 use hyper::{
     body::Incoming,
@@ -144,7 +143,7 @@ impl Handler {
             .headers()
             .get("x-session-id")
             .map_or(&[][..], |v| v.as_bytes());
-        let Ok(id) = URL_SAFE_NO_PAD.decode(raw) else {
+        let Ok(id) = crate::go_base64::RAW_URL.decode(raw) else {
             return error("invalid session id\n");
         };
         let Ok(bytes) = to_bytes(Body::new(request.into_body()), 16 * 1024 * 1024).await else {

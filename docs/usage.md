@@ -40,7 +40,7 @@ oxidepath -f config.yaml
 
 客户端可使用 `http://127.0.0.1:7890` 转发 HTTP 请求或建立 HTTPS 隧道，或使用 `socks5h://127.0.0.1:7890` 转发 TCP。用 `port` 或 `socks-port` 分别启用独立监听端口，设为 `0` 则关闭对应监听。用 `-d .` 将规则文件和缓存放在当前目录。默认配置目录为 `$XDG_CONFIG_HOME/oxidepath`，未设置 `XDG_CONFIG_HOME` 时使用 `$HOME/.config/oxidepath`。
 
-`-d` 和 `-f` 分别覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，可写成 `-d=目录` 或 `--f=文件`。相对的 `-f` 路径从当前工作目录解析，`-f=-` 从标准输入读取。显式传入空值会清除相应的环境变量覆盖，恢复默认目录或在所选目录读取 `config.yaml`。`--t=true` 也可用于检查配置。
+`-d` 和 `-f` 分别覆盖 `CLASH_HOME_DIR` 和 `CLASH_CONFIG_FILE`，可写成 `-d=目录` 或 `--f=文件`。相对的 `-f` 路径从当前工作目录解析，`-f=-` 从标准输入读取。显式传入空值会清除相应的环境变量覆盖，恢复默认目录或在所选目录读取 `config.yaml`。`--t=true` 也可用于检查配置。检查结果按 mihomo 的格式写到标准输出：通过时打印 `configuration file <绝对路径> test is successful`；失败时先输出一行 `level=error` 日志，再打印 `configuration file <绝对路径> test failed` 并以状态 `1` 退出。配置来自标准输入或 `-config` 时，路径显示为 `config.yaml`，失败提示为 `configuration test failed`。图形客户端可据此读取错误原因。
 
 使用文件配置时，程序会先创建配置目录，并在配置文件缺失时写入 `mixed-port: 7890`。显式指定 `-f` 时，文件所在的父目录需已存在，或属于本次创建的配置目录。检查模式也会执行这一步。标准输入或 Base64 配置解码后为空时，从当前工作目录读取已有的 `config.yaml`。
 
@@ -48,7 +48,7 @@ Linux 还可通过 `external-controller-unix` 启用 Unix 套接字。相对路�
 
 设置 `external-controller-tls: '127.0.0.1:9443'` 可启用 HTTPS 控制器，支持 HTTP/1.1 和 HTTP/2，与其他控制器共享状态。可用 `-ext-ctl-tls` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS` 覆写地址。HTTPS 使用相同的 `secret`，证书和私钥在顶层 `tls.certificate` 和 `tls.private-key` 配置，均可使用内联 PEM 或配置目录内的文件。两项均省略时会生成自签名证书。文件更新后，配对有效的新证书会用于后续握手。
 
-双向 TLS 可配置 `tls.client-auth-type` 和 `tls.client-auth-cert`。只填客户端 CA 时，服务端会要求并验证客户端证书。显式模式支持 `require-and-verify`、`verify-if-given`、`request` 和 `require-any`，含义与命名监听器相同。
+双向 TLS 可配置 `tls.client-auth-type` 和 `tls.client-auth-cert`。只填客户端 CA 时，服务端会要求并验证客户端证书。显式模式支持 `require-and-verify`、`verify-if-given`、`request` 和 `require-any`，含义与命名监听器相同。`tls.ech-key` 可让 HTTPS 控制器接受 ECH，格式与命名监听器的 `ech-key` 相同。
 
 Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 TCP 套接字设置 `SO_MARK`。`-ext-ctl-routing-mark` 或 `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK` 可以覆写，显式传入 `0` 时使用 YAML 值。标记随 `SIGHUP` 重新绑定生效。
 
@@ -57,6 +57,12 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 设置 `external-ui: panel` 后，控制器从配置目录的 `panel/` 提供静态面板。浏览器访问 `/ui/`，静态资源由该目录提供。可用 `-ext-ui` 或 `CLASH_OVERRIDE_EXTERNAL_UI_DIR` 覆写目录，用 `SIGHUP` 切换到更新后的路径。
 
 配置 `external-ui-url` 后，程序会在面板目录为空或尚未创建时下载 ZIP 或 tar.gz。省略 URL 时使用 MetaCubeXD 的默认发布包。`external-ui-name` 将下载内容放在面板目录下的子目录中。也可通过受 `secret` 保护的 `POST /upgrade/ui` 手动更新。归档会先解压到同一文件系统，再替换现有面板目录。解压失败时保留原文件，更新目标应指向面板专用目录。
+
+与 mihomo 相同，配置中无法识别的键在任何层级都会被忽略，`-t` 不会因此报错。拼错的键名同样被忽略，请留意对应选项是否生效。命名监听器只读取所属类型的选项，写给其他类型的字段同样被忽略。
+
+节点、命名监听器、代理组、代理订阅和规则订阅的键名不区分大小写，包括嵌套选项。节点和命名监听器还把 `_` 与 `-` 视为等价，例如 `private_key` 与 `private-key` 相同。取值按字段类型宽松转换：整数可以写给布尔字段，非零为 `true`；整数字段接受数字字符串，支持 `0x`、`0o`、`0b`、前导零八进制和数字间的下划线；字符串字段接受数字，浮点数会写成 `1.5E+00` 这样的形式。值为 null 的字段按未设置处理。必填字段缺失时 `-t` 报 `has unset fields`，例如 VMess 节点的 `alterId`。
+
+YAML 按 mihomo 所用的 go-yaml v3 规则读取。只有第一个文档生效，`%YAML 1.2` 指令会被拒绝，同一映射内重复的键会报错。`allow-lan`、`ipv6` 这类布尔选项可以写成 `yes`/`no`/`on`/`off`/`y`/`n`，但节点、监听器和订阅里的选项先按无类型值读取，这些写法会被当作字符串，例如 `udp: yes` 会导致检查失败，请写成 `true`。整数可以使用 `0x`、`0o`、`0b` 前缀，以 `0` 开头的数字按八进制解析，例如 `017` 等于 15。字符串选项保留源文本，例如 `1.50` 不会变成 `1.5`。节点里写成 `2001-12-14` 这样的日期会被解析为时间，请加引号。`mode`、`log-level`、`find-process-mode`、`dns.enhanced-mode` 和 `fake-ip-filter-mode` 等枚举不区分大小写。
 
 也可用 `-config` 传入标准 Base64 编码的 YAML，或设置 `CLASH_CONFIG_STRING`。非空编码配置优先于 `-f` 指定的文件和标准输入；命令行 `-config` 优先于环境变量，传入空字符串会恢复文件或标准输入。
 
@@ -68,7 +74,11 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 `POST /upgrade/geo` 和 `POST /configs/geo` 均可手动更新当前配置使用的地理数据库。并发请求共享同一更新锁。
 
-`REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
+`POST /upgrade` 把正在运行的程序升级到 Oxidepath 的 GitHub 发布版，目前提供 Linux x86-64 和 ARM64 安装包。`channel=release` 只取正式版，`channel=alpha` 取最新发布（含预览版），省略或填其他值时按当前构建选择：预览版构建跟随 `alpha`。最新版本与当前版本相同时返回 500 和 `update error: already using latest version 版本号`，加 `force=true` 可重新安装。版本查询和下载按规则转发，TLS 只信任程序内嵌的 Mozilla 根证书，不使用系统证书、`SSL_CERT_FILE` 或 `custom-certificates`。安装包须与发布页的 `.sha256` 一致，解出的程序须报告目标版本，之后才会把当前程序复制到同目录的 `meta-backup/`，替换原文件并用原启动参数重启。解包使用同目录的 `meta-update/`，结束后删除；任一步失败都保留原程序并继续运行。程序所在目录须可写。
+
+`REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。期间客户端发过数据时，到期后连接完全关闭；一直空闲时只关闭下行方向，客户端再发数据才断开。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
+
+与 mihomo v1.19.35 相同，`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD` 及域名规则集按小写的目标域名匹配，客户端请求 `Routing.TEST` 也会命中 `DOMAIN,routing.test`。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。
 
@@ -135,7 +145,7 @@ proxy-providers:
 
 ## 入站认证与局域网监听
 
-开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`。
+开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`，`localhost` 按 `127.0.0.1` 处理。其他主机名不会解析，配置检查仍通过，但默认端口不会监听。
 
 ```yaml
 mixed-port: 7890
@@ -148,7 +158,7 @@ authentication:
 skip-auth-prefixes: [192.168.1.20/32]
 ```
 
-用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。SOCKS5 TCP 握手使用用户名和密码。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。
+用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。与 mihomo 相同，只有请求带 `Proxy-Connection: keep-alive` 时才保持连接，`Connection` 头不影响这一判断。与 mihomo 相同，每个请求头都按 Go 的请求读取器检查：某一行无法解析，或出现重复的 `Host`、无法解析或互相矛盾的 `Content-Length`、`chunked` 以外的 `Transfer-Encoding`、无法解析的目标地址时，HTTP 和混合端口直接断开连接，不返回错误响应，保活连接上的后续请求也是如此。`authentication` 的每项按第一个冒号拆分用户名和密码，没有冒号的条目被忽略，同名用户以最后一项为准。`Proxy-Authorization` 只读取第一个头，`Basic` 前缀不区分大小写但必须后跟一个空格，凭据按标准 Base64 解码，要求填充。SOCKS5 TCP 握手使用用户名和密码，用户名或密码为空时认证失败，所以密码为空的条目只能用于 HTTP 和 SOCKS4。开启认证后，无论客户端提供哪些方法，都要求用户名密码认证。只支持 CONNECT 和 UDP ASSOCIATE，BIND 或未知命令会直接断开连接，不返回错误应答。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。来源限制只作用于默认端口和未设 `users` 的命名 HTTP、SOCKS 与 mixed 监听器，透明代理（redir、tproxy）和端口转发不检查来源。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 
@@ -163,8 +173,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 - Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理、DNS 和端口转发 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
-- `experimental.dialer-ip4p-convert: true` 在 TCP 拨号时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental` 中的 `fingerprints`、`quic-go-disable-gso` 和 `quic-go-disable-ecn` 可通过配置检查，但不改变行为。
-- `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。
+- `experimental.dialer-ip4p-convert: true` 在 TCP 拨号时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental.quic-go-disable-ecn` 默认为 `true`，此时所有 QUIC 出站、入站和 DNS 上游的报文都不带 ECN 标记，设为 `false` 后标记 ECT(0)。`quic-go-disable-gso: true` 关闭 QUIC 的 UDP 分段卸载。与 mihomo 设置 quic-go 环境变量的做法相同，这两项一旦在任一次加载的配置中为真，进程内后续配置无法再打开；启动前将 `QUIC_GO_DISABLE_ECN` 或 `QUIC_GO_DISABLE_GSO` 环境变量设为真也会关闭对应功能。`fingerprints` 可通过配置检查，mihomo 同样不使用其值。
+- `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书及程序内嵌的 Mozilla 根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。系统根证书遵循 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`；环境变量 `DISABLE_SYSTEM_CA=true` 或 `DISABLE_EMBED_CA=true` 分别去掉系统根证书或内嵌根证书，取值按 Go `strconv.ParseBool` 解析（`1`、`t`、`true` 等），无法解析时视为未设置。
 
 `GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
 
@@ -176,7 +186,7 @@ TCP 拨号同时有 IPv4 和 IPv6 地址时，会同时尝试两个地址族。�
 
 `type: direct` 创建可用于规则和代理组的直连节点，支持 TCP 和 UDP。Linux 上可为节点设置 `interface-name`、`routing-mark`、`tfo` 和 `mptcp`。网卡与路由标记对回环套接字跳过。`ip-version: ipv4` 或 `ipv6` 限制 TCP 拨号的地址族，`ipv4-prefer` 和 `ipv6-prefer` 调整尝试顺序。DNS 上游也可通过 `#节点名` 使用命名直连。
 
-HTTP CONNECT 和 SOCKS5 节点支持相同的拨号选项。`ip-version` 作用于代理服务器地址。SOCKS5 UDP 中继使用节点配置的网卡和路由标记，通过 `dialer-proxy` 串联时，实际创建套接字的出站应用自己的选项。
+HTTP CONNECT 和 SOCKS5 节点支持相同的拨号选项。`ip-version` 作用于代理服务器地址。SOCKS5 UDP 中继使用节点配置的网卡和路由标记，通过 `dialer-proxy` 串联时，实际创建套接字的出站应用自己的选项。经 SOCKS5 入站转发的 UDP 会话在最后一次成功发送或收到回包后空闲 60 秒结束，随后的数据报重新建立出站会话；发往 SOCKS5 中继失败的数据报不刷新期限。
 
 Shadowsocks 的 TCP、原生 UDP 和 UDP over TCP 同样采用节点级拨号选项。TCP Fast Open 和 MPTCP 作用于 TCP 套接字，包括 UDP over TCP 使用的连接。
 
@@ -188,13 +198,17 @@ XHTTP HTTP/3 将网卡和路由标记应用到 QUIC 的 UDP 套接字。
 Snell 的 TCP 和 UDP 承载同样将节点选项用于上游 TCP 套接字。
 Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `routing-mark` 应用到外层 UDP 套接字，不使用 `tfo` 和 `mptcp`。
 
+`DIRECT`、`COMPATIBLE` 和每个命名直连节点各自检测回环。直连可以连到本进程的监听端口，但该连接再次进入同一个直连出站时会被拒绝：TCP 按入站来源的地址和端口匹配本出站正在使用的本地地址，UDP 按来源端口匹配本出站的本地端口，且来源须为本机或回环地址。被拒绝的连接不会重试。设置环境变量 `DISABLE_LOOPBACK_DETECTOR=true` 可关闭检测。代理节点的服务器可以是本进程的监听地址，TCP 与 UDP（含 Hysteria、Hysteria2、TUIC 等 QUIC 节点和端口跳跃范围）均照常连接，例如经另一个入站按不同规则转发；回环检测不覆盖代理出站，规则把这类连接再交回同一节点会形成环路，需要在规则中避免。
+
 `type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
 ### 代理握手重试
 
-TCP 连接经规则选中 HTTP CONNECT、SOCKS5 或 GOST Relay 出站时，如果上游在握手完成前断开，Oxidepath 会在拨号超时范围内重试，含首次拨号最多尝试 10 次。HTTP 503 和 GOST Relay 的拒绝响应也会触发重试。收到完整的 SOCKS5 连接拒绝回复后，当前拨号结束。
+`DIRECT`、`COMPATIBLE`、命名直连节点，以及 Shadowsocks、ShadowsocksR、Trojan、VMess、VLESS、Snell、AnyTLS、Mieru、Sudoku、TrustTunnel 和 SSH 节点的 TCP 拨号失败（例如端口拒绝连接，或带握手的协议在握手中被对端关闭）时，同样按 10 毫秒起、逐次翻倍、上限 1 秒的随机间隔重试，含首次最多 10 次，总时长不超过 5 秒。域名解析不到、地址族不可用或被回环检测拒绝时不重试。以 TCP 承载 UDP 的节点建立 UDP 会话时同样重试。HTTP CONNECT 与 SOCKS5 入站先回成功应答，重试用尽后才断开；HTTP 正向代理在此之后返回 `502`。
 
-HTTP CONNECT、SOCKS5 CONNECT 和 SOCKS5 UDP ASSOCIATE 的首次拨号和后续重试共用 5 秒，含重试间隔。GOST Relay 在这 5 秒内可以重新拨号。已经发出的中继请求仍可在第 5 秒后成功，此时收到拒绝则结束拨号。规则直接选中 GOST Relay 时，等待 TCP 中继回复没有单独的超时。如果上游保持连接却一直不回复，该连接可能长期占用资源。UDP 关联仍受会话空闲时限约束。
+TCP 连接经规则选中 HTTP CONNECT 或 SOCKS5 出站时，如果上游在握手完成前断开或回复无法解析，Oxidepath 会在拨号超时范围内重试，含首次拨号最多尝试 10 次。HTTP 上游返回 `200` 以外的状态也会触发重试。与 mihomo v1.19.35 相同，GOST Relay 写完中继请求即视为拨号完成，回复在首次读取时处理，拒绝或断开只结束该连接，不会重拨。与 mihomo 相同，SOCKS5 上游的方法协商版本不是 5、选择了未配置的认证方法时会重试；CONNECT 回复的版本号和状态码不做检查，拒绝回复也视为握手完成，连接在随后转发时失败。上游选择无需认证时，即使节点配置了用户名和密码也直接继续。
+
+HTTP CONNECT、SOCKS5 CONNECT 和 SOCKS5 UDP ASSOCIATE 的首次拨号和后续重试共用 5 秒，含重试间隔。GOST Relay 的中继回复没有单独的超时，可以随目标的首批数据一起到达。如果上游保持连接却一直不回复，该连接可能长期占用资源。UDP 关联仍受会话空闲时限约束。
 
 SOCKS5 出站建立 UDP 关联时，如果方法协商中断、回复被截断或地址类型无效，客户端也会重试。关联建立后，首个数据报才会发给上游，后续发往其他目标的数据报可复用该关联。
 
@@ -235,7 +249,7 @@ ntp:
 
 偏差作用于 VMess 与 Shadowsocks 2022 出站的时间戳、SSR 和 simple-obfs 的时间字段、REALITY 会话标识，以及 TLS、REALITY、JLS、ShadowQUIC 和 ResTLS 的证书有效期检查。Shadowsocks 2022 入站和 VMess `alterId` 认证按校正后的时间校验客户端；与 mihomo 相同，VMess AEAD 入站仍按系统时间校验。VMess AEAD 允许客户端时间相差 120 秒，Shadowsocks 2022 允许 30 秒。`alterId` 认证在入站启动后的前 10 秒接受前后 120 秒；之后每 10 秒更新一次窗口，过去方向只保留到上次更新，约 10 至 20 秒。
 
-`dialer-proxy` 指定节点或代理组时，查询经该出站的 UDP 发送；名称不存在或指向 `REJECT` 时不发出查询，偏差保持为 0。`write-to-system: true` 不会修改系统时间，只在日志中提示。
+`dialer-proxy` 指定节点或代理组时，查询经该出站的 UDP 发送；名称不存在或指向 `REJECT` 时不发出查询，偏差保持为 0。`write-to-system: true` 在每次同步成功后把系统时间设为服务器报文的发送时间，偏差仍照常保存。写入需要修改系统时钟的权限（Linux 上为 `CAP_SYS_TIME`），失败时记录错误，此后直到重载都不再尝试写入。
 
 ## 流量复用
 
@@ -280,7 +294,7 @@ sniffer:
   skip-domain: ['+.example.invalid']
 ```
 
-`force-domain` 可让指定域名即使已有目标域名也参加探测。`skip-src-address` 和 `skip-dst-address` 可排除匹配的地址。`PATCH /configs` 的 `sniffing` 可切换运行中的探测，连接 API 通过 `sniffHost` 回显探测结果。
+`force-domain` 可让指定域名即使已有目标域名也参加探测。`skip-src-address` 和 `skip-dst-address` 可排除匹配的地址。与 mihomo 相同，同一目标 IP 和端口的 TCP 探测连续失败超过 5 次后暂停探测，计数在最近一次失败后保留 10 分钟（最多记录 128 个目标），成功探测会清零；命中 `force-domain` 的连接不受影响。客户端 1 秒内未发数据也算一次失败。客户端未发数据就关闭或重置连接时不计入失败，也不清零计数。`PATCH /configs` 的 `sniffing` 可切换运行中的探测，连接 API 通过 `sniffHost` 回显探测结果。
 
 ## 配置命名监听器
 
@@ -302,7 +316,7 @@ rules:
 
 省略 `users` 时，命名监听器继承全局 TCP 凭据、来源限制和免认证网段。设置 `users` 后使用该监听器自己的 TCP 接入设置，条目包含 `username` 和 `password`，空列表允许匿名访问。通过 `PUT /configs` 即可重载命名监听器。
 
-重载时，同名监听器变更端口会先关闭原监听。新名称尝试绑定后，才会释放已删除名称的端口。强制重载和 `SIGHUP` 在这之后更新默认端口。因此，在同一次重载中改名并复用原端口，或让命名监听器接管原来的默认端口，可能需要再提交一次配置。已建立的 HTTP 隧道可继续使用。
+重载时，同名监听器变更端口会先关闭原监听。新名称尝试绑定后，才会释放已删除名称的端口。强制重载和 `SIGHUP` 在这之后更新默认端口。因此，在同一次重载中改名并复用原端口，或让命名监听器接管原来的默认端口，可能需要再提交一次配置。多个监听器使用同一端口时按配置顺序绑定，只有先占到端口的生效，其余记录错误；mihomo 的处理顺序不固定。已建立的 HTTP 隧道可继续使用。
 
 端口被占用时，其他监听器仍可启动，控制器也可能返回 HTTP 204。请检查日志和实际转发。多端口 HTTP 监听器遇到冲突会停止尝试后续端口，已绑定的端口仍能转发。命名混合监听器的 UDP 绑定失败时，TCP 仍可用。遇到这两种情况，请先删除该监听器并重载，解除冲突后再加回。
 
@@ -324,7 +338,7 @@ tuic-server:
   private-key: ./server.key
 ```
 
-`ss-config` 的用户名部分是加密方式，密码部分是密钥，监听同时提供 TCP 和 UDP。`vmess-config` 的用户名作为入站用户名，密码部分是 UUID，用户的 `alterId` 为 1。URL 的协议名不作区分，主机留空时监听所有地址；以逗号分隔的多个地址须使用同一 IP。`tuic-server` 支持 `token`、`users`、`congestion-controller`、`max-idle-time`（默认 15000 毫秒）、`authentication-timeout`（默认 1000 毫秒）、`alpn`（默认 `h3`）、`max-udp-relay-packet-size`（默认 1500）和 `cwnd`。
+`ss-config` 的用户名部分是加密方式，密码部分是密钥，监听同时提供 TCP 和 UDP。`vmess-config` 的用户名作为入站用户名，密码部分是 UUID，用户的 `alterId` 为 1。URL 的协议名不作区分，主机留空时监听所有地址；以逗号分隔的多个 `IP:端口` 分别监听，各项的 IP 可以不同，例如 `127.0.0.1:8388,[::1]:8389`，`tuic-server.listen` 同理。主机须写成 IP 或 `localhost`（按 `127.0.0.1` 监听），其他主机名会使该入站启动失败。与 mihomo 相同，列表中某个地址监听失败时，该入站视为未启动，控制器回显为空，但已成功监听的前序地址会沿用原设置继续转发，之后的重载和 `PATCH /configs` 都不会关闭它们，直到进程退出；换回这些地址时会因端口被占用而启动失败。`tuic-server` 支持 `token`、`users`、`congestion-controller`、`max-idle-time`（默认 15000 毫秒）、`authentication-timeout`（默认 1000 毫秒）、`alpn`（默认 `h3`）、`max-udp-relay-packet-size`（默认 1500）和 `cwnd`。
 
 三者的入站名称分别是 `DEFAULT-SHADOWSOCKS`、`DEFAULT-VMESS` 和 `DEFAULT-TUIC`，可用于 `IN-NAME` 规则。它们与默认端口一样，普通 `PUT /configs` 不会改动，需要强制重载、`SIGHUP` 或 `PATCH /configs` 才会更新；设置未变化的入站保持运行。`PATCH /configs` 的 `tuic-server` 中未给出的字段沿用上次的值，`enable` 省略时视为 `false`。`GET /configs` 以 mihomo 的格式返回运行中的入站，未运行时 `ss-config` 和 `vmess-config` 为空字符串。URL 或证书无效、端口被占用时，配置检查仍会通过，入站不启动并在日志中报告原因。
 
@@ -365,7 +379,7 @@ iptables:
   dns-redirect: true        # 默认值，需要 dns.listen 为 IP:端口
 ```
 
-规则包括 mangle 表的 `mihomo_prerouting`、`mihomo_output` 和 `mihomo_divert` 链，以及标记 `0x2d0` 对应的路由表 `0x2d0`。本地、保留和私有地址及 `bypass` 中的网段不会被代理。无效网段会被跳过；`ip`/`iptables` 不接受的写法（例如 IPv6 网段）只记录警告。`inbound-interface` 不是 `lo` 时还会开启 `net.ipv4.ip_forward`，并添加 FORWARD 和 MASQUERADE 规则。`dns-redirect` 会把 53 端口的查询重定向到 `dns.listen` 的端口。未设置 `routing-mark` 时，代理自身的出站连接使用标记 `2158`，控制器的 `routing-mark` 也显示该值。
+规则包括 mangle 表的 `oxidepath_prerouting`、`oxidepath_output` 和 `oxidepath_divert` 链，以及标记 `0x2d0` 对应的路由表 `0x2d0`。本地、保留和私有地址及 `bypass` 中的网段不会被代理。无效网段会被跳过；`ip`/`iptables` 不接受的写法（例如 IPv6 网段）只记录警告。`inbound-interface` 不是 `lo` 时还会开启 `net.ipv4.ip_forward`，并添加 FORWARD 和 MASQUERADE 规则。`dns-redirect` 会把 53 端口的查询重定向到 `dns.listen` 的端口。未设置 `routing-mark` 时，代理自身的出站连接使用标记 `2158`，控制器的 `routing-mark` 也显示该值。
 
 每次加载配置都会先删除本进程上次安装的规则，再按新配置重新安装；移除 `iptables` 后规则随即清理，正常退出时同样清理。进程被强制终止后规则会遗留，下次启动不会删除旧规则，而是在原链上追加。启动或重载时遇到以下情况，进程会记录原因并以状态 2 退出：同时启用 TUN、`tproxy-port` 为 0、`dns-redirect` 开启但 DNS 未启用或 `dns.listen` 不是 `IP:端口`、找不到 `iptables` 命令。配置检查 `-t` 不会改动规则。
 
@@ -384,11 +398,15 @@ rules:
   - MATCH,DIRECT
 ```
 
+`dns-mode` 的值无法识别时，`-t` 检查仍会通过。启动 TUN 时会记录警告并忽略该值，命名 TUN 监听器也会继续创建设备。
+
 自动路由默认使用路由表 `2022` 和规则优先级 `9000`，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用空闲编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。
 
 `include-interface` 和 `exclude-interface` 按入站接口筛选自动路由，本机发起的流量对应 `lo`。两项同时配置时采用 `include-interface`。`include-uid`、`exclude-uid` 接受 UID 列表，`include-uid-range`、`exclude-uid-range` 接受形如 `"1000:1999"` 的闭区间。UID 排除先于接口匹配，排除的流量交回系统选路。Linux 需要在代理所在用户命名空间中识别这些 UID。
 
 在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，需要安装 `nft` 并加载 nftables 的 NAT 和连接跟踪支持。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则和 nftables 表。
+
+顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`，`ipv6: false` 时不分配）。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。强制终止进程后可能需要清理遗留的策略规则。
 
@@ -432,7 +450,7 @@ listeners:
     target: example.com:22
 ```
 
-转发不检查局域网来源限制和入站认证，监听地址请按需写成回环地址。UDP 按客户端地址建立会话，回包从监听端口发回，空数据报也会转发。通过 `PUT /configs` 重载时，未变化的转发保持运行，删除或修改的转发关闭监听端口，已建立的 TCP 连接不受影响。某个转发无法监听或目标无效时只记录错误，不影响其他入站。
+转发不检查局域网来源限制和入站认证，监听地址请按需写成回环地址。监听主机留空时监听所有地址，`localhost` 按 `127.0.0.1` 处理，其他主机名会使该转发无法监听。UDP 按客户端地址建立会话，回包从监听端口发回，空数据报也会转发。与 mihomo 相同，会话表在端口转发与 SOCKS5、混合端口的 UDP 之间共用：同一客户端地址先后发往多个入站时，后到的数据报沿用首个会话的出站与连接记录，目标仍按各自的入站确定，回包从最近一次收包的入站按其格式发出。不同客户端地址各自建会话。通过 `PUT /configs` 重载时，未变化的转发保持运行，删除或修改的转发关闭监听端口，已建立的 TCP 连接不受影响。某个转发无法监听或目标无效时只记录错误，不影响其他入站。
 
 ## 配置 VLESS 入站
 
@@ -452,11 +470,13 @@ rules:
   - MATCH,REJECT
 ```
 
-`certificate` 和 `private-key` 支持配置目录内的路径或内联 PEM。需要在回环测试中使用明文 TCP 时，去掉两项证书配置并设置 `allow-insecure: true`。部署时为每个用户配置自己的 UUID。
+`certificate` 和 `private-key` 支持配置目录内的路径或内联 PEM。两项都是文件时，文件更新后，新的证书和私钥能配对加载时用于后续握手；内容无效或二者不匹配时继续使用上一对，所有带证书的命名监听器均如此。与 mihomo 相同，证书和私钥在监听器启动时才读取：文件不存在或内容无法解析时 `-t` 仍通过，但该监听器不启动。HTTP、SOCKS、混合和 VMess 监听器只填其中一项时按明文监听，AnyTLS、Trojan 和 VLESS 监听器则不启动。Hysteria2、TUIC 和 TrustTunnel 监听器必须写出这两个字段；Hysteria2 和 TUIC 两项都留空时使用随机生成的 RSA 自签证书，TrustTunnel 不启动。需要在回环测试中使用明文 TCP 时，去掉两项证书配置并设置 `allow-insecure: true`。部署时为每个用户配置自己的 UUID。
 
 要启用双向 TLS，可设置 `client-auth-type: require-and-verify`，并用 `client-auth-cert` 指定签发客户端证书的 CA。该字段支持配置目录内的路径或内联 PEM。只设置 `client-auth-cert` 时，监听器也会要求并验证客户端证书。`verify-if-given` 允许客户端省略证书，提交证书时会验证信任链。`request` 则请求客户端证书，`require-any` 要求客户端提交证书，这两种模式均跳过信任链校验。VLESS 连接仍使用配置中的 UUID 认证用户。
 
-在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。
+配置证书后，可用 `ech-key` 接受加密 ClientHello（ECH）。该字段填 `oxidepath generate ech-keypair <公开名称>` 输出的 `ECH KEYS` PEM，或配置目录内保存该 PEM 的文件，客户端在 `ech-opts.config` 填对应的配置列表。服务端依次尝试每个密钥解密，成功后按内层 ClientHello 的 SNI 和 ALPN 握手，并在 ServerHello 中确认接受，包括 HelloRetryRequest 之后的第二次握手。解密失败时按外层 ClientHello 继续握手，不下发重试配置，因此客户端会拒绝按公开名称完成的握手。未配置 ECH 的客户端照常连接。Trojan、VLESS、VMess、AnyTLS、TrustTunnel、Hysteria2、TUIC 以及 HTTP、SOCKS 和混合监听器均可配置此字段。与 mihomo 相同，`ech-key` 内容或文件无效时能通过 `-t` 检查，但监听器不会启动；未配置证书时忽略该字段。`ech-key` 为文件时，文件更新后的新密钥用于后续握手，内容无效时保留上一组密钥。
+
+在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。与 mihomo v1.19.35 相同，VLESS、VMess 和 Trojan 监听器对缺少 `Upgrade: websocket` 的请求返回 `400 Bad Request`，`Upgrade` 头不区分大小写；路径不匹配时返回 `404 page not found`。
 
 设置 `grpc-service-name: GunService` 可监听 VLESS gRPC。服务名对应 `/GunService/Tun`，也可填写以 `/` 开头的完整路径。gRPC 和 WebSocket 可共用一个监听端口。监听器配置证书时，gRPC 通过 TLS 协商 HTTP/2。明文测试需设置 `allow-insecure: true`。
 
@@ -469,6 +489,10 @@ VLESS 监听器可配置 `xhttp-config`，用 `mode: stream-one`、`path: /vless
 TCP/TLS 监听器可为用户设置 `flow: xtls-rprx-vision`。该用户也可发起普通 VLESS 请求。Vision 可处理普通 TCP 和内层 TLS，支持内层 TLS 1.3 双向记录直传。Vision 的 UDP 使用 XUDP。
 
 VLESS 监听器可用 `reality-config` 接收 Reality。填入 `private-key`、`short-id` 列表、`server-names` 与 TLS 1.3 覆盖站点的 `dest`（主机和端口），客户端配置对应的公钥和 Short ID。认证通过的连接支持 TCP、Vision、gRPC 与 XHTTP。普通 TLS 和认证失败的连接转发到 `dest`，可用 `proxy` 指定覆盖站点的出站。可用 `max-time-difference` 限制客户端时间差，单位为微秒，默认零表示省略此限制。Reality 与静态 TLS 证书分别配置。
+
+Trojan、VMess、HTTP、SOCKS 和混合监听器也可用同样的 `reality-config`。Trojan 和 VMess 认证通过后支持 TCP 与 gRPC 上的 TCP 和 UDP。HTTP、SOCKS 和混合监听器在 Reality 内层按原协议处理请求。普通 TLS 和认证失败的连接同样转发到 `dest`。Reality 不能与 `certificate`、`client-auth-type`、`client-auth-cert`、ShadowTLS、ResTLS 或 JLS 同时配置。与 mihomo 相同，冲突配置和无效私钥能通过 `-t` 检查，但监听器不会启动。
+
+未配置服务端证书时，Trojan、VMess 和 VLESS 监听器若设置了客户端证书认证，同样能通过 `-t` 但不会启动。HTTP、SOCKS 和混合监听器则忽略这些设置，按明文监听。
 
 ## 配置 Trojan 入站
 
@@ -508,7 +532,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Shadowsocks 命名监听器支持传统 AEAD（`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`）。`udp` 缺省为 `false`，设为 `true` 时在同端口启用原生 Shadowsocks UDP；TCP 连接始终支持 UDP over TCP v1 和 v2。传统 AEAD 和 AEAD-2022 AES-GCM 均可配置 `users` 映射识别用户（传统 AEAD 启用 `users` 时需省略或置空顶层 `password`，AEAD-2022 客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
+Shadowsocks 命名监听器的 `cipher` 与出站相同，包括下文的 AEAD、流加密、`none` 和全部 AEAD-2022 方法。与 mihomo 相同，AEAD 和 `none` 需写准确的小写名称；流加密方法、`dummy`、`AEAD_AES_128_GCM` 之类的别名，以及 AES-GCM、AES-CCM 和 ChaCha 系列 AEAD 的大小写变体也可使用。无法识别的方法、过短的 AEAD-2022 密钥和不支持的多用户组合能通过 `-t`，但监听器不会启动。超长的 AEAD-2022 密钥会改用其 SHA-256 的前缀。`udp` 与 mihomo 一样缺省为 `true`，在同端口启用原生 Shadowsocks UDP，设为 `false` 时只监听 TCP；TCP 连接始终支持 UDP over TCP v1 和 v2。上述 AEAD 方法和 AEAD-2022 的 AES-GCM、AES-CCM 均可配置 `users` 映射识别用户（传统 AEAD 启用 `users` 时需省略或置空顶层 `password`，且须写准确的方法名；AEAD-2022 客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
 ## 使用 Shadowsocks 的 gost-plugin
 
@@ -597,7 +621,7 @@ rules:
 
 `users` 为必填列表，每项包含 `uuid`，`username` 用于 `IN-USER` 和连接元数据。用户按 `username` 区分，同名条目以最后一项为准。非 UUID 字符串按 UUID v5 映射。所有用户都接受 AEAD 认证，请求时间须在服务器时间前后 120 秒内，重放的 AEAD 请求会被拒绝。`alterId` 大于 0 时还接受老式认证，老式请求不做重放检查。
 
-客户端可使用 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none` 和 `zero`，以及 `global-padding` 和 `authenticated-length`。VMess 监听器无需证书即可接受明文连接。证书、客户端证书验证、`ws-path`（WebSocket、HTTP Upgrade 和 early data）及 `grpc-service-name` 的配置与 VLESS 监听器相同。UDP 通过 VMess 连接传输，支持固定目标、packetaddr 和 XUDP，客户端需在节点上启用 `udp: true`。固定目标和 XUDP 会丢弃空数据报。Mux、ShadowTLS、Reality 等入站包装尚未实现。
+客户端可使用 `auto`、`aes-128-gcm`、`chacha20-poly1305`、`aes-128-cfb`、`none` 和 `zero`，以及 `global-padding` 和 `authenticated-length`。VMess 监听器无需证书即可接受明文连接。证书、客户端证书验证、`ws-path`（WebSocket、HTTP Upgrade 和 early data）及 `grpc-service-name` 的配置与 VLESS 监听器相同。UDP 通过 VMess 连接传输，支持固定目标、packetaddr 和 XUDP，客户端需在节点上启用 `udp: true`。固定目标和 XUDP 会丢弃空数据报。ShadowTLS、Reality 等入站包装见各自章节。
 
 ## 配置 SOCKS5 出站
 
@@ -615,9 +639,9 @@ rules:
 
 将 `server` 和 `port` 换成上游代理地址。上游要求认证时，填写 `username` 和 `password`。`udp: true` 为该出站启用 SOCKS5 UDP ASSOCIATE。默认关闭 UDP，UDP 流量会跳过命中该出站的规则并继续匹配。
 
-设置 `tls: true` 后，TCP 转发和 UDP ASSOCIATE 的控制连接使用 TLS。UDP 数据报使用 SOCKS5 封装发送到上游中继。默认使用系统信任库并按 `server` 校验证书。`name-cert-verify` 可指定证书校验名称，`fingerprint` 可固定上游发送的证书的 SHA-256 指纹，支持带冒号和不带冒号的十六进制。`skip-cert-verify: true` 跳过默认的信任链与名称校验，显式配置的名称校验或证书指纹仍然生效。
+设置 `tls: true` 后，TCP 转发和 UDP ASSOCIATE 的控制连接使用 TLS。UDP 数据报使用 SOCKS5 封装发送到上游中继。上游回复的中继地址为 `0.0.0.0` 或 `::` 时改用代理服务器地址，服务器名同时有 IPv4 和 IPv6 地址时取 IPv4；回复域名地址时关联失败并重试。来自任何地址的回包都会被接受；回包的保留字段、分片号或地址类型不合法时，该 UDP 会话结束，下一个数据报重新建立关联。默认使用系统信任库并按 `server` 校验证书。`name-cert-verify` 可指定证书校验名称，`fingerprint` 可固定上游发送的证书的 SHA-256 指纹，支持带冒号和不带冒号的十六进制。`skip-cert-verify: true` 跳过默认的信任链与名称校验，显式配置的名称校验或证书指纹仍然生效。
 
-上游要求双向 TLS 时，同时填写 `certificate` 和 `private-key`。可以使用 PEM 文本或配置目录内的文件。证书更新可通过重载配置应用到后续连接。
+上游要求双向 TLS 时，同时填写 `certificate` 和 `private-key`。可以使用 PEM 文本或配置目录内的文件。两项都是文件时，与 mihomo 一样在文件更新后用新的证书对完成后续握手；内容无效或证书与私钥不匹配时继续使用上一对。Trojan、VLESS、VMess、TrustTunnel、GOST Relay 和 Shadowsocks 的 v2ray-plugin 与 mihomo 一样在每次连接时重新读取文件，读取失败时该次拨号在 TCP 连通后、TLS 握手前失败，文件恢复后自动可用。
 
 ## 配置 HTTP CONNECT 出站
 
@@ -684,11 +708,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-传统 AEAD 的 `cipher` 可选 `aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` 或 `chacha20-ietf-poly1305`。AEAD-2022 支持 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` 和 `2022-blake3-chacha8-poly1305`。
+`cipher` 支持以下 AEAD：`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`xchacha20-ietf-poly1305`、`chacha8-ietf-poly1305`、`xchacha8-ietf-poly1305`、`rabbit128-poly1305`、`aes-128-ccm`、`aes-192-ccm`、`aes-256-ccm`、`aes-128-gcm-siv`、`aes-256-gcm-siv`、`aegis-128l`、`aegis-256`、`aez-384`、`deoxys-ii-256-128`、`lea-128-gcm`、`lea-192-gcm`、`lea-256-gcm`、`ascon128`、`ascon128a`。流加密支持 `aes-128-ctr`、`aes-192-ctr`、`aes-256-ctr`、`aes-128-cfb`、`aes-192-cfb`、`aes-256-cfb`、`rc4-md5`、`chacha20-ietf`、`xchacha20`、`chacha20`，`none` 表示不加密。AEAD-2022 支持 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`、`2022-blake3-chacha8-poly1305`、`2022-blake3-aes-128-ccm`、`2022-blake3-aes-256-ccm`。出站只接受这些准确名称。
 
-AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 的原始密钥为 16 字节，其余三种为 32 字节。连接启用了多用户身份头的 AES-GCM 上游时，按 `身份密钥:用户密钥` 填写，两段分别编码。
+AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 和 AES-128-CCM 的原始密钥为 16 字节，其余为 32 字节，出站要求长度完全一致。连接启用了多用户身份头的 AES-GCM 或 AES-CCM 上游时，按 `身份密钥:用户密钥` 填写，两段分别编码。
 
-`udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）、`plugin: v2ray-plugin`（`plugin-opts.mode: websocket`，默认 `host: bing.com` 和 `mux: true`，支持 `path`、`headers`、`tls`、`ech-opts`、`skip-cert-verify`、`name-cert-verify`、`fingerprint`、`certificate`/`private-key`、`v2ray-http-upgrade`、`v2ray-http-upgrade-fast-open`，同样适用于 `ss://` 链接中的 `v2ray-plugin` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。AEAD-2022 的 AES-CCM 及其他插件待实现。
+`udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）、`plugin: v2ray-plugin`（`plugin-opts.mode: websocket`，默认 `host: bing.com` 和 `mux: true`，支持 `path`、`headers`、`tls`、`ech-opts`、`skip-cert-verify`、`name-cert-verify`、`fingerprint`、`certificate`/`private-key`、`v2ray-http-upgrade`、`v2ray-http-upgrade-fast-open`，同样适用于 `ss://` 链接中的 `v2ray-plugin` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。`gost-plugin`、`kcptun`、`restls` 和 `jls` 见各自章节。
 
 ## 配置 ShadowsocksR 出站
 
@@ -734,11 +758,13 @@ rules:
 
 GOST Relay 在 TCP 连接上发起中继请求。设置 `udp: true` 后，UDP 关联也使用 TCP 连接，每条关联绑定首个目标地址和端口。用同一来源端口向其他地址或端口发送的数据报会被丢弃，原目标仍可收发。需要同时访问多个目标时，为各个目标使用不同的本地 UDP 套接字。上游配置了固定转发目标时，设置 `forward: true` 省略请求中的目标地址。用户名和密码按上游要求填写，任一字段非空时发送认证信息。
 
-可用 `dialer-proxy` 指定 HTTP CONNECT 或 SOCKS5 前置代理。两种前置代理都只需支持 TCP。在 5 秒的重试期限内，UDP 关联握手被拒绝或上游提前断开时，客户端会重新连接前置代理并再次请求关联，含首次拨号最多尝试 10 次。首个数据报会等到关联建立后再发送。
+可用 `dialer-proxy` 指定 HTTP CONNECT 或 SOCKS5 前置代理。两种前置代理都只需支持 TCP，连接前置代理失败时按其自身规则重试。UDP 关联在写完请求后立即发送数据报，中继拒绝或提前断开时该关联结束，同一来源的下一个数据报会重新建立关联。
 
 通过 `select` 组切换 GOST Relay 节点或前置代理时，已建立的 UDP 关联仍沿原路径转发，新关联使用当前选择。若要让现有来源立即改走新路径，可用控制器的 `DELETE /connections/{id}` 关闭该关联。下一份数据报会重新建立关联。
 
-上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1。TLS 与 smux 可组合使用。
+上游启用了 TLS 时设置 `tls: true`，可用 `sni` 指定服务器名称。`mux: true` 在与服务端的连接上使用 smux v1，与 GOST 默认值相同，每 10 秒发送一次保活帧。TLS 与 smux 可组合使用。
+
+上游使用 GOST 的 `ws`、`wss`、`mws` 或 `mwss` 监听器时设置 `ws: true`。`ws-opts.path` 默认 `/ws`，`ws-opts.headers` 可添加请求头，其中 `Host` 也作为未设置 `sni` 时的 TLS 服务器名称。启用 WebSocket 后 TLS 只协商 `http/1.1`，`mux: true` 在 WebSocket 内使用 smux。
 
 ## 配置 OpenVPN 出站
 
@@ -817,6 +843,8 @@ rules:
 
 命名监听器缺省使用 v4。v1 至 v5 可通过 `obfs-opts.mode` 选择 `http` 或 `tls`。v6 需要至少 12 字节且最多 255 字节的 PSK，支持 `default`、`unshaped` 和 `unsafe-raw`。其中 `unsafe-raw` 会发送明文，且不校验 PSK，适用于独立的测试环境。
 
+与 mihomo 相同，`-t` 只检查 `version` 是否在 1 至 6 之间。PSK 为空、v1 至 v5 设置了 `mode`、混淆方式无效，或 v6 的 PSK 不合规、同时设置了混淆时，配置检查仍会通过，但该监听器不会启动，原因写在日志中。
+
 `udp` 默认为 `false`，设为 `true` 时在 Snell TCP 会话中转发 UDP。客户端发送的标识会作为 `IN-USER` 和连接元数据中的入站用户名。
 
 ## 配置 Snell 出站
@@ -834,7 +862,7 @@ rules:
   - MATCH,snell-relay
 ```
 
-`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。复用时，客户端关闭写端后仍可接收回复。未复用时，上传结束会关闭整个连接。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。
+`version` 默认取 `1`，v3 起可用 `udp: true` 转发 UDP。v5 服务端使用 v4 客户端协议。v2 默认复用连接，v4、v5 和 v6 可设置 `reuse: true`。复用时，客户端关闭写端后仍可接收回复。未复用时，上传结束会关闭整个连接。v6 的 PSK 长度为 12 至 255 字节，`mode` 可设为 `default`、`unshaped` 或不提供加密及认证的 `unsafe-raw`。按服务端配置选择模式。服务端按用户区分时，v6 可用 `userkey` 在请求头的客户端 ID 中发送用户标识，最长 255 字节。其他版本设置 `userkey` 时配置检查失败。
 
 v1–v5 可将 `obfs-opts.mode` 设为 `http` 或 `tls`。省略 `obfs-opts.host` 时使用 `bing.com`。HTTP 模式用 `Host` 请求头，TLS 模式用模拟 ClientHello 中的 SNI。各版本（含 v6）均可将 `obfs-opts.mode` 设为 `shadow-tls`，通过 `obfs-opts.version`（1–3，默认 2）、`obfs-opts.host`、`obfs-opts.password` 以及节点级 `client-fingerprint` 配置 ShadowTLS。
 
@@ -1151,7 +1179,7 @@ rules:
   - MATCH,REJECT
 ```
 
-监听器在 TLS 上接受 HTTP/2 和 HTTP/1.1 的 `CONNECT`，不协商 ALPN，按客户端是否发送 HTTP/2 前言区分协议。`network` 默认只含 `tcp`；加入 `udp` 后同一端口还提供 HTTP/3，只写 `udp` 时不监听 TCP。认证使用 `Proxy-Authorization: Basic`，`users` 为空时拒绝所有请求。认证失败返回 407，认证通过但方法不是 `CONNECT` 返回 405。`_udp2` 承载 UDP，`_check` 返回 200，`_icmp` 返回 501。HTTP/1.1 的 `CONNECT` 与 mihomo 一样立即结束客户端方向，只适合连通性检查。缺少证书时配置检查仍通过，监听器启动失败并输出错误。`ech-key` 暂不支持。
+监听器在 TLS 上接受 HTTP/2 和 HTTP/1.1 的 `CONNECT`，不协商 ALPN，按客户端是否发送 HTTP/2 前言区分协议。`network` 默认只含 `tcp`；加入 `udp` 后同一端口还提供 HTTP/3，只写 `udp` 时不监听 TCP。认证使用 `Proxy-Authorization: Basic`，`users` 为空时拒绝所有请求。认证失败返回 407，认证通过但方法不是 `CONNECT` 返回 405。`_udp2` 承载 UDP，`_check` 返回 200，`_icmp` 返回 501。HTTP/1.1 的 `CONNECT` 与 mihomo 一样立即结束客户端方向，只适合连通性检查。缺少证书时配置检查仍通过，监听器启动失败并输出错误。`ech-key` 的用法见上文的命名监听器 ECH 说明。
 
 ## 配置 TrustTunnel 出站
 
@@ -1173,11 +1201,11 @@ rules:
 
 TrustTunnel 通过 TLS 上的 HTTP/2 发送 `CONNECT`，用 `Proxy-Authorization: Basic` 携带 `username` 和 `password`。`quic: true` 改用 HTTP/3。`alpn` 默认是 `h2`，启用 QUIC 时为 `h3`，自定义列表必须包含对应协议。`udp: true` 时，全部 UDP 数据报共用一条 `_udp2` 流。连接池默认最多 8 条连接，最空闲的连接已有 5 条流时才新建，可用 `max-connections`、`min-streams` 和 `max-streams` 调整。与 mihomo 一致，客户端半关闭 TCP 时会关闭整条隧道。`health-check: true` 时，连接空闲 7 秒会发送一次 `_check`，失败的连接会被丢弃。支持节点级拨号选项和 `dialer-proxy`；HTTP/3 需经支持 UDP 的代理串联。
 
-普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时从 Chrome、Safari、iOS 和 Firefox 中按权重选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
+普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
 
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3，可配合 `chrome`、`chrome120`、`firefox` 和 `firefox120` 指纹使用。Safari、iOS、Edge 和 QQ 指纹与 ECH 同时启用时连接会失败。`random` 能否连接取决于进程选中的指纹。
 
-使用 ShadowTLS 服务端时，在 AnyTLS、Trojan、VMess 或 VLESS 出站节点设置 `shadow-tls-opts`（VMess 和 VLESS 需同时启用 `tls: true`，与 `reality-opts` 互斥）。v1 使用 TLS 1.2 握手并忽略 `client-fingerprint`。v2 和 v3 支持 TLS 1.2 和 1.3，也可配合浏览器指纹使用。v2 的差分覆盖 `chrome` 和 `firefox`，其握手会省略 `X25519MLKEM768`。v3 的差分覆盖 `chrome`、`chrome120`、`firefox` 和 `firefox120`。v2 和 v3 的外层密码设置在 `shadow-tls-opts.password`，节点自带认证字段用于内层协议认证。填写外层密码并省略 `shadow-tls-opts.version` 时，默认使用 v2。`sni`（VMess/VLESS 为 `servername`）填握手源的证书名称。
+使用 ShadowTLS 服务端时，在 AnyTLS、Trojan、VMess 或 VLESS 出站节点设置 `shadow-tls-opts`（VMess 和 VLESS 需同时启用 `tls: true`，与 `reality-opts` 互斥）。v1 使用 TLS 1.2 握手并忽略 `client-fingerprint`。v2 和 v3 支持 TLS 1.2 和 1.3，也可配合浏览器指纹使用。v2 的差分覆盖 `chrome` 和 `firefox`，其握手保留 `X25519MLKEM768`。v3 的差分覆盖 `chrome`、`chrome120`、`firefox` 和 `firefox120`。v2 和 v3 的外层密码设置在 `shadow-tls-opts.password`，节点自带认证字段用于内层协议认证。填写外层密码并省略 `shadow-tls-opts.version` 时，默认使用 v2。`sni`（VMess/VLESS 为 `servername`）填握手源的证书名称。
 
 ShadowTLS v3 搭配浏览器指纹时，如果握手源要求客户端重试 TLS 密钥交换，连接可能失败；这一行为与固定版一致。
 
@@ -1610,7 +1638,7 @@ TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` �
 
 `recv-window-conn` 设置每条 QUIC 流的接收窗口，`recv-window` 设置整个连接的接收窗口，单位均为字节。省略或设为 `0` 时，相应窗口从默认上限的十分之一开始并自动增长，流上限为 15 MiB，连接上限为 64 MiB。指定正值时，初始窗口和上限均使用该值。配置校验会拒绝负数与超出 QUIC 范围的整数。
 
-设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。客户端按 TCP 和 UDP 分别维护 QUIC 连接池，用 `max-open-streams` 控制单条连接的并发流上限（默认 `100`），流关闭后与 mihomo 一致延迟 5 秒归还计数，空闲超过 30 分钟的多余连接自动回收。设置 `reduce-rtt: true` 启用 0-RTT 握手，服务端拒绝 0-RTT 时自动回退 1-RTT 重发认证。另支持 `cwnd`、`bbr-profile` 和 `max-datagram-frame-size`。与 mihomo `v1.19.34` 一致，TUIC 解析 `ech-opts` 后仍使用普通 TLS 建立 QUIC 连接。
+设置 `token` 时启用 TUIC v4（使用 BLAKE3 认证并读取连接响应，`request-timeout` 默认 `8000` 毫秒），否则使用 TUIC v5。客户端按 TCP 和 UDP 分别维护 QUIC 连接池，用 `max-open-streams` 控制单条连接的并发流上限（默认 `100`），流关闭后与 mihomo 一致延迟 5 秒归还计数，空闲超过 30 分钟的多余连接自动回收。设置 `reduce-rtt: true` 启用 0-RTT 握手，服务端拒绝 0-RTT 时自动回退 1-RTT 重发认证。另支持 `cwnd`、`bbr-profile` 和 `max-datagram-frame-size`。设置 `ech-opts.enable: true` 后，QUIC 握手使用 ECH，配置来源与其他 TLS 出站相同。未设置 `alpn` 时发送 `h3`。
 
 ## 配置 ShadowQUIC 出入站
 
@@ -1717,7 +1745,7 @@ VLESS 加密支持 `mlkem768x25519plus` 套件，可用 `oxidepath generate vles
 
 WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.headers` 中填写服务端要求的路径及请求头。WSS 使用 HTTP/1.1 升级，SNI 默认取 `ws-opts.headers.Host`，未设置该头时用 `server`。HTTP Upgrade 节点设置 `ws-opts.v2ray-http-upgrade: true`，并可通过 `ws-opts.v2ray-http-upgrade-fast-open: true` 提前发送 VLESS 请求头。
 
-`ws-opts.max-early-data` 设置可随握手发送的字节数。默认将编码后的数据追加到路径，也可通过 `ws-opts.early-data-header-name` 指定请求头。路径中的 `?ed=2048` 会覆盖这两项，使用 `Sec-WebSocket-Protocol` 请求头发送最多 2048 字节。
+`ws-opts.max-early-data` 设置可随握手发送的字节数。默认将编码后的数据追加到路径，也可通过 `ws-opts.early-data-header-name` 指定请求头。路径中的 `?ed=2048` 会覆盖这两项，使用 `Sec-WebSocket-Protocol` 请求头发送最多 2048 字节。`ed` 从路径中删除后，其余查询参数按键名排序重新编码。路径按 URL 解析，相对路径会补上前导 `/`，`#` 之后的片段不会发送；路径含无效的百分号转义时连接失败。
 
 HTTP 节点使用 `network: http`。`http-opts.method` 默认是 `GET`，`http-opts.path` 默认是 `/`。可提供路径列表，并在 `http-opts.headers` 中为每个请求头提供值列表。每次连接从各列表中随机选一项。
 
@@ -1735,7 +1763,7 @@ VLESS Reality 节点设置 `tls: true`、服务端要求的 `servername` 和 `cl
 
 XHTTP 节点使用 `network: xhttp`，在 `xhttp-opts.path` 和 `xhttp-opts.host` 中填写服务端要求的路径和 Host。默认使用 HTTP/2，设置 `alpn: [http/1.1]` 切换到 HTTP/1.1。可使用明文、TLS 或 Reality。`xhttp-opts.mode` 可选 `stream-one`、`stream-up`、`packet-up`。默认 `auto` 在 Reality 下选择 `stream-one`，其余情况选择 `packet-up`。
 
-`xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。可启用 `x-padding-obfs-mode`，用 `x-padding-placement` 将填充放在 `header`、`queryInHeader`、`query` 或 `cookie`，并设置对应的 `x-padding-key`、`x-padding-header` 和 `x-padding-method`。会话 ID 和上行序号可通过 `session-placement`、`seq-placement` 设置在路径、请求头、查询参数或 Cookie；分包上行数据可使用 `uplink-data-placement` 放在请求体、请求头或 Cookie。`session-table` 和 `session-length` 控制会话 ID 字符表和长度。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。
+`xhttp-opts.x-padding-bytes`、`sc-max-each-post-bytes`、`sc-min-posts-interval-ms` 接受整数或范围字符串。默认填充位于 `Referer` 的 `x_padding` 参数。可启用 `x-padding-obfs-mode`，用 `x-padding-placement` 将填充放在 `header`、`queryInHeader`、`query` 或 `cookie`，并设置对应的 `x-padding-key`、`x-padding-header` 和 `x-padding-method`。会话 ID 和上行序号可通过 `session-placement`、`seq-placement` 设置在路径、请求头、查询参数或 Cookie；分包上行数据可使用 `uplink-data-placement` 放在请求体、请求头或 Cookie。`session-table` 和 `session-length` 控制会话 ID 字符表和长度。设置 `no-grpc-header: true` 可省略流式上传默认的 `Content-Type: application/grpc`。与 mihomo 相同，未在 `xhttp-opts.headers` 设置 `User-Agent` 时，请求带上 Chrome `fetch()` 的 `User-Agent`、`Sec-CH-UA`、`Sec-Fetch-*`、`Priority`、`Cache-Control`、`Pragma` 和 `Accept` 等请求头，版本号按当前日期推算并在进程内固定。`User-Agent` 填 `chrome`、`edge`、`firefox` 或 `safari` 时改用对应浏览器的请求头，填 `curl` 只发送 curl 的 `User-Agent`，填 `golang` 使用 Go 客户端的默认值，填其他值时原样发送且不添加其他请求头，填空字符串时省略该请求头。`headers` 中已设置的 `Accept`、`Cache-Control`、`Pragma` 和 `Priority` 保持不变。`max-receive-buffer-per-stream` 设置 HTTP/2 每个流的接收窗口，单位为字节，默认 4 MiB，取值范围 0 至 2147483647，填 `0` 使用默认值。`download-settings` 中的同名字段设置独立下载端点的取值，省略时沿用主配置。
 
 当上行和下行通过不同端点时，可在 `xhttp-opts.download-settings` 覆盖 `server`、`port`、`tls`、`alpn`、`servername`、`host`、`path`、`headers` 及证书和握手选项。缺省值继承上行配置。显式 `stream-one` 不能配置独立下载端点。节点在 Reality 下使用 `auto` 时，设置独立下载端点会选择 `stream-up`。
 
@@ -1753,7 +1781,7 @@ xhttp-opts:
     h-keep-alive-period: 15
 ```
 
-`max-concurrency` 限制每个池条目同时承载的会话数，`max-connections` 控制池条目数。现有条目均达到并发上限时，会新建条目。`c-max-reuse-times` 和 `h-max-request-times` 分别控制条目的复用和使用次数，`h-max-reusable-secs` 控制空闲条目的复用时限。这些字段接受整数或范围字符串。HTTP/1.1 的池条目可包含多条物理连接。HTTP/2 和 HTTP/3 的 `h-keep-alive-period` 以秒计，`0` 使用协议默认间隔，负数关闭保活。
+`max-concurrency` 限制每个池条目同时承载的会话数，`max-connections` 控制池条目数。现有条目均达到并发上限时，会新建条目。`c-max-reuse-times` 和 `h-max-request-times` 分别控制条目的复用和使用次数，`h-max-reusable-secs` 控制条目的复用时限。到期时已有会话可继续传输，新会话不再复用该条目。这些字段接受整数或范围字符串。HTTP/1.1 的池条目可包含多条物理连接。HTTP/2 和 HTTP/3 的 `h-keep-alive-period` 以秒计，`0` 使用协议默认间隔，负数关闭保活。
 
 ## 选择出站代理
 
@@ -1772,6 +1800,8 @@ rules:
 通过 `GET /group` 或 `GET /proxies/Egress` 查看可选成员 `all` 和当前成员 `now`。向 `PUT /proxies/Egress` 发送 `{"name":"socks-relay"}` 切换后续连接的出站。已建立的 TCP 流和 UDP 会话继续使用各自的原出站。规则模式遇到 `disable-udp: true` 的组或不支持 UDP 的选中出站时，继续匹配下一条规则。
 
 默认将选择保存到配置目录的 `oxidepath-selected.json`，热重载及重启时恢复。已保存的成员从组内移除时，选择组的第一个可用成员。设置 `profile: {store-selected: false}` 会在重载和重启后回到配置指定的默认选择。使用 `mode: global` 时，流量交给 `GLOBAL` 组。未显式定义 `GLOBAL` 时，内核按配置顺序创建该组，默认选择 `DIRECT`。`fallback`、`url-test` 和 `load-balance` 在拨号遇到 `connection refused` 时会立即异步触发组健康检查（受 1 秒冷却节流），其他错误在 `timeout`（默认 5 秒）窗口内累计达到 `max-failed-times`（默认 5）次后触发检查并在单次拨号重试周期内切换节点。`fallback` 通过 `PUT /proxies/{组名}` 固定不存活成员时会同步探测，固定成员失效后自动清空固定状态；`url-test` 失效时保留固定记录直至 `DELETE /proxies/{组名}`。
+
+从 mihomo 迁移时，可沿用原配置目录。启动时若目录中有 mihomo 的 `cache.db`，程序会只读打开，导入代理组选择、`/storage` 内容、IPv4 和 IPv6 fake-IP 映射及代理订阅的流量信息，分别写入 `oxidepath-selected.json`、`oxidepath-storage.json`、`oxidepath-fakeip.json`、`oxidepath-fakeip6.json` 和 `oxidepath-subscriptions/`。已存在的同名文件不会被覆盖，因此导入只在首次启动时生效。mihomo 被强制结束时未保存 fake-IP 分配位置，此时与 mihomo 一样从头分配并丢弃旧映射。`cache.db` 损坏时忽略。订阅的 ETag 不导入，首次刷新会完整下载一次。`-t` 检查配置时不导入。
 
 ## 加载代理订阅
 
@@ -1792,7 +1822,9 @@ rules:
 
 文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。`mierus://` 链接按成对的 `port` 与 `protocol` 查询参数展开为多个节点（支持端口范围），默认名称按 `#片段`、`profile`、服务器地址的优先级拼成 `<基名>:<端口>/<协议>`，支持 `multiplexing`、`handshake-mode` 与 `traffic-pattern`。其他协议仍可使用 YAML 配置已支持的出站。
 
-Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址和域名可使用逗号分隔的端口列表或端口范围。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
+链接按 Go `net/url` 的规则解析，解析失败的行被跳过。`ss://` 链接的用户信息建议使用无填充的 URL 安全 Base64（SIP002）。与固定版相同，长度不是 4 的倍数且含 `+` 或 `/` 的无填充标准 Base64 会截掉密码末尾的字节，带填充且含 `-` 或 `_` 的编码也会截断密码，节点因此无法连接或整份订阅加载失败。
+
+Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址、域名和带方括号的 IPv6 地址都可使用逗号分隔的端口列表或端口范围。认证信息按 URL 转义解码，例如 `%40` 表示 `@`。转义无效的链接会被跳过。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 
 VLESS 链接支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP、HTTP/2 和 XHTTP 的传输选项。`type=tcp&headerType=http` 使用 HTTP 传输，`type=http` 使用 HTTP/2。WebSocket 的 `ed` 和 `eh` 配置早期数据，HTTP Upgrade 的 `ed` 启用 Fast Open。XHTTP 的 `extra` JSON 可配置请求布局、连接复用和独立下载端点。
 
@@ -1813,11 +1845,15 @@ TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询
           target: '东区 ${1}'
 ```
 
+`pattern` 与 `filter`、`exclude-filter` 一样按 .NET 风格正则匹配，区分大小写，可用 `(?i)` 等内联选项、后行断言、命名组和平衡组。`target` 中的 `$1`、`${1}`、`${名称}` 引用分组，`$&` 为整段匹配，`` $` `` 与 `$'` 为匹配前后的文本，`$+` 为最后一个分组，`$_` 为原名，`$$` 为字面 `$`；引用不存在的分组时原样保留，例如 `$n` 不加花括号不会引用命名组。分组编号超出范围时配置检查失败。
+
 订阅按原名筛选和去重，再覆写字段、顺序应用改名规则、加前后缀，最后按顺序执行 `override-expr` 表达式列表。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`、Hysteria2 的 `up` 和 `down`，以及拨号选项 `tfo`、`mptcp`、`interface-name`、`routing-mark` 和 `ip-version`。`override-expr` 支持 yq 风格的赋值（`=`、`|=`、`+=`、`-=`、`*=`）、删除（`del(...)`）、条件路径（`(select(...) | .field) = ...`）、管道、字符串插值、常用集合与正则函数及顶层过滤；表达式语法错误在配置检查阶段报错，文件或远程订阅刷新时运行期报错则保留已加载节点。
+
+`override-expr` 中 `test` 与 `sub` 的正则和 GeoSite 的正则域名使用 Go 标准库的 RE2 语法，与 `DOMAIN-REGEX` 不同：`\d`、`\w`、`\s` 和 `\b` 只匹配 ASCII，不支持环视、反向引用和原子组，重复次数最多 1000。`sub` 的替换串中 `$name` 取尽可能长的字母、数字和下划线序列，因此 `$1x` 引用名为 `1x` 的组，需要时写成 `${1}x`；`$$` 表示字面 `$`。
 
 HTTP(S) 订阅可通过 `Subscription-Userinfo` 响应头上报流量和到期时间。控制器在 `GET /providers/proxies` 和 `GET /providers/proxies/{name}` 的 `subscriptionInfo` 中显示 `Upload`、`Download`、`Total` 和 `Expire`。用量按订阅名称保存，离线重启时可随已缓存的节点恢复。
 
-顶层 `global-ua` 设置 HTTP(S) 代理订阅和规则集下载的默认 `User-Agent`，省略时使用 `clash.meta/v1.19.34`，设为空字符串时省略请求头。单个订阅或规则集的 `header.User-Agent` 优先，重载后新请求使用更新后的配置。
+顶层 `global-ua` 设置 HTTP(S) 代理订阅和规则集下载的默认 `User-Agent`，省略时使用 `clash.meta/v1.19.35`，设为空字符串时省略请求头。单个订阅或规则集的 `header.User-Agent` 优先，重载后新请求使用更新后的配置。
 
 订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
 
@@ -1843,7 +1879,7 @@ rules:
   - MATCH,Egress
 ```
 
-健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
+健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变；当前节点是组内第一个成员时，与 mihomo 一样不适用容差，出现更快的节点即切换。选择结果缓存 10 秒，`GET /group/{name}/delay` 会清空缓存和固定选择。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
 将组类型改为 `load-balance` 后，可用 `strategy: round-robin` 在健康成员之间轮询。默认策略 `consistent-hashing` 按可注册域名或目标 IP 分配。`sticky-sessions` 将客户端源 IP 与目标一起用于分配，缓存绑定最多保留十分钟。两种哈希策略都可设置 `hash-key: in-user`，使具有相同入站认证用户名的连接在访问不同目标时共用节点。未认证的连接沿用所选策略的默认键。
 
@@ -1871,7 +1907,23 @@ oxidepath convert-ruleset domain text domains.txt domains.mrs
 oxidepath convert-ruleset domain mrs domains.mrs domains.txt
 ```
 
-远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。下载失败后与 mihomo 一样提前重试：间隔从 `min(10 秒, interval)` 起每次翻倍，不超过 `interval`，成功后恢复；启动时没有缓存而首次下载失败，或缓存早于一个间隔，会立即再下载一次。代理订阅使用相同的计时。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+
+本地缓存早于 `interval` 时，启动后立即连续下载两次，与 mihomo 的强制刷新和随后到期的首个定时器一致。
+
+`file` 和 `http` 规则集可用 `path-in-bundle` 指定规则包内的路径。规则包是配置目录中名为 `BundleMRS.7z` 的 7z 归档，文件名不区分大小写。本地缓存缺失或无法解析时，先从规则包读取并按规则集的 `format` 解析，成功后写入 `path`，更新时间取包内条目的修改时间；规则包缺失、损坏、没有该路径或内容无效时，`http` 规则集回退到远程下载。包内路径用 `/` 分隔，不能以 `/` 开头或包含 `.`、`..` 元素。支持 LZMA、LZMA2、BCJ、Delta、Deflate、BZip2、PPMd、Zstandard、Brotli、LZ4 及 Copy 编码，不支持 BCJ2 和加密归档。
+
+```yaml
+rule-providers:
+  cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://example.com/cn.mrs
+    path: ./rules/cn.mrs
+    path-in-bundle: geosite/cn.mrs
+    interval: 86400
+```
 
 本地文件与 HTTP 缓存的 `path`（包括 `rule-providers`、`proxy-providers` 与 `external-ui`）默认限制在 `-d` 指定的配置目录内，拒绝绝对外部路径或 `..` 越界。可通过环境变量 `SAFE_PATHS` 以平台路径分隔符（Linux 为 `:`）指定额外的允许目录白名单，或设置 `SKIP_SAFE_PATH_CHECK=true` 关闭路径限制。
 
@@ -1890,7 +1942,7 @@ rules:
 
 `GEOIP` 匹配目标 IP，`SRC-GEOIP` 匹配来源 IP。两者也可写入 `classical` 规则集。`GEOIP` 可用 `no-resolve` 跳过规则匹配触发的域名解析，或用 `src` 改查来源 IP。`LAN` 匹配私有、未指定、回环、组播和链路本地地址，可直接使用。
 
-GeoIP 默认从配置目录读取 `geoip.metadb`，也识别 `Country.mmdb` 和 `geoip.db`。设置 `geodata-mode: true` 后读取 `GeoIP.dat`，此时 `!CN` 等取反条件可匹配不属于对应分组的地址。数据库缺失时按当前模式下载对应文件。
+GeoIP 默认从配置目录读取 `geoip.metadb`，也识别 `Country.mmdb` 和 `geoip.db`。设置 `geodata-mode: true` 后读取 `GeoIP.dat`，此时 `!CN` 等取反条件可匹配不属于对应分组的地址。数据库缺失时按当前模式下载对应文件。命令行 `-m` 让未写 `geodata-mode` 的配置也使用 `.dat` 模式，重载时沿用上一份配置的取值；配置显式写 `geodata-mode: false` 时以配置为准。
 
 `IP-ASN` 和 `SRC-IP-ASN` 分别匹配目标与来源 IP 的自治系统编号，编号写纯数字，例如 `IP-ASN,64513,DIRECT`。它们也支持 `classical` 规则集、`src` 和 `no-resolve`。数据来自配置目录下的 `ASN.mmdb`，支持 GeoLite2-ASN、DBIP ASN 兼容库和 ipinfo ASN 库。
 
@@ -1935,6 +1987,10 @@ sub-rules:
 
 `PASS` 继续外层规则匹配。`SUB-RULE` 调用的子表命中 `PASS-RULE` 时，在当前子表继续匹配。顶层规则或监听器用 `rule` 直接选中的表命中 `PASS-RULE` 时，结束转发。`select` 组按当前选中的最终策略执行这些行为。
 
+`DOMAIN-REGEX` 按 .NET 风格正则匹配，默认忽略大小写。匹配前域名已转成小写，`(?-i)` 只改变正则的匹配方式。例如，`CS.test` 能命中 `^(?-i)cs\.test$`，无法命中 `^(?-i)CS\.test$`。
+
+`\d`、`\w` 和 `\b` 按 Unicode 判断，支持变长后行断言、原子组、`(?<名称>…)` 与 `(?'名称'…)` 命名组、平衡组、条件分组、`[a-z-[aeiou]]` 字符类减法、`\p{Greek}` 等脚本名和 `(?i)`、`(?n)`、`(?x)` 等内联选项。占有量词 `a++`、Python 风格的 `(?P<名称>…)`、`\K` 和 `\p{IsGreekandCoptic}` 等区块名会使配置检查失败；`[[:alpha:]]` 不是 POSIX 字符类，`x{,2}` 按字面匹配。
+
 ## 按进程和用户选路
 
 在 Linux 上，可按发起连接的本机进程或用户选择出站，适用于 HTTP、SOCKS 和 mixed 等入站收到的本机连接：
@@ -1949,7 +2005,7 @@ rules:
   - MATCH,DIRECT
 ```
 
-`PROCESS-NAME` 匹配可执行文件名，`PROCESS-PATH` 匹配完整路径，两者都不区分大小写。加上 `-WILDCARD` 后缀时可用 `*` 和 `?` 通配，加上 `-REGEX` 后缀时按不区分大小写的正则匹配。`UID` 接受单个用户 ID、`起-止` 范围，以及用 `/` 分隔的多个值，UID 为 0 的进程不会命中。这些条件也可用于逻辑规则和 `classical` 规则集。
+`PROCESS-NAME` 匹配可执行文件名，`PROCESS-PATH` 匹配完整路径，两者都不区分大小写。加上 `-WILDCARD` 后缀时可用 `*` 和 `?` 通配，加上 `-REGEX` 后缀时按不区分大小写的正则匹配，语法与 `DOMAIN-REGEX` 相同。`UID` 接受单个用户 ID、`起-止` 范围，以及用 `/` 分隔的多个值，UID 为 0 的进程不会命中。这些条件也可用于逻辑规则和 `classical` 规则集。
 
 `find-process-mode` 默认为 `strict`，规则模式下匹配到进程或 UID 条件时才查找进程。设为 `always` 时每个连接都查找，包括直连和全局模式，便于在控制器的连接列表中查看进程。设为 `off` 时不查找，进程条件按空名称匹配。查找结果显示在连接元数据的 `process`、`processPath` 和 `uid` 中。指定了 `proxy` 的监听器或端口转发不经过规则，也不查找进程。控制器可通过 `GET /configs` 查看当前模式，通过 `PATCH /configs` 修改模式；修改对新连接生效。
 
@@ -1971,7 +2027,7 @@ Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `S
 
 `dns.listen` 接受 IP 地址或 `localhost`。例如，`127.0.0.1:1053` 和 `localhost:1053` 监听 IPv4 回环，`:1053`、`0.0.0.0:1053` 和 `[::]:1053` 在支持 IPv6 的 Linux 上监听 IPv4 与 IPv6。端口填 `0` 时关闭 DNS 监听。TCP 和 UDP 分别绑定，单一传输的绑定失败时另一种仍可响应。重载使用新的监听地址时会重新绑定。
 
-在 `dns` 中启用规则模式后，`fake-ip-filter` 按顺序执行，首条命中的 `real-ip` 查询上游，`fake-ip` 分配虚假地址。没有命中时默认分配虚假地址。
+在 `dns` 中启用规则模式后，`fake-ip-filter` 按顺序执行，匹配域名规则前会将查询名转为小写，首条命中的 `real-ip` 查询上游，`fake-ip` 分配虚假地址。没有命中时默认分配虚假地址。
 
 ```yaml
   enhanced-mode: fake-ip
@@ -1982,7 +2038,11 @@ Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `S
     - MATCH,fake-ip
 ```
 
-规则模式支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`RULE-SET` 和 `MATCH`。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
+规则模式支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`RULE-SET` 和 `MATCH`。
+
+省略 `fake-ip-filter` 时，`dns.msftncsi.com`、`www.msftncsi.com` 和 `www.msftconnecttest.com` 默认使用真实地址，便于 Windows 网络连通性检测。
+
+fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。之后直接连接这些地址时，规则按域名匹配，代理按域名发起请求。设置 `dns.fake-ip-disable-mapping: true` 可关闭这项记录，`hosts` 的地址仍会记录。`redir-host` 模式始终记录，普通模式不记录。与 mihomo 相同，未指定、回环、链路本地、组播和广播地址不会被记录，私有地址会被记录。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
 
 `blacklist` 和 `whitelist` 支持域名模式、`rule-set:名称一,名称二` 及 `geosite:分组一,分组二`。`blacklist` 中的匹配项使用真实地址，`whitelist` 中的匹配项使用 fake-IP。规则集名称区分大小写。
 
@@ -1997,6 +2057,8 @@ DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853
 DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游，并默认跟随最多 10 次 HTTP 301/302/303/307/308 重定向（HTTP/3 目前跟随同源重定向）。设置 `dns.prefer-h3: true` 时，所有 HTTPS DoH 上游会并行探测 QUIC 与 TLS，优先使用更快的 HTTP/3 并在不可用时自动回退到 HTTP/2 或 HTTP/1.1；附加 `#h3=true` 则强制仅使用 HTTP/3（不回退）并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。所有 DNS 上游（含隧道内远端 DNS）还支持 `#ecs=<IP或CIDR>`（注入 EDNS0 Client Subnet，单 IP 自动补 `/32` 或 `/128`，非法值忽略）、`#ecs-override=true`（覆写客户端已携带的 ECS，否则保留原 ECS），以及 `#disable-ipv4=true`、`#disable-ipv6=true` 和 `#disable-qtype-<编号>=true`（匹配查询类型时直接返回空权威 NOERROR 应答，并在响应中剔除被屏蔽的记录类型）。多个 URL 片段选项用 `&` 拼接。
 
 `nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
+
+`dhcp://网卡名` 在 Linux 上从该网卡的 DHCPv4 服务器获取 DNS 地址，例如 `dhcp://eth0`。程序在该网卡上广播 DHCPDISCOVER，读取 OFFER 中的 DNS 选项，并经该网卡向这些服务器的 53 端口发送 UDP 查询，多个服务器同时查询并取第一个有效应答。若有与网卡同名的代理或代理组，则改经该节点转发。获取结果缓存 1 小时，网卡地址变化时重新获取；同一时刻只发出一次 DISCOVER，等待最多 60 秒。网卡不存在、没有 IPv4 地址或 OFFER 不含 DNS 选项时，该上游查询失败。该上游不能用作 `default-nameserver`，其他平台暂不支持。
 
 域名上游通过 `dns.default-nameserver` 解析。该字段接受 `system`/`system://` 及以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器，并可通过 `#代理名`、`#代理组名` 或 `#REJECT` 指定路由。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
@@ -2073,6 +2135,8 @@ secret: replace-with-a-secret
 
 `GET /memory` 支持 WebSocket 和逐行 JSON 的 HTTP 响应，每秒发送一次 `inuse` 和 `oslimit`。首帧两个字段均为零。Linux 后续帧的 `inuse` 返回进程驻留内存字节数，连接快照的 `memory` 字段复用最近一次采样。
 
-`GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送 TCP 与 UDP 转发事件和 TCP 拨号失败。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
+`GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送 TCP 与 UDP 转发事件和拨号失败。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
+
+进程按 `log-level` 把配置加载、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
 
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。

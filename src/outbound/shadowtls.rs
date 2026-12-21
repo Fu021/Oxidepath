@@ -17,7 +17,7 @@ pub(crate) type Stream<Io = TcpStream> =
     Either<Io, Either<Box<shadowtls::V2Stream<Io>>, Box<shadowtls::v3::Stream<Io>>>>;
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct ConfigOptions {
     pub version: i32,
     pub password: String,

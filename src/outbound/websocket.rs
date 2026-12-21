@@ -6,6 +6,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use crate::go_url;
+use crate::tunnel::{http::read_header, websocket::Websocket};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
@@ -15,9 +17,6 @@ use tokio_tungstenite::tungstenite::{
     protocol::Role,
 };
 use tokio_util::either::Either;
-use url::Url;
-
-use crate::tunnel::{http::read_header, websocket::Websocket};
 
 use super::{disguise, tls::Stream};
 
@@ -35,8 +34,9 @@ pub(super) struct Options {
 }
 
 pub(super) struct Client {
-    path: String,
-    query: Option<String>,
+    /// The escaped request path and query, or `None` when the reference fails the dial because
+    /// the configured path is not a URL.
+    target: Option<(String, String)>,
     headers: HeaderMap,
     server: String,
     disguise: bool,
@@ -56,23 +56,39 @@ impl Client {
     /// `disguise` reproduces mihomo's plain VLESS behavior: without a `Host` header, each
     /// connection uses a random CDN host and, when unset, a random browser user agent.
     pub fn new(server: &str, tls: bool, disguise: bool, options: Options) -> io::Result<Self> {
-        let base = Url::parse("http://localhost/").expect("valid WebSocket path base");
-        let mut url = base.join(&options.path).map_err(io::Error::other)?;
-        let query_limit = url
-            .query_pairs()
-            .find(|(name, _)| name == "ed")
-            .and_then(|(_, value)| value.parse::<i64>().ok());
-        let limit = query_limit.unwrap_or(options.max_early_data);
+        // `StreamWebsocketConn`: an integer `ed` query parameter takes over the early data
+        // settings and is dropped from the path, the rest of the query re-encoded in key order.
+        let mut path = options.path;
+        let mut limit = options.max_early_data;
+        let mut header_name = options.early_data_header_name;
+        if let Some(mut url) = go_url::Url::parse(&path) {
+            let mut pairs = url.query();
+            let early = pairs
+                .iter()
+                .find(|(name, _)| name == "ed")
+                .and_then(|(_, value)| value.parse::<i64>().ok());
+            if let Some(early) = early {
+                limit = early;
+                header_name = "Sec-WebSocket-Protocol".into();
+                pairs.retain(|(name, _)| name != "ed");
+                url.raw_query = go_url::encode_query(&pairs);
+                path = url.to_go_string();
+            }
+        }
+        // `streamWebsocketConn` sends the parsed path, rooted, with the raw query.
+        let target = go_url::Url::parse(&path).map(|url| {
+            let path = if url.path.starts_with('/') {
+                url.path.clone()
+            } else {
+                format!("/{}", url.path)
+            };
+            (go_url::escape_path(&path), url.raw_query)
+        });
         let early_data = if limit > 0 {
-            let header = if query_limit.is_some() {
-                Some(HeaderName::from_static("sec-websocket-protocol"))
-            } else if options.early_data_header_name.is_empty() {
+            let header = if header_name.is_empty() {
                 None
             } else {
-                Some(
-                    HeaderName::from_bytes(options.early_data_header_name.as_bytes())
-                        .map_err(io::Error::other)?,
-                )
+                Some(HeaderName::from_bytes(header_name.as_bytes()).map_err(io::Error::other)?)
             };
             Some(EarlyData {
                 limit: usize::try_from(limit).unwrap_or(usize::MAX),
@@ -81,17 +97,6 @@ impl Client {
         } else {
             None
         };
-        if query_limit.is_some() {
-            let pairs: Vec<_> = url
-                .query_pairs()
-                .filter(|(name, _)| name != "ed")
-                .map(|(name, value)| (name.into_owned(), value.into_owned()))
-                .collect();
-            url.set_query(None);
-            if !pairs.is_empty() {
-                url.query_pairs_mut().extend_pairs(pairs);
-            }
-        }
         let mut headers = HeaderMap::new();
         for (name, value) in options.headers {
             headers.insert(
@@ -100,11 +105,7 @@ impl Client {
             );
         }
         Ok(Self {
-            path: url.path().to_owned(),
-            query: url
-                .query()
-                .filter(|query| !query.is_empty())
-                .map(str::to_owned),
+            target,
             headers,
             server: server.to_owned(),
             disguise: disguise && !tls,
@@ -163,7 +164,11 @@ impl Client {
             headers.insert("sec-websocket-key", HeaderValue::from_str(key).unwrap());
         }
 
-        let mut path = self.path.clone();
+        let (path, query) = self
+            .target
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid WebSocket path"))?;
+        let mut path = path.clone();
         let mut initial = initial;
         if let Some(early_data) = &self.early_data {
             let (early, remaining) = initial.split_at(initial.len().min(early_data.limit));
@@ -178,7 +183,7 @@ impl Client {
             }
             initial = remaining;
         }
-        if let Some(query) = &self.query {
+        if !query.is_empty() {
             path.push('?');
             path.push_str(query);
         }

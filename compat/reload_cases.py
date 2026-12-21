@@ -96,6 +96,16 @@ def wait_for_controller(port):
     raise TimeoutError("Controller did not start")
 
 
+def applied_configs(controller):
+    """固定版在应用配置前就启动控制器，`geo-update-interval` 在应用流程最后才写入，等它变为默认的 24。"""
+    for _ in range(100):
+        body = request(controller, "/configs")["body"]
+        if body.get("geo-update-interval") == 24:
+            return body
+        time.sleep(0.05)
+    raise TimeoutError("Controller did not finish applying the initial configuration")
+
+
 def is_closed(port):
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:

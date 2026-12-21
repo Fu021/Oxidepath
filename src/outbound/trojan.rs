@@ -17,7 +17,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         shadowaead, statistics::make_id,
     },
 };
@@ -291,7 +291,7 @@ impl Trojan {
             return Ok((self.open_grpc(stream, &header).await?, remote));
         }
         let (socket, remote) =
-            dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
+            dial_server(&self.server, config, resolver, Some(&self.dialing)).await?;
         let stream = self.tls.connect(socket, config, resolver).await?;
         Ok((self.open_stream(stream, &header).await?, remote))
     }

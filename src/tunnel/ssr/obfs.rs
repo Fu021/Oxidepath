@@ -71,9 +71,10 @@ impl Obfs {
         first: &[u8],
     ) -> io::Result<Records> {
         match self.kind {
+            // Like mihomo, the first record goes out in one write, so a peer that closes at once
+            // fails the connection only when it is used.
             Kind::Plain => {
-                io.write_all(iv).await?;
-                io.write_all(first).await?;
+                io.write_all(&[iv, first].concat()).await?;
                 Ok(Records::Plain)
             }
             Kind::Http { post } => {
@@ -82,9 +83,9 @@ impl Obfs {
                 } else {
                     (iv, first)
                 };
-                io.write_all(&self.http_request(post, iv.len(), head))
-                    .await?;
-                io.write_all(rest).await?;
+                let mut request = self.http_request(post, iv.len(), head);
+                request.extend_from_slice(rest);
+                io.write_all(&request).await?;
                 Ok(Records::HttpHeader)
             }
             Kind::RandomHead => {
@@ -140,7 +141,7 @@ impl Obfs {
         }
         request.push_str("\r\n");
         if headers.is_empty() {
-            // Preserve the HTTP obfs User-Agent distribution of Mihomo v1.19.34.
+            // Preserve the HTTP obfs User-Agent distribution of Mihomo v1.19.35.
             let agent = include_str!("user_agents.txt")
                 .lines()
                 .choose(&mut rand::rng())

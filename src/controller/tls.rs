@@ -5,9 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_RSA_SHA256};
 use serde::Deserialize;
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio_rustls::{
     TlsAcceptor,
@@ -27,6 +25,7 @@ pub(crate) struct Material {
     private_key: String,
     client_auth_type: String,
     client_auth_cert: String,
+    ech_key: String,
     #[serde(rename = "custom-certifactes")]
     pub(crate) custom_certificates: Vec<String>,
 }
@@ -68,7 +67,7 @@ impl Endpoint {
         let mut watcher = None;
         let mut config = match (certificate.as_str(), private_key.as_str()) {
             ("", "") => {
-                let (certificate, key) = generated_key_pair()?;
+                let (certificate, key) = tls::random_key_pair()?;
                 material.load(&directory, &certificate, &key)?
             }
             ("", _) | (_, "") => {
@@ -120,22 +119,11 @@ impl Material {
             private_key,
             client_auth_type: &self.client_auth_type,
             client_auth_cert: &self.client_auth_cert,
+            ech_key: &self.ech_key,
         }
         .config(directory, Vec::new())?
         .ok_or_else(|| io::Error::other("TLS requires certificate and private-key"))
     }
-}
-
-fn generated_key_pair() -> io::Result<(String, String)> {
-    let key = KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(io::Error::other)?;
-    let now = OffsetDateTime::now_utc();
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.serial_number = Some(1u64.into());
-    params.not_before = now - time::Duration::days(365);
-    params.not_after = now + time::Duration::days(365);
-    let certificate = params.self_signed(&key).map_err(io::Error::other)?;
-    Ok((certificate.pem(), key.serialize_pem()))
 }
 
 #[derive(Debug)]

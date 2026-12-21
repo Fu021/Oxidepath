@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -30,7 +30,7 @@ use crate::{
         Network, Route, Target, hysteria, hysteria2, retry_gost_handshake, retry_proxy_handshake,
         route_target,
         sniffer::{Detected, UdpProbe},
-        statistics::{Guard, Manager, Metadata},
+        statistics::{Guard, Manager, Metadata, dial_label},
     },
 };
 
@@ -55,27 +55,38 @@ pub(super) trait DatagramReply {
     ) -> impl Future<Output = ()> + Send;
 }
 
-struct SocksReply {
-    socket: Arc<UdpSocket>,
-    peer: SocketAddr,
-}
+/// 共用会话的回包出口：最近一次收到该客户端数据报的监听套接字，以及是否加 SOCKS5 头。
+struct ReplyTarget(std::sync::Mutex<(Arc<UdpSocket>, bool)>);
 
-impl DatagramReply for SocksReply {
-    async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
-        encode(buffer, source, payload);
-        let _ = self.socket.send_to(buffer, self.peer).await;
+impl ReplyTarget {
+    fn new(socket: Arc<UdpSocket>, framed: bool) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new((socket, framed))))
+    }
+
+    fn update(&self, socket: &Arc<UdpSocket>, framed: bool) {
+        let mut current = self.0.lock().unwrap();
+        if !Arc::ptr_eq(&current.0, socket) || current.1 != framed {
+            *current = (Arc::clone(socket), framed);
+        }
     }
 }
 
-/// Replies to a tunnel client from the listening socket without a header.
-struct RawReply {
-    socket: Arc<UdpSocket>,
+/// Replies from whichever SOCKS5 or tunnel socket last received from the client.
+struct SharedReply {
+    target: Arc<ReplyTarget>,
     peer: SocketAddr,
 }
 
-impl DatagramReply for RawReply {
-    async fn send(&mut self, _: &mut Vec<u8>, _: SocketAddr, payload: &[u8]) {
-        let _ = self.socket.send_to(payload, self.peer).await;
+impl DatagramReply for SharedReply {
+    async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+        let (socket, framed) = self.target.0.lock().unwrap().clone();
+        let data = if framed {
+            encode(buffer, source, payload);
+            &buffer[..]
+        } else {
+            payload
+        };
+        let _ = socket.send_to(data, self.peer).await;
     }
 }
 
@@ -231,7 +242,16 @@ impl PacketAssociation {
     }
 }
 
-type Sessions = Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>;
+struct Session {
+    sender: mpsc::Sender<Packet>,
+    reply: Option<Arc<ReplyTarget>>,
+}
+
+type Sessions = Mutex<HashMap<SocketAddr, Session>>;
+
+/// mihomo 的 UDP NAT 表只按客户端地址区分。同一客户端发往不同 SOCKS5 或端口转发入站的数据报
+/// 共用首个会话的出站与连接记录，回包从最近一次收包的入站发出。TProxy 仍按监听器分别建会话。
+static SHARED_SESSIONS: LazyLock<Arc<Sessions>> = LazyLock::new(Arc::default);
 
 struct Relay {
     sessions: Arc<Sessions>,
@@ -266,8 +286,14 @@ pub(super) async fn listen_source(
     manager: Arc<Manager>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    let transparent =
+        matches!(&source, Source::Binding(binding) if binding.protocol == Protocol::Tproxy);
     let relay = Relay {
-        sessions: Arc::default(),
+        sessions: if transparent {
+            Arc::default()
+        } else {
+            Arc::clone(&SHARED_SESSIONS)
+        },
         slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
         listener: Arc::new(socket),
         source,
@@ -281,6 +307,7 @@ pub(super) async fn listen_source(
             biased;
             _ = stop.cancelled() => {
                 tasks.shutdown().await;
+                relay.sessions.lock().await.retain(|_, session| !session.sender.is_closed());
                 return Ok(());
             }
             result = async {
@@ -308,8 +335,11 @@ pub(super) async fn listen_source(
             continue;
         };
         let mut session_map = relay.sessions.lock().await;
-        if let Some(sender) = session_map.get(&peer) {
-            match sender.try_send(packet) {
+        if let Some(session) = session_map.get(&peer) {
+            if let Some(reply) = &session.reply {
+                reply.update(&relay.listener, matches!(relay.source, Source::Binding(_)));
+            }
+            match session.sender.try_send(packet) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
                 Err(mpsc::error::TrySendError::Closed(packet)) => {
                     session_map.remove(&peer);
@@ -328,7 +358,7 @@ impl Relay {
         packet: Packet,
         peer: SocketAddr,
         dscp: u8,
-        session_map: &mut HashMap<SocketAddr, mpsc::Sender<Packet>>,
+        session_map: &mut HashMap<SocketAddr, Session>,
         tasks: &mut JoinSet<()>,
     ) {
         let snapshot = self.runtime.snapshot();
@@ -356,7 +386,14 @@ impl Relay {
         };
         let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
         let _ = sender.try_send(packet);
-        session_map.insert(peer, sender.clone());
+        let shared = (!transparent).then(|| ReplyTarget::new(Arc::clone(&self.listener), !raw));
+        session_map.insert(
+            peer,
+            Session {
+                sender: sender.clone(),
+                reply: shared.clone(),
+            },
+        );
         let sessions = Arc::clone(&self.sessions);
         let socket = Arc::clone(&self.listener);
         let manager = Arc::clone(&self.manager);
@@ -371,21 +408,18 @@ impl Relay {
                     listener: inbound,
                 };
                 let context = (inbound_type, "");
-                if transparent {
-                    let reply = transparent::Reply::new(peer, sender.clone());
-                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
-                } else if raw {
-                    let reply = RawReply { socket, peer };
+                if let Some(target) = shared {
+                    let reply = SharedReply { target, peer };
                     run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
                 } else {
-                    let reply = SocksReply { socket, peer };
+                    let reply = transparent::Reply::new(peer, sender.clone());
                     run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
                 }
             }
             let mut sessions = sessions.lock().await;
             if sessions
                 .get(&peer)
-                .is_some_and(|current| current.same_channel(&sender))
+                .is_some_and(|current| current.sender.same_channel(&sender))
             {
                 sessions.remove(&peer);
             }
@@ -529,6 +563,28 @@ async fn sniff_initial(
     None
 }
 
+/// 取出 UDP 出站的建立结果，失败时按 mihomo 的格式记一条 `[UDP] dial … error` 日志。
+fn dial_result<Value>(
+    result: Result<io::Result<Value>, tokio::time::error::Elapsed>,
+    manager: &Manager,
+    label: &str,
+) -> Option<Value> {
+    match result {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            manager.udp_dial_failed(label, &error);
+            None
+        }
+        Err(_) => {
+            manager.udp_dial_failed(
+                label,
+                &io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"),
+            );
+            None
+        }
+    }
+}
+
 pub(super) async fn run_session(
     mut receiver: mpsc::Receiver<Packet>,
     mut reply: impl DatagramReply,
@@ -548,6 +604,8 @@ pub(super) async fn run_session(
         user,
     );
     let mut direct = None;
+    let mut loopback = None;
+    let mut direct_loopback = None;
     let mut association: Option<Socks5Association> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
@@ -568,6 +626,7 @@ pub(super) async fn run_session(
     let mut pending = VecDeque::new();
     let mut sniffed = None;
     let mut probed = false;
+    let mut label = String::new();
     loop {
         let (relay, control) = match &mut association {
             Some(association) => (Some(&association.datagrams), Some(&mut association.control)),
@@ -603,10 +662,12 @@ pub(super) async fn run_session(
                         target.host.clone_from(&detected.host);
                     }
                     let source = crate::tunnel::RouteSource { sniff_host, ..source };
-                    let Ok(Ok(Some(Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules, ..}))) = tokio::time::timeout(
+                    let Ok(Ok(Some(route))) = tokio::time::timeout(
                         Duration::from_secs(10),
                         route_target(target, source, config, resolver, Network::Udp),
                     ).await else { break };
+                    label = dial_label(&route, inbound.source);
+                    let Route {target: routed, selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules, ..} = route;
                     if selection.policy.is_reject() {
                         break;
                     }
@@ -619,6 +680,12 @@ pub(super) async fn run_session(
                             || matches!(proxy.udp_adapter(), Entry::Vless(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::Vmess(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::AnyTls(proxy) if !proxy.udp)) {
+                        break;
+                    }
+                    loopback = config.outbounds.policy_loopback(&selection.policy).cloned();
+                    if let Some(detector) = &loopback
+                        && detector.check_packet(inbound.source, &routed.host).is_err()
+                    {
                         break;
                     }
                     target = routed;
@@ -656,7 +723,7 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     };
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await else {
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await, manager, &label) else {
                         break;
                     };
                     Some(opened)
@@ -674,7 +741,7 @@ pub(super) async fn run_session(
                         break;
                     }
                     let address = SocketAddr::new(*ip, target.port);
-                    if config.listens_on(address, true) {
+                    if !direct_route && config.listens_on(address, true) {
                         continue;
                     }
                     address
@@ -705,14 +772,30 @@ pub(super) async fn run_session(
                         result = lookup => result,
                     } {
                         Ok(Ok(addresses)) => addresses,
-                        _ => continue,
+                        Ok(Err(error)) => {
+                            if route_info.is_some() {
+                                // mihomo 把系统解析失败归为找不到地址。
+                                let detail = if error.kind() == io::ErrorKind::NotFound {
+                                    "couldn't find ip".to_owned()
+                                } else {
+                                    error.to_string()
+                                };
+                                manager.udp_dial_failed(&label, &io::Error::other(format!("can't resolve ip: {detail}")));
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
                     };
+                    if addresses.is_empty() && route_info.is_some() {
+                        manager.udp_dial_failed(&label, &io::Error::new(io::ErrorKind::NotFound, "can't resolve ip: couldn't find ip"));
+                    }
                     if target.host.parse::<IpAddr>().is_err()
                         && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
                     {
                         node.dialing.order_addresses(&mut addresses);
                     }
-                    let Some(address) = addresses.into_iter().find(|address| !config.listens_on(*address, true))
+                    // 直连允许发往本进程的监听地址，环路由回环检测在下一跳拒绝。
+                    let Some(address) = addresses.into_iter().find(|address| direct_route || !config.listens_on(*address, true))
                     else { continue };
                     address
                 };
@@ -726,36 +809,42 @@ pub(super) async fn run_session(
                     let open = retry_proxy_handshake(adapter, || {
                         proxy.associate(config, snapshot.resolver.as_ref())
                     });
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
                         break;
                     };
                     association = Some(opened);
                     proxy_buffer.resize(MAX_PACKET, 0);
+                    // 固定版在拨号完成后开始计算空闲期限。
+                    expires = Instant::now() + IDLE_TIMEOUT;
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Trojan(proxy) = entry.udp_adapter()
+                    && let adapter @ Entry::Trojan(proxy) = entry.udp_adapter()
                 {
-                    let open = proxy.associate(address, config, snapshot.resolver.as_ref());
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    // mihomo retries a UDP dial like a TCP one.
+                    let open = retry_proxy_handshake(adapter, || {
+                        proxy.associate(address, config, snapshot.resolver.as_ref())
+                    });
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
                         break;
                     };
                     trojan = Some(opened);
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::Shadowsocks(proxy) = entry.udp_adapter()
+                    && let adapter @ Entry::Shadowsocks(proxy) = entry.udp_adapter()
                 {
-                    let open = async {
+                    let shared = snapshot.resolver.as_ref();
+                    let open = retry_proxy_handshake(adapter, || async move {
                         if let Some(version) = proxy.uot {
                             return proxy
-                                .associate_uot(version, address, config, snapshot.resolver.as_ref())
+                                .associate_uot(version, address, config, shared)
                                 .await;
                         }
                         let address = proxy.datagram_endpoint(config, resolver).await?;
-                        proxy.associate(address, config, snapshot.resolver.as_ref()).await
-                    };
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                        proxy.associate(address, config, shared).await
+                    });
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
                         break;
                     };
                     shadowsocks = Some(opened);
@@ -767,7 +856,7 @@ pub(super) async fn run_session(
                     let open = retry_gost_handshake(|deadline| {
                         proxy.associate(address, config, snapshot.resolver.as_ref(), Some(deadline))
                     });
-                    let Ok(Ok(opened)) = timeout_at(expires, open).await else {
+                    let Some(opened) = dial_result(timeout_at(expires, open).await, manager, &label) else {
                         break;
                     };
                     framed = Some(FramedAssociation::GostRelay(Box::new(opened)));
@@ -776,33 +865,37 @@ pub(super) async fn run_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && matches!(entry.udp_adapter(), Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
-                    let open = async {
+                    let shared = snapshot.resolver.as_ref();
+                    let open = retry_proxy_handshake(entry.udp_adapter(), || async move {
+                        let resolver = shared;
                         match entry.udp_adapter() {
-                            Entry::Mux(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mux),
+                            Entry::Mux(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Mux),
                             Entry::Snell(proxy) => {
-                                Box::pin(proxy.associate(config, snapshot.resolver.as_ref()))
+                                Box::pin(proxy.associate(config, resolver))
                                     .await.map(Box::new).map(FramedAssociation::Snell)
                             }
-                            Entry::Mieru(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Mieru),
-                            Entry::Ssr(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Ssr),
-                            Entry::Sudoku(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Sudoku),
-                            Entry::TrustTunnel(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::TrustTunnel),
-                            Entry::Vless(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(FramedAssociation::Vless),
-                            Entry::Vmess(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(Box::new).map(FramedAssociation::Vmess),
+                            Entry::Mieru(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Mieru),
+                            Entry::Ssr(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Ssr),
+                            Entry::Sudoku(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Sudoku),
+                            Entry::TrustTunnel(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::TrustTunnel),
+                            Entry::Vless(proxy) => proxy.associate(address, config, resolver).await.map(FramedAssociation::Vless),
+                            Entry::Vmess(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),
                             _ => unreachable!(),
                         }
-                    };
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    });
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
                         break;
                     };
                     framed = Some(opened);
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let Entry::AnyTls(proxy) = entry.udp_adapter()
+                    && let adapter @ Entry::AnyTls(proxy) = entry.udp_adapter()
                 {
-                    let open = proxy.associate(address, config, snapshot.resolver.as_ref());
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), open).await else {
+                    let open = retry_proxy_handshake(adapter, || {
+                        proxy.associate(address, config, snapshot.resolver.as_ref())
+                    });
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
                         break;
                     };
                     anytls = Some(opened);
@@ -822,16 +915,16 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     };
-                    let Ok(Ok(opened)) = tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await else {
+                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await, manager, &label) else {
                         break;
                     };
                     packet_association = Some(opened);
                 }
+                // 固定版只记录 SOCKS5 中继的发送错误，会话保持，但空闲期限不刷新。
+                let mut sent = true;
                 if let Some(association) = &association {
                     encode(&mut encoded, address, &packet.payload);
-                    if association.datagrams.send(&encoded).await.is_err() {
-                        break;
-                    }
+                    sent = association.datagrams.send(&encoded).await.is_ok();
                 } else if let Some(association) = &mut trojan {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
@@ -907,6 +1000,11 @@ pub(super) async fn run_session(
                     if send_direct(&mut direct, address, &packet.payload, options).await.is_err() {
                         continue;
                     }
+                    if direct_loopback.is_none()
+                        && let (Some(detector), Some(socket)) = (&loopback, &direct)
+                    {
+                        direct_loopback = detector.register_port(socket.local_addr());
+                    }
                 }
                 if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules)) = route_info {
                     let remote = match &selection.policy {
@@ -921,7 +1019,9 @@ pub(super) async fn run_session(
                         host, sniff_host: sniff_host.to_owned(), dns_mode, rule, source_asn, destination_asn, process,
                     }, config.settings().mode));
                 }
-                if let Some(guard) = &guard {
+                if let Some(guard) = &guard
+                    && sent
+                {
                     guard.uploaded(packet.payload.len());
                 }
                 if let Some(key) = destination_key {
@@ -944,7 +1044,9 @@ pub(super) async fn run_session(
                     });
                 }
                 first = false;
-                expires = Instant::now() + IDLE_TIMEOUT;
+                if sent {
+                    expires = Instant::now() + IDLE_TIMEOUT;
+                }
             }
             Some((source, response)) = dns_queries.next() => {
                 if let Some(response) = response {

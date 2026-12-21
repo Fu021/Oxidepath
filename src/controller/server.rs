@@ -20,8 +20,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config,
+    config::{Config, LogLevel},
     inbound::tcp_options::TcpOptions,
+    logging,
     runtime::{Runtime, bind_tcp_listener},
     tunnel::statistics::Manager,
 };
@@ -38,9 +39,23 @@ impl Servers {
     pub(crate) async fn bind_tcp(config: &Config, tcp_options: TcpOptions) -> Option<TcpListener> {
         let address = config.controller.as_deref()?;
         match bind_address(address, config.controller_routing_mark, tcp_options).await {
-            Ok(listener) => Some(listener),
+            Ok(listener) => {
+                if let Ok(local) = listener.local_addr() {
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("RESTful API listening at: {local}"),
+                    );
+                }
+                Some(listener)
+            }
             Err(error) => {
-                eprintln!("oxidepath: bind controller {address}: {error}");
+                logging::print(
+                    LogLevel::Error,
+                    &format!(
+                        "External controller listen error: {}",
+                        logging::go_listen_error("tcp", address, &error)
+                    ),
+                );
                 None
             }
         }
@@ -68,6 +83,12 @@ impl Servers {
                 .await
             {
                 Ok(bound) => {
+                    if let Ok(local) = bound.listener.local_addr() {
+                        logging::print(
+                            LogLevel::Info,
+                            &format!("RESTful API tls listening at: {local}"),
+                        );
+                    }
                     let service = super::endpoint(router.clone(), Arc::clone(&config), true);
                     if let Some(watcher) = bound.watcher {
                         let drain = self.drain.clone();
@@ -81,9 +102,12 @@ impl Servers {
                     self.spawn(bound.listener, service, Some(bound.acceptor));
                 }
                 Err(error) => {
-                    eprintln!(
-                        "oxidepath: bind HTTPS controller {}: {error}",
-                        endpoint.address
+                    logging::print(
+                        LogLevel::Error,
+                        &format!(
+                            "External controller tls listen error: {}",
+                            logging::go_listen_error("tcp", &endpoint.address, &error)
+                        ),
                     );
                 }
             }
@@ -92,6 +116,10 @@ impl Servers {
         if let Some(path) = &config.controller_unix {
             match super::unix::bind(path).await {
                 Ok((listener, bound)) => {
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("RESTful API unix listening at: {}", path.display()),
+                    );
                     self.unix_path = Some(bound);
                     self.spawn(
                         listener,
@@ -100,9 +128,9 @@ impl Servers {
                     );
                 }
                 Err(error) => {
-                    eprintln!(
-                        "oxidepath: bind Unix controller {}: {error}",
-                        path.display()
+                    logging::print(
+                        LogLevel::Error,
+                        &format!("External controller unix listen error: {error}"),
                     );
                 }
             }

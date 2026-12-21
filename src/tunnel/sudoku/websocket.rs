@@ -48,7 +48,7 @@ fn authenticated(seed: &str, value: &str) -> bool {
     } else {
         value
     };
-    let Ok(data) = URL_SAFE_NO_PAD.decode(value) else {
+    let Ok(data) = crate::go_base64::RAW_URL.decode(value) else {
         return false;
     };
     if data.len() != 24 {
@@ -97,7 +97,11 @@ pub(crate) async fn connect(
     if reply.is_empty() {
         return client.handshake(ws).await;
     }
-    early.feed(&URL_SAFE_NO_PAD.decode(reply).map_err(invalid_data)?)?;
+    early.feed(
+        &crate::go_base64::RAW_URL
+            .decode(reply)
+            .map_err(invalid_data)?,
+    )?;
     client.finish(&mut early, hello).await?;
     Ok(early.attach(ws))
 }
@@ -172,7 +176,7 @@ pub(crate) async fn prepare(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
         derive_accept_key(key.as_bytes())
     );
-    let payload = URL_SAFE_NO_PAD
+    let payload = crate::go_base64::RAW_URL
         .decode(query("ed").trim())
         .map_err(|_| BadRequest)?;
     let early = if payload.is_empty() {

@@ -124,10 +124,10 @@ impl Profile {
             "random" => {
                 static PROFILE: OnceLock<Profile> = OnceLock::new();
                 Ok(Some(*PROFILE.get_or_init(|| {
-                    match rand::random_range(0..12) {
+                    // mihomo v1.19.35 no longer picks `ios`.
+                    match rand::random_range(0..10) {
                         0..=5 => Self::Chrome,
                         6..=8 => Self::Safari,
-                        9..=10 => Self::Ios,
                         _ => Self::Firefox,
                     }
                 })))
@@ -336,8 +336,10 @@ fn randomized_definition() -> Definition {
         }
         order.shuffle(&mut rng);
 
-        let hybrid_share = rng.random_bool(0.25);
-        let p256_share = !hybrid_share && rng.random_bool(0.5);
+        // mihomo v1.19.35 sets `CurveIDs_Append_X25519` and `KeyShare_Append_RandomGroups`
+        // to 1: X25519MLKEM768, X25519 and P-256 key shares in every randomized hello.
+        let hybrid_share = true;
+        let p256_share = true;
         let padding = rng.random_bool(0.5);
         let versions = if rng.random_bool(0.5) {
             TLS12_AND_13
@@ -416,9 +418,9 @@ impl ClientHelloCustomizer for ClientHello {
         }
         let definition = self.profile.definition();
         let ech = self.mode == Mode::Ech;
-        let shadow_v2 = self.mode == Mode::ShadowTlsV2;
         let shadow_v3 = self.mode == Mode::ShadowTlsV3;
-        let allow_pq = !shadow_v2 && self.mode != (Mode::Reality { hybrid: false });
+        // Since mihomo v1.19.35 ShadowTLS v2 keeps X25519MLKEM768.
+        let allow_pq = self.mode != (Mode::Reality { hybrid: false });
         let hybrid = definition.hybrid_share && allow_pq;
         let raw_key_share = definition.raw_key_share.filter(|_| !ech && allow_pq);
 
@@ -657,7 +659,8 @@ impl CertDecompressor for ZstdDecompressor {
 
 pub(super) struct Client {
     transport: Transport,
-    name: ServerName<'static>,
+    /// An invalid DNS name loads, as in the reference, and fails each dial.
+    name: Result<ServerName<'static>, String>,
     pin: tls::PinGate,
 }
 
@@ -672,6 +675,11 @@ enum Transport {
 }
 
 impl Client {
+    pub(super) fn with_pin(mut self, pin: tls::PinGate) -> Self {
+        self.pin = pin;
+        self
+    }
+
     pub(super) fn new(
         name: &str,
         directory: &Path,
@@ -680,8 +688,7 @@ impl Client {
         ech: Option<tls::EchSource>,
         http1_only: bool,
     ) -> io::Result<Self> {
-        let name = ServerName::try_from(name.to_owned())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let name = ServerName::try_from(name.to_owned()).map_err(|error| error.to_string());
         let pin = tls::PinGate::new(options.fingerprint);
         let settings = client_settings(directory, &options)?;
         let transport = match ech {
@@ -714,6 +721,9 @@ impl Client {
         let mode = if ech.is_some() { Mode::Ech } else { Mode::Tls };
         configure(&mut config, profile, mode);
         if http1_only {
+            if ech.is_some() {
+                config.ech_outer_alpn_protocols = std::mem::take(&mut config.alpn_protocols);
+            }
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
         Ok(Arc::new(config))
@@ -729,6 +739,10 @@ impl Client {
         Io: AsyncRead + AsyncWrite + Unpin,
     {
         self.pin.check()?;
+        let name = self
+            .name
+            .clone()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let tls = match &self.transport {
             Transport::Tls(config) => Arc::clone(config),
             Transport::Ech {
@@ -747,7 +761,7 @@ impl Client {
                 Self::config(settings, *profile, Some(&bytes), *http1_only)?
             }
         };
-        shaped_tls::Stream::connect(socket, tls, self.name.clone()).await
+        shaped_tls::Stream::connect(socket, tls, name).await
     }
 }
 

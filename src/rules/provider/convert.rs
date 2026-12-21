@@ -76,7 +76,7 @@ fn convert(contents: &[u8], behavior: Behavior, format: Format) -> Result<Vec<u8
                     }
                     Err(reason) => warn(&format!(
                         "skip invalid domain from rule provider: invalid domain {}: {reason}",
-                        go_quote(entry)
+                        crate::logging::go_quote(entry)
                     )),
                 }
             }
@@ -147,7 +147,7 @@ pub(super) fn yaml_entries(contents: &[u8]) -> Result<Vec<String>, String> {
         rules: Option<Vec<String>>,
     }
     fn parse(buffer: &str) -> Option<Payload> {
-        serde_saphyr::from_str::<Option<Payload>>(buffer)
+        crate::config::yaml::from_str::<Option<Payload>>(buffer)
             .ok()
             .map(Option::unwrap_or_default)
     }
@@ -378,39 +378,7 @@ fn v6(address: IpAddr) -> u128 {
 
 /// A warning in mihomo's logrus text format on standard output.
 fn warn(message: &str) {
-    println!(
-        "time=\"{}\" level=warning msg={}",
-        chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-        go_quote(message)
-    );
-}
-
-/// Go's `strconv.Quote` for valid UTF-8.
-fn go_quote(text: &str) -> String {
-    let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\x07' => quoted.push_str("\\a"),
-            '\x08' => quoted.push_str("\\b"),
-            '\x0c' => quoted.push_str("\\f"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '\x0b' => quoted.push_str("\\v"),
-            character if (character as u32) < 0x20 || character == '\x7f' => {
-                quoted.push_str(&format!("\\x{:02x}", character as u32));
-            }
-            character if character.is_control() => {
-                quoted.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => quoted.push(character),
-        }
-    }
-    quoted.push('"');
-    quoted
+    crate::logging::print(crate::config::LogLevel::Warning, message);
 }
 
 /// A Go `*PathError` text such as `open x: no such file or directory`.
@@ -457,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn domain_patterns_follow_mihomo_validation() {
+    fn domain_patterns_follow_reference_validation() {
         assert_eq!(
             split_domain("a*b.com").unwrap_err(),
             "\"*\" wildcard must occupy the entire label 1"

@@ -20,8 +20,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_endpoint_with, dial_via_proxy, inner,
-        select_dialer,
+        BoxedProxyStream, Network, Target, dial_server, dial_via_proxy, inner, select_dialer,
         statistics::{Guard, make_id},
     },
 };
@@ -84,6 +83,9 @@ pub(crate) struct Socks5Association {
 
 pub(crate) struct Socks5Datagrams {
     socket: UdpSocket,
+    /// The relay of an unconnected socket, which accepts datagrams from any source like mihomo's
+    /// SOCKS5 packet connection.
+    relay: Option<SocketAddr>,
     relay_headers: Vec<u8>,
     outer_header_len: usize,
     accounting: Vec<RelayAccounting>,
@@ -116,13 +118,21 @@ impl Socks5Datagrams {
     }
 
     pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        let size = self.socket.send(&self.frame(packet)).await?;
+        let frame = self.frame(packet);
+        let size = match self.relay {
+            Some(relay) => self.socket.send_to(&frame, relay).await?,
+            None => self.socket.send(&frame).await?,
+        };
         self.uploaded(size);
         Ok(size)
     }
 
     pub(crate) fn try_send(&self, packet: &[u8]) -> io::Result<usize> {
-        let size = self.socket.try_send(&self.frame(packet))?;
+        let frame = self.frame(packet);
+        let size = match self.relay {
+            Some(relay) => self.socket.try_send_to(&frame, relay)?,
+            None => self.socket.try_send(&frame)?,
+        };
         self.uploaded(size);
         Ok(size)
     }
@@ -291,21 +301,38 @@ impl Socks5 {
         }
         let dialing = self.dialer_proxy.is_empty().then_some(&self.dialing);
         let (stream, peer) =
-            dial_endpoint_with(&self.server, config, resolver.map(Arc::as_ref), dialing).await?;
+            dial_server(&self.server, config, resolver.map(Arc::as_ref), dialing).await?;
         let mut control = self.transport(stream).await?;
         let mut relay = self.negotiate_relay(&mut control).await?;
         if relay.ip().is_unspecified() {
-            relay.set_ip(peer);
+            // mihomo resolves the server again preferring IPv4, whichever family the control
+            // connection used.
+            let addresses = config
+                .lookup_proxy(
+                    &self.server.host,
+                    self.server.port,
+                    resolver.map(Arc::as_ref),
+                )
+                .await?;
+            let preferred = addresses
+                .iter()
+                .find(|address| address.is_ipv4())
+                .or(addresses.first());
+            relay.set_ip(preferred.map_or(peer, SocketAddr::ip));
         }
-        open_datagrams(
-            relay,
-            Vec::new(),
-            0,
-            Vec::new(),
-            Socks5Controls::Direct(control),
-            dialing,
-        )
-        .await
+        // mihomo sends to the relay from an unconnected socket and reads replies from any source.
+        let options = dialing.map(Dialing::socket_options).unwrap_or_default();
+        let socket = crate::egress::udp_with(relay, options).await?;
+        Ok(Socks5Association {
+            datagrams: Socks5Datagrams {
+                socket,
+                relay: Some(relay),
+                relay_headers: Vec::new(),
+                outer_header_len: 0,
+                accounting: Vec::new(),
+            },
+            control: Socks5Controls::Direct(control),
+        })
     }
 
     async fn associate_chained(
@@ -331,7 +358,7 @@ impl Socks5 {
     ) -> io::Result<(BoxedProxyStream, SocketAddr)> {
         let mut relay_peer = None;
         let stream: BoxedProxyStream = if self.dialer_proxy.is_empty() {
-            let (stream, peer) = dial_endpoint_with(
+            let (stream, peer) = dial_server(
                 &self.server,
                 config,
                 resolver.map(Arc::as_ref),
@@ -400,13 +427,17 @@ impl Socks5 {
         stream.flush().await?;
         let mut response = [0; 2];
         stream.read_exact(&mut response).await?;
-        if response != [5, method] {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "upstream SOCKS5 server declined the offered authentication method",
-            ));
+        // Like mihomo, only username and password authentication is followed. Any other method
+        // than none fails, and a server that skips authentication is accepted.
+        if response[0] != 5 {
+            return Err(invalid_reply("upstream SOCKS5 version error"));
         }
-        if let Some((username, password)) = &self.credentials {
+        if response[1] == 2 {
+            let Some((username, password)) = &self.credentials else {
+                return Err(invalid_reply(
+                    "upstream SOCKS5 server requires authentication",
+                ));
+            };
             let mut auth = vec![1, username.len() as u8];
             auth.extend_from_slice(username.as_bytes());
             auth.push(password.len() as u8);
@@ -414,12 +445,13 @@ impl Socks5 {
             stream.write_all(&auth).await?;
             stream.flush().await?;
             stream.read_exact(&mut response).await?;
-            if response != [1, 0] {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "upstream SOCKS5 authentication failed",
-                ));
+            if response[1] != 0 {
+                return Err(invalid_reply("upstream SOCKS5 authentication failed"));
             }
+        } else if response[1] != 0 {
+            return Err(invalid_reply(
+                "upstream SOCKS5 server requires authentication",
+            ));
         }
 
         let mut request = vec![5, command, 0];
@@ -444,18 +476,11 @@ impl Socks5 {
         stream.write_all(&request).await?;
         stream.flush().await?;
 
+        // mihomo reads past the version, status and reserved bytes without checking them, so a
+        // refusal still completes the handshake and the connection fails once it is used.
         let mut reply = [0; 4];
         stream.read_exact(&mut reply).await?;
-        let [version, status, reserved, address_type] = reply;
-        if version != 5 || reserved != 0 {
-            return Err(invalid_reply("invalid upstream SOCKS5 reply"));
-        }
-        if status != 0 {
-            return Err(io::Error::other(format!(
-                "upstream SOCKS5 request failed ({status})"
-            )));
-        }
-        let address = match address_type {
+        let address = match reply[3] {
             1 => {
                 let mut address = [0; 4];
                 stream.read_exact(&mut address).await?;
@@ -600,6 +625,7 @@ async fn open_datagrams(
     Ok(Socks5Association {
         datagrams: Socks5Datagrams {
             socket,
+            relay: None,
             relay_headers,
             outer_header_len,
             accounting,
@@ -643,6 +669,7 @@ mod tests {
         relay_headers.extend_from_slice(&original_inner);
         let datagrams = Socks5Datagrams {
             socket: client,
+            relay: None,
             relay_headers,
             outer_header_len,
             accounting: Vec::new(),

@@ -211,17 +211,27 @@ async fn socks5_connect(
         String::new()
     };
 
+    // Like the reference, ignore the version and reserved bytes, read the address
+    // before checking the command and close without a reply for BIND or unknown
+    // commands. An empty or non-UTF-8 domain still gets the success reply; the
+    // reference only fails when it dials that host.
     let mut request = [0; 4];
     client.read_exact(&mut request).await?;
-    let [version, command, reserved, address_type] = request;
-    if version != 5 || reserved != 0 {
-        return Err(invalid_request("invalid SOCKS5 request"));
-    }
+    let [_, command, _, address_type] = request;
+    let target = if address_type == 3 {
+        let mut host = vec![0; usize::from(client.read_u8().await?)];
+        client.read_exact(&mut host).await?;
+        let port = client.read_u16().await?;
+        String::from_utf8(host)
+            .ok()
+            .filter(|host| !host.is_empty())
+            .map(|host| Target { host, port })
+    } else {
+        Some(read_socks_target(client, address_type).await?)
+    };
     if !matches!(command, 1 | 3) {
-        client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(invalid_request("unsupported SOCKS5 command"));
     }
-    let target = read_socks_target(client, address_type).await?;
     let mut reply = vec![5, 0, 0];
     match local.ip().to_canonical() {
         IpAddr::V4(address) => {
@@ -238,7 +248,7 @@ async fn socks5_connect(
     let request = if command == 3 {
         Request::UdpAssociate
     } else {
-        Request::Connect(target)
+        Request::Connect(target.ok_or_else(|| invalid_request("invalid SOCKS5 host"))?)
     };
     Ok((request, user))
 }
@@ -310,6 +320,24 @@ async fn handle(
             .await;
     }
     if let Listener::Named(listener) = &peer.listener {
+        if let Some(reality) = &listener.reality {
+            let Some(mut stream) = Box::pin(reality.accept(stream, &snapshot)).await? else {
+                return Ok(());
+            };
+            stream.get_mut().0.allow_buffering();
+            if let Some(server) = &listener.server {
+                return Box::pin(serve_wrapped(
+                    server,
+                    Box::new(stream),
+                    String::new(),
+                    &peer,
+                    &snapshot,
+                    &manager,
+                ))
+                .await;
+            }
+            return serve(BufReader::new(stream), peer, snapshot, manager, protocol).await;
+        }
         if let Some(server) = &listener.server {
             if let Some(jls) = &listener.jls {
                 let Some((stream, user)) = Box::pin(jls.accept(stream, &snapshot)).await? else {
@@ -443,7 +471,12 @@ pub async fn listen(
         let Some(inbound) = binding.listener(&snapshot) else {
             continue;
         };
-        if !inbound.allows(&snapshot.config.inbound, peer.ip()) {
+        // mihomo checks the LAN source lists only on HTTP, SOCKS and mixed listeners.
+        if matches!(
+            binding.protocol,
+            Protocol::HttpConnect | Protocol::Socks5 | Protocol::Mixed
+        ) && !inbound.allows(&snapshot.config.inbound, peer.ip())
+        {
             continue;
         }
         let manager = Arc::clone(&manager);

@@ -4,7 +4,6 @@ use std::{
 };
 
 use axum::http::{HeaderMap, Method, Response, StatusCode, header};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::body::{Buf, Bytes};
 use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicServerConfig};
 use tokio::{
@@ -224,7 +223,7 @@ impl Context {
         if !prefix.eq_ignore_ascii_case("Basic ") {
             return None;
         }
-        let decoded = STANDARD.decode(&authorization[6..]).ok()?;
+        let decoded = crate::go_base64::STD.decode(&authorization[6..]).ok()?;
         let decoded = String::from_utf8(decoded).ok()?;
         let (username, password) = decoded.split_once(':')?;
         (self.users.get(username)? == password).then(|| username.to_owned())

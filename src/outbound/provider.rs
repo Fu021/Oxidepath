@@ -4,11 +4,13 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
-use fancy_regex::Regex;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Map, Value};
@@ -17,9 +19,10 @@ use tokio::{
     time::{self, Instant},
 };
 
+use crate::regexp2;
 use crate::rules::provider::{
     DOWNLOAD_LIMIT, FileVersion, Store,
-    remote::{Download, RemoteProvider},
+    remote::{self, Download, RemoteProvider},
 };
 use crate::runtime::Snapshot;
 
@@ -39,7 +42,7 @@ enum Vehicle {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(default, rename_all = "kebab-case")]
 struct HealthCheck {
     enable: bool,
     url: String,
@@ -56,7 +59,7 @@ struct ExtraCheck {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(default, rename_all = "kebab-case")]
 struct Overrides {
     tfo: Option<OverrideFlag>,
     mptcp: Option<OverrideFlag>,
@@ -103,16 +106,17 @@ impl OverrideFlag {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct NameOverride {
     #[serde(deserialize_with = "override_pattern")]
-    pattern: Regex,
+    pattern: regexp2::Regex,
     #[serde(default, deserialize_with = "override_text")]
     target: Option<String>,
 }
 
-fn override_pattern<'de, Input: Deserializer<'de>>(input: Input) -> Result<Regex, Input::Error> {
-    Regex::new(&String::deserialize(input)?).map_err(Input::Error::custom)
+fn override_pattern<'de, Input: Deserializer<'de>>(
+    input: Input,
+) -> Result<regexp2::Regex, Input::Error> {
+    regexp2::Regex::new(&String::deserialize(input)?, 0).map_err(Input::Error::custom)
 }
 
 fn override_text<'de, Input: Deserializer<'de>>(
@@ -181,9 +185,8 @@ impl Overrides {
             for rule in rules {
                 name = rule
                     .pattern
-                    .try_replacen(&name, 0, rule.target.as_deref().unwrap_or_default())
-                    .map_err(invalid)?
-                    .into_owned();
+                    .replace_all(&name, rule.target.as_deref().unwrap_or_default())
+                    .map_err(invalid)?;
             }
             node.insert("name".into(), format!("{prefix}{name}{suffix}").into());
         }
@@ -206,7 +209,7 @@ impl Overrides {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct RawProvider {
     #[serde(rename = "type")]
     vehicle: Vehicle,
@@ -242,33 +245,38 @@ pub(crate) struct RawProvider {
 
 #[derive(Default)]
 pub(crate) struct Filters {
-    include: Vec<Regex>,
-    exclude: Vec<Regex>,
+    include: Vec<regexp2::Regex>,
+    exclude: Vec<regexp2::Regex>,
     excluded_types: Vec<String>,
 }
 
 impl Filters {
     pub fn new(include: &str, exclude: &str, excluded_types: &str) -> io::Result<Self> {
-        fn compile(text: &str) -> io::Result<Vec<Regex>> {
+        fn compile(text: &str) -> io::Result<Vec<regexp2::Regex>> {
             if text.is_empty() {
                 return Ok(Vec::new());
             }
             text.split('`')
-                .map(|pattern| Regex::new(pattern).map_err(invalid))
+                .map(|pattern| regexp2::Regex::new(pattern, 0).map_err(invalid))
                 .collect()
         }
         Ok(Self {
             include: compile(include)?,
             exclude: compile(exclude)?,
-            excluded_types: excluded_types
-                .split('|')
-                .map(str::to_ascii_lowercase)
-                .collect(),
+            // An empty `exclude-type` excludes nothing, while `a|` also excludes an empty type.
+            excluded_types: if excluded_types.is_empty() {
+                Vec::new()
+            } else {
+                excluded_types
+                    .split('|')
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            },
         })
     }
 
-    fn matches(regex: &Regex, name: &str) -> bool {
-        regex.is_match(name).unwrap_or(false)
+    fn matches(regex: &regexp2::Regex, name: &str) -> bool {
+        regex.is_match(name)
     }
 
     pub fn allowed(&self, name: &str, kind: &str) -> bool {
@@ -353,6 +361,12 @@ pub(crate) struct SubscriptionInfo {
     expire: i64,
 }
 
+/// Converts a stored `subscription-userinfo` value to the cached JSON form.
+pub(crate) fn subscription_info_json(value: &[u8]) -> Option<Vec<u8>> {
+    let info = SubscriptionInfo::parse(&HeaderValue::from_bytes(value).ok()?)?;
+    serde_json::to_vec(&info).ok()
+}
+
 impl SubscriptionInfo {
     fn parse(value: &HeaderValue) -> Option<Self> {
         if value.is_empty() {
@@ -363,19 +377,28 @@ impl SubscriptionInfo {
             .replace(' ', "");
         let mut info = Self::default();
         for (name, value) in value.split(';').filter_map(|field| field.split_once('=')) {
-            let destination = match name {
-                "upload" => &mut info.upload,
-                "download" => &mut info.download,
-                "total" => &mut info.total,
-                "expire" => &mut info.expire,
-                _ => continue,
-            };
-            if let Ok(value) = value.parse::<i64>() {
-                *destination = value;
+            let parsed = if let Ok(value) = value.parse::<i64>() {
+                value
             } else if let Ok(value) = value.parse::<f64>()
                 && value.is_finite()
             {
-                *destination = value as i64;
+                value as i64
+            } else {
+                // mihomo checks every value before its name and, since v1.19.35, logs it with `%s`.
+                crate::logging::print(
+                    crate::config::LogLevel::Warning,
+                    &format!(
+                        "[Provider] get subscription-userinfo: failed to parse value '{value}'"
+                    ),
+                );
+                continue;
+            };
+            match name {
+                "upload" => info.upload = parsed,
+                "download" => info.download = parsed,
+                "total" => info.total = parsed,
+                "expire" => info.expire = parsed,
+                _ => {}
             }
         }
         Some(info)
@@ -407,6 +430,8 @@ pub(crate) struct ProxyProvider {
     age_secret_key: String,
     state: RwLock<State>,
     refresh: Mutex<()>,
+    /// 远程下载连续失败的次数，成功后归零。
+    failures: AtomicU32,
 }
 
 impl ProxyProvider {
@@ -504,6 +529,7 @@ impl ProxyProvider {
                 subscription_info: None,
             }),
             refresh: Mutex::new(()),
+            failures: AtomicU32::new(0),
         })
     }
 
@@ -519,10 +545,14 @@ impl ProxyProvider {
             let Some(node) = value.as_object() else {
                 continue;
             };
-            let Some(name) = node.get("name").and_then(Value::as_str) else {
+            // The reference only checks the type here with `exclude-type` set; otherwise a
+            // missing or non-string type fails the whole provider in the proxy parser below.
+            let kind = node.get("type").and_then(Value::as_str);
+            if kind.is_none() && !filters.excluded_types.is_empty() {
                 continue;
-            };
-            let Some(kind) = node.get("type").and_then(Value::as_str) else {
+            }
+            let kind = kind.unwrap_or_default();
+            let Some(name) = node.get("name").and_then(Value::as_str) else {
                 continue;
             };
             if !filters.allowed(name, kind) || !seen.insert(name.to_owned()) {
@@ -530,8 +560,9 @@ impl ProxyProvider {
             }
             let mut node = node.clone();
             overrides.apply(&mut node, name, kind)?;
-            let raw =
-                serde_json::from_value::<RawOutbound>(Value::Object(node)).map_err(invalid)?;
+            let mut node = Value::Object(node);
+            crate::config::structure::proxy(&mut node).map_err(invalid)?;
+            let raw = serde_json::from_value::<RawOutbound>(node).map_err(invalid)?;
             entries.push(Arc::new(Entry::parse(raw, directory)?));
         }
         if entries.is_empty() {
@@ -548,9 +579,18 @@ impl ProxyProvider {
         let contents = crate::age::decrypt(contents, &[&self.age_secret_key])
             .map_err(|error| invalid(format!("decrypt config error: {error}")))?;
         let contents = str::from_utf8(&contents).map_err(invalid)?;
-        let values = match serde_saphyr::from_str::<ProxyFile>(contents) {
-            Ok(file) => file.proxies,
-            Err(_) => super::subscription::parse(contents)?,
+        // The reference decodes `proxies` as a list of mappings: any other element fails the
+        // YAML decoding, and the contents are then read as share links.
+        let values = match crate::config::yaml::from_str::<ProxyFile>(contents) {
+            Ok(file)
+                if file
+                    .proxies
+                    .iter()
+                    .all(|value| value.is_object() || value.is_null()) =>
+            {
+                file.proxies
+            }
+            _ => super::subscription::parse(contents)?,
         };
         Self::parse_values(&values, &self.directory, &self.filters, &self.overrides)
     }
@@ -748,6 +788,21 @@ impl ProxyProvider {
         remote: &RemoteProvider,
         snapshot: &Snapshot,
     ) -> io::Result<()> {
+        let result = self.download(cache, remote, snapshot).await;
+        if result.is_ok() {
+            self.failures.store(0, Ordering::Release);
+        } else {
+            self.failures.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    async fn download(
+        &self,
+        cache: &Store,
+        remote: &RemoteProvider,
+        snapshot: &Snapshot,
+    ) -> io::Result<()> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
         let etag = if remote.etag_support() {
             let (mem_etag, hash) = {
@@ -832,17 +887,41 @@ impl ProxyProvider {
                     }
                 }
             },
-            Source::Http { interval, .. } if !interval.is_zero() => {
-                let elapsed = self
-                    .updated_at()
-                    .and_then(|updated| updated.elapsed().ok())
-                    .unwrap_or_default();
-                let mut deadline = Instant::now() + interval.saturating_sub(elapsed);
-                loop {
-                    time::sleep_until(deadline).await;
+            Source::Http {
+                cache,
+                remote,
+                interval,
+            } if !interval.is_zero() => {
+                // 与规则集共用 mihomo 资源获取器的计时：内容早于一个间隔时先强制刷新，
+                // 首个定时器随后立即到期；失败后按退避间隔重试。
+                let interval = *interval;
+                let updated_at = self.updated_at();
+                let mut wait = remote::first_wait(interval, updated_at);
+                let stale = updated_at.is_some_and(|updated| {
+                    updated.elapsed().is_ok_and(|elapsed| elapsed > interval)
+                });
+                if stale {
                     let _active = active.read().await;
-                    let _ = self.refresh(snapshot).await;
-                    deadline = Instant::now() + *interval;
+                    let _refresh = self.refresh.lock().await;
+                    let _ = self.fetch(cache, remote, snapshot).await;
+                }
+                loop {
+                    let failures = self.failures.load(Ordering::Acquire);
+                    if let Some(backoff) = remote::backoff(interval, failures) {
+                        wait = wait.min(backoff);
+                    }
+                    let updated_at = self.updated_at();
+                    time::sleep(wait).await;
+                    let _active = active.read().await;
+                    let _refresh = self.refresh.lock().await;
+                    let current = self.updated_at();
+                    if current != updated_at {
+                        // 期间已手动刷新，按新的更新时间重新计时。
+                        wait = remote::first_wait(interval, current);
+                        continue;
+                    }
+                    let _ = self.fetch(cache, remote, snapshot).await;
+                    wait = interval;
                 }
             }
             Source::Http { .. } => {}

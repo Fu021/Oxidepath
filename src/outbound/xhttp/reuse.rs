@@ -121,8 +121,13 @@ impl Pool {
                             .state
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        (entry.is_open() && state.available(self.limits.concurrency))
-                            .then_some((state.usage, entry))
+                        // Since mihomo v1.19.35 a busy entry past `h-max-reusable-secs` is not picked.
+                        (entry.is_open()
+                            && state.available(self.limits.concurrency)
+                            && state
+                                .expires
+                                .is_none_or(|deadline| Instant::now() <= deadline))
+                        .then_some((state.usage, entry))
                     })
                     .min_by_key(|(usage, _)| *usage)
                     .map(|(_, entry)| Arc::clone(entry))

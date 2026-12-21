@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(in crate::dns) struct RawFallbackFilter {
     geoip: bool,
     geoip_code: String,

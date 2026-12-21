@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        BoxedProxyStream, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         statistics::make_id,
         sudoku::{
             self, Aead, Client, KIP_OPEN_TCP, KIP_START_MUX, KIP_START_UOT, Settings, Stream,
@@ -233,7 +233,7 @@ impl Sudoku {
         tls_name: Option<&str>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let (mut socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
-            let (socket, remote) = dial_endpoint_with(
+            let (socket, remote) = dial_server(
                 endpoint,
                 config,
                 resolver.map(Arc::as_ref),

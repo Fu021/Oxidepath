@@ -33,6 +33,7 @@ pub struct RemoteProvider {
     headers: HeaderMap,
     limit: usize,
     etag_support: bool,
+    zero_trust: bool,
 }
 
 pub enum Download {
@@ -78,7 +79,14 @@ impl RemoteProvider {
             headers: parsed,
             limit,
             etag_support,
+            zero_trust: false,
         })
+    }
+
+    /// Verifies HTTPS origins only against the embedded Mozilla roots.
+    pub(crate) fn zero_trust(mut self) -> Self {
+        self.zero_trust = true;
+        self
     }
 
     pub(crate) fn etag_support(&self) -> bool {
@@ -113,6 +121,20 @@ impl RemoteProvider {
         .await??
         else {
             return Err(io::Error::other("unexpected 304 database response"));
+        };
+        Ok(contents)
+    }
+
+    /// Downloads a successful response body within `limit`.
+    pub(crate) async fn download_within(
+        &self,
+        snapshot: &Snapshot,
+        limit: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let Download::Changed { contents, .. } =
+            time::timeout(limit, self.fetch(Some(snapshot), None, async |_| {}, true)).await??
+        else {
+            return Err(io::Error::other("unexpected conditional response"));
         };
         Ok(contents)
     }
@@ -155,8 +177,14 @@ impl RemoteProvider {
         let mut url = self.url.clone();
         let mut redirects = 0;
         let (response, _connection) = loop {
-            let (response, connection) =
-                http::get(snapshot, &self.proxy, &url, headers.clone()).await?;
+            let (response, connection) = http::get(
+                snapshot,
+                &self.proxy,
+                &url,
+                headers.clone(),
+                self.zero_trust,
+            )
+            .await?;
             if !matches!(
                 response.status(),
                 StatusCode::MOVED_PERMANENTLY
@@ -250,6 +278,34 @@ struct EtagEntry {
 
 static ETAG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// mihomo 资源获取器在连续失败 `failures` 次后的重试间隔：从 `min(10 秒, interval)` 起每次翻倍，
+/// 不超过 `interval`。没有失败时返回 `None`。
+pub(crate) fn backoff(interval: Duration, failures: u32) -> Option<Duration> {
+    if failures == 0 {
+        return None;
+    }
+    let min = interval.min(Duration::from_secs(10));
+    if min >= interval {
+        return Some(interval);
+    }
+    let scaled = min.as_secs_f64() * 2f64.powi(failures.min(64) as i32);
+    Some(if scaled >= interval.as_secs_f64() {
+        interval
+    } else {
+        Duration::from_secs_f64(scaled).max(min)
+    })
+}
+
+/// 订阅定时器按更新时间计算的等待时间，没有更新时间时立即到期。
+pub(crate) fn first_wait(
+    interval: Duration,
+    updated_at: Option<std::time::SystemTime>,
+) -> Duration {
+    updated_at.map_or(Duration::ZERO, |updated| {
+        interval.saturating_sub(updated.elapsed().unwrap_or_default())
+    })
+}
+
 pub(crate) fn content_hash(bytes: &[u8]) -> [u8; 32] {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }
@@ -305,5 +361,26 @@ pub(crate) fn store_etag(directory: &Path, url: &str, hash: &[u8; 32], etag: Opt
     use std::io::Write;
     if temp.write_all(&bytes).is_ok() && temp.as_file().sync_all().is_ok() {
         let _ = temp.persist(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::backoff;
+
+    #[test]
+    fn backoff_follows_reference_fetcher() {
+        let secs = Duration::from_secs;
+        assert_eq!(backoff(secs(300), 0), None);
+        let steps: Vec<_> = (1..=5)
+            .map(|failures| backoff(secs(300), failures).unwrap())
+            .collect();
+        assert_eq!(steps, [secs(20), secs(40), secs(80), secs(160), secs(300)]);
+        // Intervals up to 10 seconds retry at the interval itself.
+        assert_eq!(backoff(secs(5), 3), Some(secs(5)));
+        assert_eq!(backoff(secs(15), 1), Some(secs(15)));
+        assert_eq!(backoff(secs(3600), u32::MAX), Some(secs(3600)));
     }
 }

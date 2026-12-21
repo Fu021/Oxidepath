@@ -456,7 +456,7 @@ mod tests {
 
     /// Digests produced by mihomo's own table code for the same inputs.
     #[test]
-    fn tables_match_mihomo() {
+    fn tables_match_reference() {
         let cases = [
             (
                 "fixture-key",

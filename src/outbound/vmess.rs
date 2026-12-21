@@ -15,8 +15,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        mkcp,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy, mkcp,
         statistics::make_id,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
@@ -387,7 +386,7 @@ impl Vmess {
         }
         if self.dialer_proxy.is_empty() {
             let (socket, remote) =
-                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+                dial_server(&self.server, config, dns, Some(&self.dialing)).await?;
             let stream = self
                 .open_transport(socket, &handshake.request, config, dns)
                 .await?;
@@ -409,7 +408,7 @@ impl Vmess {
         let dns = resolver.map(Arc::as_ref);
         let (socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
             let (socket, remote) =
-                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+                dial_server(&self.server, config, dns, Some(&self.dialing)).await?;
             (Box::new(socket), remote)
         } else {
             dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?
@@ -456,7 +455,7 @@ impl Vmess {
         self.dialing.order_addresses(&mut addresses);
         let address = addresses
             .into_iter()
-            .find(|address| !config.listens_on(*address, true))
+            .next()
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let association = if self.dialer_proxy.is_empty() {
             super::socks5::direct_datagrams(address, &self.dialing).await?
@@ -518,7 +517,7 @@ impl Vmess {
             self.dial_datagram(config, resolver).await?
         } else if self.dialer_proxy.is_empty() {
             let (socket, remote) =
-                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
+                dial_server(&self.server, config, dns, Some(&self.dialing)).await?;
             (Box::new(socket), remote)
         } else {
             dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?

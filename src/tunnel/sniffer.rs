@@ -4,14 +4,17 @@ use std::{
     collections::HashMap,
     error::Error,
     io::{self, Cursor},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     pin::Pin,
+    sync::Mutex,
     task::{Context, Poll},
     time::Duration,
 };
 
 use futures_util::FutureExt;
 use ipnet::IpNet;
+use lru::LruCache;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf, join, sink},
@@ -34,6 +37,10 @@ use super::Target;
 const LIMIT: usize = 64 * 1024;
 const READ_WINDOW: Duration = Duration::from_secs(1);
 const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// mihomo stops sniffing a TCP destination after more than this many failures in a row.
+const FAILURE_LIMIT: u8 = 5;
+const FAILURE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+const FAILURE_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -105,6 +112,18 @@ pub(crate) struct Sniffer {
     skip_domain: Domains,
     skip_source: Addresses,
     skip_destination: Addresses,
+    /// Failed TCP sniffs per destination and when the count expires. Like mihomo's LRU, a
+    /// failure refreshes the age and a lookup does not.
+    failures: Mutex<LruCache<SocketAddr, (u8, Instant)>>,
+}
+
+enum Sniffed {
+    Found(Detected),
+    /// A host in `skip-domain`, which neither counts as a failure nor clears one.
+    Skipped,
+    Failed,
+    /// The client closed before sending a byte, which says nothing about the destination.
+    Closed,
 }
 
 pub(crate) struct Detected {
@@ -179,6 +198,7 @@ impl RawSniffer {
             skip_domain: Domains::parse(self.skip_domain, sources)?,
             skip_source: Addresses::parse(self.skip_src_address, sources)?,
             skip_destination: Addresses::parse(self.skip_dst_address, sources)?,
+            failures: Mutex::new(LruCache::new(FAILURE_CAPACITY)),
         })
     }
 }
@@ -359,10 +379,82 @@ impl Sniffer {
             return None;
         }
 
-        if prefix.is_empty() && !read_more(stream, prefix, Instant::now() + READ_WINDOW).await {
-            return None;
+        let destination = target
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip.to_canonical(), target.port));
+        // `force-domain` hosts are always sniffed and never counted.
+        let counted = destination.filter(|_| !self.forced(target, config, resolver));
+        if let Some(destination) = counted {
+            let mut failures = self
+                .failures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match failures.peek(&destination) {
+                Some(&(_, expires)) if expires <= Instant::now() => {
+                    failures.pop(&destination);
+                }
+                Some(&(count, _)) => {
+                    failures.promote(&destination);
+                    if count > FAILURE_LIMIT {
+                        return None;
+                    }
+                }
+                None => {}
+            }
         }
-        let protocol = if prefix[0] == 22 { tls? } else { http? };
+        let sniffed = Self::detect(stream, prefix, http, tls, &self.skip_domain, config).await;
+        if let Some(destination) = counted {
+            let mut failures = self
+                .failures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match &sniffed {
+                Sniffed::Found(_) => {
+                    failures.pop(&destination);
+                }
+                Sniffed::Failed => {
+                    let now = Instant::now();
+                    let count = failures
+                        .peek(&destination)
+                        .filter(|(_, expires)| *expires > now)
+                        .map_or(0, |(count, _)| *count);
+                    failures.put(
+                        destination,
+                        (
+                            count.saturating_add(1).min(FAILURE_LIMIT + 1),
+                            now + FAILURE_AGE,
+                        ),
+                    );
+                }
+                Sniffed::Skipped | Sniffed::Closed => {}
+            }
+        }
+        match sniffed {
+            Sniffed::Found(detected) => Some(detected),
+            Sniffed::Skipped | Sniffed::Failed | Sniffed::Closed => None,
+        }
+    }
+
+    async fn detect(
+        stream: &mut (impl AsyncRead + Unpin),
+        prefix: &mut Vec<u8>,
+        http: Option<&Probe>,
+        tls: Option<&Probe>,
+        skip_domain: &Domains,
+        config: &Config,
+    ) -> Sniffed {
+        if prefix.is_empty() {
+            match read_more(stream, prefix, Instant::now() + READ_WINDOW).await {
+                Read::Data => {}
+                Read::Closed => return Sniffed::Closed,
+                Read::Failed => return Sniffed::Failed,
+            }
+        }
+        let Some(protocol) = (if prefix[0] == 22 { tls } else { http }) else {
+            return Sniffed::Failed;
+        };
         let deadline = Instant::now() + READ_WINDOW;
         loop {
             let result = match protocol.protocol {
@@ -373,17 +465,33 @@ impl Sniffer {
             match result {
                 Ok(Some(host)) => {
                     let host = lower_simple(host.trim_end_matches('.'));
-                    if !valid_host(&host) || self.skip_domain.matches(&host, config) {
-                        return None;
+                    if !valid_host(&host) || skip_domain.matches(&host, config) {
+                        return Sniffed::Skipped;
                     }
-                    return Some(Detected {
+                    return Sniffed::Found(Detected {
                         host,
                         override_destination: protocol.override_destination,
                     });
                 }
-                Ok(None) if read_more(stream, prefix, deadline).await => {}
-                _ => return None,
+                Ok(None) if matches!(read_more(stream, prefix, deadline).await, Read::Data) => {}
+                _ => return Sniffed::Failed,
             }
+        }
+    }
+
+    /// Whether `force-domain` matches the target host or the host recovered from its address.
+    fn forced(&self, target: &Target, config: &Config, resolver: Option<&Resolver>) -> bool {
+        let Ok(address) = target.host.parse::<IpAddr>() else {
+            return self.force_domain.matches(&target.host, config);
+        };
+        match resolver
+            .and_then(|resolver| resolver.recover_host(address.to_canonical()).ok())
+            .flatten()
+        {
+            Some(MappedHost::Real(host) | MappedHost::Fake(host)) => {
+                self.force_domain.matches(&host, config)
+            }
+            None => false,
         }
     }
 
@@ -426,22 +534,41 @@ impl Sniffer {
     }
 }
 
+enum Read {
+    Data,
+    /// End of stream or one of the errors sing's `IsClosed` treats as a closed connection.
+    Closed,
+    Failed,
+}
+
 async fn read_more(
     stream: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
     deadline: Instant,
-) -> bool {
+) -> Read {
     let mut chunk = [0; 4096];
     let limit = chunk.len().min(LIMIT.saturating_sub(prefix.len()));
     if limit == 0 {
-        return false;
+        return Read::Failed;
     }
     match timeout_at(deadline, stream.read(&mut chunk[..limit])).await {
-        Ok(Ok(count)) if count > 0 => {
+        Ok(Ok(0)) => Read::Closed,
+        Ok(Ok(count)) => {
             prefix.extend_from_slice(&chunk[..count]);
-            true
+            Read::Data
         }
-        _ => false,
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            ) =>
+        {
+            Read::Closed
+        }
+        _ => Read::Failed,
     }
 }
 

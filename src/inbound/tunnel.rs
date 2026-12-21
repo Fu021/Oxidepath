@@ -206,14 +206,31 @@ pub(crate) async fn serve_udp(
     .await
 }
 
+/// Like mihomo's `preResolve`: `localhost` listens on 127.0.0.1, an empty host on
+/// every address, and other host names are rejected instead of resolved.
+fn pre_resolve(address: &str) -> io::Result<String> {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return Ok(address.to_owned());
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare {
+        "localhost" => Ok(format!("127.0.0.1:{port}")),
+        "" => Ok(format!("[::]:{port}")),
+        _ if bare.parse::<std::net::IpAddr>().is_ok() => Ok(address.to_owned()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid network address: {address}"),
+        )),
+    }
+}
+
 pub(crate) async fn bind(tunnel: &Tunnel, tcp_options: TcpOptions) -> io::Result<Bound> {
+    let address = pre_resolve(&tunnel.address)?;
     if tunnel.udp {
-        UdpSocket::bind(tunnel.address.as_str())
-            .await
-            .map(Bound::Udp)
+        UdpSocket::bind(address.as_str()).await.map(Bound::Udp)
     } else {
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in lookup_host(tunnel.address.as_str()).await? {
+        for address in lookup_host(address.as_str()).await? {
             match bind_tcp_listener(address, 0, tcp_options) {
                 Ok(listener) => return Ok(Bound::Tcp(listener)),
                 Err(error) => last = error,
@@ -226,4 +243,18 @@ pub(crate) async fn bind(tunnel: &Tunnel, tcp_options: TcpOptions) -> io::Result
 pub(crate) enum Bound {
     Tcp(TcpListener),
     Udp(UdpSocket),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pre_resolve;
+
+    #[test]
+    fn resolves_listen_hosts_like_reference() {
+        assert_eq!(pre_resolve("localhost:1").unwrap(), "127.0.0.1:1");
+        assert_eq!(pre_resolve(":2").unwrap(), "[::]:2");
+        assert_eq!(pre_resolve("[::1]:3").unwrap(), "[::1]:3");
+        assert_eq!(pre_resolve("127.0.0.2:4").unwrap(), "127.0.0.2:4");
+        assert!(pre_resolve("ip6-localhost:5").is_err());
+    }
 }

@@ -5,7 +5,6 @@ use std::{
 };
 
 use axum::{body::Bytes, http::Uri};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
 use tokio_util::either::Either;
@@ -38,7 +37,11 @@ pub(super) async fn accept<Stream: AsyncRead + AsyncWrite + Unpin>(
         .map_err(io::Error::other)?;
     if uri.path() != path && !(path.ends_with('/') && uri.path().starts_with(path)) {
         stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                  X-Content-Type-Options: nosniff\r\nConnection: close\r\n\
+                  Content-Length: 19\r\n\r\n404 page not found\n",
+            )
             .await?;
         stream.shutdown().await?;
         return Err(invalid("unknown WebSocket path"));
@@ -51,8 +54,20 @@ pub(super) async fn accept<Stream: AsyncRead + AsyncWrite + Unpin>(
             .map(|header| header.value)
             .unwrap_or_default()
     };
+    // mihomo v1.19.35 answers a request without a WebSocket upgrade with 400 instead of 101.
+    if !field("upgrade").eq_ignore_ascii_case(b"websocket") {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                  X-Content-Type-Options: nosniff\r\nConnection: close\r\n\
+                  Content-Length: 12\r\n\r\nBad Request\n",
+            )
+            .await?;
+        stream.shutdown().await?;
+        return Err(invalid("not a websocket upgrade request"));
+    }
     let key = field("sec-websocket-key");
-    let raw = field("upgrade") == b"websocket" && key.is_empty();
+    let raw = key.is_empty();
     let (accept, early_data) = handshake(raw, key, field("sec-websocket-protocol"));
     let mut response =
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n"
@@ -79,7 +94,11 @@ pub(super) fn handshake(raw: bool, key: &[u8], early_data: &[u8]) -> (Option<Str
         .replace('+', "-")
         .replace('/', "_")
         .replace('=', "");
-    let early_data = Bytes::from(URL_SAFE_NO_PAD.decode(early_data).unwrap_or_default());
+    let early_data = Bytes::from(
+        crate::go_base64::RAW_URL
+            .decode(early_data)
+            .unwrap_or_default(),
+    );
     (accept, early_data)
 }
 

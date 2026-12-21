@@ -1,4 +1,4 @@
-//! Browser-like WebSocket request headers that mihomo v1.19.34 uses for share links and
+//! Browser-like WebSocket request headers that mihomo v1.19.35 uses for share links and
 //! plain VLESS WebSocket connections without a `Host` header.
 
 use rand::{
@@ -303,7 +303,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn random_hosts_follow_mihomo_layout() {
+    fn random_hosts_follow_reference_layout() {
         for _ in 0..64 {
             let host = host();
             let (label, suffix) = host.split_at(17);

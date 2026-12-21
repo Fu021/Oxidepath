@@ -82,6 +82,8 @@ def exercise_snell_inbound(binary, reference, running_service, socks_address):
             ("v6", 6, {}, {}),
             ("v6-unshaped", 6, {"mode": "unshaped"}, {"mode": "unshaped"}),
             ("v6-unsafe-raw", 6, {"mode": "unsafe-raw"}, {"mode": "unsafe-raw"}),
+            # Since v1.19.35 the v6 client sends `userkey` as the request's client ID.
+            ("v6-userkey", 6, {}, {"userkey": "alice"}),
             ("obfs-http", 4, {"obfs-opts": {"mode": "http", "host": "cover.test"}},
                 {"obfs-opts": {"mode": "http", "host": "cover.test"}}),
             ("obfs-tls", 4, {"obfs-opts": {"mode": "tls", "host": "cover.test"}},
@@ -140,6 +142,8 @@ def exercise_snell_inbound(binary, reference, running_service, socks_address):
                             snell_probe(proxy, host, origin, b"reuse", half_close=True) for host in REUSE_TARGETS
                         ]
                         results[f"{prefix}-reuse"] = {"echo": echoed, "connections": tap.requests.qsize()}
+                    if label == "v6-userkey":
+                        results[f"{prefix}-metadata"] = observe_metadata(proxy, controller, origin)
                     if label == "v6-unsafe-raw":
                         results[f"{prefix}-commands"] = observe_raw(upstream, origin, controller)
                     if label == "obfs-http":

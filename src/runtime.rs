@@ -33,7 +33,7 @@ use crate::{
         tunnel::{self, Bound, Tunnel},
         vmess as vmess_inbound,
     },
-    ntp,
+    logging, ntp,
     outbound::SelectError,
     rules::geodata::Geodata,
     tunnel::statistics::Manager,
@@ -131,7 +131,7 @@ pub async fn run(
         && let Err(error) = shell(script).await
     {
         // mihomo treats this as fatal and skips post-down.
-        eprintln!("oxidepath: post-up script error: {error}");
+        logging::fatal(&format!("post-up script error: {error}"));
         std::process::exit(1);
     }
     let ticker = tokio::spawn(Arc::clone(&manager).tick());
@@ -160,7 +160,10 @@ pub async fn run(
                         controllers.restart(config, previous_tcp, &runtime, &manager).await;
                         runtime.initialize_ui().await;
                     }
-                    Err(error) => eprintln!("oxidepath: Parse config error: {error}"),
+                    Err(error) => logging::print(
+                        LogLevel::Error,
+                        &format!("Parse config error: {error}"),
+                    ),
                 }
             }
         }
@@ -180,12 +183,15 @@ pub async fn run(
     if result.is_ok() {
         crate::iptables::cleanup().await;
     }
+    if matches!(result, Ok(None)) {
+        logging::print(LogLevel::Warning, "Oxidepath shutting down");
+    }
     // Listeners are still open, as when mihomo runs post-down.
     if matches!(result, Ok(None))
         && let Some(script) = scripts.post_down
         && let Err(error) = shell(script).await
     {
-        eprintln!("oxidepath: post-down script error: {error}");
+        logging::print(LogLevel::Error, &format!("post-down script error: {error}"));
     }
     result
 }
@@ -221,6 +227,7 @@ impl Snapshot {
 
     fn new(mut config: Config, manager: &Arc<Manager>, loading: Arc<AtomicBool>) -> Self {
         config.configure_egress();
+        log_applied(&config);
         config.restore_proxy_selection();
         config.connection_manager = Some(Arc::clone(manager));
         let config = Arc::new(config);
@@ -233,17 +240,23 @@ impl Snapshot {
     }
 
     async fn initialize_providers(&self) {
-        let warn = self.config.log_level() >= LogLevel::Warning;
+        // mihomo 的 `default` 是装载全部节点的兼容订阅，先于各订阅初始化。
+        logging::print(LogLevel::Info, "Start initial compatible provider default");
         join_all(
             self.config
                 .outbounds
                 .providers
                 .values()
                 .map(|provider| async move {
-                    if let Err(error) = provider.initialize(self).await
-                        && warn
-                    {
-                        eprintln!("oxidepath: proxy provider {:?}: {error}", provider.name);
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("Start initial provider {}", provider.name),
+                    );
+                    if let Err(error) = provider.initialize(self).await {
+                        logging::print(
+                            LogLevel::Error,
+                            &format!("initial proxy provider {} error: {error}", provider.name),
+                        );
                     }
                 }),
         )
@@ -253,10 +266,12 @@ impl Snapshot {
                 .rule_providers
                 .iter()
                 .map(|(name, provider)| async move {
-                    if let Err(error) = provider.initialize(self).await
-                        && warn
-                    {
-                        eprintln!("oxidepath: rule provider {name:?}: {error}");
+                    logging::print(LogLevel::Info, &format!("Start initial provider {name}"));
+                    if let Err(error) = provider.initialize(self).await {
+                        logging::print(
+                            LogLevel::Error,
+                            &format!("initial rule provider {name} error: {error}"),
+                        );
                     }
                 }),
         )
@@ -264,9 +279,44 @@ impl Snapshot {
     }
 }
 
+/// The addresses a named `tunnel` listener has bound, logged once all of them listen.
+struct NamedTunnelLog {
+    name: Arc<str>,
+    target: String,
+    tcp: Vec<String>,
+    udp: Vec<String>,
+    failed: bool,
+}
+
+/// mihomo 应用配置时按新的日志级别记录认证、嗅探与拨号设置。
+fn log_applied(config: &Config) {
+    if config.inbound.usernames().is_some() {
+        logging::print(LogLevel::Info, "Authentication of local server updated");
+    }
+    logging::print(
+        LogLevel::Info,
+        if config.sniffer.enabled {
+            "Sniffer is loaded and working"
+        } else {
+            "Sniffer is closed"
+        },
+    );
+    let dialing = config.dialing();
+    if dialing.tcp_concurrent {
+        logging::print(LogLevel::Info, "Use tcp concurrent");
+    }
+    if dialing.routing_mark > 0 {
+        logging::print(
+            LogLevel::Info,
+            &format!("Use routing mark: {:#x}", dialing.routing_mark),
+        );
+    }
+}
+
 struct Services {
     named: HashMap<Arc<str>, Arc<NamedListener>>,
     legacy: [Option<legacy::Active>; 3],
+    legacy_orphans: Vec<(Arc<str>, Arc<NamedListener>)>,
     inbounds: HashMap<Binding, InboundService>,
     tunnels: HashMap<Tunnel, TunnelService>,
     #[cfg(target_os = "linux")]
@@ -365,6 +415,7 @@ impl Runtime {
             services: Arc::new(Mutex::new(Services {
                 named: HashMap::new(),
                 legacy: Default::default(),
+                legacy_orphans: Vec::new(),
                 inbounds: HashMap::new(),
                 tunnels: HashMap::new(),
                 #[cfg(target_os = "linux")]
@@ -767,13 +818,42 @@ impl Runtime {
         let mark = dns.listen_routing_mark;
         let options = config.inbound_tcp;
         let mut tasks = Vec::with_capacity(2);
-        match address.bind_tcp(mark, options) {
-            Ok(tcp) => tasks.push(self.supervise(dns::serve_tcp(tcp, Arc::clone(self)))),
-            Err(error) => eprintln!("oxidepath: bind DNS TCP {}: {error}", address.address),
-        }
+        let requested = &address.requested;
         match address.bind_udp(mark, options) {
-            Ok(udp) => tasks.push(self.supervise(dns::serve_udp(udp, Arc::clone(self)))),
-            Err(error) => eprintln!("oxidepath: bind DNS UDP {}: {error}", address.address),
+            Ok(udp) => {
+                if let Ok(local) = udp.local_addr() {
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("DNS server(UDP) listening at: {local}"),
+                    );
+                }
+                tasks.push(self.supervise(dns::serve_udp(udp, Arc::clone(self))));
+            }
+            Err(error) => logging::print(
+                LogLevel::Error,
+                &format!(
+                    "Start DNS server(UDP) error: {}",
+                    logging::go_listen_error("udp", requested, &error)
+                ),
+            ),
+        }
+        match address.bind_tcp(mark, options) {
+            Ok(tcp) => {
+                if let Ok(local) = tcp.local_addr() {
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("DNS server(TCP) listening at: {local}"),
+                    );
+                }
+                tasks.push(self.supervise(dns::serve_tcp(tcp, Arc::clone(self))));
+            }
+            Err(error) => logging::print(
+                LogLevel::Error,
+                &format!(
+                    "Start DNS server(TCP) error: {}",
+                    logging::go_listen_error("tcp", requested, &error)
+                ),
+            ),
         }
         services.dns = Some((address.clone(), tasks));
     }
@@ -792,23 +872,62 @@ impl Runtime {
         for key in removed {
             services.tunnels.remove(&key).unwrap().stop().await;
         }
+        // 命名转发监听器全部地址就绪后才记一条，地址先列 TCP 再列 UDP。
+        let mut named: Vec<NamedTunnelLog> = Vec::new();
         for key in wanted {
             if services.tunnels.contains_key(key) {
                 continue;
             }
+            let target = if key.target.host.contains(':') {
+                format!("[{}]:{}", key.target.host, key.target.port)
+            } else {
+                format!("{}:{}", key.target.host, key.target.port)
+            };
+            let network = if key.udp { "udp" } else { "tcp" };
+            let entry = (!key.name.is_empty()).then(|| {
+                if named.last().is_none_or(|entry| entry.name != key.name) {
+                    named.push(NamedTunnelLog {
+                        name: Arc::clone(&key.name),
+                        target: target.clone(),
+                        tcp: Vec::new(),
+                        udp: Vec::new(),
+                        failed: false,
+                    });
+                }
+                named.len() - 1
+            });
             let bound = match tunnel::bind(key, snapshot.config.inbound_tcp).await {
                 Ok(bound) => bound,
                 Err(error) => {
-                    if snapshot.config.log_level() >= LogLevel::Error {
-                        let network = if key.udp { "udp" } else { "tcp" };
-                        eprintln!(
-                            "oxidepath: start tunnel {network}/{}:{} at {}: {error}",
-                            key.target.host, key.target.port, key.address
-                        );
-                    }
+                    let error = logging::go_listen_error(network, &key.address, &error);
+                    let message = match entry {
+                        None => format!("Start tunnel {target} error: {error}"),
+                        Some(index) if !named[index].failed => {
+                            named[index].failed = true;
+                            format!("Listener {} listen err: {error}", key.name)
+                        }
+                        Some(_) => continue,
+                    };
+                    logging::print(LogLevel::Error, &message);
                     continue;
                 }
             };
+            let local = match &bound {
+                Bound::Tcp(listener) => listener.local_addr(),
+                Bound::Udp(socket) => socket.local_addr(),
+            }
+            .map_or_else(|_| key.address.clone(), |local| local.to_string());
+            match entry {
+                None => logging::print(
+                    LogLevel::Info,
+                    &format!(
+                        "Tunnel({network}/{target}) proxy {} listening at: {local}",
+                        key.proxy
+                    ),
+                ),
+                Some(index) if key.udp => named[index].udp.push(format!("udp://{local}")),
+                Some(index) => named[index].tcp.push(format!("tcp://{local}")),
+            }
             let tunnel = Arc::new(key.clone());
             let runtime = Arc::clone(self);
             let manager = Arc::clone(&self.manager);
@@ -827,6 +946,22 @@ impl Runtime {
             services
                 .tunnels
                 .insert(key.clone(), TunnelService { stop, task });
+        }
+        for NamedTunnelLog {
+            name,
+            target,
+            tcp,
+            udp,
+            failed,
+        } in named
+        {
+            if !failed {
+                let addresses = [tcp, udp].concat().join(",");
+                logging::print(
+                    LogLevel::Info,
+                    &format!("Tunnel[{name}]({target})proxy listening at: {addresses}"),
+                );
+            }
         }
     }
 
@@ -924,14 +1059,16 @@ impl Runtime {
                     task,
                 })
             }
-            Err(error) if snapshot.config.log_level() >= LogLevel::Error => {
-                match listener_name {
-                    Some(name) => eprintln!("oxidepath: start TUN listener {name:?}: {error}"),
-                    None => eprintln!("oxidepath: start TUN: {error}"),
-                }
+            Err(error) => {
+                logging::print(
+                    LogLevel::Error,
+                    &match listener_name {
+                        Some(name) => format!("Listener {name} listen err: {error}"),
+                        None => format!("Start TUN listening error: {error}"),
+                    },
+                );
                 None
             }
-            Err(_) => None,
         }
     }
 
@@ -1013,11 +1150,32 @@ async fn bind_listeners(
             stop_named(services, name).await;
         }
         let before = pending.len();
+        let mut failed = listener.start_error.is_some();
+        if let Some(error) = &listener.start_error {
+            logging::print(
+                LogLevel::Error,
+                &format!("Listener {name} listen err: {error}"),
+            );
+        }
         for key in listener.bindings() {
             if let Err(error) = bind_named(key, config.inbound_tcp, &mut pending) {
-                eprintln!("oxidepath: listener {name}: {error}");
+                logging::print(
+                    LogLevel::Error,
+                    &format!("Listener {name} listen err: {error}"),
+                );
+                failed = true;
                 break;
             }
+        }
+        if !failed && pending.len() > before {
+            let (kind, suffix) = listener.protocol.listener_label();
+            logging::print(
+                LogLevel::Info,
+                &format!(
+                    "{kind}[{name}] {suffix} listening at: {}",
+                    listening_addresses(listener.protocol, &pending[before..]).join(",")
+                ),
+            );
         }
         // A failed replacement leaves the previous registration closed.
         // Keep ownership of partial starts so explicit removal closes them.
@@ -1088,7 +1246,8 @@ async fn bind_legacy(
 ) -> Vec<(Binding, BoundInbound)> {
     let mut pending = Vec::new();
     let requested = settings.requested(directory);
-    for (slot, requested) in services.legacy.iter_mut().zip(requested) {
+    let kinds = ["ShadowSocks", "Vmess", "Tuic"];
+    for ((slot, requested), kind) in services.legacy.iter_mut().zip(requested).zip(kinds) {
         if let (Some(active), Some(requested)) = (&*slot, &requested)
             && active.identity == requested.identity
         {
@@ -1111,7 +1270,10 @@ async fn bind_legacy(
         let listener = match requested.listener {
             Ok(listener) => Arc::new(listener),
             Err(error) => {
-                eprintln!("oxidepath: legacy inbound: {error}");
+                logging::print(
+                    LogLevel::Error,
+                    &format!("Start {kind} server error: {error}"),
+                );
                 continue;
             }
         };
@@ -1120,8 +1282,27 @@ async fn bind_legacy(
             .bindings()
             .try_for_each(|key| bind_named(key, config.inbound_tcp, &mut bound));
         if let Err(error) = started {
-            eprintln!("oxidepath: listener {}: {error}", listener.name);
+            logging::print(
+                LogLevel::Error,
+                &format!("Start {kind} server error: {error}"),
+            );
+            // mihomo 不关闭已监听的前序地址，之后也不再管理它们，直到进程退出。
+            if !bound.is_empty() {
+                let alias: Arc<str> =
+                    format!("{}\0{}", listener.name, services.legacy_orphans.len()).into();
+                for (key, _) in &mut bound {
+                    key.name = Some(Arc::clone(&alias));
+                }
+                services.legacy_orphans.push((alias, listener));
+                pending.extend(bound);
+            }
             continue;
+        }
+        for address in listening_addresses(listener.protocol, &bound) {
+            logging::print(
+                LogLevel::Info,
+                &format!("{kind} proxy listening at: {address}"),
+            );
         }
         pending.extend(bound);
         *slot = Some(legacy::Active {
@@ -1133,6 +1314,7 @@ async fn bind_legacy(
     *config.legacy.write().unwrap() = legacy::State {
         settings,
         active: services.legacy.clone(),
+        orphans: services.legacy_orphans.clone(),
     };
     pending
 }
@@ -1175,34 +1357,99 @@ async fn bind_defaults(
             *port = 0;
             continue;
         };
+        let (server, listening) = default_listener_names(*protocol);
+        let failed = |error: &io::Error| {
+            logging::print(
+                LogLevel::Error,
+                &format!("Start {server} server error: {error}"),
+            );
+        };
         let tcp = match bind_inbound_tcp(&key, config.inbound_tcp) {
             Ok(tcp) => tcp,
             Err(error) => {
-                eprintln!("oxidepath: {error}");
+                // mihomo 的 HTTP 入站在返回前和延迟函数里各记一次。
+                if *protocol == Protocol::HttpConnect {
+                    failed(&error);
+                }
+                failed(&error);
                 *port = 0;
                 continue;
             }
         };
+        let local = tcp
+            .local_addr()
+            .map_or_else(|_| key.address.to_string(), |local| local.to_string());
         let udp = match key.udp.then(|| bind_inbound_udp(&key)).transpose() {
             Ok(socket) => socket,
-            Err(error) => {
-                eprintln!("oxidepath: {error}");
-                match protocol {
-                    Protocol::Mixed => continue,
-                    Protocol::Socks5 => {
-                        *port = 0;
-                        continue;
-                    }
-                    _ => None,
+            Err(error) => match protocol {
+                Protocol::Mixed => {
+                    failed(&error);
+                    continue;
                 }
-            }
+                Protocol::Socks5 => {
+                    failed(&error);
+                    *port = 0;
+                    continue;
+                }
+                // 透明代理的 UDP 失败只告警，监听成功后延迟函数仍按错误记一次。
+                _ => {
+                    logging::print(
+                        LogLevel::Warning,
+                        &format!("Failed to start {server} UDP Listener: {error}"),
+                    );
+                    logging::print(LogLevel::Info, &format!("{listening} {local}"));
+                    failed(&error);
+                    key.udp = false;
+                    defaults.active.push(key.clone());
+                    pending.push((key, BoundInbound::Tcp(tcp, None)));
+                    continue;
+                }
+            },
         };
+        logging::print(LogLevel::Info, &format!("{listening} {local}"));
         key.udp = udp.is_some();
         defaults.active.push(key.clone());
         pending.push((key, BoundInbound::Tcp(tcp, udp)));
     }
     *config.inbound.defaults.write().unwrap() = defaults;
     pending
+}
+
+/// The addresses mihomo lists for a started listener: one socket per address,
+/// then the UDP sockets of Shadowsocks and TrustTunnel listeners.
+fn listening_addresses(protocol: Protocol, bound: &[(Binding, BoundInbound)]) -> Vec<String> {
+    let text = |local: io::Result<SocketAddr>| local.map(|local| local.to_string());
+    let mut addresses = Vec::new();
+    let mut udp = Vec::new();
+    for (key, socket) in bound {
+        let fallback = key.address.to_string();
+        match socket {
+            BoundInbound::Tcp(tcp, datagram) => {
+                addresses.push(text(tcp.local_addr()).unwrap_or_else(|_| fallback.clone()));
+                if let Some(datagram) = datagram
+                    && matches!(protocol, Protocol::Shadowsocks | Protocol::TrustTunnel)
+                {
+                    udp.push(text(datagram.local_addr()).unwrap_or(fallback));
+                }
+            }
+            BoundInbound::Quic(datagram) => {
+                addresses.push(text(datagram.local_addr()).unwrap_or(fallback));
+            }
+        }
+    }
+    addresses.extend(udp);
+    addresses
+}
+
+/// mihomo 顶层入站在错误日志与监听日志中的名称。
+fn default_listener_names(protocol: Protocol) -> (&'static str, &'static str) {
+    match protocol {
+        Protocol::HttpConnect => ("HTTP", "HTTP proxy listening at:"),
+        Protocol::Socks5 => ("SOCKS", "SOCKS proxy listening at:"),
+        Protocol::Redir => ("Redir", "Redirect proxy listening at:"),
+        Protocol::Tproxy => ("TProxy", "TProxy server listening at:"),
+        _ => ("Mixed(http+socks)", "Mixed(http+socks) proxy listening at:"),
+    }
 }
 
 fn listener_socket(address: SocketAddr, kind: Type, tcp_options: TcpOptions) -> io::Result<Socket> {
@@ -1252,11 +1499,20 @@ fn bind_socket(
     tcp_options: TcpOptions,
 ) -> io::Result<Socket> {
     let socket = listener_socket(address, kind, tcp_options)?;
+    // Errors read like Go's: a failed bind is a `*net.OpError`, while mihomo
+    // returns the bare errno when the transparent socket option is refused.
     if transparent_proxy {
-        transparent::prepare(&socket, address.is_ipv6(), kind == Type::DGRAM)?;
+        transparent::prepare(&socket, address.is_ipv6(), kind == Type::DGRAM)
+            .map_err(|error| io::Error::new(error.kind(), logging::go_errno(&error)))?;
     }
     socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
+    socket.bind(&address.into()).map_err(|error| {
+        let network = if kind == Type::DGRAM { "udp" } else { "tcp" };
+        io::Error::new(
+            error.kind(),
+            logging::go_listen_error(network, &address.to_string(), &error),
+        )
+    })?;
     Ok(socket)
 }
 
@@ -1277,7 +1533,6 @@ fn bind_inbound_tcp(key: &Binding, tcp_options: TcpOptions) -> io::Result<TcpLis
         socket.listen(1024)?;
         TcpListener::from_std(socket.into())
     })
-    .map_err(|error| io::Error::new(error.kind(), format!("bind {address}: {error}")))
 }
 
 fn bind_inbound_udp(key: &Binding) -> io::Result<UdpSocket> {
@@ -1289,5 +1544,4 @@ fn bind_inbound_udp(key: &Binding) -> io::Result<UdpSocket> {
         TcpOptions::default(),
     )
     .and_then(|socket| UdpSocket::from_std(socket.into()))
-    .map_err(|error| io::Error::new(error.kind(), format!("bind UDP {address}: {error}")))
 }

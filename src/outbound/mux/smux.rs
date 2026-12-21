@@ -91,10 +91,14 @@ async fn transfer(mut stream: tokio_smux::Stream, remote: DuplexStream) -> io::R
 }
 
 // Both GOST relay and gost-plugin start a fresh session for each connection.
-// Keep it alive for exactly as long as its one application stream.
-pub(crate) async fn single(stream: BoxedProxyStream) -> io::Result<BoxedProxyStream> {
+// Keep it alive for exactly as long as its one application stream. Since mihomo
+// v1.19.35 the relay keeps smux's default keepalive and gost-plugin disables it.
+pub(crate) async fn single(
+    stream: BoxedProxyStream,
+    keep_alive: bool,
+) -> io::Result<BoxedProxyStream> {
     let options = tokio_smux::SmuxConfig {
-        keep_alive_disable: true,
+        keep_alive_disable: !keep_alive,
         ..Default::default()
     };
     let mut session = tokio_smux::Session::client(stream, options).map_err(io::Error::other)?;

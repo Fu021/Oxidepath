@@ -10,6 +10,7 @@ policy rules, routing table 0x2d0 and `net.ipv4.ip_forward`.
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -71,12 +72,17 @@ def setup_network():
         sh(command)
 
 
+def core_chains(line):
+    """mihomo 与 Oxidepath 的链各用自身名称作前缀，比较前统一为 `core_`。"""
+    return re.sub(r"\b(?:mihomo|oxidepath)_", "core_", line)
+
+
 def snapshot():
     tables = []
     for table in ("filter", "mangle", "nat"):
         lines = sh(f"iptables-save -t {table}").splitlines()
         tables.append([
-            line.split(" [")[0] if line.startswith(":") else line
+            core_chains(line.split(" [")[0] if line.startswith(":") else line)
             for line in lines if not line.startswith("#")
         ])
     return {
@@ -87,12 +93,17 @@ def snapshot():
     }
 
 
-def marked_packets():
-    counts = {}
-    for line in sh("iptables -t raw -L OUTPUT -v -x -n").splitlines()[2:]:
-        fields = line.split()
-        counts[fields[-1]] = int(fields[0]) > 0
-    return counts
+def marked_packets(expected):
+    """Reads the per-mark counters, waiting briefly for the proxy's asynchronous dial to send its SYN."""
+    deadline = time.monotonic() + 2
+    while True:
+        counts = {}
+        for line in sh("iptables -t raw -L OUTPUT -v -x -n").splitlines()[2:]:
+            fields = line.split()
+            counts[fields[-1]] = int(fields[0]) > 0
+        if counts.get(expected) or time.monotonic() > deadline:
+            return counts
+        time.sleep(0.02)
 
 
 def configuration(iptables, *, tproxy=True, dns=None, extra=""):
@@ -148,7 +159,8 @@ class Process:
 
 
 def installed():
-    return "mihomo_output" in sh("iptables-save -t mangle") and "-j mihomo_output" in sh("iptables-save -t mangle")
+    mangle = core_chains(sh("iptables-save -t mangle"))
+    return ":core_output" in mangle and "-j core_output" in mangle
 
 
 def listening(port):
@@ -257,7 +269,7 @@ def run_scenario(binary, scenario):
                 results["echo"] = intercepted_echo()
                 results["targets"] = list(recorder.targets)
                 results["direct"] = direct_attempt()
-                results["marked"] = marked_packets()
+                results["marked"] = marked_packets("0x86e")
                 results["stop"] = process.stop()
                 results["stopped"] = snapshot()
             finally:
@@ -270,7 +282,7 @@ def run_scenario(binary, scenario):
             results["running"] = snapshot()
             results["routing-mark"] = routing_mark()
             results["direct"] = direct_attempt()
-            results["marked"] = marked_packets()
+            results["marked"] = marked_packets("0x63")
             results["stop"] = process.stop()
             results["stopped"] = snapshot()
         elif scenario == "reload":

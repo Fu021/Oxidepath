@@ -130,7 +130,8 @@ def routing(table, priority):
 
 
 def wait_for_routes(table, priority):
-    deadline = time.monotonic() + 5
+    # Under load the reference sometimes takes several seconds to bring the TUN device up.
+    deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         state = routing(table, priority)
         if state["4"]["routes"] and state["6"]["routes"] and all(

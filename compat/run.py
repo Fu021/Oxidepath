@@ -199,7 +199,7 @@ from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from quic_dialer_cases import exercise_quic_dialer
 from quic_socket_cases import exercise_quic_socket_options
 from reject_drop_cases import exercise_reject_drop
-from reload_cases import exercise_reload
+from reload_cases import available_ports, exercise_reload
 from remote_provider_cases import (
     exercise_cancelled_reload, exercise_https_certificate_validation, exercise_remote_providers,
 )
@@ -642,9 +642,7 @@ def running_process(
 @contextmanager
 def running_proxy(binary, rules, listener, extra="", *, port=None):
     if port is None:
-        with socket.socket() as reservation:
-            reservation.bind((LOOPBACK, 0))
-            port = reservation.getsockname()[1]
+        port, = available_ports(1, udp=listener != "port")
     contents = f"{CONFIG}{listener}: {port}\n{extra}rules:\n" + "".join(
         f"  - {rule}\n" for rule in rules
     )
@@ -769,7 +767,11 @@ def exercise_routing(binary):
     cases = (
         ("domain-fqdn", "socks5", "routing.test.", "REJECT", ["domain,Routing.TEST,REJECT"]),
         ("domain-fqdn-http", "1.1", "routing.test.", "REJECT", ["DOMAIN,routing.test,REJECT"]),
-        ("domain-uppercase-inbound", "socks5", "Routing.TEST", "DIRECT", ["DOMAIN,routing.test,REJECT"]),
+        # Since v1.19.35 domain rules match the lowercased host.
+        ("domain-uppercase-inbound", "socks5", "Routing.TEST", "REJECT", ["DOMAIN,routing.test,REJECT"]),
+        ("domain-suffix-uppercase-inbound", "1.1", "Routing.TEST", "REJECT", ["DOMAIN-SUFFIX,test,REJECT"]),
+        ("domain-keyword-uppercase-inbound", "socks5", "Routing.TEST", "REJECT", ["DOMAIN-KEYWORD,uting,REJECT"]),
+        ("domain-wildcard-uppercase-inbound", "1.1", "Deep.Outer.EDGE.test", "REJECT", ["DOMAIN-WILDCARD,?eep.*.edge.test,REJECT"]),
         ("domain-suffix-apex", "1.1", "routing.test", "REJECT", ["DOMAIN-SUFFIX,routing.test,REJECT"]),
         ("domain-suffix-boundary", "socks5", "routing.test", "DIRECT", ["DOMAIN-SUFFIX,ting.test,REJECT"]),
         ("domain-suffix-child", "socks5", "alias.test", "REJECT", ["DOMAIN-SUFFIX,test,REJECT"]),

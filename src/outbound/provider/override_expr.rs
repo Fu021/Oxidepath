@@ -8,9 +8,10 @@ use std::{
     io,
 };
 
-use fancy_regex::Regex;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Number, Value};
+
+use crate::go_regexp::Regex;
 
 use super::super::group::invalid;
 
@@ -2421,17 +2422,10 @@ fn eval_func(name: &str, raw_args: &[Expr], input: &Val) -> Result<Vec<Val>, Str
             let re =
                 Regex::new(pattern).map_err(|err| format!("invalid regular expression: {err}"))?;
             if name == "test" {
-                let matched = re
-                    .is_match(value)
-                    .map_err(|err| format!("regular expression match error: {err}"))?;
-                return Ok(vec![Val::Bool(matched)]);
+                return Ok(vec![Val::Bool(re.is_match(value))]);
             }
             let replacement = string_arg(1)?;
-            let replaced = re
-                .try_replacen(value, 0, replacement)
-                .map_err(|err| format!("regular expression replace error: {err}"))?
-                .into_owned();
-            Ok(vec![Val::Str(replaced)])
+            Ok(vec![Val::Str(re.replace_all(value, replacement))])
         }
         "split" => {
             check_count(&[1])?;
@@ -2879,7 +2873,7 @@ mod tests {
     }
 
     #[test]
-    fn assignments_and_collections_match_mihomo() {
+    fn assignments_and_collections_match_reference() {
         let result = run_exprs(
             json!({
                 "name": "HK-01",
@@ -2953,7 +2947,7 @@ mod tests {
     }
 
     #[test]
-    fn yq_semantics_interpolation_and_streams_match_mihomo() {
+    fn yq_semantics_interpolation_and_streams_match_reference() {
         let result = run_exprs(
             json!({
                 "name": "node",

@@ -15,7 +15,7 @@ use url::{Position, Url};
 
 use crate::{
     egress,
-    outbound::connect_http_origin,
+    outbound::{connect_http_origin, connect_zero_trust_http_origin},
     runtime::Snapshot,
     tunnel::{Target, inner},
 };
@@ -25,6 +25,7 @@ pub(super) async fn get(
     proxy: &str,
     url: &Url,
     mut headers: HeaderMap,
+    zero_trust: bool,
 ) -> io::Result<(Response<Incoming>, AbortOnDropHandle<()>)> {
     let host = match url.host().expect("validated provider URL") {
         url::Host::Ipv6(address) => address.to_string(),
@@ -58,7 +59,11 @@ pub(super) async fn get(
         }
     };
     let (stream, http2) = if url.scheme() == "https" {
-        let stream = connect_http_origin(stream, &host).await?;
+        let stream = if zero_trust {
+            connect_zero_trust_http_origin(stream, &host).await?
+        } else {
+            connect_http_origin(stream, &host).await?
+        };
         let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
         (Either::Right(stream), http2)
     } else {

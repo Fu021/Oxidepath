@@ -1,4 +1,3 @@
-pub(super) mod reality;
 pub(super) mod xhttp;
 
 use std::{
@@ -31,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer, tls, v2ray_mux, vless_udp,
+    HANDSHAKE_TIMEOUT, Peer, reality, tls, v2ray_mux, vless_udp,
     websocket::{self, Replay},
 };
 
@@ -45,6 +44,8 @@ pub(super) struct Server {
     grpc_path: Option<Arc<str>>,
     xhttp: Option<Arc<xhttp::Server>>,
     started: bool,
+    unprotected: bool,
+    reality_error: Option<String>,
 }
 
 pub(super) struct TransportOptions {
@@ -96,6 +97,7 @@ impl Server {
         let started =
             xhttp.is_ok() && reality.is_ok() && decryption_ok && !(wants_reality && configured_tls);
         let xhttp = xhttp.ok().flatten().map(Arc::new);
+        let reality_error = reality.as_ref().err().map(ToString::to_string);
         let reality = reality.ok().flatten();
         let mut alpn = Vec::new();
         if grpc_path.is_some() || xhttp.is_some() {
@@ -106,8 +108,9 @@ impl Server {
         }
         let tls = tls_options.acceptor(directory, alpn)?;
         // mihomo accepts this configuration in -t but skips binding an unprotected listener.
-        let started =
-            started && (tls.is_some() || allow_insecure || wants_reality || decryption.is_some());
+        let unprotected =
+            !(tls.is_some() || allow_insecure || wants_reality || decryption.is_some());
+        let started = started && !unprotected;
         let flows: HashMap<_, _> = users
             .iter()
             .map(|(_, name, flow)| (name.as_str(), flow.as_bytes() == vision::FLOW))
@@ -135,11 +138,23 @@ impl Server {
             grpc_path,
             xhttp,
             started,
+            unprotected,
+            reality_error,
         })
     }
 
     pub fn enabled(&self) -> bool {
         self.started
+    }
+
+    /// Whether mihomo refuses to start this listener for lacking TLS or another protection.
+    pub fn unprotected(&self) -> bool {
+        self.unprotected
+    }
+
+    /// mihomo's start error for a REALITY configuration that does not build.
+    pub fn reality_error(&self) -> Option<&str> {
+        self.reality_error.as_deref()
     }
 
     pub async fn serve(

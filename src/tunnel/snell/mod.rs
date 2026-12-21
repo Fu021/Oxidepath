@@ -82,16 +82,30 @@ pub(crate) struct Association {
     stream: Stream,
 }
 
+/// The client ID length and bytes of a request header. mihomo v1.19.35 sends the v6 `userkey`
+/// here; the outbound limits it to 255 bytes.
+fn push_client_id(header: &mut Vec<u8>, user_key: &[u8]) {
+    header.push(user_key.len() as u8);
+    header.extend_from_slice(user_key);
+}
+
 impl Version {
-    pub(crate) fn v6(mode: &str, psk: &str) -> io::Result<Self> {
-        if !(12..=255).contains(&psk.len()) {
-            return Err(invalid("Snell v6 requires a PSK of 12 to 255 bytes"));
+    /// mihomo's `snell.ValidateV6PSK`; callers add the inbound or server prefix.
+    pub(crate) fn v6_psk(psk: &str) -> Result<(), String> {
+        if (12..=255).contains(&psk.len()) {
+            Ok(())
+        } else {
+            Err("snell v6 psk length must be between 12 and 255 bytes".into())
         }
+    }
+
+    /// mihomo's `snell.ParseV6Mode`.
+    pub(crate) fn v6_mode(mode: &str) -> Result<Self, String> {
         match mode {
             "unshaped" => Ok(Self::V6Unshaped),
             "unsafe-raw" => Ok(Self::V6Raw),
             "" | "default" => Ok(Self::V6),
-            _ => Err(invalid("invalid Snell v6 mode")),
+            _ => Err(format!("snell v6 unknown mode: {mode}")),
         }
     }
 
@@ -112,6 +126,7 @@ impl Stream {
         dial: impl Future<Output = io::Result<(Socket, IpAddr)>>,
         psk: Bytes,
         version: &Version,
+        user_key: &[u8],
         target: &Target,
         pool: Option<Arc<Pool>>,
     ) -> io::Result<(Self, IpAddr)> {
@@ -120,8 +135,10 @@ impl Stream {
             .ok()
             .filter(|length| *length != 0)
             .ok_or_else(|| invalid("invalid Snell target host"))?;
-        let mut header = Vec::with_capacity(host.len() + 6);
-        header.extend_from_slice(&[1, if pool.is_some() { 5 } else { 1 }, 0, length]);
+        let mut header = Vec::with_capacity(user_key.len() + host.len() + 6);
+        header.extend_from_slice(&[1, if pool.is_some() { 5 } else { 1 }]);
+        push_client_id(&mut header, user_key);
+        header.push(length);
         header.extend_from_slice(host);
         header.extend_from_slice(&target.port.to_be_bytes());
         let (remote, transport) = match pool.as_ref().and_then(|pool| pool.take()) {
@@ -141,10 +158,13 @@ impl Stream {
         socket: Socket,
         psk: Bytes,
         version: &Version,
+        user_key: &[u8],
     ) -> io::Result<Association> {
         let transport = Self::open_transport(socket, psk, version);
         let mut stream = Self::new(transport, IpAddr::V4(Ipv4Addr::UNSPECIFIED), None);
-        stream.write_all(&[1, 6, 0]).await?;
+        let mut header = vec![1, 6];
+        push_client_id(&mut header, user_key);
+        stream.write_all(&header).await?;
         stream.flush().await?;
         stream.read_reply().await?;
         Ok(Association { stream })

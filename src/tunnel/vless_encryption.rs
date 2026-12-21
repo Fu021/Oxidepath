@@ -9,7 +9,6 @@ use std::{
 
 use aes::Aes256;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use curve25519_dalek::MontgomeryPoint;
 use ml_kem::{
@@ -132,7 +131,7 @@ impl ClientInstance {
                 paddings.push(*part);
                 continue;
             }
-            let decoded = URL_SAFE_NO_PAD
+            let decoded = crate::go_base64::RAW_URL
                 .decode(part.as_bytes())
                 .map_err(|_| invalid_value())?;
             match decoded.len() {
@@ -422,7 +421,7 @@ impl ServerInstance {
                 paddings.push(*part);
                 continue;
             }
-            let decoded = URL_SAFE_NO_PAD
+            let decoded = crate::go_base64::RAW_URL
                 .decode(part.as_bytes())
                 .map_err(|_| invalid_value())?;
             let pub_bytes = match decoded.len() {

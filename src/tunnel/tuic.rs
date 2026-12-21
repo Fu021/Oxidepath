@@ -72,7 +72,6 @@ pub(crate) enum RelayMode {
 }
 
 pub(crate) struct Client {
-    config: quinn::ClientConfig,
     tcp_sessions: AsyncMutex<Vec<Arc<Session>>>,
     udp_sessions: AsyncMutex<Vec<Arc<Session>>>,
     auth: Auth,
@@ -138,7 +137,6 @@ pub(crate) struct Association {
 
 impl Client {
     pub fn new(
-        config: quinn::ClientConfig,
         auth: Auth,
         mode: RelayMode,
         max_fragment: usize,
@@ -147,7 +145,6 @@ impl Client {
         reduce_rtt: bool,
     ) -> Self {
         Self {
-            config,
             tcp_sessions: AsyncMutex::new(Vec::new()),
             udp_sessions: AsyncMutex::new(Vec::new()),
             auth,
@@ -171,7 +168,9 @@ impl Client {
         endpoint: impl Fn(SocketAddr) -> Open + Send + Sync,
     ) -> io::Result<Arc<Session>>
     where
-        Open: Future<Output = io::Result<Endpoint>> + Send,
+        // Each new connection gets its client configuration with the endpoint, so ECH
+        // configurations are fetched per dial like mihomo.
+        Open: Future<Output = io::Result<(Endpoint, quinn::ClientConfig)>> + Send,
     {
         let pool = if udp {
             &self.udp_sessions
@@ -201,8 +200,9 @@ impl Client {
         let mut failure = io::ErrorKind::AddrNotAvailable.into();
         for address in addresses.await? {
             let result = async {
-                let endpoint = endpoint(address).await?;
-                self.authenticate(endpoint, address, server_name).await
+                let (endpoint, config) = endpoint(address).await?;
+                self.authenticate(endpoint, &config, address, server_name)
+                    .await
             };
             match result.await {
                 Ok(session) => {
@@ -219,12 +219,13 @@ impl Client {
     async fn authenticate(
         &self,
         endpoint: Endpoint,
+        config: &quinn::ClientConfig,
         address: SocketAddr,
         server_name: &str,
     ) -> io::Result<Session> {
         let (connection, zero_rtt) = if self.reduce_rtt {
             let connecting = endpoint
-                .connect_with(self.config.clone(), address, server_name)
+                .connect_with(config.clone(), address, server_name)
                 .map_err(io::Error::other)?;
             match connecting.into_0rtt() {
                 Ok((conn, accepted)) => (conn, Some(accepted)),
@@ -232,8 +233,7 @@ impl Client {
             }
         } else {
             let (_, conn) =
-                quic::connect_endpoint(endpoint.clone(), &self.config, address, server_name)
-                    .await?;
+                quic::connect_endpoint(endpoint.clone(), config, address, server_name).await?;
             (conn, None)
         };
         let protocol = match &self.auth {

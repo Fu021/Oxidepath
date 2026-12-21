@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicClientConfig};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
@@ -253,10 +252,7 @@ impl Masque {
             .await?;
         self.dialing.order_addresses(&mut addresses);
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in addresses
-            .into_iter()
-            .filter(|address| !config.listens_on(*address, true))
-        {
+        for address in addresses {
             let attempt = async {
                 let mut endpoint_config = EndpointConfig::default();
                 endpoint_config
@@ -364,7 +360,7 @@ fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
 
 fn tls_config(private: &str, public: &str, insecure: bool, h2: bool) -> io::Result<ClientConfig> {
     let private = PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(
-        STANDARD.decode(private).map_err(invalid)?,
+        crate::go_base64::STD.decode(private).map_err(invalid)?,
     ));
     let key = [
         &rcgen::PKCS_ECDSA_P256_SHA256,
@@ -374,7 +370,7 @@ fn tls_config(private: &str, public: &str, insecure: bool, h2: bool) -> io::Resu
     .into_iter()
     .find_map(|algorithm| KeyPair::from_der_and_sign_algo(&private, algorithm).ok())
     .ok_or_else(|| invalid("failed to parse MASQUE EC private key"))?;
-    let public = STANDARD.decode(public).map_err(invalid)?;
+    let public = crate::go_base64::STD.decode(public).map_err(invalid)?;
     let spki = spki::SubjectPublicKeyInfoRef::try_from(public.as_slice()).map_err(invalid)?;
     if spki.algorithm.oid != spki::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1") {
         return Err(invalid("expected MASQUE ECDSA public key"));

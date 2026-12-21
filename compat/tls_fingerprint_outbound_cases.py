@@ -123,6 +123,17 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
                 "network": "ws", "ws-opts": {"path": "/ws"},
                 "client-fingerprint": "chrome", "ech-opts": inline_ech,
             }, True, False),
+            ("vmess-ech-ws-chrome", {
+                "type": "vmess", "uuid": UUID, "alterId": 0, "cipher": "aes-128-gcm",
+                "tls": True, "servername": SERVER_NAME,
+                "network": "ws", "ws-opts": {"path": "/ws"},
+                "client-fingerprint": "chrome", "ech-opts": inline_ech,
+            }, True, False),
+            ("vless-ech-ws-firefox", {
+                "type": "vless", "uuid": UUID, "tls": True, "servername": SERVER_NAME,
+                "network": "ws", "ws-opts": {"path": "/ws"},
+                "client-fingerprint": "firefox", "ech-opts": inline_ech,
+            }, True, False),
             ("trojan-ech-grpc-firefox", {
                 "type": "trojan", "password": PASSWORD, "sni": SERVER_NAME,
                 "network": "grpc", "grpc-opts": {"grpc-service-name": "Tunnel"},
@@ -280,6 +291,10 @@ def exercise_outbound_tls_fingerprints(binary, reference, running_service, socks
                 ("ws-chrome", base | {
                     "port": http_port, "network": "ws", "ws-opts": {"path": "/ws"},
                     "client-fingerprint": "chrome",
+                }, True),
+                ("ws-firefox", base | {
+                    "port": http_port, "network": "ws", "ws-opts": {"path": "/ws"},
+                    "client-fingerprint": "firefox",
                 }, True),
                 ("grpc-firefox", base | {
                     "port": http_port, "network": "grpc",

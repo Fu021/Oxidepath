@@ -80,8 +80,46 @@ pub(crate) struct Tuic {
     pub dialer_proxy: String,
     pub dialing: Dialing,
     server_name: String,
+    tls: Tls,
     client: Client,
     uot: Option<uot::Version>,
+}
+
+enum Tls {
+    Standard(quinn::ClientConfig),
+    /// mihomo v1.19.35 applies `ech-opts`, fetching the ECH configuration for each new connection.
+    Ech {
+        client: Box<tls::EchClient>,
+        enable_sni: bool,
+        enable_early_data: bool,
+        transport: Arc<TransportConfig>,
+    },
+}
+
+impl Tls {
+    async fn config(
+        &self,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> io::Result<quinn::ClientConfig> {
+        match self {
+            Self::Standard(config) => Ok(config.clone()),
+            Self::Ech {
+                client,
+                enable_sni,
+                enable_early_data,
+                transport,
+            } => {
+                let mut tls = client.config(config, resolver).await?;
+                tls.enable_sni = *enable_sni;
+                tls.enable_early_data = *enable_early_data;
+                let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
+                let mut config = quinn::ClientConfig::new(Arc::new(tls));
+                config.transport_config(Arc::clone(transport));
+                Ok(config)
+            }
+        }
+    }
 }
 
 pub(crate) enum TuicAssociation {
@@ -100,32 +138,22 @@ impl Tuic {
         if !server_name.is_empty() {
             ServerName::try_from(server_name.as_str()).map_err(invalid)?;
         }
-        let _ = options.ech_opts.parse(&server_name)?;
+        let ech = options.ech_opts.parse(&server_name)?;
         let version = match options.udp_over_stream_version {
             0 | 1 => uot::Version::V1,
             2 => uot::Version::V2,
             _ => return Err(invalid("unsupported TUIC UDP over Stream version")),
         };
         tls::validate_fingerprint(&options.fingerprint)?;
-        let mut tls = tls::client_config(
-            directory,
-            tls::Options {
-                skip_cert_verify: options.skip_cert_verify || options.disable_sni,
-                name_cert_verify: &options.name_cert_verify,
-                fingerprint: &options.fingerprint,
-                certificate: &options.certificate,
-                private_key: &options.private_key,
-                alpn: options.alpn.as_deref(),
-            },
-            &[&TLS13],
-        )?;
-        if options.alpn.is_none() {
-            tls.alpn_protocols.push(b"h3".to_vec());
-        }
-        tls.enable_sni = !options.disable_sni;
-        tls.enable_early_data = options.reduce_rtt;
-        let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
-        let mut config = quinn::ClientConfig::new(Arc::new(tls));
+        let default_alpn = ["h3".to_owned()];
+        let tls_options = tls::Options {
+            skip_cert_verify: options.skip_cert_verify || options.disable_sni,
+            name_cert_verify: &options.name_cert_verify,
+            fingerprint: &options.fingerprint,
+            certificate: &options.certificate,
+            private_key: &options.private_key,
+            alpn: Some(options.alpn.as_deref().unwrap_or(&default_alpn)),
+        };
         let mut transport = TransportConfig::default();
         let (stream_window, max_stream_window) = receive_window(
             options.recv_window_conn,
@@ -193,7 +221,29 @@ impl Tuic {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        config.transport_config(Arc::new(transport));
+        let transport = Arc::new(transport);
+        let tls = match ech {
+            Some(source) => Tls::Ech {
+                client: Box::new(tls::EchClient::new(
+                    &server_name,
+                    directory,
+                    tls_options,
+                    source,
+                )?),
+                enable_sni: !options.disable_sni,
+                enable_early_data: options.reduce_rtt,
+                transport,
+            },
+            None => {
+                let mut tls = tls::client_config(directory, tls_options, &[&TLS13])?;
+                tls.enable_sni = !options.disable_sni;
+                tls.enable_early_data = options.reduce_rtt;
+                let tls = QuicClientConfig::try_from(tls).map_err(invalid)?;
+                let mut config = quinn::ClientConfig::new(Arc::new(tls));
+                config.transport_config(transport);
+                Tls::Standard(config)
+            }
+        };
         let mode = if options.udp_relay_mode == "quic" {
             RelayMode::Stream
         } else {
@@ -242,8 +292,8 @@ impl Tuic {
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing.datagram(),
             uot: options.udp_over_stream.then_some(version),
+            tls,
             client: Client::new(
-                config,
                 auth,
                 mode,
                 max_udp_packet,
@@ -317,11 +367,13 @@ impl Tuic {
         address: SocketAddr,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<Endpoint> {
-        match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
-            Some(socket) => quic::relayed_endpoint(socket),
-            None => quic::client_endpoint_with(address, self.dialing.socket_options()),
-        }
+    ) -> io::Result<(Endpoint, quinn::ClientConfig)> {
+        let tls = self.tls.config(config, resolver.map(Arc::as_ref)).await?;
+        let endpoint = match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
+            Some(socket) => quic::relayed_endpoint(socket)?,
+            None => quic::client_endpoint_with(address, self.dialing.socket_options())?,
+        };
+        Ok((endpoint, tls))
     }
 
     async fn addresses(
@@ -335,9 +387,7 @@ impl Tuic {
         if self.dialer_proxy.is_empty() {
             self.dialing.order_addresses(&mut addresses);
         }
-        Ok(addresses
-            .into_iter()
-            .filter(|address| !config.listens_on(*address, true)))
+        Ok(addresses.into_iter())
     }
 }
 

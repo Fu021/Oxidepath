@@ -11,9 +11,7 @@ use tokio::time::timeout;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{
-        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, ssr, statistics::make_id,
-    },
+    tunnel::{BoxedProxyStream, Target, dial_server, dial_via_proxy, ssr, statistics::make_id},
 };
 
 use super::{
@@ -101,7 +99,7 @@ impl Ssr {
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let server = &self.server;
         let (socket, remote) = if self.dialer_proxy.is_empty() {
-            let (socket, remote) = dial_endpoint_with(
+            let (socket, remote) = dial_server(
                 server,
                 config,
                 resolver.map(Arc::as_ref),
@@ -142,7 +140,7 @@ impl Ssr {
         self.dialing.order_addresses(&mut addresses);
         let address = addresses
             .into_iter()
-            .find(|address| !config.listens_on(*address, true))
+            .next()
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let socket = DatagramTransport::open_with(
             address,

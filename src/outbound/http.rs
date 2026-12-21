@@ -167,17 +167,67 @@ impl Http {
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
 
-        let header = read_header(&mut stream, MAX_RESPONSE_HEADER).await?;
-        let mut fields = [httparse::EMPTY_HEADER; 128];
-        let mut response = httparse::Response::new(&mut fields);
-        if response.parse(&header).map_err(invalid)?.is_partial() {
-            return Err(invalid("incomplete HTTP proxy response"));
-        }
-        if response.code != Some(200) {
-            return Err(invalid(format!("HTTP CONNECT failed: {:?}", response.code)));
-        }
+        let header = read_header(&mut stream, MAX_RESPONSE_HEADER)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    // `read_header` 在读到结尾或超出上限时都报此错；Go 不限制应答头长度，两者都按读到结尾处理。
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")
+                } else {
+                    error
+                }
+            })?;
+        check_response(&header)?;
         Ok(stream)
     }
+}
+
+/// 按 mihomo（Go `http.ReadResponse` 与 HTTP 出站）的规则检查 CONNECT 应答并给出相同的错误文本。
+fn check_response(header: &[u8]) -> io::Result<()> {
+    let text = String::from_utf8_lossy(header);
+    let mut lines = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let line = lines.next().unwrap_or_default();
+    let quoted = crate::logging::go_quote;
+    let Some((proto, status)) = line.split_once(' ') else {
+        return Err(invalid(format!("malformed HTTP response {}", quoted(line))));
+    };
+    let status = status.trim_start_matches(' ');
+    let code_text = status.split_once(' ').map_or(status, |(code, _)| code);
+    let code = (code_text.len() == 3)
+        .then(|| code_text.parse::<i64>().ok())
+        .flatten()
+        .filter(|code| *code >= 0)
+        .ok_or_else(|| invalid(format!("malformed HTTP status code {}", quoted(code_text))))?;
+    if !go_http_version(proto) {
+        return Err(invalid(format!("malformed HTTP version {}", quoted(proto))));
+    }
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if !line.contains(':') {
+            return Err(invalid(format!("malformed MIME header line: {line}")));
+        }
+    }
+    match code {
+        200 => Ok(()),
+        407 => Err(invalid("HTTP need auth")),
+        405 => Err(invalid("CONNECT method not allowed by proxy")),
+        500.. => Err(invalid(status)),
+        code => Err(invalid(format!("can not connect remote err code: {code}"))),
+    }
+}
+
+/// Go 的 `http.ParseHTTPVersion`。
+fn go_http_version(version: &str) -> bool {
+    if matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return true;
+    }
+    let bytes = version.as_bytes();
+    version.starts_with("HTTP/")
+        && bytes.len() == 8
+        && bytes[5].is_ascii_digit()
+        && bytes[6] == b'.'
+        && bytes[7].is_ascii_digit()
 }
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {

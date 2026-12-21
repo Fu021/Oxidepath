@@ -7,15 +7,12 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, MAX_TAG_LEN};
-use base64::{
-    Engine, alphabet,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
+use sha2::Digest as _;
 use shadowsocks::{
     ProxySocket, ServerAddr, ServerConfig,
-    config::{ServerType, ServerUser, ServerUserManager},
+    config::{ServerType, ServerUser, ServerUserManager, method_support_eih},
     context::{Context, SharedContext},
     crypto::CipherKind,
     net::UdpSocket as ProxyUdpSocket,
@@ -38,7 +35,7 @@ use crate::{
     runtime::{Runtime, Snapshot},
     tunnel::{
         Target, kcptun,
-        shadowaead::{Cipher as LegacyCipher, LENGTH_RECORD, crypto_error, zero_nonce},
+        shadowaead::{Cipher as LegacyCipher, LENGTH_RECORD, crypto_error},
         snell::obfs,
         statistics::Manager,
     },
@@ -56,13 +53,9 @@ const MAX_AEAD_2022_PADDING: usize = 900;
 const MAX_UDP_DATAGRAM: usize = 65507;
 const SESSION_QUEUE: usize = 128;
 const MAX_UDP_SESSIONS: usize = 1024;
-const KEY_ENCODING: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-);
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(super) struct SimpleObfsOptions {
     enable: bool,
     mode: String,
@@ -72,7 +65,7 @@ pub(super) struct SimpleObfsOptions {
 enum CipherMode {
     Legacy(LegacyCipher),
     LegacyMulti {
-        key_len: usize,
+        salt_len: usize,
         users: Arc<Vec<(String, LegacyCipher)>>,
     },
     Aead2022 {
@@ -91,6 +84,7 @@ pub(super) struct Server {
     mode: CipherMode,
     simple_obfs: Option<obfs::ServerMode>,
     started: bool,
+    start_error: Option<&'static str>,
 }
 
 impl Server {
@@ -118,13 +112,20 @@ impl Server {
             _ => None,
         };
         let mut started = true;
-        let mode = if let Some(legacy) = LegacyCipher::parse_exact(cipher, password) {
-            if !users.is_empty() {
+        let mode = if let Some(legacy) = LegacyCipher::parse_inbound(cipher, password) {
+            // mihomo only builds multi-user services for the exactly named AEAD
+            // methods; other methods fail when the listener starts.
+            let multi_user =
+                LegacyCipher::parse_exact(cipher, password).is_some_and(|exact| exact.is_aead());
+            if !users.is_empty() && !multi_user {
+                started = false;
+                CipherMode::Legacy(legacy)
+            } else if !users.is_empty() {
                 if !password.is_empty() {
                     // mihomo accepts this configuration in -t and reports a listen error at startup.
                     started = false;
                 }
-                let key_len = legacy.key_len();
+                let salt_len = legacy.salt_len();
                 let multi = users
                     .into_iter()
                     .map(|(name, user_password)| {
@@ -136,29 +137,38 @@ impl Server {
                     })
                     .collect();
                 CipherMode::LegacyMulti {
-                    key_len,
+                    salt_len,
                     users: Arc::new(multi),
                 }
             } else {
                 CipherMode::Legacy(legacy)
             }
         } else {
-            let method = parse_2022_method(cipher)?;
-            let normalized = normalize_2022_key(password, method)?;
+            // mihomo accepts unknown methods and malformed AEAD-2022 keys in -t;
+            // the listener then fails to start.
+            // Multiple users need identity headers, which only the AES methods
+            // have.
+            let known = parse_2022_method(cipher).is_ok();
+            let Some((method, normalized)) = parse_2022_method(cipher)
+                .and_then(|method| Ok((method, normalize_2022_key(password, method)?)))
+                .ok()
+                .filter(|(method, _)| users.is_empty() || method_support_eih(*method))
+            else {
+                return Ok(Self {
+                    start_error: (!known).then_some("cipher not supported"),
+                    mode: CipherMode::Legacy(
+                        LegacyCipher::parse_exact("none", "").expect("none is a method"),
+                    ),
+                    simple_obfs: obfs_mode,
+                    kcptun: kcptun.map(kcptun::Config::new).transpose()?,
+                    started: false,
+                });
+            };
             let dummy_addr = ServerAddr::SocketAddr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0));
             let mut config = ServerConfig::new(dummy_addr, normalized, method)
                 .map_err(|_| invalid("invalid Shadowsocks inbound key"))?;
             let mut user_names = HashMap::new();
             let user_manager = if !users.is_empty() {
-                if !matches!(
-                    method,
-                    CipherKind::AEAD2022_BLAKE3_AES_128_GCM
-                        | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
-                ) {
-                    return Err(invalid(format!(
-                        "Shadowsocks users is only supported for AEAD-2022 AES-GCM ciphers, got {cipher:?}"
-                    )));
-                }
                 let mut manager = ServerUserManager::new();
                 for (name, user_password) in users {
                     let encoded = normalize_2022_key(&user_password, method)?;
@@ -188,11 +198,17 @@ impl Server {
             simple_obfs: obfs_mode,
             kcptun: kcptun.map(kcptun::Config::new).transpose()?,
             started,
+            start_error: None,
         })
     }
 
     pub fn enabled(&self) -> bool {
         self.started
+    }
+
+    /// mihomo's error when this listener fails to start, if Oxidepath reproduces it.
+    pub fn start_error(&self) -> Option<&'static str> {
+        self.start_error
     }
 
     pub async fn serve(
@@ -217,11 +233,11 @@ impl Server {
                 .await??;
                 dispatch_stream(client, target, peer, snapshot, manager, outer_user).await
             }
-            CipherMode::LegacyMulti { key_len, users } => {
+            CipherMode::LegacyMulti { salt_len, users } => {
                 let mut transport = transport;
                 let (matched_name, matched_cipher, opening_key, payload_len) =
                     timeout(HANDSHAKE_TIMEOUT, async {
-                        let mut salt = vec![0u8; *key_len];
+                        let mut salt = vec![0u8; *salt_len];
                         transport.read_exact(&mut salt).await?;
                         let mut length_record = [0u8; LENGTH_RECORD];
                         transport.read_exact(&mut length_record).await?;
@@ -404,39 +420,28 @@ struct LegacyUdpReply {
 
 impl DatagramReply for LegacyUdpReply {
     async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
-        let salt_len = self.cipher.key_len();
         let addr_len = if source.ip().to_canonical().is_ipv4() {
             7
         } else {
             19
         };
-        if salt_len + addr_len + payload.len() + MAX_TAG_LEN > MAX_UDP_DATAGRAM {
+        if self.cipher.packet_overhead() + addr_len + payload.len() > MAX_UDP_DATAGRAM {
             return;
         }
-        buffer.clear();
-        let Ok(unbound) = self.cipher.append_salt(buffer) else {
-            return;
-        };
-        let key = LessSafeKey::new(unbound);
-        if encode_socks_address(
-            &Target {
-                host: source.ip().to_canonical().to_string(),
-                port: source.port(),
-            },
-            buffer,
-        )
-        .is_err()
-        {
-            return;
+        let sealed = self.cipher.seal_packet(buffer, |packet| {
+            encode_socks_address(
+                &Target {
+                    host: source.ip().to_canonical().to_string(),
+                    port: source.port(),
+                },
+                packet,
+            )?;
+            packet.extend_from_slice(payload);
+            Ok(())
+        });
+        if sealed.is_ok() {
+            let _ = self.socket.send_to(buffer, self.client).await;
         }
-        buffer.extend_from_slice(payload);
-        let Ok(tag) =
-            key.seal_in_place_separate_tag(zero_nonce(), Aad::empty(), &mut buffer[salt_len..])
-        else {
-            return;
-        };
-        buffer.extend_from_slice(tag.as_ref());
-        let _ = self.socket.send_to(buffer, self.client).await;
     }
 }
 
@@ -598,7 +603,7 @@ async fn listen_udp_legacy(
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(SocketAddr, usize)>();
     let mut buffer = vec![0u8; usize::from(u16::MAX) + 1];
     let mut scratch = Vec::new();
-    let salt_len = first_cipher.key_len();
+    let overhead = first_cipher.packet_overhead();
 
     loop {
         while let Ok(key) = closed_rx.try_recv() {
@@ -613,38 +618,22 @@ async fn listen_udp_legacy(
         let Ok((count, client)) = received else {
             continue;
         };
-        if count < salt_len + MAX_TAG_LEN {
+        if count < overhead {
             continue;
         }
         let matched = if users.len() == 1 {
-            let (salt, ciphertext) = buffer[..count].split_at_mut(salt_len);
             users[0]
                 .1
-                .session_key(salt)
-                .ok()
-                .and_then(|unbound| {
-                    LessSafeKey::new(unbound)
-                        .open_in_place(zero_nonce(), Aad::empty(), ciphertext)
-                        .ok()
-                })
+                .open_packet(&mut buffer[..count])
                 .and_then(|plain| {
                     decode_socks_datagram(plain).map(|(t, p)| (0usize, t, p.to_vec()))
                 })
         } else {
-            let salt = &buffer[..salt_len];
-            let ciphertext = &buffer[salt_len..count];
             let mut found = None;
             for (index, (_, cipher)) in users.iter().enumerate() {
-                let Ok(unbound) = cipher.session_key(salt) else {
-                    continue;
-                };
                 scratch.clear();
-                scratch.extend_from_slice(ciphertext);
-                let Ok(plaintext) = LessSafeKey::new(unbound).open_in_place(
-                    zero_nonce(),
-                    Aad::empty(),
-                    &mut scratch,
-                ) else {
+                scratch.extend_from_slice(&buffer[..count]);
+                let Some(plaintext) = cipher.open_packet(&mut scratch) else {
                     continue;
                 };
                 if let Some((target, payload)) = decode_socks_datagram(plaintext) {
@@ -837,17 +826,24 @@ fn parse_2022_method(cipher: &str) -> io::Result<CipherKind> {
                 CipherKind::AEAD2022_BLAKE3_AES_128_GCM
                     | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
                     | CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305
+                    | CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305
+                    | CipherKind::AEAD2022_BLAKE3_AES_128_CCM
+                    | CipherKind::AEAD2022_BLAKE3_AES_256_CCM
             )
         })
         .ok_or_else(|| invalid(format!("unsupported Shadowsocks inbound cipher {cipher:?}")))
 }
 
+/// Like `sing-shadowsocks`, a longer key is replaced by a prefix of its SHA-256.
 fn normalize_2022_key(key: &str, method: CipherKind) -> io::Result<String> {
-    let decoded = KEY_ENCODING
-        .decode(key.replace(['\r', '\n'], ""))
+    let mut decoded = crate::go_base64::STD
+        .decode(key)
         .map_err(|_| invalid("invalid Shadowsocks 2022 key"))?;
-    if decoded.len() != method.key_len() {
+    if decoded.len() < method.key_len() {
         return Err(invalid("invalid Shadowsocks 2022 key length"));
+    }
+    if decoded.len() > method.key_len() {
+        decoded = sha2::Sha256::digest(&decoded)[..method.key_len()].to_vec();
     }
     Ok(STANDARD.encode(decoded))
 }

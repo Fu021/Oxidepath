@@ -193,7 +193,8 @@ def exercise_hysteria2_provider_links(binary, reference, running_service, socks_
         auth = "%66ixture%40user:pass%2fword"
         obfs_password = "salty+fixture"
         base_listener = {
-            "type": "hysteria2", "users": {"fixture": "fixture%40user:pass%2Fword"},
+            # Since v1.19.35 the link's user info is percent-decoded.
+            "type": "hysteria2", "users": {"fixture": "fixture@user:pass/word"},
             "certificate": pem, "private-key": key.read_text(),
         }
         server = {
@@ -220,6 +221,8 @@ def exercise_hysteria2_provider_links(binary, reference, running_service, socks_
                 f"{plain.replace(pin, '0' * 64)}#Bad%20Pin",
                 f"hy2://{auth}@{LOOPBACK}#Default%20Port",
                 f"hysteria2://{auth}@[::1]:{ipv6}/?{base_query}#IPv6%20Link",
+                f"hysteria2://{auth}@[::1]:{ipv6}-{ipv6},{ipv6}/?{base_query}#IPv6%20Hop",
+                f"hy2://%zz@{LOOPBACK}:{upstream}/?{base_query}#Bad%20Escape",
             ]),
             "encoded.txt": base64.b64encode(f"{alias}#Salamander%20Link\n".encode()).decode(),
         }
@@ -238,12 +241,15 @@ def exercise_hysteria2_provider_links(binary, reference, running_service, socks_
         ):
             wait_for_controller(controller)
             wait_for_members(controller, "Use", [
-                "Pinned Link", "Bad Pin", "Default Port", "IPv6 Link", "Salamander Link",
+                "Pinned Link", "Bad Pin", "Default Port", "IPv6 Link", "IPv6 Hop", "Salamander Link",
             ])
             prefix = "proxy-provider-hysteria2-link"
             for provider in ("plain", "encoded"):
                 results[f"{prefix}-{provider}-inventory"] = provider_view(controller, provider)["proxies"]
-            for label, name in (("pinned", "Pinned Link"), ("ipv6", "IPv6 Link"), ("salamander", "Salamander Link")):
+            for label, name in (
+                ("pinned", "Pinned Link"), ("ipv6", "IPv6 Link"), ("ipv6-hop", "IPv6 Hop"),
+                ("salamander", "Salamander Link"),
+            ):
                 assert select(controller, "Use", name)["status"] == 204
                 wait_for_stream(proxy, origin)
                 results[f"{prefix}-{label}-tcp"] = stream_probe(proxy, LOOPBACK, origin, PAYLOAD)

@@ -157,7 +157,9 @@ impl Transport {
         }
         Ok((
             token.to_owned(),
-            URL_SAFE_NO_PAD.decode(field("ed=")).map_err(invalid_data)?,
+            crate::go_base64::RAW_URL
+                .decode(field("ed="))
+                .map_err(invalid_data)?,
             ip,
         ))
     }

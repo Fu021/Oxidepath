@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack
 import json
-from queue import Queue
+from queue import Empty, Queue
 import socket
 import socketserver
 import struct
@@ -37,7 +37,7 @@ class SlowUpstream(socketserver.StreamRequestHandler):
             time.sleep(1.5)
             return
         if kind == "gost-relay":
-            # GOST 可在第 5 秒后完成正在进行的握手，超时后失败则不会再拨。
+            # 自 v1.19.35 起写完请求即完成拨号，回复在首次读取时处理，失败也不再重拨。
             if not self.server.retry and not first:
                 return
             time.sleep(max(0, self.server.started + self.server.delay - time.monotonic()))
@@ -58,6 +58,21 @@ class SlowUpstream(socketserver.StreamRequestHandler):
         except ConnectionError:
             pass
         self.server.done.put(time.monotonic())
+
+
+def gost_client_reply(client, udp, frame, proxy):
+    """返回客户端最终收到的回显，连接失败或超时时为空。"""
+    client.settimeout(3)
+    try:
+        if udp:
+            return client.recvfrom(65535) == (frame, (LOOPBACK, proxy))
+        with client.makefile("rb") as stream:
+            status = stream.readline().split()
+            while stream.readline() not in (b"\r\n", b""):
+                pass
+            return {"status": status[1].decode() if len(status) > 1 else None, "data": stream.read(3).decode()}
+    except OSError:
+        return None
 
 
 def exercise_dial_time(binary, running_service, socks_address):
@@ -105,20 +120,16 @@ def exercise_dial_time(binary, running_service, socks_address):
                 clients[name] = client
             for name, (relay, udp, port) in servers.items():
                 key = "dial-retry-time-" + name
-                end = relay.done.get(timeout=16)
                 if relay.kind == "gost-relay":
-                    if end == "accepted":
-                        if udp:
-                            frame = b"\0\0\0" + socks_address(LOOPBACK, port) + b"one"
-                            assert clients[name].recvfrom(65535) == (frame, (LOOPBACK, proxy))
-                        else:
-                            with clients[name].makefile("rb") as stream:
-                                assert stream.readline().split()[1] == b"200"
-                                while stream.readline() not in (b"\r\n", b""):
-                                    pass
-                                assert stream.read(3) == b"one"
-                    results[key] = {"late-reply": end}
+                    # 握手失败后关闭的连接不一定再拨，等待窗口内无结果时记为空。
+                    try:
+                        end = relay.done.get(timeout=16)
+                    except Empty:
+                        end = None
+                    results[key] = {"late-reply": end, "client": gost_client_reply(
+                        clients[name], udp, b"\0\0\0" + socks_address(LOOPBACK, port) + b"one", proxy)}
                 else:
+                    end = relay.done.get(timeout=16)
                     elapsed = end - relay.started
                     results[key] = {"five-seconds": 4.25 <= elapsed < 5.9}
             # 拒绝回复后保留观察窗口，覆盖首个 10 毫秒退避。

@@ -74,7 +74,7 @@ impl PathData {
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
-            sending_ecn: true,
+            sending_ecn: crate::process_switches::ecn_enabled(),
             pacing: Pacer::new(
                 config.initial_rtt,
                 congestion.initial_window(),
@@ -134,7 +134,7 @@ impl PathData {
                 now,
             )
             .with_shadowquic(prev.pacing.shadowquic),
-            sending_ecn: true,
+            sending_ecn: crate::process_switches::ecn_enabled(),
             congestion,
             challenge: None,
             challenge_pending: false,

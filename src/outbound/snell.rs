@@ -7,7 +7,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         snell::{self, Pool, Version, obfs},
         statistics::make_id,
     },
@@ -26,6 +26,7 @@ pub(crate) struct SnellOptions {
     )]
     port: i64,
     psk: String,
+    userkey: String,
     version: u8,
     udp: bool,
     reuse: bool,
@@ -59,7 +60,7 @@ enum SnellTransport {
 }
 
 impl SnellTransport {
-    fn parse(options: &SnellOptions, directory: &Path) -> io::Result<Self> {
+    fn parse(options: &SnellOptions, directory: &Path, address: &str) -> io::Result<Self> {
         if options.obfs_opts.is_null() {
             return Ok(Self::Obfs(obfs::Mode::None));
         }
@@ -106,10 +107,9 @@ impl SnellTransport {
         }
         let obfs_options: obfs::Options = serde_json::from_value(options.obfs_opts.clone())
             .map_err(|error| invalid(format!("invalid Snell obfs options: {error}")))?;
-        Ok(Self::Obfs(obfs_options.mode(
-            super::scalar::dial_port(options.port),
-            options.version,
-        )?))
+        Ok(Self::Obfs(
+            obfs_options.mode(super::scalar::dial_port(options.port), address)?,
+        ))
     }
 
     async fn wrap<Io: ProxyIo + 'static>(
@@ -141,6 +141,7 @@ pub(crate) struct Snell {
     pub dialing: Dialing,
     psk: Bytes,
     version: Version,
+    user_key: Bytes,
     pool: Option<Arc<Pool>>,
     transport: SnellTransport,
 }
@@ -148,18 +149,63 @@ pub(crate) struct Snell {
 impl Snell {
     pub fn new(options: SnellOptions, directory: &Path) -> io::Result<Self> {
         super::scalar::require_port(options.port)?;
-        let version = match options.version {
-            0 | 1 if !options.udp => Version::V1,
-            2 if !options.udp => Version::V2,
-            3 => Version::V3,
-            4 | 5 => Version::V4,
-            6 => Version::v6(&options.mode, &options.psk).map_err(invalid)?,
-            _ => return Err(invalid("unsupported Snell version or UDP mode")),
+        // Go's net.JoinHostPort.
+        let address = if options.server.contains(':') {
+            format!("[{}]:{}", options.server, options.port)
+        } else {
+            format!("{}:{}", options.server, options.port)
         };
-        if options.version != 6 && !options.mode.is_empty() {
-            return Err(invalid("Snell mode requires version 6"));
+        // Checks and texts follow mihomo's `NewSnell`: transport options first.
+        let transport = SnellTransport::parse(&options, directory, &address)?;
+        let number = match options.version {
+            0 => 1,
+            5 => 4,
+            version => version,
+        };
+        if options.userkey.len() > 255 {
+            return Err(invalid(format!(
+                "snell {address} userkey must be at most 255 bytes"
+            )));
         }
-        let transport = SnellTransport::parse(&options, directory)?;
+        if !options.userkey.is_empty() && number != 6 {
+            return Err(invalid(format!(
+                "snell {address} userkey is only supported on version 6"
+            )));
+        }
+        let version = match number {
+            1 | 2 if options.udp => {
+                return Err(invalid(format!("snell version {number} not support UDP")));
+            }
+            1 => Version::V1,
+            2 => Version::V2,
+            3 => Version::V3,
+            4 => Version::V4,
+            6 => {
+                Version::v6_psk(&options.psk)
+                    .map_err(|error| invalid(format!("snell {address} {error}")))?;
+                if matches!(
+                    transport,
+                    SnellTransport::Obfs(obfs::Mode::Http { .. } | obfs::Mode::Tls { .. })
+                ) {
+                    let mode = options
+                        .obfs_opts
+                        .get("mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    return Err(invalid(format!(
+                        "snell {address} version 6 does not support obfs mode {mode}"
+                    )));
+                }
+                Version::v6_mode(&options.mode)
+                    .map_err(|error| invalid(format!("snell {address} {error}")))?
+            }
+            _ => return Err(invalid(format!("snell version error: {number}"))),
+        };
+        if !options.mode.is_empty() && number != 6 {
+            return Err(invalid(format!(
+                "snell {address} mode is only supported on version 6"
+            )));
+        }
         let reuse = matches!(version, Version::V2)
             || options.reuse
                 && matches!(
@@ -179,6 +225,7 @@ impl Snell {
             dialing: options.dialing,
             psk: Bytes::from(options.psk),
             version,
+            user_key: Bytes::from(options.userkey),
             pool: reuse.then(Arc::default),
             transport,
         })
@@ -195,6 +242,7 @@ impl Snell {
             self.open_socket(config, resolver),
             self.psk.clone(),
             &self.version,
+            &self.user_key,
             target,
             self.pool.clone(),
         )
@@ -207,7 +255,7 @@ impl Snell {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<snell::Association> {
         let (socket, _) = self.open_socket(config, resolver).await?;
-        snell::Stream::associate(socket, self.psk.clone(), &self.version).await
+        snell::Stream::associate(socket, self.psk.clone(), &self.version, &self.user_key).await
     }
 
     async fn open_socket(
@@ -216,7 +264,7 @@ impl Snell {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(snell::Socket, IpAddr)> {
         if self.dialer_proxy.is_empty() {
-            let (socket, remote) = dial_endpoint_with(
+            let (socket, remote) = dial_server(
                 &self.server,
                 config,
                 resolver.map(Arc::as_ref),

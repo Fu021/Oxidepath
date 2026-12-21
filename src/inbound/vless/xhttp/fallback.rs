@@ -49,6 +49,18 @@ impl Application {
         if websocket_path.is_empty() || !matches_websocket {
             return not_found(Response::new(Body::empty()));
         }
+        // mihomo v1.19.35 rejects requests without a WebSocket upgrade before checking for HTTP/2.
+        let upgrade = request
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        if !upgrade {
+            return plain_error(
+                Response::new(Body::empty()),
+                StatusCode::BAD_REQUEST,
+                "Bad Request\n",
+            );
+        }
         if request.version() != Version::HTTP_11 {
             return plain_error(
                 Response::new(Body::empty()),
@@ -58,11 +70,8 @@ impl Application {
         }
         let headers = request.headers();
         let raw = headers
-            .get(header::UPGRADE)
-            .is_some_and(|value| value == "websocket")
-            && headers
-                .get(header::SEC_WEBSOCKET_KEY)
-                .is_none_or(HeaderValue::is_empty);
+            .get(header::SEC_WEBSOCKET_KEY)
+            .is_none_or(HeaderValue::is_empty);
         let key = headers
             .get(header::SEC_WEBSOCKET_KEY)
             .map_or(&[][..], HeaderValue::as_bytes);

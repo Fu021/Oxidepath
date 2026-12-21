@@ -62,8 +62,7 @@ tokio::task_local! {
     static PROXY_LOOKUPS: Vec<Query>;
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 enum EnhancedMode {
     Normal,
     #[default]
@@ -71,8 +70,14 @@ enum EnhancedMode {
     FakeIp,
 }
 
+crate::config::case_insensitive!(EnhancedMode "invalid mode" {
+    "normal" => Normal,
+    "redir-host" => RedirHost,
+    "fake-ip" => FakeIp,
+});
+
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct RawDnsConfig {
     enable: bool,
     prefer_h3: bool,
@@ -102,6 +107,7 @@ pub struct RawDnsConfig {
     fake_ip_filter: Vec<String>,
     fake_ip_filter_mode: FilterMode,
     fake_ip_ttl: i32,
+    fake_ip_disable_mapping: bool,
 }
 
 impl Default for RawDnsConfig {
@@ -138,8 +144,8 @@ impl Default for RawDnsConfig {
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
             fake_ip_filter: [
-                "dns.msftnsci.com",
-                "www.msftnsci.com",
+                "dns.msftncsi.com",
+                "www.msftncsi.com",
                 "www.msftconnecttest.com",
             ]
             .into_iter()
@@ -147,6 +153,7 @@ impl Default for RawDnsConfig {
             .collect(),
             fake_ip_filter_mode: FilterMode::default(),
             fake_ip_ttl: 1,
+            fake_ip_disable_mapping: false,
         }
     }
 }
@@ -160,13 +167,16 @@ pub struct DnsConfig {
     upstreams: Upstreams,
     cache_max_size: NonZeroUsize,
     map_hosts: bool,
+    /// Whether answers from upstream servers are remembered for reverse lookups. mihomo
+    /// v1.19.35 skips this in fake-ip mode with `fake-ip-disable-mapping`.
+    map_answers: bool,
     fake_ip: Option<FakeIpConfig>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ListenAddress {
     pub address: SocketAddr,
-    requested: String,
+    pub(crate) requested: String,
 }
 
 impl ListenAddress {
@@ -309,6 +319,11 @@ impl RawDnsConfig {
             upstreams,
             cache_max_size,
             map_hosts: !matches!(self.enhanced_mode, EnhancedMode::Normal),
+            map_answers: match self.enhanced_mode {
+                EnhancedMode::Normal => false,
+                EnhancedMode::FakeIp => !self.fake_ip_disable_mapping,
+                _ => true,
+            },
             fake_ip,
         }))
     }
@@ -331,7 +346,9 @@ fn parse_fake_range(value: &str, ipv4: bool) -> Result<Option<IpNet>, Box<dyn Er
 
 #[derive(Serialize, Deserialize)]
 struct StoredFakePool {
-    offset: IpAddr,
+    /// Absent after importing a mihomo cache that never saved its offset.
+    #[serde(default)]
+    offset: Option<IpAddr>,
     cycle: bool,
     entries: HashMap<String, IpAddr>,
 }
@@ -448,8 +465,17 @@ impl FakePool {
                 return;
             }
         };
-        let offset_number = ip_number(stored.offset);
-        if !self.network.contains(&stored.offset)
+        let offset_number = stored.offset.map_or(self.first - 1, ip_number);
+        // Without a saved offset, mihomo starts over if the first address is taken.
+        let unsaved_conflict = stored.offset.is_none()
+            && stored
+                .entries
+                .values()
+                .any(|ip| ip_number(*ip) == self.first);
+        if unsaved_conflict
+            || stored
+                .offset
+                .is_some_and(|offset| !self.network.contains(&offset))
             || offset_number < self.first - 1
             || offset_number >= self.last
         {
@@ -483,7 +509,7 @@ impl FakePool {
             return;
         };
         let stored = StoredFakePool {
-            offset: number_ip(self.network, self.offset),
+            offset: Some(number_ip(self.network, self.offset)),
             cycle: self.cycle,
             entries: hosts.clone(),
         };
@@ -1175,7 +1201,8 @@ impl Resolver {
         } else if !config.ipv6 && question.query_type == RecordType::AAAA {
             empty_response(request, ResponseCode::NoError)
         } else if let Some(response) = self.forward(effective, Lookup::Default).await {
-            if effective_question.query_class == DNSClass::IN
+            if config.map_answers
+                && effective_question.query_class == DNSClass::IN
                 && matches!(
                     effective_question.query_type,
                     RecordType::A | RecordType::AAAA | RecordType::CNAME

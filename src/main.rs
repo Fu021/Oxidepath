@@ -1,16 +1,22 @@
 mod age;
+mod cachefile;
 mod cli_tools;
 mod config;
 mod controller;
 mod dns;
 mod egress;
+mod go_base64;
+mod go_regexp;
+mod go_url;
 mod http_files;
 mod inbound;
 mod iptables;
+mod logging;
 mod ntp;
 mod outbound;
 mod process;
 mod ranges;
+mod regexp2;
 mod rules;
 mod runtime;
 mod tunnel;
@@ -25,7 +31,6 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use config::{Config, ControllerOverrides};
 use rules::geodata::Geodata;
 
@@ -42,7 +47,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -secret  Override the controller secret\n\
                      -post-up  Run a shell command after startup\n\
                      -post-down  Run a shell command before exit\n\
-                     -m  Accepted for mihomo compatibility\n\
+                     -m  Use GeoIP .dat files unless geodata-mode is set\n\
                      -ext-ctl-pipe  Accepted for mihomo compatibility\n\
                      -age-secret-key  Set age secret keys that decrypt the configuration\n\
                      -v  Print the version\n\
@@ -67,6 +72,7 @@ struct Options {
     age_secret_key: Option<String>,
     check: bool,
     version: bool,
+    geodata_mode: bool,
 }
 
 /// How argument parsing ends, following Go's `flag.ExitOnError`.
@@ -152,7 +158,7 @@ fn parse_flags(arguments: Vec<OsString>) -> Result<Options, FlagOutcome> {
         match name {
             "t" => boolean(&mut options.check)?,
             "v" => boolean(&mut options.version)?,
-            "m" => boolean(&mut false)?,
+            "m" => boolean(&mut options.geodata_mode)?,
             "h" | "help" => return Err(FlagOutcome::Help),
             "d"
             | "f"
@@ -268,9 +274,8 @@ fn read_configuration(
     let supplied = if let Some(encoded) = encoded {
         let encoded = encoded
             .into_string()
-            .map_err(|_| "configuration is not valid Base64")?
-            .replace(['\r', '\n'], "");
-        Some(String::from_utf8(STANDARD.decode(encoded)?)?)
+            .map_err(|_| "configuration is not valid Base64")?;
+        Some(String::from_utf8(crate::go_base64::STD.decode(encoded)?)?)
     } else if path.as_os_str() == "-" {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
@@ -292,6 +297,67 @@ fn read_configuration(
         return Err(format!("configuration file {} is empty", path.display()).into());
     }
     Ok((input, false))
+}
+
+/// `-t` 按 mihomo 的格式输出：失败时先写一条错误日志，再打印结论，以状态 1 退出。
+fn check_configuration(
+    directory: &Path,
+    mut path: PathBuf,
+    encoded: Option<OsString>,
+    geodata_mode: bool,
+) -> ! {
+    let mut from_memory = false;
+    let result = read_configuration(directory, &mut path, encoded).and_then(|(input, memory)| {
+        from_memory = memory;
+        Config::parse_with_geodata(
+            &input,
+            directory,
+            Geodata::new(directory, geodata_mode),
+            Some(&ControllerOverrides::default()),
+        )
+        .map(drop)
+    });
+    // mihomo 对内存中的配置显示默认文件名，对文件显示所读的路径。
+    let shown = if from_memory || path.as_os_str() == "-" {
+        PathBuf::from("config.yaml")
+    } else {
+        path
+    };
+    match result {
+        Ok(()) => {
+            println!("configuration file {} test is successful", shown.display());
+            std::process::exit(0);
+        }
+        Err(error) => {
+            logging::print(config::LogLevel::Error, &error.to_string());
+            if from_memory {
+                println!("configuration test failed");
+            } else {
+                println!("configuration file {} test failed", shown.display());
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Joins a relative path to the working directory and removes `.` and `..` like Go's `filepath.Join`.
+fn clean_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            component => cleaned.push(component),
+        }
+    }
+    cleaned
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -339,58 +405,60 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let (directory, mut path) = configuration_location(&options);
+    // mihomo 用 `filepath.Join` 把相对路径接到工作目录后再清理，不经过路径中不存在的目录。
+    if path.is_relative() && path.as_os_str() != "-" {
+        path = clean_absolute(&path);
+    }
     let encoded = options
         .config
         .or_else(|| env::var_os("CLASH_CONFIG_STRING"))
         .filter(|value| !value.is_empty());
+    if options.check {
+        check_configuration(&directory, path, encoded, options.geodata_mode);
+    }
     let (input, from_memory) = read_configuration(&directory, &mut path, encoded)?;
-    let overrides = if options.check {
-        ControllerOverrides::default()
-    } else {
-        ControllerOverrides {
-            address: options
-                .controller
-                .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok())
-                .filter(|value| !value.is_empty()),
-            tls_address: options
-                .controller_tls
-                .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS").ok())
-                .filter(|value| !value.is_empty()),
-            unix_path: options
-                .controller_unix
-                .or_else(|| {
-                    env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from)
-                })
-                .filter(|value| !value.as_os_str().is_empty()),
-            ui_path: options
-                .external_ui
-                .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_UI_DIR").map(PathBuf::from))
-                .filter(|value| !value.as_os_str().is_empty()),
-            routing_mark: options
-                .controller_routing_mark
-                .or_else(|| {
-                    env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK")
-                        .ok()?
-                        .parse()
-                        .ok()
-                })
-                .filter(|mark| *mark != 0),
-            secret: options
-                .secret
-                .or_else(|| env::var("CLASH_OVERRIDE_SECRET").ok())
-                .filter(|value| !value.is_empty()),
-        }
+    let overrides = ControllerOverrides {
+        address: options
+            .controller
+            .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok())
+            .filter(|value| !value.is_empty()),
+        tls_address: options
+            .controller_tls
+            .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS").ok())
+            .filter(|value| !value.is_empty()),
+        unix_path: options
+            .controller_unix
+            .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from))
+            .filter(|value| !value.as_os_str().is_empty()),
+        ui_path: options
+            .external_ui
+            .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_UI_DIR").map(PathBuf::from))
+            .filter(|value| !value.as_os_str().is_empty()),
+        routing_mark: options
+            .controller_routing_mark
+            .or_else(|| {
+                env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK")
+                    .ok()?
+                    .parse()
+                    .ok()
+            })
+            .filter(|mark| *mark != 0),
+        secret: options
+            .secret
+            .or_else(|| env::var("CLASH_OVERRIDE_SECRET").ok())
+            .filter(|value| !value.is_empty()),
     };
+    cachefile::migrate(&directory);
     let config = Config::parse_with_geodata(
         &input,
         &directory,
-        Geodata::new(&directory),
+        Geodata::new(&directory, options.geodata_mode),
         Some(&overrides),
-    )?;
-    if options.check {
-        println!("configuration test is successful");
-        return Ok(());
-    }
+    )
+    .map_err(|error| {
+        logging::fatal(&format!("Parse config error: {error}"));
+        Box::new(Reported) as Box<dyn Error>
+    })?;
     // 调试构建中深层入站→出站 future 链会超过 tokio 默认 2 MiB 的工作线程栈；
     // 只保留虚拟地址空间，未触及的页不占用内存。
     let restart = tokio::runtime::Builder::new_multi_thread()
@@ -443,14 +511,77 @@ fn execute_restart(executable: PathBuf) -> io::Result<()> {
     }
 }
 
+/// 已按 mihomo 格式写到标准输出的错误，`main` 只需以状态 1 退出。
+#[derive(Debug)]
+struct Reported;
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("error already reported")
+    }
+}
+
+impl Error for Reported {}
+
 const WORKER_STACK_SIZE: usize = 8 << 20;
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.is::<Reported>() => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("oxidepath: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod naming {
+    use std::path::Path;
+
+    /// 代码中只有这些位置可以出现 mihomo：用来指代参照实现，而不是本项目自身的名称。
+    const ALLOWED: &[(&str, &str)] = &[("src/main.rs", "Accepted for mihomo compatibility")];
+    /// 拆开书写，避免检查命中自身。
+    const NAME: &str = concat!("mi", "homo");
+
+    fn scan(directory: &Path, root: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, root, found);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (index, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                if code.to_ascii_lowercase().contains(NAME)
+                    && !ALLOWED
+                        .iter()
+                        .any(|(file, text)| *file == relative && line.contains(text))
+                {
+                    found.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_uses_own_name() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        scan(&root.join("src"), root, &mut found);
+        assert!(
+            found.is_empty(),
+            "use oxidepath for project-owned names:\n{}",
+            found.join("\n")
+        );
     }
 }

@@ -1,3 +1,6 @@
+pub(crate) mod structure;
+pub(crate) mod yaml;
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -7,6 +10,7 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
+use indexmap::IndexMap;
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -34,7 +38,24 @@ use crate::{
     tunnel::statistics::Manager,
 };
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+/// Implements `Deserialize` for a unit-variant enum that mihomo reads with a case-insensitive
+/// `UnmarshalText`, failing with the same message.
+macro_rules! case_insensitive {
+    ($name:ident $error:literal { $($text:literal => $variant:ident),* $(,)? }) => {
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+                match text.to_lowercase().as_str() {
+                    $($text => Ok(Self::$variant),)*
+                    _ => Err(serde::de::Error::custom($error)),
+                }
+            }
+        }
+    };
+}
+pub(crate) use case_insensitive;
+
+#[derive(Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
@@ -43,7 +64,9 @@ pub enum Mode {
     Global,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+case_insensitive!(Mode "invalid mode" { "rule" => Rule, "direct" => Direct, "global" => Global });
+
+#[derive(Clone, Copy, Default, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Silent,
@@ -54,15 +77,24 @@ pub enum LogLevel {
     Debug,
 }
 
+case_insensitive!(LogLevel "invalid log-level" {
+    "silent" => Silent,
+    "error" => Error,
+    "warning" => Warning,
+    "info" => Info,
+    "debug" => Debug,
+});
+
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 struct RawConfig {
     port: u16,
     socks_port: u16,
     mixed_port: u16,
     redir_port: i64,
     tproxy_port: i64,
-    listeners: Vec<RawListener>,
+    #[serde(deserialize_with = "raw_list")]
+    listeners: Vec<serde_json::Value>,
     tunnels: Vec<RawTunnel>,
     #[cfg(target_os = "linux")]
     tun: crate::inbound::tun::RawTun,
@@ -82,16 +114,18 @@ struct RawConfig {
     log_level: LogLevel,
     rules: Vec<String>,
     sub_rules: HashMap<String, Vec<String>>,
-    proxies: Vec<RawOutbound>,
-    proxy_groups: Vec<GroupOptions>,
-    proxy_providers: HashMap<String, RawProxyProvider>,
+    #[serde(deserialize_with = "raw_list")]
+    proxies: Vec<serde_json::Value>,
+    #[serde(deserialize_with = "raw_list")]
+    proxy_groups: Vec<serde_json::Value>,
+    #[serde(deserialize_with = "raw_map")]
+    proxy_providers: HashMap<String, serde_json::Value>,
     profile: RawProfile,
-    rule_providers: HashMap<String, RawProvider>,
+    #[serde(deserialize_with = "raw_map")]
+    rule_providers: HashMap<String, serde_json::Value>,
     geodata_mode: Option<bool>,
-    #[serde(rename = "geodata-loader")]
-    _geodata_loader: String,
-    #[serde(rename = "geosite-matcher")]
-    _geosite_matcher: String,
+    geodata_loader: Option<String>,
+    geosite_matcher: Option<String>,
     geox_url: Urls,
     geo_auto_update: bool,
     geo_update_interval: Option<i64>,
@@ -146,40 +180,109 @@ struct RawClashForAndroid {
     ui_subtitle_pattern: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 struct RawExperimental {
+    // mihomo 只解析这一字段，不使用其值。
     #[serde(rename = "fingerprints")]
     _fingerprints: Vec<String>,
-    #[serde(rename = "quic-go-disable-gso")]
-    _quic_go_disable_gso: bool,
-    #[serde(rename = "quic-go-disable-ecn")]
-    _quic_go_disable_ecn: bool,
+    quic_go_disable_gso: bool,
+    quic_go_disable_ecn: bool,
     dialer_ip4p_convert: bool,
 }
 
-pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.34";
-
-fn yaml_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    struct Bool;
-
-    impl<'de> de::Visitor<'de> for Bool {
-        type Value = bool;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a YAML boolean or null")
-        }
-
-        fn visit_bool<E: de::Error>(self, value: bool) -> Result<bool, E> {
-            Ok(value)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
-            Ok(false)
+impl Default for RawExperimental {
+    fn default() -> Self {
+        Self {
+            _fingerprints: Vec::new(),
+            quic_go_disable_gso: false,
+            // https://github.com/quic-go/quic-go/issues/4178
+            quic_go_disable_ecn: true,
+            dialer_ip4p_convert: false,
         }
     }
+}
 
-    deserializer.deserialize_any(Bool)
+/// mihomo 在配置为真时设置 `QUIC_GO_DISABLE_GSO` 或 `QUIC_GO_DISABLE_ECN` 环境变量，
+/// 之后的配置无法撤销；启动前已设为真的环境变量同样生效。
+fn configure_quic((gso, ecn): (bool, bool)) {
+    let environment = |name| {
+        std::env::var(name)
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"))
+    };
+    if gso || environment("QUIC_GO_DISABLE_GSO") {
+        quinn_proto::process_switches::set_gso_disabled(true);
+        quinn_proto_jls::process_switches::set_gso_disabled(true);
+    }
+    if ecn || environment("QUIC_GO_DISABLE_ECN") {
+        quinn_proto::process_switches::set_ecn_disabled(true);
+        quinn_proto_jls::process_switches::set_ecn_disabled(true);
+    }
+}
+
+pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.35";
+
+/// A boolean where null reads as `false`.
+fn yaml_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// mihomo reads these sections as raw maps first and decodes each entry while it parses the
+/// configuration, so their errors follow the parse-stage log lines.
+fn raw_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(deserializer)
+}
+
+fn raw_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, serde_json::Value>, D::Error> {
+    HashMap::<String, serde_json::Value>::deserialize(deserializer)
+}
+
+/// Decodes a list section after normalizing each entry like mihomo's structure decoder, naming
+/// the failing entry like mihomo does.
+fn normalized_list<T: de::DeserializeOwned>(
+    values: Vec<serde_json::Value>,
+    label: &str,
+    normalize: fn(&mut serde_json::Value) -> Result<(), String>,
+) -> Result<Vec<T>, String> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut value)| {
+            normalize(&mut value)
+                .and_then(|()| serde_json::from_value(value).map_err(|error| error.to_string()))
+                .map_err(|error| format!("{label} {index}: {error}"))
+        })
+        .collect()
+}
+
+fn normalized_map<T: de::DeserializeOwned>(
+    values: HashMap<String, serde_json::Value>,
+    label: &str,
+    normalize: fn(&mut serde_json::Value) -> Result<(), String>,
+) -> Result<HashMap<String, T>, String> {
+    values
+        .into_iter()
+        .map(|(name, mut value)| {
+            normalize(&mut value)
+                .and_then(|()| serde_json::from_value(value).map_err(|error| error.to_string()))
+                .map(|value| (name.clone(), value))
+                .map_err(|error| format!("{label} {name}: {error}"))
+        })
+        .collect()
+}
+
+fn decode_listeners(values: Vec<serde_json::Value>) -> Result<Vec<RawListener>, String> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            RawListener::deserialize(value).map_err(|error| format!("listener {index}: {error}"))
+        })
+        .collect()
 }
 
 fn default_lan_allowed_ips() -> Option<Vec<IpNet>> {
@@ -190,7 +293,7 @@ fn default_lan_allowed_ips() -> Option<Vec<IpNet>> {
 }
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct CorsSettings {
     pub(crate) allow_origins: Vec<String>,
     pub(crate) allow_private_network: bool,
@@ -206,7 +309,7 @@ impl Default for CorsSettings {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 struct RawProfile {
     store_selected: Option<bool>,
     store_fake_ip: Option<bool>,
@@ -214,7 +317,8 @@ struct RawProfile {
 
 pub struct Config {
     pub(crate) active_named: OnceLock<Vec<Binding>>,
-    pub named_listeners: HashMap<Arc<str>, Arc<NamedListener>>,
+    /// Kept in configuration order, which mihomo usually follows when listeners contend for a port.
+    pub named_listeners: IndexMap<Arc<str>, Arc<NamedListener>>,
     pub(crate) legacy: RwLock<legacy::State>,
     pub(crate) ntp: crate::ntp::Settings,
     pub(crate) iptables: crate::iptables::Plan,
@@ -238,12 +342,17 @@ pub struct Config {
     pub(crate) geodata: Geodata,
     pub(crate) geo_auto_update: bool,
     pub(crate) geo_update_interval: i64,
+    /// `GET /configs` 回显的 `geodata-loader` 与 `geosite-matcher`；Oxidepath 的加载方式不受其影响。
+    pub(crate) geodata_loader: String,
+    pub(crate) geosite_matcher: &'static str,
     pub(crate) etag_support: bool,
     pub(crate) global_ua: String,
     pub(crate) unified_delay: bool,
     pub(crate) connection_manager: Option<Arc<Manager>>,
     custom_roots: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     dialing: RwLock<egress::Defaults>,
+    /// `experimental.quic-go-disable-gso` 与 `quic-go-disable-ecn`。
+    quic_disabled: (bool, bool),
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
     pub sub_rules: HashMap<String, RuleTable>,
@@ -299,7 +408,7 @@ impl Config {
         let input = crate::age::decrypt(input.as_bytes(), &[])
             .map_err(|error| format!("decrypt config error: {error}"))?;
         let input = std::str::from_utf8(&input)?;
-        let mut raw: RawConfig = serde_saphyr::from_str(input)?;
+        let mut raw: RawConfig = yaml::from_str(input)?;
         if let Some(overrides) = overrides {
             if let Some(address) = &overrides.address {
                 raw.external_controller.clone_from(address);
@@ -332,13 +441,16 @@ impl Config {
         directory: &Path,
         geodata: Geodata,
     ) -> Result<Self, Box<dyn Error>> {
+        crate::logging::print(LogLevel::Info, "Start initial configuration in progress");
+        let started = std::time::Instant::now();
         if raw
             .global_client_fingerprint
             .as_deref()
             .is_some_and(|fingerprint| !fingerprint.is_empty())
         {
-            eprintln!(
-                "The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead"
+            crate::logging::print(
+                LogLevel::Error,
+                "The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead",
             );
         }
         let lan = Lan {
@@ -348,7 +460,9 @@ impl Config {
             denied: raw.lan_disallowed_ips,
             skip_auth: raw.skip_auth_prefixes,
         };
-        let address = lan.address()?;
+        // An unusable bind-address passes -t in mihomo; the default listeners then fail to
+        // start, like `bind_defaults` does after a PATCH.
+        let address = lan.address().ok();
         let mut defaults = DefaultListeners {
             lan,
             ports: [
@@ -366,12 +480,53 @@ impl Config {
             ],
             active: Vec::new(),
         };
-        defaults.active = defaults.bindings(address);
+        defaults.active = address
+            .map(|address| defaults.bindings(address))
+            .unwrap_or_default();
         let inbound = Access::new(defaults, raw.authentication);
         let etag_support = raw.etag_support.unwrap_or(true);
         let geodata = geodata.configure(raw.geodata_mode, raw.geox_url);
-        let rule_providers = raw
-            .rule_providers
+        // mihomo 依次解析节点与订阅、命名监听器，记录地理数据实现，再解析规则订阅。
+        let proxies: Vec<RawOutbound> = normalized_list(raw.proxies, "proxy", structure::proxy)?;
+        let proxy_providers: HashMap<String, RawProxyProvider> = normalized_map(
+            raw.proxy_providers,
+            "proxy provider",
+            structure::proxy_provider,
+        )?;
+        let proxy_groups: Vec<GroupOptions> =
+            normalized_list(raw.proxy_groups, "proxy group", structure::group)?;
+        let outbounds = Outbounds::parse(
+            proxies,
+            proxy_groups,
+            proxy_providers,
+            directory,
+            raw.profile.store_selected.unwrap_or(true),
+            etag_support,
+        )?;
+        let named_listeners =
+            NamedListener::parse_all(decode_listeners(raw.listeners)?, directory)?;
+        let geodata_loader: String = match raw.geodata_loader.as_deref() {
+            None | Some("memc") => "memconservative".into(),
+            Some(loader) => loader.into(),
+        };
+        let geosite_matcher = match raw.geosite_matcher.as_deref() {
+            Some("mph" | "hybrid") => "mph",
+            _ => "succinct",
+        };
+        crate::logging::print(
+            LogLevel::Info,
+            &format!("Geodata Loader mode: {geodata_loader}"),
+        );
+        crate::logging::print(
+            LogLevel::Info,
+            &format!("Geosite Matcher implementation: {geosite_matcher}"),
+        );
+        let rule_providers: HashMap<String, RawProvider> = normalized_map(
+            raw.rule_providers,
+            "rule provider",
+            structure::rule_provider,
+        )?;
+        let rule_providers = rule_providers
             .into_iter()
             .map(|(name, provider)| {
                 let provider =
@@ -380,14 +535,6 @@ impl Config {
                 Ok::<_, String>((name, provider))
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
-        let outbounds = Outbounds::parse(
-            raw.proxies,
-            raw.proxy_groups,
-            raw.proxy_providers,
-            directory,
-            raw.profile.store_selected.unwrap_or(true),
-            etag_support,
-        )?;
         let sources = RuleSources {
             providers: &rule_providers,
             geodata: &geodata,
@@ -410,7 +557,6 @@ impl Config {
             raw.external_ui_url,
         );
         let hosts = Arc::new(Hosts::parse(raw.hosts, raw.dns.use_system_hosts())?);
-        let named_listeners = NamedListener::parse_all(raw.listeners, directory)?;
         let mut tunnels = Vec::new();
         for tunnel in raw.tunnels {
             let (proxy, forwards) = tunnel.parse()?;
@@ -439,6 +585,20 @@ impl Config {
             tun_enabled,
         );
         let custom_roots = crate::outbound::parse_custom_certificates(&raw.tls.custom_certificates);
+        let dns = raw.dns.parse(
+            ipv6,
+            sources,
+            directory,
+            raw.profile.store_fake_ip.unwrap_or(false),
+            Arc::clone(&hosts),
+        )?;
+        crate::logging::print(
+            LogLevel::Info,
+            &format!(
+                "Initial configuration complete, total time: {}ms",
+                started.elapsed().as_millis()
+            ),
+        );
         Ok(Self {
             active_named: OnceLock::new(),
             named_listeners,
@@ -451,20 +611,15 @@ impl Config {
                     tuic_server: raw.tuic_server,
                 },
                 active: Default::default(),
+                orphans: Vec::new(),
             }),
             tunnels,
             #[cfg(target_os = "linux")]
             tun: RwLock::new(tun),
             inbound,
             sniffer,
-            hosts: Arc::clone(&hosts),
-            dns: raw.dns.parse(
-                ipv6,
-                sources,
-                directory,
-                raw.profile.store_fake_ip.unwrap_or(false),
-                hosts,
-            )?,
+            hosts,
+            dns,
             controller,
             controller_tls: (!raw.external_controller_tls.is_empty()).then(|| {
                 crate::controller::tls::Endpoint {
@@ -490,6 +645,8 @@ impl Config {
             geodata,
             geo_auto_update: raw.geo_auto_update,
             geo_update_interval: raw.geo_update_interval.unwrap_or(24),
+            geodata_loader,
+            geosite_matcher,
             etag_support,
             global_ua: raw
                 .global_ua
@@ -501,6 +658,10 @@ impl Config {
             unified_delay: raw.unified_delay,
             connection_manager: None,
             custom_roots,
+            quic_disabled: (
+                raw.experimental.quic_go_disable_gso,
+                raw.experimental.quic_go_disable_ecn,
+            ),
             dialing: RwLock::new(egress::Defaults {
                 tcp_concurrent: raw.tcp_concurrent,
                 dialer_ip4p_convert: raw.experimental.dialer_ip4p_convert,
@@ -556,8 +717,10 @@ impl Config {
     }
 
     pub(crate) fn configure_egress(&self) {
+        crate::logging::set_level(self.log_level());
         egress::configure(&self.dialing.read().unwrap());
         crate::outbound::set_custom_roots(&self.custom_roots);
+        configure_quic(self.quic_disabled);
     }
 
     pub fn log_level(&self) -> LogLevel {
@@ -582,6 +745,7 @@ impl Config {
         }
         if let Some(log_level) = patch.log_level {
             settings.log_level = log_level;
+            crate::logging::set_level(log_level);
         }
         if let Some(ipv6) = patch.ipv6 {
             settings.ipv6 = ipv6;

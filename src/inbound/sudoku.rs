@@ -30,7 +30,7 @@ use super::{
 const INBOUND_TYPE: &str = "Sudoku";
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct HttpMaskOptions {
     disable: bool,
     mode: String,

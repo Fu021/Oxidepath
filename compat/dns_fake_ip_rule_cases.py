@@ -31,6 +31,10 @@ def exercise_fake_ip_rules(binary, running_service, check_config):
         ("live.test.", 1): ("203.0.113.16", 120),
         ("updated.test.", 1): ("203.0.113.17", 120),
         ("hosts.test.", 1): ("203.0.113.18", 120),
+        ("exact.test.", 1): ("203.0.113.19", 120),
+        ("mixed.filter.test.", 1): ("203.0.113.20", 120),
+        ("node-3.deep.wild.test.", 1): ("203.0.113.21", 120),
+        ("lower.regex.test.", 1): ("203.0.113.22", 120),
     }
 
     def respond(packet, queries, protocol):
@@ -76,6 +80,8 @@ def exercise_fake_ip_rules(binary, running_service, check_config):
 
         rules = [
             "DOMAIN,forward.test,real-ip",
+            "DOMAIN,exact.test,real-ip",
+            r"DOMAIN-REGEX,(?-i)^lower\.regex\.test$,real-ip",
             "DOMAIN,prefer-fake.test,fake-ip",
             "DOMAIN-KEYWORD,prefer,real-ip",
             "DOMAIN-KEYWORD,canonical,real-ip",
@@ -98,6 +104,10 @@ def exercise_fake_ip_rules(binary, running_service, check_config):
                 ("fake-over-real", "prefer-fake.test", "A"),
                 ("keyword", "canonical.test", "A"),
                 ("uppercase", "CANONICAL.test", "A"),
+                ("mixed-exact", "ExAcT.Test", "A"),
+                ("mixed-suffix", "Mixed.Filter.TEST", "A"),
+                ("mixed-wildcard", "NODE-3.Deep.Wild.TEST", "A"),
+                ("mixed-regex", "Lower.Regex.TEST", "A"),
                 ("suffix", "real.filter.test", "A"),
                 ("regex", "a12.regex.test", "A"),
                 ("wildcard", "node-2.deep.wild.test", "A"),

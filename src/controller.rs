@@ -38,6 +38,7 @@ pub(crate) mod tls;
 pub(crate) mod ui;
 #[cfg(unix)]
 mod unix;
+mod upgrade;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (
@@ -84,6 +85,49 @@ async fn update_ui(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
     match runtime.update_ui(false).await {
         Ok(()) => Json(json!({ "status": "ok" })).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
+    // Like Go's `Query().Get`, the first value of each parameter wins.
+    let query = request.uri().query().unwrap_or_default();
+    let parameter = |name: &str| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default()
+    };
+    let (channel, force) = (parameter("channel"), parameter("force") == "true");
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(cause) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("getting path: {cause}"),
+            );
+        }
+    };
+    let snapshot = runtime.snapshot();
+    let warn = snapshot.config.log_level() >= LogLevel::Warning;
+    let result = upgrade::update(&snapshot, &executable, &channel, force)
+        .await
+        .and_then(|()| {
+            runtime
+                .request_restart(executable)
+                .map_err(|cause| cause.to_string())
+        });
+    match result {
+        Ok(()) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            "{\"status\":\"ok\"}\n",
+        )
+            .into_response(),
+        Err(message) => {
+            if warn {
+                eprintln!("oxidepath: {message}");
+            }
+            error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+        }
     }
 }
 
@@ -169,6 +213,9 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
         "geo-update-interval".into(),
         json!(config.geo_update_interval),
     );
+    fields.insert("geodata-mode".into(), json!(config.geodata.dat_mode()));
+    fields.insert("geodata-loader".into(), json!(config.geodata_loader));
+    fields.insert("geosite-matcher".into(), json!(config.geosite_matcher));
     Json(value)
 }
 
@@ -414,7 +461,7 @@ impl DelayQuery {
 
 async fn member_delay(snapshot: &Snapshot, member: Member<'_>, request: Request) -> Response {
     let Some(query) = DelayQuery::parse(&request, true) else {
-        return error(StatusCode::BAD_REQUEST, "Request invalid");
+        return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
     drop(request);
     match query.probe().member(snapshot, member).await {
@@ -453,7 +500,7 @@ async fn group_delay(
         clear_group_selection(Arc::clone(&snapshot), name).await;
     }
     let Some(mut query) = DelayQuery::parse(&request, false) else {
-        return error(StatusCode::BAD_REQUEST, "Request invalid");
+        return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
     if group.options.kind() == GroupType::UrlTest {
         query.url = group.test_url().to_owned();
@@ -1006,6 +1053,8 @@ pub(crate) fn router(runtime: Arc<Runtime>, manager: Arc<Manager>) -> Router<Arc
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::subscribe))
+        .route("/upgrade", post(upgrade_core))
+        .route("/upgrade/", post(upgrade_core))
         .route("/upgrade/ui", post(update_ui))
         .route("/upgrade/geo", post(update_geodata))
         .route("/restart", post(restart))

@@ -25,12 +25,7 @@ use tokio::{
 };
 
 use crate::outbound::Dialing;
-use crate::tunnel::{
-    Target,
-    hysteria2::brutal,
-    quic,
-    udp_fragments::{Fragment, Reassembly},
-};
+use crate::tunnel::{Target, hysteria2::brutal, quic, udp_fragments::Fragment};
 pub(crate) use hop::PortHopping;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -260,7 +255,7 @@ impl Session {
             session: self.clone(),
             id,
             receiver,
-            fragments: Reassembly::new(MAX_UDP),
+            fragments: Defragger::default(),
             _send: send,
             receive,
             packet: 0,
@@ -337,7 +332,7 @@ pub(crate) struct Association {
     session: Arc<Session>,
     id: u32,
     receiver: mpsc::Receiver<Fragment>,
-    fragments: Reassembly,
+    fragments: Defragger,
     _send: SendStream,
     receive: RecvStream,
     packet: u16,
@@ -388,10 +383,53 @@ impl Association {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
             };
-            if let Some(datagram) = self.fragments.receive(fragment) {
+            if let Some(datagram) = self.fragments.feed(fragment) {
                 return Ok(datagram);
             }
         }
+    }
+}
+
+/// mihomo's Hysteria v1 `defragger`: one message at a time. A fragment with another message
+/// ID, or since v1.19.35 another fragment count, starts over; the reassembled datagram keeps
+/// the address of its last fragment.
+#[derive(Default)]
+struct Defragger {
+    packet: u16,
+    parts: Vec<Option<Bytes>>,
+    received: usize,
+}
+
+impl Defragger {
+    fn feed(&mut self, fragment: Fragment) -> Option<(SocketAddr, Vec<u8>)> {
+        let source = fragment.source?;
+        if fragment.count <= 1 {
+            return Some((source, fragment.payload.to_vec()));
+        }
+        if fragment.index >= fragment.count {
+            return None;
+        }
+        if fragment.packet != self.packet || fragment.count != self.parts.len() {
+            self.packet = fragment.packet;
+            self.parts = vec![None; fragment.count];
+            self.received = 1;
+            self.parts[fragment.index] = Some(fragment.payload);
+        } else if self.parts[fragment.index].is_none() {
+            self.parts[fragment.index] = Some(fragment.payload);
+            self.received += 1;
+            if self.received == self.parts.len() {
+                let payload = self
+                    .parts
+                    .iter()
+                    .flatten()
+                    .fold(Vec::new(), |mut payload, part| {
+                        payload.extend_from_slice(part);
+                        payload
+                    });
+                return Some((source, payload));
+            }
+        }
+        None
     }
 }
 

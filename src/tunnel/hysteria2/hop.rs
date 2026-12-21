@@ -51,19 +51,6 @@ impl PortHopping {
         }))
     }
 
-    pub fn allowed(&self, accepts: impl Fn(u16) -> bool) -> Option<Self> {
-        let ports: Arc<[_]> = self
-            .ports
-            .iter()
-            .copied()
-            .filter(|&port| accepts(port))
-            .collect();
-        (!ports.is_empty()).then(|| Self {
-            ports,
-            interval: self.interval.clone(),
-        })
-    }
-
     pub fn choose_port(&self) -> u16 {
         *self.ports.choose(&mut rand::rng()).unwrap()
     }

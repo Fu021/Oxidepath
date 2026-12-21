@@ -5,10 +5,6 @@ use std::{
 };
 
 use aws_lc_rs::{
-    aead::{
-        AES_128_GCM, AES_192_GCM, AES_256_GCM, Aad, Algorithm, BoundKey, CHACHA20_POLY1305,
-        MAX_TAG_LEN, NONCE_LEN, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey,
-    },
     error::Unspecified,
     hkdf::{HKDF_SHA1_FOR_LEGACY_USE_ONLY, KeyType, Salt},
     rand,
@@ -16,12 +12,18 @@ use aws_lc_rs::{
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const MAX_KEY: usize = 32;
+mod aez;
+mod lea;
+mod methods;
+
+use methods::{Aead, Keystream, MAX_KEY, Method};
+pub(crate) use methods::{Session, TAG_LEN, crypto_error};
+
 const MAX_CHUNK: usize = 0x3fff;
-pub(crate) const LENGTH_RECORD: usize = 2 + MAX_TAG_LEN;
+pub(crate) const LENGTH_RECORD: usize = 2 + TAG_LEN;
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct TrojanOptions {
     pub enabled: bool,
     pub method: String,
@@ -48,9 +50,10 @@ impl TrojanOptions {
     }
 }
 
+/// A Shadowsocks method other than AEAD-2022 with its password-derived key.
 #[derive(Clone)]
 pub(crate) struct Cipher {
-    algorithm: &'static Algorithm,
+    method: Method,
     key: [u8; MAX_KEY],
 }
 
@@ -62,38 +65,59 @@ impl KeyType for KeyLength {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Sequence(u128);
-
-impl NonceSequence for Sequence {
-    fn advance(&mut self) -> Result<Nonce, Unspecified> {
-        if self.0 >= 1 << (8 * NONCE_LEN) {
-            return Err(Unspecified);
-        }
-        let nonce = self.0.to_le_bytes();
-        self.0 += 1;
-        Nonce::try_assume_unique_for_key(&nonce[..NONCE_LEN])
-    }
-}
-
 impl Cipher {
+    /// Methods accepted by mihomo's outbound, by exact name.
     pub fn parse_exact(method: &str, password: &str) -> Option<Self> {
-        let algorithm = match method {
-            "aes-128-gcm" => &AES_128_GCM,
-            "aes-192-gcm" => &AES_192_GCM,
-            "aes-256-gcm" => &AES_256_GCM,
-            "chacha20-ietf-poly1305" => &CHACHA20_POLY1305,
-            _ => return None,
-        };
-        Some(Self::new(algorithm, password))
+        Some(Self::new(Method::parse(method)?, password))
     }
 
+    /// Methods accepted by mihomo's Shadowsocks inbound. AEAD methods and `none`
+    /// use exact names; stream methods, `dummy` and the original AEAD methods
+    /// also match case-insensitively, as its fallback listener does.
+    pub fn parse_inbound(method: &str, password: &str) -> Option<Self> {
+        if let Some(parsed @ (Method::Aead(_) | Method::None)) = Method::parse(method) {
+            return Some(Self::new(parsed, password));
+        }
+        let upper = method.to_ascii_uppercase();
+        let parsed = match upper.as_str() {
+            "DUMMY" => Method::None,
+            "AEAD_AES_128_GCM" => Method::Aead(Aead::Aes128Gcm),
+            "AEAD_AES_192_GCM" => Method::Aead(Aead::Aes192Gcm),
+            "AEAD_AES_256_GCM" => Method::Aead(Aead::Aes256Gcm),
+            "AEAD_CHACHA20_POLY1305" => Method::Aead(Aead::ChaCha20Poly1305),
+            "AEAD_XCHACHA20_POLY1305" => Method::Aead(Aead::XChaCha20Poly1305),
+            "AEAD_CHACHA8_POLY1305" => Method::Aead(Aead::ChaCha8Poly1305),
+            "AEAD_XCHACHA8_POLY1305" => Method::Aead(Aead::XChaCha8Poly1305),
+            "AEAD_AES_128_CCM" => Method::Aead(Aead::Aes128Ccm),
+            "AEAD_AES_192_CCM" => Method::Aead(Aead::Aes192Ccm),
+            "AEAD_AES_256_CCM" => Method::Aead(Aead::Aes256Ccm),
+            _ => match Method::parse(&method.to_ascii_lowercase())? {
+                Method::Stream(stream) => Method::Stream(stream),
+                Method::Aead(
+                    aead @ (Aead::Aes128Gcm
+                    | Aead::Aes192Gcm
+                    | Aead::Aes256Gcm
+                    | Aead::ChaCha20Poly1305
+                    | Aead::XChaCha20Poly1305
+                    | Aead::ChaCha8Poly1305
+                    | Aead::XChaCha8Poly1305
+                    | Aead::Aes128Ccm
+                    | Aead::Aes192Ccm
+                    | Aead::Aes256Ccm),
+                ) => Method::Aead(aead),
+                _ => return None,
+            },
+        };
+        Some(Self::new(parsed, password))
+    }
+
+    /// The Trojan-Go `shadowsocks` layer, which accepts the original AEAD methods.
     pub fn parse(method: &str, password: &str) -> io::Result<Self> {
-        let algorithm = match method.to_ascii_uppercase().as_str() {
-            "AES-128-GCM" | "AEAD_AES_128_GCM" => &AES_128_GCM,
-            "AES-192-GCM" | "AEAD_AES_192_GCM" => &AES_192_GCM,
-            "AES-256-GCM" | "AEAD_AES_256_GCM" => &AES_256_GCM,
-            "CHACHA20-IETF-POLY1305" | "AEAD_CHACHA20_POLY1305" => &CHACHA20_POLY1305,
+        let aead = match method.to_ascii_uppercase().as_str() {
+            "AES-128-GCM" | "AEAD_AES_128_GCM" => Aead::Aes128Gcm,
+            "AES-192-GCM" | "AEAD_AES_192_GCM" => Aead::Aes192Gcm,
+            "AES-256-GCM" | "AEAD_AES_256_GCM" => Aead::Aes256Gcm,
+            "CHACHA20-IETF-POLY1305" | "AEAD_CHACHA20_POLY1305" => Aead::ChaCha20Poly1305,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -101,13 +125,14 @@ impl Cipher {
                 ));
             }
         };
-        Ok(Self::new(algorithm, password))
+        Ok(Self::new(Method::Aead(aead), password))
     }
 
-    fn new(algorithm: &'static Algorithm, password: &str) -> Self {
+    fn new(method: Method, password: &str) -> Self {
+        // EVP_BytesToKey with MD5, as in the original Shadowsocks.
         let mut key = [0; MAX_KEY];
         let mut previous = None::<md5::Digest>;
-        for block in key[..algorithm.key_len()].chunks_mut(16) {
+        for block in key[..method.key_len()].chunks_mut(16) {
             let mut context = md5::Context::new();
             if let Some(digest) = previous {
                 context.consume(digest.0);
@@ -117,27 +142,109 @@ impl Cipher {
             block.copy_from_slice(&digest.0[..block.len()]);
             previous = Some(digest);
         }
-        Self { algorithm, key }
+        Self { method, key }
     }
 
-    pub fn key_len(&self) -> usize {
-        self.algorithm.key_len()
+    /// Whether the method frames data in AEAD chunks, which multi-user inbounds
+    /// need to identify the user.
+    pub fn is_aead(&self) -> bool {
+        matches!(self.method, Method::Aead(_))
     }
 
-    pub fn session_key(&self, salt: &[u8]) -> Result<UnboundKey, Unspecified> {
-        let prk =
-            Salt::new(HKDF_SHA1_FOR_LEGACY_USE_ONLY, salt).extract(&self.key[..self.key_len()]);
+    pub fn salt_len(&self) -> usize {
+        self.method.salt_len()
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.key[..self.method.key_len()]
+    }
+
+    fn aead(&self) -> io::Result<Aead> {
+        match self.method {
+            Method::Aead(aead) => Ok(aead),
+            _ => Err(crypto_error()),
+        }
+    }
+
+    /// The AEAD session for `salt`, keyed with HKDF-SHA1 as in SIP004.
+    pub fn session(&self, salt: &[u8]) -> io::Result<Session> {
+        let aead = self.aead()?;
+        let prk = Salt::new(HKDF_SHA1_FOR_LEGACY_USE_ONLY, salt).extract(self.key());
         let mut key = [0; MAX_KEY];
-        let key = &mut key[..self.key_len()];
-        prk.expand(&[b"ss-subkey"], KeyLength(key.len()))?
-            .fill(key)?;
-        UnboundKey::new(self.algorithm, key)
+        let key = &mut key[..aead.key_len()];
+        prk.expand(&[b"ss-subkey"], KeyLength(key.len()))
+            .and_then(|okm| okm.fill(key))
+            .map_err(|_: Unspecified| crypto_error())?;
+        Session::new(aead, key)
     }
 
-    pub fn append_salt(&self, frame: &mut Vec<u8>) -> io::Result<UnboundKey> {
-        frame.resize(self.key_len(), 0);
-        rand::fill(frame).map_err(|_| crypto_error())?;
-        self.session_key(frame).map_err(|_| crypto_error())
+    fn append_random(&self, frame: &mut Vec<u8>) -> io::Result<usize> {
+        let start = frame.len();
+        frame.resize(start + self.salt_len(), 0);
+        rand::fill(&mut frame[start..]).map_err(|_| crypto_error())?;
+        Ok(start)
+    }
+
+    pub fn append_salt(&self, frame: &mut Vec<u8>) -> io::Result<Session> {
+        let start = self.append_random(frame)?;
+        self.session(&frame[start..])
+    }
+
+    fn keystream(&self, iv: &[u8], encrypt: bool) -> io::Result<Option<Keystream>> {
+        match self.method {
+            Method::Stream(stream) => Keystream::new(stream, self.key(), iv, encrypt).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Bytes a UDP packet adds around its plaintext.
+    pub fn packet_overhead(&self) -> usize {
+        self.salt_len() + if self.is_aead() { TAG_LEN } else { 0 }
+    }
+
+    /// Clears `buffer`, then fills it with a packet whose plaintext `write`
+    /// appends.
+    pub fn seal_packet(
+        &self,
+        buffer: &mut Vec<u8>,
+        write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        buffer.clear();
+        self.append_random(buffer)?;
+        let salt_len = buffer.len();
+        write(buffer)?;
+        match self.method {
+            Method::Aead(_) => {
+                let tag = self
+                    .session(&buffer[..salt_len])?
+                    .seal(&mut buffer[salt_len..])?;
+                buffer.extend_from_slice(&tag);
+            }
+            Method::Stream(_) => {
+                let (iv, plaintext) = buffer.split_at_mut(salt_len);
+                if let Some(mut keystream) = self.keystream(iv, true)? {
+                    keystream.apply(plaintext);
+                }
+            }
+            Method::None => {}
+        }
+        Ok(())
+    }
+
+    /// Decrypts a UDP packet in place and returns its plaintext.
+    pub fn open_packet<'a>(&self, packet: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        if packet.len() < self.packet_overhead() {
+            return None;
+        }
+        let (salt, body) = packet.split_at_mut(self.salt_len());
+        match self.method {
+            Method::Aead(_) => self.session(salt).ok()?.open(body).ok(),
+            Method::Stream(_) => {
+                self.keystream(salt, false).ok()??.apply(body);
+                Some(body)
+            }
+            Method::None => Some(body),
+        }
     }
 
     pub fn stream<S>(&self, socket: S) -> Stream<S> {
@@ -146,75 +253,58 @@ impl Cipher {
             cipher: self.clone(),
             reader: StreamReader {
                 key: None,
+                keystream: None,
                 phase: Phase::Salt,
-                frame: vec![0; self.key_len()],
+                frame: vec![0; self.salt_len()],
                 offset: 0,
             },
             destination: None,
             flushing_destination: false,
             writer: StreamWriter {
                 key: None,
+                keystream: None,
                 frame: Vec::new(),
                 offset: 0,
             },
         }
     }
 
-    pub fn try_open_header(
-        &self,
-        salt: &[u8],
-        length_record: &[u8],
-    ) -> Option<(OpeningKey<Sequence>, usize)> {
+    pub fn try_open_header(&self, salt: &[u8], length_record: &[u8]) -> Option<(Session, usize)> {
         if length_record.len() != LENGTH_RECORD {
             return None;
         }
-        let unbound = self.session_key(salt).ok()?;
-        let mut key = OpeningKey::new(unbound, Sequence::default());
+        let mut key = self.session(salt).ok()?;
         let mut copy = [0u8; LENGTH_RECORD];
         copy.copy_from_slice(length_record);
-        let data = key.open_in_place(Aad::empty(), &mut copy).ok()?;
-        let length = usize::from(u16::from_be_bytes(data.try_into().ok()?));
+        let data = key.open(&mut copy).ok()?;
+        let length = usize::from(u16::from_be_bytes((&*data).try_into().ok()?));
         if length > MAX_CHUNK {
             return None;
         }
         Some((key, length))
     }
 
-    pub fn stream_after_header<S>(
-        &self,
-        socket: S,
-        key: OpeningKey<Sequence>,
-        payload_len: usize,
-    ) -> Stream<S> {
+    pub fn stream_after_header<S>(&self, socket: S, key: Session, payload_len: usize) -> Stream<S> {
         Stream {
             socket,
             cipher: self.clone(),
             reader: StreamReader {
                 key: Some(key),
+                keystream: None,
                 phase: Phase::Payload,
-                frame: vec![0; payload_len + MAX_TAG_LEN],
+                frame: vec![0; payload_len + TAG_LEN],
                 offset: 0,
             },
             destination: None,
             flushing_destination: false,
             writer: StreamWriter {
                 key: None,
+                keystream: None,
                 frame: Vec::new(),
                 offset: 0,
             },
         }
     }
-}
-
-pub(crate) fn zero_nonce() -> Nonce {
-    Nonce::assume_unique_for_key([0; NONCE_LEN])
-}
-
-pub(crate) fn crypto_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "Shadowsocks AEAD operation failed",
-    )
 }
 
 pub(crate) struct Stream<S> {
@@ -234,7 +324,8 @@ enum Phase {
 }
 
 struct StreamReader {
-    key: Option<OpeningKey<Sequence>>,
+    key: Option<Session>,
+    keystream: Option<Keystream>,
     phase: Phase,
     frame: Vec<u8>,
     offset: usize,
@@ -248,6 +339,11 @@ impl StreamReader {
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        match cipher.method {
+            Method::Aead(_) => {}
+            Method::Stream(_) => return self.poll_read_stream(socket, cipher, context, output),
+            Method::None => return Pin::new(socket).poll_read(context, output),
+        }
         while output.remaining() != 0 {
             if matches!(self.phase, Phase::Plaintext) {
                 let count = output.remaining().min(self.frame.len() - self.offset);
@@ -277,26 +373,18 @@ impl StreamReader {
             }
             match self.phase {
                 Phase::Salt => {
-                    let key = cipher
-                        .session_key(&self.frame)
-                        .map_err(|_| crypto_error())?;
-                    self.key = Some(OpeningKey::new(key, Sequence::default()));
+                    self.key = Some(cipher.session(&self.frame)?);
                     self.frame.resize(LENGTH_RECORD, 0);
                     self.phase = Phase::Length;
                 }
                 Phase::Length | Phase::Payload => {
-                    let data = self
-                        .key
-                        .as_mut()
-                        .unwrap()
-                        .open_in_place(Aad::empty(), &mut self.frame)
-                        .map_err(|_| crypto_error())?;
+                    let data = self.key.as_mut().unwrap().open(&mut self.frame)?;
                     if matches!(self.phase, Phase::Length) {
-                        let length = usize::from(u16::from_be_bytes(data.try_into().unwrap()));
+                        let length = usize::from(u16::from_be_bytes((&*data).try_into().unwrap()));
                         if length > MAX_CHUNK {
                             return Poll::Ready(Err(crypto_error()));
                         }
-                        self.frame.resize(length + MAX_TAG_LEN, 0);
+                        self.frame.resize(length + TAG_LEN, 0);
                         self.phase = Phase::Payload;
                     } else {
                         let length = data.len();
@@ -310,33 +398,79 @@ impl StreamReader {
         }
         Poll::Ready(Ok(()))
     }
+
+    /// Stream methods send an IV, then XOR the rest of the connection.
+    fn poll_read_stream<S: AsyncRead + Unpin>(
+        &mut self,
+        socket: &mut S,
+        cipher: &Cipher,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.keystream.is_none() {
+            while self.offset < self.frame.len() {
+                let mut input = ReadBuf::new(&mut self.frame[self.offset..]);
+                ready!(Pin::new(&mut *socket).poll_read(context, &mut input))?;
+                if input.filled().is_empty() {
+                    return Poll::Ready(if self.offset == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::UnexpectedEof.into())
+                    });
+                }
+                self.offset += input.filled().len();
+            }
+            self.keystream = cipher.keystream(&self.frame, false)?;
+        }
+        let start = output.filled().len();
+        ready!(Pin::new(&mut *socket).poll_read(context, output))?;
+        if let Some(keystream) = &mut self.keystream {
+            keystream.apply(&mut output.filled_mut()[start..]);
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 struct StreamWriter {
-    key: Option<SealingKey<Sequence>>,
+    key: Option<Session>,
+    keystream: Option<Keystream>,
     frame: Vec<u8>,
     offset: usize,
 }
 
 impl StreamWriter {
     fn queue(&mut self, cipher: &Cipher, payload: &[u8]) -> io::Result<()> {
+        match cipher.method {
+            Method::Aead(_) => {}
+            Method::Stream(_) => {
+                if self.keystream.is_none() {
+                    let start = cipher.append_random(&mut self.frame)?;
+                    self.keystream = cipher.keystream(&self.frame[start..], true)?;
+                }
+                let start = self.frame.len();
+                self.frame.extend_from_slice(payload);
+                if let Some(keystream) = &mut self.keystream {
+                    keystream.apply(&mut self.frame[start..]);
+                }
+                return Ok(());
+            }
+            Method::None => {
+                self.frame.extend_from_slice(payload);
+                return Ok(());
+            }
+        }
         if self.key.is_none() {
-            let key = cipher.append_salt(&mut self.frame)?;
-            self.key = Some(SealingKey::new(key, Sequence::default()));
+            self.key = Some(cipher.append_salt(&mut self.frame)?);
         }
         let key = self.key.as_mut().unwrap();
         let mut length = (payload.len() as u16).to_be_bytes();
-        let tag = key
-            .seal_in_place_separate_tag(Aad::empty(), &mut length)
-            .map_err(|_| crypto_error())?;
+        let tag = key.seal(&mut length)?;
         self.frame.extend_from_slice(&length);
-        self.frame.extend_from_slice(tag.as_ref());
+        self.frame.extend_from_slice(&tag);
         let start = self.frame.len();
         self.frame.extend_from_slice(payload);
-        let tag = key
-            .seal_in_place_separate_tag(Aad::empty(), &mut self.frame[start..])
-            .map_err(|_| crypto_error())?;
-        self.frame.extend_from_slice(tag.as_ref());
+        let tag = key.seal(&mut self.frame[start..])?;
+        self.frame.extend_from_slice(&tag);
         Ok(())
     }
 

@@ -61,8 +61,9 @@ def exercise_shadowsocks_inbound(binary, reference, running_service, check_confi
                     "cipher": "chacha20-ietf-poly1305", "password": PASSWORD, "udp": True,
                 },
                 {
+                    # 不写 `udp` 时固定版默认监听 UDP，下方的 2022 UDP 用例经过这个监听器。
                     "name": "ss-2022-128", "type": "shadowsocks", "listen": LOOPBACK, "port": p_2022_128,
-                    "cipher": "2022-blake3-aes-128-gcm", "password": KEY_128, "udp": True,
+                    "cipher": "2022-blake3-aes-128-gcm", "password": KEY_128,
                 },
                 {
                     "name": "ss-2022-chacha", "type": "shadowsocks", "listen": LOOPBACK, "port": p_2022_chacha,

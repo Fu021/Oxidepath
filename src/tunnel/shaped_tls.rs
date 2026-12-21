@@ -2,14 +2,14 @@ use std::{
     future::poll_fn,
     io::{self, Read, Write},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
 
 use rustls_shaped::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
     client::{
-        EchConfig, Resumption,
+        EchConfig, ResolvesClientCert, Resumption,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
     crypto::{
@@ -18,6 +18,7 @@ use rustls_shaped::{
         verify_tls12_signature, verify_tls13_signature,
     },
     pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime},
+    sign::CertifiedKey,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -35,7 +36,43 @@ pub(crate) struct ClientSettings {
     credentials: Option<ClientCredentials>,
 }
 
+/// Presents the current client certificate in each handshake, like the main TLS client.
+#[derive(Debug)]
+struct WatchedClientCertificate {
+    credentials: ClientCredentials,
+    provider: Arc<CryptoProvider>,
+    key: Mutex<(u64, Option<Arc<CertifiedKey>>)>,
+}
+
+impl ResolvesClientCert for WatchedClientCertificate {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let mut key = self.key.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((generation, certificates, private_key)) = self.credentials.changed_since(key.0)
+            && let Ok(loaded) = CertifiedKey::from_der(certificates, private_key, &self.provider)
+        {
+            *key = (generation, Some(Arc::new(loaded)));
+        }
+        key.1.clone()
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
 impl ClientSettings {
+    fn client_certificate(&self, credentials: &ClientCredentials) -> Arc<dyn ResolvesClientCert> {
+        Arc::new(WatchedClientCertificate {
+            credentials: credentials.clone(),
+            provider: self.provider.clone(),
+            key: Mutex::new((0, None)),
+        })
+    }
+
     pub(crate) fn new(check: CertificateCheck, credentials: Option<ClientCredentials>) -> Self {
         let provider = default_provider();
         let verifier = Verifier {
@@ -79,12 +116,9 @@ impl ClientSettings {
         .dangerous()
         .with_custom_certificate_verifier(self.verifier.clone());
         let mut config = match &self.credentials {
-            Some(credentials) => builder
-                .with_client_auth_cert(
-                    credentials.certificates.clone(),
-                    credentials.private_key.clone_key(),
-                )
-                .map_err(invalid)?,
+            Some(credentials) => {
+                builder.with_client_cert_resolver(self.client_certificate(credentials))
+            }
             None => builder.with_no_client_auth(),
         };
         config.resumption = Resumption::disabled();
@@ -108,12 +142,9 @@ impl ClientSettings {
         .dangerous()
         .with_custom_certificate_verifier(self.verifier.clone());
         let mut config = match &self.credentials {
-            Some(credentials) => builder
-                .with_client_auth_cert(
-                    credentials.certificates.clone(),
-                    credentials.private_key.clone_key(),
-                )
-                .map_err(invalid)?,
+            Some(credentials) => {
+                builder.with_client_cert_resolver(self.client_certificate(credentials))
+            }
             None => builder.with_no_client_auth(),
         };
         config.resumption = Resumption::disabled();

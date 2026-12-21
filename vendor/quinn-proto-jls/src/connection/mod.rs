@@ -478,7 +478,9 @@ impl Connection {
         if self.pending_jls.is_some() {
             return None;
         }
-        let max_datagrams = match self.config.enable_segmentation_offload {
+        let max_datagrams = match self.config.enable_segmentation_offload
+            && crate::process_switches::gso_enabled()
+        {
             false => 1,
             true => max_datagrams,
         };

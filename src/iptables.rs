@@ -183,31 +183,31 @@ fn install_rules(install: &Install) -> Result<(), String> {
         ));
     }
 
-    run("iptables -t mangle -N mihomo_divert");
-    run("iptables -t mangle -F mihomo_divert");
+    run("iptables -t mangle -N oxidepath_divert");
+    run("iptables -t mangle -F oxidepath_divert");
     run(&format!(
-        "iptables -t mangle -A mihomo_divert -j MARK --set-mark {PROXY_FWMARK}"
+        "iptables -t mangle -A oxidepath_divert -j MARK --set-mark {PROXY_FWMARK}"
     ));
-    run("iptables -t mangle -A mihomo_divert -j ACCEPT");
+    run("iptables -t mangle -A oxidepath_divert -j ACCEPT");
 
-    run("iptables -t mangle -N mihomo_prerouting");
-    run("iptables -t mangle -F mihomo_prerouting");
-    run("iptables -t mangle -A mihomo_prerouting -s 172.17.0.0/16 -j RETURN");
+    run("iptables -t mangle -N oxidepath_prerouting");
+    run("iptables -t mangle -F oxidepath_prerouting");
+    run("iptables -t mangle -A oxidepath_prerouting -s 172.17.0.0/16 -j RETURN");
     if install.dns_redirect {
-        run("iptables -t mangle -A mihomo_prerouting -p udp --dport 53 -j ACCEPT");
-        run("iptables -t mangle -A mihomo_prerouting -p tcp --dport 53 -j ACCEPT");
+        run("iptables -t mangle -A oxidepath_prerouting -p udp --dport 53 -j ACCEPT");
+        run("iptables -t mangle -A oxidepath_prerouting -p tcp --dport 53 -j ACCEPT");
     }
-    run("iptables -t mangle -A mihomo_prerouting -m addrtype --dst-type LOCAL -j RETURN");
-    add_local_networks("mihomo_prerouting", &install.bypass);
-    run("iptables -t mangle -A mihomo_prerouting -p tcp -m socket -j mihomo_divert");
-    run("iptables -t mangle -A mihomo_prerouting -p udp -m socket -j mihomo_divert");
+    run("iptables -t mangle -A oxidepath_prerouting -m addrtype --dst-type LOCAL -j RETURN");
+    add_local_networks("oxidepath_prerouting", &install.bypass);
+    run("iptables -t mangle -A oxidepath_prerouting -p tcp -m socket -j oxidepath_divert");
+    run("iptables -t mangle -A oxidepath_prerouting -p udp -m socket -j oxidepath_divert");
     run(&format!(
-        "iptables -t mangle -A mihomo_prerouting -p tcp -j TPROXY --on-port {tport} --tproxy-mark {PROXY_FWMARK}/{PROXY_FWMARK}"
+        "iptables -t mangle -A oxidepath_prerouting -p tcp -j TPROXY --on-port {tport} --tproxy-mark {PROXY_FWMARK}/{PROXY_FWMARK}"
     ));
     run(&format!(
-        "iptables -t mangle -A mihomo_prerouting -p udp -j TPROXY --on-port {tport} --tproxy-mark {PROXY_FWMARK}/{PROXY_FWMARK}"
+        "iptables -t mangle -A oxidepath_prerouting -p udp -j TPROXY --on-port {tport} --tproxy-mark {PROXY_FWMARK}/{PROXY_FWMARK}"
     ));
-    run("iptables -t mangle -A PREROUTING -j mihomo_prerouting");
+    run("iptables -t mangle -A PREROUTING -j oxidepath_prerouting");
 
     if install.dns_redirect {
         run(&format!(
@@ -224,45 +224,45 @@ fn install_rules(install: &Install) -> Result<(), String> {
         ));
     }
 
-    run("iptables -t mangle -N mihomo_output");
-    run("iptables -t mangle -F mihomo_output");
+    run("iptables -t mangle -N oxidepath_output");
+    run("iptables -t mangle -F oxidepath_output");
     run(&format!(
-        "iptables -t mangle -A mihomo_output -m mark --mark {mark} -j RETURN"
+        "iptables -t mangle -A oxidepath_output -m mark --mark {mark} -j RETURN"
     ));
     if install.dns_redirect {
         run(
-            "iptables -t mangle -A mihomo_output -p udp -m multiport --dports 53,123,137 -j ACCEPT",
+            "iptables -t mangle -A oxidepath_output -p udp -m multiport --dports 53,123,137 -j ACCEPT",
         );
-        run("iptables -t mangle -A mihomo_output -p tcp --dport 53 -j ACCEPT");
+        run("iptables -t mangle -A oxidepath_output -p tcp --dport 53 -j ACCEPT");
     }
-    run("iptables -t mangle -A mihomo_output -m addrtype --dst-type LOCAL -j RETURN");
-    run("iptables -t mangle -A mihomo_output -m addrtype --dst-type BROADCAST -j RETURN");
-    add_local_networks("mihomo_output", &install.bypass);
+    run("iptables -t mangle -A oxidepath_output -m addrtype --dst-type LOCAL -j RETURN");
+    run("iptables -t mangle -A oxidepath_output -m addrtype --dst-type BROADCAST -j RETURN");
+    add_local_networks("oxidepath_output", &install.bypass);
     run(&format!(
-        "iptables -t mangle -A mihomo_output -p tcp -j MARK --set-mark {PROXY_FWMARK}"
+        "iptables -t mangle -A oxidepath_output -p tcp -j MARK --set-mark {PROXY_FWMARK}"
     ));
     run(&format!(
-        "iptables -t mangle -A mihomo_output -p udp -j MARK --set-mark {PROXY_FWMARK}"
+        "iptables -t mangle -A oxidepath_output -p udp -j MARK --set-mark {PROXY_FWMARK}"
     ));
     run(&format!(
-        "iptables -t mangle -I OUTPUT -o {interface} -j mihomo_output"
+        "iptables -t mangle -I OUTPUT -o {interface} -j oxidepath_output"
     ));
 
     if install.dns_redirect {
-        run("iptables -t nat -N mihomo_dns_output");
-        run("iptables -t nat -F mihomo_dns_output");
+        run("iptables -t nat -N oxidepath_dns_output");
+        run("iptables -t nat -F oxidepath_dns_output");
         run(&format!(
-            "iptables -t nat -A mihomo_dns_output -m mark --mark {mark} -j RETURN"
+            "iptables -t nat -A oxidepath_dns_output -m mark --mark {mark} -j RETURN"
         ));
-        run("iptables -t nat -A mihomo_dns_output -s 172.17.0.0/16 -j RETURN");
+        run("iptables -t nat -A oxidepath_dns_output -s 172.17.0.0/16 -j RETURN");
         run(&format!(
-            "iptables -t nat -A mihomo_dns_output -p udp -j REDIRECT --to-ports {dport}"
+            "iptables -t nat -A oxidepath_dns_output -p udp -j REDIRECT --to-ports {dport}"
         ));
         run(&format!(
-            "iptables -t nat -A mihomo_dns_output -p tcp -j REDIRECT --to-ports {dport}"
+            "iptables -t nat -A oxidepath_dns_output -p tcp -j REDIRECT --to-ports {dport}"
         ));
-        run("iptables -t nat -I OUTPUT -p tcp --dport 53 -j mihomo_dns_output");
-        run("iptables -t nat -I OUTPUT -p udp --dport 53 -j mihomo_dns_output");
+        run("iptables -t nat -I OUTPUT -p tcp --dport 53 -j oxidepath_dns_output");
+        run("iptables -t nat -I OUTPUT -p udp --dport 53 -j oxidepath_dns_output");
     }
     Ok(())
 }
@@ -276,7 +276,7 @@ fn cleanup_blocking() {
     }
     eprintln!("oxidepath: cleanup tproxy linux iptables");
     crate::egress::replace_default_mark(DEFAULT_ROUTING_MARK, 0);
-    if command("iptables -t mangle -L mihomo_divert").is_err() {
+    if command("iptables -t mangle -L oxidepath_divert").is_err() {
         return;
     }
     let interface = active.interface.as_str();
@@ -312,7 +312,7 @@ fn cleanup_blocking() {
             "iptables -t nat -D PREROUTING ! -s 172.17.0.0/16 ! -d 127.0.0.0/8 -p udp --dport 53 -j REDIRECT --to {dport}"
         ));
     }
-    run("iptables -t mangle -D PREROUTING -j mihomo_prerouting");
+    run("iptables -t mangle -D PREROUTING -j oxidepath_prerouting");
 
     if interface != "lo" {
         run(&format!(
@@ -321,22 +321,22 @@ fn cleanup_blocking() {
     }
 
     run(&format!(
-        "iptables -t mangle -D OUTPUT -o {interface} -j mihomo_output"
+        "iptables -t mangle -D OUTPUT -o {interface} -j oxidepath_output"
     ));
     if active.dns_redirect {
-        run("iptables -t nat -D OUTPUT -p tcp --dport 53 -j mihomo_dns_output");
-        run("iptables -t nat -D OUTPUT -p udp --dport 53 -j mihomo_dns_output");
+        run("iptables -t nat -D OUTPUT -p tcp --dport 53 -j oxidepath_dns_output");
+        run("iptables -t nat -D OUTPUT -p udp --dport 53 -j oxidepath_dns_output");
     }
 
-    run("iptables -t mangle -F mihomo_prerouting");
-    run("iptables -t mangle -X mihomo_prerouting");
-    run("iptables -t mangle -F mihomo_divert");
-    run("iptables -t mangle -X mihomo_divert");
-    run("iptables -t mangle -F mihomo_output");
-    run("iptables -t mangle -X mihomo_output");
+    run("iptables -t mangle -F oxidepath_prerouting");
+    run("iptables -t mangle -X oxidepath_prerouting");
+    run("iptables -t mangle -F oxidepath_divert");
+    run("iptables -t mangle -X oxidepath_divert");
+    run("iptables -t mangle -F oxidepath_output");
+    run("iptables -t mangle -X oxidepath_output");
     if active.dns_redirect {
-        run("iptables -t nat -F mihomo_dns_output");
-        run("iptables -t nat -X mihomo_dns_output");
+        run("iptables -t nat -F oxidepath_dns_output");
+        run("iptables -t nat -X oxidepath_dns_output");
     }
 }
 

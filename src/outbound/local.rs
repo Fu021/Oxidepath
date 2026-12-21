@@ -1,10 +1,10 @@
-use std::io;
+use std::{io, sync::Arc};
 
 use serde::Deserialize;
 
 use crate::tunnel::statistics::make_id;
 
-use super::{Dialing, HealthHistory};
+use super::{Dialing, HealthHistory, loopback::Detector};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -37,6 +37,7 @@ pub(crate) struct Local {
     pub health: HealthHistory,
     pub dialing: Dialing,
     pub kind: LocalKind,
+    pub loopback: Option<Arc<Detector>>,
 }
 
 impl Local {
@@ -49,6 +50,11 @@ impl Local {
                 Dialing::default()
             } else {
                 options.dialing
+            },
+            loopback: if kind == LocalKind::Direct {
+                Detector::new()
+            } else {
+                None
             },
             kind,
         })

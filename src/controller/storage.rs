@@ -112,6 +112,25 @@ impl Store {
     }
 }
 
+/// Serializes imported entries, oldest first, within the controller limits.
+pub(crate) fn encode(entries: Vec<(Vec<u8>, String)>) -> io::Result<Vec<u8>> {
+    let mut kept = VecDeque::new();
+    let mut used = 0;
+    for (key, value) in entries.into_iter().rev() {
+        if key.is_empty()
+            || key.len() > KEY_LIMIT
+            || serde_json::from_str::<&RawValue>(&value).is_err()
+            || kept.len() >= ENTRY_LIMIT
+            || used + value.len() > STORAGE_LIMIT
+        {
+            continue;
+        }
+        used += value.len();
+        kept.push_front(Entry { key, value });
+    }
+    serde_json::to_vec(&kept).map_err(io::Error::other)
+}
+
 fn key(request: &Request) -> Vec<u8> {
     let encoded = request
         .uri()

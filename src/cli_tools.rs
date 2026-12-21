@@ -227,7 +227,7 @@ fn lazy_config(first: &str, server: &str, second: &str, client: &str, hash32: &[
 
 /// An ECHConfigList with one X25519 config, and the PEM `ECH KEYS` block
 /// holding the private key and the same config.
-fn ech_keypair(public_name: &str) -> Result<String, String> {
+pub(crate) fn ech_keypair(public_name: &str) -> Result<String, String> {
     if public_name.len() > 255 {
         return Err(format!(
             "cryptobyte: pending child length {} exceeds 1-byte length prefix",

@@ -15,7 +15,6 @@ use axum::{
     body::{Body, to_bytes},
     response::{IntoResponse, Response},
 };
-use fancy_regex::Regex;
 use hyper::{
     HeaderMap, Method, Request, StatusCode, body::Incoming, header, server::conn::http1,
     service::service_fn,
@@ -28,6 +27,8 @@ use tokio::{net::TcpStream, time};
 use tokio_rustls::TlsAcceptor;
 
 use self::sessions::Sessions;
+use crate::go_regexp::Regex;
+
 use super::{HANDSHAKE_TIMEOUT, tls};
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
@@ -143,7 +144,7 @@ impl Server {
         if !self
             .pattern
             .as_ref()
-            .is_some_and(|pattern| pattern.is_match(realm).unwrap_or(false))
+            .is_some_and(|pattern| pattern.is_match(realm))
         {
             return Err(ApiError::bad_request("invalid realm name"));
         }

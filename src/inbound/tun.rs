@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -9,7 +9,7 @@ use etherparse::PacketBuilder;
 use futures_util::{SinkExt, StreamExt};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, TcpStream, UdpSocket};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{
     io::{BufReader, copy_bidirectional},
     sync::{Mutex, Semaphore, mpsc},
@@ -83,7 +83,7 @@ where
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct RawTun {
     enable: bool,
     device: String,
@@ -110,12 +110,218 @@ pub(crate) struct RawTun {
     exclude_uid: Vec<u32>,
     exclude_uid_range: Vec<String>,
     dns_hijack: Option<Vec<String>>,
-    inet4_address: Option<Vec<Ipv4Net>>,
     inet6_address: Option<Vec<Ipv6Net>>,
     inet4_route_address: Vec<Ipv4Net>,
     inet6_route_address: Vec<Ipv6Net>,
     inet4_route_exclude_address: Vec<Ipv4Net>,
     inet6_route_exclude_address: Vec<Ipv6Net>,
+    gso: bool,
+    gso_max_size: u32,
+    loopback_address: Vec<IpAddr>,
+    exclude_src_port: Vec<u16>,
+    exclude_src_port_range: Vec<String>,
+    exclude_dst_port: Vec<u16>,
+    exclude_dst_port_range: Vec<String>,
+    include_android_user: Vec<i64>,
+    include_package: Vec<String>,
+    exclude_package: Vec<String>,
+    include_mac_address: Vec<String>,
+    exclude_mac_address: Vec<String>,
+    endpoint_independent_nat: bool,
+    udp_timeout: i64,
+    icmp_timeout: i64,
+    disable_icmp_forwarding: bool,
+    congestion_controller: String,
+    file_descriptor: i64,
+    recvmsgx: Option<bool>,
+    sendmsgx: bool,
+    processors_per_channel: Option<i64>,
+}
+
+/// 固定版解析并在 `GET /configs` 回显、但 Linux 上不改变转发行为的 TUN 选项。
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct Extra {
+    #[serde(skip_serializing_if = "is_false")]
+    gso: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    gso_max_size: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loopback_address: Vec<IpAddr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_src_port: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_src_port_range: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_dst_port: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_dst_port_range: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include_android_user: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include_package: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_package: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include_mac_address: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_mac_address: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    endpoint_independent_nat: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    udp_timeout: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    icmp_timeout: i64,
+    #[serde(skip_serializing_if = "is_false")]
+    disable_icmp_forwarding: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    congestion_controller: String,
+    file_descriptor: i64,
+    #[serde(skip_serializing_if = "is_false")]
+    recvmsgx: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    sendmsgx: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    processors_per_channel: i64,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Self {
+            gso: false,
+            gso_max_size: 0,
+            loopback_address: Vec::new(),
+            exclude_src_port: Vec::new(),
+            exclude_src_port_range: Vec::new(),
+            exclude_dst_port: Vec::new(),
+            exclude_dst_port_range: Vec::new(),
+            include_android_user: Vec::new(),
+            include_package: Vec::new(),
+            exclude_package: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
+            endpoint_independent_nat: false,
+            udp_timeout: 0,
+            icmp_timeout: 0,
+            disable_icmp_forwarding: false,
+            congestion_controller: String::new(),
+            file_descriptor: 0,
+            recvmsgx: true,
+            sendmsgx: false,
+            processors_per_channel: 1,
+        }
+    }
+}
+
+impl Extra {
+    fn sorted(mut self) -> Self {
+        self.include_android_user.sort_unstable();
+        self.include_package.sort_unstable();
+        self.exclude_package.sort_unstable();
+        self.include_mac_address.sort_unstable();
+        self.exclude_mac_address.sort_unstable();
+        self
+    }
+
+    fn patch(&mut self, patch: ExtraPatch) {
+        macro_rules! set {
+            ($($field:ident),*) => {
+                $(if let Some(value) = patch.$field {
+                    self.$field = value;
+                })*
+            };
+        }
+        set!(
+            gso,
+            gso_max_size,
+            loopback_address,
+            include_android_user,
+            include_package,
+            exclude_package,
+            include_mac_address,
+            exclude_mac_address,
+            endpoint_independent_nat,
+            udp_timeout,
+            icmp_timeout,
+            congestion_controller,
+            file_descriptor,
+            recvmsgx,
+            sendmsgx,
+            processors_per_channel
+        );
+        *self = std::mem::take(self).sorted();
+    }
+}
+
+/// `PATCH /configs` 可更新的 [`Extra`] 字段；固定版不更新端口排除列表和 `disable-icmp-forwarding`。
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct ExtraPatch {
+    gso: Option<bool>,
+    gso_max_size: Option<u32>,
+    loopback_address: Option<Vec<IpAddr>>,
+    include_android_user: Option<Vec<i64>>,
+    include_package: Option<Vec<String>>,
+    exclude_package: Option<Vec<String>>,
+    include_mac_address: Option<Vec<String>>,
+    exclude_mac_address: Option<Vec<String>>,
+    endpoint_independent_nat: Option<bool>,
+    udp_timeout: Option<i64>,
+    icmp_timeout: Option<i64>,
+    congestion_controller: Option<String>,
+    file_descriptor: Option<i64>,
+    recvmsgx: Option<bool>,
+    sendmsgx: Option<bool>,
+    processors_per_channel: Option<i64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// 路由网段按配置原样保存，用于回显和 `PATCH` 整体替换；转发使用合并后的列表。
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RouteLists {
+    route_address: Vec<IpNet>,
+    route_exclude_address: Vec<IpNet>,
+    inet4_route_address: Vec<Ipv4Net>,
+    inet6_route_address: Vec<Ipv6Net>,
+    inet4_route_exclude_address: Vec<Ipv4Net>,
+    inet6_route_exclude_address: Vec<Ipv6Net>,
+}
+
+impl RouteLists {
+    fn merged(&self) -> (Vec<IpNet>, Vec<IpNet>) {
+        let include = self
+            .route_address
+            .iter()
+            .copied()
+            .chain(self.inet4_route_address.iter().copied().map(IpNet::V4))
+            .chain(self.inet6_route_address.iter().copied().map(IpNet::V6))
+            .collect();
+        let exclude = self
+            .route_exclude_address
+            .iter()
+            .copied()
+            .chain(
+                self.inet4_route_exclude_address
+                    .iter()
+                    .copied()
+                    .map(IpNet::V4),
+            )
+            .chain(
+                self.inet6_route_exclude_address
+                    .iter()
+                    .copied()
+                    .map(IpNet::V6),
+            )
+            .collect();
+        (include, exclude)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -202,6 +408,8 @@ pub(crate) struct Config {
     exclude_uid: Vec<u32>,
     exclude_uid_range: Vec<String>,
     uid_exclusions: Vec<(u32, u32)>,
+    routes: RouteLists,
+    extra: Extra,
 }
 
 #[derive(Default, Deserialize)]
@@ -237,6 +445,8 @@ pub(crate) struct Patch {
     inet6_route_address: Option<Vec<Ipv6Net>>,
     inet4_route_exclude_address: Option<Vec<Ipv4Net>>,
     inet6_route_exclude_address: Option<Vec<Ipv6Net>>,
+    #[serde(flatten)]
+    extra: ExtraPatch,
 }
 
 impl Config {
@@ -292,28 +502,29 @@ impl Config {
         if let Some(strict_route) = patch.strict_route {
             next.strict_route = strict_route;
         }
+        let routes = &mut next.routes;
         if let Some(route_address) = patch.route_address {
-            next.route_address = route_address;
+            routes.route_address = route_address;
         }
         if let Some(v4) = patch.inet4_route_address {
-            next.route_address.extend(v4.into_iter().map(IpNet::V4));
+            routes.inet4_route_address = v4;
         }
         if let Some(v6) = patch.inet6_route_address {
-            next.route_address.extend(v6.into_iter().map(IpNet::V6));
-        }
-        if let Some(route_address_set) = patch.route_address_set {
-            next.route_address_set = route_address_set;
+            routes.inet6_route_address = v6;
         }
         if let Some(route_exclude_address) = patch.route_exclude_address {
-            next.route_exclude_address = route_exclude_address;
+            routes.route_exclude_address = route_exclude_address;
         }
         if let Some(v4) = patch.inet4_route_exclude_address {
-            next.route_exclude_address
-                .extend(v4.into_iter().map(IpNet::V4));
+            routes.inet4_route_exclude_address = v4;
         }
         if let Some(v6) = patch.inet6_route_exclude_address {
-            next.route_exclude_address
-                .extend(v6.into_iter().map(IpNet::V6));
+            routes.inet6_route_exclude_address = v6;
+        }
+        (next.route_address, next.route_exclude_address) = routes.merged();
+        next.extra.patch(patch.extra);
+        if let Some(route_address_set) = patch.route_address_set {
+            next.route_address_set = route_address_set;
         }
         if let Some(route_exclude_address_set) = patch.route_exclude_address_set {
             next.route_exclude_address_set = route_exclude_address_set;
@@ -365,14 +576,56 @@ impl Config {
             StackMode::Mixed => "Mixed",
             StackMode::Mips => "Mips",
         };
-        let mut config = serde_json::json!({
-            "enable": self.enable,
-            "device": self.device,
-            "stack": stack,
-            "auto-route": self.auto_route,
-            "auto-detect-interface": self.auto_detect_interface,
-            "dns-hijack": self.dns_hijack,
-        });
+        fn sorted<T: Clone + Ord>(items: &[T]) -> Vec<T> {
+            let mut items = items.to_vec();
+            items.sort();
+            items
+        }
+        let mut config = serde_json::to_value(&self.extra).unwrap();
+        for (key, value) in [
+            ("enable", self.enable.into()),
+            ("device", self.device.clone().into()),
+            ("stack", stack.into()),
+            ("dns-mode", self.dns_mode.clone().into()),
+            ("auto-route", self.auto_route.into()),
+            ("auto-detect-interface", self.auto_detect_interface.into()),
+            ("dns-hijack", serde_json::json!(sorted(&self.dns_hijack))),
+        ] {
+            config[key] = value;
+        }
+        let routes = &self.routes;
+        for (key, value) in [
+            ("inet4-address", serde_json::json!(sorted(&self.ipv4))),
+            ("inet6-address", serde_json::json!(sorted(&self.ipv6))),
+            (
+                "route-address",
+                serde_json::json!(sorted(&routes.route_address)),
+            ),
+            (
+                "route-exclude-address",
+                serde_json::json!(sorted(&routes.route_exclude_address)),
+            ),
+            (
+                "inet4-route-address",
+                serde_json::json!(sorted(&routes.inet4_route_address)),
+            ),
+            (
+                "inet6-route-address",
+                serde_json::json!(sorted(&routes.inet6_route_address)),
+            ),
+            (
+                "inet4-route-exclude-address",
+                serde_json::json!(sorted(&routes.inet4_route_exclude_address)),
+            ),
+            (
+                "inet6-route-exclude-address",
+                serde_json::json!(sorted(&routes.inet6_route_exclude_address)),
+            ),
+        ] {
+            if value.as_array().is_some_and(|entries| !entries.is_empty()) {
+                config[key] = value;
+            }
+        }
         if self.mtu != 0 {
             config["mtu"] = self.mtu.into();
         }
@@ -400,20 +653,14 @@ impl Config {
         if self.iproute2_rule_index != 0 {
             config["iproute2-rule-index"] = self.iproute2_rule_index.into();
         }
-        if !self.route_address.is_empty() {
-            config["route-address"] = serde_json::json!(self.route_address);
-        }
-        if !self.route_exclude_address.is_empty() {
-            config["route-exclude-address"] = serde_json::json!(self.route_exclude_address);
-        }
         for (key, value) in [
             (
                 "route-address-set",
-                serde_json::json!(self.route_address_set),
+                serde_json::json!(sorted(&self.route_address_set)),
             ),
             (
                 "route-exclude-address-set",
-                serde_json::json!(self.route_exclude_address_set),
+                serde_json::json!(sorted(&self.route_exclude_address_set)),
             ),
             (
                 "include-interface",
@@ -533,35 +780,28 @@ impl RawTun {
                 }
             }
         }
-        let ipv4 = match self.inet4_address {
-            Some(addresses) => addresses,
-            None => {
-                let addr = match dns.tun_address() {
-                    Ok(addr) => addr,
-                    Err(_) if !self.enable => Ipv4Addr::new(198, 18, 0, 1),
-                    Err(error) => return Err(error),
-                };
-                vec![Ipv4Net::new(addr, 30).unwrap()]
-            }
+        // 固定版的顶层 TUN 不读取 `inet4-address`，地址总由 fake-IP 地址池的首个地址派生。
+        let addr = match dns.tun_address() {
+            Ok(addr) => addr,
+            Err(_) if !self.enable => Ipv4Addr::new(198, 18, 0, 1),
+            Err(error) => return Err(error),
         };
+        let ipv4 = vec![Ipv4Net::new(addr, 30).unwrap()];
         let ipv6 = if ipv6_enabled {
             self.inet6_address
                 .unwrap_or_else(|| vec!["fdfe:dcba:9876::1/126".parse().unwrap()])
         } else {
             Vec::new()
         };
-        self.route_address.extend(
-            self.inet4_route_address
-                .into_iter()
-                .map(IpNet::V4)
-                .chain(self.inet6_route_address.into_iter().map(IpNet::V6)),
-        );
-        self.route_exclude_address.extend(
-            self.inet4_route_exclude_address
-                .into_iter()
-                .map(IpNet::V4)
-                .chain(self.inet6_route_exclude_address.into_iter().map(IpNet::V6)),
-        );
+        let routes = RouteLists {
+            route_address: self.route_address,
+            route_exclude_address: self.route_exclude_address,
+            inet4_route_address: self.inet4_route_address,
+            inet6_route_address: self.inet6_route_address,
+            inet4_route_exclude_address: self.inet4_route_exclude_address,
+            inet6_route_exclude_address: self.inet6_route_exclude_address,
+        };
+        let (route_address, route_exclude_address) = routes.merged();
         self.include_interface.sort_unstable();
         self.exclude_interface.sort_unstable();
         self.include_uid.sort_unstable();
@@ -603,8 +843,8 @@ impl RawTun {
             strict_route: self.strict_route,
             iproute2_table_index: self.iproute2_table_index,
             iproute2_rule_index: self.iproute2_rule_index,
-            route_address: self.route_address,
-            route_exclude_address: self.route_exclude_address,
+            route_address,
+            route_exclude_address,
             route_address_set: self.route_address_set,
             route_exclude_address_set: self.route_exclude_address_set,
             include_interface: self.include_interface,
@@ -614,6 +854,31 @@ impl RawTun {
             exclude_uid: self.exclude_uid,
             exclude_uid_range: self.exclude_uid_range,
             uid_exclusions,
+            routes,
+            extra: Extra {
+                gso: self.gso,
+                gso_max_size: self.gso_max_size,
+                loopback_address: self.loopback_address,
+                exclude_src_port: self.exclude_src_port,
+                exclude_src_port_range: self.exclude_src_port_range,
+                exclude_dst_port: self.exclude_dst_port,
+                exclude_dst_port_range: self.exclude_dst_port_range,
+                include_android_user: self.include_android_user,
+                include_package: self.include_package,
+                exclude_package: self.exclude_package,
+                include_mac_address: self.include_mac_address,
+                exclude_mac_address: self.exclude_mac_address,
+                endpoint_independent_nat: self.endpoint_independent_nat,
+                udp_timeout: self.udp_timeout,
+                icmp_timeout: self.icmp_timeout,
+                disable_icmp_forwarding: self.disable_icmp_forwarding,
+                congestion_controller: self.congestion_controller,
+                file_descriptor: self.file_descriptor,
+                recvmsgx: self.recvmsgx.unwrap_or(true),
+                sendmsgx: self.sendmsgx,
+                processors_per_channel: self.processors_per_channel.unwrap_or(1),
+            }
+            .sorted(),
         })
     }
 }
@@ -623,18 +888,15 @@ impl RawNamedTun {
         if self.name.is_empty() {
             return Err("TUN listener requires a name".into());
         }
-        self.route_address.extend(
-            self.inet4_route_address
-                .into_iter()
-                .map(IpNet::V4)
-                .chain(self.inet6_route_address.into_iter().map(IpNet::V6)),
-        );
-        self.route_exclude_address.extend(
-            self.inet4_route_exclude_address
-                .into_iter()
-                .map(IpNet::V4)
-                .chain(self.inet6_route_exclude_address.into_iter().map(IpNet::V6)),
-        );
+        let routes = RouteLists {
+            route_address: self.route_address,
+            route_exclude_address: self.route_exclude_address,
+            inet4_route_address: self.inet4_route_address,
+            inet6_route_address: self.inet6_route_address,
+            inet4_route_exclude_address: self.inet4_route_exclude_address,
+            inet6_route_exclude_address: self.inet6_route_exclude_address,
+        };
+        let (route_address, route_exclude_address) = routes.merged();
         self.include_interface.sort_unstable();
         self.exclude_interface.sort_unstable();
         self.include_uid.sort_unstable();
@@ -666,8 +928,8 @@ impl RawNamedTun {
             strict_route: self.strict_route,
             iproute2_table_index: self.iproute2_table_index,
             iproute2_rule_index: self.iproute2_rule_index,
-            route_address: self.route_address,
-            route_exclude_address: self.route_exclude_address,
+            route_address,
+            route_exclude_address,
             route_address_set: self.route_address_set,
             route_exclude_address_set: self.route_exclude_address_set,
             include_interface: self.include_interface,
@@ -677,6 +939,8 @@ impl RawNamedTun {
             exclude_uid: self.exclude_uid,
             exclude_uid_range: self.exclude_uid_range,
             uid_exclusions,
+            routes,
+            extra: Extra::default(),
         })
     }
 }
@@ -700,14 +964,15 @@ pub(crate) fn bind(
     config: &Config,
     providers: &HashMap<String, RuleProvider>,
 ) -> io::Result<Bound> {
+    // mihomo v1.19.35 warns about an unknown `dns-mode` and treats it as empty.
     if !matches!(
         config.dns_mode.as_str(),
         "" | "disabled" | "native" | "hijack"
     ) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid TUN dns-mode {:?}", config.dns_mode),
-        ));
+        crate::logging::print(
+            crate::config::LogLevel::Warning,
+            &format!("[TUN] ignored invalid dns-mode: {}", config.dns_mode),
+        );
     }
     let mtu = if config.mtu == 0 {
         9000

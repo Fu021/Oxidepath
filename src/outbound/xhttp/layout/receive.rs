@@ -1,10 +1,6 @@
 use std::{io, ops::RangeInclusive, str::Split};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, header};
-use base64::{
-    Engine, alphabet,
-    engine::{GeneralPurpose, general_purpose::NO_PAD},
-};
 use url::form_urlencoded;
 
 use super::{LayoutOptions, Metadata, Padding, huffman_bits, invalid};
@@ -245,11 +241,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn decode_payload(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
-    const ENGINE: GeneralPurpose = GeneralPurpose::new(
-        &alphabet::URL_SAFE,
-        NO_PAD.with_decode_allow_trailing_bits(true),
-    );
-    ENGINE.decode(value)
+    crate::go_base64::RAW_URL.decode(value)
 }
 
 fn url_query(url: &str) -> &str {

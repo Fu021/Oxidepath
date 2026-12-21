@@ -179,7 +179,7 @@ def run_cases(binary):
         wait_for_controller(controller)
         results["tun-named-initial-up"] = wait_for_device("ntun0", True)
         results["tun-named-bare-up"] = wait_for_device("ntun-bare", True)
-        results["tun-named-invalid-skipped"] = wait_for_device("ntun-bad", False)
+        results["tun-named-invalid-dns-mode-up"] = wait_for_device("ntun-bad", True)
         results["tun-named-bare-addrs"] = global_addresses("ntun-bare")
         results["tun-named-a-addrs"] = global_addresses("ntun0")
         results["tun-named-top-level-disabled"] = (

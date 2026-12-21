@@ -171,6 +171,16 @@ def exercise_ntp(binary, reference, running_service, check_config):
                         if label == "zero":
                             results["ntp-request"] = request_shape(server.requests[0][1])
 
+            # write-to-system without the right to set the clock still applies the offset.
+            # Both programs run in a new user namespace, which never holds CAP_SYS_TIME.
+            with ntp_server(600) as server:
+                port, = available_ports(1)
+                config = client(ntp_section(server, **{"write-to-system": True}), port)
+                with running_service(binary, json.dumps(config), port, command_prefix=("unshare", "-r")):
+                    wait_for_stream(port, ready)
+                    sync = synced(server)
+                    results["ntp-write-to-system-denied"] = {"synced": sync} | outbound_probes(port)
+
             # Removing ntp on reload restores the local clock.
             with ntp_server(600) as server:
                 port, controller = available_ports(2)

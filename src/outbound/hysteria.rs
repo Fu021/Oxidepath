@@ -1,11 +1,5 @@
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    sync::Arc,
-};
+use std::{io, net::IpAddr, path::Path, sync::Arc};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use quinn::crypto::rustls::QuicClientConfig;
 use serde::Deserialize;
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
@@ -108,8 +102,9 @@ impl Hysteria {
         let auth = if options.auth.is_empty() {
             options.auth_str.into_bytes()
         } else {
-            let input = options.auth.replace(['\r', '\n'], "");
-            STANDARD.decode(input).map_err(invalid)?
+            crate::go_base64::STD
+                .decode(&options.auth)
+                .map_err(invalid)?
         };
         let protocol = if !options.obfs_protocol.is_empty() {
             options.obfs_protocol
@@ -230,23 +225,17 @@ impl Hysteria {
                 );
                 for address in addresses {
                     let (address, relay) = if self.ports.is_empty() {
-                        if config.listens_on(address, true) {
-                            continue;
-                        }
                         let relay =
                             quic_socket(address, &self.dialer_proxy, config, resolver).await?;
                         (address, relay)
                     } else {
-                        let hopping =
-                            match PortHopping::parse(&self.ports, self.hop_interval, |port| {
-                                !config.listens_on(SocketAddr::new(address.ip(), port), true)
-                            }) {
-                                Ok(hopping) => hopping,
-                                Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
-                                    continue;
-                                }
-                                Err(error) => return Err(error),
-                            };
+                        let hopping = match PortHopping::parse(&self.ports, self.hop_interval) {
+                            Ok(hopping) => hopping,
+                            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let config = Arc::clone(config);
                         let resolver = resolver.cloned();
                         let dialer = self.dialer_proxy.clone();

@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         statistics::make_id,
         vision,
         vless::{
@@ -407,7 +407,7 @@ impl Vless {
             ));
         }
         let (socket, remote) =
-            dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
+            dial_server(&self.server, config, resolver, Some(&self.dialing)).await?;
         if self.vision && self.encryption.is_none() {
             let stream = self.open_vision(socket, header, config, resolver).await?;
             return Ok((Either::Right(Either::Left(Box::new(stream))), remote));

@@ -58,6 +58,8 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
             ("v6", 6, {"version": 6}, {}),
             ("v6-unshaped", 6, {"version": 6, "mode": "unshaped"}, {"mode": "unshaped"}),
             ("v6-unsafe-raw", 6, {"version": 6, "mode": "unsafe-raw"}, {"mode": "unsafe-raw"}),
+            # The server admits only the client ID sent from `userkey`.
+            ("v6-userkey", 6, {"version": 6, "userkey": "alice"}, {}),
         ):
             upstream, proxy, controller = available_ports(3, udp=True)
             udp = version >= 3
@@ -68,7 +70,7 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
             server = {
                 "listeners": [listener],
                 "hosts": {name: LOOPBACK for name in (TARGET_NAME, WRONG_KEY_TARGET, *REUSE_TARGETS)},
-                "rules": ["MATCH,DIRECT"],
+                "rules": ["IN-USER,alice,DIRECT", "MATCH,REJECT"] if label == "v6-userkey" else ["MATCH,DIRECT"],
             }
             outbound = base | {"port": upstream, "udp": udp} | outbound_options
             config = {

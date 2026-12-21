@@ -95,7 +95,10 @@ impl Store {
             && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&text)
         {
             for (key, value) in map {
-                if let Some(decoded) = value.as_str().and_then(|v| STANDARD.decode(v).ok()) {
+                if let Some(decoded) = value
+                    .as_str()
+                    .and_then(|v| crate::go_base64::STD.decode(v).ok())
+                {
                     entries.insert(key, decoded);
                 }
             }

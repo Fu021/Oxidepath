@@ -17,11 +17,13 @@ mod ip_udp;
 mod jls;
 mod load_balance;
 mod local;
+pub(crate) mod loopback;
 mod masque;
 mod mieru;
 pub(crate) mod mux;
 mod openvpn;
 mod provider;
+pub(crate) use provider::subscription_info_json;
 mod reality;
 mod restls;
 mod scalar;
@@ -115,8 +117,8 @@ use tailscale::{Tailscale, TailscaleOptions};
 pub(crate) use tls::material as tls_material;
 pub(crate) use tls::{
     CertificateCheck, Client as TlsClient, ClientCredentials, SecuredStream, Stream,
-    connect_http_origin, connect_origin, https_dns_config, parse_custom_certificates,
-    quic_dns_config, set_custom_roots, tls_dns_client,
+    connect_http_origin, connect_origin, connect_zero_trust_http_origin, https_dns_config,
+    parse_custom_certificates, quic_dns_config, set_custom_roots, tls_dns_client,
 };
 use trojan::{Trojan, TrojanOptions};
 pub(crate) use trojan::{
@@ -626,6 +628,8 @@ pub(crate) struct Outbounds {
     group_indices: HashMap<String, usize>,
     selected: RwLock<HashMap<String, String>>,
     builtin_health: [HealthHistory; 6],
+    // DIRECT 与 COMPATIBLE 各自独立检测回环，与命名直连节点互不共享。
+    builtin_loopback: [Option<Arc<loopback::Detector>>; 2],
     selection_file: Option<PathBuf>,
     pub providers: HashMap<String, ProxyProvider>,
 }
@@ -754,6 +758,7 @@ impl Outbounds {
             group_indices: HashMap::with_capacity(groups.len() + 1),
             selected: RwLock::default(),
             builtin_health: Default::default(),
+            builtin_loopback: [loopback::Detector::new(), loopback::Detector::new()],
             selection_file: store_selected.then(|| directory.join("oxidepath-selected.json")),
             providers: providers
                 .into_iter()
@@ -764,8 +769,10 @@ impl Outbounds {
                 })
                 .collect::<io::Result<_>>()?,
         };
-        for options in options {
-            let proxy = Entry::parse(options, directory)?;
+        for (index, options) in options.into_iter().enumerate() {
+            // mihomo prefixes each node's construction error with its position.
+            let proxy = Entry::parse(options, directory)
+                .map_err(|error| io::Error::new(error.kind(), format!("proxy {index}: {error}")))?;
             let name = proxy.name();
             if RESERVED.contains(&name)
                 || name == "GLOBAL"
@@ -774,7 +781,7 @@ impl Outbounds {
                     .insert(name.to_owned(), outbounds.entries.len())
                     .is_some()
             {
-                return Err(invalid(format!("duplicate proxy name {name:?}")));
+                return Err(invalid(format!("proxy {name} is the duplicate name")));
             }
             outbounds.entries.push(Arc::new(proxy));
         }
@@ -835,7 +842,10 @@ impl Outbounds {
                 )));
             }
         }
-        for mut group in options {
+        for (index, mut group) in options.into_iter().enumerate() {
+            // mihomo 按拓扑排序后的位置编号，相互独立的代理组顺序不固定，这里沿用配置中的位置。
+            let label = format!("proxy group[{index}]: {}", group.name);
+            let context = |message: String| invalid(format!("{label}: {message}"));
             let filters =
                 provider::Filters::new(&group.filter, &group.exclude_filter, &group.exclude_type)?;
             if group.include_all || group.include_all_providers {
@@ -844,7 +854,7 @@ impl Outbounds {
             }
             for name in &group.use_providers {
                 if !self.providers.contains_key(name) {
-                    return Err(invalid(format!("unknown proxy provider {name:?}")));
+                    return Err(context(format!("'{name}' not found")));
                 }
             }
             if group.url.is_empty() {
@@ -886,7 +896,7 @@ impl Outbounds {
                 }
             }
             if group.proxies.is_empty() && group.use_providers.is_empty() {
-                return Err(invalid(format!("group {:?} has no proxies", group.name)));
+                return Err(context("`use` or `proxies` missing".to_owned()));
             }
             if !group.proxies.is_empty() && self.providers.contains_key(&group.name) {
                 return Err(invalid(format!(
@@ -899,12 +909,10 @@ impl Outbounds {
                 let kind = match self.leaf(member) {
                     Some(leaf) => leaf.kind(),
                     None => {
-                        let index = self.group_indices.get(member).ok_or_else(|| {
-                            invalid(format!(
-                                "group {:?} has unknown member {member:?}",
-                                group.name
-                            ))
-                        })?;
+                        let index = self
+                            .group_indices
+                            .get(member)
+                            .ok_or_else(|| context(format!("'{member}' not found")))?;
                         kinds[*index].label()
                     }
                 };
@@ -1152,6 +1160,18 @@ impl Outbounds {
             Policy::PassRule => &self.builtin_health[4],
             Policy::RejectDrop => &self.builtin_health[5],
             Policy::Proxy(entry) => entry.health(),
+        }
+    }
+
+    /// 返回直连策略自己的回环检测器，其他策略不检测。
+    pub(crate) fn policy_loopback<'a>(
+        &'a self,
+        policy: &'a Policy,
+    ) -> Option<&'a Arc<loopback::Detector>> {
+        match policy {
+            Policy::Direct => self.builtin_loopback[0].as_ref(),
+            Policy::Compatible => self.builtin_loopback[1].as_ref(),
+            _ => policy.direct_node()?.loopback.as_ref(),
         }
     }
 

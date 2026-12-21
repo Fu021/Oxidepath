@@ -1,10 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::Arc,
 };
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer};
 use tokio_rustls::TlsAcceptor;
 
@@ -16,7 +17,10 @@ use super::{
     tunnel::{self, Tunnel},
     vless, vmess,
 };
-use crate::tunnel::{vless::parse_uuid, vmess::ServerUser};
+use crate::{
+    config::structure,
+    tunnel::{vless::parse_uuid, vmess::ServerUser},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,27 +56,59 @@ enum Ports {
     Text(String),
 }
 
+/// A listener user. mihomo ignores fields a listener type does not use, so the user is read as one
+/// flat record and classified by the credential it carries.
 #[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(try_from = "RawUser")]
 enum User {
     Password {
         username: Option<String>,
         password: String,
     },
     Vless {
-        #[serde(default)]
         username: String,
         uuid: String,
-        #[serde(default)]
         flow: String,
     },
     Vmess {
-        #[serde(default)]
         username: String,
         uuid: String,
-        #[serde(default, rename = "alterId")]
         alter_id: i64,
     },
+}
+
+#[derive(Deserialize)]
+struct RawUser {
+    username: Option<String>,
+    password: Option<String>,
+    uuid: Option<String>,
+    flow: Option<String>,
+    #[serde(rename = "alterId")]
+    alter_id: Option<i64>,
+}
+
+impl TryFrom<RawUser> for User {
+    type Error = &'static str;
+
+    fn try_from(raw: RawUser) -> Result<Self, Self::Error> {
+        match (raw.password, raw.uuid) {
+            (Some(password), None) => Ok(Self::Password {
+                username: raw.username,
+                password,
+            }),
+            (None, Some(uuid)) if raw.flow.is_none() && raw.alter_id.is_some() => Ok(Self::Vmess {
+                username: raw.username.unwrap_or_default(),
+                uuid,
+                alter_id: raw.alter_id.unwrap_or_default(),
+            }),
+            (None, Some(uuid)) => Ok(Self::Vless {
+                username: raw.username.unwrap_or_default(),
+                uuid,
+                flow: raw.flow.unwrap_or_default(),
+            }),
+            _ => Err("a listener user needs either a password or a UUID"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,19 +133,23 @@ pub(crate) enum RawListener {
 
 impl<'de> Deserialize<'de> for RawListener {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut value = serde_json::Value::deserialize(deserializer)?;
         #[cfg(target_os = "linux")]
         if value.get("type").and_then(serde_json::Value::as_str) == Some("tun") {
+            structure::listener(&mut value, false).map_err(serde::de::Error::custom)?;
             let tun = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             return Ok(Self::Tun(Box::new(tun)));
         }
+        // Like mihomo, only the fields of the listener's own type are decoded, so options of
+        // other types are ignored whatever their values.
+        structure::listener(&mut value, true).map_err(serde::de::Error::custom)?;
         let standard = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(Self::Standard(Box::new(standard)))
     }
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct StandardListener {
     #[serde(default)]
     name: String,
@@ -176,9 +216,10 @@ pub(crate) struct StandardListener {
     private_key: Option<String>,
     client_auth_type: Option<String>,
     client_auth_cert: Option<String>,
+    ech_key: Option<String>,
     ws_path: Option<String>,
     grpc_service_name: Option<String>,
-    reality_config: Option<vless::reality::Options>,
+    reality_config: Option<super::reality::Options>,
     xhttp_config: Option<vless::xhttp::Options>,
     ss_option: Option<crate::tunnel::shadowaead::TrojanOptions>,
     mux_option: Option<serde_json::Value>,
@@ -211,7 +252,7 @@ pub(crate) struct StandardListener {
 pub(super) enum Server {
     Shadowsocks(shadowsocks::Server),
     Trojan(trojan::Server),
-    Vless(vless::Server),
+    Vless(Box<vless::Server>),
     Vmess(vmess::Server),
     AnyTls(anytls::Server),
     Snell(snell::Server),
@@ -231,30 +272,41 @@ pub(crate) struct NamedListener {
     pub(super) jls: Option<super::jls::Server>,
     pub(super) restls: Option<Box<super::restls::Server>>,
     pub(super) shadow_tls: Option<Box<super::shadowtls::Options>>,
+    pub(super) reality: Option<Box<super::reality::Server>>,
     pub(super) tls: Option<TlsAcceptor>,
     pub(super) mux: crate::outbound::mux::ListenerOptions,
     pub proxy: String,
     pub rule: String,
     addresses: Vec<SocketAddr>,
-    protocol: Protocol,
+    pub(crate) protocol: Protocol,
     udp: bool,
     pub(crate) tunnels: Vec<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(crate) tun: Option<super::tun::Config>,
+    /// A setting mihomo only rejects when the listener starts, so `-t` still passes.
+    pub(crate) start_error: Option<String>,
 }
 
 impl NamedListener {
+    /// Replaces the listen addresses of a listener that will start. The legacy
+    /// inbounds use this for `host:port` lists that mix addresses.
+    pub(super) fn set_addresses(&mut self, addresses: Vec<SocketAddr>) {
+        if !self.addresses.is_empty() {
+            self.addresses = addresses;
+        }
+    }
+
     pub fn parse_all(
         listeners: Vec<RawListener>,
         directory: &Path,
-    ) -> Result<HashMap<Arc<str>, Arc<Self>>, String> {
-        let mut named = HashMap::new();
+    ) -> Result<IndexMap<Arc<str>, Arc<Self>>, String> {
+        let mut named = IndexMap::new();
         for (index, raw) in listeners.into_iter().enumerate() {
             let listener = Self::parse(raw, directory)
                 .map_err(|error| format!("listener {index}: {error}"))?;
             let name = Arc::clone(&listener.name);
             if named.insert(name.clone(), Arc::new(listener)).is_some() {
-                return Err(format!("listener {name:?} is the duplicate name"));
+                return Err(format!("listener {name} is the duplicate name"));
             }
         }
         Ok(named)
@@ -266,7 +318,7 @@ impl NamedListener {
     }
 
     fn parse(raw: RawListener, directory: &Path) -> Result<Self, String> {
-        let raw = match raw {
+        let mut raw = match raw {
             RawListener::Standard(standard) => *standard,
             #[cfg(target_os = "linux")]
             RawListener::Tun(tun) => return Self::parse_tun(*tun),
@@ -282,6 +334,7 @@ impl NamedListener {
             Some(Ports::Text(text)) => parse_ports(text)?,
             None => vec![0],
         };
+        let mut start_error = None;
         let protocol = match raw.kind {
             Kind::Http => Protocol::HttpConnect,
             Kind::Socks => Protocol::Socks5,
@@ -303,34 +356,143 @@ impl NamedListener {
             Kind::Redir => Protocol::Redir,
             Kind::Tproxy => Protocol::Tproxy,
         };
-        if raw.target.is_some() || raw.network.is_some() && protocol != Protocol::TrustTunnel {
-            return Err("network and target require a tunnel listener".into());
-        }
-        if raw.ss_option.is_some() && protocol != Protocol::Trojan {
-            return Err("ss-option requires a Trojan listener".into());
-        }
-        if (raw.cipher.is_some() || raw.password.is_some() || raw.simple_obfs.is_some())
-            && protocol != Protocol::Shadowsocks
-        {
-            return Err("cipher, password and simple-obfs require a Shadowsocks listener".into());
-        }
-        if raw.padding_scheme.is_some() && protocol != Protocol::AnyTls {
-            return Err("padding-scheme requires an AnyTLS listener".into());
-        }
-        if protocol != Protocol::Snell
-            && (raw.psk.is_some()
-                || raw.version.is_some()
-                || raw.mode.is_some()
-                || raw.obfs_opts.is_some())
-        {
-            return Err("psk, version, mode and obfs-opts require a Snell listener".into());
-        }
-        let tls_options = tls::Options {
-            certificate: raw.certificate.as_deref().unwrap_or_default(),
-            private_key: raw.private_key.as_deref().unwrap_or_default(),
+        // mihomo's Hysteria2 and TUIC listeners generate a self-signed RSA pair when both fields
+        // are empty.
+        let generated = (matches!(protocol, Protocol::Hysteria2 | Protocol::Tuic)
+            && raw.certificate.as_deref() == Some("")
+            && raw.private_key.as_deref() == Some(""))
+        .then(tls::random_key_pair)
+        .transpose()
+        .map_err(|error| format!("generate listener certificate: {error}"))?;
+        let mut tls_options = tls::Options {
+            certificate: generated.as_ref().map_or_else(
+                || raw.certificate.as_deref().unwrap_or_default(),
+                |(certificate, _)| certificate,
+            ),
+            private_key: generated.as_ref().map_or_else(
+                || raw.private_key.as_deref().unwrap_or_default(),
+                |(_, private_key)| private_key,
+            ),
             client_auth_type: raw.client_auth_type.as_deref().unwrap_or_default(),
             client_auth_cert: raw.client_auth_cert.as_deref().unwrap_or_default(),
+            ech_key: raw.ech_key.as_deref().unwrap_or_default(),
         };
+        let quic_tls = matches!(
+            protocol,
+            Protocol::Hysteria2 | Protocol::Tuic | Protocol::TrustTunnel
+        );
+        let mut tls_unusable = false;
+        if quic_tls {
+            // mihomo requires both fields here but loads them only when the listener starts.
+            for (field, value) in [
+                ("certificate", &raw.certificate),
+                ("private-key", &raw.private_key),
+            ] {
+                if value.is_none() {
+                    return Err(format!("listener has unset fields: {field}"));
+                }
+            }
+            tls_unusable = !tls::certificate_loads(
+                directory,
+                tls_options.certificate,
+                tls_options.private_key,
+            );
+            if tls_unusable {
+                start_error.get_or_insert_with(|| {
+                    tls::certificate_error(
+                        directory,
+                        tls_options.certificate,
+                        tls_options.private_key,
+                    )
+                });
+                ports.clear();
+            }
+        } else if matches!(
+            protocol,
+            Protocol::HttpConnect
+                | Protocol::Socks5
+                | Protocol::Mixed
+                | Protocol::AnyTls
+                | Protocol::Trojan
+                | Protocol::Vless
+                | Protocol::Vmess
+        ) {
+            // mihomo enables listener TLS only when both the certificate and the private key are
+            // set, and a pair that fails to load stops the listener from starting.
+            if tls_options.certificate.is_empty() || tls_options.private_key.is_empty() {
+                tls_options.certificate = "";
+                tls_options.private_key = "";
+            } else if !tls::certificate_loads(
+                directory,
+                tls_options.certificate,
+                tls_options.private_key,
+            ) {
+                start_error.get_or_insert_with(|| {
+                    tls::certificate_error(
+                        directory,
+                        tls_options.certificate,
+                        tls_options.private_key,
+                    )
+                });
+                ports.clear();
+                tls_options.certificate = "";
+                tls_options.private_key = "";
+            }
+        }
+        if !tls_options.ech_key.is_empty()
+            && !tls_options.certificate.is_empty()
+            && tls::ech_keys(directory, tls_options.ech_key).is_err()
+        {
+            // mihomo loads ECH keys when it starts the listener, so -t still succeeds.
+            start_error.get_or_insert_with(|| {
+                let path = std::path::absolute(directory)
+                    .unwrap_or_else(|_| directory.to_path_buf())
+                    .join(tls_options.ech_key);
+                let loaded = match std::fs::read(&path) {
+                    Err(error) => format!(
+                        "open {}: {}",
+                        path.display(),
+                        crate::logging::go_errno(&error)
+                    ),
+                    Ok(_) => "invalid ECH keys pem".into(),
+                };
+                format!(
+                    "parse ECH keys failed, maybe format error:invalid ECH keys pem, or path error: {loaded}"
+                )
+            });
+            ports.clear();
+            tls_options.ech_key = "";
+        }
+        let client_auth =
+            !tls_options.client_auth_type.is_empty() || !tls_options.client_auth_cert.is_empty();
+        if tls_options.certificate.is_empty()
+            && tls_options.private_key.is_empty()
+            && (matches!(
+                tls_options.client_auth_type,
+                "request" | "require-any" | "verify-if-given" | "require-and-verify"
+            ) || !tls_options.client_auth_cert.is_empty())
+            && matches!(
+                protocol,
+                Protocol::Trojan
+                    | Protocol::Vmess
+                    | Protocol::Vless
+                    | Protocol::HttpConnect
+                    | Protocol::Socks5
+                    | Protocol::Mixed
+            )
+        {
+            // mihomo accepts this in -t. Trojan, VMess and VLESS listeners then fail to
+            // start, while HTTP and SOCKS listeners only read client-auth with a certificate.
+            if matches!(
+                protocol,
+                Protocol::Trojan | Protocol::Vmess | Protocol::Vless
+            ) {
+                start_error.get_or_insert_with(|| "client-auth requires certificate".into());
+                ports.clear();
+            }
+            tls_options.client_auth_type = "";
+            tls_options.client_auth_cert = "";
+        }
         let mut trusttunnel_udp = false;
         let mut udp_only = false;
         let jls_options = raw.jls_config.filter(|options| options.enable);
@@ -360,19 +522,37 @@ impl NamedListener {
             .filter(|options| options.enable)
             .map(super::restls::Server::new)
             .map(Box::new);
+        // VLESS handles REALITY itself because Vision reads the TLS records.
+        let any_reality = raw
+            .reality_config
+            .as_ref()
+            .is_some_and(|options| options.enabled());
+        let reality_options = if matches!(
+            protocol,
+            Protocol::Trojan
+                | Protocol::Vmess
+                | Protocol::HttpConnect
+                | Protocol::Socks5
+                | Protocol::Mixed
+        ) {
+            raw.reality_config
+                .take()
+                .filter(|options| options.enabled())
+        } else {
+            None
+        };
+        let wants_reality = reality_options.is_some();
         let inner_plaintext = raw.allow_insecure.unwrap_or_default()
             || jls_options.is_some()
             || shadow_tls.is_some()
-            || restls.is_some();
+            || restls.is_some()
+            || wants_reality;
         if (shadow_tls.is_some() || restls.is_some())
             && (shadow_tls.as_ref().is_some_and(|options| !options.valid())
                 || (shadow_tls.is_some() && restls.is_some())
                 || jls_options.is_some()
                 || !tls_options.certificate.is_empty()
-                || raw
-                    .reality_config
-                    .as_ref()
-                    .is_some_and(|opts| opts.enabled()))
+                || any_reality)
         {
             ports.clear();
         }
@@ -381,10 +561,7 @@ impl NamedListener {
                 return Err("unsupported JLS listener type".into());
             }
             if (!tls_options.certificate.is_empty() && !tls_options.private_key.is_empty())
-                || raw
-                    .reality_config
-                    .as_ref()
-                    .is_some_and(|opts| opts.enabled())
+                || any_reality
             {
                 ports.clear();
             }
@@ -399,6 +576,30 @@ impl NamedListener {
             }
         } else {
             None
+        };
+        let reality = match reality_options {
+            Some(options) => {
+                let certificate =
+                    !tls_options.certificate.is_empty() && !tls_options.private_key.is_empty();
+                // mihomo accepts these in -t, then the listener fails to start.
+                if certificate
+                    || client_auth
+                    || jls.is_some()
+                    || shadow_tls.is_some()
+                    || restls.is_some()
+                {
+                    ports.clear();
+                }
+                match super::reality::Server::new(options) {
+                    Ok(server) => server.map(Box::new),
+                    Err(error) => {
+                        start_error.get_or_insert_with(|| error.to_string());
+                        ports.clear();
+                        None
+                    }
+                }
+            }
+            None => None,
         };
         let (users, server, tls) = if protocol == Protocol::Shadowsocks {
             if raw.allow_insecure.is_some()
@@ -437,6 +638,9 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             if !server.enabled() {
+                if let Some(error) = server.start_error() {
+                    start_error.get_or_insert_with(|| error.into());
+                }
                 ports.clear();
             }
             (None, Some(Server::Shadowsocks(server)), None)
@@ -513,23 +717,32 @@ impl NamedListener {
                 Some(Token::Text(_)) => return Err("TUIC listener token must be a list".into()),
                 None => Vec::new(),
             };
-            let server = tuic::Server::new(
-                crate::tunnel::tuic::server::Options {
-                    tokens,
-                    users,
-                    congestion: raw.congestion_controller.unwrap_or_default(),
-                    profile: raw.bbr_profile.unwrap_or_default(),
-                    cwnd: raw.cwnd.unwrap_or_default(),
-                    idle: raw.max_idle_time.unwrap_or_default(),
-                    auth_timeout: raw.authentication_timeout.unwrap_or_default(),
-                    max_fragment: raw.max_udp_relay_packet_size.unwrap_or_default(),
-                },
-                directory,
-                tls_options,
-                raw.alpn.unwrap_or_default(),
+            // A certificate that does not load leaves the listener stopped, like mihomo.
+            let server = (!tls_unusable)
+                .then(|| {
+                    tuic::Server::new(
+                        crate::tunnel::tuic::server::Options {
+                            tokens,
+                            users,
+                            congestion: raw.congestion_controller.unwrap_or_default(),
+                            profile: raw.bbr_profile.unwrap_or_default(),
+                            cwnd: raw.cwnd.unwrap_or_default(),
+                            idle: raw.max_idle_time.unwrap_or_default(),
+                            auth_timeout: raw.authentication_timeout.unwrap_or_default(),
+                            max_fragment: raw.max_udp_relay_packet_size.unwrap_or_default(),
+                        },
+                        directory,
+                        tls_options,
+                        raw.alpn.unwrap_or_default(),
+                    )
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            (
+                None,
+                server.map(|server| Server::Tuic(Box::new(server))),
+                None,
             )
-            .map_err(|error| error.to_string())?;
-            (None, Some(Server::Tuic(Box::new(server))), None)
         } else if protocol == Protocol::Hysteria2 {
             let users = match raw.users {
                 Some(Users::Map(users)) => users,
@@ -540,36 +753,50 @@ impl NamedListener {
                 }
                 None => BTreeMap::new(),
             };
-            let server = hysteria2::Server::new(
-                hysteria2::Options {
-                    users,
-                    obfs: raw.obfs.unwrap_or_default(),
-                    obfs_password: raw.obfs_password.unwrap_or_default(),
-                    obfs_min_packet_size: raw.obfs_min_packet_size.unwrap_or_default(),
-                    obfs_max_packet_size: raw.obfs_max_packet_size.unwrap_or_default(),
-                    alpn: raw.alpn.unwrap_or_default(),
-                    upload: raw.up,
-                    download: raw.down,
-                    ignore_client_bandwidth: raw.ignore_client_bandwidth.unwrap_or_default(),
-                    masquerade: raw.masquerade.unwrap_or_default(),
-                    udp_mtu: raw.udp_mtu.unwrap_or_default(),
-                    idle: raw.max_idle_time.unwrap_or_default(),
-                    cwnd: raw.cwnd.unwrap_or_default(),
-                    bbr_profile: raw.bbr_profile.unwrap_or_default(),
-                    stream_window: raw.initial_stream_receive_window.unwrap_or_default(),
-                    connection_window: raw.initial_connection_receive_window.unwrap_or_default(),
-                    max_stream_window: raw.max_stream_receive_window.unwrap_or_default(),
-                    max_connection_window: raw.max_connection_receive_window.unwrap_or_default(),
-                    realm_opts: raw.realm_opts.unwrap_or_default(),
-                },
-                directory,
-                tls_options,
-            )
-            .map_err(|error| error.to_string())?;
-            if !server.enabled {
+            let server = (!tls_unusable)
+                .then(|| {
+                    hysteria2::Server::new(
+                        hysteria2::Options {
+                            users,
+                            obfs: raw.obfs.unwrap_or_default(),
+                            obfs_password: raw.obfs_password.unwrap_or_default(),
+                            obfs_min_packet_size: raw.obfs_min_packet_size.unwrap_or_default(),
+                            obfs_max_packet_size: raw.obfs_max_packet_size.unwrap_or_default(),
+                            alpn: raw.alpn.unwrap_or_default(),
+                            upload: raw.up,
+                            download: raw.down,
+                            ignore_client_bandwidth: raw
+                                .ignore_client_bandwidth
+                                .unwrap_or_default(),
+                            masquerade: raw.masquerade.unwrap_or_default(),
+                            udp_mtu: raw.udp_mtu.unwrap_or_default(),
+                            idle: raw.max_idle_time.unwrap_or_default(),
+                            cwnd: raw.cwnd.unwrap_or_default(),
+                            bbr_profile: raw.bbr_profile.unwrap_or_default(),
+                            stream_window: raw.initial_stream_receive_window.unwrap_or_default(),
+                            connection_window: raw
+                                .initial_connection_receive_window
+                                .unwrap_or_default(),
+                            max_stream_window: raw.max_stream_receive_window.unwrap_or_default(),
+                            max_connection_window: raw
+                                .max_connection_receive_window
+                                .unwrap_or_default(),
+                            realm_opts: raw.realm_opts.unwrap_or_default(),
+                        },
+                        directory,
+                        tls_options,
+                    )
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            if server.as_ref().is_some_and(|server| !server.enabled) {
                 ports.clear();
             }
-            (None, Some(Server::Hysteria2(Box::new(server))), None)
+            (
+                None,
+                server.map(|server| Server::Hysteria2(Box::new(server))),
+                None,
+            )
         } else if protocol == Protocol::TrustTunnel {
             let users = match raw.users {
                 Some(Users::List(list)) => list
@@ -605,7 +832,7 @@ impl NamedListener {
             let server = match trusttunnel::Server::new(users, directory, tls_options, tcp, udp) {
                 Ok(server) => Some(Server::TrustTunnel(Box::new(server))),
                 Err(error) => {
-                    eprintln!("oxidepath: TrustTunnel listener {:?}: {error}", raw.name);
+                    start_error.get_or_insert_with(|| error.to_string());
                     None
                 }
             };
@@ -657,22 +884,36 @@ impl NamedListener {
             let server = match sudoku::Server::new(options) {
                 Ok(server) => Some(Server::Sudoku(Box::new(server))),
                 Err(error) => {
-                    eprintln!("oxidepath: Sudoku listener {:?}: {error}", raw.name);
+                    start_error.get_or_insert_with(|| error.to_string());
                     ports.clear();
                     None
                 }
             };
             (None, server, None)
         } else if protocol == Protocol::Snell {
-            let server = snell::Server::new(
+            let version = match raw.version.unwrap_or_default() {
+                0 => 4,
+                version => version,
+            };
+            if !(1..=6).contains(&version) {
+                return Err(format!("snell inbound version {version} is not supported"));
+            }
+            // mihomo 的其余校验在监听器启动时进行，配置检查仍会通过，监听器不启动。
+            let server = match snell::Server::new(
                 raw.psk.unwrap_or_default(),
-                raw.version.unwrap_or_default(),
+                version,
                 raw.mode.as_deref().unwrap_or_default(),
                 raw.obfs_opts.unwrap_or_default(),
                 raw.udp.unwrap_or_default(),
-            )
-            .map_err(|error| error.to_string())?;
-            (None, Some(Server::Snell(server)), None)
+            ) {
+                Ok(server) => Some(Server::Snell(server)),
+                Err(error) => {
+                    start_error.get_or_insert_with(|| error.to_string());
+                    ports.clear();
+                    None
+                }
+            };
+            (None, server, None)
         } else if protocol == Protocol::AnyTls {
             if raw.ws_path.is_some() || raw.grpc_service_name.is_some() {
                 return Err(
@@ -697,6 +938,9 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             if server.is_none() {
+                start_error.get_or_insert_with(|| {
+                    "disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config".into()
+                });
                 ports.clear();
             }
             (None, server.map(Server::AnyTls), None)
@@ -733,9 +977,16 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             if !server.enabled() {
+                if let Some(error) = server.reality_error() {
+                    start_error.get_or_insert_with(|| error.to_owned());
+                } else if server.unprotected() {
+                    start_error.get_or_insert_with(|| {
+                        "disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".into()
+                    });
+                }
                 ports.clear();
             }
-            (None, Some(Server::Vless(server)), None)
+            (None, Some(Server::Vless(Box::new(server))), None)
         } else if protocol == Protocol::Trojan {
             let raw_users = match raw.users {
                 Some(Users::List(list)) => list,
@@ -771,6 +1022,9 @@ impl NamedListener {
             )
             .map_err(|error| error.to_string())?;
             if server.is_none() {
+                start_error.get_or_insert_with(|| {
+                    "disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".into()
+                });
                 ports.clear();
             }
             (None, server.map(Server::Trojan), None)
@@ -817,10 +1071,7 @@ impl NamedListener {
                     || shadow_tls.is_some()
                     || restls.is_some()
                     || !tls_options.certificate.is_empty()
-                    || raw
-                        .reality_config
-                        .as_ref()
-                        .is_some_and(|opts| opts.enabled()))
+                    || any_reality)
             {
                 ports.clear();
             }
@@ -897,7 +1148,7 @@ impl NamedListener {
                 .map_err(|error| error.to_string())?;
             (users, None, tls)
         };
-        let default_udp = protocol != Protocol::Shadowsocks;
+        let default_udp = true;
         Ok(Self {
             name: raw.name.into(),
             users,
@@ -905,6 +1156,7 @@ impl NamedListener {
             jls,
             restls,
             shadow_tls,
+            reality,
             tls,
             mux: match protocol {
                 Protocol::Shadowsocks
@@ -932,6 +1184,7 @@ impl NamedListener {
             tunnels: Vec::new(),
             #[cfg(target_os = "linux")]
             tun: None,
+            start_error,
         })
     }
 
@@ -948,6 +1201,7 @@ impl NamedListener {
             jls: None,
             restls: None,
             shadow_tls: None,
+            reality: None,
             tls: None,
             mux: Default::default(),
             proxy,
@@ -957,6 +1211,7 @@ impl NamedListener {
             udp: false,
             tunnels: Vec::new(),
             tun: Some(config),
+            start_error: None,
         })
     }
 
@@ -999,6 +1254,7 @@ impl NamedListener {
             jls: None,
             restls: None,
             shadow_tls: None,
+            reality: None,
             tls: None,
             mux: Default::default(),
             proxy: raw.proxy,
@@ -1009,6 +1265,7 @@ impl NamedListener {
             tunnels,
             #[cfg(target_os = "linux")]
             tun: None,
+            start_error: None,
         })
     }
 

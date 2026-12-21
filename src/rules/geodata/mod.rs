@@ -43,7 +43,8 @@ struct Cache {
 }
 
 impl Geodata {
-    pub(crate) fn new(directory: &Path) -> Self {
+    /// `dat_mode` 是命令行 `-m` 设定的初始值，配置未写 `geodata-mode` 时沿用。
+    pub(crate) fn new(directory: &Path, dat_mode: bool) -> Self {
         Self {
             cache: Arc::new(Cache {
                 directory: directory.to_owned(),
@@ -55,7 +56,7 @@ impl Geodata {
                 initialized: AtomicU8::new(0),
                 update: Arc::default(),
             }),
-            dat_mode: false,
+            dat_mode,
             urls: Arc::default(),
         }
     }
@@ -64,6 +65,10 @@ impl Geodata {
         self.dat_mode = dat_mode.unwrap_or(self.dat_mode);
         self.urls = Arc::new(urls);
         self
+    }
+
+    pub(crate) fn dat_mode(&self) -> bool {
+        self.dat_mode
     }
 
     pub(crate) fn urls(&self) -> &Urls {

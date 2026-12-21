@@ -1,18 +1,21 @@
 use std::{collections::HashMap, error::Error};
 
-use serde::Deserialize;
-
 use super::hosts::DomainSet;
 use crate::rules::{Condition, RuleSources, geodata::GeoSite, provider::RuleProvider};
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub(super) enum FilterMode {
     #[default]
     Blacklist,
     Whitelist,
     Rule,
 }
+
+crate::config::case_insensitive!(FilterMode "invalid mode" {
+    "blacklist" => Blacklist,
+    "whitelist" => Whitelist,
+    "rule" => Rule,
+});
 
 pub(super) enum Filter {
     Domains {
@@ -87,6 +90,8 @@ impl Filter {
     }
 
     pub(super) fn synthesize(&self, host: &str, providers: &HashMap<String, RuleProvider>) -> bool {
+        let domain = crate::rules::rule_domain(host);
+        let host = domain.as_ref();
         match self {
             Self::Domains {
                 patterns,

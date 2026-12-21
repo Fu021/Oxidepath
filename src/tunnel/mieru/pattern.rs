@@ -2,7 +2,6 @@
 //! TCP writes and payload entropy. Unset fields are filled from a stable seed.
 
 use aws_lc_rs::digest::{SHA256, digest};
-use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::tunnel::protobuf::{Value, fields};
 
@@ -59,7 +58,7 @@ pub(crate) fn valid_rotation(rotation: i32) -> bool {
 impl TrafficPattern {
     /// `trafficpattern.Decode` followed by `trafficpattern.Validate`.
     pub fn parse(encoded: &str) -> Result<Self, String> {
-        let bytes = STANDARD
+        let bytes = crate::go_base64::STD
             .decode(encoded)
             .map_err(|error| format!("decode base64 string failed: {error}"))?;
         let pattern = decode(&bytes)

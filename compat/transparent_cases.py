@@ -464,6 +464,58 @@ def run_cases(binary):
                 response = update(controller, payload=config(dual_stack, rules=[rule, "MATCH,REJECT"]))
                 assert response["status"] == 204, response
                 dscp_probe(label, TPROXY_CLIENT, ORIGIN, datagrams, value)
+
+    def reaches(client_address, origin):
+        with socket.socket(address_family(client_address)) as client:
+            client.bind((client_address, 0))
+            client.settimeout(TIMEOUT)
+            try:
+                client.connect(origin.getsockname()[:2])
+                client.sendall(UP)
+            except OSError as error:
+                return error.__class__.__name__
+            try:
+                peer, _ = origin.accept()
+            except TimeoutError:
+                return False
+            with peer:
+                peer.settimeout(TIMEOUT)
+                return peer.recv(len(UP), socket.MSG_WAITALL) == UP
+
+    # mihomo applies lan-allowed-ips and lan-disallowed-ips only to HTTP, SOCKS and mixed listeners.
+    blocked = [f"{address}/32" for address in (REDIR_CLIENT, TPROXY_CLIENT, ORIGIN)]
+    restricted = f"allow-lan: true\nlan-disallowed-ips: {json.dumps(blocked)}\n"
+    restricted_listeners = [
+        {"name": "restricted-redir", "type": "redir", "listen": "0.0.0.0", "port": named_redir},
+        {"name": "restricted-tproxy", "type": "tproxy", "listen": LOOPBACK, "port": named_tproxy, "udp": True},
+    ]
+    with tcp_origin() as origin, run.echo_origin(ORIGIN) as ready:
+        target = origin.getsockname()[1]
+        with udp_origin(target) as datagrams, run.running_service(
+            binary, config(restricted, listeners=restricted_listeners), mixed,
+        ):
+            wait_for_controller(controller)
+            run.wait_for_forwarding(mixed, "socks5", ORIGIN, ready.server_address[1])
+            with socket.socket() as client:
+                client.bind((ORIGIN, 0))
+                client.settimeout(TIMEOUT)
+                client.connect((PROXY, mixed))
+                client.sendall(b"\x05\x01\x00")
+                try:
+                    results["transparent-restricted-mixed"] = client.recv(2).hex() or "closed"
+                except ConnectionResetError:
+                    results["transparent-restricted-mixed"] = "closed"
+            for label, redir_port, tproxy_address in (
+                ("default", redir, f"127.0.0.1:{tproxy}"),
+                ("named", named_redir, f"127.0.0.1:{named_tproxy}"),
+            ):
+                intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, redir_port, tproxy_address, replace=True)
+                results[f"transparent-restricted-{label}"] = {
+                    "redir-tcp": reaches(REDIR_CLIENT, origin),
+                    "tproxy-tcp": reaches(TPROXY_CLIENT, origin),
+                    "tproxy-udp": udp(TPROXY_CLIENT, ORIGIN, target, datagrams)["forwarded"],
+                }
+            intercept("ip", REDIR_CLIENT, TPROXY_CLIENT, redir, f"127.0.0.1:{tproxy}", replace=True)
     return results
 
 

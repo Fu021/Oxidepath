@@ -12,7 +12,7 @@ pub(crate) struct PortHopping {
 }
 
 impl PortHopping {
-    pub fn parse(ports: &str, seconds: i64, allowed: impl Fn(u16) -> bool) -> io::Result<Self> {
+    pub fn parse(ports: &str, seconds: i64) -> io::Result<Self> {
         let mut usable = Vec::new();
         for range in ports.split(',') {
             let (start, end) = match range.split_once('-') {
@@ -22,7 +22,7 @@ impl PortHopping {
                     (port, port)
                 }
             };
-            usable.extend((start.min(end)..=start.max(end)).filter(|&port| allowed(port)));
+            usable.extend(start.min(end)..=start.max(end));
         }
         if usable.is_empty() {
             return Err(io::ErrorKind::AddrNotAvailable.into());

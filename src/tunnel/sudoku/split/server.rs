@@ -418,7 +418,7 @@ impl Tunnels {
         let token = query("token");
         let action = match req.method {
             Some("GET") if path == SESSION && token.is_empty() => {
-                let payload = URL_SAFE_NO_PAD
+                let payload = crate::go_base64::RAW_URL
                     .decode(query("ed").trim())
                     .map_err(|_| BadRequest)?;
                 let early = if payload.is_empty() {

@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct Urls {
     #[serde(rename(serialize = "geo-ip"))]
     geoip: String,

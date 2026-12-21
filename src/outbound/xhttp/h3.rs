@@ -97,10 +97,7 @@ impl H3Endpoint {
             dialer.dialing.order_addresses(&mut addresses);
         }
         let mut error = None;
-        for address in addresses
-            .into_iter()
-            .filter(|address| !dialer.config.listens_on(*address, true))
-        {
+        for address in addresses {
             match dialer.quic(address, &tls, &self.servername).await {
                 Ok((endpoint, connection)) => {
                     let (mut driver, sender) =

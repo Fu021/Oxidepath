@@ -31,13 +31,17 @@ pub(crate) enum Mode {
 }
 
 impl Options {
-    pub fn mode(self, port: u16, version: u8) -> io::Result<Mode> {
+    /// `address` is the node's `host:port` for mihomo's error text.
+    pub fn mode(self, port: u16, address: &str) -> io::Result<Mode> {
         let host = self.host.unwrap_or_else(|| "bing.com".into());
         match self.mode.as_str() {
             "" => Ok(Mode::None),
-            "http" if version != 6 => Ok(Mode::Http { host, port }),
-            "tls" if version != 6 => Ok(Mode::Tls { host }),
-            _ => Err(invalid("unsupported Snell obfs mode")),
+            "http" => Ok(Mode::Http { host, port }),
+            "tls" => Ok(Mode::Tls { host }),
+            mode => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snell {address} obfs mode error: {mode}"),
+            )),
         }
     }
 }

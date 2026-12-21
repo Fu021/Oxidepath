@@ -202,7 +202,10 @@ fn encrypt_message(
             let (nonce, message) = packet.split_at_mut(nonce_size);
             cipher.encrypt_packet(nonce, message);
         }
-        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_128_CCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
             // AES-*-GCM uses derived key, and part of the packet header as nonce
 
             let cipher = get_cipher(method, key, session_id);
@@ -220,12 +223,12 @@ fn encrypt_message(
             // [SessionID + PacketID] is encrypted with AES-ECB with PSK
             // No padding is required because these 2 fields are 128-bits, which is exactly the same as AES's block size
             match method {
-                CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                     let cipher = Aes128::new_from_slice(ipsk).expect("AES-128 init");
                     let block = Block::from_mut_slice(packet_header);
                     cipher.encrypt_block(block);
                 }
-                CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                     let cipher = Aes256::new_from_slice(ipsk).expect("AES-256 init");
                     let block = Block::from_mut_slice(packet_header);
                     cipher.encrypt_block(block);
@@ -290,7 +293,10 @@ fn decrypt_message(
                 return Err(ProtocolError::DecryptPayloadError);
             }
         }
-        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_128_CCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
             // AES-*-GCM uses derived key, and part of the packet header as nonce
             //
             // Decrypt the header block first
@@ -300,12 +306,12 @@ fn decrypt_message(
             let (packet_header, mut message) = packet.split_at_mut(16);
 
             match method {
-                CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                     let cipher = Aes128::new_from_slice(key).expect("AES-128 init");
                     let block = Block::from_mut_slice(packet_header);
                     cipher.decrypt_block(block);
                 }
-                CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                     let cipher = Aes256::new_from_slice(key).expect("AES-256 init");
                     let block = Block::from_mut_slice(packet_header);
                     cipher.decrypt_block(block);
@@ -338,11 +344,11 @@ fn decrypt_message(
                     );
 
                     match method {
-                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                             let cipher = Aes128::new_from_slice(key).expect("AES-128 init");
                             cipher.decrypt_block(Block::from_mut_slice(eih));
                         }
-                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                             let cipher = Aes256::new_from_slice(key).expect("AES-256 init");
                             cipher.decrypt_block(Block::from_mut_slice(eih))
                         }
@@ -386,7 +392,10 @@ fn decrypt_message(
 #[inline]
 fn get_nonce_len(method: CipherKind) -> usize {
     match method {
-        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_GCM => 0,
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_128_CCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => 0,
         CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305 => method.nonce_len(),
         #[cfg(feature = "aead-cipher-2022-extra")]
         CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 => method.nonce_len(),
@@ -461,11 +470,11 @@ pub fn encrypt_client_payload_aead_2022(
             }
 
             match method {
-                CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                     let cipher = Aes128::new_from_slice(ipsk).expect("AES-128 init");
                     cipher.encrypt_block(Block::from_mut_slice(identity_header));
                 }
-                CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                     let cipher = Aes256::new_from_slice(ipsk).expect("AES-256 init");
                     cipher.encrypt_block(Block::from_mut_slice(identity_header));
                 }

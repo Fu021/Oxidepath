@@ -16,7 +16,7 @@ use tokio_rustls::{
     },
 };
 
-use crate::outbound::tls::NATIVE_ROOTS;
+use crate::outbound::tls::SYSTEM_ROOTS;
 
 /// How a server certificate is checked.
 pub(super) enum Verify<'a> {
@@ -121,7 +121,7 @@ pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     verify: Verify<'_>,
 ) -> io::Result<TlsStream<S>> {
     let provider = Arc::new(default_provider());
-    let roots: Arc<RootCertStore> = Arc::new(NATIVE_ROOTS.clone());
+    let roots: Arc<RootCertStore> = Arc::new(SYSTEM_ROOTS.clone());
     let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .ok();

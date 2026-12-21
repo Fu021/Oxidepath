@@ -487,7 +487,10 @@ fn make_derived_key(method: CipherKind, password: &str, enc_key: &mut [u8]) -> R
 pub fn method_support_eih(method: CipherKind) -> bool {
     matches!(
         method,
-        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
+            | CipherKind::AEAD2022_BLAKE3_AES_128_CCM
+            | CipherKind::AEAD2022_BLAKE3_AES_256_CCM
     )
 }
 
@@ -544,13 +547,13 @@ where
                 Ok(v) => {
                     // Double check identity key's length
                     match method {
-                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                             // AES-128
                             if v.len() != 16 {
                                 return Err(ServerConfigError::InvalidUserKeyLength(method, 16, v.len()));
                             }
                         }
-                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                             // AES-256
                             if v.len() != 32 {
                                 return Err(ServerConfigError::InvalidUserKeyLength(method, 32, v.len()));

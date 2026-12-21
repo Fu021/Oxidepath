@@ -128,6 +128,9 @@ pub(crate) struct Route {
     pub process: Option<Arc<Owner>>,
     pub rematch_name: String,
     pub special_rules: String,
+    pub source: Option<SocketAddr>,
+    /// 直连成功后登记的本地地址，交给连接记录持有。
+    pub loopback: Option<crate::outbound::loopback::Registration>,
 }
 
 pub(crate) trait ProxyIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -213,8 +216,6 @@ pub(crate) async fn dial(
     });
     if has_auto_group && let Some(top_group) = route.selection.groups.first().cloned() {
         let open = async {
-            use rand::Rng;
-
             let deadline = Instant::now() + DIAL_BUDGET;
             let mut last_error = None;
             for attempt_index in 0..10u32 {
@@ -246,7 +247,17 @@ pub(crate) async fn dial(
                             .await
                             .map(|(stream, remote)| (chained_stream(stream), remote))
                     }
-                    policy => dial_policy(policy, &route.target, config, resolver).await,
+                    policy => {
+                        dial_checked(
+                            policy,
+                            &route.target,
+                            route.source,
+                            &mut route.loopback,
+                            config,
+                            resolver,
+                        )
+                        .await
+                    }
                 };
                 match result {
                     Ok(connected) => {
@@ -257,12 +268,10 @@ pub(crate) async fn dial(
                         notify_groups_failed(snapshot, &route.selection, &error);
                         let retryable = auto_group_retryable(&error);
                         last_error = Some(error);
-                        if !retryable || attempt_index == 9 {
+                        if !retryable {
                             break;
                         }
-                        let delay =
-                            rand::rng().random_range(10..=(10u64 << attempt_index).min(1000));
-                        let wait = sleep(Duration::from_millis(delay));
+                        let wait = sleep(retry_delay(attempt_index));
                         if timeout_at(deadline, wait).await.is_err() || Instant::now() >= deadline {
                             break;
                         }
@@ -287,17 +296,28 @@ pub(crate) async fn dial(
         .await?;
         return Ok((chained_stream(stream), remote));
     }
+    let detector = config.outbounds.policy_loopback(policy);
+    if let (Some(detector), Some(source)) = (detector, route.source) {
+        detector.check_connection(source, &route_label(&route.target))?;
+    }
     let open = async {
         let attempt = || dial_policy(policy, &route.target, config, resolver);
-        match policy {
-            Policy::Proxy(proxy) => retry_proxy_handshake(proxy, attempt).await,
-            _ => attempt().await,
+        if matches!(policy, Policy::Direct | Policy::Compatible) || policy.direct_node().is_some() {
+            timeout(DIAL_BUDGET, retry_dial(attempt, retryable_dial_error, None)).await?
+        } else if let Policy::Proxy(proxy) = policy {
+            retry_proxy_handshake(proxy, attempt).await
+        } else {
+            attempt().await
         }
     };
-    match limit {
+    let result = match limit {
         Some(limit) => timeout(limit, open).await?,
         None => open.await,
+    };
+    if let (Ok((stream, _)), Some(detector)) = (&result, detector) {
+        route.loopback = register_direct(detector, stream);
     }
+    result
 }
 
 pub(crate) async fn retry_gost_handshake<Value, Attempt>(
@@ -332,39 +352,40 @@ where
             )
             .await
         }
-        Entry::Http(_) | Entry::Socks5(_) => {
-            timeout(
-                DIAL_BUDGET,
-                retry_dial(attempt, retryable_handshake_error, None),
-            )
-            .await?
-        }
-        // mihomo retries every ZeroTier and Tailscale dial error except unresolvable or
-        // rejected targets.
-        Entry::ZeroTier(_) | Entry::Tailscale(_) => {
-            timeout(
-                DIAL_BUDGET,
-                retry_dial(
-                    attempt,
-                    |error| {
-                        !matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound
-                                | io::ErrorKind::AddrNotAvailable
-                                | io::ErrorKind::PermissionDenied
-                        )
-                    },
-                    None,
-                ),
-            )
-            .await?
+        // mihomo's tunnel retries every proxy dial. Protocols that send their request lazily only
+        // fail here when the TCP connection does, those with a handshake also on its failure.
+        Entry::Http(_)
+        | Entry::Socks5(_)
+        | Entry::ZeroTier(_)
+        | Entry::Tailscale(_)
+        | Entry::AnyTls(_)
+        | Entry::Trojan(_)
+        | Entry::Shadowsocks(_)
+        | Entry::Snell(_)
+        | Entry::Ssh(_)
+        | Entry::Ssr(_)
+        | Entry::Mieru(_)
+        | Entry::Sudoku(_)
+        | Entry::TrustTunnel(_)
+        | Entry::Vless(_)
+        | Entry::Vmess(_) => {
+            timeout(DIAL_BUDGET, retry_dial(attempt, retryable_dial_error, None)).await?
         }
         _ => attempt().await,
     }
 }
 
+/// mihomo retries every dial error except unresolvable targets, unusable address families and
+/// loopback rejections.
+fn retryable_dial_error(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::AddrNotAvailable | io::ErrorKind::PermissionDenied
+    )
+}
+
 fn retryable_handshake_error(error: &io::Error) -> bool {
-    // A complete SOCKS5 refusal ends this dial. Truncated or malformed replies can recover.
+    // A complete GOST Relay refusal ends this dial. Truncated or malformed replies can recover.
     matches!(
         error.kind(),
         io::ErrorKind::InvalidData
@@ -385,15 +406,12 @@ async fn retry_dial<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
-    use rand::Rng;
-
     let mut result = attempt().await;
-    for exponent in 0..9 {
+    for failure in 0..RETRY_ATTEMPTS {
         if !result.as_ref().is_err_and(&retryable) {
             break;
         }
-        let delay = rand::rng().random_range(10..=(10u64 << exponent).min(1000));
-        let wait = sleep(Duration::from_millis(delay));
+        let wait = sleep(retry_delay(failure));
         if let Some(deadline) = retry_until {
             if timeout_at(deadline, wait).await.is_err() || Instant::now() >= deadline {
                 break;
@@ -401,9 +419,62 @@ where
         } else {
             wait.await;
         }
+        // Like mihomo, the last failure is also followed by a delay.
+        if failure + 1 == RETRY_ATTEMPTS {
+            break;
+        }
         result = attempt().await;
     }
     result
+}
+
+const RETRY_ATTEMPTS: u32 = 10;
+
+/// mihomo's dial backoff: uniform between 10 ms and 10 ms × 2ⁿ after the n-th failure, at most
+/// one second.
+fn retry_delay(failure: u32) -> Duration {
+    use rand::Rng;
+
+    let ceiling = 10.0 * 2f64.powi(failure as i32);
+    let delay = rand::rng().random_range(10.0..=ceiling);
+    Duration::from_secs_f64(delay.min(1000.0) / 1000.0)
+}
+
+fn route_label(target: &Target) -> String {
+    match target.host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(address)) => format!("[{address}]:{}", target.port),
+        _ => format!("{}:{}", target.host, target.port),
+    }
+}
+
+fn register_direct(
+    detector: &Arc<crate::outbound::loopback::Detector>,
+    stream: &TcpTunnel,
+) -> Option<crate::outbound::loopback::Registration> {
+    match stream {
+        Either::Left(Either::Left(stream)) => detector.register_connection(stream.local_addr()),
+        _ => None,
+    }
+}
+
+/// 拨号前检查直连策略的回环，成功后登记本地地址。
+async fn dial_checked(
+    policy: &Policy,
+    target: &Target,
+    source: Option<SocketAddr>,
+    loopback: &mut Option<crate::outbound::loopback::Registration>,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    let Some(detector) = config.outbounds.policy_loopback(policy) else {
+        return dial_policy(policy, target, config, resolver).await;
+    };
+    if let Some(source) = source {
+        detector.check_connection(source, &route_label(target))?;
+    }
+    let (stream, remote) = dial_policy(policy, target, config, resolver).await?;
+    *loopback = register_direct(detector, &stream);
+    Ok((stream, remote))
 }
 
 pub(crate) async fn dial_policy(
@@ -738,7 +809,19 @@ async fn dial_policy_endpoint(
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
     let (stream, remote) = if let Policy::Proxy(proxy) = policy {
-        dial_endpoint_with(endpoint, config, resolver, proxy.dialing()).await?
+        dial_endpoint_with(endpoint, config, resolver, proxy.dialing())
+            .await
+            .map_err(|error| match proxy.as_ref() {
+                // 这些 mihomo 出站把连接服务器的失败包装为 `<服务器> connect error: …`。
+                Entry::Http(_)
+                | Entry::Socks5(_)
+                | Entry::Shadowsocks(_)
+                | Entry::Snell(_)
+                | Entry::Trojan(_)
+                | Entry::Vmess(_)
+                | Entry::Vless(_) => connect_error(endpoint, error),
+                _ => error,
+            })?
     } else {
         dial_tcp(endpoint, config, resolver, false, None).await?
     };
@@ -781,6 +864,48 @@ async fn dial_policy_endpoint(
     Ok((stream, remote))
 }
 
+/// Go 的拨号错误文本，例如 `dial tcp 127.0.0.1:1: connect: connection refused`。
+/// 已带说明的错误保持原样。
+fn go_dial_error(address: SocketAddr, error: io::Error) -> io::Error {
+    if error.get_ref().is_some() {
+        return error;
+    }
+    let detail = match error.kind() {
+        io::ErrorKind::ConnectionRefused => "connect: connection refused",
+        io::ErrorKind::NetworkUnreachable => "connect: network is unreachable",
+        io::ErrorKind::HostUnreachable => "connect: no route to host",
+        io::ErrorKind::AddrNotAvailable => "connect: cannot assign requested address",
+        io::ErrorKind::TimedOut => "i/o timeout",
+        _ => return error,
+    };
+    io::Error::new(error.kind(), format!("dial tcp {address}: {detail}"))
+}
+
+/// mihomo 出站的 `fmt.Errorf("%s connect error: %w", addr, err)`，`addr` 为配置的服务器和端口。
+fn connect_error(endpoint: &Target, error: io::Error) -> io::Error {
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host.clone()
+    };
+    io::Error::new(
+        error.kind(),
+        format!("{host}:{} connect error: {error}", endpoint.port),
+    )
+}
+
+/// 连接节点服务器，失败时像 mihomo 的出站一样包装为 `<服务器> connect error: …`。
+pub(crate) async fn dial_server(
+    endpoint: &Target,
+    config: &Config,
+    resolver: Option<&Resolver>,
+    dialing: Option<&Dialing>,
+) -> io::Result<(TcpStream, IpAddr)> {
+    dial_endpoint_with(endpoint, config, resolver, dialing)
+        .await
+        .map_err(|error| connect_error(endpoint, error))
+}
+
 pub(crate) async fn dial_endpoint_with(
     endpoint: &Target,
     config: &Config,
@@ -806,12 +931,18 @@ async fn dial_tcp(
             .lookup_direct(&endpoint.host, endpoint.port, resolver)
             .await?
     };
-    addresses.retain(|address| !config.listens_on(*address, false));
+    // 与固定版一致，代理节点也可连到本进程的监听地址（例如经另一个入站换规则）；
+    // 直连环路由回环检测在下一跳拒绝，代理环路不做额外拦截。
     if let Some(dialing) = dialing {
         dialing.order_addresses(&mut addresses);
     }
     let options = dialing.map(Dialing::socket_options).unwrap_or_default();
-    let (stream, address) = egress::connect_with(&addresses, options).await?;
+    let (stream, address) = egress::connect_with(&addresses, options)
+        .await
+        .map_err(|error| match addresses.last() {
+            Some(&address) => go_dial_error(address, error),
+            None => error,
+        })?;
     stream.set_nodelay(true)?;
     if proxy {
         crate::outbound::mux::brutal::connected(&stream);
@@ -928,5 +1059,7 @@ pub(crate) async fn route_target(
         process: decision.process,
         rematch_name: decision.rematch_name,
         special_rules: decision.special_rules,
+        source: Some(source.address),
+        loopback: None,
     }))
 }

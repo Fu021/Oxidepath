@@ -9,9 +9,8 @@ use std::{
     },
 };
 
-use fancy_regex::Regex;
-
 use crate::dns::{domain::lower_simple, hosts::DomainSet};
+use crate::go_regexp::Regex;
 
 use super::{Fields, Loader, find_group, group_name, read_database};
 
@@ -150,10 +149,7 @@ impl GeoSite {
                 .keywords
                 .iter()
                 .any(|keyword| host.contains(keyword))
-            || domains
-                .regexes
-                .iter()
-                .any(|regex| regex.is_match(host).unwrap_or(false));
+            || domains.regexes.iter().any(|regex| regex.is_match(host));
         matches != self.inverted
     }
 }

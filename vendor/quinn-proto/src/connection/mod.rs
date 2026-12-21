@@ -467,7 +467,9 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
-        let max_datagrams = match self.config.enable_segmentation_offload {
+        let max_datagrams = match self.config.enable_segmentation_offload
+            && crate::process_switches::gso_enabled()
+        {
             false => 1,
             true => max_datagrams,
         };

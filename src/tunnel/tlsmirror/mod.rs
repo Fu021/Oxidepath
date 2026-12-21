@@ -7,7 +7,6 @@ pub(crate) use enrollment::Verification;
 
 use std::{io, sync::Arc, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::Rng;
 use serde::Deserialize;
 use tokio::{
@@ -77,7 +76,7 @@ impl Options {
     }
 
     fn key(&self) -> io::Result<[u8; 32]> {
-        STANDARD
+        crate::go_base64::STD
             .decode(self.primary_key.as_bytes())
             .ok()
             .and_then(|key| key.try_into().ok())

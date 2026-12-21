@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, MAX_TAG_LEN};
 use serde::Deserialize;
 use shadowsocks::crypto::CipherKind;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
@@ -15,8 +14,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, kcptun,
-        shadowaead::{self, Cipher, crypto_error, zero_nonce},
+        BoxedProxyStream, Target, dial_server, dial_via_proxy, kcptun,
+        shadowaead::{self, Cipher},
         snell::obfs,
         statistics::make_id,
         uot,
@@ -226,7 +225,7 @@ pub(crate) type ShadowsocksStream =
 impl Shadowsocks {
     pub fn new(options: ShadowsocksOptions, directory: &Path) -> io::Result<Self> {
         super::scalar::require_port(options.port)?;
-        if options.password.is_empty() {
+        if options.password.is_empty() && options.cipher != "none" {
             return Err(invalid("Shadowsocks outbounds require a password"));
         }
         let plugin = Plugin::parse(&options, directory)?;
@@ -423,7 +422,7 @@ impl Shadowsocks {
         }
         addresses
             .into_iter()
-            .find(|address| !config.listens_on(*address, true))
+            .next()
             .ok_or(io::ErrorKind::AddrNotAvailable.into())
     }
 
@@ -442,7 +441,7 @@ impl Shadowsocks {
         } else if self.dialer_proxy.is_empty() {
             let resolver = resolver.map(Arc::as_ref);
             let (socket, _) =
-                dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
+                dial_server(&self.server, config, resolver, Some(&self.dialing)).await?;
             self.connect(socket, &target, config, resolver).await?
         } else {
             let (stream, _) =
@@ -490,29 +489,25 @@ pub(crate) struct LegacyAssociation {
 
 impl LegacyAssociation {
     async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let salt_len = self.credentials.key_len();
         let address_len = if address.is_ipv4() { 7 } else { 19 };
-        if salt_len + address_len + payload.len() + MAX_TAG_LEN > MAX_DATAGRAM {
+        if self.credentials.packet_overhead() + address_len + payload.len() > MAX_DATAGRAM {
             return Err(invalid("Shadowsocks UDP packet too large"));
         }
-        let key = LessSafeKey::new(self.credentials.append_salt(&mut self.outgoing)?);
-        match address.ip() {
-            IpAddr::V4(ip) => {
-                self.outgoing.push(1);
-                self.outgoing.extend_from_slice(&ip.octets());
+        self.credentials.seal_packet(&mut self.outgoing, |packet| {
+            match address.ip() {
+                IpAddr::V4(ip) => {
+                    packet.push(1);
+                    packet.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    packet.push(4);
+                    packet.extend_from_slice(&ip.octets());
+                }
             }
-            IpAddr::V6(ip) => {
-                self.outgoing.push(4);
-                self.outgoing.extend_from_slice(&ip.octets());
-            }
-        }
-        self.outgoing
-            .extend_from_slice(&address.port().to_be_bytes());
-        self.outgoing.extend_from_slice(payload);
-        let tag = key
-            .seal_in_place_separate_tag(zero_nonce(), Aad::empty(), &mut self.outgoing[salt_len..])
-            .map_err(|_| crypto_error())?;
-        self.outgoing.extend_from_slice(tag.as_ref());
+            packet.extend_from_slice(&address.port().to_be_bytes());
+            packet.extend_from_slice(payload);
+            Ok(())
+        })?;
         self.socket.send(&self.outgoing).await?;
         Ok(())
     }
@@ -520,17 +515,7 @@ impl LegacyAssociation {
     async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
             let count = self.socket.recv(&mut self.received).await?;
-            let salt_len = self.credentials.key_len();
-            if count < salt_len + MAX_TAG_LEN {
-                continue;
-            }
-            let (salt, ciphertext) = self.received[..count].split_at_mut(salt_len);
-            let key = LessSafeKey::new(
-                self.credentials
-                    .session_key(salt)
-                    .map_err(|_| crypto_error())?,
-            );
-            if let Ok(plaintext) = key.open_in_place(zero_nonce(), Aad::empty(), ciphertext)
+            if let Some(plaintext) = self.credentials.open_packet(&mut self.received[..count])
                 && let Some((source, payload)) = decode_datagram(plaintext)
             {
                 return Ok((source, payload.to_vec()));

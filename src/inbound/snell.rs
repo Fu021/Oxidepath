@@ -43,28 +43,42 @@ impl Server {
         obfs: ObfsOptions,
         udp: bool,
     ) -> io::Result<Self> {
+        // 检查顺序和文案同 mihomo 的 Snell 入站。
+        match version {
+            0..=5 if !mode.is_empty() => {
+                return Err(invalid("snell inbound mode is only supported on version 6"));
+            }
+            0..=6 => {}
+            _ => {
+                return Err(invalid(format!(
+                    "snell inbound version {version} is not supported"
+                )));
+            }
+        }
         if psk.is_empty() {
-            return Err(invalid("Snell listener requires psk"));
+            return Err(invalid("snell inbound requires psk"));
         }
-        if version != 6 && !mode.is_empty() {
-            return Err(invalid("Snell listener mode requires version 6"));
-        }
+        let obfs_mode = obfs.mode;
+        let obfs = match obfs_mode.as_str() {
+            "" => None,
+            "http" => Some(obfs::ServerMode::Http),
+            "tls" => Some(obfs::ServerMode::Tls),
+            mode => return Err(invalid(format!("snell inbound obfs mode error: {mode}"))),
+        };
         let version = match version {
             1 => Version::V1,
             2 => Version::V2,
             3 => Version::V3,
-            0 | 4 | 5 => Version::V4,
-            6 if !obfs.mode.is_empty() => {
-                return Err(invalid("Snell v6 does not support simple obfuscation"));
+            6 => {
+                Version::v6_psk(&psk).map_err(|error| invalid(format!("snell inbound {error}")))?;
+                if obfs.is_some() {
+                    return Err(invalid(format!(
+                        "snell inbound version 6 does not support obfs mode {obfs_mode}"
+                    )));
+                }
+                Version::v6_mode(mode).map_err(|error| invalid(format!("snell inbound {error}")))?
             }
-            6 => Version::v6(mode, &psk)?,
-            _ => return Err(invalid("unsupported Snell listener version")),
-        };
-        let obfs = match obfs.mode.as_str() {
-            "" => None,
-            "http" => Some(obfs::ServerMode::Http),
-            "tls" => Some(obfs::ServerMode::Tls),
-            _ => return Err(invalid("invalid Snell listener obfuscation mode")),
+            _ => Version::V4,
         };
         Ok(Self {
             psk: Bytes::from(psk),
@@ -161,6 +175,6 @@ impl<W: Sink<Bytes, Error = io::Error> + Unpin + Send> DatagramReply for Reply<W
     }
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }

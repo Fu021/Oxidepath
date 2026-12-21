@@ -289,15 +289,12 @@ impl Upstream {
         if self.dialer_proxy.is_empty() {
             self.dialer.dialing().order_addresses(&mut addresses);
         }
-        Ok(addresses.into_iter().filter_map(|mut address| {
+        Ok(addresses.into_iter().map(|mut address| {
             if let Some(hopping) = &self.hopping {
-                let hopping = hopping.allowed(|port| {
-                    !config.listens_on(SocketAddr::new(address.ip(), port), true)
-                })?;
                 address.set_port(hopping.choose_port());
-                Some((address, Some(hopping)))
+                (address, Some(hopping.clone()))
             } else {
-                (!config.listens_on(address, true)).then_some((address, None))
+                (address, None)
             }
         }))
     }

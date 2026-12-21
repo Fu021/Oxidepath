@@ -148,7 +148,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn parses_ecs_and_disable_types_like_mihomo() {
+    fn parses_ecs_and_disable_types_like_reference() {
         let w = UpstreamWrapper::parse(
             "DIRECT&ecs=1.2.3.4/24&ecs-override=true&disable-ipv4=true&disable-qtype-65=true&disable-qtype-99999=true&disable-qtype-16=false",
         )

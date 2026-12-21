@@ -122,19 +122,16 @@ impl Service {
         if !settings.enable || settings.interval <= 0 {
             return None;
         }
-        if settings.write_to_system {
-            eprintln!(
-                "oxidepath: ntp write-to-system is not supported; only the offset is applied"
-            );
-        }
         let stop = CancellationToken::new();
         let task = tokio::spawn({
             let stop = stop.clone();
             let snapshot = Arc::clone(snapshot);
             let interval = Duration::from_secs(settings.interval as u64 * 60);
             async move {
+                // 与 mihomo 相同，写入失败一次后本次服务不再尝试写入系统时间。
+                let mut write = settings.write_to_system;
                 loop {
-                    if let Err(error) = synchronize(&settings, &snapshot, &stop).await {
+                    if let Err(error) = synchronize(&settings, &snapshot, &stop, &mut write).await {
                         eprintln!("oxidepath: ntp: sync time failed: {error}");
                     }
                     tokio::select! {
@@ -159,6 +156,7 @@ async fn synchronize(
     settings: &Settings,
     snapshot: &Snapshot,
     stop: &CancellationToken,
+    write: &mut bool,
 ) -> io::Result<()> {
     let mut last = io::Error::other("no attempt");
     for _ in 0..ATTEMPTS {
@@ -168,9 +166,18 @@ async fn synchronize(
             result = exchange => result,
         };
         match result {
-            Ok(offset) => {
+            Ok((offset, transmit)) => {
                 if !stop.is_cancelled() {
                     set_offset(offset);
+                    if *write {
+                        match set_system_time(transmit) {
+                            Ok(()) => eprintln!("oxidepath: ntp: sync system time success"),
+                            Err(error) => {
+                                eprintln!("oxidepath: ntp: write time to system: {error}");
+                                *write = false;
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -180,7 +187,27 @@ async fn synchronize(
     Err(last)
 }
 
-async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<i64> {
+/// 将系统时间设为服务器的发送时间戳（Unix 纳秒）。
+#[cfg(target_os = "linux")]
+fn set_system_time(nanos: i128) -> io::Result<()> {
+    let value = libc::timeval {
+        tv_sec: nanos.div_euclid(NANOS) as libc::time_t,
+        tv_usec: (nanos.rem_euclid(NANOS) / 1_000) as libc::suseconds_t,
+    };
+    // SAFETY: value 是有效的 timeval，时区参数可以为空。
+    if unsafe { libc::settimeofday(&value, std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_system_time(_: i128) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// 返回时钟偏差和服务器发送时间，均以纳秒计。
+async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<(i64, i128)> {
     let port = u16::try_from(settings.port)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ntp port"))?;
     let config = &snapshot.config;
@@ -232,7 +259,15 @@ async fn exchange(settings: &Settings, snapshot: &Snapshot) -> io::Result<i64> {
             "short ntp reply",
         ));
     }
-    Ok(offset(sent, received, &response))
+    Ok((offset(sent, received, &response), timestamp(&response, 40)))
+}
+
+/// NTP 时间戳转换为 Unix 纳秒。
+fn timestamp(response: &[u8], index: usize) -> i128 {
+    let raw = u64::from_be_bytes(response[index..index + 8].try_into().unwrap());
+    let seconds = i128::from(raw >> 32) - NTP_UNIX_OFFSET;
+    let fraction = (i128::from(raw & 0xffff_ffff) * NANOS + (1 << 31)) >> 32;
+    seconds * NANOS + fraction
 }
 
 async fn exchange_direct(address: SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
@@ -250,12 +285,7 @@ async fn exchange_direct(address: SocketAddr, request: &[u8]) -> io::Result<Vec<
 /// `((receive - origin) + (transmit - destination)) / 2`, using the local
 /// send and receive times as origin and destination.
 fn offset(sent: SystemTime, received: SystemTime, response: &[u8]) -> i64 {
-    let stamp = |index: usize| {
-        let raw = u64::from_be_bytes(response[index..index + 8].try_into().unwrap());
-        let seconds = i128::from(raw >> 32) - NTP_UNIX_OFFSET;
-        let fraction = (i128::from(raw & 0xffff_ffff) * NANOS + (1 << 31)) >> 32;
-        seconds * NANOS + fraction
-    };
+    let stamp = |index: usize| timestamp(response, index);
     let local = |time: SystemTime| {
         time.duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos() as i128)

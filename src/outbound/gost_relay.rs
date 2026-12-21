@@ -1,25 +1,29 @@
 use std::{
+    collections::BTreeMap,
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, statistics::make_id},
+    tunnel::{BoxedProxyStream, Target, dial_server, dial_via_proxy, statistics::make_id},
 };
 
 use super::{
     Dialing, HealthHistory, encode_socks_address, group::invalid, mux::smux, scalar::Scalar, tls,
+    websocket,
 };
 
 const CONNECT: u8 = 1;
@@ -34,6 +38,8 @@ pub(crate) struct GostRelayOptions {
     port: Option<Scalar>,
     forward: bool,
     udp: bool,
+    ws: bool,
+    ws_opts: WebsocketOptions,
     tls: bool,
     mux: bool,
     sni: String,
@@ -50,6 +56,13 @@ pub(crate) struct GostRelayOptions {
     dialing: Dialing,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WebsocketOptions {
+    path: String,
+    headers: BTreeMap<String, String>,
+}
+
 pub(crate) struct GostRelay {
     pub name: String,
     pub id: String,
@@ -63,6 +76,8 @@ pub(crate) struct GostRelay {
     username: String,
     password: String,
     tls: Option<tls::TransportClient>,
+    /// mihomo v1.19.35 `ws: true`: a WebSocket (with `tls`, WSS) to the relay, as GOST's ws listeners.
+    websocket: Option<websocket::Client>,
 }
 
 impl GostRelay {
@@ -78,12 +93,41 @@ impl GostRelay {
                     options.name
                 ))
             })?;
+        let websocket = if options.ws {
+            Some(websocket::Client::new(
+                &options.server,
+                options.tls,
+                false,
+                websocket::Options {
+                    // The default path of GOST's ws, wss, mws and mwss listeners.
+                    path: if options.ws_opts.path.is_empty() {
+                        "/ws".to_owned()
+                    } else {
+                        options.ws_opts.path
+                    },
+                    headers: options.ws_opts.headers,
+                    max_early_data: 0,
+                    early_data_header_name: String::new(),
+                    v2ray_http_upgrade: false,
+                    v2ray_http_upgrade_fast_open: false,
+                },
+            )?)
+        } else {
+            None
+        };
         let tls = if options.tls {
-            let server_name = if options.sni.is_empty() {
-                &options.server
+            // Over WebSocket the server name is the relay host, then the `Host` header, then `sni`.
+            let server_name = if !options.sni.is_empty() {
+                options.sni.as_str()
+            } else if let Some(host) = websocket
+                .as_ref()
+                .and_then(websocket::Client::host_override)
+            {
+                host
             } else {
-                &options.sni
+                options.server.as_str()
             };
+            let http1 = [String::from("http/1.1")];
             Some(tls::TransportClient::new(
                 server_name,
                 directory,
@@ -93,10 +137,10 @@ impl GostRelay {
                     fingerprint: &options.fingerprint,
                     certificate: &options.certificate,
                     private_key: &options.private_key,
-                    alpn: None,
+                    alpn: websocket.is_some().then_some(&http1[..]),
                 },
                 &options.client_fingerprint,
-                false,
+                websocket.is_some(),
                 None,
                 None,
                 None,
@@ -120,6 +164,7 @@ impl GostRelay {
             username: options.username,
             password: options.password,
             tls,
+            websocket,
         })
     }
 
@@ -131,7 +176,7 @@ impl GostRelay {
         udp: bool,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let (mut stream, remote) = if self.dialer_proxy.is_empty() {
-            let (stream, remote) = dial_endpoint_with(
+            let (stream, remote) = dial_server(
                 &self.server,
                 config,
                 resolver.map(Arc::as_ref),
@@ -155,8 +200,20 @@ impl GostRelay {
                     .await?,
             );
         }
+        if let Some(websocket) = &self.websocket {
+            stream = Box::new(websocket.connect(stream, &[]).await?);
+            if self.mux {
+                // tokio_smux writes frames without flushing. Drive the buffered
+                // WebSocket independently so even an isolated SYN is flushed.
+                let (local, mut remote) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut remote, &mut stream).await;
+                });
+                stream = Box::new(local);
+            }
+        }
         if self.mux {
-            stream = smux::single(stream).await?;
+            stream = smux::single(stream, true).await?;
         }
 
         let request = self.request(target, udp)?;
@@ -174,28 +231,14 @@ impl GostRelay {
         deadline: Option<Instant>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let send = self.send_request(target, config, resolver, udp);
-        let (mut stream, remote) = match deadline {
+        let (stream, remote) = match deadline {
             Some(limit) => timeout_at(limit, send).await??,
             None => send.await?,
         };
-        // The relay reads its response outside the dial context.
-        let mut header = [0; 4];
-        stream.read_exact(&mut header).await?;
-        if header[0] != VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("gost relay bad version: {}", header[0]),
-            ));
-        }
-        if header[1] != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("gost relay connect failed with status 0x{:02x}", header[1]),
-            ));
-        }
-        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        stream.read_exact(&mut vec![0; length]).await?;
-        Ok((stream, remote))
+        // Since mihomo v1.19.35 the response is read on the first read: GOST sends it
+        // with the target's first bytes, so waiting for it here would stall client-first
+        // protocols.
+        Ok((Box::new(RelayStream::new(stream)), remote))
     }
 
     fn request(&self, target: &Target, udp: bool) -> io::Result<Vec<u8>> {
@@ -270,6 +313,21 @@ impl GostRelay {
     }
 }
 
+fn status_text(status: u8) -> &'static str {
+    match status {
+        0 => "ok",
+        1 => "bad request",
+        2 => "unauthorized",
+        3 => "forbidden",
+        4 => "timeout",
+        5 => "service unavailable",
+        6 => "host unreachable",
+        7 => "network unreachable",
+        8 => "internal server error",
+        _ => "unknown",
+    }
+}
+
 fn feature(request: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     request.push(kind);
     request.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -304,5 +362,107 @@ impl Association {
             .await
             .ok_or(io::ErrorKind::UnexpectedEof)??;
         Ok((self.address, data.to_vec()))
+    }
+}
+
+/// Strips the relay's CONNECT response before the first payload byte.
+struct RelayStream {
+    inner: BoxedProxyStream,
+    response: Response,
+}
+
+enum Response {
+    Header([u8; 4], usize),
+    Features(usize),
+    Done,
+}
+
+impl RelayStream {
+    fn new(inner: BoxedProxyStream) -> Self {
+        Self {
+            inner,
+            response: Response::Header([0; 4], 0),
+        }
+    }
+
+    fn poll_response(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match &mut self.response {
+                Response::Done => return Poll::Ready(Ok(())),
+                Response::Header(header, filled) => {
+                    if *filled == header.len() {
+                        if header[0] != VERSION {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("gost relay bad version: {}", header[0]),
+                            )));
+                        }
+                        if header[1] != 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                format!(
+                                    "gost relay connect failed with status 0x{:02x} ({})",
+                                    header[1],
+                                    status_text(header[1])
+                                ),
+                            )));
+                        }
+                        self.response = Response::Features(usize::from(u16::from_be_bytes([
+                            header[2], header[3],
+                        ])));
+                        continue;
+                    }
+                    let mut buffer = ReadBuf::new(&mut header[*filled..]);
+                    ready!(Pin::new(&mut self.inner).poll_read(context, &mut buffer))?;
+                    if buffer.filled().is_empty() {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    *filled += buffer.filled().len();
+                }
+                Response::Features(0) => self.response = Response::Done,
+                Response::Features(remaining) => {
+                    let mut scratch = [0; 256];
+                    let limit = (*remaining).min(scratch.len());
+                    let mut buffer = ReadBuf::new(&mut scratch[..limit]);
+                    ready!(Pin::new(&mut self.inner).poll_read(context, &mut buffer))?;
+                    if buffer.filled().is_empty() {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    *remaining -= buffer.filled().len();
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.poll_response(context))?;
+        Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
     }
 }

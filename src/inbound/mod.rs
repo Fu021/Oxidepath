@@ -33,6 +33,7 @@ pub(crate) mod mieru;
 mod mux;
 pub(crate) mod named;
 pub(crate) mod quic;
+mod reality;
 mod restls;
 mod shadowquic;
 pub(crate) mod shadowsocks;
@@ -100,6 +101,33 @@ impl Protocol {
 
     pub(crate) fn is_quic(self) -> bool {
         matches!(self, Self::Hysteria2 | Self::Tuic | Self::ShadowQuic)
+    }
+
+    /// The type name and suffix mihomo logs when a named listener starts,
+    /// as in `Snell[name] inbound listening at: …`.
+    pub(crate) fn listener_label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::HttpConnect => ("HTTP", "proxy"),
+            Self::Socks5 => ("SOCKS", "proxy"),
+            Self::Mixed => ("Mixed(http+socks)", "proxy"),
+            Self::Shadowsocks => ("ShadowSocks", "proxy"),
+            Self::Trojan => ("Trojan", "proxy"),
+            Self::Vless => ("Vless", "proxy"),
+            Self::Vmess => ("Vmess", "proxy"),
+            Self::AnyTls => ("AnyTLS", "proxy"),
+            Self::Snell => ("Snell", "inbound"),
+            Self::Hysteria2 => ("Hysteria2", "proxy"),
+            Self::Hysteria2Realm => ("Hysteria2_Realm", "proxy"),
+            Self::Tuic => ("Tuic", "proxy"),
+            Self::ShadowQuic => ("ShadowQuic", "proxy"),
+            Self::TrustTunnel => ("TrustTunnel", "proxy"),
+            Self::Sudoku => ("Sudoku", "inbound"),
+            Self::Mieru => ("Mieru", "proxy"),
+            Self::Redir => ("Redir", "proxy"),
+            Self::Tproxy => ("TProxy", "proxy"),
+            #[cfg(target_os = "linux")]
+            Self::Tun => ("Tun", "proxy"),
+        }
     }
 
     pub fn inbound_name(self) -> &'static str {
@@ -461,7 +489,8 @@ impl Peer {
                 (stream, remote.to_string())
             }
         };
-        let guard = manager.register(
+        let loopback = route.loopback.take();
+        let mut guard = manager.register(
             Metadata {
                 source: self.source,
                 inbound: self.inbound,
@@ -489,6 +518,7 @@ impl Peer {
             },
             mode,
         );
+        guard.loopback = loopback;
         Ok(Metered { stream, guard })
     }
 }
@@ -524,6 +554,16 @@ impl RelayStream for TcpStream {
 }
 
 impl RelayStream for TlsStream<TcpStream> {
+    async fn transfer(
+        mut client: BufReader<Self>,
+        mut origin: Metered<TcpTunnel>,
+    ) -> io::Result<()> {
+        copy_bidirectional(&mut client, &mut origin).await?;
+        Ok(())
+    }
+}
+
+impl RelayStream for reality::SecureStream {
     async fn transfer(
         mut client: BufReader<Self>,
         mut origin: Metered<TcpTunnel>,

@@ -195,6 +195,8 @@ pub struct Guard {
     pub connection: Arc<Connection>,
     pub cancelled: watch::Receiver<bool>,
     count_global: bool,
+    /// 直连出站的回环登记，随连接记录一起释放。
+    pub(crate) loopback: Option<crate::outbound::loopback::Registration>,
 }
 
 pub fn make_id() -> String {
@@ -237,6 +239,38 @@ fn log_source(source: SocketAddr, owner: Option<&Owner>) -> String {
     }
 }
 
+fn log_destination(route: &Route) -> String {
+    if let Ok(ip) = route.target.host.parse::<IpAddr>()
+        && route.host.is_empty()
+    {
+        SocketAddr::new(ip, route.target.port).to_string()
+    } else {
+        let host = if route.host.is_empty() {
+            &route.target.host
+        } else {
+            &route.host
+        };
+        format!("{host}:{}", route.target.port)
+    }
+}
+
+/// 拨号失败日志中的出站、匹配规则与连接两端，格式同 mihomo 的 `logMetadataErr`。
+pub fn dial_label(route: &Route, source: SocketAddr) -> String {
+    let source = log_source(source, route.process.as_deref());
+    let proxy = route
+        .selection
+        .groups
+        .first()
+        .map_or_else(|| route.selection.policy.name(), String::as_str);
+    let matched = route
+        .rule
+        .as_ref()
+        .map_or_else(String::new, |(kind, value)| {
+            format!(" (match {kind}/{value})")
+        });
+    format!("{proxy}{matched} {source} --> {}", log_destination(route))
+}
+
 impl Manager {
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
         self.events
@@ -244,51 +278,44 @@ impl Manager {
             .subscribe()
     }
 
+    /// 与 mihomo 一致，日志既按控制器订阅的级别推送，也按配置的 `log-level` 写到标准输出。
     fn publish_log(&self, level: LogLevel, message: impl FnOnce() -> String) {
-        if let Some(events) = self
+        let events = self
             .events
             .get()
-            .filter(|events| events.receiver_count() > 0)
-        {
-            let _ = events.send(LogEvent {
-                level,
-                message: Arc::from(message()),
-            });
+            .filter(|events| events.receiver_count() > 0);
+        let print = crate::logging::enabled(level);
+        if events.is_none() && !print {
+            return;
+        }
+        let message: Arc<str> = Arc::from(message());
+        if print {
+            crate::logging::print(level, &message);
+        }
+        if let Some(events) = events {
+            let _ = events.send(LogEvent { level, message });
         }
     }
 
     pub fn dial_failed(&self, route: &Route, source: SocketAddr, error: &io::Error) {
         self.publish_log(LogLevel::Warning, || {
-            let source = log_source(source, route.process.as_deref());
-            let destination = if let Ok(ip) = route.target.host.parse::<IpAddr>()
-                && route.host.is_empty()
-            {
-                SocketAddr::new(ip, route.target.port).to_string()
-            } else {
-                let host = if route.host.is_empty() {
-                    &route.target.host
+            let detail =
+                if error.kind() == io::ErrorKind::ConnectionRefused && error.get_ref().is_none() {
+                    format!(
+                        "dial tcp {}: connect: connection refused",
+                        log_destination(route)
+                    )
                 } else {
-                    &route.host
+                    error.to_string()
                 };
-                format!("{host}:{}", route.target.port)
-            };
-            let proxy = route
-                .selection
-                .groups
-                .first()
-                .map_or_else(|| route.selection.policy.name(), String::as_str);
-            let matched = route
-                .rule
-                .as_ref()
-                .map_or_else(String::new, |(kind, value)| {
-                    format!(" (match {kind}/{value})")
-                });
-            let detail = if error.kind() == io::ErrorKind::ConnectionRefused {
-                format!("dial tcp {destination}: connect: connection refused")
-            } else {
-                error.to_string()
-            };
-            format!("[TCP] dial {proxy}{matched} {source} --> {destination} error: {detail}")
+            format!("[TCP] dial {} error: {detail}", dial_label(route, source))
+        });
+    }
+
+    /// 记录 UDP 会话的拨号失败，`label` 由 [`dial_label`] 在路由后生成。
+    pub fn udp_dial_failed(&self, label: &str, error: &io::Error) {
+        self.publish_log(LogLevel::Warning, || {
+            format!("[UDP] dial {label} error: {error}")
         });
     }
 
@@ -347,6 +374,7 @@ impl Manager {
             connection,
             cancelled,
             count_global,
+            loopback: None,
         }
     }
 

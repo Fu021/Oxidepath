@@ -1,7 +1,9 @@
 """Black-box GOST relay v1 over a loopback TCP server."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import base64
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -60,6 +62,9 @@ class SmuxStream:
     def recv(self, length):
         while not self.buffer:
             version, command, size, stream_id = struct.unpack("<BBHI", exact(self.sock, 8))
+            if command == 3:
+                # A keepalive NOP, sent since v1.19.35.
+                continue
             assert version == 1 and stream_id == self.stream_id
             if command == 1:
                 return b""
@@ -75,9 +80,20 @@ class SmuxStream:
             self.sock.sendall(struct.pack("<BBHI", 1, 2, len(chunk), self.stream_id) + chunk)
 
 
+# WebSocket upgrade requests each relay server answered, by port.
+UPGRADES = {}
+
+
+def server_upgrades(port):
+    return UPGRADES.get(port, [])
+
+
 @contextmanager
-def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=None):
+def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=None, ws=False, delayed=False):
+    """`ws` answers a WebSocket upgrade first, as GOST's ws listeners; `delayed` holds the
+    CONNECT response until the client sends data, as GOST with `nodelay=false`."""
     requests = []
+    upgrades = []
     replies = iter(udp_errors)
 
     class Handler(socketserver.BaseRequestHandler):
@@ -88,11 +104,31 @@ def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=Non
                 if tls:
                     sock = tls.wrap_socket(sock, server_side=True)
                 try:
-                    self.exchange(SmuxStream(sock) if mux else sock)
+                    stream = sock
+                    if ws:
+                        # Imported here: that module imports this one.
+                        from shadowsocks_v2ray_plugin_cases import (
+                            WS_GUID, BufferedSocket, WebSocketStream, read_http_request,
+                        )
+                        method, path, headers, extra = read_http_request(sock)
+                        upgrades.append({
+                            "method": method, "path": path, "host": headers.get("host"),
+                            "x-relay": headers.get("x-relay"), "upgrade": headers.get("upgrade"),
+                            "alpn": sock.selected_alpn_protocol() if tls else None,
+                        })
+                        accept = base64.b64encode(
+                            hashlib.sha1(headers["sec-websocket-key"].encode() + WS_GUID).digest()
+                        ).decode()
+                        sock.sendall(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept.encode() + b"\r\n\r\n"
+                        )
+                        stream = WebSocketStream(BufferedSocket(sock, extra))
+                    self.exchange(SmuxStream(stream) if mux else stream)
                 finally:
                     if tls:
                         sock.close()
-            except (ConnectionError, EOFError, TimeoutError, ssl.SSLError):
+            except (ConnectionError, EOFError, TimeoutError, ssl.SSLError, OSError, KeyError):
                 pass
 
         def exchange(self, stream):
@@ -121,6 +157,9 @@ def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=Non
             if status:
                 stream.sendall(bytes((1, status, 0, 0)))
                 return
+            first = b""
+            if delayed and command == 1:
+                first = stream.recv(4096)
             # Successful responses can include features the client ignores.
             stream.sendall(b"\x01\x00\x00\x04\x99\x00\x01\xbb")
             if command == 0x81:
@@ -133,7 +172,10 @@ def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=Non
                     stream.sendall(struct.pack(">H", len(data)) + data)
             else:
                 assert command == 1
-                stream.sendall(GREETING)
+                if first:
+                    stream.sendall(first)
+                else:
+                    stream.sendall(GREETING)
                 while data := stream.recv(4096):
                     stream.sendall(data)
 
@@ -144,6 +186,7 @@ def relay_server(*, tls=None, mux=False, auth=None, udp_errors=(), datagrams=Non
         worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         try:
+            UPGRADES[server.server_address[1]] = upgrades
             yield server.server_address[1], requests
         finally:
             server.shutdown()
@@ -159,6 +202,9 @@ class Scenario:
     auth: tuple | None = None
     via: str | None = None
     udp_errors: tuple = ()
+    ws: bool = False
+    ws_opts: dict = field(default_factory=dict)
+    delayed: bool = False
 
 
 def exercise_gost_relay(binary, running_service, check_config, socks_address):
@@ -197,15 +243,25 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
             Scenario("via-socks5", tls=True, mux=True, auth=CREDS, via="socks5"),
             Scenario("retry-via-http", tls=True, mux=True, auth=CREDS, via="http", udp_errors=(2, 2)),
             Scenario("retry-via-socks5", forward=True, auth=CREDS, via="socks5", udp_errors=(2,)),
+            # Since v1.19.35: `ws`/`ws-opts`, and the response read on the first read.
+            Scenario("ws", ws=True),
+            Scenario("ws-options", ws=True, auth=CREDS,
+                     ws_opts={"path": "/relay?x=1", "headers": {"Host": "front.gost.invalid", "X-Relay": "1"}}),
+            Scenario("wss", ws=True, tls=True, auth=CREDS),
+            Scenario("ws-mux", ws=True, mux=True),
+            Scenario("wss-mux", ws=True, tls=True, mux=True, auth=CREDS),
+            Scenario("delayed", delayed=True),
         ):
             handler = ForwardHttpRelay if case.via == "http" else ForwardSocksRelay
             with (
-                relay_server(tls=tls if case.tls else None, mux=case.mux,
-                             auth=case.auth, udp_errors=case.udp_errors) as (port, requests),
+                relay_server(tls=tls if case.tls else None, mux=case.mux, auth=case.auth,
+                             udp_errors=case.udp_errors, ws=case.ws, delayed=case.delayed) as (port, requests),
                 forward_relay(handler) if case.via else nullcontext() as dialer,
             ):
                 proxy, controller = available_ports(2, udp=True)
                 options = {"tls": case.tls, "sni": TLS_NAME, "mux": case.mux, "forward": case.forward}
+                if case.ws:
+                    options |= {"ws": True} | ({"ws-opts": case.ws_opts} if case.ws_opts else {})
                 if case.auth:
                     username, password = case.auth
                     if case.label == "wrong-password":
@@ -229,18 +285,32 @@ def exercise_gost_relay(binary, running_service, check_config, socks_address):
                     if dialer:
                         results[key + "-view"]["dialer-proxy"] = view.get("dialer-proxy")
                     try:
-                        results[key + "-tcp"] = stream_probe(proxy, TARGET, 12345, b"payload" * 2000, greeting=GREETING)
+                        results[key + "-tcp"] = stream_probe(
+                            proxy, TARGET, 12345, b"payload" * 2000,
+                            greeting=b"" if case.delayed else GREETING,
+                        )
                     except (ConnectionError, TimeoutError):
                         results[key + "-tcp"] = False
-                    if case.label != "wrong-password":
+                    if case.ws:
+                        results[key + "-upgrade"] = server_upgrades(port)
+                    if case.label != "wrong-password" and not case.delayed:
+                        # Since v1.19.35 a refused association fails on its first read
+                        # instead of retrying the dial, so record each exchange.
+                        exchanges = []
                         with udp_socket(timeout=6 if case.udp_errors else 3) as sender:
                             address = socks_address("::1", 12346)
                             for payload in (b"abc", b"", bytes(1200)):
                                 sender.sendto(b"\0\0\0" + address + payload, (LOOPBACK, proxy))
-                                received, peer = sender.recvfrom(65535)
-                                assert peer == (LOOPBACK, proxy)
-                                assert received == b"\0\0\0" + address + b"echo" + payload
-                        results[key + "-udp"] = True
+                                try:
+                                    received, peer = sender.recvfrom(65535)
+                                except TimeoutError:
+                                    exchanges.append(False)
+                                    continue
+                                exchanges.append(
+                                    peer == (LOOPBACK, proxy)
+                                    and received == b"\0\0\0" + address + b"echo" + payload
+                                )
+                        results[key + "-udp"] = True if all(exchanges) else exchanges
                     if dialer:
                         hops = [dialer.requests.get_nowait() for _ in range(dialer.requests.qsize())]
                         results[key + "-hops"] = [
@@ -304,7 +374,10 @@ def exercise_gost_udp_targets(binary, running_service, socks_address):
 
                     def exchange(sender, header, data):
                         sender.sendto(header + data, dest)
-                        return sender.recvfrom(65535) == (header + b"echo" + data, dest)
+                        try:
+                            return sender.recvfrom(65535) == (header + b"echo" + data, dest)
+                        except TimeoutError:
+                            return False
 
                     results[key + "-initial"] = exchange(first, addr, b"first")
                     # 在同一来源端口切换目标后，按顺序发送发往原目标的标记包。

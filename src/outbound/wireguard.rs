@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use bind::{Binding, Transport};
 use boringtun::{
     noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
@@ -169,7 +168,7 @@ impl Peer {
         dialing.order_addresses(&mut addresses);
         addresses
             .into_iter()
-            .find(|address| !config.listens_on(*address, true))
+            .next()
             .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
     }
 }
@@ -652,8 +651,7 @@ async fn resolve(
 }
 
 fn decode_key(key: &str) -> io::Result<Vec<u8>> {
-    let key = key.replace(['\r', '\n'], "");
-    STANDARD.decode(key).map_err(invalid)
+    crate::go_base64::STD.decode(key).map_err(invalid)
 }
 
 fn fixed_key(key: &[u8]) -> io::Result<[u8; 32]> {

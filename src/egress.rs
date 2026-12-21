@@ -145,8 +145,10 @@ pub(crate) async fn lookup(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<
             .map(|address| SocketAddr::new(address, port))
             .collect()
     } else {
+        // mihomo reports a failed lookup as a missing address, which ends dial retries.
         tokio::net::lookup_host((host, port))
-            .await?
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?
             .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
             .filter(|address| ipv6 || address.is_ipv4())
             .collect()

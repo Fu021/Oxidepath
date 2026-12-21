@@ -309,11 +309,11 @@ impl DecryptedReader {
                     let identity_sub_key = blake3::derive_key(AEAD2022_EIH_SUBKEY_CONTEXT, &key_material);
                     let mut user_hash = Block::from([0u8; 16]);
                     match self.method {
-                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                             let cipher = Aes128::new_from_slice(&identity_sub_key[0..16]).expect("AES-128");
                             cipher.decrypt_block_b2b(Block::from_slice(eih), &mut user_hash);
                         }
-                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                             let cipher = Aes256::new_from_slice(&identity_sub_key[0..32]).expect("AES-256");
                             cipher.decrypt_block_b2b(Block::from_slice(eih), &mut user_hash);
                         }
@@ -552,7 +552,7 @@ impl EncryptedWriter {
             let ipsk_plain_text = &ipsk_hash.as_bytes()[0..16];
 
             match method {
-                CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_128_CCM => {
                     let enc_key = &sub_key[0..16];
                     let cipher = Aes128::new_from_slice(enc_key).expect("AES-128");
 
@@ -567,7 +567,7 @@ impl EncryptedWriter {
                     );
                     buffer.put(block.as_slice());
                 }
-                CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
+                CipherKind::AEAD2022_BLAKE3_AES_256_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_CCM => {
                     let enc_key = &sub_key[0..32];
                     let cipher = Aes256::new_from_slice(enc_key).expect("AES-256");
 

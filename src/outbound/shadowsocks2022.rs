@@ -7,16 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{
-    Engine, alphabet,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
-};
-use chacha20::{cipher::consts::U10, hchacha};
-use chacha20poly1305::{
-    ChaCha8Poly1305, Nonce,
-    aead::{AeadInPlace, KeyInit},
-};
-use hyper::body::Buf;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use shadowsocks::{
     ServerAddr, ServerConfig,
     config::ServerType,
@@ -37,22 +28,13 @@ use tokio_util::bytes::BytesMut;
 use crate::tunnel::Target;
 
 use super::{
-    datagram::DatagramTransport,
-    encode_socks_address,
-    group::invalid,
-    shadowsocks::{TransportStream, decode_datagram},
+    datagram::DatagramTransport, encode_socks_address, group::invalid, shadowsocks::TransportStream,
 };
 
-const KEY_ENCODING: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-);
 const SESSION_ROTATION_INTERVAL: Duration = Duration::from_secs(60);
 const WINDOW_BLOCKS: usize = 128;
 const BLOCK_BITS: u64 = u64::BITS as u64;
 const MAX_PACKET_DISTANCE: u64 = (WINDOW_BLOCKS as u64 - 1) * BLOCK_BITS;
-const CHACHA8_NONCE_SIZE: usize = 24;
-const CHACHA8_TAG_SIZE: usize = 16;
 const MAX_REQUEST_PADDING: u16 = 900;
 const RESPONSE_HEADER_OVERHEAD: usize = 1 + 8 + 2 + 16;
 const MAX_RESPONSE_HEADER: usize = 2 * 32 + RESPONSE_HEADER_OVERHEAD;
@@ -73,8 +55,8 @@ impl Credentials {
         let password = password
             .split(':')
             .map(|key| {
-                let key = KEY_ENCODING
-                    .decode(key.replace(['\r', '\n'], ""))
+                let key = crate::go_base64::STD
+                    .decode(key)
                     .map_err(|_| invalid("invalid Shadowsocks 2022 key"))?;
                 if key.len() != method.key_len() {
                     return Err(invalid("invalid Shadowsocks 2022 key length"));
@@ -128,22 +110,12 @@ impl Credentials {
     }
 
     pub fn associate(self: &Arc<Self>, socket: DatagramTransport) -> Association {
-        let codec = if self.config.method() == CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 {
-            DatagramCodec::ChaCha8 {
-                key: self.config.key().try_into().unwrap(),
-                outgoing: Vec::new(),
-            }
-        } else {
-            DatagramCodec::Standard {
-                credentials: Arc::clone(self),
-                outgoing: BytesMut::new(),
-            }
-        };
         let mut control = UdpSocketControlData::default();
         control.client_session_id = rand::random();
         Association {
             socket,
-            codec,
+            credentials: Arc::clone(self),
+            outgoing: BytesMut::new(),
             control,
             received: vec![0; usize::from(u16::MAX) + 1],
             sessions: ServerSessions::default(),
@@ -259,21 +231,11 @@ impl AsyncWrite for ResponseHeaderStream {
 
 pub(crate) struct Association {
     socket: DatagramTransport,
-    codec: DatagramCodec,
+    credentials: Arc<Credentials>,
+    outgoing: BytesMut,
     control: UdpSocketControlData,
     received: Vec<u8>,
     sessions: ServerSessions,
-}
-
-enum DatagramCodec {
-    Standard {
-        credentials: Arc<Credentials>,
-        outgoing: BytesMut,
-    },
-    ChaCha8 {
-        key: [u8; 32],
-        outgoing: Vec<u8>,
-    },
 }
 
 impl Association {
@@ -283,55 +245,35 @@ impl Association {
             .packet_id
             .checked_add(1)
             .ok_or_else(|| invalid("Shadowsocks 2022 packet counter exhausted"))?;
-        let packet: &[u8] = match &mut self.codec {
-            DatagramCodec::Standard {
-                credentials,
-                outgoing,
-            } => {
-                outgoing.clear();
-                encrypt_client_payload(
-                    &credentials.context,
-                    credentials.config.method(),
-                    credentials.config.key(),
-                    &Address::SocketAddress(address),
-                    &self.control,
-                    credentials.config.identity_keys(),
-                    payload,
-                    outgoing,
-                );
-                outgoing
-            }
-            DatagramCodec::ChaCha8 { key, outgoing } => {
-                encode_chacha8(key, outgoing, &self.control, address, payload)?;
-                outgoing
-            }
-        };
-        self.socket.send(packet).await
+        self.outgoing.clear();
+        let credentials = &self.credentials;
+        encrypt_client_payload(
+            &credentials.context,
+            credentials.config.method(),
+            credentials.config.key(),
+            &Address::SocketAddress(address),
+            &self.control,
+            credentials.config.identity_keys(),
+            payload,
+            &mut self.outgoing,
+        );
+        self.socket.send(&self.outgoing).await
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
             let count = self.socket.recv(&mut self.received).await?;
-            let (address, control, payload) = match &self.codec {
-                DatagramCodec::Standard { credentials, .. } => {
-                    match decrypt_server_payload(
-                        &credentials.context,
-                        credentials.config.method(),
-                        credentials.config.key(),
-                        &mut self.received[..count],
-                    ) {
-                        Ok((size, Address::SocketAddress(address), Some(control))) => {
-                            (address, control, &self.received[..size])
-                        }
-                        _ => continue,
-                    }
+            let credentials = &self.credentials;
+            let (address, control, payload) = match decrypt_server_payload(
+                &credentials.context,
+                credentials.config.method(),
+                credentials.config.key(),
+                &mut self.received[..count],
+            ) {
+                Ok((size, Address::SocketAddress(address), Some(control))) => {
+                    (address, control, &self.received[..size])
                 }
-                DatagramCodec::ChaCha8 { key, .. } => {
-                    let Some(packet) = decode_chacha8(key, &mut self.received[..count]) else {
-                        continue;
-                    };
-                    packet
-                }
+                _ => continue,
             };
             if control.client_session_id != self.control.client_session_id {
                 continue;
@@ -347,77 +289,6 @@ impl Association {
             }
         }
     }
-}
-
-fn chacha8_cipher(key: &[u8; 32], extended: &[u8]) -> (ChaCha8Poly1305, Nonce) {
-    let subkey = hchacha::<U10>(key.into(), extended[..16].into());
-    let mut nonce = Nonce::default();
-    nonce[4..].copy_from_slice(&extended[16..]);
-    (ChaCha8Poly1305::new(&subkey), nonce)
-}
-
-fn encode_chacha8(
-    key: &[u8; 32],
-    packet: &mut Vec<u8>,
-    control: &UdpSocketControlData,
-    address: SocketAddr,
-    payload: &[u8],
-) -> io::Result<()> {
-    let extended: [u8; CHACHA8_NONCE_SIZE] = rand::random();
-    let padding = if address.port() == 53 && payload.len() < 900 {
-        rand::random_range(1..=900 - payload.len())
-    } else {
-        0
-    };
-    packet.clear();
-    packet.extend_from_slice(&extended);
-    packet.extend_from_slice(&control.client_session_id.to_be_bytes());
-    packet.extend_from_slice(&control.packet_id.to_be_bytes());
-    packet.push(0);
-    packet.extend_from_slice(&unix_timestamp()?.to_be_bytes());
-    packet.extend_from_slice(&(padding as u16).to_be_bytes());
-    packet.resize(packet.len() + padding, 0);
-    Address::SocketAddress(address).write_to_buf(packet);
-    packet.extend_from_slice(payload);
-    let (cipher, nonce) = chacha8_cipher(key, &extended);
-    let tag = cipher
-        .encrypt_in_place_detached(&nonce, &[], &mut packet[CHACHA8_NONCE_SIZE..])
-        .map_err(|_| io::Error::other("failed to encrypt Shadowsocks 2022 datagram"))?;
-    packet.extend_from_slice(&tag);
-    Ok(())
-}
-
-fn decode_chacha8<'a>(
-    key: &[u8; 32],
-    packet: &'a mut [u8],
-) -> Option<(SocketAddr, UdpSocketControlData, &'a [u8])> {
-    let (extended, encrypted) = packet.split_at_mut_checked(CHACHA8_NONCE_SIZE)?;
-    let (body, tag) = encrypted.split_at_mut(encrypted.len().checked_sub(CHACHA8_TAG_SIZE)?);
-    let (cipher, nonce) = chacha8_cipher(key, extended);
-    cipher
-        .decrypt_in_place_detached(&nonce, &[], body, (&*tag).into())
-        .ok()?;
-    let mut data = &*body;
-    if data.len() < 8 + 8 + 1 + 8 + 8 + 2 {
-        return None;
-    }
-    let server_session_id = data.get_u64();
-    let packet_id = data.get_u64();
-    if data.get_u8() != 1 || unix_timestamp().ok()?.abs_diff(data.get_u64()) > 30 {
-        return None;
-    }
-    let client_session_id = data.get_u64();
-    let padding = usize::from(data.get_u16());
-    let (address, payload) = decode_datagram(data.get(padding..)?)?;
-    let mut control = UdpSocketControlData::default();
-    control.server_session_id = server_session_id;
-    control.client_session_id = client_session_id;
-    control.packet_id = packet_id;
-    Some((address, control, payload))
-}
-
-fn unix_timestamp() -> io::Result<u64> {
-    Ok(crate::ntp::unix_seconds())
 }
 
 #[derive(Default)]

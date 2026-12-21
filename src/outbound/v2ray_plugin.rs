@@ -105,7 +105,7 @@ impl GostPlugin {
                 let mut stream = stream;
                 let _ = tokio::io::copy_bidirectional(&mut remote, &mut stream).await;
             });
-            super::mux::smux::single(Box::new(local)).await
+            super::mux::smux::single(Box::new(local), false).await
         } else {
             Ok(stream)
         }

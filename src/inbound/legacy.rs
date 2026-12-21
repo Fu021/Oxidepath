@@ -4,7 +4,12 @@
 //! lifecycle: a plain reload keeps them, while a forced reload or
 //! `PATCH /configs` rebuilds the ones whose settings changed.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -117,13 +122,13 @@ impl TuicServer {
         Value::Object(fields)
     }
 
-    fn listener(&self) -> Result<Value, String> {
-        let (listen, port) = split_hosts(&self.listen)?;
+    fn listener(&self) -> Spec {
+        let addresses = split_hosts(&self.listen)?;
         let mut listener = json!({
             "name": TUIC,
             "type": "tuic",
-            "listen": listen,
-            "port": port,
+            "listen": addresses[0].ip().to_string(),
+            "port": addresses[0].port(),
             "certificate": self.certificate,
             "private-key": self.private_key,
             "max-idle-time": self.max_idle_time,
@@ -157,7 +162,7 @@ impl TuicServer {
         if !self.bbr_profile.is_empty() {
             fields.insert("bbr-profile".into(), json!(self.bbr_profile));
         }
-        Ok(listener)
+        Ok((listener, addresses))
     }
 }
 
@@ -255,25 +260,22 @@ impl Settings {
             self.shadowsocks().map(|(identity, listener)| Requested {
                 identity: identity.clone(),
                 view: Value::String(identity),
-                listener: listener.and_then(|value| NamedListener::from_value(value, directory)),
+                listener: build(listener, directory),
             }),
             self.vmess().map(|(identity, listener)| Requested {
                 identity: identity.clone(),
                 view: Value::String(identity),
-                listener: listener.and_then(|value| NamedListener::from_value(value, directory)),
+                listener: build(listener, directory),
             }),
             self.tuic_server.enable.then(|| Requested {
                 identity: serde_json::to_string(&self.tuic_server).unwrap(),
                 view: self.tuic_server.running(),
-                listener: self
-                    .tuic_server
-                    .listener()
-                    .and_then(|value| NamedListener::from_value(value, directory)),
+                listener: build(self.tuic_server.listener(), directory),
             }),
         ]
     }
 
-    fn shadowsocks(&self) -> Option<(String, Result<Value, String>)> {
+    fn shadowsocks(&self) -> Option<(String, Spec)> {
         if self.ss_config.is_empty() {
             return None;
         }
@@ -294,21 +296,22 @@ impl Settings {
             go_string(&cipher),
             TLS_WRAPPERS,
         );
-        let listener = split_hosts(&host).map(|(listen, port)| {
-            json!({
+        let listener = split_hosts(&host).map(|addresses| {
+            let listener = json!({
                 "name": SHADOWSOCKS,
                 "type": "shadowsocks",
-                "listen": listen,
-                "port": port,
+                "listen": addresses[0].ip().to_string(),
+                "port": addresses[0].port(),
                 "cipher": cipher,
                 "password": password,
                 "udp": true,
-            })
+            });
+            (listener, addresses)
         });
         Some((identity, listener))
     }
 
-    fn vmess(&self) -> Option<(String, Result<Value, String>)> {
+    fn vmess(&self) -> Option<(String, Spec)> {
         if self.vmess_config.is_empty() {
             return None;
         }
@@ -331,14 +334,15 @@ impl Settings {
             go_string(&uuid),
             TLS_WRAPPERS,
         );
-        let listener = split_hosts(&host).map(|(listen, port)| {
-            json!({
+        let listener = split_hosts(&host).map(|addresses| {
+            let listener = json!({
                 "name": VMESS,
                 "type": "vmess",
-                "listen": listen,
-                "port": port,
+                "listen": addresses[0].ip().to_string(),
+                "port": addresses[0].port(),
                 "users": [{"username": username, "uuid": uuid, "alterId": 1}],
-            })
+            });
+            (listener, addresses)
         });
         Some((identity, listener))
     }
@@ -372,6 +376,8 @@ pub(crate) struct Active {
 pub(crate) struct State {
     pub(crate) settings: Settings,
     pub(crate) active: [Option<Active>; 3],
+    /// 多地址部分启动失败后仍在监听的前序地址，按别名查找各自原来的设置。
+    pub(crate) orphans: Vec<(Arc<str>, Arc<NamedListener>)>,
 }
 
 impl State {
@@ -381,6 +387,12 @@ impl State {
             .flatten()
             .find(|active| &*active.listener.name == name)
             .map(|active| Arc::clone(&active.listener))
+            .or_else(|| {
+                self.orphans
+                    .iter()
+                    .find(|(alias, _)| &**alias == name)
+                    .map(|(_, listener)| Arc::clone(listener))
+            })
     }
 
     pub(crate) fn controller_fields(&self) -> [(&'static str, Value); 3] {
@@ -427,26 +439,42 @@ fn parse_url(url: &str) -> Option<(String, String, String)> {
     Some((host.to_owned(), user, password))
 }
 
-/// Maps a comma separated `host:port` list to one listen address and its
-/// ports. An empty host listens on every address.
-fn split_hosts(hosts: &str) -> Result<(String, String), String> {
-    let mut listen = None;
-    let mut ports = Vec::new();
-    for entry in hosts.split(',') {
-        let (host, port) = entry
-            .rsplit_once(':')
-            .ok_or_else(|| format!("missing port in address {entry:?}"))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let host = if host.is_empty() { "::" } else { host };
-        if listen.is_some_and(|listen| listen != host) {
-            return Err(format!("listen addresses differ in {hosts:?}"));
-        }
-        listen = Some(host);
-        port.parse::<u16>()
-            .map_err(|_| format!("invalid port in address {entry:?}"))?;
-        ports.push(port);
-    }
-    Ok((listen.unwrap_or("::").to_owned(), ports.join(",")))
+/// A named listener definition and the addresses it listens on.
+type Spec = Result<(Value, Vec<SocketAddr>), String>;
+
+/// Builds the named listener, then listens on every address of the list like
+/// mihomo, which binds each comma separated `host:port` separately.
+fn build(listener: Spec, directory: &Path) -> Result<NamedListener, String> {
+    let (value, addresses) = listener?;
+    let mut listener = NamedListener::from_value(value, directory)?;
+    listener.set_addresses(addresses);
+    Ok(listener)
+}
+
+/// Parses a comma separated `host:port` list. An empty host listens on every
+/// address.
+fn split_hosts(hosts: &str) -> Result<Vec<SocketAddr>, String> {
+    hosts
+        .split(',')
+        .map(|entry| {
+            let (host, port) = entry
+                .rsplit_once(':')
+                .ok_or_else(|| format!("missing port in address {entry:?}"))?;
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let ip = match host {
+                "" => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                // mihomo resolves only `localhost` before listening.
+                "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host => host
+                    .parse()
+                    .map_err(|_| format!("invalid listen address in {entry:?}"))?,
+            };
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in address {entry:?}"))?;
+            Ok(SocketAddr::new(ip, port))
+        })
+        .collect()
 }
 
 /// Quotes a string the way Go's `encoding/json` does.
@@ -476,12 +504,19 @@ mod tests {
         );
         assert_eq!(parse_url("::"), None);
         assert_eq!(parse_url("not a url"), None);
+        let address = |text: &str| text.parse::<SocketAddr>().unwrap();
         assert_eq!(
-            split_hosts("127.0.0.1:1,127.0.0.1:2"),
-            Ok(("127.0.0.1".into(), "1,2".into()))
+            split_hosts("127.0.0.1:1,127.0.0.2:2,[::1]:3"),
+            Ok(vec![
+                address("127.0.0.1:1"),
+                address("127.0.0.2:2"),
+                address("[::1]:3")
+            ])
         );
-        assert_eq!(split_hosts(":9"), Ok(("::".into(), "9".into())));
-        assert!(split_hosts("127.0.0.1:1,[::1]:2").is_err());
+        assert_eq!(split_hosts(":9"), Ok(vec![address("[::]:9")]));
+        assert_eq!(split_hosts("localhost:1"), Ok(vec![address("127.0.0.1:1")]));
+        assert!(split_hosts("ip6-localhost:1").is_err());
+        assert!(split_hosts("127.0.0.1").is_err());
         assert_eq!(go_string("a<&>"), r#""a\u003c\u0026\u003e""#);
     }
 

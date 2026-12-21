@@ -38,9 +38,10 @@ use super::http3_connect as h3;
 
 use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, tls, v2ray_h2};
 
-/// mihomo identifies itself as `<GOOS> <app>/<version>` and tags UDP frames with the app name.
-const APP_NAME: &str = "mihomo";
-const APP_VERSION: &str = "v1.19.34";
+/// The client identifies itself as `<GOOS> <app>/<version>`, as mihomo does, and tags UDP
+/// frames with the app name.
+const APP_NAME: &str = "oxidepath";
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
 /// mihomo's `DefaultHealthCheckTimeout`: both the idle interval and the probe deadline.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(7);
@@ -406,10 +407,7 @@ impl TrustTunnel {
             self.dialing.order_addresses(&mut addresses);
         }
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in addresses
-            .into_iter()
-            .filter(|address| !config.listens_on(*address, true))
-        {
+        for address in addresses {
             let attempt = async {
                 let endpoint =
                     match quic_socket(address, &self.dialer_proxy, config, resolver).await? {

@@ -226,10 +226,7 @@ impl ShadowQuic {
             .await?;
         self.dialing.order_addresses(&mut addresses);
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for address in addresses
-            .into_iter()
-            .filter(|address| !config.listens_on(*address, true))
-        {
+        for address in addresses {
             let attempt = async {
                 let endpoint = endpoint(
                     address,
