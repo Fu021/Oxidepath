@@ -62,6 +62,12 @@ impl Encoding {
     /// `DecodeString` with its error ignored: the bytes of the whole groups decoded before the
     /// first error, as Go returns them alongside it.
     pub(crate) fn decode_prefix(&self, input: impl AsRef<[u8]>) -> Vec<u8> {
+        self.decode_go(input).unwrap_or_else(|(prefix, _)| prefix)
+    }
+
+    /// `DecodeString`. On error, returns the bytes Go decodes before it and the offset of
+    /// its `CorruptInputError`.
+    pub(crate) fn decode_go(&self, input: impl AsRef<[u8]>) -> Result<Vec<u8>, (Vec<u8>, usize)> {
         let input = input.as_ref();
         let skip_newlines = |mut index: usize| {
             while input
@@ -79,11 +85,14 @@ impl Encoding {
             let mut group = [0u32; 4];
             let mut length = 4;
             let mut slot = 0;
-            let mut trailing = false;
+            let mut trailing = None;
             while slot < 4 {
                 let Some(&byte) = input.get(index) else {
-                    if slot == 0 || slot == 1 || self.padded {
-                        return out;
+                    if slot == 0 {
+                        return Ok(out);
+                    }
+                    if slot == 1 || self.padded {
+                        return Err((out, index - slot));
                     }
                     length = slot;
                     break;
@@ -98,25 +107,29 @@ impl Encoding {
                     continue;
                 }
                 if !self.padded || byte != b'=' || slot < 2 {
-                    return out;
+                    return Err((out, index - 1));
                 }
                 if slot == 2 {
                     index = skip_newlines(index);
-                    if input.get(index) != Some(&b'=') {
-                        return out;
+                    match input.get(index) {
+                        None => return Err((out, input.len())),
+                        Some(b'=') => index += 1,
+                        Some(_) => return Err((out, index - 1)),
                     }
-                    index += 1;
                 }
                 index = skip_newlines(index);
-                trailing = index < input.len();
+                trailing = (index < input.len()).then_some(index);
                 length = slot;
                 break;
             }
             let value = group[0] << 18 | group[1] << 12 | group[2] << 6 | group[3];
             let bytes = [(value >> 16) as u8, (value >> 8) as u8, value as u8];
             out.extend_from_slice(&bytes[..length - 1]);
-            if trailing || length < 4 {
-                return out;
+            if let Some(offset) = trailing {
+                return Err((out, offset));
+            }
+            if length < 4 {
+                return Ok(out);
             }
         }
     }
@@ -165,5 +178,27 @@ mod tests {
         ] {
             assert_eq!(encoding.decode_prefix(input), prefix, "{input}");
         }
+        // Offsets observed from Go's `base64.StdEncoding.DecodeString` (go1.26).
+        for (input, offset) in [
+            ("!!!!", 0),
+            ("zz", 0),
+            ("abc", 0),
+            ("abcd!", 4),
+            ("ab=", 3),
+            ("ab=x", 2),
+            ("a===", 1),
+            ("abc=x", 4),
+            ("ab\n=", 4),
+        ] {
+            assert_eq!(
+                STD.decode_go(input).map_err(|(_, at)| at),
+                Err(offset),
+                "{input}"
+            );
+        }
+        assert_eq!(STD.decode_go("ZHVw").unwrap(), b"dup");
+        assert_eq!(STD.decode_go("ab==\n").unwrap(), b"i");
+        assert_eq!(STD.decode_go("abcd!"), Err((b"i\xb7\x1d".to_vec(), 4)));
+        assert_eq!(STD.decode_go("abc=\nx"), Err((b"i\xb7".to_vec(), 5)));
     }
 }

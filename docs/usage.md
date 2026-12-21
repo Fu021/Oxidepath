@@ -534,7 +534,7 @@ rules:
   - MATCH,REJECT
 ```
 
-Shadowsocks 命名监听器的 `cipher` 与出站相同，包括下文的 AEAD、流加密、`none` 和全部 AEAD-2022 方法。与 mihomo 相同，AEAD 和 `none` 需写准确的小写名称；流加密方法、`dummy`、`AEAD_AES_128_GCM` 之类的别名，以及 AES-GCM、AES-CCM 和 ChaCha 系列 AEAD 的大小写变体也可使用。无法识别的方法、过短的 AEAD-2022 密钥和不支持的多用户组合能通过 `-t`，但监听器不会启动。超长的 AEAD-2022 密钥会改用其 SHA-256 的前缀。`udp` 与 mihomo 一样缺省为 `true`，在同端口启用原生 Shadowsocks UDP，设为 `false` 时只监听 TCP；TCP 连接始终支持 UDP over TCP v1 和 v2。上述 AEAD 方法和 AEAD-2022 的 AES-GCM、AES-CCM 均可配置 `users` 映射识别用户（传统 AEAD 启用 `users` 时需省略或置空顶层 `password`，且须写准确的方法名；AEAD-2022 客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
+Shadowsocks 命名监听器的 `cipher` 与出站相同，包括下文的 AEAD、流加密、`none` 和全部 AEAD-2022 方法。与 mihomo 相同，AEAD 和 `none` 需写准确的小写名称；流加密方法、`dummy`、`AEAD_AES_128_GCM` 之类的别名，以及 AES-GCM、AES-CCM 和 ChaCha 系列 AEAD 的大小写变体也可使用。无法识别的方法、无效或过短的 AEAD-2022 密钥和不支持的多用户组合能通过 `-t`，但监听器不会启动，并记录与 mihomo 相同的错误，例如 `Listener <名称> listen err: bad key`。超长的 AEAD-2022 密钥会改用其 SHA-256 的前缀。`udp` 与 mihomo 一样缺省为 `true`，在同端口启用原生 Shadowsocks UDP，设为 `false` 时只监听 TCP；TCP 连接始终支持 UDP over TCP v1 和 v2。上述 AEAD 方法和 AEAD-2022 的 AES-GCM、AES-CCM 均可配置 `users` 映射识别用户（传统 AEAD 启用 `users` 时需省略或置空顶层 `password`，且须写准确的方法名；AEAD-2022 客户端密码填 `主密钥:用户密钥`），命中后供 `IN-USER` 规则与控制器连接元数据使用。可配置 `simple-obfs: { enable: true, mode: http | tls }` 接收简单混淆连接。
 
 ## 使用 Shadowsocks 的 gost-plugin
 

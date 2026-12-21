@@ -84,7 +84,7 @@ pub(super) struct Server {
     mode: CipherMode,
     simple_obfs: Option<obfs::ServerMode>,
     started: bool,
-    start_error: Option<&'static str>,
+    start_error: Option<String>,
 }
 
 impl Server {
@@ -111,19 +111,31 @@ impl Server {
             },
             _ => None,
         };
-        let mut started = true;
+        let kcptun = kcptun.map(kcptun::Config::new).transpose()?;
+        // mihomo accepts these configurations in -t; the listener then fails to start with this
+        // error.
+        let failed = |error: String| Self {
+            start_error: Some(error),
+            mode: CipherMode::Legacy(
+                LegacyCipher::parse_exact("none", "").expect("none is a method"),
+            ),
+            simple_obfs: obfs_mode,
+            kcptun: kcptun.clone(),
+            started: false,
+        };
+        let unsupported_users =
+            || format!("shadowsocks: users is not supported for method: {cipher}");
         let mode = if let Some(legacy) = LegacyCipher::parse_inbound(cipher, password) {
-            // mihomo only builds multi-user services for the exactly named AEAD
-            // methods; other methods fail when the listener starts.
+            // mihomo only builds multi-user services for the exactly named AEAD methods.
             let multi_user =
                 LegacyCipher::parse_exact(cipher, password).is_some_and(|exact| exact.is_aead());
             if !users.is_empty() && !multi_user {
-                started = false;
-                CipherMode::Legacy(legacy)
+                return Ok(failed(unsupported_users()));
             } else if !users.is_empty() {
                 if !password.is_empty() {
-                    // mihomo accepts this configuration in -t and reports a listen error at startup.
-                    started = false;
+                    return Ok(failed(format!(
+                        "shadowsocks: password must be empty when users is set for method: {cipher}"
+                    )));
                 }
                 let salt_len = legacy.salt_len();
                 let multi = users
@@ -144,34 +156,49 @@ impl Server {
                 CipherMode::Legacy(legacy)
             }
         } else {
-            // mihomo accepts unknown methods and malformed AEAD-2022 keys in -t;
-            // the listener then fails to start.
-            // Multiple users need identity headers, which only the AES methods
-            // have.
-            let known = parse_2022_method(cipher).is_ok();
-            let Some((method, normalized)) = parse_2022_method(cipher)
-                .and_then(|method| Ok((method, normalize_2022_key(password, method)?)))
-                .ok()
-                .filter(|(method, _)| users.is_empty() || method_support_eih(*method))
-            else {
-                return Ok(Self {
-                    start_error: (!known).then_some("cipher not supported"),
-                    mode: CipherMode::Legacy(
-                        LegacyCipher::parse_exact("none", "").expect("none is a method"),
-                    ),
-                    simple_obfs: obfs_mode,
-                    kcptun: kcptun.map(kcptun::Config::new).transpose()?,
-                    started: false,
-                });
+            let Ok(method) = parse_2022_method(cipher) else {
+                // mihomo falls back to its older listener, which rejects the method.
+                return Ok(failed(if users.is_empty() {
+                    "cipher not supported".into()
+                } else {
+                    unsupported_users()
+                }));
             };
+            // sing-shadowsocks checks the server key, then whether the method identifies users
+            // (only the AES methods have identity headers), then each user key.
+            if !users.is_empty() && password.is_empty() {
+                return Ok(failed("missing psk".into()));
+            }
+            let decoded = match decode_2022_psk(password) {
+                Ok(decoded) => decoded,
+                Err(error) => return Ok(failed(error)),
+            };
+            if !users.is_empty() && !method_support_eih(method) {
+                return Ok(failed(unsupported_users()));
+            }
+            let normalized = match normalize_2022_key(decoded, method) {
+                Ok(normalized) => normalized,
+                Err(error) => return Ok(failed(error)),
+            };
+            let mut user_keys = Vec::with_capacity(users.len());
+            for (name, user_password) in users {
+                if user_password.is_empty() {
+                    return Ok(failed("missing password".into()));
+                }
+                match decode_2022_psk(&user_password)
+                    .and_then(|decoded| normalize_2022_key(decoded, method))
+                {
+                    Ok(encoded) => user_keys.push((name, encoded)),
+                    Err(error) => return Ok(failed(error)),
+                }
+            }
             let dummy_addr = ServerAddr::SocketAddr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0));
             let mut config = ServerConfig::new(dummy_addr, normalized, method)
                 .map_err(|_| invalid("invalid Shadowsocks inbound key"))?;
             let mut user_names = HashMap::new();
-            let user_manager = if !users.is_empty() {
+            let user_manager = if !user_keys.is_empty() {
                 let mut manager = ServerUserManager::new();
-                for (name, user_password) in users {
-                    let encoded = normalize_2022_key(&user_password, method)?;
+                for (name, encoded) in user_keys {
                     let user = ServerUser::with_encoded_key(name.clone(), &encoded)
                         .map_err(|_| invalid("invalid Shadowsocks user key"))?;
                     user_names.insert(user.key().to_vec(), name);
@@ -196,8 +223,8 @@ impl Server {
         Ok(Self {
             mode,
             simple_obfs: obfs_mode,
-            kcptun: kcptun.map(kcptun::Config::new).transpose()?,
-            started,
+            kcptun,
+            started: true,
             start_error: None,
         })
     }
@@ -207,8 +234,8 @@ impl Server {
     }
 
     /// mihomo's error when this listener fails to start, if Oxidepath reproduces it.
-    pub fn start_error(&self) -> Option<&'static str> {
-        self.start_error
+    pub fn start_error(&self) -> Option<&str> {
+        self.start_error.as_deref()
     }
 
     pub async fn serve(
@@ -834,13 +861,18 @@ fn parse_2022_method(cipher: &str) -> io::Result<CipherKind> {
         .ok_or_else(|| invalid(format!("unsupported Shadowsocks inbound cipher {cipher:?}")))
 }
 
-/// Like `sing-shadowsocks`, a longer key is replaced by a prefix of its SHA-256.
-fn normalize_2022_key(key: &str, method: CipherKind) -> io::Result<String> {
-    let mut decoded = crate::go_base64::STD
-        .decode(key)
-        .map_err(|_| invalid("invalid Shadowsocks 2022 key"))?;
+/// `base64.StdEncoding.DecodeString` with sing-shadowsocks' error text.
+fn decode_2022_psk(key: &str) -> Result<Vec<u8>, String> {
+    crate::go_base64::STD
+        .decode_go(key)
+        .map_err(|(_, offset)| format!("decode psk: illegal base64 data at input byte {offset}"))
+}
+
+/// Like `sing-shadowsocks`, a shorter key is rejected and a longer key is replaced by a prefix
+/// of its SHA-256.
+fn normalize_2022_key(mut decoded: Vec<u8>, method: CipherKind) -> Result<String, String> {
     if decoded.len() < method.key_len() {
-        return Err(invalid("invalid Shadowsocks 2022 key length"));
+        return Err("bad key".into());
     }
     if decoded.len() > method.key_len() {
         decoded = sha2::Sha256::digest(&decoded)[..method.key_len()].to_vec();

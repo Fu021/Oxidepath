@@ -10,6 +10,7 @@
 """
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -172,6 +173,33 @@ def start_error_case():
     for label, (key, short_ids) in reality.items():
         cases[f"vless-{label}"] = ("vless", {"users": [{"username": "u", "uuid": UUID}], "reality-config": {
             "dest": f"{LOOPBACK}:1", "private-key": key, "short-id": short_ids, "server-names": ["a"]}})
+    # Shadowsocks: AEAD-2022 keys and multi-user settings that pass -t but fail at startup, in
+    # sing-shadowsocks' checking order. One user each, because Go iterates the user map randomly.
+    k16 = base64.b64encode(bytes(range(16))).decode()
+    k32 = base64.b64encode(bytes(range(32))).decode()
+    shadowsocks = {
+        "2022-short": ("2022-blake3-aes-128-gcm", "abcd", None),
+        "2022-base64": ("2022-blake3-aes-128-gcm", "ab=x", None),
+        "2022-long": ("2022-blake3-aes-128-gcm", k32, None),
+        "2022-chacha-short": ("2022-blake3-chacha20-poly1305", k16, None),
+        "users-aead-password": ("aes-128-gcm", "x", {"a": "p"}),
+        "users-stream": ("aes-128-cfb", "", {"a": "p"}),
+        "users-none": ("none", "", {"a": "p"}),
+        "users-bogus": ("bogus", "", {"a": "p"}),
+        "users-2022-no-server": ("2022-blake3-aes-128-gcm", "", {"a": k16}),
+        "users-2022-server-base64": ("2022-blake3-chacha20-poly1305", "abcd!", {"a": k32}),
+        "users-chacha2022": ("2022-blake3-chacha20-poly1305", k32, {"a": k32}),
+        "users-2022-short-server": ("2022-blake3-aes-128-gcm", "abcd", {"a": k16}),
+        "users-2022-user-base64": ("2022-blake3-aes-128-gcm", k16, {"a": "zz"}),
+        "users-2022-short-user": ("2022-blake3-aes-128-gcm", k16, {"a": "abcd"}),
+        "users-2022-empty-user": ("2022-blake3-aes-128-gcm", k16, {"a": ""}),
+        "users-2022-long-user": ("2022-blake3-aes-128-gcm", k16, {"a": k32}),
+    }
+    for label, (cipher, password, users) in shadowsocks.items():
+        options = {"cipher": cipher, "password": password}
+        if users is not None:
+            options["users"] = users
+        cases[f"ss-{label}"] = ("shadowsocks", options)
     cases["trojan-reality-short"] = ("trojan", {"users": [{"username": "u", "password": "p"}], "reality-config": {
         "dest": f"{LOOPBACK}:1", "private-key": "bad", "short-id": [""], "server-names": ["a"]}})
     ports = Ports("mixed", *cases)
