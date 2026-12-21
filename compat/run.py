@@ -90,7 +90,7 @@ from doq_cases import exercise_doq
 from dot_cases import exercise_dot, exercise_dot_sessions
 from fakeip_cache_cases import exercise_fakeip_and_cache
 from general_options_cases import exercise_general_options
-from geodata_update_cases import exercise_geodata_updates
+from geodata_update_cases import exercise_geodata_load_log, exercise_geodata_updates
 from geoip_cases import exercise_geodata_reload, exercise_geoip
 from geosite_cases import exercise_geosite
 from grpc_pool_cases import exercise_grpc_config, exercise_grpc_pool
@@ -1111,6 +1111,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_geodata_updates(
         binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
     ))
+    results.update(exercise_geodata_load_log(binary, running_service))
     results.update(exercise_fake_ip_routing(binary))
     results.update(exercise_fakeip_and_cache(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config

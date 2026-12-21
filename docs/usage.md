@@ -1970,9 +1970,9 @@ geo-auto-update: true
 geo-update-interval: 24
 ```
 
-控制器的 `POST /configs/geo` 只更新已被规则引用的数据库；GeoIP 按 `geodata-mode` 选择 `.dat` 或 MMDB。下载按当前模式和规则选路，内容与本地文件相同时不改写。新文件校验通过后替换，新连接立即使用新数据。下载失败、校验失败或已有更新进行时返回 500，并保留原文件。
+控制器的 `POST /configs/geo` 只更新已被规则引用的数据库；GeoIP 按 `geodata-mode` 选择 `.dat` 或 MMDB。下载按当前模式和规则选路，内容与本地文件相同时不改写。新文件校验通过后替换，新连接立即使用新数据。下载失败、校验失败或已有更新进行时返回 500，并保留原文件。每次更新记录 `[GEO] Start updating GEO database`，失败时记录 `[GEO] update GEO database error: …`。
 
-`geo-auto-update: true` 在进程启动时开始定时更新，间隔为 `geo-update-interval` 小时，默认 24。数据库修改时间早于一个间隔时会立即更新一次。间隔不大于 0 时不启用定时更新。配置重载会更新下载地址，但不重新开启或关闭定时任务。直接替换磁盘上的文件仍需重启进程。
+`geo-auto-update: true` 在进程启动时开始定时更新，间隔为 `geo-update-interval` 小时，默认 24。数据库修改时间早于一个间隔时会立即更新一次。间隔不大于 0 时不启用定时更新。配置重载会更新下载地址，但不重新开启或关闭定时任务。直接替换磁盘上的文件仍需重启进程。定时任务启动时记录 `[GEO] last update time …`；间隔无效时只记录 `[GEO] Invalid update interval: 0`。
 
 ## 组合路由条件
 

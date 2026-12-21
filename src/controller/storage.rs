@@ -66,7 +66,17 @@ impl Store {
     }
 
     async fn update(self: &Arc<Self>, key: Vec<u8>, value: Option<String>) {
-        if key.is_empty() || key.len() > KEY_LIMIT {
+        if key.is_empty() {
+            return;
+        }
+        if key.len() > KEY_LIMIT {
+            let message = [
+                b"[CacheFile] skip storage for key ".as_slice(),
+                &key,
+                format!(": key exceeds {KEY_LIMIT} bytes").as_bytes(),
+            ]
+            .concat();
+            crate::logging::print_bytes(crate::config::LogLevel::Warning, &message);
             return;
         }
         let store = Arc::clone(self);
@@ -94,6 +104,14 @@ impl Store {
                 let Some(oldest) = updated.pop_front() else {
                     break;
                 };
+                let message = [
+                    b"[CacheFile] evict storage entry ".as_slice(),
+                    &oldest.key,
+                    b" to make room for ",
+                    &key,
+                ]
+                .concat();
+                crate::logging::print_bytes(crate::config::LogLevel::Info, &message);
                 used -= oldest.value.len();
             }
             updated.push_back(Entry { key, value });

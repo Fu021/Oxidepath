@@ -112,17 +112,16 @@ pub async fn run(
     if snapshot.config.geo_auto_update {
         let hours = u64::try_from(snapshot.config.geo_update_interval).unwrap_or_default();
         if hours == 0 {
-            eprintln!(
-                "oxidepath: invalid GEO update interval: {}",
-                snapshot.config.geo_update_interval
+            logging::print(
+                LogLevel::Error,
+                &format!(
+                    "[GEO] Invalid update interval: {}",
+                    snapshot.config.geo_update_interval
+                ),
             );
         } else {
             let runtime = Arc::clone(&runtime);
-            tokio::spawn(async move {
-                if let Err(error) = Geodata::watch(&runtime, hours).await {
-                    eprintln!("oxidepath: GEO database update: {error}");
-                }
-            });
+            tokio::spawn(async move { Geodata::watch(&runtime, hours).await });
         }
     }
     drop(snapshot);
@@ -242,6 +241,16 @@ impl Snapshot {
     async fn initialize_providers(&self) {
         // mihomo 的 `default` 是装载全部节点的兼容订阅，先于各订阅初始化。
         logging::print(LogLevel::Info, "Start initial compatible provider default");
+        // Each group with its own members also owns a compatible provider,
+        // the ones `/providers/proxies` lists. mihomo walks them in map order.
+        for group in self.config.outbounds.groups() {
+            if !group.implicit && !group.options.proxies.is_empty() {
+                logging::print(
+                    LogLevel::Info,
+                    &format!("Start initial compatible provider {}", group.options.name),
+                );
+            }
+        }
         join_all(
             self.config
                 .outbounds
@@ -1178,6 +1187,9 @@ async fn bind_listeners(
             stop_named(services, name).await;
         }
         let before = pending.len();
+        for warning in &listener.start_warnings {
+            logging::print(LogLevel::Warning, warning);
+        }
         let mut failed = listener.start_error.is_some();
         if let Some(error) = &listener.start_error {
             logging::print(

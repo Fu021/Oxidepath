@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -10,6 +11,53 @@ from geoip_cases import geoip_data, mmdb_data
 from geosite_cases import field, geosite_data
 from reload_cases import available_ports, update, wait_for_controller
 from remote_provider_cases import requests_for, rule_origin, set_response
+
+
+LOG_LINE = re.compile(r'level=(\w+) msg=(".*"|\S+)$')
+GO_TIME = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? [+-]\d{4} [A-Za-z0-9+-]+$")
+
+
+GEO_MESSAGES = (
+    "[GEO]", "Can't find ", "Download Geo", "Download ASN", "Load GeoSite rule", "Load GeoIP rule",
+    "Finished initial Geo", "Load MMDB file", "Load ASN file", "can't initial ",
+)
+
+
+def geo_log(directory):
+    """GEO database update and load log lines. A well-formed Go time becomes
+    `<time>` and the service directory `<dir>`."""
+    lines = []
+    for raw in (Path(directory) / "proxy.log").read_text(encoding="utf-8", errors="replace").splitlines():
+        match = LOG_LINE.search(raw)
+        if not match:
+            continue
+        message = json.loads(match[2]) if match[2].startswith('"') else match[2]
+        if message.startswith(GEO_MESSAGES) or " invalid, remove and download" in message:
+            message = GO_TIME.sub("<time>", message).replace(str(Path(directory).resolve()), "<dir>")
+            lines.append(f"{match[1]} {message.replace(str(directory), '<dir>')}")
+    return lines
+
+
+def exercise_geodata_load_log(binary, running_service):
+    """Load logs for attribute lists, the verified CN list, logical sub-rules,
+    negated and source GEOIP rules, and a reload that reuses loaded lists."""
+    mixed, controller = available_ports(2)
+    config = {
+        "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+        "geodata-mode": True,
+        "rules": [
+            "GEOSITE,FIXTURE@local,REJECT", "GEOSITE,fixture@extra@local,REJECT",
+            "GEOSITE,fixture@local@extra,REJECT", "GEOSITE,CN,REJECT",
+            "AND,((GEOSITE,OTHER),(NETWORK,TCP)),REJECT", "GEOIP,!CN,DIRECT", "SRC-GEOIP,test,DIRECT",
+            "GEOIP,lan,DIRECT", "MATCH,DIRECT",
+        ],
+    }
+    files = {"GeoSite.dat": geosite_data(), "GeoIP.dat": geoip_data()}
+    with running_service(binary, json.dumps(config), mixed, files) as directory:
+        wait_for_controller(controller)
+        start = geo_log(directory)
+        status = update(controller, payload=json.dumps(config))["status"]
+        return {"geodata-load-log": {"start": start, "reload": geo_log(directory)[len(start):], "status": status}}
 
 
 def exercise_geodata_updates(binary, running_service, check_config, echo_origin, probe, wait_for_forwarding):
@@ -49,9 +97,10 @@ def exercise_geodata_updates(binary, running_service, check_config, echo_origin,
         def refresh():
             return request(controller, "/configs/geo", "POST")["status"]
 
-        with running_service(binary, json.dumps(config), mixed):
+        with running_service(binary, json.dumps(config), mixed) as directory:
             ready_service()
             results["geodata-update-unused"] = [refresh(), len(origin.requests)]
+            results["geodata-update-unused-log"] = geo_log(directory)
 
         for name, filename, initial, replacement, rule, host in cases:
             path = "/" + name
@@ -102,6 +151,7 @@ def exercise_geodata_updates(binary, running_service, check_config, echo_origin,
                 live_policy = "REJECT" if name in ("geosite", "geoip") else "DIRECT"
                 results[label + "-replace"] = [response, database.read_bytes() == replacement, route(host, live_policy)]
                 results[label + "-reload"] = [update(controller, payload=contents)["status"], route(host, "DIRECT")]
+                results[label + "-log"] = geo_log(directory)
 
             set_response(origin, path, initial)
             before = len(requests_for(origin, path))
@@ -122,7 +172,7 @@ def exercise_geodata_updates(binary, running_service, check_config, echo_origin,
                 database = Path(temporary) / filename
                 database.write_bytes(initial)
                 os.utime(database, (old_file, old_file))
-                with running_service(binary, contents, mixed, directory=temporary):
+                with running_service(binary, contents, mixed, directory=temporary) as directory:
                     ready_service()
                     if auto and interval:
                         deadline = time.monotonic() + TIMEOUT
@@ -135,4 +185,5 @@ def exercise_geodata_updates(binary, running_service, check_config, echo_origin,
                         settings.get("geo-auto-update"), settings.get("geo-update-interval"),
                         settings.get("geox-url") == urls,
                     ]
+                    results[f"geodata-update-automatic-{auto}-{interval}-log"] = geo_log(directory)
     return results

@@ -237,6 +237,26 @@ struct RuleStats {
 }
 
 impl Condition {
+    /// mihomo logs every GEOSITE rule, and every dat-mode GEOIP rule, once it
+    /// is built; logical sub-rules and rule-set entries have no adapter.
+    pub(super) fn log_initial(&self, payload: &str, adapter: &str) {
+        let message = match self {
+            Self::GeoSite(site) => format!(
+                "Finished initial GeoSite rule {payload} => {adapter}, records: {}",
+                site.records()
+            ),
+            Self::GeoIp { region, .. } => match region.records() {
+                Some(records) => format!(
+                    "Finished initial GeoIP rule {} => {adapter}, records: {records}",
+                    region.country
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        crate::logging::print(crate::config::LogLevel::Info, &message);
+    }
+
     fn description(&self) -> (&'static str, String) {
         match self {
             Self::Any => ("Match", String::new()),
@@ -460,7 +480,9 @@ impl Condition {
             return Self::parse_domain(&kind, &fields.collect::<Vec<_>>().join(","), geodata);
         }
         let payload = fields.next().ok_or("missing rule payload")?;
-        Self::parse(&kind, payload, &fields.collect::<Vec<_>>(), geodata)
+        let condition = Self::parse(&kind, payload, &fields.collect::<Vec<_>>(), geodata)?;
+        condition.log_initial(payload, "");
+        Ok(condition)
     }
 
     async fn matches(&self, flow: &mut RuleContext<'_>, swap: bool, allow_resolve: bool) -> bool {
@@ -721,6 +743,9 @@ impl Rule {
                 let payload = *fields.get(1).ok_or("missing rule payload")?;
                 let target = *fields.get(2).ok_or("missing target")?;
                 let condition = Match::parse(&kind, payload, &fields[3..], sources)?;
+                if let Match::Condition(condition) = &condition {
+                    condition.log_initial(payload, target);
+                }
                 (condition, target)
             }
         };

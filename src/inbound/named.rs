@@ -285,6 +285,8 @@ pub(crate) struct NamedListener {
     pub(crate) tun: Option<super::tun::Config>,
     /// A setting mihomo only rejects when the listener starts, so `-t` still passes.
     pub(crate) start_error: Option<String>,
+    /// Warnings mihomo logs when the listener starts, before any start error.
+    pub(crate) start_warnings: Vec<String>,
 }
 
 impl NamedListener {
@@ -1185,6 +1187,7 @@ impl NamedListener {
             #[cfg(target_os = "linux")]
             tun: None,
             start_error,
+            start_warnings: Vec::new(),
         })
     }
 
@@ -1212,6 +1215,7 @@ impl NamedListener {
             tunnels: Vec::new(),
             tun: Some(config),
             start_error: None,
+            start_warnings: Vec::new(),
         })
     }
 
@@ -1225,28 +1229,44 @@ impl NamedListener {
         let networks = raw.network.ok_or("tunnel listener requires network")?;
         let target = raw.target.ok_or("tunnel listener requires target")?;
         let name: Arc<str> = raw.name.into();
-        let networks = networks
-            .into_iter()
-            .filter(|network| match network.as_str() {
-                "tcp" | "udp" => true,
-                _ => {
-                    eprintln!("oxidepath: unknown tunnel network type {network:?}, skipped");
-                    false
-                }
-            })
-            .collect::<Vec<_>>();
         let addresses = ports
             .into_iter()
             .map(|port| SocketAddr::new(address, port).to_string())
             .collect::<Vec<_>>();
-        let tunnels = tunnel::forwards(
-            &networks,
-            &addresses,
-            &target,
-            &raw.proxy,
-            &raw.rule,
-            Arc::clone(&name),
-        );
+        // mihomo walks every address and network when the listener starts:
+        // unknown networks are skipped with a warning, and the first TCP or
+        // UDP forward with an invalid target fails the listener.
+        let valid = tunnel::parse_target(&target).is_some();
+        let mut start_warnings = Vec::new();
+        let mut start_error = None;
+        'start: for _ in &addresses {
+            for network in &networks {
+                match network.as_str() {
+                    "tcp" | "udp" if valid => {}
+                    "tcp" | "udp" => {
+                        start_error = Some(format!("invalid target address {target}"));
+                        break 'start;
+                    }
+                    other => start_warnings.push(format!("unknown network type: {other}, passed")),
+                }
+            }
+        }
+        let networks = networks
+            .into_iter()
+            .filter(|network| matches!(network.as_str(), "tcp" | "udp"))
+            .collect::<Vec<_>>();
+        let tunnels = if valid {
+            tunnel::forwards(
+                &networks,
+                &addresses,
+                &target,
+                &raw.proxy,
+                &raw.rule,
+                Arc::clone(&name),
+            )
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             name,
             users: None,
@@ -1265,7 +1285,8 @@ impl NamedListener {
             tunnels,
             #[cfg(target_os = "linux")]
             tun: None,
-            start_error: None,
+            start_error,
+            start_warnings,
         })
     }
 

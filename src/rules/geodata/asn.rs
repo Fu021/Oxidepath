@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -19,6 +19,9 @@ pub(super) struct Database {
     directory: PathBuf,
     reader: Mutex<Option<SharedReader>>,
     generation: AtomicU64,
+    /// mihomo opens the reader at its first lookup and logs the path once
+    /// per database update.
+    announced: AtomicBool,
 }
 
 pub struct Asn {
@@ -33,6 +36,18 @@ impl Database {
             directory: directory.to_owned(),
             reader: Mutex::new(None),
             generation: AtomicU64::new(0),
+            announced: AtomicBool::new(false),
+        }
+    }
+
+    fn announce(&self) {
+        if !self.announced.swap(true, Ordering::AcqRel) {
+            let path = super::database_path(&self.directory, &["ASN.mmdb"])
+                .unwrap_or_else(|_| self.directory.join("ASN.mmdb"));
+            crate::logging::print(
+                crate::config::LogLevel::Info,
+                &format!("Load ASN file: {}", path.display()),
+            );
         }
     }
 
@@ -68,10 +83,13 @@ impl Database {
         save: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut reader = self.reader.lock().unwrap();
+        // mihomo closes the open reader before overwriting, opening it first if needed.
+        self.announce();
         save(&contents)?;
         *reader = Some(Arc::new(
             Reader::from_source(contents).map_err(io::Error::other)?,
         ));
+        self.announced.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -93,6 +111,7 @@ impl Asn {
 
     pub(in crate::rules) fn lookup(&self, address: IpAddr) -> Option<(String, String)> {
         let reader = self.current()?;
+        self.database.announce();
         let record = reader.lookup(address.to_canonical()).ok();
         match reader.metadata.database_type.as_str() {
             "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" => {

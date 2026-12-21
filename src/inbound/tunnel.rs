@@ -98,8 +98,9 @@ pub(super) fn forwards(
     rule: &str,
     name: Arc<str>,
 ) -> Vec<Tunnel> {
+    // Callers reject invalid targets: top-level tunnels while parsing,
+    // tunnel listeners when they start.
     let Some(target) = parse_target(target) else {
-        eprintln!("oxidepath: invalid tunnel target address {target}");
         return Vec::new();
     };
     let mut tunnels = Vec::new();
@@ -130,7 +131,7 @@ fn split_host_port(value: &str) -> Option<(&str, &str)> {
     (!host.contains([':', '[', ']'])).then_some((host, port))
 }
 
-pub(super) fn parse_target(value: &str) -> Option<Target> {
+pub(crate) fn parse_target(value: &str) -> Option<Target> {
     let (host, port) = split_host_port(value)?;
     let port = port.parse::<u16>().ok()?;
     if host.parse::<IpAddr>().is_err() && host.len() > 255 {

@@ -230,7 +230,13 @@ async fn update_geodata(Extension(runtime): Extension<Arc<Runtime>>) -> Response
     let snapshot = runtime.snapshot();
     match snapshot.config.geodata.refresh(&snapshot).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string()),
+        Err(message) => {
+            crate::logging::print(
+                LogLevel::Error,
+                &format!("[GEO] update GEO databases failed: {message}"),
+            );
+            error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string())
+        }
     }
 }
 

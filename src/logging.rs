@@ -48,6 +48,54 @@ pub(crate) fn print(level: LogLevel, message: &str) {
     let _ = stdout.flush();
 }
 
+/// Logs a message that may hold bytes outside UTF-8, such as a storage key.
+/// logrus quotes such a message and Go writes each invalid byte as `\xHH`.
+pub(crate) fn print_bytes(level: LogLevel, message: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(message) {
+        return print(level, text);
+    }
+    if !enabled(level) {
+        return;
+    }
+    let (name, color) = level_name(level);
+    let time = timestamp(chrono::Local::now());
+    let mut line = Vec::new();
+    if *COLORED {
+        let label = &name.to_ascii_uppercase()[..4];
+        line.extend_from_slice(format!("\x1b[{color}m{label}\x1b[0m[{time}] ").as_bytes());
+        line.extend_from_slice(message);
+        let width = String::from_utf8_lossy(message).chars().count();
+        line.extend(std::iter::repeat_n(b' ', 44usize.saturating_sub(width)));
+        line.extend_from_slice(b" \n");
+    } else {
+        line.extend_from_slice(
+            format!(
+                "time={} level={name} msg={}\n",
+                logrus_value(&time),
+                go_quote_bytes(message)
+            )
+            .as_bytes(),
+        );
+    }
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&line);
+    let _ = stdout.flush();
+}
+
+/// Go's `strconv.Quote` for bytes that are not valid UTF-8.
+fn go_quote_bytes(bytes: &[u8]) -> String {
+    let mut quoted = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        let valid = go_quote(chunk.valid());
+        quoted.push_str(&valid[1..valid.len() - 1]);
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// mihomo 的 `log.Fatalln` 直接交给 logrus，不受 `log-level` 过滤，级别为 `fatal`。
 pub(crate) fn fatal(message: &str) {
     let line = format_named(
@@ -77,13 +125,17 @@ where
     }
 }
 
-fn format_line(level: LogLevel, message: &str, time: &str, colored: bool) -> String {
-    let (name, color) = match level {
+fn level_name(level: LogLevel) -> (&'static str, u8) {
+    match level {
         LogLevel::Debug => ("debug", 37),
         LogLevel::Warning => ("warning", 33),
         LogLevel::Error => ("error", 31),
         _ => ("info", 36),
-    };
+    }
+}
+
+fn format_line(level: LogLevel, message: &str, time: &str, colored: bool) -> String {
+    let (name, color) = level_name(level);
     format_named(name, color, message, time, colored)
 }
 
@@ -147,6 +199,51 @@ pub(crate) fn go_duration(nanos: u64) -> String {
     }
 }
 
+/// Go's `time.Time.String` in local time without the monotonic reading,
+/// such as `2026-12-21 18:34:17.080532789 +0000 UTC`.
+pub(crate) fn go_time(time: std::time::SystemTime) -> String {
+    let (seconds, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => (elapsed.as_secs() as i64, elapsed.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            let nanos = before.subsec_nanos();
+            let seconds = -(before.as_secs() as i64) - i64::from(nanos > 0);
+            (seconds, if nanos > 0 { 1_000_000_000 - nanos } else { 0 })
+        }
+    };
+    let stamp = seconds as libc::time_t;
+    // SAFETY: localtime_r writes into the zeroed struct and returns null on failure.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&stamp, &mut local) }.is_null() {
+        return String::new();
+    }
+    let zone = if local.tm_zone.is_null() {
+        String::new()
+    } else {
+        // SAFETY: tm_zone points at a NUL-terminated abbreviation owned by libc.
+        unsafe { std::ffi::CStr::from_ptr(local.tm_zone) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let offset = local.tm_gmtoff / 60;
+    let fraction = format!("{nanos:09}");
+    let fraction = fraction.trim_end_matches('0');
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}{} {}{:02}{:02} {zone}",
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec,
+        if fraction.is_empty() { "" } else { "." },
+        fraction,
+        if offset < 0 { '-' } else { '+' },
+        offset.abs() / 60,
+        offset.abs() % 60,
+    )
+}
+
 /// The text of a Go `syscall.Errno`, such as `address already in use`.
 pub(crate) fn go_errno(error: &std::io::Error) -> String {
     let text = error.to_string();
@@ -203,6 +300,11 @@ mod tests {
     use chrono::{FixedOffset, TimeZone, Utc};
 
     use super::*;
+
+    #[test]
+    fn invalid_bytes_quote_as_go() {
+        assert_eq!(go_quote_bytes(b"key \xff\"x\n"), r#""key \xff\"x\n""#);
+    }
 
     #[test]
     fn durations_match_go() {

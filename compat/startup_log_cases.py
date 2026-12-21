@@ -342,6 +342,23 @@ def exercise(binary):
     ports = Ports("mixed", "snell")
     results["parse-fatal"] = run_case(binary, {"mixed-port": ports["mixed"], "listeners": [
         named("s", "snell", ports["snell"], psk="k", version=4, **{"obfs-opts": {"mode": "bogus"}})]}, ports)
+    ports = Ports("mixed")
+    results["group-options"] = run_case(binary, {
+        "mixed-port": ports["mixed"],
+        "proxy-groups": [{"name": "G", "type": "select", "proxies": ["DIRECT"], "routing-mark": 5,
+                          "interface-name": "lo", "dialer-proxy": "DIRECT"}],
+        "rules": ["MATCH,G"],
+    }, ports, check=True)
+    ports = Ports("mixed", "forward", "invalid")
+    results["tunnel-listeners"] = run_case(binary, {"mixed-port": ports["mixed"], "listeners": [
+        named("t1", "tunnel", ports["forward"], network=["tcp", "bogus", "udp"], target=f"{LOOPBACK}:80"),
+        named("t2", "tunnel", ports["invalid"], network=["bogus", "tcp"], target="nope"),
+    ]}, ports, check=True)
+    ports = Ports("mixed")
+    certificates = {"mixed-port": ports["mixed"], "tls": {"custom-certifactes": ["", "bogus certificate"]}}
+    results["custom-certificates"] = run_case(
+        binary, certificates, ports, check=True, reload=json.dumps(certificates),
+    )
     ports = Ports("mixed", "added")
     results["reload"] = run_case(
         binary, {"mixed-port": ports["mixed"], "log-level": "info"}, ports,

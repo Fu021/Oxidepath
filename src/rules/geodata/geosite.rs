@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     error::Error,
     io,
     path::{Path, PathBuf},
@@ -18,6 +18,9 @@ pub(crate) struct GeoSites {
     directory: PathBuf,
     state: Mutex<State>,
     generation: AtomicU64,
+    /// Matcher names already logged since the last database update, as
+    /// mihomo's single-flight cache logs each name once.
+    announced: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -37,6 +40,8 @@ pub struct GeoSite {
 
 #[derive(Default)]
 struct Domains {
+    /// Entries kept after the attribute filter, mihomo's `records`.
+    count: usize,
     names: DomainSet,
     keywords: Vec<String>,
     regexes: Vec<Regex>,
@@ -48,6 +53,17 @@ impl GeoSites {
             directory: directory.to_owned(),
             state: Mutex::new(State::default()),
             generation: AtomicU64::new(0),
+            announced: Mutex::default(),
+        }
+    }
+
+    /// Logs `Load GeoSite rule` the first time a matcher name is loaded.
+    pub(super) fn announce(&self, name: &str) {
+        if self.announced.lock().unwrap().insert(name.to_owned()) {
+            crate::logging::print(
+                crate::config::LogLevel::Info,
+                &format!("Load GeoSite rule: {name}"),
+            );
         }
     }
 
@@ -65,12 +81,10 @@ impl GeoSites {
             .next()
             .filter(|name| !name.is_empty())
             .ok_or("empty GeoSite name")?;
-        let mut attributes: Vec<_> = parts
+        let attributes: Vec<_> = parts
             .filter(|part| !part.is_empty())
             .map(str::to_owned)
             .collect();
-        attributes.sort_unstable();
-        attributes.dedup();
         let generation = self.generation.load(Ordering::Acquire);
         let domains = self.domains(name, &attributes, Some(&load))?;
         Ok(GeoSite {
@@ -89,10 +103,12 @@ impl GeoSites {
         attributes: &[String],
         load: Option<Loader<'_>>,
     ) -> Result<Arc<Domains>, Box<dyn Error>> {
-        let key = std::iter::once(name)
-            .chain(attributes.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("@");
+        // mihomo's matcher name: the list, then `@` and the attributes joined by commas.
+        let key = if attributes.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}@{}", attributes.join(","))
+        };
         let mut state = self.state.lock().unwrap();
         if let Some(domains) = state.matchers.get(&key) {
             return Ok(Arc::clone(domains));
@@ -109,6 +125,7 @@ impl GeoSites {
                 entry.insert(group.to_vec())
             }
         };
+        self.announce(&key);
         let domains = Arc::new(Domains::compile_group(group, attributes)?);
         state.matchers.insert(key, Arc::clone(&domains));
         Ok(domains)
@@ -118,12 +135,18 @@ impl GeoSites {
         let mut state = self.state.lock().unwrap();
         save()?;
         *state = State::default();
+        self.announced.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
 
 impl GeoSite {
+    /// The number of domains in the list, logged when a rule is built.
+    pub(crate) fn records(&self) -> usize {
+        self.current().map_or(0, |domains| domains.count)
+    }
+
     fn current(&self) -> Option<Arc<Domains>> {
         let generation = self.sites.generation.load(Ordering::Acquire);
         {
@@ -184,6 +207,7 @@ impl Domains {
             {
                 continue;
             }
+            domains.count += 1;
             match kind {
                 0 => domains.keywords.push(domain.to_owned()),
                 1 => domains.regexes.push(Regex::new(domain)?),

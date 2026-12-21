@@ -117,7 +117,11 @@ pub(super) fn parse_children(
                     } else {
                         let (&payload, parameters) =
                             parameters.split_first().ok_or("missing rule payload")?;
-                        Match::parse(&kind, payload, parameters, sources)?
+                        let child = Match::parse(&kind, payload, parameters, sources)?;
+                        if let Match::Condition(condition) = &child {
+                            condition.log_initial(payload, "");
+                        }
+                        child
                     };
                     children.push(child);
                 }

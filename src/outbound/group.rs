@@ -85,23 +85,29 @@ impl GroupOptions {
         if self.kind.is_none() || self.name.is_empty() {
             return Err(invalid("proxy groups require a name and type"));
         }
-        if self.routing_mark.is_some() {
-            eprintln!(
-                "The group [{}] with routing-mark configuration was removed, please set it directly on the proxy instead",
-                self.name
-            );
-        }
-        if self.interface_name.is_some() {
-            eprintln!(
-                "The group [{}] with interface-name configuration was removed, please set it directly on the proxy instead",
-                self.name
-            );
-        }
-        if self.dialer_proxy.is_some() {
-            eprintln!(
-                "The group [{}] with dialer-proxy configuration is not allowed, please set it directly on the proxy instead",
-                self.name
-            );
+        // mihomo logs these while parsing and keeps the group.
+        for (set, option, verdict) in [
+            (self.routing_mark.is_some(), "routing-mark", "was removed"),
+            (
+                self.interface_name.is_some(),
+                "interface-name",
+                "was removed",
+            ),
+            (
+                self.dialer_proxy.is_some(),
+                "dialer-proxy",
+                "is not allowed",
+            ),
+        ] {
+            if set {
+                crate::logging::print(
+                    crate::config::LogLevel::Error,
+                    &format!(
+                        "The group [{}] with {option} configuration {verdict}, please set it directly on the proxy instead",
+                        self.name
+                    ),
+                );
+            }
         }
         if self.kind() == GroupType::LoadBalance
             && self.strategy == Some(Strategy::RoundRobin)

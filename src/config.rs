@@ -350,6 +350,8 @@ pub struct Config {
     pub(crate) unified_delay: bool,
     pub(crate) connection_manager: Option<Arc<Manager>>,
     custom_roots: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    /// mihomo's `add error` warnings, logged each time the configuration is applied.
+    custom_root_errors: Vec<String>,
     dialing: RwLock<egress::Defaults>,
     /// `experimental.quic-go-disable-gso` 与 `quic-go-disable-ecn`。
     quic_disabled: (bool, bool),
@@ -584,7 +586,8 @@ impl Config {
             raw.dns.listen_text(),
             tun_enabled,
         );
-        let custom_roots = crate::outbound::parse_custom_certificates(&raw.tls.custom_certificates);
+        let (custom_roots, custom_root_errors) =
+            crate::outbound::parse_custom_certificates(&raw.tls.custom_certificates);
         let dns = raw.dns.parse(
             ipv6,
             sources,
@@ -658,6 +661,7 @@ impl Config {
             unified_delay: raw.unified_delay,
             connection_manager: None,
             custom_roots,
+            custom_root_errors,
             quic_disabled: (
                 raw.experimental.quic_go_disable_gso,
                 raw.experimental.quic_go_disable_ecn,
@@ -719,6 +723,9 @@ impl Config {
     pub(crate) fn configure_egress(&self) {
         crate::logging::set_level(self.log_level());
         egress::configure(&self.dialing.read().unwrap());
+        for warning in &self.custom_root_errors {
+            crate::logging::print(LogLevel::Warning, warning);
+        }
         crate::outbound::set_custom_roots(&self.custom_roots);
         configure_quic(self.quic_disabled);
     }

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
@@ -17,6 +18,19 @@ def operation(endpoint, key, method='GET', body=None, headers=AUTH):
 def observation(reply):
     status, media, body = reply
     return [status, media, body.decode()]
+
+
+def cache_log(directory):
+    """The `[CacheFile]` log lines written so far by the running service, with
+    logrus quoting kept as written (keys may hold Go `\\x` escapes)."""
+    lines = []
+    for raw in (directory / 'proxy.log').read_text(encoding='utf-8', errors='replace').splitlines():
+        match = re.search(r'level=(\w+) msg=(".*"|\S+)$', raw)
+        if match:
+            message = match[2][1:-1] if match[2].startswith('"') else match[2]
+            if message.startswith('[CacheFile]'):
+                lines.append(f'{match[1]} {message}')
+    return lines
 
 
 def exercise_controller_storage(binary, running_process):
@@ -71,6 +85,7 @@ def exercise_controller_storage(binary, running_process):
                 api, '/configs?force=true', 'PUT', value={'payload': json.dumps(replacement)},
             )['status']
             results['after-reload'] = observation(operation(api, 'layout'))
+            results['log'] = cache_log(directory)
         with running_process(binary, json.dumps(config), mixed, directory=directory):
             wait_for_controller(api)
             results['after-restart'] = observation(operation(api, 'layout'))
@@ -93,4 +108,10 @@ def exercise_controller_storage(binary, running_process):
             results['exact-limit-put'] = operation(api, 'max', 'PUT', exact)[0]
             results['exact-limit-get'] = operation(api, 'max')[2] == exact
             results['full-quota-evicts-other'] = operation(api, 'layout')[2] == b'null'
+            # Entries written in parallel share a timestamp order chosen by the scheduler.
+            evictions = cache_log(directory)
+            parallel = [index for index, line in enumerate(evictions) if ' parallel-' in line]
+            for index, line in zip(parallel, sorted(evictions[index] for index in parallel)):
+                evictions[index] = line
+            results['restart-log'] = evictions
     return {f'controller-storage-{key}': value for key, value in results.items()}

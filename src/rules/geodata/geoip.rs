@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     io,
     net::IpAddr,
@@ -15,7 +15,11 @@ use maxminddb::{PathElement, Reader};
 use serde::Deserialize;
 
 use super::{Fields, Loader, find_group, read_database};
-use crate::{dns::domain::lower_simple, rules::provider::IpRanges};
+use crate::{config::LogLevel, dns::domain::lower_simple, rules::provider::IpRanges};
+
+fn log(message: &str) {
+    crate::logging::print(LogLevel::Info, message);
+}
 
 const MMDB_FILES: [&str; 3] = ["geoip.metadb", "Country.mmdb", "geoip.db"];
 
@@ -23,10 +27,14 @@ pub(crate) struct GeoIps {
     directory: PathBuf,
     database: Mutex<Database>,
     generation: AtomicU64,
+    /// Countries already logged since the last update (dat), or whether the
+    /// MMDB reader was announced (`"mmdb"`), as mihomo logs each load once.
+    announced: Mutex<HashSet<String>>,
 }
 
 enum Database {
-    Dat(HashMap<String, Arc<IpRanges>>),
+    /// Ranges per country with the number of CIDR entries, mihomo's `records`.
+    Dat(HashMap<String, (Arc<IpRanges>, usize)>),
     Mmdb(Option<Arc<Reader<Vec<u8>>>>),
 }
 
@@ -47,6 +55,7 @@ enum Matcher {
 enum Resolved {
     Dat {
         ranges: Arc<IpRanges>,
+        count: usize,
         inverted: bool,
     },
     Mmdb(Arc<Reader<Vec<u8>>>),
@@ -63,6 +72,23 @@ impl GeoIps {
             directory: directory.to_owned(),
             database: Mutex::new(database),
             generation: AtomicU64::new(0),
+            announced: Mutex::default(),
+        }
+    }
+
+    /// Logs `Load GeoIP rule` the first time a dat country is loaded.
+    pub(super) fn announce(&self, country: &str) {
+        if self.announced.lock().unwrap().insert(country.to_owned()) {
+            log(&format!("Load GeoIP rule: {country}"));
+        }
+    }
+
+    /// mihomo opens the MMDB reader at its first lookup and logs the path.
+    fn announce_mmdb(&self) {
+        if self.announced.lock().unwrap().insert(String::new()) {
+            let path = super::database_path(&self.directory, &MMDB_FILES)
+                .unwrap_or_else(|_| self.directory.join(MMDB_FILES[0]));
+            log(&format!("Load MMDB file: {}", path.display()));
         }
     }
 
@@ -94,20 +120,28 @@ impl GeoIps {
                 let (code, inverted) = country
                     .strip_prefix('!')
                     .map_or((country, false), |code| (code, true));
-                let ranges = if let Some(ranges) = countries.get(code) {
-                    Arc::clone(ranges)
+                let (ranges, count) = if let Some((ranges, count)) = countries.get(code) {
+                    (Arc::clone(ranges), *count)
                 } else {
                     let contents = match load {
                         Some(load) => load()?,
                         None => read_database(&self.directory, &["GeoIP.dat"])?,
                     };
+                    self.announce(code);
                     let entry = find_group(&contents, code)?
                         .ok_or_else(|| format!("GeoIP country {code:?} not found"))?;
+                    let count = Fields(entry)
+                        .filter_tags(2)
+                        .map_err(|error| error.to_string())?;
                     let ranges = Arc::new(read_ranges(entry)?);
-                    countries.insert(code.to_owned(), Arc::clone(&ranges));
-                    ranges
+                    countries.insert(code.to_owned(), (Arc::clone(&ranges), count));
+                    (ranges, count)
                 };
-                Resolved::Dat { ranges, inverted }
+                Resolved::Dat {
+                    ranges,
+                    count,
+                    inverted,
+                }
             }
             Database::Mmdb(reader) => {
                 if reader.is_none() {
@@ -126,6 +160,7 @@ impl GeoIps {
         let mut database = self.database.lock().unwrap();
         save()?;
         *database = Database::Dat(HashMap::new());
+        self.announced.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -136,33 +171,56 @@ impl GeoIps {
         save: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut database = self.database.lock().unwrap();
+        // mihomo closes the open reader before overwriting, opening it first if needed.
+        self.announce_mmdb();
         save(&contents)?;
         let reader = Reader::from_source(contents).map_err(io::Error::other)?;
         *database = Database::Mmdb(Some(Arc::new(reader)));
+        self.announced.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
 
 impl GeoIp {
-    pub(crate) fn matches(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
+    /// The number of CIDR entries for a dat country, logged when a rule is
+    /// built; `None` for `lan` and MMDB, which mihomo does not log.
+    pub(crate) fn records(&self) -> Option<usize> {
+        match self.current()? {
+            Resolved::Dat { count, .. } => Some(count),
+            Resolved::Mmdb(_) => None,
+        }
+    }
+
+    fn current(&self) -> Option<Resolved> {
         let Matcher::Database { database, cached } = &self.matcher else {
-            return is_lan(address);
+            return None;
         };
         let generation = database.generation.load(Ordering::Acquire);
-        let resolved = {
+        {
             let current = cached.read().unwrap();
-            (current.0 == generation).then(|| current.1.clone())
+            if current.0 == generation {
+                return current.1.clone();
+            }
+        }
+        let resolved = database.resolve(&self.country, None).ok();
+        *cached.write().unwrap() = (generation, resolved.clone());
+        resolved
+    }
+
+    pub(crate) fn matches(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        let Matcher::Database { database, .. } = &self.matcher else {
+            return is_lan(address);
         };
-        let resolved = resolved.unwrap_or_else(|| {
-            let resolved = database.resolve(&self.country, None).ok();
-            *cached.write().unwrap() = (generation, resolved.clone());
-            resolved
-        });
-        match resolved {
-            Some(Resolved::Dat { ranges, inverted }) => ranges.contains(address) != inverted,
-            Some(Resolved::Mmdb(reader)) => mmdb_matches(&reader, address, &self.country),
+        match self.current() {
+            Some(Resolved::Dat {
+                ranges, inverted, ..
+            }) => ranges.contains(address) != inverted,
+            Some(Resolved::Mmdb(reader)) => {
+                database.announce_mmdb();
+                mmdb_matches(&reader, address, &self.country)
+            }
             None => false,
         }
     }

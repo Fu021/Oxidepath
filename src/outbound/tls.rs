@@ -83,10 +83,16 @@ pub(super) fn active_roots() -> Arc<RootCertStore> {
     Arc::clone(&ACTIVE_ROOTS.read().unwrap())
 }
 
-pub(crate) fn parse_custom_certificates(entries: &[String]) -> Vec<CertificateDer<'static>> {
+/// Parsed `tls.custom-certifactes` entries, with mihomo's warning for each
+/// rejected entry; the warnings are logged when the configuration is applied.
+pub(crate) fn parse_custom_certificates(
+    entries: &[String],
+) -> (Vec<CertificateDer<'static>>, Vec<String>) {
     let mut certificates = Vec::new();
+    let mut rejected = Vec::new();
     for entry in entries {
         if entry.is_empty() {
+            rejected.push(format!("{entry}\nadd error: certificate is empty"));
             continue;
         }
         let mut parsed = CertificateDer::pem_slice_iter(entry.as_bytes())
@@ -97,12 +103,12 @@ pub(crate) fn parse_custom_certificates(entries: &[String]) -> Vec<CertificateDe
             if ParsedCertificate::try_from(&der).is_ok() {
                 parsed.push(der);
             } else {
-                eprintln!("oxidepath: invalid tls.custom-certifactes entry ignored");
+                rejected.push(format!("{entry}\nadd error: add certificate failed"));
             }
         }
         certificates.extend(parsed);
     }
-    certificates
+    (certificates, rejected)
 }
 
 pub(crate) fn set_custom_roots(certificates: &[CertificateDer<'static>]) {

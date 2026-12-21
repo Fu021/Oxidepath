@@ -188,6 +188,15 @@ enum Value<'a> {
 }
 
 impl<'a> Fields<'a> {
+    /// The number of fields with `tag`.
+    fn filter_tags(mut self, tag: u64) -> io::Result<usize> {
+        let mut count = 0;
+        while let Some((current, _)) = self.next()? {
+            count += usize::from(current == tag);
+        }
+        Ok(count)
+    }
+
     fn next(&mut self) -> io::Result<Option<(u64, Value<'a>)>> {
         if self.0.is_empty() {
             return Ok(None);
