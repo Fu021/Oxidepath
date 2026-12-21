@@ -4,7 +4,7 @@
 覆盖配置解析的开始、地理数据实现与完成耗时（耗时归一化），认证、嗅探、TCP 并发与路由标记，DNS、控制器、
 顶层 HTTP/SOCKS/混合/透明代理端口、旧式入站、端口转发与各类命名监听器的监听地址（多端口与 TCP+UDP 的排列），
 订阅初始化与退出提示；端口被占用、无权绑定透明代理、监听器设置有误（缺少证书、证书文件不存在、REALITY
-密钥与 short-id、Snell v6 模式与密钥、client-auth、ECH 密钥、未知加密方法）时的启动错误，启动时解析失败的
+密钥与 short-id、Snell v6 模式与密钥、client-auth、ECH 密钥、未知加密方法）与 `bind-address` 不是 IP 时的启动错误，启动时解析失败的
 `fatal` 日志与退出码，以及 `warning` 级别和重载解析失败。端口、配置目录按名称归一化，行按排序后比较，
 因为固定版在多个 goroutine 中启动监听器，相对顺序不固定。用例假定以非 root 用户运行。
 """
@@ -354,6 +354,11 @@ def exercise(binary):
         named("t1", "tunnel", ports["forward"], network=["tcp", "bogus", "udp"], target=f"{LOOPBACK}:80"),
         named("t2", "tunnel", ports["invalid"], network=["bogus", "tcp"], target="nope"),
     ]}, ports, check=True)
+    ports = Ports("mixed", "http", "socks")
+    results["invalid-bind-address"] = run_case(binary, {
+        "mixed-port": ports["mixed"], "port": ports["http"], "socks-port": ports["socks"],
+        "allow-lan": True, "bind-address": "bad.invalid",
+    }, ports, check=True)
     ports = Ports("mixed")
     certificates = {"mixed-port": ports["mixed"], "tls": {"custom-certifactes": ["", "bogus certificate"]}}
     results["custom-certificates"] = run_case(

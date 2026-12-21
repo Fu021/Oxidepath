@@ -298,7 +298,10 @@ impl Drop for Routes {
     fn drop(&mut self) {
         for change in self.applied.iter().rev() {
             if let Err(error) = change.run("del") {
-                eprintln!("oxidepath: clean up TUN routing: {error}");
+                crate::logging::print(
+                    crate::config::LogLevel::Warning,
+                    &format!("[TUN] clean up routing: {error}"),
+                );
             }
         }
     }

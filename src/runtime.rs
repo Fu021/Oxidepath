@@ -486,7 +486,7 @@ impl Runtime {
         if self.snapshot().config.controller_ui_update.automatic()
             && let Err(error) = self.update_ui(true).await
         {
-            eprintln!("oxidepath: {error}");
+            logging::print(LogLevel::Error, &format!("Error downloading UI: {error}"));
         }
     }
 
@@ -533,11 +533,10 @@ impl Runtime {
                         *config.tun.write().unwrap() = next;
                         runtime.replace_tun(&mut services).await;
                     }
-                    Err(error) => {
-                        if config.log_level() >= LogLevel::Warning {
-                            eprintln!("oxidepath: patch TUN config: {error}");
-                        }
-                    }
+                    Err(error) => logging::print(
+                        LogLevel::Error,
+                        &format!("Start TUN listening error: {error}"),
+                    ),
                 }
             }
             config.patch(patch);
@@ -1366,13 +1365,9 @@ async fn bind_defaults(
 ) -> Vec<(Binding, BoundInbound)> {
     let mut defaults = config.inbound.defaults.read().unwrap().clone();
     defaults.patch(patch);
-    let address = defaults
-        .lan
-        .address()
-        .inspect_err(|error| {
-            eprintln!("oxidepath: {error}");
-        })
-        .ok();
+    // mihomo 拼出 `host:port` 后才在监听时校验地址，每个非零端口各报一次错并丢掉端口。
+    let address = defaults.lan.address().ok();
+    let bind_address = defaults.lan.bind_address.clone();
     let mut pending = Vec::new();
     defaults.active.clear();
     // Replay each protocol in mihomo's order. A port owned by a later
@@ -1393,16 +1388,24 @@ async fn bind_defaults(
             }
             services.inbounds.remove(&old).unwrap().stop().await;
         }
-        let Some(mut key) = next else {
-            *port = 0;
-            continue;
-        };
         let (server, listening) = default_listener_names(*protocol);
         let failed = |error: &io::Error| {
             logging::print(
                 LogLevel::Error,
                 &format!("Start {server} server error: {error}"),
             );
+        };
+        let Some(mut key) = next else {
+            if address.is_none() && *port != 0 {
+                let error =
+                    io::Error::other(format!("invalid network address: {bind_address}:{port}"));
+                if *protocol == Protocol::HttpConnect {
+                    failed(&error);
+                }
+                failed(&error);
+            }
+            *port = 0;
+            continue;
         };
         let tcp = match bind_inbound_tcp(&key, config.inbound_tcp) {
             Ok(tcp) => tcp,

@@ -46,9 +46,12 @@ impl Store {
         };
         Self {
             entries: Mutex::new(entries.unwrap_or_else(|error| {
-                eprintln!(
-                    "oxidepath: read controller storage {}: {error}",
-                    path.display()
+                crate::logging::print(
+                    crate::config::LogLevel::Warning,
+                    &format!(
+                        "[CacheFile] read cache from {} failed: {error}",
+                        path.display()
+                    ),
                 );
                 VecDeque::new()
             })),
@@ -83,8 +86,17 @@ impl Store {
         let result = tokio::task::spawn_blocking(move || store.persist_update(key, value)).await;
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("oxidepath: write controller storage: {error}"),
-            Err(error) => eprintln!("oxidepath: controller storage task: {error}"),
+            Ok(Err(error)) => crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!(
+                    "[CacheFile] write cache to {} failed: {error}",
+                    self.path.display()
+                ),
+            ),
+            Err(error) => crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("[CacheFile] write cache task failed: {error}"),
+            ),
         }
     }
 

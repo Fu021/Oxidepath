@@ -211,7 +211,10 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         if let Err(error) = nft(&format!("delete table inet {}\n", self.name)) {
-            eprintln!("oxidepath: clean up TUN automatic redirect: {error}");
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("[TUN] clean up auto-redirect: {error}"),
+            );
         }
     }
 }

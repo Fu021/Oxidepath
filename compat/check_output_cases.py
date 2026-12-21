@@ -2,7 +2,7 @@
 
 每个用例写一份配置后运行 `-t`，比较退出码、`level=error` 日志的正文（时间戳去掉）和最后的结论行。
 覆盖通过与失败的文件、相对路径、标准输入和 `-config`，以及规则、代理组、重名节点与监听器、模式与
-日志级别、整数字段、DNS 上游、结构解码器类型错误和 Snell 入站等常见错误。启动阶段的 `level=info`
+日志级别、整数字段、DNS 上游、结构解码器类型错误、未闭合的 YAML 流式集合和 Snell 入站等常见错误。启动阶段的 `level=info`
 提示行未对齐，不作比较。
 """
 
@@ -81,6 +81,12 @@ CASES = {
         "name": "a", "type": "vless", "server": "s", "port": 1, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
         "network": "xhttp", "xhttp-opts": {"max-receive-buffer-per-stream": 2147483647}}]}),
     "tun-bad-dns-mode": "tun: {dns-mode: bogus}\n",
+    # libyaml reports an unclosed flow collection at its 0-based start line, or at the line
+    # after the last one when it starts on the first line.
+    "yaml-unclosed-sequence": "a: [x",
+    "yaml-unclosed-sequence-later": "a: 1\n\nb:\n  - [x, y\n",
+    "yaml-unclosed-sequence-continued": "a: [x,\n y\n",
+    "yaml-unclosed-mapping": "a: 1\nb: {x: 1\n",
 }
 
 

@@ -37,7 +37,8 @@ pub(super) struct Workers {
 impl Workers {
     pub(super) fn start(
         count: usize,
-        debug: bool,
+        // The node name when wireguard-go's verbose routine logs are enabled.
+        debug: Option<std::sync::Arc<str>>,
         tasks: &mut Vec<JoinHandle<io::Result<()>>>,
     ) -> Self {
         let mut group = |kind: &'static str| {
@@ -45,9 +46,13 @@ impl Workers {
             let shared = Arc::new(Mutex::new(receiver));
             for id in 1..=count {
                 let queue = Arc::clone(&shared);
+                let debug = debug.clone();
                 tasks.push(tokio::spawn(async move {
-                    if debug {
-                        eprintln!("[WireGuard] Routine: {kind} worker {id} - started");
+                    if let Some(name) = debug {
+                        crate::logging::print(
+                            crate::config::LogLevel::Debug,
+                            &format!("[WG]({name}) Routine: {kind} worker {id} - started"),
+                        );
                     }
                     loop {
                         let next = queue.lock().await.recv().await;
@@ -191,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn shared_groups_stop_with_the_last_peer() {
         let mut tasks = Vec::new();
-        let first = Workers::start(2, false, &mut tasks);
+        let first = Workers::start(2, None, &mut tasks);
         let second = first.clone();
         drop(first);
         assert_eq!(tasks.len(), 6);

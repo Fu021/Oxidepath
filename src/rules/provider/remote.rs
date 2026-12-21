@@ -306,6 +306,33 @@ pub(crate) fn first_wait(
     })
 }
 
+/// mihomo 资源获取器定时或文件变化时的刷新日志；`Ok` 表示内容是否变化。
+pub(crate) fn log_update(name: &str, result: &io::Result<bool>) {
+    use crate::{config::LogLevel, logging};
+
+    match result {
+        Err(error) => logging::print(
+            LogLevel::Error,
+            &format!("[Provider] {name} pull error: {error}"),
+        ),
+        Ok(true) => logging::print(
+            LogLevel::Info,
+            &format!("[Provider] {name}'s content update"),
+        ),
+        Ok(false) => logging::log(LogLevel::Debug, || {
+            format!("[Provider] {name}'s content doesn't change")
+        }),
+    }
+}
+
+/// 本地内容早于一个更新间隔时，mihomo 在首次定时之前先强制刷新。
+pub(crate) fn log_stale(name: &str) {
+    crate::logging::print(
+        crate::config::LogLevel::Warning,
+        &format!("[Provider] {name} not updated for a long time, force refresh"),
+    );
+}
+
 pub(crate) fn content_hash(bytes: &[u8]) -> [u8; 32] {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }

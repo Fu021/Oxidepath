@@ -27,7 +27,9 @@ mod mrs;
 pub(crate) mod remote;
 
 use crate::{
+    config::LogLevel,
     dns::hosts::DomainSet,
+    logging,
     rules::{Condition, geodata::Geodata},
     runtime::Snapshot,
 };
@@ -36,7 +38,7 @@ use mrs::MrsDomains;
 
 pub(crate) mod convert;
 use remote::{Download, RemoteProvider};
-pub(crate) use remote::{content_hash, lookup_etag, store_etag};
+pub(crate) use remote::{content_hash, log_stale, log_update, lookup_etag, store_etag};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -216,6 +218,7 @@ struct State {
 }
 
 pub struct RuleProvider {
+    name: String,
     behavior: Behavior,
     geodata: Geodata,
     directory: PathBuf,
@@ -229,6 +232,7 @@ pub struct RuleProvider {
 
 impl RuleProvider {
     pub(crate) fn parse(
+        name: &str,
         raw: RawProvider,
         directory: &Path,
         etag_support: bool,
@@ -265,6 +269,7 @@ impl RuleProvider {
             }
         };
         Ok(Self {
+            name: name.to_owned(),
             behavior: raw.behavior,
             geodata,
             directory: directory.to_owned(),
@@ -356,11 +361,24 @@ impl RuleProvider {
                 Ok(())
             }
             Err(error) => {
-                if self.load_bundle(store).await.is_ok() {
-                    return Ok(());
+                if self.bundle.is_some() {
+                    let name = &self.name;
+                    match self.load_bundle(store).await {
+                        Ok(()) => {
+                            logging::print(
+                                LogLevel::Info,
+                                &format!("[Provider] {name} extract successful from bundle file"),
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => logging::print(
+                            LogLevel::Warning,
+                            &format!("[Provider] {name} read bundle file error: {error}"),
+                        ),
+                    }
                 }
                 if let Source::Http { cache, remote, .. } = &self.source {
-                    return self.fetch(cache, remote, snapshot).await;
+                    return self.fetch(cache, remote, snapshot).await.map(drop);
                 }
                 let version = store.version().await.ok();
                 self.state.write().unwrap().observed_file = version;
@@ -402,8 +420,10 @@ impl RuleProvider {
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
                 Ok(())
             }
-            Source::File(store) => self.refresh_file(store).await,
-            Source::Http { cache, remote, .. } => self.fetch(cache, remote, snapshot).await,
+            Source::File(store) => self.refresh_file(store).await.map(drop),
+            Source::Http { cache, remote, .. } => {
+                self.fetch(cache, remote, snapshot).await.map(drop)
+            }
         }
     }
 
@@ -417,8 +437,12 @@ impl RuleProvider {
                     let _refresh = self.refresh.lock().await;
                     let changed =
                         self.state.read().unwrap().observed_file.as_ref() != Some(&version);
-                    if changed && self.refresh_file(store).await.is_err() {
-                        self.state.write().unwrap().observed_file = Some(version);
+                    if changed {
+                        let result = self.refresh_file(store).await;
+                        remote::log_update(&self.name, &result);
+                        if result.is_err() {
+                            self.state.write().unwrap().observed_file = Some(version);
+                        }
                     }
                 }
             },
@@ -449,9 +473,10 @@ impl RuleProvider {
         let stale = updated_at
             .is_some_and(|updated| updated.elapsed().is_ok_and(|elapsed| elapsed > interval));
         if stale {
+            remote::log_stale(&self.name);
             let _active = active.read().await;
             let _refresh = self.refresh.lock().await;
-            let _ = self.fetch(cache, remote, snapshot).await;
+            remote::log_update(&self.name, &self.fetch(cache, remote, snapshot).await);
         }
         loop {
             let failures = self.failures.load(Ordering::Acquire);
@@ -468,15 +493,17 @@ impl RuleProvider {
                 wait = remote::first_wait(interval, current);
                 continue;
             }
-            let _ = self.fetch(cache, remote, snapshot).await;
+            remote::log_update(&self.name, &self.fetch(cache, remote, snapshot).await);
             wait = interval;
         }
     }
 
-    async fn refresh_file(&self, store: &Store) -> io::Result<()> {
+    /// 返回内容是否变化。
+    async fn refresh_file(&self, store: &Store) -> io::Result<bool> {
         let (version, hash, compiled) = store.read(self.behavior, &self.geodata).await?;
+        let changed = self.state.read().unwrap().hash != Some(hash);
         self.apply(compiled, SystemTime::now(), Some(version), None, Some(hash));
-        Ok(())
+        Ok(changed)
     }
 
     async fn fetch(
@@ -484,7 +511,7 @@ impl RuleProvider {
         cache: &Store,
         remote: &RemoteProvider,
         snapshot: &Snapshot,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let result = self.download(cache, remote, snapshot).await;
         if result.is_ok() {
             self.failures.store(0, Ordering::Release);
@@ -499,7 +526,7 @@ impl RuleProvider {
         cache: &Store,
         remote: &RemoteProvider,
         snapshot: &Snapshot,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
         let etag = if remote.etag_support() {
             let (mem_etag, hash) = {
@@ -517,19 +544,20 @@ impl RuleProvider {
             Download::NotModified => {
                 let _ = cache.touch().await;
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
-                return Ok(());
+                return Ok(false);
             }
         };
         let compiled = cache
             .format
             .compile(self.behavior, &contents, &self.geodata)?;
         let hash = remote::content_hash(&contents);
+        let changed = self.state.read().unwrap().hash != Some(hash);
         cache.write(&contents).await?;
         if remote.etag_support() {
             remote::store_etag(&self.directory, remote.url(), &hash, etag.as_ref());
         }
         self.apply(compiled, SystemTime::now(), None, etag, Some(hash));
-        Ok(())
+        Ok(changed)
     }
 
     fn apply(

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import tarfile
 from threading import Thread
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -65,6 +66,22 @@ def tar_archive(files):
     return data.getvalue()
 
 
+UI_MESSAGES = ("UI already exists", "External UI downloading", "Error downloading UI", "dir ")
+
+
+def ui_log(home):
+    """UI updater lines and every warning or error, with the home directory as `<dir>`."""
+    lines = []
+    for raw in (home / 'proxy.log').read_text(encoding='utf-8', errors='replace').splitlines():
+        match = re.search(r'level=(\w+) msg=(".*"|\S+)$', raw)
+        if not match:
+            continue
+        message = json.loads(match[2]) if match[2].startswith('"') else match[2]
+        if message.startswith(UI_MESSAGES) or match[1] in ('warning', 'error'):
+            lines.append(f"{match[1]} {message.replace(str(home), '<dir>')}")
+    return lines
+
+
 def exercise_controller_ui_update(binary, running_process, check_config):
     results = {}
     with archive_origin() as remote:
@@ -122,6 +139,7 @@ def exercise_controller_ui_update(binary, running_process, check_config):
             )['status']
             results['archive-with-http-error-status'] = request(api, '/upgrade/ui', 'POST')
             results['body-installed-with-http-error-status'] = content(asset(api, index))
+            results['log'] = ui_log(home)
 
         for label, root, name, expected_path in (
             ('root', 'panel', '', Path('panel/index.html')),
@@ -135,6 +153,7 @@ def exercise_controller_ui_update(binary, running_process, check_config):
                     lambda: path.read_text(), '<main>first release</main>',
                 )
                 results[f'{label}-serving'] = content(asset(api, '/ui/'))
+                results[f'{label}-log'] = ui_log(home)
 
         disabled = config | {'external-ui': '', 'external-ui-name': ''}
         with running_process(binary, json.dumps(disabled), mixed) as (home, _):
@@ -146,4 +165,5 @@ def exercise_controller_ui_update(binary, running_process, check_config):
                 {'status': 200, 'body': {'status': 'ok'}},
             )
             results['default-manual-location'] = (home / 'ui' / 'index.html').read_text()
+            results['default-log'] = ui_log(home)
     return {f'controller-ui-update-{key}': value for key, value in results.items()}

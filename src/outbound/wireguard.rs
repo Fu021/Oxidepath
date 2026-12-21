@@ -354,13 +354,13 @@ impl WireGuard {
         {
             match self.refresh(&session, config, resolver).await {
                 Ok(()) => *refreshed = Instant::now(),
-                Err(error) if config.log_level() >= LogLevel::Warning => {
-                    eprintln!(
-                        "oxidepath: WireGuard {:?} refresh endpoint: {error}",
+                Err(error) => crate::logging::print(
+                    LogLevel::Warning,
+                    &format!(
+                        "[WG]({})UpdateServerAddr failed to generate wireguard ipc conf: {error}",
                         self.name
-                    );
-                }
-                Err(_) => {}
+                    ),
+                ),
             }
         }
         Ok(session)
@@ -504,8 +504,11 @@ impl WireGuard {
             *outgoing.for_ip_mut(local.addr()) = Some(output);
         }
         let mut tasks = Vec::with_capacity(3 * count + 2);
-        let workers =
-            workers::Workers::start(count, config.log_level() == LogLevel::Debug, &mut tasks);
+        let workers = workers::Workers::start(
+            count,
+            (config.log_level() == LogLevel::Debug).then(|| self.name.as_str().into()),
+            &mut tasks,
+        );
         let learned_ipv4_reserved = (self.peers.len() > 1).then_some(self.default_reserved);
         // The v3 device starts its TUN reader before applying the private
         // key and s4. Both address families share this one read loop.

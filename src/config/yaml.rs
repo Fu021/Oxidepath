@@ -206,6 +206,34 @@ enum Resolved {
     Binary(String),
 }
 
+/// libyaml 的错误文案与行号。未闭合的流式集合在流末尾报错：Go 取集合起点的 0 起行号，
+/// 为 0 时取流末尾所在行（libyaml 在末尾补一个换行）。
+fn scan_error(input: &str, error: &granit_parser::ScanError) -> Error {
+    let line = error.marker().line();
+    let flow = match error.kind() {
+        granit_parser::ErrorKind::UnclosedFlowCollection { open: '[' } => {
+            Some("did not find expected ',' or ']'")
+        }
+        granit_parser::ErrorKind::UnclosedFlowCollection { open: '{' } => {
+            Some("did not find expected ',' or '}'")
+        }
+        _ => None,
+    };
+    let Some(problem) = flow else {
+        return Error(format!("yaml: line {line}: {}", error.info()));
+    };
+    let line = if line > 1 {
+        line - 1
+    } else {
+        input.lines().count()
+    };
+    if line == 0 {
+        Error(format!("yaml: {problem}"))
+    } else {
+        Error(format!("yaml: line {line}: {problem}"))
+    }
+}
+
 /// Builds the node tree of the first document.
 fn parse(input: &str) -> Result<Option<Rc<Node>>, Error> {
     enum Frame {
@@ -227,10 +255,7 @@ fn parse(input: &str) -> Result<Option<Rc<Node>>, Error> {
     let mut root = None;
     let mut started = false;
     for event in Parser::new_from_str(input) {
-        let (event, span) = event.map_err(|error| {
-            let marker = error.marker();
-            Error(format!("yaml: line {}: {}", marker.line(), error.info()))
-        })?;
+        let (event, span) = event.map_err(|error| scan_error(input, &error))?;
         let line = span.start.line();
         let node = match event {
             Event::StreamStart | Event::StreamEnd => continue,

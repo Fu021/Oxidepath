@@ -36,14 +36,9 @@ pub struct Manager {
     upload_rate: AtomicU64,
     download_rate: AtomicU64,
     memory: AtomicU64,
-    events: OnceLock<broadcast::Sender<LogEvent>>,
 }
 
-#[derive(Clone)]
-pub struct LogEvent {
-    pub level: LogLevel,
-    pub message: Arc<str>,
-}
+pub use crate::logging::LogEvent;
 
 pub struct Metadata {
     pub source: SocketAddr,
@@ -273,28 +268,11 @@ pub fn dial_label(route: &Route, source: SocketAddr) -> String {
 
 impl Manager {
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
-        self.events
-            .get_or_init(|| broadcast::channel(1024).0)
-            .subscribe()
+        crate::logging::subscribe()
     }
 
-    /// 与 mihomo 一致，日志既按控制器订阅的级别推送，也按配置的 `log-level` 写到标准输出。
     fn publish_log(&self, level: LogLevel, message: impl FnOnce() -> String) {
-        let events = self
-            .events
-            .get()
-            .filter(|events| events.receiver_count() > 0);
-        let print = crate::logging::enabled(level);
-        if events.is_none() && !print {
-            return;
-        }
-        let message: Arc<str> = Arc::from(message());
-        if print {
-            crate::logging::print(level, &message);
-        }
-        if let Some(events) = events {
-            let _ = events.send(LogEvent { level, message });
-        }
+        crate::logging::log(level, message);
     }
 
     pub fn dial_failed(&self, route: &Route, source: SocketAddr, error: &io::Error) {

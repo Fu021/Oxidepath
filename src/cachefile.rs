@@ -380,7 +380,10 @@ pub(crate) fn migrate(directory: &Path) {
     let buckets = match database.and_then(|database| database.buckets()) {
         Ok(buckets) => buckets,
         Err(error) => {
-            eprintln!("oxidepath: import {}: {error}", path.display());
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("[CacheFile] import {}: {error}", path.display()),
+            );
             return;
         }
     };
@@ -414,10 +417,13 @@ pub(crate) fn migrate(directory: &Path) {
             _ => Ok(()),
         };
         if let Err(error) = result {
-            eprintln!(
-                "oxidepath: import {} bucket {}: {error}",
-                path.display(),
-                String::from_utf8_lossy(name)
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!(
+                    "[CacheFile] import {} bucket {}: {error}",
+                    path.display(),
+                    String::from_utf8_lossy(name)
+                ),
             );
         }
     }

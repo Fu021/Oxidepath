@@ -64,7 +64,7 @@ pub(super) struct Settings {
 impl Settings {
     fn log(&self, level: LogLevel, message: std::fmt::Arguments<'_>) {
         if self.log_level >= level {
-            eprintln!("oxidepath: [Tailscale]({}) {message}", self.name);
+            crate::logging::print(level, &format!("[Tailscale]({}) {message}", self.name));
         }
     }
 

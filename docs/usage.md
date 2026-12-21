@@ -56,7 +56,7 @@ Linux 可用 `external-controller-routing-mark` 给 HTTP 和 HTTPS 控制器的 
 
 设置 `external-ui: panel` 后，控制器从配置目录的 `panel/` 提供静态面板。浏览器访问 `/ui/`，静态资源由该目录提供。可用 `-ext-ui` 或 `CLASH_OVERRIDE_EXTERNAL_UI_DIR` 覆写目录，用 `SIGHUP` 切换到更新后的路径。
 
-配置 `external-ui-url` 后，程序会在面板目录为空或尚未创建时下载 ZIP 或 tar.gz。省略 URL 时使用 MetaCubeXD 的默认发布包。`external-ui-name` 将下载内容放在面板目录下的子目录中。也可通过受 `secret` 保护的 `POST /upgrade/ui` 手动更新。归档会先解压到同一文件系统，再替换现有面板目录。解压失败时保留原文件，更新目标应指向面板专用目录。
+配置 `external-ui-url` 后，程序会在面板目录为空或尚未创建时下载 ZIP 或 tar.gz。省略 URL 时使用 MetaCubeXD 的默认发布包。`external-ui-name` 将下载内容放在面板目录下的子目录中。也可通过受 `secret` 保护的 `POST /upgrade/ui` 手动更新。归档会先解压到同一文件系统，再替换现有面板目录。解压失败时保留原文件，更新目标应指向面板专用目录。启动时面板已存在会记 `UI already exists, skip downloading`，下载前记 `External UI downloading ...`，失败时记 `error` 级 `Error downloading UI: 原因`；手动更新失败记 `warning` 级日志。
 
 与 mihomo 相同，配置中无法识别的键在任何层级都会被忽略，`-t` 不会因此报错。拼错的键名同样被忽略，请留意对应选项是否生效。命名监听器只读取所属类型的选项，写给其他类型的字段同样被忽略。
 
@@ -145,7 +145,7 @@ proxy-providers:
 
 ## 入站认证与局域网监听
 
-开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`，`localhost` 按 `127.0.0.1` 处理。其他主机名不会解析，配置检查仍通过，但默认端口不会监听。
+开发版默认监听 `127.0.0.1`。开启 `allow-lan` 后，`bind-address: '*'` 监听 IPv4 和 IPv6，指定地址则限制到单个接口地址。IPv6 地址可写成 `'[::1]'`，`localhost` 按 `127.0.0.1` 处理。其他主机名不会解析，配置检查仍通过，但默认端口不会监听，每个非零端口记一条 `Start … server error: invalid network address: 主机:端口` 错误，之后 `GET /configs` 回显的端口为 `0`。
 
 ```yaml
 mixed-port: 7890
@@ -1803,7 +1803,7 @@ rules:
 
 默认将选择保存到配置目录的 `oxidepath-selected.json`，热重载及重启时恢复。已保存的成员从组内移除时，选择组的第一个可用成员。设置 `profile: {store-selected: false}` 会在重载和重启后回到配置指定的默认选择。使用 `mode: global` 时，流量交给 `GLOBAL` 组。未显式定义 `GLOBAL` 时，内核按配置顺序创建该组，默认选择 `DIRECT`。`fallback`、`url-test` 和 `load-balance` 在拨号遇到 `connection refused` 时会立即异步触发组健康检查（受 1 秒冷却节流），其他错误在 `timeout`（默认 5 秒）窗口内累计达到 `max-failed-times`（默认 5）次后触发检查并在单次拨号重试周期内切换节点。`fallback` 通过 `PUT /proxies/{组名}` 固定不存活成员时会同步探测，固定成员失效后自动清空固定状态；`url-test` 失效时保留固定记录直至 `DELETE /proxies/{组名}`。
 
-从 mihomo 迁移时，可沿用原配置目录。启动时若目录中有 mihomo 的 `cache.db`，程序会只读打开，导入代理组选择、`/storage` 内容、IPv4 和 IPv6 fake-IP 映射及代理订阅的流量信息，分别写入 `oxidepath-selected.json`、`oxidepath-storage.json`、`oxidepath-fakeip.json`、`oxidepath-fakeip6.json` 和 `oxidepath-subscriptions/`。已存在的同名文件不会被覆盖，因此导入只在首次启动时生效。mihomo 被强制结束时未保存 fake-IP 分配位置，此时与 mihomo 一样从头分配并丢弃旧映射。`cache.db` 损坏时忽略。订阅的 ETag 不导入，首次刷新会完整下载一次。`-t` 检查配置时不导入。
+从 mihomo 迁移时，可沿用原配置目录。启动时若目录中有 mihomo 的 `cache.db`，程序会只读打开，导入代理组选择、`/storage` 内容、IPv4 和 IPv6 fake-IP 映射及代理订阅的流量信息，分别写入 `oxidepath-selected.json`、`oxidepath-storage.json`、`oxidepath-fakeip.json`、`oxidepath-fakeip6.json` 和 `oxidepath-subscriptions/`。已存在的同名文件不会被覆盖，因此导入只在首次启动时生效。mihomo 被强制结束时未保存 fake-IP 分配位置，此时与 mihomo 一样从头分配并丢弃旧映射。`cache.db` 损坏时记 `warning` 级 `[CacheFile] import …` 日志后忽略。选择、DNS 缓存与 `/storage` 的读写失败同样记 `[CacheFile]` 前缀的 `warning` 日志。订阅的 ETag 不导入，首次刷新会完整下载一次。`-t` 检查配置时不导入。
 
 ## 加载代理订阅
 
@@ -1909,11 +1909,11 @@ oxidepath convert-ruleset domain text domains.txt domains.mrs
 oxidepath convert-ruleset domain mrs domains.mrs domains.txt
 ```
 
-远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。下载失败后与 mihomo 一样提前重试：间隔从 `min(10 秒, interval)` 起每次翻倍，不超过 `interval`，成功后恢复；启动时没有缓存而首次下载失败，或缓存早于一个间隔，会立即再下载一次。代理订阅使用相同的计时。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。下载失败后与 mihomo 一样提前重试：间隔从 `min(10 秒, interval)` 起每次翻倍，不超过 `interval`，成功后恢复；启动时没有缓存而首次下载失败，或缓存早于一个间隔，会立即再下载一次。代理订阅使用相同的计时。定时刷新与 `file` 订阅的文件变化会记日志：内容变化记 `info` 级 `[Provider] 名称's content update`，内容不变记 `debug` 级，失败记 `error` 级 `[Provider] 名称 pull error: 原因`，缓存过期时先记 `warning` 级强制刷新提示。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
 
 本地缓存早于 `interval` 时，启动后立即连续下载两次，与 mihomo 的强制刷新和随后到期的首个定时器一致。
 
-`file` 和 `http` 规则集可用 `path-in-bundle` 指定规则包内的路径。规则包是配置目录中名为 `BundleMRS.7z` 的 7z 归档，文件名不区分大小写。本地缓存缺失或无法解析时，先从规则包读取并按规则集的 `format` 解析，成功后写入 `path`，更新时间取包内条目的修改时间；规则包缺失、损坏、没有该路径或内容无效时，`http` 规则集回退到远程下载。包内路径用 `/` 分隔，不能以 `/` 开头或包含 `.`、`..` 元素。支持 LZMA、LZMA2、BCJ、Delta、Deflate、BZip2、PPMd、Zstandard、Brotli、LZ4 及 Copy 编码，不支持 BCJ2 和加密归档。
+`file` 和 `http` 规则集可用 `path-in-bundle` 指定规则包内的路径。规则包是配置目录中名为 `BundleMRS.7z` 的 7z 归档，文件名不区分大小写。本地缓存缺失或无法解析时，先从规则包读取并按规则集的 `format` 解析，成功后写入 `path`，更新时间取包内条目的修改时间；规则包缺失、损坏、没有该路径或内容无效时，`http` 规则集回退到远程下载。包内路径用 `/` 分隔，不能以 `/` 开头或包含 `.`、`..` 元素。支持 LZMA、LZMA2、BCJ、Delta、Deflate、BZip2、PPMd、Zstandard、Brotli、LZ4 及 Copy 编码，不支持 BCJ2 和加密归档。从规则包载入成功时记 `info` 级 `[Provider] 名称 extract successful from bundle file`，失败时记 `warning` 级 `read bundle file error` 及原因。
 
 ```yaml
 rule-providers:
@@ -2137,7 +2137,7 @@ secret: replace-with-a-secret
 
 `GET /memory` 支持 WebSocket 和逐行 JSON 的 HTTP 响应，每秒发送一次 `inuse` 和 `oslimit`。首帧两个字段均为零。Linux 后续帧的 `inuse` 返回进程驻留内存字节数，连接快照的 `memory` 字段复用最近一次采样。
 
-`GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送 TCP 与 UDP 转发事件和拨号失败。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
+`GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送进程记下的每条日志，包括 TCP 与 UDP 转发事件、拨号失败，以及重载配置、更新地理数据库等过程中的提示与错误。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
 
 进程按 `log-level` 把配置加载、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
 

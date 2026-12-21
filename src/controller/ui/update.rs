@@ -8,7 +8,11 @@ use flate2::read::GzDecoder;
 use tempfile::TempDir;
 use zip::ZipArchive;
 
-use crate::{rules::provider::remote::RemoteProvider, runtime::Snapshot};
+use crate::{config::LogLevel, rules::provider::remote::RemoteProvider, runtime::Snapshot};
+
+fn log(level: LogLevel, message: &str) {
+    crate::logging::print(level, message);
+}
 
 const DEFAULT_URL: &str = "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip";
 
@@ -53,14 +57,17 @@ impl Update {
         if let Some(name) = &self.name {
             destination.push(name);
         }
-        if automatic
-            && let Ok(mut entries) = tokio::fs::read_dir(&destination).await
-            && entries
-                .next_entry()
-                .await
-                .is_ok_and(|entry| entry.is_some())
-        {
-            return Ok(());
+        if automatic {
+            if let Ok(mut entries) = tokio::fs::read_dir(&destination).await
+                && entries
+                    .next_entry()
+                    .await
+                    .is_ok_and(|entry| entry.is_some())
+            {
+                log(LogLevel::Info, "UI already exists, skip downloading");
+                return Ok(());
+            }
+            log(LogLevel::Info, "External UI downloading ...");
         }
         let source = RemoteProvider::new(&self.url, String::new(), Default::default(), 0, false)
             .map_err(|error| format!("can't download file: {error}"))?;
@@ -76,6 +83,7 @@ impl Update {
 }
 
 fn install(directory: &Path, destination: &Path, contents: &[u8]) -> Result<(), String> {
+    let requested = destination;
     let (parent, name) = destination
         .parent()
         .zip(destination.file_name())
@@ -109,6 +117,12 @@ fn install(directory: &Path, destination: &Path, contents: &[u8]) -> Result<(), 
     let extract_error = |error| format!("can't extract compressed file: {error}");
     extract(contents, &extracted).map_err(extract_error)?;
     let source = archive_root(extracted).map_err(extract_error)?;
+    if !replace {
+        log(
+            LogLevel::Info,
+            &format!("dir {} does not exist, creating", requested.display()),
+        );
+    }
     replace_directory(temporary, &source, &destination, replace)
 }
 

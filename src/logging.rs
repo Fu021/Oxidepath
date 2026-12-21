@@ -9,12 +9,50 @@
 use std::{
     io::{IsTerminal, Write},
     sync::{
-        LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
 
+use tokio::sync::broadcast;
+
 use crate::config::LogLevel;
+
+/// 控制器 `/logs` 收到的一条日志。mihomo 的每条日志都先发给订阅者，再按 `log-level`
+/// 写标准输出，所以订阅者能收到被标准输出级别过滤掉的日志。
+#[derive(Clone)]
+pub struct LogEvent {
+    pub level: LogLevel,
+    pub message: Arc<str>,
+}
+
+static EVENTS: OnceLock<broadcast::Sender<LogEvent>> = OnceLock::new();
+
+pub(crate) fn subscribe() -> broadcast::Receiver<LogEvent> {
+    EVENTS
+        .get_or_init(|| broadcast::channel(1024).0)
+        .subscribe()
+}
+
+fn subscribers() -> Option<&'static broadcast::Sender<LogEvent>> {
+    EVENTS.get().filter(|events| events.receiver_count() > 0)
+}
+
+/// 记一条日志：有订阅者时推送给 `/logs`，级别允许时写标准输出。只在需要时生成消息。
+pub(crate) fn log(level: LogLevel, message: impl FnOnce() -> String) {
+    let events = subscribers();
+    let print = enabled(level);
+    if events.is_none() && !print {
+        return;
+    }
+    let message: Arc<str> = Arc::from(message());
+    if print {
+        write(level, &message);
+    }
+    if let Some(events) = events {
+        let _ = events.send(LogEvent { level, message });
+    }
+}
 
 static LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
 
@@ -37,11 +75,12 @@ pub(crate) fn enabled(level: LogLevel) -> bool {
     level != LogLevel::Silent && level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
-/// 按当前级别把一条日志写到标准输出。
+/// 记一条日志，同 [`log`]。
 pub(crate) fn print(level: LogLevel, message: &str) {
-    if !enabled(level) {
-        return;
-    }
+    log(level, || message.to_owned());
+}
+
+fn write(level: LogLevel, message: &str) {
     let line = format_line(level, message, &timestamp(chrono::Local::now()), *COLORED);
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(line.as_bytes());
@@ -53,6 +92,10 @@ pub(crate) fn print(level: LogLevel, message: &str) {
 pub(crate) fn print_bytes(level: LogLevel, message: &[u8]) {
     if let Ok(text) = std::str::from_utf8(message) {
         return print(level, text);
+    }
+    if let Some(events) = subscribers() {
+        let message = String::from_utf8_lossy(message).into();
+        let _ = events.send(LogEvent { level, message });
     }
     if !enabled(level) {
         return;

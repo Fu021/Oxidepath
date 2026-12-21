@@ -1,6 +1,7 @@
 """规则包：规则订阅的 `path-in-bundle` 从配置目录的 `BundleMRS.7z` 读取初始内容。
 
-归档由 `sevenzip.py` 生成，覆盖 LZMA2 与 Copy 编码、编码头部、文件名大小写和缺少归档。
+归档由 `sevenzip.py` 生成，覆盖 LZMA2 与 Copy 编码、编码头部、文件名大小写和缺少归档，以及解压成功或失败时的
+`[Provider]` 日志。
 """
 
 import argparse
@@ -124,7 +125,14 @@ def observe(binary, bundle_name, archive):
                     results[name] = value
                 hashed = [path for path in (root / "rules").iterdir() if path.name != ".keep"]
                 results["hashed"]["cache"] = [path.read_text() == BUNDLED for path in hashed]
+            results["log"] = provider_log(root, base)
     return results
+
+
+def provider_log(root, base):
+    from provider_log_cases import provider_log as lines
+
+    return [line.replace(str(root), "<dir>") for line in lines(root, base) if "[Provider]" in line]
 
 
 def exercise(binary):

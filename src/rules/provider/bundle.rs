@@ -85,8 +85,29 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// 读取包内文件，返回内容及条目记录的修改时间。
 pub(super) fn read(directory: &Path, path: &str) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
-    let mut reader = ArchiveReader::open(archive_path(directory), Password::empty())
-        .map_err(|error| invalid(format!("open bundle file error: {error}")))?;
+    let archive = archive_path(directory);
+    let opened = |error: String| invalid(format!("open bundle file error: sevenzip: {error}"));
+    let size = std::fs::metadata(&archive)
+        .and_then(|metadata| {
+            std::fs::File::open(&archive)?;
+            Ok(metadata.len())
+        })
+        .map_err(|error| {
+            let errno = crate::logging::go_errno(&error);
+            opened(format!(
+                "error opening: open {}: {errno}",
+                archive.display()
+            ))
+        })?;
+    // Go 的读取器先读 12 字节签名头，再读 20 字节起始头。
+    if (12..32).contains(&size) {
+        let eof = if size == 12 { "EOF" } else { "unexpected EOF" };
+        return Err(opened(format!(
+            "error initialising: sevenzip: error reading start header: {eof}"
+        )));
+    }
+    let mut reader = ArchiveReader::open(&archive, Password::empty())
+        .map_err(|error| opened(format!("error initialising: {error}")))?;
     if !valid_path(path) {
         return Err(invalid(format!(
             "open path in bundle file error: open {path}: invalid argument"

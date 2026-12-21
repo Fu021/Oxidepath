@@ -227,6 +227,24 @@ def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe
                 }
             finally:
                 connection.close()
+
+            # mihomo 的每条日志都推给 /logs，包括重载配置时的启动日志。
+            with websocket(port, "/logs?level=info", headers=AUTH) as (status, stream):
+                assert status == 101, status
+                with emit_logs_until_observed(lambda: probe(proxy, LOOPBACK, target, "1.1", "DIRECT")):
+                    read_frame(stream)
+                outcome = request(port, "/configs", "PUT", value={"path": ""})
+                assert outcome["status"] == 204, outcome
+                probe(proxy, LOOPBACK, target, "1.1", "DIRECT")
+                event = read_frame(stream)
+                while event["payload"].startswith("[TCP] "):
+                    event = read_frame(stream)
+                reload = []
+                while not event["payload"].startswith("[TCP] "):
+                    payload = re.sub(r"total time: [0-9.]+[a-zµ]+", "total time: <duration>", event["payload"])
+                    reload.append({**event, "payload": re.sub(r"127\.0\.0\.1:[0-9]+", "<address>", payload)})
+                    event = read_frame(stream)
+                results["controller-logs-reload"] = reload
     return results
 
 

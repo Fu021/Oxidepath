@@ -382,7 +382,10 @@ impl Shared {
             .config()
             .map_or(LogLevel::Warning, |config| config.log_level());
         if level >= LogLevel::Warning {
-            eprintln!("oxidepath: [EasyTier]({}) {message}", self.name);
+            crate::logging::print(
+                LogLevel::Warning,
+                &format!("[EasyTier]({}) {message}", self.name),
+            );
         }
     }
 

@@ -84,11 +84,15 @@ async fn hello() -> Json<Value> {
 async fn update_ui(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
     match runtime.update_ui(false).await {
         Ok(()) => Json(json!({ "status": "ok" })).into_response(),
-        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Err(message) => {
+            crate::logging::print(LogLevel::Warning, &message);
+            error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+        }
     }
 }
 
 async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
+    crate::logging::print(LogLevel::Info, "start update");
     // Like Go's `Query().Get`, the first value of each parameter wins.
     let query = request.uri().query().unwrap_or_default();
     let parameter = |name: &str| {
@@ -108,7 +112,6 @@ async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Requ
         }
     };
     let snapshot = runtime.snapshot();
-    let warn = snapshot.config.log_level() >= LogLevel::Warning;
     let result = upgrade::update(&snapshot, &executable, &channel, force)
         .await
         .and_then(|()| {
@@ -123,9 +126,7 @@ async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Requ
         )
             .into_response(),
         Err(message) => {
-            if warn {
-                eprintln!("oxidepath: {message}");
-            }
+            crate::logging::print(LogLevel::Warning, &message);
             error(StatusCode::INTERNAL_SERVER_ERROR, &message)
         }
     }

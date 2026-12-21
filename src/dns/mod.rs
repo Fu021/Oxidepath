@@ -449,7 +449,7 @@ impl FakePool {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             Err(error) => {
                 if warn {
-                    eprintln!("oxidepath: read fake-ip cache: {error}");
+                    read_failed(path, &error);
                 }
                 let _ = remove_file(path);
                 return;
@@ -459,7 +459,7 @@ impl FakePool {
             Ok(stored) => stored,
             Err(error) => {
                 if warn {
-                    eprintln!("oxidepath: read fake-ip cache: {error}");
+                    read_failed(path, &error);
                 }
                 let _ = remove_file(path);
                 return;
@@ -516,7 +516,13 @@ impl FakePool {
         if let Err(error) = save_fake_pool(path, &stored)
             && warn
         {
-            eprintln!("oxidepath: save fake-ip cache: {error}");
+            crate::logging::print(
+                LogLevel::Warning,
+                &format!(
+                    "[CacheFile] write cache to {} failed: {error}",
+                    path.display()
+                ),
+            );
         }
     }
 
@@ -612,6 +618,17 @@ fn remove_file(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// An unreadable fake-IP cache is discarded, as mihomo replaces an invalid cache file.
+fn read_failed(path: &Path, error: &dyn std::fmt::Display) {
+    crate::logging::print(
+        LogLevel::Warning,
+        &format!(
+            "[CacheFile] read cache from {} failed: {error}",
+            path.display()
+        ),
+    );
 }
 
 fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {

@@ -25,9 +25,9 @@ impl BoundPath {
             && let Err(error) = fs::remove_file(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            eprintln!(
-                "oxidepath: remove Unix controller {}: {error}",
-                self.path.display()
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("remove unix controller {}: {error}", self.path.display()),
             );
         }
     }

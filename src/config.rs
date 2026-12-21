@@ -532,7 +532,7 @@ impl Config {
             .into_iter()
             .map(|(name, provider)| {
                 let provider =
-                    RuleProvider::parse(provider, directory, etag_support, geodata.clone())
+                    RuleProvider::parse(&name, provider, directory, etag_support, geodata.clone())
                         .map_err(|error| format!("rule provider {name:?}: {error}"))?;
                 Ok::<_, String>((name, provider))
             })
@@ -735,10 +735,11 @@ impl Config {
     }
 
     pub fn restore_proxy_selection(&self) {
-        if let Err(error) = self.outbounds.restore_selection()
-            && self.log_level() >= LogLevel::Warning
-        {
-            eprintln!("oxidepath: read proxy selection: {error}");
+        if let Err(error) = self.outbounds.restore_selection() {
+            crate::logging::print(
+                LogLevel::Warning,
+                &format!("[CacheFile] read cache failed: {error}"),
+            );
         }
     }
 

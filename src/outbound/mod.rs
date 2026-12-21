@@ -1342,7 +1342,13 @@ impl Outbounds {
             && let Err(error) = save_selection(path, current)
             && warn
         {
-            eprintln!("oxidepath: save proxy selection: {error}");
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!(
+                    "[CacheFile] write cache to {} failed: {error}",
+                    path.display()
+                ),
+            );
         }
     }
 }

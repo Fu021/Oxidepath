@@ -590,7 +590,11 @@ impl ProxyProvider {
             {
                 file.proxies
             }
-            _ => super::subscription::parse(contents)?,
+            // mihomo 把 YAML 错误与分享链接的转换错误用逗号连起来。
+            parsed => super::subscription::parse(contents).map_err(|error| match parsed {
+                Err(yaml) => invalid(format!("{yaml}, {error}")),
+                Ok(_) => error,
+            })?,
         };
         Self::parse_values(&values, &self.directory, &self.filters, &self.overrides)
     }
@@ -770,16 +774,24 @@ impl ProxyProvider {
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
                 Ok(())
             }
-            Source::File(store) => self.refresh_file(store).await,
-            Source::Http { cache, remote, .. } => self.fetch(cache, remote, snapshot).await,
+            Source::File(store) => self.refresh_file(store).await.map(drop),
+            Source::Http { cache, remote, .. } => {
+                self.fetch(cache, remote, snapshot).await.map(drop)
+            }
         }
     }
 
-    async fn refresh_file(&self, store: &Store) -> io::Result<()> {
+    /// 返回内容是否变化。
+    async fn refresh_file(&self, store: &Store) -> io::Result<bool> {
         let (version, contents) = store.read_bytes().await?;
         let entries = self.parse_bytes(&contents)?;
+        let changed = self.changes(&contents);
         self.apply(entries, SystemTime::now(), Some(version), None, &contents);
-        Ok(())
+        Ok(changed)
+    }
+
+    fn changes(&self, contents: &[u8]) -> bool {
+        self.state.read().unwrap().hash != Some(crate::rules::provider::content_hash(contents))
     }
 
     async fn fetch(
@@ -787,7 +799,7 @@ impl ProxyProvider {
         cache: &Store,
         remote: &RemoteProvider,
         snapshot: &Snapshot,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let result = self.download(cache, remote, snapshot).await;
         if result.is_ok() {
             self.failures.store(0, Ordering::Release);
@@ -802,7 +814,7 @@ impl ProxyProvider {
         cache: &Store,
         remote: &RemoteProvider,
         snapshot: &Snapshot,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let _permit = DOWNLOAD_LIMIT.acquire().await.map_err(io::Error::other)?;
         let etag = if remote.etag_support() {
             let (mem_etag, hash) = {
@@ -836,18 +848,19 @@ impl ProxyProvider {
             Download::NotModified => {
                 let _ = cache.touch().await;
                 self.state.write().unwrap().updated_at = Some(SystemTime::now());
-                return Ok(());
+                return Ok(false);
             }
             Download::Changed { contents, etag } => (contents, etag),
         };
         let entries = self.parse_bytes(&contents)?;
         let hash = crate::rules::provider::content_hash(&contents);
+        let changed = self.changes(&contents);
         cache.write(&contents).await?;
         if remote.etag_support() {
             crate::rules::provider::store_etag(&self.directory, remote.url(), &hash, etag.as_ref());
         }
         self.apply(entries, SystemTime::now(), None, etag, &contents);
-        Ok(())
+        Ok(changed)
     }
 
     fn apply(
@@ -880,10 +893,12 @@ impl ProxyProvider {
                 let _active = active.read().await;
                 if let Ok(version) = store.version().await {
                     let _refresh = self.refresh.lock().await;
-                    if self.state.read().unwrap().observed.as_ref() != Some(&version)
-                        && self.refresh_file(store).await.is_err()
-                    {
-                        self.state.write().unwrap().observed = Some(version);
+                    if self.state.read().unwrap().observed.as_ref() != Some(&version) {
+                        let result = self.refresh_file(store).await;
+                        crate::rules::provider::log_update(&self.name, &result);
+                        if result.is_err() {
+                            self.state.write().unwrap().observed = Some(version);
+                        }
                     }
                 }
             },
@@ -901,9 +916,11 @@ impl ProxyProvider {
                     updated.elapsed().is_ok_and(|elapsed| elapsed > interval)
                 });
                 if stale {
+                    crate::rules::provider::log_stale(&self.name);
                     let _active = active.read().await;
                     let _refresh = self.refresh.lock().await;
-                    let _ = self.fetch(cache, remote, snapshot).await;
+                    let result = self.fetch(cache, remote, snapshot).await;
+                    crate::rules::provider::log_update(&self.name, &result);
                 }
                 loop {
                     let failures = self.failures.load(Ordering::Acquire);
@@ -920,7 +937,8 @@ impl ProxyProvider {
                         wait = remote::first_wait(interval, current);
                         continue;
                     }
-                    let _ = self.fetch(cache, remote, snapshot).await;
+                    let result = self.fetch(cache, remote, snapshot).await;
+                    crate::rules::provider::log_update(&self.name, &result);
                     wait = interval;
                 }
             }

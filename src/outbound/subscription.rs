@@ -68,7 +68,7 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
     if nodes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "subscription contains no supported proxy links",
+            "convert v2ray subscribe error: format invalid",
         ));
     }
     Ok(nodes)
