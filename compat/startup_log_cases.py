@@ -405,6 +405,12 @@ def exercise(binary):
     reloaded["dns"]["listen"] = f"{LOOPBACK}:99999"
     results["dns-listen-errors"] = run_case(binary, dns_listen, ports, check=True, reload=json.dumps(reloaded))
     ports = Ports("mixed")
+    ecs = {"mixed-port": ports["mixed"], "log-level": "debug",
+           "dns": {"enable": True, "nameserver": [f"{LOOPBACK}:1#ecs=bogus", f"tcp://{LOOPBACK}:2#ecs=192.0.2.9/24"],
+                   "default-nameserver": [f"{LOOPBACK}:3#ecs=2001:db8::1"],
+                   "nameserver-policy": {"a.test": f"tls://{LOOPBACK}:4#ecs=x"}}}
+    results["dns-ecs"] = run_case(binary, ecs, ports, check=True, reload=json.dumps(ecs))
+    ports = Ports("mixed")
     results["classical-invalid-rules"] = run_case(binary, {
         "mixed-port": ports["mixed"],
         "rule-providers": {"c": {"type": "inline", "behavior": "classical", "payload": CLASSICAL_INVALID}},

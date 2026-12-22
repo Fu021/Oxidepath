@@ -15,6 +15,8 @@ pub(crate) struct UpstreamWrapper {
     ecs: Option<IpNet>,
     ecs_override: bool,
     disable_types: BTreeSet<u16>,
+    /// The `ecs` value as mihomo logs it: the unmasked prefix, or the rejected text.
+    ecs_text: Option<Result<String, String>>,
 }
 
 impl UpstreamWrapper {
@@ -60,12 +62,31 @@ impl UpstreamWrapper {
                     IpNet::new(ip, prefix).expect("valid host prefix")
                 })
             });
-            if let Ok(prefix) = parsed {
-                wrapper.ecs = Some(prefix);
-                wrapper.ecs_override = ecs_override;
-            }
+            wrapper.ecs_text = Some(match parsed {
+                Ok(prefix) => {
+                    wrapper.ecs = Some(prefix);
+                    wrapper.ecs_override = ecs_override;
+                    Ok(raw.parse::<IpNet>().unwrap_or(prefix).to_string())
+                }
+                Err(_) => Err(raw.to_owned()),
+            });
         }
         Ok(wrapper)
+    }
+
+    /// The line mihomo logs for this upstream's `ecs` option when it builds the client.
+    pub(crate) fn ecs_log(&self, address: &str) -> Option<(crate::config::LogLevel, String)> {
+        use crate::config::LogLevel;
+        Some(match self.ecs_text.as_ref()? {
+            Ok(prefix) => (
+                LogLevel::Debug,
+                format!("DNS [{address}] config with ecs: {prefix}"),
+            ),
+            Err(raw) => (
+                LogLevel::Warning,
+                format!("DNS [{address}] config with invalid ecs: {raw}"),
+            ),
+        })
     }
 
     pub(crate) fn blocks_request(&self, request: &Message) -> bool {

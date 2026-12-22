@@ -359,6 +359,8 @@ pub(super) struct Upstreams {
     fallback: Option<Fallback>,
     /// Fallback servers awaiting their filter, which mihomo parses after the rest of `dns`.
     pending_fallback: Vec<Arc<Server>>,
+    /// Logged whenever a resolver is built from this configuration.
+    client_logs: Vec<(crate::config::LogLevel, String)>,
 }
 
 struct Bootstrap {
@@ -381,6 +383,7 @@ impl Upstreams {
         ipv6: bool,
         hosts: Arc<Hosts>,
     ) -> Result<Self, Box<dyn Error>> {
+        CLIENT_LOGS.with_borrow_mut(Vec::clear);
         // 检查次序与 mihomo `parseDNS` 相同，多处出错时报告同一条。
         if config.nameserver.is_empty() {
             return Err("if DNS configuration is turned on, NameServer cannot be empty".into());
@@ -480,6 +483,7 @@ impl Upstreams {
             policy,
             fallback: None,
             pending_fallback: fallback_servers,
+            client_logs: CLIENT_LOGS.with_borrow_mut(std::mem::take),
             bootstrap: Arc::new_cyclic(|weak| Bootstrap {
                 weak: weak.clone(),
                 resolver: OnceLock::new(),
@@ -502,6 +506,12 @@ impl Upstreams {
         let servers = std::mem::take(&mut self.pending_fallback);
         self.fallback = Fallback::parse(servers, config, geodata)?;
         Ok(())
+    }
+
+    pub(super) fn log_clients(&self) {
+        for (level, line) in &self.client_logs {
+            crate::logging::print(*level, line);
+        }
     }
 
     pub(super) fn bind_resolver(&self, resolver: Weak<Resolver>) {
@@ -681,6 +691,12 @@ impl std::fmt::Display for UnsupportedScheme {
 
 impl Error for UnsupportedScheme {}
 
+thread_local! {
+    /// Lines mihomo logs while building upstream clients, collected during parsing.
+    static CLIENT_LOGS: std::cell::RefCell<Vec<(crate::config::LogLevel, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn parse_servers(
     values: &[String],
     listen: Option<SocketAddr>,
@@ -703,6 +719,9 @@ fn parse_servers(
         })?;
         endpoint.check_listen(listen, field)?;
         let address = fallback::go_client_address(value);
+        if let Some(line) = wrapper.ecs_log(&address) {
+            CLIENT_LOGS.with_borrow_mut(|logs| logs.push(line));
+        }
         let server = Arc::new(Server {
             endpoint,
             selector,

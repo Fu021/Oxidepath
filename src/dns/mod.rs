@@ -891,6 +891,7 @@ pub(crate) enum Lookup {
 impl Resolver {
     pub fn new(config: &Arc<Config>, warn: bool) -> Option<Arc<Self>> {
         let dns = config.dns.as_ref()?;
+        dns.upstreams.log_clients();
         Some(Arc::new_cyclic(|weak| {
             dns.upstreams.bind_resolver(weak.clone());
             Self {
