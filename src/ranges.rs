@@ -43,25 +43,37 @@ impl<T: Bound> Ranges<T> {
         if input.is_empty() || input == "*" {
             return Ok(Self::default());
         }
+        let segments: Vec<_> = input.split(['/', ',']).collect();
+        if segments.len() > 28 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "intRanges error, too many ranges to use, maximum support 28 ranges",
+            ));
+        }
         let mut ranges = Vec::new();
-        for (index, segment) in input.split(['/', ',']).enumerate() {
-            if index >= 28 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "too many ranges",
-                ));
-            }
+        for segment in segments {
             if segment.is_empty() {
                 continue;
             }
             let segment = segment.trim();
-            let (start, end) = if segment.is_empty() {
-                (T::truncate(0), T::truncate(0))
-            } else if let Some((start, end)) = segment.split_once('-') {
-                (parse_bound(start)?, parse_bound(end)?)
-            } else {
-                let value = parse_bound(segment)?;
-                (value, value)
+            let invalid = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid range: {segment}"),
+                )
+            };
+            let bounds: Vec<_> = segment.split('-').collect();
+            let (start, end) = match bounds[..] {
+                _ if segment.is_empty() => (T::truncate(0), T::truncate(0)),
+                [value] => {
+                    let value = parse_bound(value).map_err(|_| invalid())?;
+                    (value, value)
+                }
+                [start, end] => (
+                    parse_bound(start).map_err(|_| invalid())?,
+                    parse_bound(end).map_err(|_| invalid())?,
+                ),
+                _ => return Err(invalid()),
             };
             ranges.push(start.min(end)..=start.max(end));
         }

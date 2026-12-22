@@ -63,6 +63,7 @@ enum Selector {
 impl RawPolicy {
     pub(super) fn compile(
         self,
+        adapter: &str,
         listen: Option<SocketAddr>,
         sources: RuleSources<'_>,
         respect_rules: bool,
@@ -110,8 +111,10 @@ impl RawPolicy {
                     if let Some(domains) = domains.take() {
                         selectors.push(Selector::Domains(domains));
                     }
+                    let site = sources.geodata.site(name)?;
+                    crate::rules::log_geosite(&site, name, adapter);
                     selectors.push(Selector::GeoSite {
-                        site: sources.geodata.site(name)?,
+                        site,
                         servers: Arc::clone(&servers),
                     });
                     continue;
@@ -131,6 +134,7 @@ impl RawPolicy {
                     if !provider.supports_domain_matching() {
                         return Err(format!("DNS nameserver policy requires a domain or classical rule set: {name:?}").into());
                     }
+                    provider.warn_partial("domain");
                     selectors.push(Selector::RuleSet {
                         name: name.to_owned(),
                         servers: Arc::clone(&servers),

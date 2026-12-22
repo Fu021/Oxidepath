@@ -158,7 +158,7 @@ authentication:
 skip-auth-prefixes: [192.168.1.20/32]
 ```
 
-用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。与 mihomo 相同，只有请求带 `Proxy-Connection: keep-alive` 时才保持连接，`Connection` 头不影响这一判断。与 mihomo 相同，每个请求头都按 Go 的请求读取器检查：某一行无法解析，或出现重复的 `Host`、无法解析或互相矛盾的 `Content-Length`、`chunked` 以外的 `Transfer-Encoding`、无法解析的目标地址时，HTTP 和混合端口直接断开连接，不返回错误响应，保活连接上的后续请求也是如此。`authentication` 的每项按第一个冒号拆分用户名和密码，没有冒号的条目被忽略，同名用户以最后一项为准。`Proxy-Authorization` 只读取第一个头，`Basic` 前缀不区分大小写但必须后跟一个空格，凭据按标准 Base64 解码，要求填充。SOCKS5 TCP 握手使用用户名和密码，用户名或密码为空时认证失败，所以密码为空的条目只能用于 HTTP 和 SOCKS4。开启认证后，无论客户端提供哪些方法，都要求用户名密码认证。只支持 CONNECT 和 UDP ASSOCIATE，BIND 或未知命令会直接断开连接，不返回错误应答。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。来源限制只作用于默认端口和未设 `users` 的命名 HTTP、SOCKS 与 mixed 监听器，透明代理（redir、tproxy）和端口转发不检查来源。
+用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。与 mihomo 相同，只有请求带 `Proxy-Connection: keep-alive` 时才保持连接，`Connection` 头不影响这一判断。与 mihomo 相同，每个请求头都按 Go 的请求读取器检查：某一行无法解析，或出现重复的 `Host`、无法解析或互相矛盾的 `Content-Length`、`chunked` 以外的 `Transfer-Encoding`、无法解析的目标地址时，HTTP 和混合端口直接断开连接，不返回错误响应，保活连接上的后续请求也是如此。`authentication` 的每项按第一个冒号拆分用户名和密码，没有冒号的条目被忽略，同名用户以最后一项为准。`Proxy-Authorization` 只读取第一个头，`Basic` 前缀不区分大小写但必须后跟一个空格，凭据按标准 Base64 解码，要求填充。HTTP 认证失败返回 403 并记 `info` 级 `Auth failed from 来源地址`，成功时记 `debug` 级 `Auth success from 来源地址 -> 用户名`。SOCKS5 TCP 握手使用用户名和密码，用户名或密码为空时认证失败，所以密码为空的条目只能用于 HTTP 和 SOCKS4。开启认证后，无论客户端提供哪些方法，都要求用户名密码认证。只支持 CONNECT 和 UDP ASSOCIATE，BIND 或未知命令会直接断开连接，不返回错误应答。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。来源限制只作用于默认端口和未设 `users` 的命名 HTTP、SOCKS 与 mixed 监听器，透明代理（redir、tproxy）和端口转发不检查来源。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 
@@ -1898,7 +1898,7 @@ rules:
   - MATCH,DIRECT
 ```
 
-在配置目录下的 `domains.yaml` 中写入 YAML `payload` 列表。与 mihomo 相同，YAML 规则文件按行读取：先找到以 `payload:` 或 `rules:` 开头的块列表，再逐行取条目，无法解析的行会被跳过。`payload: [a, b]` 这类单行写法读不到条目，只有一行且没有结尾换行时报 ``file must have a `payload` field``。每行一条规则的文件可使用 `format: text`，也可用 `type: inline` 在主配置中直接填写 `payload`。支持 `domain`、`ipcidr` 和兼容性矩阵所列的 `classical` 规则类型。本地文件会自动刷新。`GET /providers/rules` 列出已加载的规则集，`PUT /providers/rules/local` 立即刷新示例中的规则集。
+在配置目录下的 `domains.yaml` 中写入 YAML `payload` 列表。与 mihomo 相同，YAML 规则文件按行读取：先找到以 `payload:` 或 `rules:` 开头的块列表，再逐行取条目，无法解析的行会被跳过。`payload: [a, b]` 这类单行写法读不到条目，只有一行且没有结尾换行时报 ``file must have a `payload` field``。每行一条规则的文件可使用 `format: text`，也可用 `type: inline` 在主配置中直接填写 `payload`。支持 `domain`、`ipcidr` 和兼容性矩阵所列的 `classical` 规则类型。`classical` 规则集可包含 `AND`、`OR`、`NOT` 逻辑规则，不能包含 `MATCH`、`RULE-SET` 和 `SUB-RULE`，空条目会被跳过。无法解析的条目记 `warning` 级 `parse classical rule [条目] error: 原因` 后跳过。在 `nameserver-policy`、`fake-ip-filter` 和嗅探的域名、地址列表中引用 `classical` 规则集时，只用到其中的域名或 IP 规则，启动时记一条 warning 提示。本地文件会自动刷新。`GET /providers/rules` 列出已加载的规则集，`PUT /providers/rules/local` 立即刷新示例中的规则集。
 
 用 `format: mrs` 从本地文件或 HTTP(S) URL 加载二进制 `domain` 或 `ipcidr` 规则集。Oxidepath 读取 mihomo 生成的 MRS v1 文件，每个文件的解压上限是 128 MiB。刷新失败时保留活动规则和上一次有效下载。
 
@@ -1909,7 +1909,7 @@ oxidepath convert-ruleset domain text domains.txt domains.mrs
 oxidepath convert-ruleset domain mrs domains.mrs domains.txt
 ```
 
-远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。下载失败后与 mihomo 一样提前重试：间隔从 `min(10 秒, interval)` 起每次翻倍，不超过 `interval`，成功后恢复；启动时没有缓存而首次下载失败，或缓存早于一个间隔，会立即再下载一次。代理订阅使用相同的计时。定时刷新与 `file` 订阅的文件变化会记日志：内容变化记 `info` 级 `[Provider] 名称's content update`，内容不变记 `debug` 级，失败记 `error` 级 `[Provider] 名称 pull error: 原因`，缓存过期时先记 `warning` 级强制刷新提示。`path` 指定配置目录下的缓存路径，`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
+远程规则集使用 `type: http` 和 `http://` 或 `https://` 的 `url`，可用 `interval` 指定刷新间隔（秒）。下载使用本地缓存、TLS 证书验证、HTTP 重定向（最多 10 跳，跨主机自动剥离 `Authorization`、`Cookie` 和 `Proxy-Authorization`，同主机换端口保留）和跨重启持久化的 ETag 条件请求（默认 `etag-support: true`，在配置目录的 `oxidepath-etag.json` 中记录内容 SHA-256 与 ETag；本地缓存被外部修改、缺失或设为 `etag-support: false` 时跳过 `If-None-Match`，代理订阅共用同一机制）。下载失败后与 mihomo 一样提前重试：间隔从 `min(10 秒, interval)` 起每次翻倍，不超过 `interval`，成功后恢复；启动时没有缓存而首次下载失败，或缓存早于一个间隔，会立即再下载一次。代理订阅使用相同的计时。定时刷新与 `file` 订阅的文件变化会记日志：内容变化记 `info` 级 `[Provider] 名称's content update`，内容不变记 `debug` 级，失败记 `error` 级 `[Provider] 名称 pull error: 原因`，缓存过期时先记 `warning` 级强制刷新提示。`path` 指定配置目录下的缓存路径，缺失的目录按 `0755`、新缓存文件按 `0666` 减去 umask 创建，覆盖已有缓存时保留其权限（地理数据库按 `0644`，选择、存储与 fake-IP 记录同订阅缓存）。`header` 设置请求头，`size-limit` 限制下载字节数。`proxy` 可指定节点、代理组或 `DIRECT`，不指定时使用当前模式和规则；解析域名时使用配置的 DNS。
 
 本地缓存早于 `interval` 时，启动后立即连续下载两次，与 mihomo 的强制刷新和随后到期的首个定时器一致。
 
@@ -2139,6 +2139,6 @@ secret: replace-with-a-secret
 
 `GET /logs` 通过 WebSocket 或逐行 JSON 的 HTTP 响应发送进程记下的每条日志，包括 TCP 与 UDP 转发事件、拨号失败，以及重载配置、更新地理数据库等过程中的提示与错误。`level` 可为 `debug`、`info`、`warning`、`error` 或 `silent`，省略时使用 `info`。用 `format=structured` 返回本地时间、级别、消息和字段数组，默认使用 `type` 与 `payload`。订阅的级别与进程日志级别独立。
 
-进程按 `log-level` 把配置加载、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
+进程按 `log-level` 把配置加载、缺少配置文件时创建初始配置的提示、`hosts` 中无效域名被跳过、已弃用的 `sniffer.sniffing` 与 `dns.fallback-filter.geosite` 的告警、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
 
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。

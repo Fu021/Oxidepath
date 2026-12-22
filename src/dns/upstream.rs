@@ -343,7 +343,13 @@ impl Upstreams {
             .proxy_server_nameserver_policy
             .take()
             .unwrap_or_default()
-            .compile(listen, sources, false, config.prefer_h3)?;
+            .compile(
+                "dns.proxy-server-nameserver-policy",
+                listen,
+                sources,
+                false,
+                config.prefer_h3,
+            )?;
         if proxy_policy.is_some() && proxy.is_empty() {
             return Err(
                 "dns.proxy-server-nameserver-policy requires proxy-server-nameserver".into(),
@@ -365,7 +371,13 @@ impl Upstreams {
                 .nameserver_policy
                 .take()
                 .unwrap_or_default()
-                .compile(listen, sources, config.respect_rules, config.prefer_h3)?,
+                .compile(
+                    "dns.nameserver-policy",
+                    listen,
+                    sources,
+                    config.respect_rules,
+                    config.prefer_h3,
+                )?,
             fallback: Fallback::parse(config, listen, sources.geodata)?,
             bootstrap: Arc::new_cyclic(|weak| Bootstrap {
                 weak: weak.clone(),

@@ -170,6 +170,12 @@ struct Addresses {
 impl RawSniffer {
     pub fn parse(self, sources: RuleSources<'_>) -> Result<Sniffer, Box<dyn Error>> {
         let probes = if self.sniff.is_empty() {
+            if self.enable && !self.sniffing.is_empty() {
+                crate::logging::print(
+                    crate::config::LogLevel::Warning,
+                    "Deprecated: Use Sniff instead",
+                );
+            }
             let ports = ranges(&self.port_whitelist)?;
             self.sniffing
                 .into_iter()
@@ -194,10 +200,18 @@ impl RawSniffer {
             probes,
             force_dns_mapping: self.force_dns_mapping,
             parse_pure_ip: self.parse_pure_ip,
-            force_domain: Domains::parse(self.force_domain, sources)?,
-            skip_domain: Domains::parse(self.skip_domain, sources)?,
-            skip_source: Addresses::parse(self.skip_src_address, sources)?,
-            skip_destination: Addresses::parse(self.skip_dst_address, sources)?,
+            force_domain: Domains::parse(self.force_domain, sources, "sniffer.force-domain")?,
+            skip_domain: Domains::parse(self.skip_domain, sources, "sniffer.skip-domain")?,
+            skip_source: Addresses::parse(
+                self.skip_src_address,
+                sources,
+                "sniffer.skip-src-address",
+            )?,
+            skip_destination: Addresses::parse(
+                self.skip_dst_address,
+                sources,
+                "sniffer.skip-dst-address",
+            )?,
             failures: Mutex::new(LruCache::new(FAILURE_CAPACITY)),
         })
     }
@@ -246,13 +260,19 @@ impl Probe {
 }
 
 impl Domains {
-    fn parse(values: Vec<String>, sources: RuleSources<'_>) -> Result<Self, Box<dyn Error>> {
+    fn parse(
+        values: Vec<String>,
+        sources: RuleSources<'_>,
+        adapter: &str,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut result = Self::default();
         for value in values {
             match value.split_once(':') {
                 Some((kind, names)) if kind.eq_ignore_ascii_case("geosite") => {
                     for name in names.split(',') {
-                        result.sites.push(sources.geodata.site(name)?);
+                        let site = sources.geodata.site(name)?;
+                        crate::rules::log_geosite(&site, name, adapter);
+                        result.sites.push(site);
                     }
                 }
                 Some((kind, names)) if kind.eq_ignore_ascii_case("rule-set") => {
@@ -279,13 +299,19 @@ impl Domains {
 }
 
 impl Addresses {
-    fn parse(values: Vec<String>, sources: RuleSources<'_>) -> Result<Self, Box<dyn Error>> {
+    fn parse(
+        values: Vec<String>,
+        sources: RuleSources<'_>,
+        adapter: &str,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut result = Self::default();
         for value in values {
             match value.split_once(':') {
                 Some((kind, names)) if kind.eq_ignore_ascii_case("geoip") => {
                     for name in names.split(',') {
-                        result.regions.push(sources.geodata.ip(name)?);
+                        let region = sources.geodata.ip(name)?;
+                        crate::rules::log_geoip(&region, adapter);
+                        result.regions.push(region);
                     }
                 }
                 Some((kind, names)) if kind.eq_ignore_ascii_case("rule-set") => {
@@ -328,6 +354,7 @@ fn rule_sets(
             if !supported {
                 return Err(format!("incompatible sniffer rule set {name:?}").into());
             }
+            provider.warn_partial(if domains { "domain" } else { "ip" });
             Ok(name.to_owned())
         })
         .collect()

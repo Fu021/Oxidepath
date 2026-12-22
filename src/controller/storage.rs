@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     error::Error,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -132,8 +132,8 @@ impl Store {
             .path
             .parent()
             .ok_or_else(|| io::Error::other("missing storage directory"))?;
-        fs::create_dir_all(directory)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        crate::files::create_dir_all(directory)?;
+        let mut temporary = crate::files::temporary_for(&self.path, crate::files::FILE_MODE)?;
         serde_json::to_writer(temporary.as_file_mut(), &updated).map_err(io::Error::other)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&self.path).map_err(|error| error.error)?;

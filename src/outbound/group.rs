@@ -279,9 +279,13 @@ impl Group {
         let trigger = if immediate {
             true
         } else {
+            let name = &self.options.name;
             let mut state = self.failed_state.lock().unwrap();
             state.times = state.times.saturating_add(1);
             if state.times == 1 {
+                crate::logging::log(crate::config::LogLevel::Debug, || {
+                    format!("ProxyGroup: {name} first failed")
+                });
                 state.first_at = Some(Instant::now());
                 false
             } else if state
@@ -291,7 +295,18 @@ impl Group {
                 state.times = 0;
                 false
             } else {
-                state.times >= self.max_failed_times()
+                let times = state.times;
+                crate::logging::log(crate::config::LogLevel::Debug, || {
+                    format!("ProxyGroup: {name} failed count: {times}")
+                });
+                let trigger = times >= self.max_failed_times();
+                if trigger {
+                    crate::logging::print(
+                        crate::config::LogLevel::Warning,
+                        &format!("because {name} failed multiple times, activate health check"),
+                    );
+                }
+                trigger
             }
         };
         if trigger {

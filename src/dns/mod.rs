@@ -636,8 +636,8 @@ fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    crate::files::create_dir_all(directory)?;
+    let mut file = crate::files::temporary_for(path, crate::files::FILE_MODE)?;
     serde_json::to_writer(file.as_file_mut(), stored)?;
     file.write_all(b"\n")?;
     file.as_file().sync_all()?;

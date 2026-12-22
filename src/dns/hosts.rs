@@ -229,8 +229,15 @@ impl Hosts {
                 }
                 Err(_) => return Err(format!("hosts {pattern:?}: invalid IP list").into()),
             };
-            if let Ok(pattern) = validate_domain_pattern(&pattern) {
-                hosts.root.insert_pattern(&pattern, value);
+            match validate_domain_pattern(&pattern) {
+                Ok(pattern) => hosts.root.insert_pattern(&pattern, value),
+                Err(reason) => crate::logging::print(
+                    crate::config::LogLevel::Warning,
+                    &format!(
+                        "skip invalid hosts entry: invalid domain {}: {reason}",
+                        crate::logging::go_quote(&pattern)
+                    ),
+                ),
             }
         }
         hosts.check_cycles(&hosts.root)?;

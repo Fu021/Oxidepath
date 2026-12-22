@@ -65,12 +65,16 @@ impl Filter {
                     match (prefix.to_ascii_lowercase().as_str(), fields.next()) {
                         ("rule-set", Some(names)) => {
                             for name in names.split(',') {
-                                rule_sets.push(rule_set(name, sources.providers)?);
+                                let name = rule_set(name, sources.providers)?;
+                                sources.providers[&name].warn_partial("domain");
+                                rule_sets.push(name);
                             }
                         }
                         ("geosite", Some(names)) => {
                             for name in names.split(',') {
-                                geosites.push(sources.geodata.site(name)?);
+                                let site = sources.geodata.site(name)?;
+                                crate::rules::log_geosite(&site, name, "dns.fake-ip-filter");
+                                geosites.push(site);
                             }
                         }
                         _ if !patterns.insert(&value) => {
@@ -125,6 +129,7 @@ impl Rule {
             .map(|field| field.trim_matches(' '))
             .collect();
         let kind = fields[0].to_ascii_uppercase();
+        let mut classical = None;
         let (matcher, action) = match (kind.as_str(), &fields[1..]) {
             ("MATCH", [action, ..]) => (Matcher::Any, *action),
             ("DOMAIN-REGEX", [payload @ .., action]) => (
@@ -135,23 +140,29 @@ impl Rule {
                 )?),
                 *action,
             ),
-            ("RULE-SET", [name, action, ..]) => (
-                Matcher::RuleSet(rule_set(name, sources.providers)?),
-                *action,
-            ),
-            (_, [payload, action, ..]) => (
-                Matcher::Domain(Condition::parse_domain(&kind, payload, sources.geodata)?),
-                *action,
-            ),
+            ("RULE-SET", [name, action, ..]) => {
+                let name = rule_set(name, sources.providers)?;
+                classical = Some(name.clone());
+                (Matcher::RuleSet(name), *action)
+            }
+            (_, [payload, action, ..]) => {
+                let condition = Condition::parse_domain(&kind, payload, sources.geodata)?;
+                condition.log_initial(payload, action);
+                (Matcher::Domain(condition), *action)
+            }
             _ => return Err("missing fake-IP filter rule payload or action".into()),
         };
+        let synthesize = match action.to_ascii_lowercase().as_str() {
+            "fake-ip" => true,
+            "real-ip" => false,
+            _ => return Err(format!("invalid fake-IP filter action {action:?}").into()),
+        };
+        if let Some(name) = classical {
+            sources.providers[&name].warn_fake_ip_rule();
+        }
         Ok(Self {
             matcher,
-            synthesize: match action.to_ascii_lowercase().as_str() {
-                "fake-ip" => true,
-                "real-ip" => false,
-                _ => return Err(format!("invalid fake-IP filter action {action:?}").into()),
-            },
+            synthesize,
         })
     }
 }

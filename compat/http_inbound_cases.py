@@ -306,6 +306,35 @@ class ForwardHttpRelay(socketserver.StreamRequestHandler):
             relay(self.connection, target)
 
 
+def exercise_http_auth_log(binary, running_service):
+    """认证失败记 info 级 `Auth failed from 来源`，成功记 debug 级 `Auth success from 来源 -> 用户`。"""
+    import re
+
+    mixed, = available_ports(1)
+    config = (
+        f"mixed-port: {mixed}\nlog-level: debug\nhosts: {{forward.test: 127.0.0.1}}\n"
+        "rules: ['MATCH,DIRECT']\n" + credentials("forward:pass")
+    )
+    with forward_origin() as origin, running_service(binary, config, mixed) as directory:
+        url = f"http://forward.test:{origin.server_port}"
+        wait_for_tunnel(LOOPBACK, mixed, basic("forward:pass"))
+        statuses = []
+        for authorization in (basic("wrong:pass"), basic("forward:pass"), "Basic !!"):
+            client = HTTPConnection(LOOPBACK, mixed, timeout=TIMEOUT)
+            try:
+                statuses.append(forward(
+                    client, "GET", url + "/get", headers={"Proxy-Authorization": authorization},
+                )["status"])
+            finally:
+                client.close()
+        lines = []
+        for raw in (Path(directory) / "proxy.log").read_text(encoding="utf-8").splitlines():
+            match = re.search(r'level=(\w+) msg="?(Auth [^"]*)', raw)
+            if match:
+                lines.append(f"{match[1]} {re.sub(r'127.0.0.1:[0-9]+', '<client>', match[2])}")
+    return {"http-inbound-auth-log": {"statuses": statuses, "lines": sorted(set(lines))}}
+
+
 def relay(client, origin):
     sockets = (client, origin)
     while ready := select.select(sockets, [], [], TIMEOUT)[0]:

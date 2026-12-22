@@ -63,7 +63,7 @@ from group_resilience_cases import exercise_group_resilience
 from tls_ca_and_experimental_cases import exercise_tls_ca_and_experimental
 from legacy_inbound_cases import exercise_legacy_inbound
 from ntp_cases import exercise_clock_skew, exercise_ntp, exercise_ntp_log
-from provider_log_cases import exercise_provider_log
+from provider_log_cases import exercise_provider_file_modes, exercise_provider_log
 from cli_tools_cases import exercise_cli_tools
 from age_cases import exercise_age
 from easytier_cases import exercise_easytier, exercise_easytier_config
@@ -91,7 +91,9 @@ from doq_cases import exercise_doq
 from dot_cases import exercise_dot, exercise_dot_sessions
 from fakeip_cache_cases import exercise_fakeip_and_cache
 from general_options_cases import exercise_general_options
-from geodata_update_cases import exercise_geodata_load_log, exercise_geodata_updates
+from geodata_update_cases import (
+    exercise_geodata_load_log, exercise_geodata_option_log, exercise_geodata_updates,
+)
 from geoip_cases import exercise_geodata_reload, exercise_geoip
 from geosite_cases import exercise_geosite
 from grpc_pool_cases import exercise_grpc_config, exercise_grpc_pool
@@ -101,6 +103,7 @@ from health_cases import (
     exercise_lazy_provider, exercise_provider_group_url,
 )
 from http_inbound_cases import (
+    exercise_http_auth_log,
     exercise_http_inbound, exercise_http_inbound_outbound, exercise_http_inbound_tls,
 )
 from http_outbound_cases import exercise_http_outbound, exercise_http_outbound_tls
@@ -126,7 +129,7 @@ from inbound_tcp_options_cases import exercise_inbound_tcp_options
 from local_node_cases import exercise_local_nodes
 from linux_daily_cases import exercise_linux_daily
 from load_balance_cases import exercise_load_balance
-from logical_rule_cases import exercise_logical_rules
+from logical_rule_cases import exercise_classical_logical_rules, exercise_logical_rules
 from mrs_cases import exercise_mrs, mrs_fixtures
 from convert_ruleset_cases import exercise_convert_ruleset
 from named_switch_cases import exercise_named_switch, verify_partial_removal
@@ -1035,6 +1038,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_routing(binary))
     results.update(exercise_ip_suffix(binary))
     results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
+    results.update(exercise_classical_logical_rules(binary, running_service))
     results.update(exercise_pass_policies(binary, running_service, socks_address))
     results.update(exercise_rematch(binary, running_service, check_config, socks_address))
     results.update(exercise_reject_drop(
@@ -1095,6 +1099,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_clock_skew(binary, reference, running_service))
     results.update(exercise_ntp_log(binary, running_service))
     results.update(exercise_provider_log(binary, running_service))
+    results.update(exercise_provider_file_modes(binary, running_service))
     with dns_upstream() as upstream:
         results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
     results.update(exercise_fake_ip_rules(binary, running_service, check_config))
@@ -1114,6 +1119,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
     ))
     results.update(exercise_geodata_load_log(binary, running_service))
+    results.update(exercise_geodata_option_log(binary, running_service))
     results.update(exercise_fake_ip_routing(binary))
     results.update(exercise_fakeip_and_cache(
         binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
@@ -1129,6 +1135,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_tunnels(binary, running_service, check_config))
     results.update(exercise_named_listener_tls(binary, running_service, socks_address))
     results.update(exercise_http_inbound(binary, running_service))
+    results.update(exercise_http_auth_log(binary, running_service))
     results.update(exercise_http_inbound_outbound(binary, running_service))
     results.update(exercise_http_inbound_tls(binary, running_service))
     results.update(exercise_controller(

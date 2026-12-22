@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import socket
 import threading
 import time
@@ -420,7 +421,7 @@ def exercise_group_resilience(binary, running_service, check_config, echo_origin
                     }],
                     "rules": ["MATCH,FB"],
                 }
-                with running_service(binary, json.dumps(cfg), mixed):
+                with running_service(binary, json.dumps(cfg), mixed) as directory:
                     wait_for_controller(ctrl)
                     _wait_until(lambda: probe_state["hits"].get("/mft", 0) >= 2, timeout=3.0)
                     time.sleep(1.15)
@@ -446,6 +447,11 @@ def exercise_group_resilience(binary, running_service, check_config, echo_origin
                         "now": controller_request(ctrl, "/proxies/FB")["body"]["now"],
                         "followup-ok": followup,
                     }
+                    log = (Path(directory) / "proxy.log").read_text(encoding="utf-8")
+                    results[f"group-on-dial-failed-max-failed-times-{label}-log"] = sorted({
+                        line.split("msg=", 1)[1] for line in log.splitlines()
+                        if "activate health check" in line
+                    })
             finally:
                 p1.close()
                 p2.close()

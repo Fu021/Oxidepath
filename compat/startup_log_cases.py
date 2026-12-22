@@ -4,7 +4,8 @@
 覆盖配置解析的开始、地理数据实现与完成耗时（耗时归一化），认证、嗅探、TCP 并发与路由标记，DNS、控制器、
 顶层 HTTP/SOCKS/混合/透明代理端口、旧式入站、端口转发与各类命名监听器的监听地址（多端口与 TCP+UDP 的排列），
 订阅初始化与退出提示；端口被占用、无权绑定透明代理、监听器设置有误（缺少证书、证书文件不存在、REALITY
-密钥与 short-id、Snell v6 模式与密钥、client-auth、ECH 密钥、未知加密方法）与 `bind-address` 不是 IP 时的启动错误，启动时解析失败的
+密钥与 short-id、Snell v6 模式与密钥、client-auth、ECH 密钥、未知加密方法）与 `bind-address` 不是 IP 时的启动错误，classical 规则集的逐条解析告警、在只取域名或 IP 的位置引用 classical
+规则集、无效 hosts 条目与已弃用的 `sniffing` 告警，缺少配置文件时创建初始配置的提示，启动时解析失败的
 `fatal` 日志与退出码，以及 `warning` 级别和重载解析失败。端口、配置目录按名称归一化，行按排序后比较，
 因为固定版在多个 goroutine 中启动监听器，相对顺序不固定。用例假定以非 root 用户运行。
 """
@@ -30,6 +31,15 @@ from reload_cases import available_ports  # noqa: E402
 EXPECTED = Path(__file__).resolve().parent / "startup_log_expected.json"
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 REALITY_KEY = "SMGcv-4-U2mJMVL7xmTmaUi2WSOmDMdIOgN9R-xMeVc"
+# classical 规则集逐条解析，错误的条目记 warning 后跳过。
+CLASSICAL_INVALID = [
+    "BOGUS,x", "IP-CIDR,notacidr", "IP-CIDR,192.0.2.1/33", "MATCH", "MATCH,x", "RULE-SET,x",
+    "SUB-RULE,(DOMAIN,a),s", "DST-PORT,abc", "DST-PORT,70000", "SRC-PORT,1-", "DOMAIN", "NETWORK,foo",
+    "IN-PORT,99999", "DSCP,64", "DSCP,abc", "UID,abc", "AND,((DOMAIN,a))", "AND,(DOMAIN,a)",
+    "OR,((BOGUS,a),(DOMAIN,b))", "NOT,((DOMAIN,a),(DOMAIN,b))", "DOMAIN-REGEX,(", "IP-SUFFIX,192.0.2.4/99",
+    "PROCESS-PATH-REGEX,(", "DOMAIN-WILDCARD,a..b", "IN-TYPE,bogus", "IP-CIDR6,192.0.2.1/8", "SRC-IP-CIDR,x",
+    "DOMAIN,a.test", "",
+]
 LINE = re.compile(r'^time="[^"]*" level=(?P<level>\w+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|\S*)$')
 SETTLE = 3.0
 
@@ -284,7 +294,8 @@ def run_case(binary, config, ports, *, busy=(), check=False, reload=None):
     with tempfile.TemporaryDirectory() as raw_directory:
         directory = Path(raw_directory).resolve()
         certificate(directory)
-        (directory / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+        if config is not None:
+            (directory / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         holders = []
         try:
             for name, kind in busy:
@@ -359,6 +370,32 @@ def exercise(binary):
         "mixed-port": ports["mixed"], "port": ports["http"], "socks-port": ports["socks"],
         "allow-lan": True, "bind-address": "bad.invalid",
     }, ports, check=True)
+    ports = Ports("mixed", "dns")
+    classical = {"c": {"type": "inline", "behavior": "classical", "payload": ["DOMAIN,a.test"]}}
+    results["config-warnings"] = run_case(binary, {
+        "mixed-port": ports["mixed"], "rule-providers": classical,
+        "hosts": {"a..b": "192.0.2.1", "+.": "192.0.2.1", "ok.test": "192.0.2.1"},
+        "dns": {"enable": True, "listen": f"{LOOPBACK}:{ports['dns']}", "enhanced-mode": "fake-ip",
+                "nameserver": [f"{LOOPBACK}:1"], "nameserver-policy": {"rule-set:c": f"{LOOPBACK}:2"},
+                "fake-ip-filter": ["rule-set:c"]},
+        "sniffer": {"enable": True, "sniffing": ["tls"], "skip-domain": ["rule-set:c"],
+                    "skip-dst-address": ["rule-set:c"]},
+        "rules": ["RULE-SET,c,DIRECT", "MATCH,DIRECT"],
+    }, ports, check=True)
+    ports = Ports("mixed", "dns")
+    results["fake-ip-filter-rule-classical"] = run_case(binary, {
+        "mixed-port": ports["mixed"], "rule-providers": classical,
+        "dns": {"enable": True, "listen": f"{LOOPBACK}:{ports['dns']}", "enhanced-mode": "fake-ip",
+                "fake-ip-filter-mode": "rule", "nameserver": [f"{LOOPBACK}:1"],
+                "fake-ip-filter": ["RULE-SET,c,real-ip", "MATCH,fake-ip"]},
+    }, ports, check=True)
+    ports = Ports("mixed")
+    results["classical-invalid-rules"] = run_case(binary, {
+        "mixed-port": ports["mixed"],
+        "rule-providers": {"c": {"type": "inline", "behavior": "classical", "payload": CLASSICAL_INVALID}},
+        "rules": ["RULE-SET,c,DIRECT", "MATCH,DIRECT"],
+    }, ports, check=True)
+    results["initial-config"] = run_case(binary, None, Ports())
     ports = Ports("mixed")
     certificates = {"mixed-port": ports["mixed"], "tls": {"custom-certifactes": ["", "bogus certificate"]}}
     results["custom-certificates"] = run_case(

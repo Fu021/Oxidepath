@@ -207,7 +207,7 @@ impl IpMatcher {
     }
 }
 
-enum Match {
+pub(crate) enum Match {
     Condition(Condition),
     RuleSet {
         name: String,
@@ -236,25 +236,39 @@ struct RuleStats {
     miss_at: Option<SystemTime>,
 }
 
+/// mihomo 载入 GeoSite 条件时的提示；`adapter` 是规则目标或配置项名称，如 `dns.fake-ip-filter`。
+pub(crate) fn log_geosite(site: &geodata::GeoSite, name: &str, adapter: &str) {
+    crate::logging::print(
+        crate::config::LogLevel::Info,
+        &format!(
+            "Finished initial GeoSite rule {name} => {adapter}, records: {}",
+            site.records()
+        ),
+    );
+}
+
+/// mihomo 只在 dat 模式下记载入 GeoIP 条件的提示。
+pub(crate) fn log_geoip(region: &geodata::GeoIp, adapter: &str) {
+    if let Some(records) = region.records() {
+        crate::logging::print(
+            crate::config::LogLevel::Info,
+            &format!(
+                "Finished initial GeoIP rule {} => {adapter}, records: {records}",
+                region.country
+            ),
+        );
+    }
+}
+
 impl Condition {
     /// mihomo logs every GEOSITE rule, and every dat-mode GEOIP rule, once it
     /// is built; logical sub-rules and rule-set entries have no adapter.
-    pub(super) fn log_initial(&self, payload: &str, adapter: &str) {
-        let message = match self {
-            Self::GeoSite(site) => format!(
-                "Finished initial GeoSite rule {payload} => {adapter}, records: {}",
-                site.records()
-            ),
-            Self::GeoIp { region, .. } => match region.records() {
-                Some(records) => format!(
-                    "Finished initial GeoIP rule {} => {adapter}, records: {records}",
-                    region.country
-                ),
-                None => return,
-            },
-            _ => return,
-        };
-        crate::logging::print(crate::config::LogLevel::Info, &message);
+    pub(crate) fn log_initial(&self, payload: &str, adapter: &str) {
+        match self {
+            Self::GeoSite(site) => log_geosite(site, payload, adapter),
+            Self::GeoIp { region, .. } => log_geoip(region, adapter),
+            _ => {}
+        }
     }
 
     fn description(&self) -> (&'static str, String) {
@@ -323,13 +337,14 @@ impl Condition {
         geodata: &Geodata,
     ) -> Result<Self, Box<dyn Error>> {
         if payload.is_empty() {
-            return Err("missing rule payload".into());
+            return Err(format!("missing subsequent parameters: {kind}").into());
         }
         Ok(match kind {
             "DST-PORT" | "SRC-PORT" | "IN-PORT" => {
-                let ranges = U16Ranges::parse(payload)?;
+                let ranges = U16Ranges::parse(payload)
+                    .map_err(|error| format!("payloadRule error, {error}"))?;
                 if ranges.is_empty() {
-                    return Err("missing port range".into());
+                    return Err("payloadRule error".into());
                 }
                 Self::Port {
                     kind: match kind {
@@ -347,9 +362,10 @@ impl Condition {
                 _ => return Err("unsupported network type, only TCP/UDP".into()),
             }),
             "DSCP" => {
-                let ranges = U8Ranges::parse(payload)?;
+                let ranges = U8Ranges::parse(payload)
+                    .map_err(|error| format!("parse DSCP rule fail: {error}"))?;
                 if ranges.exceeds(63) {
-                    return Err("DSCP cannot exceed 63".into());
+                    return Err("DSCP couldn't be negative or exceed 63".into());
                 }
                 Self::Dscp {
                     ranges,
@@ -369,15 +385,15 @@ impl Condition {
                     .map(|value| {
                         if value.is_empty() {
                             return Err(match kind {
-                                InboundKind::Name => "inbound name cannot be empty",
-                                InboundKind::Type => "inbound type cannot be empty",
-                                InboundKind::User => "inbound user cannot be empty",
-                                InboundKind::RematchName => "rematch name cannot be empty",
+                                InboundKind::Name => "in name couldn't be empty",
+                                InboundKind::Type => "in type couldn't be empty",
+                                InboundKind::User => "in user couldn't be empty",
+                                InboundKind::RematchName => "rematch name couldn't be empty",
                             }
                             .into());
                         }
                         if matches!(kind, InboundKind::Type) && !INBOUND_TYPES.contains(&value) {
-                            return Err(format!("unknown inbound type: {value}").into());
+                            return Err(format!("unknown type: {value}").into());
                         }
                         Ok(value.to_owned())
                     })
@@ -391,7 +407,7 @@ impl Condition {
             "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
                 let source =
                     matches!(kind, "SRC-IP-CIDR" | "SRC-IP-SUFFIX") || parameters.contains(&"src");
-                let network = payload.parse()?;
+                let network = payload.parse().map_err(|_| "payloadRule error")?;
                 let matcher = if matches!(kind, "IP-SUFFIX" | "SRC-IP-SUFFIX") {
                     IpMatcher::Suffix {
                         network,
@@ -439,9 +455,10 @@ impl Condition {
                 payload: payload.to_owned(),
             },
             "UID" => {
-                let ranges = U32Ranges::parse(payload)?;
+                let ranges = U32Ranges::parse(payload)
+                    .map_err(|error| format!("payloadRule error, {error}"))?;
                 if ranges.is_empty() {
-                    return Err("missing UID range".into());
+                    return Err("payloadRule error".into());
                 }
                 Self::Uid {
                     ranges,
@@ -458,7 +475,7 @@ impl Condition {
         geodata: &Geodata,
     ) -> Result<Self, Box<dyn Error>> {
         if payload.is_empty() {
-            return Err("missing rule payload".into());
+            return Err(format!("missing subsequent parameters: {kind}").into());
         }
         Ok(match kind {
             "DOMAIN" => Self::Domain(lower_simple(payload)),
@@ -471,18 +488,6 @@ impl Condition {
             "GEOSITE" => Self::GeoSite(geodata.site(payload)?),
             _ => return Err(format!("unsupported rule type: {kind}").into()),
         })
-    }
-
-    pub(super) fn parse_provider(text: &str, geodata: &Geodata) -> Result<Self, Box<dyn Error>> {
-        let mut fields = text.split(',').map(|field| field.trim_matches(' '));
-        let kind = fields.next().unwrap_or_default().to_ascii_uppercase();
-        if kind == "DOMAIN-REGEX" {
-            return Self::parse_domain(&kind, &fields.collect::<Vec<_>>().join(","), geodata);
-        }
-        let payload = fields.next().ok_or("missing rule payload")?;
-        let condition = Self::parse(&kind, payload, &fields.collect::<Vec<_>>(), geodata)?;
-        condition.log_initial(payload, "");
-        Ok(condition)
     }
 
     async fn matches(&self, flow: &mut RuleContext<'_>, swap: bool, allow_resolve: bool) -> bool {
@@ -630,7 +635,66 @@ fn wildcard_matches(pattern: &str, host: &str) -> bool {
     pattern[part..].iter().all(|&token| token == b'*')
 }
 
+/// mihomo 中负载可含逗号、不带参数的规则类型。
+fn joins_payload(kind: &str) -> bool {
+    matches!(
+        kind,
+        "NOT"
+            | "OR"
+            | "AND"
+            | "SUB-RULE"
+            | "DOMAIN-REGEX"
+            | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX"
+    )
+}
+
 impl Match {
+    /// classical 规则集的一条规则，按 mihomo 的 `ParseRulePayload(规则, false)` 拆分：
+    /// 正则与逻辑规则的负载含逗号，其余规则取第二项为负载、之后为参数。
+    pub(super) fn parse_provider(text: &str, geodata: &Geodata) -> Result<Self, Box<dyn Error>> {
+        let fields: Vec<_> = text
+            .split(',')
+            .map(|field| field.trim_matches(' '))
+            .collect();
+        let kind = fields[0].to_ascii_uppercase();
+        if matches!(kind.as_str(), "MATCH" | "RULE-SET" | "SUB-RULE") {
+            return Err(format!("unsupported rule type on classical rule-set: {kind}").into());
+        }
+        let (payload, parameters) = if joins_payload(&kind) {
+            (fields[1..].join(","), &[][..])
+        } else {
+            let payload = fields.get(1).copied().unwrap_or_default();
+            (payload.to_owned(), fields.get(2..).unwrap_or_default())
+        };
+        let providers = HashMap::new();
+        let sources = RuleSources {
+            providers: &providers,
+            geodata,
+        };
+        let rule = Self::parse(&kind, &payload, parameters, sources)?;
+        if let Self::Condition(condition) = &rule {
+            condition.log_initial(&payload, "");
+        }
+        Ok(rule)
+    }
+
+    pub(super) fn matches_domain(&self, host: &str) -> bool {
+        match self {
+            Self::Condition(condition) => condition.matches_domain(host),
+            Self::Logical(logical) => logical.evaluate(|child| child.matches_domain(host)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn matches_ip(&self, address: IpAddr) -> bool {
+        match self {
+            Self::Condition(condition) => condition.matches_ip(address),
+            Self::Logical(logical) => logical.evaluate(|child| child.matches_ip(address)),
+            _ => false,
+        }
+    }
+
     fn description(&self) -> (&'static str, String) {
         match self {
             Self::Condition(condition) => condition.description(),
@@ -647,16 +711,17 @@ impl Match {
         sources: RuleSources<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         if payload.is_empty() {
-            return Err("missing rule payload".into());
+            return Err(format!("missing subsequent parameters: {kind}").into());
         }
         if let Some(operator) = Operator::from_kind(kind) {
             return Ok(Self::Logical(Logical::parse(operator, payload, sources)?));
         }
         Ok(match kind {
             "SUB-RULE" => {
+                logical::check_parentheses(&format!("({payload})"))?;
                 let mut children = parse_children(payload, sources)?;
                 if children.len() != 1 {
-                    return Err("SUB-RULE requires one condition".into());
+                    return Err("Sub-Rule rule must contain one rule".into());
                 }
                 Self::SubRule {
                     condition: Box::new(children.remove(0)),
@@ -683,8 +748,18 @@ impl Match {
     }
 
     async fn matches(&self, flow: &mut RuleContext<'_>) -> bool {
+        self.matches_with(flow, false, true).await
+    }
+
+    /// `swap` 交换来源与目标，供 `RULE-SET,…,src` 引用的 classical 规则集使用。
+    async fn matches_with(
+        &self,
+        flow: &mut RuleContext<'_>,
+        swap: bool,
+        allow_resolve: bool,
+    ) -> bool {
         match self {
-            Self::Condition(condition) => condition.matches(flow, false, true).await,
+            Self::Condition(condition) => condition.matches(flow, swap, allow_resolve).await,
             Self::RuleSet {
                 name,
                 source,
@@ -694,8 +769,10 @@ impl Match {
                 flow.matches_set(&rules, *source, !source && !no_resolve)
                     .await
             }
-            Self::Logical(logical) => logical.matches(flow).await,
-            Self::SubRule { condition, .. } => Box::pin(condition.matches(flow)).await,
+            Self::Logical(logical) => logical.matches(flow, swap, allow_resolve).await,
+            Self::SubRule { condition, .. } => {
+                Box::pin(condition.matches_with(flow, swap, allow_resolve)).await
+            }
         }
     }
 }
@@ -1136,9 +1213,9 @@ impl RuleContext<'_> {
                 }
                 self.address(swap).is_some_and(|ip| networks.contains(ip))
             }
-            Rules::Classical(conditions) => {
-                for condition in conditions {
-                    if condition.matches(self, swap, allow_resolve).await {
+            Rules::Classical(rules) => {
+                for rule in rules {
+                    if Box::pin(rule.matches_with(self, swap, allow_resolve)).await {
                         return true;
                     }
                 }

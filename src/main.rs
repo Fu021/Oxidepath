@@ -5,6 +5,7 @@ mod config;
 mod controller;
 mod dns;
 mod egress;
+mod files;
 mod go_base64;
 mod go_regexp;
 mod go_url;
@@ -246,6 +247,10 @@ fn initialize_configuration(directory: &Path, path: &Path) -> io::Result<()> {
     if !fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Ok(());
     }
+    logging::print(
+        config::LogLevel::Info,
+        "Can't find config, create a initial config file",
+    );
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

@@ -126,3 +126,45 @@ def exercise_provider_log(binary, running_service):
             seed("local.yaml", "proxies: [bogus\n")
             time.sleep(1.5)
         return {"provider-log-refresh": provider_log(directory, origin)}
+
+
+def exercise_provider_file_modes(binary, running_service):
+    """订阅缓存按 0666 减 umask 创建、缺失的目录按 0755 创建，覆盖已有文件时保留原权限。"""
+    with provider_origin() as origin, tempfile.TemporaryDirectory() as raw_directory:
+        directory = Path(raw_directory)
+        kept = directory / "kept.yaml"
+        kept.write_text("proxies: [bogus\n", encoding="utf-8")
+        kept.chmod(0o600)
+        port, = available_ports(1)
+        health = {"enable": False}
+        config = {
+            "mixed-port": port,
+            "proxy-providers": {
+                "hashed": {"type": "http", "url": f"{origin}/same", "health-check": health},
+                "nested": {"type": "http", "url": f"{origin}/same", "path": "./a/b/nested.yaml",
+                           "health-check": health},
+                "kept": {"type": "http", "url": f"{origin}/same", "path": "./kept.yaml", "health-check": health},
+            },
+            "rule-providers": {
+                "rules": {"type": "http", "behavior": "classical", "url": f"{origin}/rules-same"},
+            },
+            "proxy-groups": [{"name": "G", "type": "select", "use": ["hashed", "nested", "kept"]}],
+            "rules": ["RULE-SET,rules,G", "MATCH,DIRECT"],
+        }
+        umask = os.umask(0o022)
+        os.umask(umask)
+        with running_service(binary, json.dumps(config), port, directory=directory):
+            time.sleep(1)
+        modes = {}
+        for path in sorted(directory.rglob("*")):
+            name = path.relative_to(directory).as_posix()
+            if name.startswith(("proxies/", "rules/")):
+                name = name.split("/")[0] + "/<hash>"
+            if name in ("proxies", "rules", "a", "a/b", "a/b/nested.yaml", "kept.yaml",
+                        "proxies/<hash>", "rules/<hash>"):
+                mode = path.stat().st_mode & 0o777
+                modes[name] = next(
+                    (f"{oct(base)} &^ umask" for base in (0o666, 0o755, 0o644) if mode == base & ~umask),
+                    oct(mode),
+                )
+        return {"provider-file-modes": modes}

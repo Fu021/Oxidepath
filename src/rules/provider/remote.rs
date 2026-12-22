@@ -379,10 +379,10 @@ pub(crate) fn store_etag(directory: &Path, url: &str, hash: &[u8; 32], etag: Opt
     let Ok(bytes) = serde_json::to_vec(&map) else {
         return;
     };
-    let Ok(()) = fs::create_dir_all(directory) else {
+    let Ok(()) = crate::files::create_dir_all(directory) else {
         return;
     };
-    let Ok(mut temp) = tempfile::NamedTempFile::new_in(directory) else {
+    let Ok(mut temp) = crate::files::temporary_for(&path, crate::files::FILE_MODE) else {
         return;
     };
     use std::io::Write;

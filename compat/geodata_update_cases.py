@@ -60,6 +60,44 @@ def exercise_geodata_load_log(binary, running_service):
         return {"geodata-load-log": {"start": start, "reload": geo_log(directory)[len(start):], "status": status}}
 
 
+def exercise_geodata_option_log(binary, running_service):
+    """Load logs for GeoSite and GeoIP lists referenced by DNS and sniffer options,
+    named after each option like `dns.nameserver-policy`."""
+    files = {"GeoSite.dat": geosite_data(), "GeoIP.dat": geoip_data()}
+    results = {}
+    for label, dns in (
+        ("lists", {
+            "nameserver-policy": {"geosite:FIXTURE": f"{LOOPBACK}:2"},
+            "proxy-server-nameserver": [f"{LOOPBACK}:3"],
+            "proxy-server-nameserver-policy": {"geosite:cn": f"{LOOPBACK}:4"},
+            "fallback": [f"{LOOPBACK}:5"], "fallback-filter": {"geosite": ["fixture"]},
+            "enhanced-mode": "fake-ip", "fake-ip-filter": ["geosite:CN"],
+        }),
+        ("fake-ip-rules", {
+            "enhanced-mode": "fake-ip", "fake-ip-filter-mode": "rule",
+            "fake-ip-filter": ["GEOSITE,fixture,real-ip", "MATCH,fake-ip"],
+        }),
+    ):
+        mixed, listen = available_ports(2)
+        config = {
+            "mixed-port": mixed, "geodata-mode": True,
+            "dns": {"enable": True, "listen": f"{LOOPBACK}:{listen}", "nameserver": [f"{LOOPBACK}:1"], **dns},
+            "sniffer": {"enable": True, "sniff": {"TLS": {"ports": [443]}},
+                        "force-domain": ["geosite:fixture"], "skip-domain": ["geosite:cn"],
+                        "skip-src-address": ["geoip:test"], "skip-dst-address": ["geoip:CN"]},
+        }
+        if label != "lists":
+            config.pop("sniffer")
+        with running_service(binary, json.dumps(config), mixed, files) as directory:
+            time.sleep(0.5)
+            lines = geo_log(directory)
+            for raw in (Path(directory) / "proxy.log").read_text(encoding="utf-8").splitlines():
+                if "fallback-filter.geosite with nameserver-policy" in raw:
+                    lines.append("warning replace fallback-filter.geosite")
+        results[f"geodata-option-log-{label}"] = sorted(lines)
+    return results
+
+
 def exercise_geodata_updates(binary, running_service, check_config, echo_origin, probe, wait_for_forwarding):
     new_site = field(1, field(1, "CN") + field(2, field(1, 3) + field(2, "replacement.geo.test")))
     new_site += field(1, field(1, "FIXTURE") + field(2, field(1, 3) + field(2, "replacement.geo.test")))

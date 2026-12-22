@@ -2,7 +2,7 @@ use std::error::Error;
 
 use super::{Match, RuleContext, RuleSources};
 
-pub(super) struct Logical {
+pub(crate) struct Logical {
     operator: Operator,
     children: Vec<Match>,
     payload: String,
@@ -43,10 +43,11 @@ impl Logical {
         let body = payload
             .strip_prefix('(')
             .and_then(|body| body.strip_suffix(')'))
-            .ok_or("missing logical rule parentheses")?;
+            .ok_or("payload format error")?;
+        check_parentheses(payload)?;
         let children = parse_children(body, sources)?;
         if matches!(operator, Operator::Not) && children.len() != 1 {
-            return Err("NOT requires one condition".into());
+            return Err("not rule must contain one rule".into());
         }
         let descriptions = children.iter().map(|child| {
             let (kind, payload) = child.description();
@@ -69,18 +70,48 @@ impl Logical {
         (self.operator.kind(), self.payload.clone())
     }
 
-    pub(super) async fn matches(&self, flow: &mut RuleContext<'_>) -> bool {
+    pub(super) async fn matches(
+        &self,
+        flow: &mut RuleContext<'_>,
+        swap: bool,
+        allow_resolve: bool,
+    ) -> bool {
         if matches!(self.operator, Operator::Not) {
-            return !Box::pin(self.children[0].matches(flow)).await;
+            return !Box::pin(self.children[0].matches_with(flow, swap, allow_resolve)).await;
         }
         let expected = matches!(self.operator, Operator::And);
         for child in &self.children {
-            if Box::pin(child.matches(flow)).await != expected {
+            if Box::pin(child.matches_with(flow, swap, allow_resolve)).await != expected {
                 return !expected;
             }
         }
         expected
     }
+
+    /// 只看域名或 IP 时的匹配结果，供 DNS 与嗅探选项引用的 classical 规则集使用。
+    pub(super) fn evaluate(&self, test: impl Fn(&Match) -> bool) -> bool {
+        match self.operator {
+            Operator::Not => !test(&self.children[0]),
+            Operator::And => self.children.iter().all(test),
+            Operator::Or => self.children.iter().any(test),
+        }
+    }
+}
+
+/// mihomo 先检查整段负载的括号是否配对，再解析子规则。
+pub(super) fn check_parentheses(payload: &str) -> Result<(), Box<dyn Error>> {
+    let mut depth = 0usize;
+    for byte in payload.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1).ok_or("missing '('")?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("format error is missing )".into());
+    }
+    Ok(())
 }
 
 pub(super) fn parse_children(
@@ -99,24 +130,32 @@ pub(super) fn parse_children(
                 depth += 1;
             }
             b')' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or("unmatched closing parenthesis")?;
+                depth = depth.checked_sub(1).ok_or("missing '('")?;
                 if depth == 0 {
-                    let fields = body[start..index]
-                        .split(',')
-                        .map(str::trim)
-                        .collect::<Vec<_>>();
+                    let sub = &body[start..index];
+                    let fields = sub.split(',').map(str::trim).collect::<Vec<_>>();
                     let kind = fields[0].to_ascii_uppercase();
-                    if matches!(kind.as_str(), "" | "MATCH" | "SUB-RULE") {
-                        return Err(format!("unsupported logical condition {kind:?}").into());
+                    match kind.as_str() {
+                        "MATCH" | "SUB-RULE" => {
+                            return Err(
+                                format!("unsupported rule type [{kind}] on logic rule").into()
+                            );
+                        }
+                        "" => return Err(format!("[{sub}] format is error").into()),
+                        _ => {}
                     }
                     let parameters = &fields[1..];
-                    let child = if Operator::from_kind(&kind).is_some() {
-                        Match::parse(&kind, &parameters.join(","), &[], sources)?
+                    let child = if super::joins_payload(&kind) {
+                        let payload = parameters.join(",");
+                        let child = Match::parse(&kind, &payload, &[], sources)?;
+                        if let Match::Condition(condition) = &child {
+                            condition.log_initial(&payload, "");
+                        }
+                        child
                     } else {
-                        let (&payload, parameters) =
-                            parameters.split_first().ok_or("missing rule payload")?;
+                        let (&payload, parameters) = parameters
+                            .split_first()
+                            .ok_or_else(|| format!("missing subsequent parameters: {kind}"))?;
                         let child = Match::parse(&kind, payload, parameters, sources)?;
                         if let Match::Condition(condition) = &child {
                             condition.log_initial(payload, "");
@@ -130,7 +169,7 @@ pub(super) fn parse_children(
         }
     }
     if depth != 0 {
-        return Err("unmatched opening parenthesis".into());
+        return Err("format error is missing )".into());
     }
     Ok(children)
 }

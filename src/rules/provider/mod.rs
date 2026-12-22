@@ -30,7 +30,7 @@ use crate::{
     config::LogLevel,
     dns::hosts::DomainSet,
     logging,
-    rules::{Condition, geodata::Geodata},
+    rules::{Match, geodata::Geodata},
     runtime::Snapshot,
 };
 pub(super) use mrs::IpRanges;
@@ -84,9 +84,20 @@ impl Behavior {
                 (Rules::Ipcidr(IpRanges::from_networks(networks)), count)
             }
             Self::Classical => {
+                // mihomo 跳过空条目。
                 let conditions: Vec<_> = entries
                     .iter()
-                    .filter_map(|entry| Condition::parse_provider(entry, geodata).ok())
+                    .filter(|entry| !entry.is_empty())
+                    .filter_map(|entry| {
+                        Match::parse_provider(entry, geodata)
+                            .inspect_err(|error| {
+                                logging::print(
+                                    LogLevel::Warning,
+                                    &format!("parse classical rule [{entry}] error: {error}"),
+                                );
+                            })
+                            .ok()
+                    })
                     .collect();
                 let count = conditions.len();
                 (Rules::Classical(conditions), count)
@@ -183,7 +194,7 @@ pub enum Rules {
     Domain(DomainSet),
     MrsDomain(MrsDomains),
     Ipcidr(IpRanges),
-    Classical(Vec<Condition>),
+    Classical(Vec<Match>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -287,6 +298,32 @@ impl RuleProvider {
             refresh: Mutex::new(()),
             failures: AtomicU32::new(0),
         })
+    }
+
+    /// mihomo 在只取域名或 IP 规则的位置引用 classical 规则集时告警，`kind` 为 `domain` 或 `ip`。
+    pub(crate) fn warn_partial(&self, kind: &str) {
+        if matches!(self.behavior, Behavior::Classical) {
+            logging::print(
+                LogLevel::Warning,
+                &format!(
+                    "{} provider is Classical, only matching it contain {kind} rule",
+                    self.name
+                ),
+            );
+        }
+    }
+
+    /// `fake-ip-filter-mode: rule` 的 `RULE-SET` 引用 classical 规则集时的告警。
+    pub(crate) fn warn_fake_ip_rule(&self) {
+        if matches!(self.behavior, Behavior::Classical) {
+            logging::print(
+                LogLevel::Warning,
+                &format!(
+                    "{} provider is Classical, only matching domain rules in fake-ip-filter",
+                    self.name
+                ),
+            );
+        }
     }
 
     pub fn rules(&self) -> Arc<Rules> {
@@ -644,11 +681,17 @@ impl Store {
         if let Some(root) = &self.root {
             ensure_no_symlinks(root, &self.path).await?;
         }
-        fs::create_dir_all(parent).await?;
+        {
+            let parent = parent.to_owned();
+            tokio::task::spawn_blocking(move || crate::files::create_dir_all(&parent))
+                .await
+                .map_err(io::Error::other)??;
+        }
         if let Some(root) = &self.root {
             ensure_no_symlinks(root, &self.path).await?;
         }
-        let (file, path) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+        let (file, path) =
+            crate::files::temporary_for(&self.path, crate::files::FILE_MODE)?.into_parts();
         let mut file = fs::File::from_std(file);
         file.write_all(contents).await?;
         file.sync_all().await?;

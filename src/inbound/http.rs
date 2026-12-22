@@ -66,6 +66,11 @@ struct Proxy {
     state: Mutex<State>,
 }
 
+/// Go 把 IPv4 映射地址显示为 IPv4。
+fn canonical(address: std::net::SocketAddr) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
 fn authenticate(headers: &HeaderMap, proxy: &Proxy) -> (Option<StatusCode>, String) {
     let encoded = headers
         .get(header::PROXY_AUTHORIZATION)
@@ -86,8 +91,17 @@ fn authenticate(headers: &HeaderMap, proxy: &Proxy) -> (Option<StatusCode>, Stri
         if encoded.is_empty() {
             Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
         } else if offered.is_some_and(|(user, password)| users.verify(user, password)) {
+            let source = canonical(proxy.peer.source);
+            crate::logging::log(crate::config::LogLevel::Debug, || {
+                let user = offered.map_or("", |(user, _)| user);
+                format!("Auth success from {source} -> {user}")
+            });
             None
         } else {
+            crate::logging::print(
+                crate::config::LogLevel::Info,
+                &format!("Auth failed from {}", canonical(proxy.peer.source)),
+            );
             Some(StatusCode::FORBIDDEN)
         }
     });

@@ -135,3 +135,35 @@ def wait_for_route(proxy, port):
             pass
         time.sleep(0.02)
     raise RuntimeError("Nested SUB-RULE did not forward")
+
+
+def exercise_classical_logical_rules(binary, running_service):
+    """classical 规则集里的 AND、OR、NOT 与含逗号的正则，按 Host 选路并核对规则数。"""
+    hosts = ("a.test", "b.test", "c.test", "d.test", "dd.test", "e.test")
+    payload = [
+        "AND,((DOMAIN,a.test),(NETWORK,TCP))",
+        "OR,((DOMAIN,b.test),(DOMAIN,never.test))",
+        "AND,((NOT,((DOMAIN,a.test))),(DOMAIN-KEYWORD,c))",
+        "DOMAIN-REGEX,^d{1,2}\\.test$",
+        "AND,((DOMAIN,e.test),(NETWORK,UDP))",
+    ]
+    proxy, controller = available_ports(2)
+    config = {
+        "mixed-port": proxy, "log-level": "silent",
+        "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+        "hosts": {host: LOOPBACK for host in hosts},
+        "rule-providers": {"logic": {"type": "inline", "behavior": "classical", "payload": payload}},
+        "rules": ["RULE-SET,logic,REJECT", "MATCH,DIRECT"],
+    }
+    with forward_origin() as origin, running_service(binary, json.dumps(config), proxy):
+        wait_for_controller(controller)
+        routes = {}
+        for host in hosts:
+            with closing(HTTPConnection(LOOPBACK, proxy, timeout=TIMEOUT)) as client:
+                try:
+                    status = forward(client, "GET", f"http://{host}:{origin.server_port}/get")["status"]
+                except (ConnectionError, OSError):
+                    status = "closed"
+            routes[host] = "DIRECT" if status == 200 else "REJECT"
+        count = request(controller, "/providers/rules")["body"]["providers"]["logic"]["ruleCount"]
+    return {"classical-logical-rules": {"routes": routes, "count": count}}

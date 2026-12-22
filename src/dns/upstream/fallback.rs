@@ -63,6 +63,9 @@ impl Fallback {
             .then(|| geodata.ip(&filter.geoip_code))
             .transpose()
             .map_err(|error| format!("dns.fallback-filter.geoip: {error}"))?;
+        if let Some(region) = &geoip {
+            crate::rules::log_geoip(region, "dns.fallback-filter.geoip");
+        }
         let networks = filter
             .ipcidr
             .iter()
@@ -72,14 +75,25 @@ impl Fallback {
                 })
             })
             .collect::<Result<Vec<IpNet>, _>>()?;
+        let domains = DomainSet::parse(std::mem::take(&mut filter.domain))?;
+        if !filter.geosite.is_empty() {
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                "replace fallback-filter.geosite with nameserver-policy, it will be removed in the future",
+            );
+        }
         Ok(Some(Self {
             servers,
             lazy_query: config.fallback_lazy_query,
-            domains: DomainSet::parse(std::mem::take(&mut filter.domain))?,
+            domains,
             geosites: filter
                 .geosite
                 .iter()
-                .map(|name| geodata.site(name))
+                .map(|name| {
+                    let site = geodata.site(name)?;
+                    crate::rules::log_geosite(&site, name, "dns.fallback-filter.geosite");
+                    Ok::<_, Box<dyn Error>>(site)
+                })
                 .collect::<Result<_, _>>()?,
             geoip,
             networks: IpNet::aggregate(&networks),
