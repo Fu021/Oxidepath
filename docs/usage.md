@@ -12,11 +12,23 @@
 cargo install --path . --locked
 ```
 
-crates.io 已发布 `0.1.0-alpha.1` 预览版，支持本机 HTTP CONNECT、SOCKS5 TCP 转发和基础路由规则。
+也可以不克隆仓库，直接编译某个已发布版本。
 
 ```sh
-cargo install oxidepath --version '=0.1.0-alpha.1' --locked
+cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.3 --locked oxidepath
 ```
+
+部分依赖无法发布到 crates.io。从 `0.1.0-alpha.3` 之后的版本起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。
+
+## 发布版本
+
+发布由推送标签触发，GitHub Release 和 crates.io 使用同一版本。
+
+1. 更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，以及中英文 README 和本页的安装版本。
+2. 在 `docs/releases/v版本号.md` 写发布说明。
+3. 合入 `main` 并通过兼容性 CI 后，推送 `v版本号` 标签。
+
+[发布工作流](../.github/workflows/release.yml)核对版本和发布说明，打包并完成一小时长测，再依次发布 GitHub Release 和 crates.io。crates.io 使用可信发布，需要包的所有者先在 crates.io 的 `oxidepath` 设置中登记仓库 `Fu021/Oxidepath` 和工作流 `release.yml`。
 
 ## 本机运行
 

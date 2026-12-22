@@ -1,0 +1,107 @@
+name: Release
+
+# 推送 `v*` 标签后依次打包、发布 GitHub Release、发布 crates.io 指引包。
+# 任一步失败时修复后重跑失败的任务，已完成的发布会跳过。
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check version and notes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the tag, the crate version and the release notes
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          version=$(bash packaging/crates-io/package.sh "$RUNNER_TEMP/crate")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml has version $version, but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          cargo +1.95.0 publish --dry-run --no-verify --manifest-path "$RUNNER_TEMP/crate/Cargo.toml"
+
+  packages:
+    needs: check
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      soak-minutes: '60'
+
+  github-release:
+    name: Publish GitHub Release
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Publish the verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME is already released"
+            exit 0
+          fi
+          mkdir "$RUNNER_TEMP/packages"
+          for arch in x86_64 aarch64; do
+            gh run download "$GITHUB_RUN_ID" --name "oxidepath-linux-$arch" --dir "$RUNNER_TEMP/packages"
+          done
+          (cd "$RUNNER_TEMP/packages" && sha256sum --check ./*.sha256)
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Oxidepath $GITHUB_REF_NAME" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" "${prerelease[@]}" "$RUNNER_TEMP"/packages/*
+
+  crates-io:
+    name: Publish to crates.io
+    needs: github-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # crates.io 可信发布用 OIDC 换取短期令牌，仓库不保存长期令牌。
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Look for the version on crates.io
+        id: version
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          version=$(bash packaging/crates-io/package.sh "$RUNNER_TEMP/crate")
+          code=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -A 'crates-io-release-check' \
+            "https://crates.io/api/v1/crates/oxidepath/$version")
+          case "$code" in
+            200) echo 'published=true' >> "$GITHUB_OUTPUT" ;;
+            404) echo 'published=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::crates.io answered $code"; exit 1 ;;
+          esac
+      - name: Authenticate
+        if: steps.version.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - name: Publish
+        if: steps.version.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          # 指引包有意无法编译，因此跳过验证构建。
+          cargo +1.95.0 publish --no-verify --manifest-path "$RUNNER_TEMP/crate/Cargo.toml"

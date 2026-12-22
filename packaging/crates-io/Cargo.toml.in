@@ -1,0 +1,30 @@
+# crates.io 上的指引包。`package.sh` 写入与仓库根目录一致的版本号。
+# 模板不叫 `Cargo.toml`，否则 `cargo install --git` 会找到两个同名的包。
+[package]
+name = "oxidepath"
+version = "0.0.0"
+edition = "2024"
+description = "An experimental Rust proxy core targeting mihomo configuration compatibility. Install with cargo binstall."
+license = "GPL-3.0-only"
+repository = "https://github.com/Fu021/Oxidepath"
+readme = "README.md"
+include = ["/Cargo.toml", "/LICENSE", "/README.md", "/src/main.rs"]
+
+[[bin]]
+name = "oxidepath"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+disabled-strategies = ["quick-install", "compile"]
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/oxidepath-{ version }-linux-x86_64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "oxidepath-{ version }-linux-x86_64/{ bin }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/oxidepath-{ version }-linux-aarch64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "oxidepath-{ version }-linux-aarch64/{ bin }"
+
+[workspace]
