@@ -628,6 +628,9 @@ impl ProxyProvider {
     pub fn register_health_check(&mut self, group: &GroupOptions) -> io::Result<()> {
         let url = group.url.trim();
         if url.is_empty() || url == self.test_url() {
+            crate::logging::log(crate::config::LogLevel::Debug, || {
+                format!("ignore invalid health check url: {url}")
+            });
             return Ok(());
         }
         if self.health_interval.is_zero() {
@@ -637,6 +640,9 @@ impl ProxyProvider {
         let filters = (!filter.include.is_empty()).then_some(filter);
         if let Some(check) = self.extra_checks.iter_mut().find(|check| check.url == url) {
             check.filters.extend(filters);
+            crate::logging::log(crate::config::LogLevel::Debug, || {
+                format!("health check url: {url} exists")
+            });
         } else {
             self.extra_checks.push(ExtraCheck {
                 url: url.to_owned(),
@@ -687,33 +693,42 @@ impl ProxyProvider {
         }
         let timeout = check_timeout(self.health_check.timeout);
         let url = self.test_url().trim();
-        if !url.is_empty() {
-            let probe = Probe {
-                url,
-                expected: &self.health_check.expected_status,
-                timeout,
-            };
-            probe.members(snapshot, members.clone(), 10).await;
-        }
-        for check in &self.extra_checks {
-            let probe = Probe {
-                url: &check.url,
-                expected: &check.expected,
-                timeout,
-            };
-            let members = members
-                .iter()
-                .filter(|member| {
-                    check.filters.is_empty()
-                        || check
-                            .filters
-                            .iter()
-                            .any(|filter| filter.includes(member.name()))
-                })
-                .cloned()
-                .collect();
-            probe.members(snapshot, members, 10).await;
-        }
+        super::health::logged_check(|id| async move {
+            if !url.is_empty() {
+                let probe = Probe {
+                    url,
+                    expected: &self.health_check.expected_status,
+                    timeout,
+                    check_id: Some(&id),
+                };
+                probe.members(snapshot, members.clone(), 10).await;
+            } else {
+                crate::logging::log(crate::config::LogLevel::Debug, || {
+                    format!("Health Check has been skipped due to testUrl is empty, {{{id}}}")
+                });
+            }
+            for check in &self.extra_checks {
+                let probe = Probe {
+                    url: &check.url,
+                    expected: &check.expected,
+                    timeout,
+                    check_id: Some(&id),
+                };
+                let members = members
+                    .iter()
+                    .filter(|member| {
+                        check.filters.is_empty()
+                            || check
+                                .filters
+                                .iter()
+                                .any(|filter| filter.includes(member.name()))
+                    })
+                    .cloned()
+                    .collect();
+                probe.members(snapshot, members, 10).await;
+            }
+        })
+        .await;
         *last_check = Some((generation, Instant::now()));
     }
 

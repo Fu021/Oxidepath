@@ -1222,20 +1222,27 @@ impl RuleContext<'_> {
             return;
         }
         self.attempted = true;
-        self.destination = timeout(
+        let resolved = match timeout(
             Duration::from_secs(5),
             self.config.lookup(self.host, self.port, self.resolver),
         )
         .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|addresses| {
-            addresses
+        {
+            Ok(Ok(addresses)) => addresses
                 .iter()
                 .find(|address| address.is_ipv4())
                 .or_else(|| addresses.first())
                 .map(SocketAddr::ip)
+                .ok_or_else(|| "couldn't find ip".to_owned()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("context deadline exceeded".to_owned()),
+        };
+        // mihomo 规则按需解析目标域名时的调试日志。
+        crate::logging::log(crate::config::LogLevel::Debug, || match &resolved {
+            Ok(ip) => format!("[DNS] {} --> {ip}", self.host),
+            Err(error) => format!("[DNS] resolve {} error: {error}", self.host),
         });
+        self.destination = resolved.ok();
     }
 
     async fn matches_set(&mut self, rules: &Rules, swap: bool, allow_resolve: bool) -> bool {

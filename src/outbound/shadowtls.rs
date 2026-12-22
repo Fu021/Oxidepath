@@ -171,23 +171,31 @@ impl Client {
         &self,
         socket: Io,
     ) -> io::Result<Stream<Io>> {
+        let finished = || {
+            crate::logging::print(
+                crate::config::LogLevel::Debug,
+                "[ShadowTLS] client handshake finished",
+            )
+        };
         match self {
             Self::V1(client) => {
                 let (socket, _) = client.connect_stream(socket).await?.into_inner();
+                finished();
                 Ok(Either::Left(socket))
             }
             Self::V2(client, key) => {
                 let handshake = shadowtls::V2Handshake::new(socket, key);
                 let (handshake, tls) = client.connect_stream(handshake).await?.into_inner();
+                finished();
                 Ok(Either::Right(Either::Left(Box::new(
                     handshake.into_stream(tls)?,
                 ))))
             }
             Self::V2Fingerprint(client, key) => {
                 let handshake = shadowtls::V2Handshake::new(socket, key);
-                Ok(Either::Right(Either::Left(Box::new(
-                    client.connect(handshake).await?,
-                ))))
+                let stream = client.connect(handshake).await?;
+                finished();
+                Ok(Either::Right(Either::Left(Box::new(stream))))
             }
             Self::V3(client, pin) => {
                 pin.check()?;

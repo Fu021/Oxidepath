@@ -24,6 +24,7 @@ use tokio_util::either::Either;
 use url::{Position, Url};
 
 use crate::{
+    config::LogLevel,
     ranges::U16Ranges,
     runtime::Snapshot,
     tunnel::{Network, Target, dial_policy},
@@ -171,6 +172,11 @@ impl CheckSchedule {
                         .is_some_and(|last_use| last_use.elapsed() < interval)
                     {
                         check().await;
+                    } else {
+                        crate::logging::print(
+                            LogLevel::Debug,
+                            "Skip once health check because we are lazy",
+                        );
                     }
                 }
             }
@@ -216,10 +222,33 @@ pub(crate) struct Probe<'a> {
     pub url: &'a str,
     pub expected: &'a ExpectedStatus,
     pub timeout: Duration,
+    /// 定时健康检查的编号，按 mihomo 记录每个成员的检查前后调试日志；接口测速为空。
+    pub check_id: Option<&'a str>,
+}
+
+/// mihomo `HealthCheck.check` 的一轮检查：前后各记一条带随机编号的调试日志。
+pub(super) async fn logged_check<Run: Future<Output = ()>>(run: impl FnOnce(String) -> Run) {
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::logging::log(LogLevel::Debug, || {
+        format!("Start New Health Checking {{{id}}}")
+    });
+    run(id.clone()).await;
+    crate::logging::log(LogLevel::Debug, || {
+        format!("Finish A Health Checking {{{id}}}")
+    });
 }
 
 impl Probe<'_> {
     pub async fn member(&self, snapshot: &Snapshot, member: Member<'_>) -> Result<u16, ProbeError> {
+        if let Some(id) = self.check_id {
+            crate::logging::log(LogLevel::Debug, || {
+                format!(
+                    "Health Checking, proxy: {}, url: {}, id: {{{id}}}",
+                    member.name(),
+                    self.url
+                )
+            });
+        }
         let start = Instant::now();
         let result = if self.timeout.is_zero() {
             Err(ProbeError::Timeout)
@@ -239,17 +268,32 @@ impl Probe<'_> {
         };
         let (delay, expected) = result.as_ref().copied().unwrap_or_default();
         let outbounds = &snapshot.config.outbounds;
-        match member {
+        let name = member.name().to_owned();
+        let status = match member {
             Member::Named(name) => match outbounds.group(name) {
-                Some(group) => group.health.record(self.url, delay, expected),
+                Some(group) => {
+                    group.health.record(self.url, delay, expected);
+                    group.health.status(self.url)
+                }
                 None => {
                     let policy = outbounds.leaf(name).expect("validated outbound name");
-                    outbounds
-                        .policy_health(&policy)
-                        .record(self.url, delay, expected);
+                    let health = outbounds.policy_health(&policy);
+                    health.record(self.url, delay, expected);
+                    health.status(self.url)
                 }
             },
-            Member::Provider { entry, .. } => entry.health().record(self.url, delay, expected),
+            Member::Provider { entry, .. } => {
+                entry.health().record(self.url, delay, expected);
+                entry.health().status(self.url)
+            }
+        };
+        if let Some(id) = self.check_id {
+            crate::logging::log(LogLevel::Debug, || {
+                format!(
+                    "Health Checked, proxy: {name}, url: {}, alive: {}, delay: {} ms uid: {{{id}}}",
+                    self.url, status.0, status.1
+                )
+            });
         }
         result.map(|(delay, _)| delay)
     }

@@ -88,15 +88,27 @@ pub(crate) async fn v2(
             }
         };
         if frame[0] == APPLICATION_DATA {
-            if let Some(tag) = frame.get(RECORD_HEADER..RECORD_HEADER + PROOF_LEN)
-                && [current.as_ref(), previous.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|candidate| bool::from(candidate.as_ref()[..PROOF_LEN].ct_eq(tag)))
+            if let Some(current) = current.as_ref()
+                && let Some(tag) = frame.get(RECORD_HEADER..RECORD_HEADER + PROOF_LEN)
             {
-                return Ok(Some(Bytes::copy_from_slice(
-                    &frame[RECORD_HEADER + PROOF_LEN..],
-                )));
+                let matches =
+                    |candidate: &hmac::Tag| bool::from(candidate.as_ref()[..PROOF_LEN].ct_eq(tag));
+                let matched = if matches(current) {
+                    Some("[ShadowTLS] match current hashcode")
+                } else if previous.as_ref().is_some_and(matches) {
+                    Some("[ShadowTLS] match last hashcode")
+                } else {
+                    None
+                };
+                crate::logging::print(
+                    crate::config::LogLevel::Debug,
+                    matched.unwrap_or("[ShadowTLS] hashcode mismatch"),
+                );
+                if matched.is_some() {
+                    return Ok(Some(Bytes::copy_from_slice(
+                        &frame[RECORD_HEADER + PROOF_LEN..],
+                    )));
+                }
             }
             attempts += 1;
         }
@@ -123,6 +135,20 @@ pub(crate) fn v2_stream(client: TcpStream, received: Bytes) -> V2Stream {
 
 pub(crate) fn verify_hello(frame: &[u8], password: &[u8]) -> bool {
     v3::verify_hello(frame, password)
+}
+
+/// mihomo `verifyClientHello` 在没有用户匹配时的报错，先检查记录结构再归为 HMAC 不符。
+pub(crate) fn hello_error(frame: &[u8]) -> &'static str {
+    const SESSION_ID_LENGTH: usize = RECORD_HEADER + 1 + 3 + 2 + 32;
+    if frame.len() < SESSION_ID_LENGTH + 1 + 32 {
+        "unexpected EOF"
+    } else if frame[0] != 22 || frame[RECORD_HEADER] != 1 {
+        "shadow-tls: unexpected ClientHello record"
+    } else if frame[SESSION_ID_LENGTH] != 32 {
+        "shadow-tls: unexpected session ID length"
+    } else {
+        "shadow-tls: ClientHello HMAC mismatch"
+    }
 }
 
 pub(crate) fn tls13(hello: &[u8]) -> Option<bool> {

@@ -419,7 +419,7 @@ impl Peer {
                 client,
                 prefix,
                 target,
-                self.source.ip(),
+                self.source,
                 config,
                 snapshot.resolver.as_deref(),
             )

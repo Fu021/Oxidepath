@@ -767,7 +767,14 @@ impl QueryCache {
             );
             return None;
         };
-        if cacheable && let Some(entry) = Cached::new(&response) {
+        if !cacheable {
+            crate::logging::log(LogLevel::Debug, || {
+                format!(
+                    "[DNS] dns cache ignored because of acme challenge for: {}",
+                    key.name
+                )
+            });
+        } else if let Some(entry) = Cached::new(&response) {
             self.0.lock().unwrap().put(key, entry);
         }
         Some(response)

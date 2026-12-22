@@ -119,7 +119,7 @@ pub(crate) struct Sniffer {
 enum Sniffed {
     Found(Detected),
     /// A host in `skip-domain`, which neither counts as a failure nor clears one.
-    Skipped,
+    Skipped(String),
     Failed,
     /// The client closed before sending a byte, which says nothing about the destination.
     Closed,
@@ -282,10 +282,11 @@ impl Sniffer {
         stream: &mut (impl AsyncRead + Unpin),
         prefix: &mut Vec<u8>,
         target: &Target,
-        source: IpAddr,
+        client: SocketAddr,
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> Option<Detected> {
+        let source = client.ip();
         if !self.should_sniff(target, source, config, resolver) {
             return None;
         }
@@ -320,13 +321,28 @@ impl Sniffer {
                 Some(&(count, _)) => {
                     failures.promote(&destination);
                     if count > FAILURE_LIMIT {
+                        debug(|| {
+                            format!(
+                                "[Sniffer] Skip sniffing[{destination}] due to multiple failures"
+                            )
+                        });
                         return None;
                     }
                 }
                 None => {}
             }
         }
-        let sniffed = Self::detect(stream, prefix, http, tls, &self.skip_domain, config).await;
+        let mut eof = false;
+        let sniffed = Self::detect(
+            stream,
+            prefix,
+            http,
+            tls,
+            &self.skip_domain,
+            config,
+            &mut eof,
+        )
+        .await;
         if let Some(destination) = counted {
             let mut failures = self
                 .failures
@@ -350,12 +366,52 @@ impl Sniffer {
                         ),
                     );
                 }
-                Sniffed::Skipped | Sniffed::Closed => {}
+                Sniffed::Skipped(_) | Sniffed::Closed => {}
             }
         }
+        // mihomo `TCPSniff` 与 `replaceDomain` 的调试日志。目标为 IP 时 `Host` 为空。
+        let ip_target = target.host.parse::<IpAddr>().ok();
+        let host = if ip_target.is_some() {
+            ""
+        } else {
+            target.host.as_str()
+        };
         match sniffed {
-            Sniffed::Found(detected) => Some(detected),
-            Sniffed::Skipped | Sniffed::Failed | Sniffed::Closed => None,
+            Sniffed::Found(detected) => {
+                if detected.override_destination {
+                    debug(|| {
+                        format!(
+                            "[Sniffer] Sniff tcp [{client}]-->[{}] success, replace domain [{host}]-->[{}]",
+                            join_host_port(&target.host, target.port),
+                            detected.host
+                        )
+                    });
+                }
+                Some(detected)
+            }
+            Sniffed::Skipped(sniffed) => {
+                debug(|| format!("[Sniffer] Skip sni[{sniffed}]"));
+                None
+            }
+            Sniffed::Failed | Sniffed::Closed => {
+                if eof {
+                    debug(|| {
+                        let address =
+                            ip_target.map_or("invalid IP".to_owned(), |ip| ip.to_string());
+                        format!("[Sniffer] [{address}] the data length not enough, error: EOF")
+                    });
+                }
+                debug(|| {
+                    format!(
+                        "[Sniffer] All sniffing sniff failed with from [{}:{}] to [{}:{}]",
+                        client.ip(),
+                        client.port(),
+                        target.host,
+                        target.port
+                    )
+                });
+                None
+            }
         }
     }
 
@@ -366,11 +422,15 @@ impl Sniffer {
         tls: Option<&Probe>,
         skip_domain: &DomainList,
         config: &Config,
+        eof: &mut bool,
     ) -> Sniffed {
         if prefix.is_empty() {
             match read_more(stream, prefix, Instant::now() + READ_WINDOW).await {
                 Read::Data => {}
-                Read::Closed => return Sniffed::Closed,
+                Read::Closed(end) => {
+                    *eof = end;
+                    return Sniffed::Closed;
+                }
                 Read::Failed => return Sniffed::Failed,
             }
         }
@@ -386,16 +446,24 @@ impl Sniffer {
             };
             match result {
                 Ok(Some(host)) => {
-                    let host = lower_simple(host.trim_end_matches('.'));
+                    let raw = host;
+                    let host = lower_simple(raw.trim_end_matches('.'));
                     if !valid_host(&host) || skip_domain.matches(&host, &config.rule_providers) {
-                        return Sniffed::Skipped;
+                        return Sniffed::Skipped(raw);
                     }
                     return Sniffed::Found(Detected {
                         host,
                         override_destination: protocol.override_destination,
                     });
                 }
-                Ok(None) if matches!(read_more(stream, prefix, deadline).await, Read::Data) => {}
+                Ok(None) => match read_more(stream, prefix, deadline).await {
+                    Read::Data => {}
+                    Read::Closed(end) => {
+                        *eof = end;
+                        return Sniffed::Failed;
+                    }
+                    Read::Failed => return Sniffed::Failed,
+                },
                 _ => return Sniffed::Failed,
             }
         }
@@ -469,7 +537,8 @@ impl Sniffer {
 enum Read {
     Data,
     /// End of stream or one of the errors sing's `IsClosed` treats as a closed connection.
-    Closed,
+    /// The flag marks a clean end of stream, which Go reports as `EOF`.
+    Closed(bool),
     Failed,
 }
 
@@ -484,7 +553,7 @@ async fn read_more(
         return Read::Failed;
     }
     match timeout_at(deadline, stream.read(&mut chunk[..limit])).await {
-        Ok(Ok(0)) => Read::Closed,
+        Ok(Ok(0)) => Read::Closed(true),
         Ok(Ok(count)) => {
             prefix.extend_from_slice(&chunk[..count]);
             Read::Data
@@ -498,7 +567,7 @@ async fn read_more(
                     | std::io::ErrorKind::NotConnected
             ) =>
         {
-            Read::Closed
+            Read::Closed(false)
         }
         _ => Read::Failed,
     }
@@ -654,4 +723,17 @@ pub(crate) fn tls_host(prefix: &[u8]) -> Result<Option<String>, ()> {
         }
     }
     Ok(None)
+}
+
+fn debug(message: impl FnOnce() -> String) {
+    crate::logging::log(crate::config::LogLevel::Debug, message);
+}
+
+/// Go `net.JoinHostPort`：含冒号的主机加方括号。
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }

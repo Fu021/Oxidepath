@@ -1,6 +1,7 @@
 import json
 import re
 import socket
+import time
 
 from connection_cases import DOWN, UP, wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -215,4 +216,41 @@ def exercise_rematch(binary, running_service, check_config, socks_address):
         catalog = request(controller, "/proxies/Rename")["body"]
         results["rematch-controller"] = [catalog["type"], catalog["udp"]]
         results["rematch-log"] = route_log(directory)
+    return results
+
+
+RESOLVE_LOG = re.compile(r'level=debug msg="(\[DNS\] (?:resolve \S+ error: (?:[^"\\]|\\.)*|\S+ --> [^ "]+))"')
+
+
+def exercise_rule_resolve(binary, running_service):
+    """IP 类规则按需解析域名目标时的调试日志：上游返回 IPv4 的名称、查不到的名称，hosts 中的名称与 IP 目标不解析。"""
+    from dns_cases import dns_upstream, upstream_response
+    from shadowsocks_cases import stream_origin, stream_probe
+
+    results = {}
+    answers = {("resolve.test.", 1): (LOOPBACK, 60), ("resolve.test.", 28): ("::1", 60)}
+
+    def respond(packet, queries, protocol):
+        return upstream_response(packet, queries, protocol, answers)
+
+    with dns_upstream(respond) as upstream, stream_origin() as origin:
+        # 先启动上游与源站再选端口，避免选出的端口被它们随后绑定。
+        mixed, = available_ports(1)
+        config = {
+            "mixed-port": mixed, "log-level": "debug", "ipv6": True,
+            "hosts": {"hosted.test": LOOPBACK},
+            "dns": {"enable": True, "nameserver": [f"{LOOPBACK}:{upstream.server_address[1]}"]},
+            "rules": ["IP-CIDR,192.0.2.0/24,REJECT", "IP-CIDR6,2001:db8::/32,REJECT", "MATCH,DIRECT"],
+        }
+        with running_service(binary, json.dumps(config), mixed) as directory:
+            # 固定版先开放监听端口，再应用 DNS 与日志级别。
+            time.sleep(1)
+            results["rule-resolve-forward"] = stream_probe(mixed, "resolve.test", origin, b"resolve")
+            for host in ("hosted.test", "rule-resolve-missing.invalid", LOOPBACK):
+                try:
+                    stream_probe(mixed, host, origin, b"resolve", timeout=6)
+                except (ConnectionError, TimeoutError):
+                    pass
+            text = (directory / "proxy.log").read_text(encoding="utf-8", errors="replace")
+            results["rule-resolve-log"] = sorted({json.loads(f'"{line}"') for line in RESOLVE_LOG.findall(text)})
     return results

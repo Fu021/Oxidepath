@@ -2,6 +2,7 @@ from contextlib import ExitStack, contextmanager
 import errno
 import json
 from pathlib import Path
+import re
 import socket
 import socketserver
 import ssl
@@ -19,6 +20,17 @@ from vmess_cases import UUID
 SNIFF_HOST = "sniff-match.invalid"
 ORIGINAL_HOST = "original.invalid"
 IP_OVERRIDE = "127.0.0.2"
+SNIFF_LOG = re.compile(r'level=debug msg="(\[Sniffer\] (?:[^"\\]|\\.)*)"')
+
+
+def sniff_log(directory, origin):
+    """嗅探调试日志：源站端口记为 `<origin>`，客户端端口记为 `<port>`，按集合比较。"""
+    text = (Path(directory) / "proxy.log").read_text(encoding="utf-8", errors="replace")
+    lines = set()
+    for line in SNIFF_LOG.findall(text):
+        line = json.loads(f'"{line}"').replace(f":{origin}]", ":<origin>]")
+        lines.add(re.sub(r"(\d+\.\d+\.\d+\.\d+):\d+\]", r"\1:<port>]", line))
+    return sorted(lines)
 
 
 class Origin(socketserver.BaseRequestHandler):
@@ -174,12 +186,13 @@ def exercise_sniffer(binary, running_service, check_config):
                 "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
                 "hosts": {SNIFF_HOST: IP_OVERRIDE, ORIGINAL_HOST: LOOPBACK},
                 "rules": [f"DOMAIN,{SNIFF_HOST},DIRECT", "MATCH,DIRECT"], "sniffer": settings | filters,
+                "log-level": "debug",
                 "rule-providers": {
                     "force": {"type": "inline", "behavior": "domain", "payload": [ORIGINAL_HOST]},
                     "skip-ips": {"type": "inline", "behavior": "ipcidr", "payload": [f"{LOOPBACK}/32"]},
                 },
             }
-            with running_service(binary, json.dumps(config), proxy):
+            with running_service(binary, json.dumps(config), proxy) as directory:
                 wait_for_controller(controller)
                 wait_for_stream(proxy, ready)
                 try:
@@ -198,7 +211,44 @@ def exercise_sniffer(binary, running_service, check_config):
                     results["sniffer-patch-restored"] = exchange(proxy, controller, host, origin, payload) | {
                         "config-sniffing": request(controller, "/configs")["body"].get("sniffing"),
                     }
+                if label == "http":
+                    # 无法识别的数据，以及建立隧道后不发数据就关闭。
+                    unknown_failure(proxy, host, origin)
+                    closed_without_data(proxy, host, origin)
+                results[f"sniffer-log-{label}"] = sniff_log(directory, origin)
     return results
+
+
+def tunnel(proxy, host, port):
+    client = socket.create_connection((LOOPBACK, proxy), TIMEOUT)
+    target = f"{host}:{port}"
+    client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    stream = client.makefile("rb")
+    assert stream.readline().split()[1:2] == [b"200"]
+    while stream.readline() not in (b"", b"\r\n"):
+        pass
+    return client, stream
+
+
+def unknown_failure(proxy, host, port):
+    client, stream = tunnel(proxy, host, port)
+    with client, stream:
+        client.settimeout(1.5)
+        client.sendall(b"\x01\x02\x03 not a known protocol\r\n\r\n")
+        try:
+            stream.read(1)
+        except OSError:
+            pass
+
+
+def closed_without_data(proxy, host, port):
+    client, stream = tunnel(proxy, host, port)
+    with client, stream:
+        client.shutdown(socket.SHUT_WR)
+        try:
+            stream.read(1)
+        except OSError:
+            pass
 
 
 def exercise_sniffer_named(binary, reference, running_service):

@@ -234,18 +234,22 @@ impl Group {
         if url.is_empty() {
             return;
         }
-        let probe = Probe {
-            url,
-            expected: &self.options.expected_status,
-            timeout: check_timeout(self.options.timeout),
-        };
         let members = self
             .options
             .proxies
             .iter()
             .map(|name| Member::Named(name))
             .collect();
-        probe.members(snapshot, members, 10).await;
+        super::health::logged_check(|id| async move {
+            let probe = Probe {
+                url,
+                expected: &self.options.expected_status,
+                timeout: check_timeout(self.options.timeout),
+                check_id: Some(&id),
+            };
+            probe.members(snapshot, members, 10).await;
+        })
+        .await;
         *last_check = Some(Instant::now());
     }
 

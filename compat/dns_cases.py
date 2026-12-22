@@ -293,6 +293,8 @@ def exercise_dns_debug_log(binary, running_service):
                 ("type128", "forward.test.", 128, "udp"),
                 ("type261", "forward.test.", 261, "udp"),
                 ("type65280", "forward.test.", 65280, "udp"),
+                ("acme", "_acme-challenge.forward.test.", 16, "udp"),
+                ("acme-again", "_acme-challenge.forward.test.", 16, "udp"),
             )),
             (f"tcp://{LOOPBACK}:{port}", (("tcp", "forward.test.", "A", "udp"),)),
             (f"udp://dial.test:{port}", (

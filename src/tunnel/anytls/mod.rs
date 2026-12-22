@@ -504,11 +504,24 @@ impl Incoming {
         let data = &self.buffered[frame.payload.clone()];
         match frame.command {
             ALERT if !data.is_empty() => {
+                crate::logging::log(crate::config::LogLevel::Error, || {
+                    format!("[Alert from server] {}", String::from_utf8_lossy(data))
+                });
                 return Err(remote_error(data));
             }
-            UPDATE_PADDING => {
+            UPDATE_PADDING if !data.is_empty() => {
+                // mihomo 的格式串末尾带换行，日志正文保留它。
+                let checksum = md5::compute(data);
                 if let Some(scheme) = Scheme::parse(data) {
                     *self.padding.write().unwrap() = Arc::new(scheme);
+                    crate::logging::log(crate::config::LogLevel::Debug, || {
+                        format!("[Update padding succeed] {checksum:x}\n")
+                    });
+                } else {
+                    crate::logging::print(
+                        crate::config::LogLevel::Warning,
+                        &format!("[Update padding failed] {checksum:x}\n"),
+                    );
                 }
             }
             SERVER_SETTINGS => {

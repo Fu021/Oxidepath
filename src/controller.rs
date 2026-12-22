@@ -469,6 +469,7 @@ impl DelayQuery {
             url: &self.url,
             expected: &self.expected,
             timeout: self.timeout,
+            check_id: None,
         }
     }
 }
@@ -599,6 +600,7 @@ async fn update_proxy(
                         url,
                         expected: &group.options.expected_status,
                         timeout: Duration::from_secs(5),
+                        check_id: None,
                     };
                     let _ = probe.member(&snapshot, target).await;
                 }

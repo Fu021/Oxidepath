@@ -29,6 +29,8 @@ from anytls_idle_cases import exercise_anytls_idle
 from anytls_inbound_cases import exercise_anytls_inbound
 from anytls_options_cases import exercise_anytls_options
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
+from shadowtls_log_cases import exercise_shadowtls_logs
+from health_log_cases import exercise_health_log
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
 from datagram_socket_cases import exercise_datagram_socket_options
@@ -136,7 +138,7 @@ from named_switch_cases import exercise_named_switch, verify_partial_removal
 from named_listener_cases import exercise_named_listeners
 from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
-from policy_cases import exercise_pass_policies, exercise_rematch
+from policy_cases import exercise_pass_policies, exercise_rematch, exercise_rule_resolve
 from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
@@ -1041,6 +1043,8 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_classical_logical_rules(binary, running_service))
     results.update(exercise_pass_policies(binary, running_service, socks_address))
     results.update(exercise_rematch(binary, running_service, check_config, socks_address))
+    results.update(exercise_rule_resolve(binary, running_service))
+    results.update(exercise_health_log(binary, running_service))
     results.update(exercise_reject_drop(
         binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
     ))
@@ -1261,6 +1265,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_anytls_fingerprints(
         binary, reference, running_service, check_config, socks_address,
     ))
+    results.update(exercise_shadowtls_logs(binary, running_service))
     results.update(exercise_anytls_shadowtls(
         binary, reference, running_service, check_config, socks_address,
     ))

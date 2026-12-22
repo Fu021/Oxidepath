@@ -143,11 +143,23 @@ impl Client {
             }
         }
         let handshake = handshake.ok_or_else(|| invalid("ShadowTLS v3 missing ServerHello"))?;
+        crate::logging::print(
+            crate::config::LogLevel::Debug,
+            "[ShadowTLS] handshake success",
+        );
         if tls.protocol_version() == Some(rustls_shaped::ProtocolVersion::TLSv1_3)
             && !handshake.authorized
         {
             return Err(invalid("ShadowTLS v3 server did not authenticate"));
         }
+        crate::logging::log(crate::config::LogLevel::Debug, || {
+            let random: String = handshake
+                .random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("[ShadowTLS] authorized, server random extracted: {random}")
+        });
         let records = Records {
             send: Box::new(chain(&self.key, &handshake.random, b"C")),
             receive: Box::new(chain(&self.key, &handshake.random, b"S")),
