@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 
 from connection_cases import DOWN, UP, wait_snapshot
@@ -11,6 +12,18 @@ from reload_cases import available_ports, wait_for_controller
 from udp_cases import PAYLOAD, dropped, round_trip, udp_socket, wait_for_udp
 
 
+ROUTE_LOG = re.compile(
+    r'level=(debug|warning) msg="((?:[^"\\]|\\.)*(?:match Pass rule|match Rematch rule|\[Rule\] rematch|'
+    r'UDP is not supported)(?:[^"\\]|\\.)*)"'
+)
+
+
+def route_log(directory):
+    """选路过程中的 PASS、重匹配与 UDP 跳过日志。连接次数随等待重试变化，按集合比较。"""
+    text = (directory / "proxy.log").read_text(encoding="utf-8", errors="replace")
+    return sorted({f"{level} {json.loads(chr(34) + message + chr(34))}" for level, message in ROUTE_LOG.findall(text)})
+
+
 def exercise_pass_policies(binary, running_service, socks_address):
     listeners = {
         "root-pass": {"type": "mixed"},
@@ -21,11 +34,12 @@ def exercise_pass_policies(binary, running_service, socks_address):
         "root-group": {"type": "http"},
         "direct-subtable": {"type": "http", "rule": "pass-rule"},
         "forced-pass": {"type": "http", "proxy": "PASS"},
+        "no-udp": {"type": "mixed"},
     }
     controller, *listener_ports = available_ports(len(listeners) + 1)
     ports = dict(zip(listeners, listener_ports, strict=True))
     config = {
-        "log-level": "silent",
+        "log-level": "debug",
         "external-controller": f"{LOOPBACK}:{controller}",
         "secret": SECRET,
         "listeners": [
@@ -35,6 +49,7 @@ def exercise_pass_policies(binary, running_service, socks_address):
         "proxy-groups": [
             selector("outer-choice", ["inner-choice"]),
             selector("inner-choice", ["PASS-RULE", "PASS"]),
+            selector("NoUDP", ["DIRECT"]) | {"disable-udp": True},
         ],
         "rules": [
             "IN-NAME,root-pass,PASS",
@@ -46,6 +61,8 @@ def exercise_pass_policies(binary, running_service, socks_address):
             "SUB-RULE,(IN-NAME,nested-group),outer",
             "IN-NAME,root-group,outer-choice",
             "IN-NAME,root-group,DIRECT",
+            "IN-NAME,no-udp,NoUDP",
+            "IN-NAME,no-udp,DIRECT",
             "MATCH,REJECT",
         ],
         "sub-rules": {
@@ -56,7 +73,7 @@ def exercise_pass_policies(binary, running_service, socks_address):
         },
     }
     results = {}
-    with forward_origin() as origin, running_service(binary, json.dumps(config), ports["root-pass"]):
+    with forward_origin() as origin, running_service(binary, json.dumps(config), ports["root-pass"]) as directory:
         wait_for_controller(controller)
         wait_for_route(ports["root-pass"], origin.server_port)
         for name, port in ports.items():
@@ -79,7 +96,7 @@ def exercise_pass_policies(binary, running_service, socks_address):
             }
         with udp_socket() as upstream:
             address = socks_address(*upstream.getsockname())
-            for name in ("root-pass", "sub-pass-rule"):
+            for name in ("root-pass", "sub-pass-rule", "no-udp"):
                 with udp_socket() as client:
                     wait_for_udp(client, ports[name], upstream, address)
                     results[f"pass-policy-udp-{name}"] = True
@@ -87,6 +104,7 @@ def exercise_pass_policies(binary, running_service, socks_address):
                 results["pass-policy-udp-root-pass-rule"] = dropped(
                     client, ports["root-pass-rule"], upstream, b"\0\0\0" + address + PAYLOAD,
                 )
+        results["pass-policy-log"] = route_log(directory)
     return results
 
 
@@ -103,7 +121,7 @@ def exercise_rematch(binary, running_service, check_config, socks_address):
     controller, *listener_ports = available_ports(len(names) + 1, udp=True)
     ports = dict(zip(names, listener_ports, strict=True))
     config = {
-        "log-level": "silent",
+        "log-level": "debug",
         "external-controller": f"{LOOPBACK}:{controller}",
         "secret": SECRET,
         "listeners": [
@@ -159,7 +177,7 @@ def exercise_rematch(binary, running_service, check_config, socks_address):
         forward_origin() as ready,
         socket.create_server((LOOPBACK, 0)) as origin,
         udp_socket() as datagrams,
-        running_service(binary, json.dumps(config), ports["ready"]),
+        running_service(binary, json.dumps(config), ports["ready"]) as directory,
     ):
         wait_for_controller(controller)
         wait_for_route(ports["ready"], ready.server_port)
@@ -196,4 +214,5 @@ def exercise_rematch(binary, running_service, check_config, socks_address):
                 )
         catalog = request(controller, "/proxies/Rename")["body"]
         results["rematch-controller"] = [catalog["type"], catalog["udp"]]
+        results["rematch-log"] = route_log(directory)
     return results

@@ -115,7 +115,7 @@
 
 透明 UDP 多目标用例记录了固定版的一个边界：同一客户端先访问真实地址，再访问映射到相同目标的 fake IP 时，回包源地址可能是该真实地址。
 
-`rematch` 出站差分覆盖 `REMATCH-NAME`、子规则表切换、连续重选、代理组内的 TCP 和 UDP 重选、循环及显式指定出站时的转发结果。连接列表显示重选名称、有效子规则表和最终出站。
+`rematch` 出站差分覆盖 `REMATCH-NAME`、子规则表切换、连续重选、代理组内的 TCP 和 UDP 重选、循环及显式指定出站时的转发结果。连接列表显示重选名称、有效子规则表和最终出站。调试日志按 mihomo 输出 `match Rematch rule`、`rematch proxy … update metadata` 和循环告警，其中 `rematch-name` 取的是入站名。
 
 IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` 中列出的来源。Oxidepath 的透明 TCP 仍执行现有 LAN 来源限制。
 
@@ -187,7 +187,7 @@ MRS 样本由固定版 mihomo 的 `convert-ruleset` 生成。`convert-ruleset` �
 
 逻辑规则用例覆盖嵌套 `AND`、`OR`、`NOT`、多层 `SUB-RULE`、空子表和未命中的回退、UDP 遇到仅支持 TCP 的出站时继续外层匹配，以及 `/rules` 与 `/connections` 中的规则类型和表达式。配置检查覆盖畸形条件、未知规则集和子表，以及直接和间接的子表循环。
 
-保留策略用例覆盖 `PASS` 和 `PASS-RULE` 在顶层规则、嵌套调用和监听器直选子表中的行为，验证 `select` 组切换、HTTP 和 UDP 的转发或终止，以及控制器显示的策略类型。
+保留策略用例覆盖 `PASS` 和 `PASS-RULE` 在顶层规则、嵌套调用和监听器直选子表中的行为，验证 `select` 组切换、HTTP 和 UDP 的转发或终止，以及控制器显示的策略类型。调试日志覆盖 `PASS match Pass rule`，以及规则命中但出站不支持 UDP 时跳过该规则的 `UDP is not supported`。
 
 SOCKS5 TLS 测试使用临时 CA、代理服务器证书及客户端证书，验证证书失败时代理服务器未收到 SOCKS5 请求，同时覆盖指纹固定和双向 TLS 下的 TCP 转发及 UDP 中继。
 

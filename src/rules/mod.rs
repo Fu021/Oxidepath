@@ -838,13 +838,17 @@ impl Rule {
         matches!(self.condition, Match::SubRule { .. }).then_some(&self.policy)
     }
 
-    async fn matching_selection(&self, flow: &mut RuleContext<'_>) -> Option<Selection> {
+    /// The selection for a matching rule and the name of the adapter it targets.
+    async fn matching_selection(&self, flow: &mut RuleContext<'_>) -> Option<(Selection, String)> {
         if !self.condition.matches(flow).await {
             return None;
         }
         let outbounds = &flow.config.outbounds;
         let Some(target) = self.sub_rule_target() else {
-            return Some(outbounds.resolve(&self.policy, flow.selection_context()));
+            return Some((
+                outbounds.resolve(&self.policy, flow.selection_context()),
+                self.policy.clone(),
+            ));
         };
         let tables = &flow.config.sub_rules;
         let mut pending = vec![tables.get(target)?.0.iter()];
@@ -864,7 +868,7 @@ impl Rule {
             } else {
                 let selection = outbounds.resolve(&rule.policy, flow.selection_context());
                 if !matches!(selection.policy, Policy::PassRule) {
-                    return Some(selection);
+                    return Some((selection, rule.policy.clone()));
                 }
             }
         }
@@ -1059,19 +1063,41 @@ impl RuleTable {
                         }
                         let matched = rule.matching_selection(&mut flow).await;
                         let mut stats = rule.stats.lock().unwrap();
-                        if let Some(selection) = matched {
+                        if let Some((selection, adapter)) = matched {
                             stats.hit_count += 1;
                             stats.hit_at = Some(SystemTime::now());
                             if let Policy::Proxy(proxy) = &selection.policy
                                 && let Entry::Rematch(rematch) = proxy.as_ref()
                             {
+                                crate::logging::log(crate::config::LogLevel::Debug, || {
+                                    format!("{} match Rematch rule", rematch.name)
+                                });
                                 if rematches.insert(rematch.name.clone()) {
                                     rematch.apply(&mut flow.rematch_name, &mut flow.special_rules);
+                                    crate::logging::log(crate::config::LogLevel::Debug, || {
+                                        format!(
+                                            "[Rule] rematch proxy {} update metadata to rematch-name={} sub-rule={}",
+                                            rematch.name,
+                                            // mihomo 在这里打印的是入站名。
+                                            crate::logging::go_quote(flow.source.name),
+                                            crate::logging::go_quote(&flow.special_rules)
+                                        )
+                                    });
                                     continue 'rematch;
                                 }
-                            } else if matches!(selection.policy, Policy::Pass)
-                                || (matches!(network, Network::Udp) && !selection.udp)
-                            {
+                                crate::logging::print(
+                                    crate::config::LogLevel::Warning,
+                                    &format!("[Rule] rematch cycle detected on {}", rematch.name),
+                                );
+                            } else if matches!(selection.policy, Policy::Pass) {
+                                crate::logging::log(crate::config::LogLevel::Debug, || {
+                                    "PASS match Pass rule".to_owned()
+                                });
+                                continue;
+                            } else if matches!(network, Network::Udp) && !selection.udp {
+                                crate::logging::log(crate::config::LogLevel::Debug, || {
+                                    format!("{adapter} UDP is not supported")
+                                });
                                 continue;
                             }
                             return Decision {
