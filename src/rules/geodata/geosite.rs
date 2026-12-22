@@ -86,7 +86,7 @@ impl GeoSites {
             .map(str::to_owned)
             .collect();
         let generation = self.generation.load(Ordering::Acquire);
-        let domains = self.domains(name, &attributes, Some(&load))?;
+        let domains = self.domains(name, &attributes, Some((&load, &selector)))?;
         Ok(GeoSite {
             payload: payload.to_owned(),
             inverted,
@@ -101,7 +101,7 @@ impl GeoSites {
         &self,
         name: &str,
         attributes: &[String],
-        load: Option<Loader<'_>>,
+        load: Option<(Loader<'_>, &str)>,
     ) -> Result<Arc<Domains>, Box<dyn Error>> {
         // mihomo's matcher name: the list, then `@` and the attributes joined by commas.
         let key = if attributes.is_empty() {
@@ -117,7 +117,7 @@ impl GeoSites {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let contents = match load {
-                    Some(load) => load()?,
+                    Some((load, _)) => load()?,
                     None => read_database(&self.directory, &["geosite.dat"])?,
                 };
                 let group = find_group(&contents, name)?
@@ -127,6 +127,18 @@ impl GeoSites {
         };
         self.announce(&key);
         let domains = Arc::new(Domains::compile_group(group, attributes)?);
+        // mihomo 只在首次建立匹配器时检查属性选择器，`code` 为去掉 `!` 后的小写原文。
+        if let Some((_, code)) = load {
+            let warning = if attributes.is_empty() {
+                code.contains('@')
+                    .then(|| format!("empty attribute list: {code}"))
+            } else {
+                (domains.count == 0).then(|| format!("attribute match no rule: geosite: {code}"))
+            };
+            if let Some(warning) = warning {
+                crate::logging::print(crate::config::LogLevel::Warning, &warning);
+            }
+        }
         state.matchers.insert(key, Arc::clone(&domains));
         Ok(domains)
     }

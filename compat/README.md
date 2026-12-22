@@ -325,7 +325,7 @@ UDP 入站用例检查固定目标数据报的长度前缀和连接元数据，�
 
 HTTP 正向代理差分覆盖 GET、POST、HEAD、分块请求和响应、重定向透传、Host 路由、逐跳请求头和响应头过滤、保活、上游主动关闭、101 升级、两类出站、HTTPS 源站证书校验及控制器断连。Oxidepath 使用 HTTP/1.1 连接源站。HTTP/2 源站协商、自动重试和完整的 HTTP/1.0 转发边界仍待差分。
 
-GeoSite 夹具用自建 `geosite.dat` 验证精确域名、后缀、子串和正则、属性交集与取反，覆盖路由、classical 规则集刷新、DNS 策略、回退和三种 fake-IP 过滤模式。DNS 用例分别检查查询大小写对匹配和缓存的影响。
+GeoSite 夹具用自建 `geosite.dat` 验证精确域名、后缀、子串和正则、属性交集与取反，覆盖路由、classical 规则集刷新、DNS 策略、回退和三种 fake-IP 过滤模式。启动日志用例另外比较属性选择器为空（`empty attribute list`）和筛不出条目（`attribute match no rule`）的告警，同一匹配器只在首次建立时告警。DNS 用例分别检查查询大小写对匹配和缓存的影响。
 
 GeoIP 差分使用固定的 `GeoIP.dat` 和 MMDB 夹具。覆盖 IPv4/IPv6 目标、IPv4 来源、按需解析、`no-resolve`、classical 与逻辑条件，以及 DNS 回退中地区取反、IPv4 映射、LAN 例外及 CIDR 叠加。MMDB 夹具分别验证 `Meta-geoip0` 的国家代码列表、`sing-geoip` 的字符串记录和 MaxMind 的 `country.iso_code`。已加载的地区在普通配置重载后保持缓存。
 
