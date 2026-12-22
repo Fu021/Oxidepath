@@ -1,29 +1,28 @@
+pub(crate) mod hpack;
+mod http;
 mod quic;
+mod tls;
 
 use std::{
     collections::HashMap,
     error::Error,
-    io::{self, Cursor},
+    io,
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
-    pin::Pin,
     sync::Mutex,
-    task::{Context, Poll},
     time::Duration,
 };
 
-use futures_util::FutureExt;
 use lru::LruCache;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf, join, sink},
+    io::{AsyncRead, AsyncReadExt},
     time::{Instant, timeout_at},
 };
-use tokio_rustls::rustls::server::Acceptor;
 
 use crate::{
     config::Config,
-    dns::{MappedHost, Resolver, domain::lower_simple, hosts::DomainSet},
+    dns::{MappedHost, Resolver, domain::lower_simple, domain_set::DomainSet},
     ranges::U16Ranges,
     rules::{
         RuleSources,
@@ -35,7 +34,6 @@ use super::Target;
 
 const LIMIT: usize = 64 * 1024;
 const READ_WINDOW: Duration = Duration::from_secs(1);
-const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// mihomo stops sniffing a TCP destination after more than this many failures in a row.
 const FAILURE_LIMIT: u8 = 5;
 const FAILURE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
@@ -116,13 +114,12 @@ pub(crate) struct Sniffer {
     failures: Mutex<LruCache<SocketAddr, (u8, Instant)>>,
 }
 
-enum Sniffed {
-    Found(Detected),
-    /// A host in `skip-domain`, which neither counts as a failure nor clears one.
-    Skipped(String),
-    Failed,
-    /// The client closed before sending a byte, which says nothing about the destination.
-    Closed,
+/// 探测器对已收到数据的判定。
+enum Verdict {
+    Host(String),
+    /// 至少收到这么多字节后才值得再试。
+    Need(usize),
+    Reject,
 }
 
 pub(crate) struct Detected {
@@ -141,8 +138,8 @@ impl UdpProbe<'_> {
         let Some(host) = self.initial.sniff(payload)? else {
             return Ok(None);
         };
-        let host = lower_simple(host.trim_end_matches('.'));
-        if !valid_host(&host) || self.skip_domain.matches(&host, &config.rule_providers) {
+        if !valid_host(&host) || skipped(self.skip_domain, &host, config) {
+            debug(|| format!("[Sniffer] Skip sni[{host}]"));
             return Err(());
         }
         Ok(Some(Detected {
@@ -282,7 +279,7 @@ impl Sniffer {
         stream: &mut (impl AsyncRead + Unpin),
         prefix: &mut Vec<u8>,
         target: &Target,
-        client: SocketAddr,
+        (local, client): (SocketAddr, SocketAddr),
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> Option<Detected> {
@@ -332,27 +329,22 @@ impl Sniffer {
                 None => {}
             }
         }
-        let mut eof = false;
-        let sniffed = Self::detect(
-            stream,
-            prefix,
-            http,
-            tls,
-            &self.skip_domain,
-            config,
-            &mut eof,
-        )
-        .await;
+        let sniffed = Self::detect(stream, prefix, http, tls).await;
+        let skip = matches!(&sniffed, Ok((host, _)) if skipped(&self.skip_domain, host, config));
         if let Some(destination) = counted {
             let mut failures = self
                 .failures
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             match &sniffed {
-                Sniffed::Found(_) => {
+                // `skip-domain` 中的域名既不算失败，也不清零。
+                Ok(_) if skip => {}
+                Ok(_) => {
                     failures.pop(&destination);
                 }
-                Sniffed::Failed => {
+                // 客户端一字节未发就关闭，说明不了目标的情况。
+                Err(Failure::Read(error)) if prefix.is_empty() && closed(error) => {}
+                Err(_) => {
                     let now = Instant::now();
                     let count = failures
                         .peek(&destination)
@@ -366,39 +358,43 @@ impl Sniffer {
                         ),
                     );
                 }
-                Sniffed::Skipped(_) | Sniffed::Closed => {}
             }
         }
         // mihomo `TCPSniff` 与 `replaceDomain` 的调试日志。目标为 IP 时 `Host` 为空。
         let ip_target = target.host.parse::<IpAddr>().ok();
-        let host = if ip_target.is_some() {
-            ""
-        } else {
-            target.host.as_str()
-        };
         match sniffed {
-            Sniffed::Found(detected) => {
-                if detected.override_destination {
-                    debug(|| {
-                        format!(
-                            "[Sniffer] Sniff tcp [{client}]-->[{}] success, replace domain [{host}]-->[{}]",
-                            join_host_port(&target.host, target.port),
-                            detected.host
-                        )
-                    });
-                }
-                Some(detected)
-            }
-            Sniffed::Skipped(sniffed) => {
+            Ok((sniffed, _)) if skip => {
                 debug(|| format!("[Sniffer] Skip sni[{sniffed}]"));
                 None
             }
-            Sniffed::Failed | Sniffed::Closed => {
-                if eof {
+            Ok((sniffed, override_destination)) => {
+                if override_destination {
+                    debug(|| {
+                        let host = if ip_target.is_some() {
+                            ""
+                        } else {
+                            &target.host
+                        };
+                        format!(
+                            "[Sniffer] Sniff tcp [{client}]-->[{}] success, replace domain [{host}]-->[{sniffed}]",
+                            join_host_port(&target.host, target.port),
+                        )
+                    });
+                }
+                Some(Detected {
+                    host: sniffed,
+                    override_destination,
+                })
+            }
+            Err(failure) => {
+                if let Failure::Read(error) = failure {
                     debug(|| {
                         let address =
                             ip_target.map_or("invalid IP".to_owned(), |ip| ip.to_string());
-                        format!("[Sniffer] [{address}] the data length not enough, error: EOF")
+                        format!(
+                            "[Sniffer] [{address}] the data length not enough, error: {}",
+                            read_error(&error, local, client)
+                        )
                     });
                 }
                 debug(|| {
@@ -415,58 +411,45 @@ impl Sniffer {
         }
     }
 
+    /// 各探测器按 TLS、HTTP 的次序判定，要求更多数据的继续等待，其余失败即退出。
     async fn detect(
         stream: &mut (impl AsyncRead + Unpin),
         prefix: &mut Vec<u8>,
         http: Option<&Probe>,
         tls: Option<&Probe>,
-        skip_domain: &DomainList,
-        config: &Config,
-        eof: &mut bool,
-    ) -> Sniffed {
-        if prefix.is_empty() {
-            match read_more(stream, prefix, Instant::now() + READ_WINDOW).await {
-                Read::Data => {}
-                Read::Closed(end) => {
-                    *eof = end;
-                    return Sniffed::Closed;
-                }
-                Read::Failed => return Sniffed::Failed,
-            }
-        }
-        let Some(protocol) = (if prefix[0] == 22 { tls } else { http }) else {
-            return Sniffed::Failed;
-        };
+    ) -> Result<(String, bool), Failure> {
+        // 首字节单独等待一秒，之后的读取共用另外一秒。
+        fill(stream, prefix, 1, Instant::now() + READ_WINDOW).await?;
         let deadline = Instant::now() + READ_WINDOW;
-        loop {
-            let result = match protocol.protocol {
-                Protocol::Http => http_host(prefix),
-                Protocol::Tls => tls_host(prefix),
-                Protocol::Quic => unreachable!(),
-            };
-            match result {
-                Ok(Some(host)) => {
-                    let raw = host;
-                    let host = lower_simple(raw.trim_end_matches('.'));
-                    if !valid_host(&host) || skip_domain.matches(&host, &config.rule_providers) {
-                        return Sniffed::Skipped(raw);
+        let mut candidates = [(tls, 1), (http, 1)];
+        while let Some(want) = candidates
+            .iter()
+            .filter_map(|(probe, want)| probe.is_some().then_some(*want))
+            .min()
+        {
+            if want > LIMIT {
+                break;
+            }
+            fill(stream, prefix, want, deadline).await?;
+            for (slot, want) in &mut candidates {
+                let Some(probe) = slot.filter(|_| *want <= prefix.len()) else {
+                    continue;
+                };
+                let verdict = match probe.protocol {
+                    Protocol::Http => http::sniff(prefix),
+                    Protocol::Tls => tls::sniff(prefix),
+                    Protocol::Quic => unreachable!(),
+                };
+                match verdict {
+                    Verdict::Host(host) if valid_host(&host) => {
+                        return Ok((host, probe.override_destination));
                     }
-                    return Sniffed::Found(Detected {
-                        host,
-                        override_destination: protocol.override_destination,
-                    });
+                    Verdict::Need(length) if length > prefix.len() => *want = length,
+                    _ => *slot = None,
                 }
-                Ok(None) => match read_more(stream, prefix, deadline).await {
-                    Read::Data => {}
-                    Read::Closed(end) => {
-                        *eof = end;
-                        return Sniffed::Failed;
-                    }
-                    Read::Failed => return Sniffed::Failed,
-                },
-                _ => return Sniffed::Failed,
             }
         }
+        Err(Failure::Unknown)
     }
 
     /// Whether `force-domain` matches the target host or the host recovered from its address.
@@ -534,195 +517,84 @@ impl Sniffer {
     }
 }
 
-enum Read {
-    Data,
-    /// End of stream or one of the errors sing's `IsClosed` treats as a closed connection.
-    /// The flag marks a clean end of stream, which Go reports as `EOF`.
-    Closed(bool),
-    Failed,
+enum Failure {
+    /// 数据已收到，但没有探测器认得出。
+    Unknown,
+    Read(io::Error),
 }
 
-async fn read_more(
+/// 读到至少 `want` 字节为止。
+async fn fill(
     stream: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
+    want: usize,
     deadline: Instant,
-) -> Read {
-    let mut chunk = [0; 4096];
-    let limit = chunk.len().min(LIMIT.saturating_sub(prefix.len()));
-    if limit == 0 {
-        return Read::Failed;
+) -> Result<(), Failure> {
+    while prefix.len() < want {
+        let limit = LIMIT - prefix.len();
+        prefix.reserve(limit.min(4096));
+        let mut stream = (&mut *stream).take(limit as u64);
+        let count = timeout_at(deadline, stream.read_buf(prefix))
+            .await
+            .map_err(|_| Failure::Read(io::ErrorKind::TimedOut.into()))?
+            .map_err(Failure::Read)?;
+        if count == 0 {
+            return Err(Failure::Read(io::ErrorKind::UnexpectedEof.into()));
+        }
     }
-    match timeout_at(deadline, stream.read(&mut chunk[..limit])).await {
-        Ok(Ok(0)) => Read::Closed(true),
-        Ok(Ok(count)) => {
-            prefix.extend_from_slice(&chunk[..count]);
-            Read::Data
+    Ok(())
+}
+
+/// Go `Peek` 读取失败时的错误文本。`OpError` 写明本地与对端地址，正常结束为 `EOF`。
+fn read_error(error: &io::Error, local: SocketAddr, client: SocketAddr) -> String {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => "EOF".to_owned(),
+        io::ErrorKind::TimedOut if error.raw_os_error().is_none() => {
+            format!("read tcp {local}->{client}: i/o timeout")
         }
-        Ok(Err(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-            ) =>
-        {
-            Read::Closed(false)
-        }
-        _ => Read::Failed,
+        _ if error.raw_os_error().is_some() => format!(
+            "read tcp {local}->{client}: read: {}",
+            crate::logging::go_errno(error)
+        ),
+        _ => error.to_string(),
     }
 }
 
+/// Go `net.isDomainName`：标签由字母、数字、`-` 与 `_` 组成，不以 `-` 开头或结尾，且不能全是数字。
 fn valid_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() < 254
-        && host.parse::<IpAddr>().is_err()
+    host.len() < 254
+        && host.bytes().any(|byte| !matches!(byte, b'0'..=b'9' | b'.'))
         && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
                 && label
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
 }
 
-fn http_host(prefix: &[u8]) -> Result<Option<String>, ()> {
-    if prefix.starts_with(HTTP2_PREFACE) {
-        return http2_host(prefix);
-    }
-    if HTTP2_PREFACE.starts_with(prefix) {
-        return Ok(None);
-    }
-    const METHODS: &[&[u8]] = &[
-        b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"TRACE",
-    ];
-
-    let Some(method_end) = prefix.iter().position(|&byte| byte == b' ') else {
-        return METHODS
-            .iter()
-            .any(|method| {
-                method
-                    .get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-            })
-            .then_some(None)
-            .ok_or(());
-    };
-    if !METHODS
-        .iter()
-        .any(|method| method.eq_ignore_ascii_case(&prefix[..method_end]))
-    {
-        return Err(());
-    }
-    let Some(line_end) = crlf(prefix) else {
-        return Ok(None);
-    };
-    let mut parts = prefix[method_end + 1..line_end].splitn(2, |&byte| byte == b' ');
-    let uri = parts.next().filter(|uri| !uri.is_empty()).ok_or(())?;
-    if parts.next().is_none() {
-        return Err(());
-    }
-    if !matches!(uri[0], b'/' | b'*') {
-        let uri = std::str::from_utf8(uri).map_err(|_| ())?;
-        let authority = uri.split_once("://").map_or(uri, |(_, tail)| tail);
-        let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-        let authority = authority
-            .split_once('@')
-            .map_or(authority, |(_, tail)| tail);
-        if let Some(host) = authority_host(authority) {
-            return Ok(Some(host));
-        }
-    }
-
-    let mut rest = &prefix[line_end + 2..];
-    while let Some(end) = crlf(rest) {
-        if end == 0 {
-            return Err(());
-        }
-        let line = &rest[..end];
-        rest = &rest[end + 2..];
-        if let Some(colon) = line.iter().position(|&byte| byte == b':')
-            && line[..colon].eq_ignore_ascii_case(b"host")
-        {
-            let value = std::str::from_utf8(&line[colon + 1..]).map_err(|_| ())?;
-            return authority_host(value.trim()).map(Some).ok_or(());
-        }
-    }
-    Ok(None)
-}
-
-fn crlf(input: &[u8]) -> Option<usize> {
-    input.windows(2).position(|window| window == b"\r\n")
-}
-
-fn authority_host(authority: &str) -> Option<String> {
-    let authority = authority.parse::<axum::http::uri::Authority>().ok()?;
-    let host = authority.host();
-    valid_host(host.trim_end_matches('.')).then(|| host.to_owned())
-}
-
-struct ReadPrefix<'a>(&'a [u8]);
-
-impl AsyncRead for ReadPrefix<'_> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.0.is_empty() && output.remaining() != 0 {
-            // The parser is polled once. Pending means it needs more bytes
-            // from the real connection. Its SETTINGS go only to the sink.
-            return Poll::Pending;
-        }
-        let count = output.remaining().min(self.0.len());
-        output.put_slice(&self.0[..count]);
-        self.0 = &self.0[count..];
-        Poll::Ready(Ok(()))
+/// 从完整的首条 TLS 记录中取出 SNI。
+pub(crate) fn tls_host(record: &[u8]) -> Option<String> {
+    match tls::sniff(record) {
+        Verdict::Host(host) => Some(host),
+        _ => None,
     }
 }
 
-fn http2_host(prefix: &[u8]) -> Result<Option<String>, ()> {
-    let parse = async {
-        let mut connection = h2::server::Builder::new()
-            .max_header_list_size(LIMIT as u32)
-            .handshake::<_, axum::body::Bytes>(join(ReadPrefix(prefix), sink()))
-            .await
-            .map_err(|_| ())?;
-        let (request, _) = connection.accept().await.ok_or(())?.map_err(|_| ())?;
-        let authority = request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str());
-        let host = request
-            .headers()
-            .get("host")
-            .and_then(|value| value.to_str().ok());
-        authority
-            .and_then(authority_host)
-            .or_else(|| host.and_then(authority_host))
-            .ok_or(())
-    };
-    parse.now_or_never().transpose()
+fn skipped(list: &DomainList, host: &str, config: &Config) -> bool {
+    list.matches(&lower_simple(host), &config.rule_providers)
 }
 
-pub(crate) fn tls_host(prefix: &[u8]) -> Result<Option<String>, ()> {
-    let mut acceptor = Acceptor::default();
-    let mut input = Cursor::new(prefix);
-    while input.position() < prefix.len() as u64 {
-        if acceptor.read_tls(&mut input).map_err(|_| ())? == 0 {
-            return Err(());
-        }
-        if let Some(connection) = acceptor.accept().map_err(|_| ())? {
-            return Ok(Some(
-                connection
-                    .client_hello()
-                    .server_name()
-                    .ok_or(())?
-                    .to_owned(),
-            ));
-        }
-    }
-    Ok(None)
+/// sing `IsClosed` 视为已关闭的读取错误。
+fn closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn debug(message: impl FnOnce() -> String) {
@@ -730,7 +602,7 @@ fn debug(message: impl FnOnce() -> String) {
 }
 
 /// Go `net.JoinHostPort`：含冒号的主机加方括号。
-fn join_host_port(host: &str, port: u16) -> String {
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {

@@ -651,6 +651,9 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         if scenario == "tcp-active":
             controller = ports[1]
             config += f"external-controller: '{LOOPBACK}:{controller}'\n"
+        if meow:
+            # meow-rs 默认只接受 256 条并发连接。
+            config += "max-connections: 0\n"
         service = running_process(binary, config, proxy)
 
     with service as (service_directory, process):

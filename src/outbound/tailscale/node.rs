@@ -203,7 +203,7 @@ async fn control(
             home: &mut home,
             mapped: false,
         };
-        let result = session.run().await;
+        let result = Box::pin(session.run()).await;
         if session.mapped {
             backoff = Duration::from_secs(1);
         }
@@ -321,7 +321,13 @@ impl Session<'_> {
         let settings = self.settings;
         let dial = &settings.dial;
         let server = server_key(dial, self.url).await?;
-        let client = Client::connect(dial, self.url, &self.persisted.machine, &server).await?;
+        let client = Box::pin(Client::connect(
+            dial,
+            self.url,
+            &self.persisted.machine,
+            &server,
+        ))
+        .await?;
         let node_key = self
             .persisted
             .node

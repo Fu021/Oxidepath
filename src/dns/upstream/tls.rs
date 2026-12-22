@@ -2,12 +2,12 @@ use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex};
 
 use hickory_proto::op::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
 
 use crate::{
     egress,
     outbound::{TlsClient, tls_dns_client},
+    tunnel::shaped_tls,
 };
 
 use super::{
@@ -21,7 +21,7 @@ const MAX_IDLE_CONNECTIONS: usize = 8;
 pub(crate) struct TlsServer {
     target: EncryptedTarget,
     client: TlsClient,
-    idle: Mutex<VecDeque<TlsStream<Tcp>>>,
+    idle: Mutex<VecDeque<shaped_tls::Stream<Tcp>>>,
 }
 
 impl PartialEq for TlsServer {

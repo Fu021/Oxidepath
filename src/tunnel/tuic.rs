@@ -345,7 +345,6 @@ impl Session {
             send,
             receive,
             Arc::new(guard) as Arc<dyn Send + Sync>,
-            8 * 1024,
         ))
     }
 

@@ -243,7 +243,7 @@ impl Session {
             read_response(&mut receive).await?;
             Response::Ready(receive)
         };
-        Ok(quic::Stream::new(send, reader, session, 32 * 1024))
+        Ok(quic::Stream::new(send, reader, session))
     }
 
     pub(crate) async fn associate(self: &Arc<Self>) -> io::Result<Association> {

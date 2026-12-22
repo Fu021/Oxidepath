@@ -143,9 +143,6 @@ fn read_system_hosts(path: &Path) -> HashMap<String, HostValue> {
     entries
 }
 
-#[derive(Default)]
-pub struct DomainSet(DomainMap<()>);
-
 pub(super) struct DomainMap<Value>(Node<Value>);
 
 impl<Value> Default for DomainMap<Value> {
@@ -166,26 +163,6 @@ impl<Value: Clone> DomainMap<Value> {
         let pattern = validate_domain_pattern(pattern)?;
         self.0.insert_pattern(&pattern, value);
         Ok(())
-    }
-}
-
-impl DomainSet {
-    pub fn insert(&mut self, pattern: &str) -> bool {
-        self.0.insert(pattern, ()).is_ok()
-    }
-
-    /// Like mihomo's `DomainSetBuilder.Insert`, failing with `invalid domain "…": reason`.
-    pub(crate) fn try_insert(&mut self, pattern: &str) -> Result<(), String> {
-        self.0.insert(pattern, ()).map_err(|reason| {
-            format!(
-                "invalid domain {}: {reason}",
-                crate::logging::go_quote(pattern)
-            )
-        })
-    }
-
-    pub fn contains(&self, host: &str) -> bool {
-        self.0.find(host).is_some()
     }
 }
 

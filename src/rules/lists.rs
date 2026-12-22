@@ -10,7 +10,7 @@ use super::{
     geodata::{GeoIp, GeoSite},
     provider::RuleProvider,
 };
-use crate::dns::hosts::DomainSet;
+use crate::dns::domain_set::DomainSet;
 
 #[derive(Default)]
 pub(crate) struct DomainList {
@@ -53,7 +53,7 @@ impl DomainList {
                     .map_err(|error| format!("{adapter}[{index}]: {error}"))?,
             }
         }
-        list.patterns = patterns;
+        list.patterns = patterns.finish();
         Ok(list)
     }
 

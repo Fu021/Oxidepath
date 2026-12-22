@@ -85,9 +85,18 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
-`vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。发布到 crates.io 前需改用包含该能力的可发布依赖。
+`vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。另有两处改动：证书校验器返回一般错误时发送 `bad_certificate` 告警，与 Go 一致；没有待处理字节的连接把读缓冲还给所在线程，供其他连接借用。发布到 crates.io 前需改用包含该能力的可发布依赖。
 
 `vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
+
+## 内存占用
+
+常驻内存以固定版 mihomo 为上限，由以下几处共同控制。
+
+- **规则数据**：`dns/domain_set.rs` 把域名集合存成连续的名称区和开放寻址表。`rules/provider/classical.rs` 把相邻的同类规则合并成集合，规则文件逐条编译，不保留原文。MRS 保持压缩的位图形式查询。`go_regexp::Set` 把一组正则编译成一个自动机。GeoSite、GeoIP 和 MMDB 文件用 `mmap` 读取，只有实际访问的页占用内存。
+- **连接**：`inbound::Transfer` 只持有转发需要的数据，握手和拨号用过的内存以及旧配置快照在转发开始前释放，出站节点由 `statistics::Guard` 保留到连接结束。`tunnel/buffer.rs` 为每个工作线程保留少量缓冲，转发方向只在有数据时借用，空闲连接不占用读写缓冲。
+- **异步任务**：各协议的拨号、DNS 查询和 UDP 关联分别装箱，避免每次操作都按状态最大的协议分配内存，Clippy 的 `large_futures` 检查限制单个任务不超过 16 KiB。UDP 会话主循环经 `ReplySink` 回包，只编译一份，不随入站传输类型增多而变大。
+- **分配器**：`memory.rs` 在启动时限制 glibc 的分配区数量并固定 `mmap` 阈值，减少重载后的碎片。启动、重载、规则集与地理数据库更新，以及一批连接关闭后，用 `malloc_trim` 把空闲内存还给系统。
 
 ## QUIC 接收窗口
 

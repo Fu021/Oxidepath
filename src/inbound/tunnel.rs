@@ -14,7 +14,7 @@ use crate::{
     tunnel::{Target, statistics::Manager},
 };
 
-use super::{Listener, Peer, socks5_udp, tcp_options::TcpOptions};
+use super::{Listener, Peer, run, socks5_udp, tcp_options::TcpOptions};
 
 /// A fixed-target port forward from the top-level `tunnels` list or a
 /// `type: tunnel` listener. Each value covers one network on one address.
@@ -171,8 +171,9 @@ pub(crate) async fn serve_tcp(
                 dscp: 0,
                 listener: Listener::Tunnel(Arc::clone(&tunnel)),
             };
-            let result = peer
-                .relay(
+            let debug = snapshot.config.log_level() == LogLevel::Debug;
+            let result = run(async move {
+                peer.relay(
                     BufReader::new(stream),
                     tunnel.target.clone(),
                     &snapshot,
@@ -180,9 +181,11 @@ pub(crate) async fn serve_tcp(
                     ("Tunnel", ""),
                     Vec::new(),
                 )
-                .await;
+                .await
+            })
+            .await;
             if let Err(error) = result
-                && snapshot.config.log_level() == LogLevel::Debug
+                && debug
             {
                 eprintln!("oxidepath: tunnel {source}: {error}");
             }

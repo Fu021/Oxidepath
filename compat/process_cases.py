@@ -1,6 +1,12 @@
+from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
+import re
 import socket
+import struct
+from threading import Thread
+import time
 
 from connection_cases import DOWN, UP, wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
@@ -194,4 +200,77 @@ def exercise_process_rules(
                 )
                 port = labelled if mode.endswith("special-proxy") else mixed
                 results[f"process-mode-{mode}"] = [outcome, connection(port)]
+    return results
+
+
+@contextmanager
+def slow_dns(delay):
+    """每次查询延迟应答 A 记录 127.0.0.1，其他类型返回空应答。"""
+    with udp_socket(timeout=None) as server:
+        def serve():
+            while True:
+                try:
+                    query, peer = server.recvfrom(4096)
+                except OSError:
+                    return
+                if not query:
+                    return
+                time.sleep(delay)
+                question = query[12:query.index(b"\0", 12) + 5]
+                address = question[-4:-2] == b"\0\x01"
+                reply = query[:2] + struct.pack("!HHHHH", 0x8180, 1, address, 0, 0) + question
+                if address:
+                    reply += b"\xc0\x0c\0\x01\0\x01" + struct.pack("!IH", 60, 4) + socket.inet_aton(LOOPBACK)
+                server.sendto(reply, peer)
+
+        thread = Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield server.getsockname()[1]
+        finally:
+            with udp_socket() as wake:
+                wake.sendto(b"", server.getsockname())
+            thread.join(5)
+
+
+def exercise_process_log(binary, running_service, socks_address):
+    """客户端在查找进程前已关闭套接字时的调试日志。
+
+    目标域名的解析延迟 0.5 秒，排在进程规则之前的 IP 规则触发解析，期间客户端以 RST 关闭 TCP 连接或
+    关闭 UDP 套接字。
+    """
+    results = {}
+    with slow_dns(0.5) as dns:
+        mixed, controller = available_ports(2, udp=True)
+        config = {
+            "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+            "log-level": "debug",
+            "dns": {"enable": True, "ipv6": False, "use-system-hosts": False, "nameserver": [f"udp://{LOOPBACK}:{dns}"]},
+            "rules": ["IP-CIDR,192.0.2.1/32,REJECT", "PROCESS-NAME,oxidepath-missing,REJECT", "MATCH,REJECT"],
+        }
+        with running_service(binary, json.dumps(config), mixed) as directory:
+            wait_for_controller(controller)
+            time.sleep(1)  # 固定版在监听之后才应用日志级别与 DNS。
+            for network in ("tcp", "udp"):
+                host = f"{network}.slow.test"
+                if network == "tcp":
+                    # 指定空闲端口，避开仍处于 TIME_WAIT 的旧连接，否则两边都会查到 inode 为 0 的条目。
+                    source = (LOOPBACK, available_ports(1)[0])
+                    with socket.create_connection((LOOPBACK, mixed), TIMEOUT, source) as client:
+                        client.sendall(b"\x05\x01\x00")
+                        assert client.recv(2) == b"\x05\x00"
+                        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        client.sendall(b"\x05\x01\x00" + socks_address(host, 80))
+                        client.recv(10)
+                else:
+                    with udp_socket() as client:
+                        client.sendto(b"\0\0\0" + socks_address(host, 80) + b"x", (LOOPBACK, mixed))
+                deadline = time.monotonic() + TIMEOUT
+                pattern = re.compile(rf'level=debug msg="(\[Process\] [^"]*{re.escape(host)}[^"]*)"')
+                while True:
+                    lines = pattern.findall((Path(directory) / "proxy.log").read_text(encoding="utf-8"))
+                    if lines or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
+                results[f"process-log-{network}"] = lines
     return results

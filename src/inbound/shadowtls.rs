@@ -95,7 +95,7 @@ impl Options {
             return Ok(Some((Box::new(socket), String::new())));
         }
         let hello = timeout(HANDSHAKE_TIMEOUT, server::read_frame(&mut socket)).await??;
-        let host = sniffer::tls_host(&hello).ok().flatten();
+        let host = sniffer::tls_host(&hello);
         let user = if self.version == 3 {
             if host.is_none() {
                 return Err(io::ErrorKind::InvalidData.into());

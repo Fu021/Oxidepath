@@ -113,7 +113,6 @@ pub(crate) struct Stream<Writer = SendStream> {
     send: Writer,
     receive: Box<dyn AsyncRead + Unpin + Send>,
     _session: Arc<dyn Send + Sync>,
-    pub(super) download_buffer: usize,
 }
 
 impl<Writer> Stream<Writer> {
@@ -121,13 +120,11 @@ impl<Writer> Stream<Writer> {
         send: Writer,
         receive: impl AsyncRead + Unpin + Send + 'static,
         session: Arc<dyn Send + Sync>,
-        download_buffer: usize,
     ) -> Self {
         Self {
             send,
             receive: Box::new(receive),
             _session: session,
-            download_buffer,
         }
     }
 }

@@ -357,7 +357,7 @@ impl Tuic {
                 udp,
                 self.addresses(config, resolver.map(Arc::as_ref)),
                 &self.server_name,
-                |address| self.endpoint(address, config, resolver),
+                |address| Box::pin(self.endpoint(address, config, resolver)),
             )
             .await
     }

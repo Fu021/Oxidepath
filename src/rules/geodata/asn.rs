@@ -11,9 +11,9 @@ use std::{
 
 use maxminddb::{PathElement, Reader};
 
-use super::{Loader, read_database};
+use super::{Contents, Loader, read_database};
 
-type SharedReader = Arc<Reader<Vec<u8>>>;
+type SharedReader = Arc<Reader<Contents>>;
 
 pub(super) struct Database {
     directory: PathBuf,
@@ -54,7 +54,7 @@ impl Database {
     pub(super) fn select(
         self: &Arc<Self>,
         number: &str,
-        load: impl Fn() -> Result<Vec<u8>, Box<dyn Error>>,
+        load: impl Fn() -> Result<Contents, Box<dyn Error>>,
     ) -> Result<Asn, Box<dyn Error>> {
         let generation = self.generation.load(Ordering::Acquire);
         let reader = self.reader(Some(&load))?;
@@ -77,17 +77,12 @@ impl Database {
         Ok(Arc::clone(reader.as_ref().unwrap()))
     }
 
-    pub(super) fn replace(
-        &self,
-        contents: Vec<u8>,
-        save: impl FnOnce(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub(super) fn replace(&self, save: impl FnOnce() -> io::Result<Contents>) -> io::Result<()> {
         let mut reader = self.reader.lock().unwrap();
         // mihomo closes the open reader before overwriting, opening it first if needed.
         self.announce();
-        save(&contents)?;
         *reader = Some(Arc::new(
-            Reader::from_source(contents).map_err(io::Error::other)?,
+            Reader::from_source(save()?).map_err(io::Error::other)?,
         ));
         self.announced.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);

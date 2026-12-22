@@ -26,7 +26,7 @@ use crate::{
 
 use geodata::{Asn, GeoIp, GeoSite, Geodata};
 use logical::{Logical, Operator, parse_children};
-use provider::{RuleProvider, Rules};
+use provider::{ClassicalEntry, RuleProvider, Rules};
 
 #[derive(Clone, Copy)]
 pub(crate) struct RuleSources<'a> {
@@ -1179,11 +1179,22 @@ impl RuleContext<'_> {
         if self.process.is_none() {
             let found = if self.find_process {
                 let (network, source) = (self.network, self.source.address);
-                task::spawn_blocking(move || process::find(network, source))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(Arc::new)
+                match task::spawn_blocking(move || process::find(network, source)).await {
+                    Ok(Ok(owner)) => Some(Arc::new(owner)),
+                    Ok(Err(error)) => {
+                        crate::logging::log(crate::config::LogLevel::Debug, || {
+                            let target = if self.host.is_empty() {
+                                self.destination
+                                    .map_or_else(|| "<nil>".to_owned(), |ip| ip.to_string())
+                            } else {
+                                self.host.to_owned()
+                            };
+                            format!("[Process] find process error for {target}: {error}")
+                        });
+                        None
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -1260,8 +1271,22 @@ impl RuleContext<'_> {
                 self.address(swap).is_some_and(|ip| networks.contains(ip))
             }
             Rules::Classical(rules) => {
-                for rule in rules {
-                    if Box::pin(rule.matches_with(self, swap, allow_resolve)).await {
+                for entry in rules.entries() {
+                    let matched = match entry {
+                        ClassicalEntry::Rule(rule) => {
+                            Box::pin(rule.matches_with(self, swap, allow_resolve)).await
+                        }
+                        ClassicalEntry::Domains(domains) => domains.contains(&self.rule_domain),
+                        ClassicalEntry::Networks {
+                            ranges,
+                            source,
+                            no_resolve,
+                        } => self
+                            .rule_address(*source, swap, allow_resolve && !no_resolve)
+                            .await
+                            .is_some_and(|ip| ranges.contains(ip)),
+                    };
+                    if matched {
                         return true;
                     }
                 }

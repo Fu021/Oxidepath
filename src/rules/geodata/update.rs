@@ -12,7 +12,7 @@ use maxminddb::Reader;
 use serde::{Deserialize, Serialize};
 use tokio::{runtime, task, time};
 
-use super::{Geodata, MAX_DATABASE_SIZE, database_path, find_group, read_file};
+use super::{Contents, Geodata, MAX_DATABASE_SIZE, database_path, find_group, read_file};
 use crate::{
     config::LogLevel,
     rules::provider::remote::RemoteProvider,
@@ -111,26 +111,26 @@ impl Kind {
         }
     }
 
-    pub(super) fn validate(self, contents: Vec<u8>) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub(super) fn validate(self, contents: &[u8]) -> Result<(), Box<dyn Error>> {
         match self {
             Self::GeoIp | Self::GeoSite => {
-                let group = find_group(&contents, "cn")?.ok_or("missing CN group")?;
+                let group = find_group(contents, "cn")?.ok_or("missing CN group")?;
                 match self {
                     Self::GeoIp => super::geoip::read_ranges(group).map(|_| ())?,
                     _ => super::geosite::validate_group(group)?,
                 }
-                Ok(contents)
+                Ok(())
             }
             _ => {
-                Reader::from_source(contents.as_slice())?;
-                Ok(contents)
+                Reader::from_source(contents)?;
+                Ok(())
             }
         }
     }
 }
 
 impl Geodata {
-    pub(super) fn load(&self, kind: Kind) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub(super) fn load(&self, kind: Kind) -> Result<Contents, Box<dyn Error>> {
         let directory = &self.cache.directory;
         let path = database_path(directory, kind.files())?;
         let verify = self.cache.initialized.load(Ordering::Relaxed) & kind as u8 == 0;
@@ -140,10 +140,9 @@ impl Geodata {
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         match existing.and_then(|contents| {
             if verify {
-                kind.validate(contents).map_err(database_error)
-            } else {
-                Ok(contents)
+                kind.validate(&contents).map_err(database_error)?;
             }
+            Ok(contents)
         }) {
             Ok(contents) => {
                 if verify {
@@ -187,8 +186,9 @@ impl Geodata {
                 .unwrap_or_else(|_| Err(io::Error::other("geodata download panicked")))
         })
         .map_err(|error| format!("download {}: {error}", path.display()))?;
-        let contents = kind.validate(contents)?;
+        kind.validate(&contents)?;
         save(&path, &contents)?;
+        drop(contents);
         if missing {
             if !matches!(kind, Kind::Mmdb) {
                 log(
@@ -202,7 +202,7 @@ impl Geodata {
         self.cache
             .initialized
             .fetch_or(kind as u8, Ordering::Relaxed);
-        Ok(contents)
+        Ok(read_file(&path)?)
     }
 
     /// mihomo verifies a dat database by loading its `CN` list, which logs
@@ -270,7 +270,7 @@ impl Geodata {
             let cache = self.cache.clone();
             task::spawn_blocking(move || {
                 let path = database_path(&cache.directory, kind.files())?;
-                if read_file(&path).is_ok_and(|previous| previous == contents) {
+                if read_file(&path).is_ok_and(|previous| *previous == *contents) {
                     return Ok(());
                 }
                 if contents.is_empty() {
@@ -278,7 +278,7 @@ impl Geodata {
                         "can't download {label} database file: no data"
                     )));
                 }
-                let contents = kind.validate(contents).map_err(|error| {
+                kind.validate(&contents).map_err(|error| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -290,10 +290,14 @@ impl Geodata {
                 match kind {
                     Kind::GeoSite => cache.sites.replace(|| save(&path, &contents))?,
                     Kind::GeoIp => cache.dat.replace_dat(|| save(&path, &contents))?,
-                    Kind::Mmdb => cache
-                        .mmdb
-                        .replace_mmdb(contents, |data| save(&path, data))?,
-                    Kind::Asn => cache.asn.replace(contents, |data| save(&path, data))?,
+                    Kind::Mmdb => cache.mmdb.replace_mmdb(|| {
+                        save(&path, &contents)?;
+                        read_file(&path)
+                    })?,
+                    Kind::Asn => cache.asn.replace(|| {
+                        save(&path, &contents)?;
+                        read_file(&path)
+                    })?,
                 }
                 cache.initialized.fetch_or(kind as u8, Ordering::Relaxed);
                 Ok(())

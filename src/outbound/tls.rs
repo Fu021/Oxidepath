@@ -16,10 +16,10 @@ use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
     rustls::{
-        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error, NamedGroup,
+        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error,
         RootCertStore, SignatureScheme, SupportedProtocolVersion,
         client::{
-            EchConfig, ResolvesClientCert,
+            EchConfig, ResolvesClientCert, Resumption,
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             verify_server_cert_signed_by_trust_anchor, verify_server_name,
         },
@@ -149,6 +149,7 @@ fn origin_connector(alpn: Vec<Vec<u8>>, check: Check) -> TlsConnector {
         }))
         .with_no_client_auth();
     config.alpn_protocols = alpn;
+    config.resumption = Resumption::disabled();
     TlsConnector::from(Arc::new(config))
 }
 
@@ -201,8 +202,18 @@ pub(crate) fn tls_dns_client(
     skip_cert_verify: bool,
     name_cert_verify: &str,
 ) -> io::Result<Client> {
-    let config = dns_client_config(skip_cert_verify, name_cert_verify, None, DEFAULT_VERSIONS)?;
-    Client::with_config(name, config)
+    let options = dns_options(skip_cert_verify, name_cert_verify, None);
+    Client::new(name, Path::new(""), options)
+}
+
+pub(crate) fn https_dns_client(
+    name: &str,
+    skip_cert_verify: bool,
+    name_cert_verify: &str,
+) -> io::Result<Client> {
+    let alpn = ["h2".to_owned(), "http/1.1".to_owned()];
+    let options = dns_options(skip_cert_verify, name_cert_verify, Some(&alpn));
+    Client::new(name, Path::new(""), options)
 }
 
 pub(crate) fn https_dns_config(
@@ -224,18 +235,23 @@ fn dns_client_config(
     alpn: Option<&[String]>,
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<ClientConfig> {
-    client_config(
-        Path::new(""),
-        Options {
-            skip_cert_verify,
-            name_cert_verify,
-            fingerprint: "",
-            certificate: "",
-            private_key: "",
-            alpn,
-        },
-        versions,
-    )
+    let options = dns_options(skip_cert_verify, name_cert_verify, alpn);
+    client_config(Path::new(""), options, versions)
+}
+
+fn dns_options<'a>(
+    skip_cert_verify: bool,
+    name_cert_verify: &'a str,
+    alpn: Option<&'a [String]>,
+) -> Options<'a> {
+    Options {
+        skip_cert_verify,
+        name_cert_verify,
+        fingerprint: "",
+        certificate: "",
+        private_key: "",
+        alpn,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -248,8 +264,9 @@ pub(super) struct Options<'a> {
     pub alpn: Option<&'a [String]>,
 }
 
+/// A client whose hello matches Go `crypto/tls`, as mihomo sends without a client fingerprint.
 pub(crate) struct Client {
-    connector: TlsConnector,
+    config: Arc<rustls_shaped::ClientConfig>,
     /// `None` for an empty server: the reference loads such nodes and fails when dialing, as it
     /// does for names that are not valid DNS names, such as non-ASCII ones.
     server_name: Option<Result<ServerName<'static>, String>>,
@@ -428,7 +445,7 @@ impl TransportClient {
         Io: AsyncRead + AsyncWrite + Unpin,
     {
         match self {
-            Self::Standard(client) => client.connect_stream(stream).await.map(Either::Left),
+            Self::Standard(client) => client.connect_stream(stream).await.map(Either::Right),
             Self::Fingerprint(client) => client
                 .connect_stream(stream, config, resolver)
                 .await
@@ -759,33 +776,17 @@ impl ResolvesClientCert for WatchedClientCertificate {
 
 impl Client {
     pub(super) fn new(server: &str, directory: &Path, options: Options<'_>) -> io::Result<Self> {
-        let pin = PinGate::new(options.fingerprint);
-        Ok(
-            Self::with_config(server, client_config(directory, options, DEFAULT_VERSIONS)?)?
-                .with_pin(pin),
-        )
+        let config = tls_fingerprint::go_config(directory, &options, tls_fingerprint::Profile::Go)?;
+        Ok(Self::with_config(server, config).with_pin(PinGate::new(options.fingerprint)))
     }
 
-    pub(super) fn new_with_hybrid_share(
-        server: &str,
-        directory: &Path,
-        options: Options<'_>,
-    ) -> io::Result<Self> {
-        let pin = PinGate::new(options.fingerprint);
-        let mut settings = ClientSettings::new(directory, options)?;
-        Arc::make_mut(&mut settings.provider)
-            .kx_groups
-            .sort_by_key(|group| group.name() != NamedGroup::X25519MLKEM768);
-        Ok(Self::with_config(server, settings.config(DEFAULT_VERSIONS, None)?)?.with_pin(pin))
-    }
-
-    pub fn with_config(server: &str, config: ClientConfig) -> io::Result<Self> {
-        Ok(Self {
+    pub(super) fn with_config(server: &str, config: Arc<rustls_shaped::ClientConfig>) -> Self {
+        Self {
             server_name: (!server.is_empty())
                 .then(|| parse_name(server).map_err(|error| error.to_string())),
-            connector: TlsConnector::from(Arc::new(config)),
+            config,
             pin: PinGate::default(),
-        })
+        }
     }
 
     pub(super) fn with_pin(self, pin: PinGate) -> Self {
@@ -796,12 +797,12 @@ impl Client {
         &self,
         stream: Io,
     ) -> io::Result<Stream<Io>> {
-        Ok(Either::Right(Box::new(Either::Left(Either::Left(
+        Ok(Either::Right(Box::new(Either::Left(Either::Right(
             self.connect_stream(stream).await?,
         )))))
     }
 
-    pub async fn connect_stream<Io>(&self, stream: Io) -> io::Result<TlsStream<Io>>
+    pub async fn connect_stream<Io>(&self, stream: Io) -> io::Result<shaped_tls::Stream<Io>>
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
@@ -815,7 +816,7 @@ impl Client {
                 ));
             }
         };
-        self.connector.connect(name, stream).await
+        shaped_tls::Stream::connect(stream, Arc::clone(&self.config), name).await
     }
 }
 
@@ -885,6 +886,8 @@ impl ClientSettings {
             }
         };
         config.alpn_protocols = self.alpn.clone();
+        // mihomo sets no client session cache, so its connections never resume.
+        config.resumption = Resumption::disabled();
         Ok(config)
     }
 }

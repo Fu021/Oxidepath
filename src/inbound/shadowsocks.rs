@@ -333,7 +333,10 @@ impl Server {
                     .and_then(|key| user_names.get(key))
                     .cloned()
                     .unwrap_or(outer_user);
-                dispatch_stream(client, target, peer, snapshot, manager, user).await
+                Box::pin(dispatch_stream(
+                    client, target, peer, snapshot, manager, user,
+                ))
+                .await
             }
         }
     }

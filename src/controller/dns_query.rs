@@ -46,8 +46,11 @@ pub(super) async fn query(
             Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid DNS name"),
         }
     };
-    let Some(response) = resolver.query(name, kind).await else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "DNS query failed");
+    let response = match resolver.query(name, kind).await {
+        Ok(response) => response,
+        Err(failure) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &failure.to_string());
+        }
     };
     let metadata = response.metadata;
     let questions = response.queries.iter().map(|query| {

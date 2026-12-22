@@ -179,13 +179,12 @@ impl AnyTls {
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-        direct_tcp: bool,
     ) -> io::Result<(anytls::ClientStream, IpAddr)> {
         let transport = self.transport.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let mut destination = Vec::with_capacity(32);
         encode_socks_address(target, &mut destination)?;
         check_dialer_cycle(&self.id)?;
-        let connect = async {
+        let connect = Box::pin(async {
             let dns = resolver.map(Arc::as_ref);
             if self.dialer_proxy.is_empty() {
                 let (socket, peer) =
@@ -200,9 +199,9 @@ impl AnyTls {
                     Box::new(transport.connect(socket, config, dns).await?);
                 Ok((Either::Right(stream), peer))
             }
-        };
+        });
         self.session
-            .open(destination, &self.password, connect, direct_tcp)
+            .open(destination, &self.password, connect)
             .await
     }
 
@@ -213,9 +212,7 @@ impl AnyTls {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<AnyTlsAssociation> {
         let version = uot::Version::V2;
-        let (stream, _) = self
-            .connect(&version.target(), config, resolver, false)
-            .await?;
+        let (stream, _) = self.connect(&version.target(), config, resolver).await?;
         Ok(uot::Association::new(stream.into_pipe(), version, address))
     }
 }
@@ -298,11 +295,7 @@ impl Transport {
                 tls_options,
                 source,
             )?))),
-            None => Ok(Self::Tls(tls::Client::new_with_hybrid_share(
-                server,
-                directory,
-                tls_options,
-            )?)),
+            None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
         }
     }
 

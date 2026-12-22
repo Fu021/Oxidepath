@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{Config, MAX_CLIENTS};
-use crate::inbound::tcp;
+use crate::inbound::{run, tcp};
 
 static NEXT_TABLE: AtomicU32 = AtomicU32::new(0);
 
@@ -147,7 +147,8 @@ async fn serve_tcp(
         let resolved = super::resolve_listener(&snapshot, listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
-            tcp::serve_redirected(stream, resolved, &snapshot, &manager).await
+            run(async move { tcp::serve_redirected(stream, resolved, &snapshot, &manager).await })
+                .await
         });
     }
 }

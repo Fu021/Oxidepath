@@ -419,7 +419,7 @@ impl Client {
                 secure_error.map_or_else(|| "none".into(), |e| e.to_string())
             )))
         };
-        let stream = timeout(Duration::from_secs(10), attempt)
+        let stream = timeout(Duration::from_secs(10), Box::pin(attempt))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control dial timed out"))??;
         let (sender, connection) = h2::client::Builder::new()

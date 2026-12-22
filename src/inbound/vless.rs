@@ -22,6 +22,7 @@ use crate::{
     runtime::Snapshot,
     tunnel::{
         Target, grpc,
+        replay::Replay,
         statistics::Manager,
         vision,
         vless::{PACKET_ADDR_HOST, parse_uuid, read_target},
@@ -29,10 +30,7 @@ use crate::{
     },
 };
 
-use super::{
-    HANDSHAKE_TIMEOUT, Peer, reality, tls, v2ray_mux, vless_udp,
-    websocket::{self, Replay},
-};
+use super::{HANDSHAKE_TIMEOUT, Peer, reality, tls, v2ray_mux, vless_udp, websocket};
 
 pub(super) struct Server {
     users: Arc<HashMap<[u8; 16], User>>,
@@ -174,10 +172,10 @@ impl Server {
                 return Ok(());
             };
             if vision {
-                return self.serve_vision(stream, peer, snapshot, manager).await;
+                return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
             }
             stream.get_mut().0.allow_buffering();
-            return self.serve_transport(stream, peer, snapshot, manager).await;
+            return Box::pin(self.serve_transport(stream, peer, snapshot, manager)).await;
         }
         if vision && let Some(tls) = &self.tls {
             let stream = timeout(
@@ -185,7 +183,7 @@ impl Server {
                 tls.accept(vision::RecordStream::new(stream)),
             )
             .await??;
-            return self.serve_vision(stream, peer, snapshot, manager).await;
+            return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
         }
         let stream = match &self.tls {
             Some(tls) => Either::Right(Box::new(

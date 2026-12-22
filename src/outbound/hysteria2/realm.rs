@@ -15,8 +15,8 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
+use rustls_shaped::ClientConfig;
 use serde::Deserialize;
-use tokio_rustls::rustls::{ClientConfig, DEFAULT_VERSIONS};
 use tokio_util::{either::Either, task::AbortOnDropHandle};
 use url::{Position, Url};
 
@@ -24,7 +24,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     egress,
-    outbound::{Policy, group::invalid, tls},
+    outbound::{Policy, group::invalid, tls, tls_fingerprint},
     tunnel::{BoxedProxyStream, Network, Target, dial_via_proxy, select_dialer},
 };
 
@@ -54,7 +54,7 @@ pub(crate) struct Client {
     id: String,
     stun: Vec<String>,
     sni: String,
-    tls: ClientConfig,
+    tls: Arc<ClientConfig>,
     pub proxy: String,
 }
 
@@ -99,9 +99,9 @@ impl Client {
         }
         let default_alpn = ["h2".to_owned(), "http/1.1".to_owned()];
         tls::validate_fingerprint(&options.fingerprint)?;
-        let tls = tls::client_config(
+        let tls = tls_fingerprint::go_config(
             directory,
-            tls::Options {
+            &tls::Options {
                 skip_cert_verify: options.skip_cert_verify,
                 name_cert_verify: &options.name_cert_verify,
                 fingerprint: &options.fingerprint,
@@ -113,7 +113,7 @@ impl Client {
                     &options.alpn
                 }),
             },
-            DEFAULT_VERSIONS,
+            tls_fingerprint::Profile::Go,
         )?;
         Ok(Some(Self {
             url: options.server_url,
@@ -279,7 +279,7 @@ impl Client {
             } else {
                 &self.sni
             };
-            let client = tls::Client::with_config(name, self.tls.clone())?;
+            let client = tls::Client::with_config(name, Arc::clone(&self.tls));
             let stream = client.connect_stream(stream).await?;
             let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
             (Either::Right(stream), h2)

@@ -61,6 +61,21 @@ done
 - **尾延迟**。P95/P99 分别表示 95%/99% 的已完成请求能在该时间内收到响应。UDP 以有效回包的往返时间计算，结合实际发流、丢包率和漏发判读。
 - **资源**。代理 CPU 取进程用户态与内核态时间，报告平均占用核心数和单位工作量开销。内存报告代理进程 RSS/PSS 的采样中位数和峰值。体积记录原始文件、剥离后二进制及其 gzip 大小。
 
+### 内存占用
+
+内存与性能基准都以固定版 mihomo 和[锁定版 meow-rs](../benchmarks/meow-lock.json) 为对照，两个内存脚本强制要求 `--meow`。先从 meow-rs 的 GitHub Release 下载锁定版归档，按锁文件核对 SHA-256 后解压，再与各 Oxidepath 正式构建一起运行：
+
+```sh
+python3 benchmarks/bench_memory.py --meow <meow 路径> --geosite <geosite.dat 路径> \
+    main=<基线路径> candidate=<候选路径> > memory.json
+python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
+    main=<基线路径> candidate=<候选路径> > memory-tun.json
+```
+
+[`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。[`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中测 TUN。
+
+各方使用同一份配置，只有一处例外：meow-rs 的入站默认只接受 256 条并发连接，因此单独传入 `max-connections: 0`。meow-rs 会忽略 Trojan 节点的 `client-fingerprint`，TUN 的 `gvisor` 一档实际运行它自己的 lwIP 栈。
+
 ### AnyTLS 下载转发实验
 
 [独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。

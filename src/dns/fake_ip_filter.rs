@@ -1,6 +1,6 @@
 use std::{collections::HashMap, error::Error};
 
-use super::hosts::DomainSet;
+use super::domain_set::DomainSet;
 use crate::rules::{
     Condition, Match, RuleSources, geodata::GeoSite, lists::DomainList, provider::RuleProvider,
 };

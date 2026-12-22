@@ -421,10 +421,7 @@ impl Runtime {
         let name = Name::from_ascii(host)?;
         let mut name = name;
         name.set_fqdn(true);
-        let reply = resolver
-            .query(name, kind)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("easytier: empty DNS response for {host:?}"))?;
+        let reply = resolver.query(name, kind).await?;
         if reply.metadata.response_code != ResponseCode::NoError {
             anyhow::bail!(
                 "easytier: DNS query for {host:?} returned {}",

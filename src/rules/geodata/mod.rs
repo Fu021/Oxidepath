@@ -6,7 +6,7 @@ mod update;
 use std::{
     error::Error,
     fs::{self, File},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -102,9 +102,27 @@ impl Geodata {
     }
 }
 
-type Loader<'a> = &'a dyn Fn() -> Result<Vec<u8>, Box<dyn Error>>;
+type Loader<'a> = &'a dyn Fn() -> Result<Contents, Box<dyn Error>>;
 
-fn read_database(directory: &Path, names: &[&str]) -> io::Result<Vec<u8>> {
+/// A database file mapped into memory, so that its pages stay in the page cache instead of the
+/// heap. Updates replace the file by renaming, which leaves existing mappings intact.
+struct Contents(memmap2::Mmap);
+
+impl std::ops::Deref for Contents {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for Contents {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn read_database(directory: &Path, names: &[&str]) -> io::Result<Contents> {
     let path = database_path(directory, names)?;
     read_file(&path)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
@@ -136,24 +154,23 @@ fn database_path(directory: &Path, names: &[&str]) -> io::Result<PathBuf> {
     Ok(selected.unwrap_or_else(|| directory.join(names[0])))
 }
 
-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-    if !fs::metadata(path)?.is_file() {
+fn read_file(path: &Path) -> io::Result<Contents> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a file",
         ));
     }
-    let file = File::open(path)?;
-    let mut contents = Vec::new();
-    file.take(MAX_DATABASE_SIZE + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_DATABASE_SIZE {
+    if metadata.len() > MAX_DATABASE_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "geodata exceeds the database size limit",
         ));
     }
-    Ok(contents)
+    // SAFETY: the mapping is private and read-only, and Oxidepath only replaces the file by
+    // renaming. As in mihomo, truncating it from outside while it is in use is not supported.
+    unsafe { memmap2::Mmap::map(&File::open(path)?) }.map(Contents)
 }
 
 fn find_group<'a>(database: &'a [u8], name: &str) -> io::Result<Option<&'a [u8]>> {

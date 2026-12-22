@@ -1,6 +1,7 @@
 import base64
 from http.client import HTTPConnection, IncompleteRead
 import json
+import re
 import socket
 import ssl
 
@@ -24,6 +25,20 @@ def restart(port, path):
         return [response.status, json.loads(content)]
     finally:
         connection.close()
+
+
+RESTART_LOG = re.compile(r'level=(\w+) msg="((?:restarting|Mihomo shutting|Oxidepath shutting)(?:[^"\\]|\\.)*)"')
+
+
+def restart_log(directory):
+    """重启前的退出提示与 `restarting` 日志，程序路径、配置目录与程序名归一化。"""
+    text = (directory / 'proxy.log').read_text(encoding='utf-8', errors='replace')
+    lines = []
+    for level, message in RESTART_LOG.findall(text):
+        message = json.loads(f'"{message}"').replace(str(directory), '<dir>')
+        message = re.sub(r'^restarting: "[^"]*"', 'restarting: "<binary>"', message)
+        lines.append(f"{level} {re.sub(r'^(?:Mihomo|Oxidepath) shutting down$', '<core> shutting down', message)}")
+    return lines
 
 
 def exercise_controller_restart(binary, running_process):
@@ -68,6 +83,7 @@ def exercise_controller_restart(binary, running_process):
             results['new-unix-controller'] = request_unix(directory / 'after.sock', 'GET', '/version')[0]
             results['same-process-id'] = process.poll() is None
             results['new-proxy-forwards'] = stream_probe(replacement_mixed, LOOPBACK, origin, b'after')
+            results['log'] = restart_log(directory)
 
     mixed, api = available_ports(2)
     config['mixed-port'] = mixed

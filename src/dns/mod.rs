@@ -31,6 +31,7 @@ use tokio::{
 };
 
 pub(crate) mod domain;
+pub(crate) mod domain_set;
 mod fake_ip_filter;
 pub(crate) mod hosts;
 mod payload;
@@ -47,11 +48,13 @@ use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
 pub(crate) use upstream::{
     HttpServer as DohServer, QuicServer as DoqServer, TlsServer as DotServer, UpstreamWrapper,
-    exchange_frame, first_response, parse_response, proxy_datagram_exchange,
+    exchange_frame, first_response, parse_datagram, proxy_datagram_exchange,
 };
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Relayed queries end with their exchange, which has the margin to report its failure.
+const RELAY_TIMEOUT: Duration = Duration::from_millis(5100);
 const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const HIJACK_UDP_LIMIT: u16 = 2048;
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
@@ -714,9 +717,9 @@ impl QueryCache {
         &self,
         request: &Message,
         exchange: impl Fn(Message) -> Exchange,
-    ) -> Option<Message>
+    ) -> io::Result<Message>
     where
-        Exchange: Future<Output = Option<Message>> + Send + 'static,
+        Exchange: Future<Output = io::Result<Message>> + Send + 'static,
     {
         let question = &request.queries[0];
         let key = CacheKey {
@@ -756,16 +759,19 @@ impl QueryCache {
                     exchange(request.clone()),
                 );
             }
-            return Some(response);
+            return Ok(response);
         }
 
-        let Some(response) = exchange(request.clone()).await else {
-            self.background(
-                cacheable.then_some((key, None)),
-                std::future::ready(None),
-                exchange(request.clone()),
-            );
-            return None;
+        let response = match exchange(request.clone()).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.background(
+                    cacheable.then_some((key, None)),
+                    std::future::ready(Err(ip_not_found())),
+                    exchange(request.clone()),
+                );
+                return Err(error);
+            }
         };
         if !cacheable {
             crate::logging::log(LogLevel::Debug, || {
@@ -777,7 +783,7 @@ impl QueryCache {
         } else if let Some(entry) = Cached::new(&response) {
             self.0.lock().unwrap().put(key, entry);
         }
-        Some(response)
+        Ok(response)
     }
 
     /// Runs `first`, then `retry` if it fails, and stores a successful answer. With a stored
@@ -785,15 +791,15 @@ impl QueryCache {
     fn background(
         &self,
         target: Option<(CacheKey, Option<Instant>)>,
-        first: impl Future<Output = Option<Message>> + Send + 'static,
-        retry: impl Future<Output = Option<Message>> + Send + 'static,
+        first: impl Future<Output = io::Result<Message>> + Send + 'static,
+        retry: impl Future<Output = io::Result<Message>> + Send + 'static,
     ) {
         let entries = Arc::clone(&self.0);
         let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
         tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
-            let mut response = timeout(DNS_TIMEOUT, first).await.ok().flatten();
+            let mut response = timeout(DNS_TIMEOUT, first).await.ok().and_then(Result::ok);
             if response.is_none() {
-                response = timeout(DNS_TIMEOUT, retry).await.ok().flatten();
+                response = timeout(DNS_TIMEOUT, retry).await.ok().and_then(Result::ok);
             }
             let Some((key, stored)) = target else {
                 return;
@@ -1024,7 +1030,7 @@ impl Resolver {
         }
     }
 
-    pub async fn lookup(&self, host: &str, ipv6: bool, lookup: Lookup) -> Vec<IpAddr> {
+    pub async fn lookup(&self, host: &str, ipv6: bool, lookup: Lookup) -> io::Result<Vec<IpAddr>> {
         let ipv6_timeout = self
             .config
             .dns
@@ -1058,23 +1064,24 @@ impl Resolver {
         .await
     }
 
-    pub(crate) async fn query(&self, name: Name, kind: RecordType) -> Option<Message> {
+    pub(crate) async fn query(&self, name: Name, kind: RecordType) -> io::Result<Message> {
         self.forward(&lookup_query(name, kind), Lookup::Default)
             .await
+            .map_err(within_deadline)
     }
 
     fn forward<'a>(
         &'a self,
         request: &'a Message,
         lookup: Lookup,
-    ) -> BoxFuture<'a, Option<Message>> {
+    ) -> BoxFuture<'a, io::Result<Message>> {
         async move {
             let response = self.forward_query(request, lookup);
             if matches!(lookup, Lookup::Proxy) {
                 let mut chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
                 let query = &request.queries[0];
                 if chain.contains(query) {
-                    return None;
+                    return Err(ip_not_found());
                 }
                 chain.push(query.clone());
                 PROXY_LOOKUPS.scope(chain, response).await
@@ -1085,8 +1092,8 @@ impl Resolver {
         .boxed()
     }
 
-    async fn forward_query(&self, request: &Message, lookup: Lookup) -> Option<Message> {
-        let resolver = self.weak.upgrade()?;
+    async fn forward_query(&self, request: &Message, lookup: Lookup) -> io::Result<Message> {
+        let resolver = self.weak.upgrade().ok_or_else(ip_not_found)?;
         let (cache, lookup) = match (lookup, &self.direct_cache, &self.proxy_cache) {
             (Lookup::Direct, Some(cache), _) => (cache, Lookup::Direct),
             (Lookup::Proxy, _, Some(cache)) => (cache, Lookup::Proxy),
@@ -1096,7 +1103,8 @@ impl Resolver {
             .query(request, move |request| {
                 let resolver = Arc::clone(&resolver);
                 async move {
-                    let upstreams = &resolver.config.dns.as_ref()?.upstreams;
+                    let dns = resolver.config.dns.as_ref().ok_or_else(ip_not_found)?;
+                    let upstreams = &dns.upstreams;
                     match lookup {
                         Lookup::Direct => upstreams.query_direct(&request, &resolver).await,
                         Lookup::Proxy => upstreams.query_proxy(&request, &resolver).await,
@@ -1150,6 +1158,7 @@ impl Resolver {
                 dns,
                 &config.hosts,
                 config.log_level() >= LogLevel::Warning,
+                !listener,
             )
             .await
         };
@@ -1170,6 +1179,7 @@ impl Resolver {
         config: &DnsConfig,
         hosts: &Hosts,
         warn: bool,
+        relayed: bool,
     ) -> Message {
         let question = &request.queries[0];
         let name = question.name.to_ascii();
@@ -1279,7 +1289,25 @@ impl Resolver {
             response
         } else if !config.ipv6 && question.query_type == RecordType::AAAA {
             empty_response(request, ResponseCode::NoError)
-        } else if let Some(response) = self.forward(effective, Lookup::Default).await {
+        } else {
+            let response = match self.forward(effective, Lookup::Default).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // The listener waits without a deadline of its own, a relay has one.
+                    let error = if relayed {
+                        within_deadline(error)
+                    } else {
+                        error
+                    };
+                    crate::logging::log(LogLevel::Debug, || {
+                        format!(
+                            "[DNS Server] Exchange {} failed: {error}",
+                            trace::question(effective)
+                        )
+                    });
+                    return empty_response(request, ResponseCode::ServFail);
+                }
+            };
             if config.map_answers
                 && effective_question.query_class == DNSClass::IN
                 && matches!(
@@ -1290,8 +1318,6 @@ impl Resolver {
                 self.remember(host, &response.answers, false);
             }
             response
-        } else {
-            return empty_response(request, ResponseCode::ServFail);
         };
         response.metadata.authoritative = true;
         if let Some(record) = alias {
@@ -1319,11 +1345,10 @@ pub(crate) async fn resolve_ech(
     let response = match (config.dns.as_ref(), resolver) {
         (Some(_), Some(resolver)) => resolver.forward(&request, Lookup::Proxy).await,
         _ => upstream::system_query(&request).await,
-    };
+    }?;
     response
-        .filter(|response| response.metadata.response_code == ResponseCode::NoError)
+        .answers
         .into_iter()
-        .flat_map(|response| response.answers)
         .find_map(|record| match record.data {
             RData::HTTPS(binding) => {
                 binding
@@ -1337,7 +1362,12 @@ pub(crate) async fn resolve_ech(
             }
             _ => None,
         })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ECH configuration in DNS"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no ECH config found in DNS records",
+            )
+        })
 }
 
 fn lookup_query(mut name: Name, kind: RecordType) -> Message {
@@ -1348,113 +1378,133 @@ fn lookup_query(mut name: Name, kind: RecordType) -> Message {
     request
 }
 
+/// mihomo's `ErrIPNotFound`, which also ends dial retries.
+pub(crate) fn ip_not_found() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "couldn't find ip")
+}
+
+/// Go 的 `context.DeadlineExceeded`。
+pub(crate) fn deadline_exceeded() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "context deadline exceeded")
+}
+
+/// A caller whose context expires together with the exchange sees only the context error.
+fn within_deadline(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut => deadline_exceeded(),
+        _ => error,
+    }
+}
+
+/// Extracts the addresses of one answer.
+async fn answer_addresses(
+    response: impl Future<Output = io::Result<Message>>,
+) -> io::Result<Vec<IpAddr>> {
+    let response = response.await.map_err(within_deadline)?;
+    let addresses = response
+        .answers
+        .iter()
+        .filter_map(record_ip)
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        Err(ip_not_found())
+    } else {
+        Ok(addresses)
+    }
+}
+
+/// Resolves both families, waiting at most `ipv6_timeout` for AAAA once A has settled. Like
+/// mihomo, a lookup without any address reports `ErrIPNotFound` whatever the cause.
+async fn join_families(
+    ipv4: impl Future<Output = io::Result<Vec<IpAddr>>>,
+    ipv6: impl Future<Output = io::Result<Vec<IpAddr>>>,
+    ipv6_timeout: Duration,
+) -> io::Result<Vec<IpAddr>> {
+    tokio::pin!(ipv4, ipv6);
+    let (mut addresses, other) = tokio::select! {
+        other = &mut ipv6 => (ipv4.await.unwrap_or_default(), other.unwrap_or_default()),
+        addresses = &mut ipv4 => (
+            addresses.unwrap_or_default(),
+            timeout(ipv6_timeout, ipv6)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+        ),
+    };
+    addresses.extend(other);
+    if addresses.is_empty() {
+        Err(ip_not_found())
+    } else {
+        Ok(addresses)
+    }
+}
+
 pub(crate) async fn lookup_addresses_with<Fut>(
     host: &str,
     ipv6: bool,
     ipv6_timeout: Duration,
     exchange: impl Fn(Message) -> Fut,
-) -> Vec<IpAddr>
+) -> io::Result<Vec<IpAddr>>
 where
-    Fut: Future<Output = Option<Message>> + Send + 'static,
+    Fut: Future<Output = io::Result<Message>> + Send + 'static,
 {
-    let Ok(name) = Name::from_ascii(host) else {
-        return Vec::new();
-    };
-    let query = |kind| {
-        let response = exchange(lookup_query(name.clone(), kind));
-        async move {
-            response
-                .await
-                .filter(|response| response.metadata.response_code == ResponseCode::NoError)
-                .into_iter()
-                .flat_map(|response| response.answers)
-                .filter_map(|record| record_ip(&record))
-                .collect::<Vec<_>>()
-        }
-    };
+    let name = Name::from_ascii(host).map_err(|_| ip_not_found())?;
+    let query = |kind| answer_addresses(exchange(lookup_query(name.clone(), kind)));
     if !ipv6 {
         return query(RecordType::A).await;
     }
     let ipv4 = query(RecordType::A);
     // Keep the AAAA lookup running even if ipv6-timeout elapses so its answer
     // still populates the cache for subsequent connections, matching mihomo.
-    let mut ipv6 = tokio::spawn(query(RecordType::AAAA));
-    tokio::pin!(ipv4);
-    let mut addresses = tokio::select! {
-        other = &mut ipv6 => {
-            let mut addresses = ipv4.await;
-            if let Ok(other) = other {
-                addresses.extend(other);
-            }
-            return addresses;
-        }
-        addresses = &mut ipv4 => addresses,
-    };
-    if let Ok(Ok(other)) = timeout(ipv6_timeout, ipv6).await {
-        addresses.extend(other);
-    }
-    addresses
+    let ipv6 = tokio::spawn(query(RecordType::AAAA));
+    let ipv6 = async { ipv6.await.map_err(io::Error::from)? };
+    join_families(ipv4, ipv6, ipv6_timeout).await
 }
 
-pub(crate) async fn lookup_addresses<Fut: Future<Output = Option<Message>>>(
+pub(crate) async fn lookup_addresses<Fut: Future<Output = io::Result<Message>>>(
     host: &str,
     ipv6: bool,
     exchange: impl Fn(Message) -> Fut,
-) -> Vec<IpAddr> {
+) -> io::Result<Vec<IpAddr>> {
     lookup_addresses_for(host, (true, ipv6), exchange).await
 }
 
-pub(crate) async fn lookup_addresses_for<Fut: Future<Output = Option<Message>>>(
+pub(crate) async fn lookup_addresses_for<Fut: Future<Output = io::Result<Message>>>(
     host: &str,
-    (query_ipv4, query_ipv6): (bool, bool),
+    families: (bool, bool),
     exchange: impl Fn(Message) -> Fut,
-) -> Vec<IpAddr> {
-    let Ok(name) = Name::from_ascii(host) else {
-        return Vec::new();
-    };
-    let query = |kind| {
-        let response = exchange(lookup_query(name.clone(), kind));
-        async move {
-            response
-                .await
-                .filter(|response| response.metadata.response_code == ResponseCode::NoError)
-                .into_iter()
-                .flat_map(|response| response.answers)
-                .filter_map(|record| record_ip(&record))
-                .collect::<Vec<_>>()
+) -> io::Result<Vec<IpAddr>> {
+    let name = Name::from_ascii(host).map_err(|_| ip_not_found())?;
+    let query = |kind| answer_addresses(exchange(lookup_query(name.clone(), kind)));
+    match families {
+        (false, false) => Err(ip_not_found()),
+        (false, true) => query(RecordType::AAAA).await,
+        (true, false) => query(RecordType::A).await,
+        (true, true) => {
+            join_families(
+                query(RecordType::A),
+                query(RecordType::AAAA),
+                Duration::from_millis(100),
+            )
+            .await
         }
-    };
-    match (query_ipv4, query_ipv6) {
-        (false, false) => return Vec::new(),
-        (false, true) => return query(RecordType::AAAA).await,
-        (true, false) => return query(RecordType::A).await,
-        (true, true) => {}
     }
-    let ipv4 = query(RecordType::A);
-    let ipv6 = query(RecordType::AAAA);
-    tokio::pin!(ipv4, ipv6);
-    let mut addresses = tokio::select! {
-        other = &mut ipv6 => {
-            let mut addresses = ipv4.await;
-            addresses.extend(other);
-            return addresses;
-        }
-        addresses = &mut ipv4 => addresses,
-    };
-    if let Ok(other) = timeout(Duration::from_millis(100), ipv6).await {
-        addresses.extend(other);
-    }
-    addresses
 }
 
-pub(crate) async fn lookup_system(host: &str, ipv6: bool) -> Vec<IpAddr> {
+pub(crate) async fn lookup_system(host: &str, ipv6: bool) -> io::Result<Vec<IpAddr>> {
     static HOSTS: std::sync::LazyLock<Hosts> =
         std::sync::LazyLock::new(|| Hosts::parse(HashMap::new(), true).unwrap());
     if let Some(addresses) = HOSTS.addresses(host) {
-        return addresses
+        let addresses = addresses
             .into_iter()
             .filter(|address| ipv6 || address.is_ipv4())
-            .collect();
+            .collect::<Vec<_>>();
+        return if addresses.is_empty() {
+            Err(ip_not_found())
+        } else {
+            Ok(addresses)
+        };
     }
     lookup_addresses(host, ipv6, |request| async move {
         upstream::system_query(&request).await
@@ -1673,8 +1723,11 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>
 
 async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> io::Result<()> {
     let size = u16::try_from(packet.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-    stream.write_u16(size).await?;
-    stream.write_all(packet).await
+    // One write, like miekg/dns, so the peer never sees the length on its own.
+    let mut frame = Vec::with_capacity(2 + packet.len());
+    frame.extend_from_slice(&size.to_be_bytes());
+    frame.extend_from_slice(packet);
+    stream.write_all(&frame).await
 }
 
 pub async fn serve_tcp(tcp: TcpListener, runtime: Arc<crate::runtime::Runtime>) -> io::Result<()> {
@@ -1770,7 +1823,7 @@ async fn relay_message(
 ) -> Option<Vec<u8>> {
     if let Some(resolver) = resolver
         && let Ok(response) = timeout(
-            DNS_TIMEOUT,
+            RELAY_TIMEOUT,
             resolver.respond(packet, config, udp.then_some(HIJACK_UDP_LIMIT), false),
         )
         .await
@@ -1805,12 +1858,13 @@ pub(crate) async fn respond_doh(
         lookup.metadata.message_type = MessageType::Query;
         lookup.metadata.op_code = OpCode::Query;
         timeout(
-            DNS_TIMEOUT,
+            RELAY_TIMEOUT,
             resolver.answer(
                 &lookup,
                 dns,
                 &snapshot.config.hosts,
                 snapshot.config.log_level() >= LogLevel::Warning,
+                true,
             ),
         )
         .await
@@ -1977,10 +2031,11 @@ mod tests {
                             RData::A(Ipv4Addr::LOCALHOST.into()),
                         ));
                     }
-                    Some(reply)
+                    Ok(reply)
                 }
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(fast, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(completed.load(Ordering::Acquire));
@@ -2007,10 +2062,11 @@ mod tests {
                         RData::A(Ipv4Addr::LOCALHOST.into()),
                     ));
                 }
-                Some(reply)
+                Ok(reply)
             },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             waited,
             vec![

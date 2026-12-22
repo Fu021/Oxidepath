@@ -52,8 +52,16 @@ pub(crate) fn main(args: &[String]) -> Result<(), String> {
 fn convert(contents: &[u8], behavior: Behavior, format: Format) -> Result<Vec<u8>, String> {
     let entries = match format {
         Format::Mrs => return dump(contents, behavior),
-        Format::Text => text_entries(contents),
-        Format::Yaml => yaml_entries(contents)?,
+        Format::Text => {
+            let mut entries = Vec::new();
+            text_entries(contents, |entry| entries.push(entry));
+            entries
+        }
+        Format::Yaml => {
+            let mut entries = Vec::new();
+            yaml_entries(contents, |entry| entries.push(entry))?;
+            entries
+        }
     };
     match behavior {
         // mihomo has no MRS form for classical rules. With any entry it
@@ -128,19 +136,20 @@ fn dump(contents: &[u8], behavior: Behavior) -> Result<Vec<u8>, String> {
 }
 
 /// Text rule lines as mihomo's provider parser keeps them.
-pub(super) fn text_entries(contents: &[u8]) -> Vec<String> {
-    contents
-        .split(|byte| *byte == b'\n')
-        .map(String::from_utf8_lossy)
-        .map(|line| line.trim().to_owned())
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
-        .collect()
+pub(super) fn text_entries(contents: &[u8], mut visit: impl FnMut(String)) {
+    for line in contents.split(|byte| *byte == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
+            visit(line.to_owned());
+        }
+    }
 }
 
 /// mihomo decodes YAML rule files one line at a time: it looks for a header
 /// that starts a `payload` or `rules` list, then parses each later line
 /// together with that header and skips lines that do not parse.
-pub(super) fn yaml_entries(contents: &[u8]) -> Result<Vec<String>, String> {
+pub(super) fn yaml_entries(contents: &[u8], mut visit: impl FnMut(String)) -> Result<(), String> {
     #[derive(Default, Deserialize)]
     struct Payload {
         payload: Option<Vec<String>>,
@@ -152,7 +161,6 @@ pub(super) fn yaml_entries(contents: &[u8]) -> Result<Vec<String>, String> {
             .map(Option::unwrap_or_default)
     }
 
-    let mut entries = Vec::new();
     let mut header = String::new();
     for line in contents.split_inclusive(|byte| *byte == b'\n') {
         if !line.ends_with(b"\n") && header.is_empty() {
@@ -185,10 +193,10 @@ pub(super) fn yaml_entries(contents: &[u8]) -> Result<Vec<String>, String> {
             entry = Some(payload);
         }
         if let Some(entry) = entry.filter(|entry| !entry.is_empty()) {
-            entries.push(entry);
+            visit(entry);
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// Validates and lowercases a domain pattern like mihomo's

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::{
     net::UdpSocket,
     sync::{Mutex, Semaphore, mpsc},
@@ -27,10 +27,10 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, hysteria, hysteria2, retry_gost_handshake, retry_proxy_handshake,
-        route_target,
+        Network, Route, Target, hysteria, hysteria2, reported, retry_gost_handshake,
+        retry_proxy_handshake, retry_within_budget, route_target,
         sniffer::{Detected, UdpProbe},
-        statistics::{Guard, Manager, Metadata, dial_label},
+        statistics::{DialReport, Guard, Manager, Metadata, dial_label},
     },
 };
 
@@ -38,6 +38,8 @@ use super::{Binding, Listener, Peer, Protocol, transparent, tunnel::Tunnel};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 解析目标或建立出站会话的总时限。
+const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_SIZE: usize = 128;
 const MAX_CLIENTS: usize = 1024;
 
@@ -53,6 +55,27 @@ pub(super) trait DatagramReply {
         source: SocketAddr,
         payload: &[u8],
     ) -> impl Future<Output = ()> + Send;
+}
+
+/// 会话主循环通过它回包。主循环很大，按每种入站传输各编译一份会让程序多出十几 MiB 代码。
+trait ReplySink: Send {
+    fn send<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<u8>,
+        source: SocketAddr,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, ()>;
+}
+
+impl<Reply: DatagramReply + Send> ReplySink for Reply {
+    fn send<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<u8>,
+        source: SocketAddr,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(DatagramReply::send(self, buffer, source, payload))
+    }
 }
 
 /// 共用会话的回包出口：最近一次收到该客户端数据报的监听套接字，以及是否加 SOCKS5 头。
@@ -509,7 +532,7 @@ async fn send_direct(
 }
 
 async fn send_reply(
-    reply: &mut impl DatagramReply,
+    reply: &mut dyn ReplySink,
     source: SocketAddr,
     payload: &[u8],
     reverse: &HashMap<IpAddr, IpAddr>,
@@ -549,11 +572,8 @@ async fn sniff_initial(
     let mut buffered = first.payload.len();
     while pending.len() < QUEUE_SIZE && buffered < 4 * MAX_PACKET {
         let packet = timeout_at(deadline, receiver.recv()).await.ok()??;
-        let outcome = if packet.target == first.target {
-            probe.sniff(&packet.payload, config)
-        } else {
-            Ok(None)
-        };
+        // 与固定版一样按会话探测，不区分各数据报的目标。
+        let outcome = probe.sniff(&packet.payload, config);
         buffered += packet.payload.len();
         pending.push_back(packet);
         if let Some(detected) = outcome.ok()? {
@@ -563,31 +583,37 @@ async fn sniff_initial(
     None
 }
 
-/// 取出 UDP 出站的建立结果，失败时按 mihomo 的格式记一条 `[UDP] dial … error` 日志。
-fn dial_result<Value>(
-    result: Result<io::Result<Value>, tokio::time::error::Elapsed>,
-    manager: &Manager,
+/// 建立 UDP 出站，每次失败按 mihomo 的格式记一条 `[UDP] dial … error` 日志。
+async fn associate<Value>(
+    deadline: Instant,
     label: &str,
+    open: impl Future<Output = io::Result<Value>>,
 ) -> Option<Value> {
-    match result {
-        Ok(Ok(value)) => Some(value),
-        Ok(Err(error)) => {
-            manager.udp_dial_failed(label, &error);
-            None
-        }
-        Err(_) => {
-            manager.udp_dial_failed(
-                label,
-                &io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"),
-            );
-            None
-        }
-    }
+    let open = async {
+        timeout_at(deadline, open)
+            .await
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")))
+    };
+    reported(DialReport::udp(label), open).await.ok()
 }
 
-pub(super) async fn run_session(
+pub(super) fn run_session<'a>(
+    receiver: mpsc::Receiver<Packet>,
+    reply: impl DatagramReply + Send + 'a,
+    snapshot: &'a Snapshot,
+    inbound: &'a Peer,
+    manager: &'a Arc<Manager>,
+    context: (&'static str, &'a str),
+) -> BoxFuture<'a, ()> {
+    let reply = Box::new(reply);
+    Box::pin(serve_session(
+        receiver, reply, snapshot, inbound, manager, context,
+    ))
+}
+
+async fn serve_session(
     mut receiver: mpsc::Receiver<Packet>,
-    mut reply: impl DatagramReply,
+    mut reply: Box<dyn ReplySink + '_>,
     snapshot: &Snapshot,
     inbound: &Peer,
     manager: &Arc<Manager>,
@@ -659,6 +685,15 @@ pub(super) async fn run_session(
                 let mut route_info = None;
                 if first {
                     if let Some(detected) = &sniffed && detected.override_destination {
+                        crate::logging::log(crate::config::LogLevel::Debug, || {
+                            let host = if original_ip.is_some() { "" } else { target.host.as_str() };
+                            format!(
+                                "[Sniffer] Sniff udp [{}]-->[{}] success, replace domain [{host}]-->[{}]",
+                                inbound.source,
+                                crate::tunnel::sniffer::join_host_port(&target.host, target.port),
+                                detected.host
+                            )
+                        });
                         target.host.clone_from(&detected.host);
                     }
                     let source = crate::tunnel::RouteSource { sniff_host, ..source };
@@ -723,7 +758,7 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     };
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, Box::pin(open)).await else {
                         break;
                     };
                     Some(opened)
@@ -756,13 +791,22 @@ pub(super) async fn run_session(
                         target.host = ip.to_string();
                     }
                     let ip_tunnel_resolver = ip_tunnel.as_ref().or(packet_association.as_ref()).and_then(PacketAssociation::ip_tunnel);
-                    let lookup = tokio::time::timeout(Duration::from_secs(10), async {
+                    let lookup = || async {
                         match ip_tunnel_resolver {
                             Some(IpTunnel::Ip(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             Some(IpTunnel::WireGuard(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             Some(IpTunnel::EasyTier(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             None if direct_route => config.lookup_direct(&target.host, target.port, resolver).await,
                             None => config.lookup(&target.host, target.port, resolver).await,
+                        }
+                        .map_err(|error| io::Error::new(error.kind(), format!("can't resolve ip: {error}")))
+                    };
+                    // 会话的首个数据报要拨号，解析失败随拨号一起重试；之后的数据报只解析一次。
+                    let lookup = tokio::time::timeout(ASSOCIATE_TIMEOUT, async {
+                        if route_info.is_some() {
+                            reported(DialReport::udp(&label), retry_within_budget(|| Box::pin(lookup()))).await
+                        } else {
+                            lookup().await
                         }
                     });
                     let mut addresses = match tokio::select! {
@@ -772,23 +816,8 @@ pub(super) async fn run_session(
                         result = lookup => result,
                     } {
                         Ok(Ok(addresses)) => addresses,
-                        Ok(Err(error)) => {
-                            if route_info.is_some() {
-                                // mihomo 把系统解析失败归为找不到地址。
-                                let detail = if error.kind() == io::ErrorKind::NotFound {
-                                    "couldn't find ip".to_owned()
-                                } else {
-                                    error.to_string()
-                                };
-                                manager.udp_dial_failed(&label, &io::Error::other(format!("can't resolve ip: {detail}")));
-                            }
-                            continue;
-                        }
-                        Err(_) => continue,
+                        Ok(Err(_)) | Err(_) => continue,
                     };
-                    if addresses.is_empty() && route_info.is_some() {
-                        manager.udp_dial_failed(&label, &io::Error::new(io::ErrorKind::NotFound, "can't resolve ip: couldn't find ip"));
-                    }
                     if target.host.parse::<IpAddr>().is_err()
                         && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
                     {
@@ -809,7 +838,7 @@ pub(super) async fn run_session(
                     let open = retry_proxy_handshake(adapter, || {
                         proxy.associate(config, snapshot.resolver.as_ref())
                     });
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     association = Some(opened);
@@ -825,7 +854,7 @@ pub(super) async fn run_session(
                     let open = retry_proxy_handshake(adapter, || {
                         proxy.associate(address, config, snapshot.resolver.as_ref())
                     });
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     trojan = Some(opened);
@@ -844,7 +873,7 @@ pub(super) async fn run_session(
                         let address = proxy.datagram_endpoint(config, resolver).await?;
                         proxy.associate(address, config, shared).await
                     });
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     shadowsocks = Some(opened);
@@ -854,9 +883,9 @@ pub(super) async fn run_session(
                     && let Entry::GostRelay(proxy) = entry.udp_adapter()
                 {
                     let open = retry_gost_handshake(|deadline| {
-                        proxy.associate(address, config, snapshot.resolver.as_ref(), Some(deadline))
+                        Box::pin(proxy.associate(address, config, snapshot.resolver.as_ref(), Some(deadline)))
                     });
-                    let Some(opened) = dial_result(timeout_at(expires, open).await, manager, &label) else {
+                    let Some(opened) = associate(expires, &label, open).await else {
                         break;
                     };
                     framed = Some(FramedAssociation::GostRelay(Box::new(opened)));
@@ -883,7 +912,7 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     });
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     framed = Some(opened);
@@ -895,7 +924,7 @@ pub(super) async fn run_session(
                     let open = retry_proxy_handshake(adapter, || {
                         proxy.associate(address, config, snapshot.resolver.as_ref())
                     });
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), open).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     anytls = Some(opened);
@@ -915,7 +944,7 @@ pub(super) async fn run_session(
                             _ => unreachable!(),
                         }
                     };
-                    let Some(opened) = dial_result(tokio::time::timeout(Duration::from_secs(10), Box::pin(open)).await, manager, &label) else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, Box::pin(open)).await else {
                         break;
                     };
                     packet_association = Some(opened);
@@ -1050,14 +1079,14 @@ pub(super) async fn run_session(
             }
             Some((source, response)) = dns_queries.next() => {
                 if let Some(response) = response {
-                    send_reply(&mut reply, source, &response, &reverse, guard.as_ref(), &mut encoded).await;
+                    send_reply(reply.as_mut(), source, &response, &reverse, guard.as_ref(), &mut encoded).await;
                     expires = Instant::now() + IDLE_TIMEOUT;
                 }
             }
             result = receive(direct.as_ref(), &mut buffer) => {
                 let Ok((size, source)) = result else { break };
                 let source = SocketAddr::new(source.ip().to_canonical(), source.port());
-                send_reply(&mut reply, source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {
@@ -1065,32 +1094,32 @@ pub(super) async fn run_session(
                 let Some(packet) = parse(&proxy_buffer[..size]) else { break };
                 let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
                 let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
-                send_reply(&mut reply, source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_trojan(trojan.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_shadowsocks(shadowsocks.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_framed(framed.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_anytls(anytls.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_packet_association(packet_association.as_mut()) => {
                 let Ok((source, payload)) = result else { break };
-                send_reply(&mut reply, source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
+                send_reply(reply.as_mut(), source, &payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }

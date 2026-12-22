@@ -14,7 +14,7 @@ use rustls_shaped::{
     },
     crypto::{
         CryptoProvider, WebPkiSupportedAlgorithms,
-        aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES},
+        aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES, kx_group},
         verify_tls12_signature, verify_tls13_signature,
     },
     pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime},
@@ -86,6 +86,14 @@ impl ClientSettings {
             verifier: Arc::new(verifier),
             credentials,
         }
+    }
+
+    /// Accepts SecP256r1MLKEM768 when the server asks for it with a HelloRetryRequest. The
+    /// client hello plan decides which groups are offered.
+    pub(crate) fn accept_secp256r1_mlkem768(&mut self) {
+        Arc::make_mut(&mut self.provider)
+            .kx_groups
+            .push(kx_group::SECP256R1MLKEM768);
     }
 
     pub(crate) fn tls12(
@@ -163,6 +171,8 @@ pub(crate) trait Session: Unpin {
     fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize>;
     fn close(&mut self);
+    /// The bytes that TLS adds to each application data record.
+    fn record_overhead(&self) -> usize;
 }
 
 macro_rules! session {
@@ -178,7 +188,15 @@ macro_rules! session {
                 self.read_tls(io)
             }
             fn process(&mut self) -> io::Result<()> {
-                self.process_new_packets().map(|_| ()).map_err(invalid)
+                self.process_new_packets().map(|_| ()).map_err(|error| {
+                    // Certificate rejections already carry their full description.
+                    let message = error.to_string();
+                    invalid(
+                        message
+                            .strip_prefix("unexpected error: ")
+                            .unwrap_or(&message),
+                    )
+                })
             }
             fn send(&mut self, io: &mut dyn Write) -> io::Result<usize> {
                 self.write_tls(io)
@@ -192,8 +210,55 @@ macro_rules! session {
             fn close(&mut self) {
                 self.send_close_notify()
             }
+            fn record_overhead(&self) -> usize {
+                let Some(suite) = self.negotiated_cipher_suite() else {
+                    return 0;
+                };
+                let nonce_or_type = if suite.tls13().is_some() {
+                    1
+                } else if format!("{:?}", suite.suite()).contains("CHACHA20") {
+                    0
+                } else {
+                    8
+                };
+                RECORD_HEADER + AEAD_TAG + nonce_or_type
+            }
         }
     };
+}
+
+const RECORD_HEADER: usize = 5;
+const AEAD_TAG: usize = 16;
+const MAX_RECORD_PAYLOAD: usize = 16 * 1024;
+/// The plaintext encrypted per write, below the 64 KiB that rustls buffers.
+const MAX_WRITE: usize = 3 * MAX_RECORD_PAYLOAD;
+
+/// Go `crypto/tls` dynamic record sizing: record payloads grow by one TCP segment at a time
+/// until 128 KiB have been sent, then use the maximum.
+#[derive(Default)]
+struct RecordSizes {
+    overhead: usize,
+    records: usize,
+    sent: usize,
+}
+
+impl RecordSizes {
+    const SEGMENT: usize = 1208;
+    const BOOST_THRESHOLD: usize = 128 * 1024;
+
+    fn next(&mut self) -> usize {
+        if self.sent >= Self::BOOST_THRESHOLD {
+            return MAX_RECORD_PAYLOAD;
+        }
+        self.records += 1;
+        ((Self::SEGMENT - self.overhead) * self.records).min(MAX_RECORD_PAYLOAD)
+    }
+
+    fn wrote(&mut self, payload: usize) {
+        if self.sent < Self::BOOST_THRESHOLD {
+            self.sent += payload + self.overhead;
+        }
+    }
 }
 
 session!(ClientConnection);
@@ -202,6 +267,7 @@ session!(quinn_jls::rustls::Connection);
 pub(crate) struct Stream<Io = TcpStream, T = ClientConnection> {
     socket: Io,
     tls: T,
+    records: RecordSizes,
     shutdown: bool,
 }
 
@@ -221,6 +287,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
         let mut stream = Self {
             socket,
             tls,
+            records: RecordSizes::default(),
             shutdown: false,
         };
         poll_fn(|context| {
@@ -233,6 +300,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
             stream.flush_tls(context)
         })
         .await?;
+        stream.records.overhead = stream.tls.record_overhead();
         Ok(stream)
     }
 
@@ -274,6 +342,8 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
         while self.tls.pending_write() {
             match self.tls.send(&mut socket) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                // Application records are counted when they are encrypted.
+                Ok(length) if self.records.overhead == 0 => self.records.sent += length,
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
                 Err(error) => return Poll::Ready(Err(error)),
@@ -332,7 +402,17 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> AsyncWrite for Stream<Io, T
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(self.flush_tls(context))?;
-        let length = self.tls.write_plain(buffer)?;
+        let stream = &mut *self;
+        let mut length = 0;
+        while length < buffer.len() && length < MAX_WRITE {
+            let end = buffer.len().min(length + stream.records.next());
+            let count = stream.tls.write_plain(&buffer[length..end])?;
+            stream.records.wrote(count);
+            length += count;
+            if length < end {
+                break;
+            }
+        }
         match self.flush_tls(context) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             _ => Poll::Ready(Ok(length)),
@@ -440,5 +520,29 @@ impl ServerCertVerifier for Verifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.signatures.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RECORD_PAYLOAD, RecordSizes};
+
+    #[test]
+    fn records_grow_like_go_until_the_boost_threshold() {
+        let mut sizes = RecordSizes {
+            overhead: 22,
+            ..RecordSizes::default()
+        };
+        assert_eq!(
+            [sizes.next(), sizes.next(), sizes.next()],
+            [1186, 2372, 3558]
+        );
+        for _ in 3..13 {
+            sizes.next();
+        }
+        assert_eq!(sizes.next(), MAX_RECORD_PAYLOAD);
+        sizes.records = 0;
+        sizes.wrote(RecordSizes::BOOST_THRESHOLD);
+        assert_eq!(sizes.next(), MAX_RECORD_PAYLOAD);
     }
 }

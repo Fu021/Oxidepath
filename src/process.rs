@@ -55,8 +55,8 @@ impl<'de> Deserialize<'de> for FindMode {
     }
 }
 
-/// Blocks while scanning `/proc`; call from a blocking task.
-pub(crate) fn find(network: Network, source: SocketAddr) -> Option<Owner> {
+/// Blocks while scanning `/proc`; call from a blocking task. Errors carry mihomo's text.
+pub(crate) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
     platform::find(network, source)
 }
 
@@ -74,7 +74,7 @@ mod platform {
     };
 
     use super::Owner;
-    use crate::tunnel::Network;
+    use crate::{logging::go_errno, tunnel::Network};
 
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const NLMSG_ERROR: u16 = 2;
@@ -84,10 +84,10 @@ mod platform {
     const HEADER: usize = 16;
     const RESPONSE: usize = 72;
 
-    pub(super) fn find(network: Network, source: SocketAddr) -> Option<Owner> {
-        let (uid, inode) = socket_owner(network, source).ok()?;
+    pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
+        let (uid, inode) = socket_owner(network, source).map_err(|error| go_errno(&error))?;
         let path = process_path(inode, uid)?;
-        Some(Owner {
+        Ok(Owner {
             uid,
             path,
             name_override: None,
@@ -194,10 +194,12 @@ mod platform {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "process not found"))
     }
 
-    fn process_path(inode: u32, uid: u32) -> Option<String> {
+    fn process_path(inode: u32, uid: u32) -> Result<String, String> {
         let socket = format!("socket:[{inode}]");
         // Processes may exit during the scan; skip them instead of giving up.
-        for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let processes =
+            fs::read_dir("/proc").map_err(|error| format!("open /proc: {}", go_errno(&error)))?;
+        for entry in processes.flatten() {
             let name = entry.file_name();
             if !name
                 .to_str()
@@ -218,13 +220,16 @@ mod platform {
                 if fs::read_link(descriptor.path())
                     .is_ok_and(|target| target.as_os_str() == socket.as_str())
                 {
-                    return fs::read_link(entry.path().join("exe"))
-                        .ok()
-                        .map(|path| path.to_string_lossy().into_owned());
+                    let executable = entry.path().join("exe");
+                    return fs::read_link(&executable)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .map_err(|error| {
+                            format!("readlink {}: {}", executable.display(), go_errno(&error))
+                        });
                 }
             }
         }
-        None
+        Err(format!("process of uid({uid}),inode({inode}) not found"))
     }
 
     mod libc_family {
@@ -240,7 +245,7 @@ mod platform {
     use super::Owner;
     use crate::tunnel::Network;
 
-    pub(super) fn find(_: Network, _: SocketAddr) -> Option<Owner> {
-        None
+    pub(super) fn find(_: Network, _: SocketAddr) -> Result<Owner, String> {
+        Err("not support on this platform".to_owned())
     }
 }

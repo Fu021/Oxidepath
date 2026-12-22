@@ -1,5 +1,6 @@
 pub(crate) mod anytls;
 mod brutal;
+pub(crate) mod buffer;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria;
@@ -16,6 +17,7 @@ mod protobuf;
 pub(crate) mod quic;
 pub(crate) mod reality;
 mod reject;
+pub(crate) mod replay;
 pub(crate) mod restls;
 pub(crate) mod shadowaead;
 pub(crate) mod shadowquic;
@@ -66,6 +68,7 @@ use crate::{
     rules::{Decision, RuleTable},
     runtime::Snapshot,
 };
+use statistics::DialReport;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Network {
@@ -175,6 +178,58 @@ fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
 
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 
+tokio::task_local! {
+    /// When the current dial gives up, so that the stage in progress reports its own timeout.
+    static DIAL_DEADLINE: Instant;
+    /// Where the current dial logs its failed attempts.
+    static DIAL_REPORT: Arc<DialReport>;
+}
+
+/// Runs a dial whose failed attempts are all logged through `report`, including the last one.
+pub(crate) async fn reported<Value>(
+    report: DialReport,
+    dial: impl Future<Output = io::Result<Value>>,
+) -> io::Result<Value> {
+    let report = Arc::new(report);
+    DIAL_REPORT
+        .scope(Arc::clone(&report), dial)
+        .await
+        .inspect_err(|error| report.finish(error))
+}
+
+/// Tells the surrounding [`reported`] dial, if any, about the progress of a retry loop.
+fn with_report(notify: impl FnOnce(&DialReport)) {
+    let _ = DIAL_REPORT.try_with(|report| notify(report));
+}
+
+/// Retries a dial like mihomo's tunnel until its context expires.
+pub(crate) async fn retry_within_budget<Value, Attempt>(
+    attempt: impl Fn() -> Attempt,
+) -> io::Result<Value>
+where
+    Attempt: Future<Output = io::Result<Value>>,
+{
+    /// Lets the stage that ran out of time return its own error first.
+    const GRACE: Duration = Duration::from_millis(50);
+
+    let deadline = Instant::now() + DIAL_BUDGET;
+    let dial = retry_dial(attempt, retryable_dial_error, Some(deadline));
+    timeout_at(deadline + GRACE, DIAL_DEADLINE.scope(deadline, dial)).await?
+}
+
+/// Runs one stage of a dial within the deadline of [`DIAL_DEADLINE`], if there is one.
+async fn within_dial<Value>(
+    stage: impl Future<Output = io::Result<Value>>,
+    expired: impl FnOnce() -> io::Error,
+) -> io::Result<Value> {
+    match DIAL_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => timeout_at(deadline, stage)
+            .await
+            .unwrap_or_else(|_| Err(expired())),
+        Err(_) => stage.await,
+    }
+}
+
 fn notify_groups_failed(snapshot: &Snapshot, selection: &Selection, error: &io::Error) {
     for name in &selection.groups {
         if let Some(group) = snapshot.config.outbounds.group(name) {
@@ -197,6 +252,7 @@ fn auto_group_retryable(error: &io::Error) -> bool {
         io::ErrorKind::PermissionDenied
             | io::ErrorKind::Unsupported
             | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NotFound
             | io::ErrorKind::InvalidInput
     )
 }
@@ -229,6 +285,7 @@ pub(crate) async fn dial(
                     };
                     route.selection = config.outbounds.resolve(&top_group, context);
                 }
+                with_report(DialReport::attempt);
                 let result = match &route.selection.policy {
                     Policy::Reject => Ok((rejected(false), IpAddr::from([0, 0, 0, 0]))),
                     Policy::RejectDrop => Ok((rejected(true), IpAddr::from([0, 0, 0, 0]))),
@@ -265,6 +322,7 @@ pub(crate) async fn dial(
                         return Ok(connected);
                     }
                     Err(error) => {
+                        with_report(|report| report.failed(&error));
                         notify_groups_failed(snapshot, &route.selection, &error);
                         let retryable = auto_group_retryable(&error);
                         last_error = Some(error);
@@ -280,6 +338,7 @@ pub(crate) async fn dial(
             }
             Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut)))
         };
+        let open = DIAL_DEADLINE.scope(Instant::now() + DIAL_BUDGET, open);
         return match limit {
             Some(limit) => timeout(limit, open).await?,
             None => open.await,
@@ -303,7 +362,7 @@ pub(crate) async fn dial(
     let open = async {
         let attempt = || dial_policy(policy, &route.target, config, resolver);
         if matches!(policy, Policy::Direct | Policy::Compatible) || policy.direct_node().is_some() {
-            timeout(DIAL_BUDGET, retry_dial(attempt, retryable_dial_error, None)).await?
+            retry_within_budget(attempt).await
         } else if let Policy::Proxy(proxy) = policy {
             retry_proxy_handshake(proxy, attempt).await
         } else {
@@ -342,6 +401,8 @@ pub(crate) async fn retry_proxy_handshake<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
+    // The callers of all protocols share one state machine, so it must not embed the attempts.
+    let attempt = || Box::pin(attempt());
     match proxy {
         Entry::Hysteria2(_) => hysteria2::retry_handshake(attempt).await,
         Entry::Mux(mux) if mux.uses_brutal() => {
@@ -368,9 +429,7 @@ where
         | Entry::Sudoku(_)
         | Entry::TrustTunnel(_)
         | Entry::Vless(_)
-        | Entry::Vmess(_) => {
-            timeout(DIAL_BUDGET, retry_dial(attempt, retryable_dial_error, None)).await?
-        }
+        | Entry::Vmess(_) => retry_within_budget(attempt).await,
         _ => attempt().await,
     }
 }
@@ -406,6 +465,12 @@ async fn retry_dial<Value, Attempt>(
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
+    let attempt = || async {
+        with_report(DialReport::attempt);
+        attempt()
+            .await
+            .inspect_err(|error| with_report(|report| report.failed(error)))
+    };
     let mut result = attempt().await;
     for failure in 0..RETRY_ATTEMPTS {
         if !result.as_ref().is_err_and(&retryable) {
@@ -486,7 +551,7 @@ pub(crate) async fn dial_policy(
     if let Policy::Proxy(proxy) = policy
         && let Entry::Mux(proxy) = proxy.as_ref()
     {
-        let (stream, remote) = proxy.connect(target, config, resolver).await?;
+        let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
         return Ok((chained_stream(stream), remote));
     }
     if let Policy::Proxy(proxy) = policy
@@ -639,6 +704,7 @@ pub(crate) fn select_dialer(
     ))
 }
 
+// 各协议的拨号分别装箱，否则每次拨号（包括直连）都要按状态最大的协议分配内存。
 async fn dial_policy_endpoint(
     policy: &Policy,
     target: &Target,
@@ -678,7 +744,8 @@ async fn dial_policy_endpoint(
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
             if let Entry::Vless(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(
                         Box::new(stream),
@@ -687,7 +754,8 @@ async fn dial_policy_endpoint(
                 ));
             }
             if let Entry::Vmess(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((
                     Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
                         Either::Left(Box::new(stream)),
@@ -697,12 +765,11 @@ async fn dial_policy_endpoint(
             }
             if let Entry::Trojan(proxy) = proxy.as_ref() {
                 if !proxy.dialer_proxy.is_empty() {
-                    let (stream, remote) = proxy
-                        .connect_chained(1, target, config, shared_resolver)
-                        .await?;
+                    let (stream, remote) =
+                        Box::pin(proxy.connect_chained(1, target, config, shared_resolver)).await?;
                     return Ok((chained_stream(stream), remote));
                 }
-                let (stream, remote) = proxy.connect(target, config, resolver).await?;
+                let (stream, remote) = Box::pin(proxy.connect(target, config, resolver)).await?;
                 let stream = match stream {
                     Either::Left(stream) => Either::Left(stream),
                     Either::Right(stream) => Either::Right(Either::Right(Either::Right(
@@ -722,11 +789,11 @@ async fn dial_policy_endpoint(
                 ));
             }
             if let Entry::WireGuard(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(Box::new(stream)), remote));
             }
             if let Entry::EasyTier(proxy) = proxy.as_ref() {
-                // 装箱避免 EasyTier 的大型 future 撑大所有出站拨号的状态机。
                 let (stream, remote) =
                     Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(Box::new(stream)), remote));
@@ -742,57 +809,69 @@ async fn dial_policy_endpoint(
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::Ssh(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::Masque(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::OpenVpn(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::ShadowQuic(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::GostRelay(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::Ssr(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::Sudoku(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             if let Entry::Mieru(proxy) = proxy.as_ref() {
-                let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
             let multiplexed = match proxy.as_ref() {
                 Entry::AnyTls(proxy) => {
                     let (stream, remote) =
-                        proxy.connect(target, config, shared_resolver, true).await?;
+                        Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                     Some((Either::Left(Box::new(stream)), remote))
                 }
                 Entry::Hysteria(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                    let (stream, remote) =
+                        Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 Entry::Hysteria2(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                    let (stream, remote) =
+                        Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 Entry::Tuic(proxy) => {
-                    let (stream, remote) = proxy.connect(target, config, shared_resolver).await?;
+                    let (stream, remote) =
+                        Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                     Some((Either::Right(Either::Left(Box::new(stream))), remote))
                 }
                 _ => None,
@@ -866,7 +945,7 @@ async fn dial_policy_endpoint(
 
 /// Go 的拨号错误文本，例如 `dial tcp 127.0.0.1:1: connect: connection refused`。
 /// 已带说明的错误保持原样。
-fn go_dial_error(address: SocketAddr, error: io::Error) -> io::Error {
+pub(crate) fn go_dial_error(address: SocketAddr, error: io::Error) -> io::Error {
     if error.get_ref().is_some() {
         return error;
     }
@@ -879,6 +958,19 @@ fn go_dial_error(address: SocketAddr, error: io::Error) -> io::Error {
         _ => return error,
     };
     io::Error::new(error.kind(), format!("dial tcp {address}: {detail}"))
+}
+
+/// 多个地址都连不上时，mihomo 报告最后一个地址的错误。
+pub(crate) fn dial_error(addresses: &[SocketAddr], error: io::Error) -> io::Error {
+    match addresses.last() {
+        Some(&address) => go_dial_error(address, error),
+        None => error,
+    }
+}
+
+/// mihomo 拨号器解析目标失败时的 `dns resolve failed: %w`。
+pub(crate) fn resolve_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("dns resolve failed: {error}"))
 }
 
 /// mihomo 出站的 `fmt.Errorf("%s connect error: %w", addr, err)`，`addr` 为配置的服务器和端口。
@@ -922,27 +1014,30 @@ async fn dial_tcp(
     proxy: bool,
     dialing: Option<&Dialing>,
 ) -> io::Result<(TcpStream, IpAddr)> {
-    let mut addresses = if proxy {
-        config
-            .lookup_proxy(&endpoint.host, endpoint.port, resolver)
-            .await?
-    } else {
-        config
-            .lookup_direct(&endpoint.host, endpoint.port, resolver)
-            .await?
+    let lookup = async {
+        if proxy {
+            config
+                .lookup_proxy(&endpoint.host, endpoint.port, resolver)
+                .await
+        } else {
+            config
+                .lookup_direct(&endpoint.host, endpoint.port, resolver)
+                .await
+        }
     };
+    let mut addresses = within_dial(lookup, crate::dns::deadline_exceeded)
+        .await
+        .map_err(resolve_error)?;
     // 与固定版一致，代理节点也可连到本进程的监听地址（例如经另一个入站换规则）；
     // 直连环路由回环检测在下一跳拒绝，代理环路不做额外拦截。
     if let Some(dialing) = dialing {
         dialing.order_addresses(&mut addresses);
     }
     let options = dialing.map(Dialing::socket_options).unwrap_or_default();
-    let (stream, address) = egress::connect_with(&addresses, options)
+    let connect = egress::connect_with(&addresses, options);
+    let (stream, address) = within_dial(connect, || io::ErrorKind::TimedOut.into())
         .await
-        .map_err(|error| match addresses.last() {
-            Some(&address) => go_dial_error(address, error),
-            None => error,
-        })?;
+        .map_err(|error| dial_error(&addresses, error))?;
     stream.set_nodelay(true)?;
     if proxy {
         crate::outbound::mux::brutal::connected(&stream);

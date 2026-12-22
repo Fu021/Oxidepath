@@ -39,11 +39,12 @@ use crate::{
     tunnel::{
         Target, inner,
         reality::{authentication_key, short_id},
+        replay::Replay,
         vision::RecordStream,
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, websocket::Replay};
+use super::HANDSHAKE_TIMEOUT;
 
 pub(super) type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
 

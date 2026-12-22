@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     error::Error,
     io,
     path::{Path, PathBuf},
@@ -9,10 +9,10 @@ use std::{
     },
 };
 
-use crate::dns::{domain::lower_simple, hosts::DomainSet};
-use crate::go_regexp::Regex;
+use crate::dns::{domain::lower_simple, domain_set::DomainSet};
+use crate::go_regexp::Set;
 
-use super::{Fields, Loader, find_group, group_name, read_database};
+use super::{Contents, Fields, Loader, find_group, group_name, read_database};
 
 pub(crate) struct GeoSites {
     directory: PathBuf,
@@ -25,7 +25,6 @@ pub(crate) struct GeoSites {
 
 #[derive(Default)]
 struct State {
-    groups: HashMap<String, Vec<u8>>,
     matchers: HashMap<String, Arc<Domains>>,
 }
 
@@ -44,7 +43,7 @@ struct Domains {
     count: usize,
     names: DomainSet,
     keywords: Vec<String>,
-    regexes: Vec<Regex>,
+    regexes: Set,
 }
 
 impl GeoSites {
@@ -70,7 +69,7 @@ impl GeoSites {
     pub(super) fn select(
         self: &Arc<Self>,
         payload: &str,
-        load: impl Fn() -> Result<Vec<u8>, Box<dyn Error>>,
+        load: impl Fn() -> Result<Contents, Box<dyn Error>>,
     ) -> Result<GeoSite, Box<dyn Error>> {
         let (inverted, selector) = payload
             .strip_prefix('!')
@@ -113,18 +112,12 @@ impl GeoSites {
         if let Some(domains) = state.matchers.get(&key) {
             return Ok(Arc::clone(domains));
         }
-        let group = match state.groups.entry(name.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let contents = match load {
-                    Some((load, _)) => load()?,
-                    None => read_database(&self.directory, &["geosite.dat"])?,
-                };
-                let group = find_group(&contents, name)?
-                    .ok_or_else(|| format!("GeoSite group {name:?} not found"))?;
-                entry.insert(group.to_vec())
-            }
+        let contents = match load {
+            Some((load, _)) => load()?,
+            None => read_database(&self.directory, &["geosite.dat"])?,
         };
+        let group = find_group(&contents, name)?
+            .ok_or_else(|| format!("GeoSite group {name:?} not found"))?;
         self.announce(&key);
         let domains = Arc::new(Domains::compile_group(group, attributes)?);
         // mihomo 只在首次建立匹配器时检查属性选择器，`code` 为去掉 `!` 后的小写原文。
@@ -184,7 +177,7 @@ impl GeoSite {
                 .keywords
                 .iter()
                 .any(|keyword| host.contains(keyword))
-            || domains.regexes.iter().any(|regex| regex.is_match(host));
+            || domains.regexes.is_match(host);
         matches != self.inverted
     }
 }
@@ -196,6 +189,7 @@ pub(super) fn validate_group(group: &[u8]) -> Result<(), Box<dyn Error>> {
 impl Domains {
     fn compile_group(entry: &[u8], attributes: &[String]) -> Result<Self, Box<dyn Error>> {
         let mut domains = Self::default();
+        let mut regexes = Vec::new();
         let mut fields = Fields(entry);
         while let Some((tag, value)) = fields.next()? {
             if tag != 2 {
@@ -222,7 +216,7 @@ impl Domains {
             domains.count += 1;
             match kind {
                 0 => domains.keywords.push(domain.to_owned()),
-                1 => domains.regexes.push(Regex::new(domain)?),
+                1 => regexes.push(domain),
                 2 | 3 => {
                     let pattern = if kind == 2 {
                         format!("+.{domain}")
@@ -236,6 +230,8 @@ impl Domains {
                 _ => {}
             }
         }
+        domains.names = domains.names.finish();
+        domains.regexes = Set::new(&regexes)?;
         Ok(domains)
     }
 }

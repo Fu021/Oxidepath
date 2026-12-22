@@ -1,61 +1,56 @@
 use std::io;
 
-use tokio::{
-    io::{BufReader, copy_bidirectional, copy_bidirectional_with_sizes},
-    net::TcpStream,
-};
+use tokio::net::TcpStream;
 use tokio_util::either::Either::{Left, Right};
 
 use super::{
-    TcpTunnel,
+    ProxyIo, TcpTunnel, buffer,
+    replay::Replay,
     statistics::{Guard, Metered},
 };
 
-const ANYTLS_DOWNLOAD_BUFFER: usize = 32 * 1024;
-const VLESS_DOWNLOAD_BUFFER: usize = 32 * 1024;
+const ANYTLS_DOWNLOAD_BUFFER: usize = buffer::LARGE;
 
 pub(crate) async fn relay(
-    mut client: BufReader<TcpStream>,
+    client: Replay<TcpStream>,
     mut origin: TcpTunnel,
     guard: Guard,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Left(Left(origin)) = &origin {
-        return linux::relay(&client, origin, &guard).await;
+        return linux::relay(client, origin, &guard).await;
     }
     #[cfg(target_os = "linux")]
     if let Right(Right(Right(Left(Left(origin))))) = &mut origin {
         match origin.as_mut() {
-            Right(Left(vision)) => return linux::relay_vision(&mut client, vision, &guard).await,
+            Right(Left(vision)) => return linux::relay_vision(client, vision, &guard).await,
             Right(Right(_)) => {}
             Left(origin) => {
                 if let Some((reality, response)) = origin.reality_tcp() {
-                    return linux::relay_reality(&mut client, reality, response, &guard).await;
+                    return linux::relay_reality(client, reality, response, &guard).await;
                 }
             }
         }
     }
+    relay_wrapped(client, origin, guard).await
+}
 
+/// Relays a client connection that has no socket to splice.
+pub(crate) async fn relay_wrapped(
+    mut client: Replay<impl ProxyIo + 'static>,
+    mut origin: TcpTunnel,
+    guard: Guard,
+) -> io::Result<()> {
     if let Right(Right(Right(Right(Left(origin))))) = origin {
         return origin
-            .relay_tcp(client, guard, anytls_download_buffer())
+            .relay_tcp(Box::new(client), guard, anytls_download_buffer())
             .await;
     }
-    let download_buffer = match &origin {
-        Right(Right(Right(Right(Right(Left(stream)))))) => Some(stream.download_buffer),
-        Right(Right(Right(Left(Left(_))))) => Some(VLESS_DOWNLOAD_BUFFER),
-        _ => None,
-    };
     let mut origin = Metered {
         stream: &mut origin,
         guard: &guard,
     };
-    if let Some(download_buffer) = download_buffer {
-        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, download_buffer).await?;
-    } else {
-        copy_bidirectional(&mut client, &mut origin).await?;
-    }
-    Ok(())
+    buffer::relay(&mut client, &mut origin).await
 }
 
 #[cfg(not(feature = "bench-anytls-relay"))]
@@ -87,39 +82,39 @@ mod linux {
     };
 
     use rustix::{
+        buffer::spare_capacity,
         io::{Errno, fcntl_dupfd_cloexec, read},
         net::{RecvFlags, SendFlags, Shutdown, recv, send, shutdown},
         pipe::{PipeFlags, SpliceFlags, fcntl_setpipe_size, pipe_with, splice},
     };
     use tokio::{
-        io::{
-            AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf, copy,
-            copy_bidirectional_with_sizes,
-        },
+        io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, copy},
         net::TcpStream,
     };
 
-    use super::{Guard, Metered, VLESS_DOWNLOAD_BUFFER};
+    use tokio_util::bytes::Bytes;
+
+    use super::{Guard, Metered, Replay, buffer};
     use crate::tunnel::{shaped_tls, vision, vless::ResponseHeader};
 
-    const BUFFER_SIZE: usize = 8 * 1024;
+    const BUFFER_SIZE: usize = buffer::SMALL;
     const SPLICE_THRESHOLD: usize = 64 * 1024;
     const PIPE_SIZE: usize = 1024 * 1024;
     const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
 
     pub(super) async fn relay_reality(
-        client: &mut BufReader<TcpStream>,
+        mut client: Replay<TcpStream>,
         origin: &mut shaped_tls::Stream,
         response: &mut ResponseHeader,
         guard: &Guard,
     ) -> io::Result<()> {
-        let mut upload = BufferedDirection::new(BUFFER_SIZE);
+        let mut upload = BufferedDirection::new(buffer::LARGE);
         let mut download_closed = false;
         poll_fn(|context| {
             for _ in 0..16 {
                 let uploaded = upload.poll_step(
                     context,
-                    client,
+                    &mut client,
                     origin,
                     |_| {},
                     |count| guard.uploaded(count),
@@ -129,7 +124,7 @@ mod linux {
                 } else {
                     poll_reality_download(
                         context,
-                        client,
+                        &mut client,
                         origin,
                         response,
                         guard,
@@ -153,7 +148,7 @@ mod linux {
 
     fn poll_reality_download(
         context: &mut Context<'_>,
-        client: &mut BufReader<TcpStream>,
+        client: &mut Replay<TcpStream>,
         origin: &mut shaped_tls::Stream,
         response: &mut ResponseHeader,
         guard: &Guard,
@@ -162,10 +157,10 @@ mod linux {
         ready!(response.poll_read(origin, context))?;
         let plaintext = ready!(origin.poll_plaintext(context))?;
         if plaintext.is_empty() {
-            ready!(Pin::new(client.get_mut()).poll_shutdown(context))?;
+            ready!(Pin::new(&mut client.stream).poll_shutdown(context))?;
             *closed = true;
         } else {
-            let count = ready!(Pin::new(client.get_mut()).poll_write(context, plaintext))?;
+            let count = ready!(Pin::new(&mut client.stream).poll_write(context, plaintext))?;
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -176,13 +171,13 @@ mod linux {
     }
 
     pub(super) async fn relay_vision(
-        client: &mut BufReader<TcpStream>,
+        mut client: Replay<TcpStream>,
         origin: &mut vision::Stream,
         guard: &Guard,
     ) -> io::Result<()> {
         let switched = {
             let mut upload = BufferedDirection::new(BUFFER_SIZE);
-            let mut download = BufferedDirection::new(VLESS_DOWNLOAD_BUFFER);
+            let mut download = BufferedDirection::new(buffer::LARGE);
             poll_fn(|context| {
                 let can_switch = |upload: &BufferedDirection,
                                   download: &BufferedDirection,
@@ -200,7 +195,7 @@ mod linux {
                     }
                     let uploaded = upload.poll_step(
                         context,
-                        client,
+                        &mut client,
                         origin,
                         |_| {},
                         |count| guard.uploaded(count),
@@ -208,7 +203,7 @@ mod linux {
                     let downloaded = download.poll_step(
                         context,
                         origin,
-                        client,
+                        &mut client,
                         |count| guard.downloaded(count),
                         |_| {},
                     )?;
@@ -232,34 +227,32 @@ mod linux {
             }
             if let Some(socket) = origin.direct_read_socket()
                 && let (Ok(source), Ok(destination)) =
-                    (duplicate(socket), duplicate(client.get_ref()))
+                    (duplicate(socket), duplicate(&client.stream))
             {
                 let upload = async {
                     let mut metered = Metered {
                         stream: origin,
                         guard,
                     };
-                    copy(client, &mut metered).await?;
+                    copy(&mut client, &mut metered).await?;
                     metered.shutdown().await
                 };
                 let download = transfer(
                     &source,
                     &destination,
-                    &[],
+                    Bytes::new(),
                     |count| guard.downloaded(count),
                     |_| {},
                 );
                 tokio::try_join!(upload, download)?;
                 return Ok(());
             }
-            copy_bidirectional_with_sizes(
-                client,
+            buffer::relay(
+                &mut client,
                 &mut Metered {
                     stream: origin,
                     guard,
                 },
-                BUFFER_SIZE,
-                VLESS_DOWNLOAD_BUFFER,
             )
             .await?;
         }
@@ -272,9 +265,9 @@ mod linux {
     }
 
     struct BufferedDirection {
-        buffer: Box<[u8]>,
+        buffer: Vec<u8>,
+        size: usize,
         start: usize,
-        end: usize,
         flushing: bool,
         eof: bool,
         closed: bool,
@@ -283,9 +276,9 @@ mod linux {
     impl BufferedDirection {
         fn new(size: usize) -> Self {
             Self {
-                buffer: vec![0; size].into_boxed_slice(),
+                buffer: Vec::new(),
+                size,
                 start: 0,
-                end: 0,
                 flushing: false,
                 eof: false,
                 closed: false,
@@ -293,7 +286,7 @@ mod linux {
         }
 
         fn can_switch(&self) -> bool {
-            !self.eof && !self.flushing && self.start == self.end
+            !self.eof && !self.flushing && self.start == self.buffer.len()
         }
 
         fn poll_step(
@@ -314,18 +307,17 @@ mod linux {
                 return Poll::Ready(Ok(true));
             }
             if self.can_switch() {
-                let mut read = ReadBuf::new(&mut self.buffer);
-                match Pin::new(source).poll_read(context, &mut read) {
-                    Poll::Ready(result) => result?,
+                self.start = 0;
+                self.buffer.clear();
+                let count = match buffer::poll_fill(context, source, &mut self.buffer, self.size) {
+                    Poll::Ready(count) => count?,
                     Poll::Pending => {
                         ready!(destination.as_mut().poll_flush(context))?;
                         return Poll::Pending;
                     }
-                }
-                self.start = 0;
-                self.end = read.filled().len();
-                self.eof = self.end == 0;
-                on_read(self.end);
+                };
+                self.eof = count == 0;
+                on_read(count);
             }
             if self.eof {
                 ready!(destination.poll_shutdown(context))?;
@@ -334,14 +326,14 @@ mod linux {
                 let count = ready!(
                     destination
                         .as_mut()
-                        .poll_write(context, &self.buffer[self.start..self.end])
+                        .poll_write(context, &self.buffer[self.start..])
                 )?;
                 if count == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
                 self.start += count;
                 on_write(count);
-                self.flushing = self.start == self.end;
+                self.flushing = self.start == self.buffer.len();
                 if self.flushing {
                     ready!(destination.poll_flush(context))?;
                     self.flushing = false;
@@ -351,50 +343,75 @@ mod linux {
         }
     }
 
+    impl Drop for BufferedDirection {
+        fn drop(&mut self) {
+            buffer::put(&mut self.buffer);
+        }
+    }
+
     pub(super) async fn relay(
-        client: &BufReader<TcpStream>,
+        client: Replay<TcpStream>,
         origin: &TcpStream,
         guard: &Guard,
     ) -> io::Result<()> {
-        let buffered = client.buffer();
-        let client = client.get_ref();
+        let Replay { prefix, stream } = client;
+        let client = &stream;
         tokio::try_join!(
             transfer(
                 client,
                 origin,
-                buffered,
+                prefix,
                 |_| {},
                 |count| guard.uploaded(count)
             ),
-            transfer(origin, client, &[], |count| guard.downloaded(count), |_| {}),
+            transfer(
+                origin,
+                client,
+                Bytes::new(),
+                |count| guard.downloaded(count),
+                |_| {}
+            ),
         )?;
         Ok(())
+    }
+
+    /// A buffer that returns to the thread's spare ones.
+    struct Lent(Vec<u8>);
+
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            buffer::put(&mut self.0);
+        }
     }
 
     async fn transfer(
         source: &TcpStream,
         destination: &TcpStream,
-        buffered: &[u8],
+        buffered: Bytes,
         on_read: impl Fn(usize),
         on_write: impl Fn(usize),
     ) -> io::Result<()> {
-        write(destination, buffered, &on_write).await?;
+        write(destination, &buffered, &on_write).await?;
+        drop(buffered);
         let mut consecutive = 0;
         let mut splice_available = true;
-        let mut buffer = Box::new([0; BUFFER_SIZE]);
         loop {
-            let count = source
+            // Allocated once there is something to read, so that an idle direction holds nothing.
+            let mut buffer = source
                 .async_io(Interest::READABLE, || {
+                    let mut buffer = Lent(buffer::take(BUFFER_SIZE));
                     retry(|| {
-                        recv(source, &mut buffer[..], RecvFlags::empty()).map(|(_, count)| count)
-                    })
+                        recv(source, spare_capacity(&mut buffer.0), RecvFlags::empty()).map(|_| ())
+                    })?;
+                    Ok(buffer)
                 })
                 .await?;
+            let count = buffer.0.len();
             if count == 0 {
                 break;
             }
             on_read(count);
-            write(destination, &buffer[..count], &on_write).await?;
+            write(destination, &buffer.0, &on_write).await?;
             if splice_available {
                 consecutive = if count == BUFFER_SIZE {
                     consecutive + count
@@ -402,7 +419,7 @@ mod linux {
                     0
                 };
                 if consecutive >= SPLICE_THRESHOLD {
-                    if splice_transfer(source, destination, &mut buffer, &on_read, &on_write)
+                    if splice_transfer(source, destination, &mut buffer.0, &on_read, &on_write)
                         .await?
                     {
                         break;
@@ -437,13 +454,14 @@ mod linux {
     async fn splice_transfer(
         source: &TcpStream,
         destination: &TcpStream,
-        buffer: &mut [u8; BUFFER_SIZE],
+        buffer: &mut Vec<u8>,
         on_read: &impl Fn(usize),
         on_write: &impl Fn(usize),
     ) -> io::Result<bool> {
         let Ok((reader, writer)) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC) else {
             return Ok(false);
         };
+        buffer::put(buffer);
         let capacity = fcntl_setpipe_size(&writer, PIPE_SIZE).unwrap_or(PIPE_SIZE);
         loop {
             let mut pending = match source
@@ -467,13 +485,14 @@ mod linux {
                 {
                     Ok(count) => count,
                     Err(error) if unsupported(&error) => {
+                        let mut buffer = Lent(buffer::take(BUFFER_SIZE));
                         while pending > 0 {
-                            let limit = pending.min(buffer.len());
-                            let count = retry(|| read(&reader, &mut buffer[..limit]))?;
+                            buffer.0.clear();
+                            let count = retry(|| read(&reader, spare_capacity(&mut buffer.0)))?;
                             if count == 0 {
                                 return Err(io::ErrorKind::UnexpectedEof.into());
                             }
-                            write(destination, &buffer[..count], on_write).await?;
+                            write(destination, &buffer.0, on_write).await?;
                             pending -= count;
                         }
                         return Ok(false);
@@ -517,7 +536,7 @@ mod linux {
             time::timeout,
         };
 
-        use super::{SPLICE_THRESHOLD, transfer};
+        use super::{Bytes, SPLICE_THRESHOLD, transfer};
 
         async fn pair() -> io::Result<(TcpStream, TcpStream)> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -562,7 +581,7 @@ mod linux {
                     transfer(
                         &client,
                         &origin,
-                        buffered,
+                        Bytes::from_static(buffered),
                         |_| {},
                         |count| {
                             uploaded.set(uploaded.get() + count);
@@ -571,7 +590,7 @@ mod linux {
                     transfer(
                         &origin,
                         &client,
-                        &[],
+                        Bytes::new(),
                         |count| downloaded.set(downloaded.get() + count),
                         |_| {}
                     ),

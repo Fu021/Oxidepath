@@ -11,7 +11,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, TcpStream, UdpSocket};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{
-    io::{BufReader, copy_bidirectional},
+    io::BufReader,
     sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
 };
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use super::{
-    Listener, Peer, Protocol, RelayStream,
+    Listener, Peer, Protocol, RelayStream, run,
     socks5_udp::{DatagramReply, Packet, run_session},
     transparent,
 };
@@ -28,10 +28,7 @@ use crate::{
     egress::{Monitor, RoutingMark, default_interface_name},
     rules::provider::RuleProvider,
     runtime::Runtime,
-    tunnel::{
-        TcpTunnel,
-        statistics::{Manager, Metered},
-    },
+    tunnel::statistics::Manager,
 };
 
 mod redirect;
@@ -39,6 +36,10 @@ mod route;
 
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
+/// The stack keeps two buffers of this size in each direction for every connection. They are
+/// large enough to be mapped separately, so that only the pages in use take memory.
+const TCP_BUFFER_SIZE: u32 = 40 * 1024;
+const _: () = assert!(TCP_BUFFER_SIZE as usize > crate::memory::MAPPED_BLOCK);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StackMode {
@@ -1069,8 +1070,8 @@ pub(crate) fn bind(
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(usize::from(mtu))
-        .tcp_recv_buffer_size(64 * 1024)
-        .tcp_send_buffer_size(64 * 1024)
+        .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
+        .tcp_send_buffer_size(TCP_BUFFER_SIZE)
         .build()?;
     let device_name = device.name()?;
     // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the
@@ -1133,15 +1134,7 @@ pub(crate) fn bind(
     })
 }
 
-impl RelayStream for TcpStream {
-    async fn transfer(
-        mut client: BufReader<Self>,
-        mut origin: Metered<TcpTunnel>,
-    ) -> io::Result<()> {
-        copy_bidirectional(&mut client, &mut origin).await?;
-        Ok(())
-    }
-}
+impl RelayStream for TcpStream {}
 
 pub(crate) async fn serve(
     bound: Bound,
@@ -1263,16 +1256,19 @@ async fn serve_tcp(mut listener: TcpListener, context: ServeContext) -> io::Resu
         tasks.spawn(async move {
             let _permit = permit;
             let inbound = peer(source, resolved);
-            let _ = inbound
-                .relay(
-                    BufReader::new(stream),
-                    transparent::target(target),
-                    &snapshot,
-                    &manager,
-                    ("Tun", ""),
-                    Vec::new(),
-                )
-                .await;
+            let _ = run(async move {
+                inbound
+                    .relay(
+                        BufReader::new(stream),
+                        transparent::target(target),
+                        &snapshot,
+                        &manager,
+                        ("Tun", ""),
+                        Vec::new(),
+                    )
+                    .await
+            })
+            .await;
         });
     }
     Err(io::ErrorKind::BrokenPipe.into())

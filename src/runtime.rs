@@ -98,6 +98,7 @@ pub async fn run(
     let manager = Arc::new(Manager::default());
     let (runtime, mut events) =
         Runtime::start(config, Arc::clone(&manager), directory, config_path).await;
+    let updates = Arc::clone(&runtime.provider_updates).write_owned().await;
     let snapshot = runtime.snapshot();
     let mut controllers = Servers::default();
     controllers
@@ -109,7 +110,15 @@ pub async fn run(
             &manager,
         )
         .await;
-    if snapshot.config.geo_auto_update {
+    let ticker = tokio::spawn(Arc::clone(&manager).tick());
+    let releases = tokio::spawn(crate::memory::watch(Arc::clone(&manager)));
+    // The controller answers while subscriptions download, and a slow one must not delay an exit.
+    let interrupted = tokio::select! {
+        () = runtime.load_providers(&snapshot) => false,
+        () = &mut shutdown => true,
+    };
+    drop(updates);
+    if snapshot.config.geo_auto_update && !interrupted {
         let hours = u64::try_from(snapshot.config.geo_update_interval).unwrap_or_default();
         if hours == 0 {
             logging::print(
@@ -125,16 +134,21 @@ pub async fn run(
         }
     }
     drop(snapshot);
-    runtime.initialize_ui().await;
-    if let Some(script) = scripts.post_up
+    if !interrupted {
+        runtime.initialize_ui().await;
+    }
+    if !interrupted
+        && let Some(script) = scripts.post_up
         && let Err(error) = shell(script).await
     {
         // mihomo treats this as fatal and skips post-down.
         logging::fatal(&format!("post-up script error: {error}"));
         std::process::exit(1);
     }
-    let ticker = tokio::spawn(Arc::clone(&manager).tick());
     let result = loop {
+        if interrupted {
+            break Ok(None);
+        }
         let reload_requested = async {
             #[cfg(unix)]
             hangup.recv().await;
@@ -168,6 +182,7 @@ pub async fn run(
         }
     };
     ticker.abort();
+    releases.abort();
     drop(controllers);
     #[cfg(target_os = "linux")]
     {
@@ -182,11 +197,13 @@ pub async fn run(
     if result.is_ok() {
         crate::iptables::cleanup().await;
     }
-    if matches!(result, Ok(None)) {
+    // mihomo 的 `/restart` 同样先经 `executor.Shutdown` 输出这条提示。
+    if result.is_ok() {
         logging::print(LogLevel::Warning, "Oxidepath shutting down");
     }
     // Listeners are still open, as when mihomo runs post-down.
     if matches!(result, Ok(None))
+        && !interrupted
         && let Some(script) = scripts.post_down
         && let Err(error) = shell(script).await
     {
@@ -204,16 +221,16 @@ pub struct Snapshot {
     pub resolver: Option<Arc<Resolver>>,
 }
 
-struct ReloadGuard<'a>(&'a AtomicBool);
+struct LoadingGuard<'a>(&'a AtomicBool);
 
-impl<'a> ReloadGuard<'a> {
+impl<'a> LoadingGuard<'a> {
     fn begin(loading: &'a AtomicBool) -> Self {
         loading.store(true, Ordering::Release);
         Self(loading)
     }
 }
 
-impl Drop for ReloadGuard<'_> {
+impl Drop for LoadingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
@@ -454,6 +471,8 @@ impl Runtime {
             config_path,
         });
         let snapshot = runtime.snapshot();
+        // As on reload, connections accepted before every provider is loaded are closed.
+        snapshot.loading.store(true, Ordering::Release);
         runtime.restart_ntp(&snapshot);
         {
             let mut services = runtime.services.lock().await;
@@ -462,10 +481,17 @@ impl Runtime {
             runtime.replace(&mut services, pending).await;
             crate::iptables::apply(&snapshot.config.iptables).await;
         }
-        // mihomo loads providers after listeners, DNS, TUN, iptables and tunnels are applied.
-        snapshot.initialize_providers().await;
-        runtime.watch_providers(&mut *runtime.services.lock().await, &snapshot);
         (runtime, receiver)
+    }
+
+    /// mihomo loads providers after listeners, DNS, TUN, iptables and tunnels are applied.
+    async fn load_providers(&self, snapshot: &Arc<Snapshot>) {
+        {
+            let _loading = LoadingGuard::begin(&snapshot.loading);
+            snapshot.initialize_providers().await;
+        }
+        self.watch_providers(&mut *self.services.lock().await, snapshot);
+        crate::memory::release_soon();
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -719,7 +745,7 @@ impl Runtime {
             &self.manager,
             Arc::clone(&previous.loading),
         ));
-        let _loading = ReloadGuard::begin(&snapshot.loading);
+        let _loading = LoadingGuard::begin(&snapshot.loading);
         // mihomo rebuilds NTP before it applies listeners.
         self.restart_ntp(&snapshot);
         let pending = bind_listeners(&mut services, &snapshot.config, &self.directory, force).await;
@@ -736,9 +762,7 @@ impl Runtime {
         crate::iptables::apply(&snapshot.config.iptables).await;
         drop(services);
 
-        snapshot.initialize_providers().await;
-        let mut services = self.services.lock().await;
-        self.watch_providers(&mut services, &snapshot);
+        self.load_providers(&snapshot).await;
     }
 
     /// mihomo rebuilds the NTP service whenever a configuration is applied.

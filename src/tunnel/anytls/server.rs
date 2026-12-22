@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
-    future::Future,
+    future::{Future, poll_fn},
     io,
     pin::pin,
     sync::{
@@ -21,9 +21,9 @@ use tokio::{
 };
 
 use super::{
-    ALERT, BUFFER_LEN, CONTROL_TIMEOUT, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH,
-    SERVER_SETTINGS, SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE,
-    frame_header, padding::Scheme, setting, settings_version,
+    ALERT, CONTROL_TIMEOUT, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH, SERVER_SETTINGS,
+    SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE, buffer, frame_header,
+    padding::Scheme, setting, settings_version,
 };
 
 struct Frame {
@@ -224,13 +224,19 @@ impl Server {
         mut writer: impl AsyncWrite + Unpin,
         mut queued: mpsc::Receiver<Frame>,
     ) -> io::Result<()> {
-        let mut record = Vec::new();
-        while let Some(Frame { command, id, data }) = queued.recv().await {
-            record.clear();
+        while let Some(Frame {
+            command,
+            id,
+            mut data,
+        }) = queued.recv().await
+        {
+            let mut record = buffer::take(HEADER_LEN + data.len());
             record.extend_from_slice(&frame_header(command, id, data.len()));
             record.extend_from_slice(&data);
+            buffer::put(&mut data);
             writer.write_all(&record).await?;
             writer.flush().await?;
+            buffer::put(&mut record);
         }
         Ok(())
     }
@@ -276,13 +282,15 @@ async fn send_replies(
     outgoing: &Outgoing,
     id: u32,
 ) -> io::Result<()> {
-    let mut buffer = vec![0; BUFFER_LEN];
     loop {
-        let length = reader.read(&mut buffer).await?;
+        let mut data = Vec::new();
+        let length =
+            poll_fn(|context| buffer::poll_fill(context, &mut reader, &mut data, buffer::LARGE))
+                .await?;
         if length == 0 {
             return queue(outgoing, FIN, id, Vec::new()).await;
         }
-        queue(outgoing, PUSH, id, buffer[..length].to_vec()).await?;
+        queue(outgoing, PUSH, id, data).await?;
     }
 }
 

@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy, sink},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, access::Credentials, http,
-    named::Server, transparent,
+    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, Transfer,
+    access::Credentials, finished, http, named::Server, run, transparent,
 };
 
 pub(super) type Socket = tokio_util::either::Either<TcpStream, crate::tunnel::BoxedProxyStream>;
@@ -66,27 +66,23 @@ async fn serve_wrapped(
     // SS and Snell can use the outer identity. The other protocols
     // authenticate the inner request and expose that user's name.
     match server {
-        Server::Shadowsocks(server) => server.serve(stream, user, peer, snapshot, manager).await,
-        Server::Snell(server) => server.serve(stream, user, peer, snapshot, manager).await,
+        Server::Shadowsocks(server) => {
+            Box::pin(server.serve(stream, user, peer, snapshot, manager)).await
+        }
+        Server::Snell(server) => {
+            Box::pin(server.serve(stream, user, peer, snapshot, manager)).await
+        }
         Server::Trojan(server) => {
-            server
-                .serve_transport(stream, peer, snapshot, manager)
-                .await
+            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
         }
         Server::Vless(server) => {
-            server
-                .serve_transport(stream, peer, snapshot, manager)
-                .await
+            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
         }
         Server::Vmess(server) => {
-            server
-                .serve_transport(stream, peer, snapshot, manager)
-                .await
+            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
         }
         Server::AnyTls(server) => {
-            server
-                .serve_transport(stream, peer, snapshot, manager)
-                .await
+            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
         }
         _ => Err(io::ErrorKind::Unsupported.into()),
     }
@@ -291,7 +287,7 @@ async fn handle(
     protocol: Protocol,
     listener: Listener,
     local: SocketAddr,
-) -> io::Result<()> {
+) -> io::Result<Transfer> {
     if protocol == Protocol::Redir {
         return serve_redirected(stream, listener, &snapshot, &manager).await;
     }
@@ -322,11 +318,11 @@ async fn handle(
     if let Listener::Named(listener) = &peer.listener {
         if let Some(reality) = &listener.reality {
             let Some(mut stream) = Box::pin(reality.accept(stream, &snapshot)).await? else {
-                return Ok(());
+                return Ok(finished());
             };
             stream.get_mut().0.allow_buffering();
             if let Some(server) = &listener.server {
-                return Box::pin(serve_wrapped(
+                Box::pin(serve_wrapped(
                     server,
                     Box::new(stream),
                     String::new(),
@@ -334,25 +330,27 @@ async fn handle(
                     &snapshot,
                     &manager,
                 ))
-                .await;
+                .await?;
+                return Ok(finished());
             }
             return serve(BufReader::new(stream), peer, snapshot, manager, protocol).await;
         }
         if let Some(server) = &listener.server {
             if let Some(jls) = &listener.jls {
                 let Some((stream, user)) = Box::pin(jls.accept(stream, &snapshot)).await? else {
-                    return Ok(());
+                    return Ok(finished());
                 };
-                return Box::pin(serve_wrapped(
+                Box::pin(serve_wrapped(
                     server, stream, user, &peer, &snapshot, &manager,
                 ))
-                .await;
+                .await?;
+                return Ok(finished());
             }
             if let Some(restls) = &listener.restls {
                 let Some(stream) = Box::pin(restls.accept(stream, &snapshot)).await? else {
-                    return Ok(());
+                    return Ok(finished());
                 };
-                return Box::pin(serve_wrapped(
+                Box::pin(serve_wrapped(
                     server,
                     stream,
                     String::new(),
@@ -360,18 +358,21 @@ async fn handle(
                     &snapshot,
                     &manager,
                 ))
-                .await;
+                .await?;
+                return Ok(finished());
             }
             if let Some(shadow) = &listener.shadow_tls {
                 let Some((stream, user)) = Box::pin(shadow.accept(stream, &snapshot)).await? else {
-                    return Ok(());
+                    return Ok(finished());
                 };
-                return Box::pin(serve_wrapped(
+                Box::pin(serve_wrapped(
                     server, stream, user, &peer, &snapshot, &manager,
                 ))
-                .await;
+                .await?;
+                return Ok(finished());
             }
-            return serve_named(server, stream, &peer, &snapshot, &manager).await;
+            serve_named(server, stream, &peer, &snapshot, &manager).await?;
+            return Ok(finished());
         }
         if let Some(tls) = &listener.tls {
             let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
@@ -386,7 +387,7 @@ pub(super) async fn serve_redirected(
     listener: Listener,
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
-) -> io::Result<()> {
+) -> io::Result<Transfer> {
     stream.set_nodelay(true)?;
     let target = transparent::redirected_target(&stream)?;
     let peer = Peer {
@@ -412,9 +413,10 @@ async fn serve(
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
     protocol: Protocol,
-) -> io::Result<()> {
+) -> io::Result<Transfer> {
     if protocol == Protocol::HttpConnect {
-        return http::serve(client, peer, snapshot, manager).await;
+        http::serve(client, peer, snapshot, manager).await?;
+        return Ok(finished());
     }
     let first = *timeout(HANDSHAKE_TIMEOUT, client.fill_buf())
         .await??
@@ -438,13 +440,19 @@ async fn serve(
             (request, user, "Socks5")
         }
         _ if protocol == Protocol::Mixed => {
-            return http::serve(client, peer, snapshot, manager).await;
+            http::serve(client, peer, snapshot, manager).await?;
+            return Ok(finished());
         }
         _ => return Err(invalid_request("unsupported SOCKS version")),
     };
     let Request::Connect(target) = request else {
-        copy(&mut client, &mut sink()).await?;
-        return Ok(());
+        // The association lasts until the client closes this connection.
+        let mut client = client.into_inner();
+        return Ok(Box::pin(async move {
+            let mut ignored = [0; 256];
+            while client.read(&mut ignored).await? != 0 {}
+            Ok(())
+        }));
     };
     peer.relay(
         client,
@@ -489,10 +497,10 @@ pub async fn listen(
                 }
                 _ => None,
             };
-            let connection = handle(stream, snapshot, manager, protocol, inbound, local);
+            let connection = run(handle(stream, snapshot, manager, protocol, inbound, local));
             let result = if let Some(socket) = socket {
                 crate::outbound::mux::brutal::INBOUND
-                    .scope(socket, Box::pin(connection))
+                    .scope(socket, connection)
                     .await
             } else {
                 connection.await

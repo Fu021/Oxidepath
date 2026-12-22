@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 
+use futures_util::future::BoxFuture;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_rustls::server::TlsStream;
@@ -16,8 +17,10 @@ use crate::{
     outbound::{Entry, Policy},
     runtime::Snapshot,
     tunnel::{
-        Network, RouteSource, Target, TcpTunnel, dial, rejected, route_target,
-        statistics::{Manager, Metadata, Metered},
+        Network, RouteSource, Target, TcpTunnel, buffer, dial, rejected,
+        replay::Replay,
+        reported, route_target,
+        statistics::{DialReport, Manager, Metadata, Metered},
         tcp_relay,
     },
 };
@@ -337,9 +340,10 @@ impl Peer {
         manager: &Arc<Manager>,
         identity: (&'static str, &str),
         mut prefix: Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Transfer> {
         if let Some(padding) = self.mux_padding(&target) {
-            return mux::serve(Box::new(client), padding, self, snapshot, manager, identity).await;
+            mux::serve(Box::new(client), padding, self, snapshot, manager, identity).await?;
+            return Ok(finished());
         }
         let origin = self
             .sniff_and_open(
@@ -351,7 +355,7 @@ impl Peer {
                 &mut prefix,
             )
             .await?;
-        relay(client, origin, &prefix).await
+        Ok(relay(Replay::unbuffer(prefix, client), origin))
     }
 
     async fn relay_framed(
@@ -419,7 +423,7 @@ impl Peer {
                 client,
                 prefix,
                 target,
-                self.source,
+                (self.inbound, self.source),
                 config,
                 snapshot.resolver.as_deref(),
             )
@@ -469,7 +473,9 @@ impl Peer {
             user,
         );
         source.sniff_host = sniff_host;
-        let mut route = route_target(target, source, config, resolver, Network::Tcp)
+        // Dialing and routing need far more state than the relay that follows, so their futures
+        // are allocated separately and freed before the connection settles.
+        let mut route = Box::pin(route_target(target, source, config, resolver, Network::Tcp))
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "route rejected"))?;
         let destination_port = route.target.port;
@@ -483,9 +489,9 @@ impl Peer {
                 (rejected(false), String::new())
             }
             _ => {
-                let (stream, remote) = dial(&mut route, snapshot, Some(DIAL_TIMEOUT))
-                    .await
-                    .inspect_err(|error| manager.dial_failed(&route, self.source, error))?;
+                let report = DialReport::tcp(&route, self.source);
+                let dial = dial(&mut route, snapshot, Some(DIAL_TIMEOUT));
+                let (stream, remote) = Box::pin(reported(report, dial)).await?;
                 (stream, remote.to_string())
             }
         };
@@ -519,6 +525,7 @@ impl Peer {
             mode,
         );
         guard.loopback = loopback;
+        guard.outbounds = Some(Arc::clone(&config.outbounds));
         Ok(Metered { stream, guard })
     }
 }
@@ -532,61 +539,62 @@ async fn relay_opened(
     tokio::select! {
         result = async {
             write_prefix(&mut origin, prefix).await?;
-            copy_bidirectional(client, &mut origin).await
+            buffer::relay(client, &mut origin).await
         } => { result?; }
         _ = cancelled.changed() => {}
     }
     Ok(())
 }
 
+/// The relay stage of an accepted connection. It owns only what it needs, so that neither the
+/// handshake state nor the configuration in use when the connection arrived stays in memory.
+type Transfer = BoxFuture<'static, io::Result<()>>;
+
+/// The transfer of a connection that has already been served.
+fn finished() -> Transfer {
+    Box::pin(std::future::ready(Ok(())))
+}
+
+/// Accepts a connection through `setup`, frees it, then relays.
+async fn run(setup: impl Future<Output = io::Result<Transfer>>) -> io::Result<()> {
+    let transfer = Box::pin(setup).await?;
+    transfer.await
+}
+
 trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send + Sized + 'static {
     fn transfer(
-        client: BufReader<Self>,
+        client: Replay<Self>,
         origin: Metered<TcpTunnel>,
-    ) -> impl Future<Output = io::Result<()>> + Send;
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        let Metered { stream, guard } = origin;
+        tcp_relay::relay_wrapped(client, stream, guard)
+    }
 }
 
 impl RelayStream for TcpStream {
-    async fn transfer(client: BufReader<Self>, origin: Metered<TcpTunnel>) -> io::Result<()> {
+    fn transfer(
+        client: Replay<Self>,
+        origin: Metered<TcpTunnel>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
         let Metered { stream, guard } = origin;
-        tcp_relay::relay(client, stream, guard).await
+        tcp_relay::relay(client, stream, guard)
     }
 }
 
-impl RelayStream for TlsStream<TcpStream> {
-    async fn transfer(
-        mut client: BufReader<Self>,
-        mut origin: Metered<TcpTunnel>,
-    ) -> io::Result<()> {
-        copy_bidirectional(&mut client, &mut origin).await?;
-        Ok(())
-    }
-}
+impl RelayStream for TlsStream<TcpStream> {}
 
-impl RelayStream for reality::SecureStream {
-    async fn transfer(
-        mut client: BufReader<Self>,
-        mut origin: Metered<TcpTunnel>,
-    ) -> io::Result<()> {
-        copy_bidirectional(&mut client, &mut origin).await?;
-        Ok(())
-    }
-}
+impl RelayStream for reality::SecureStream {}
 
-async fn relay<Stream: RelayStream>(
-    client: BufReader<Stream>,
-    mut origin: Metered<TcpTunnel>,
-    prefix: &[u8],
-) -> io::Result<()> {
+fn relay<Stream: RelayStream>(client: Replay<Stream>, origin: Metered<TcpTunnel>) -> Transfer {
     let mut cancelled = origin.guard.cancelled.clone();
-    tokio::select! {
-        result = async {
-            write_prefix(&mut origin, prefix).await?;
-            Stream::transfer(client, origin).await
-        } => result?,
-        _ = cancelled.changed() => {}
-    }
-    Ok(())
+    let transfer = Stream::transfer(client, origin);
+    Box::pin(async move {
+        tokio::select! {
+            result = transfer => result?,
+            _ = cancelled.changed() => {}
+        }
+        Ok(())
+    })
 }
 
 async fn write_prefix(origin: &mut Metered<TcpTunnel>, prefix: &[u8]) -> io::Result<()> {

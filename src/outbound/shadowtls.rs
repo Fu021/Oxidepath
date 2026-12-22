@@ -6,7 +6,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
 };
-use tokio_rustls::rustls::{DEFAULT_VERSIONS, client::Resumption, version::TLS12};
 use tokio_util::either::Either;
 
 use crate::tunnel::{shadowtls, shaped_tls};
@@ -147,14 +146,13 @@ impl Client {
             );
             return Ok(Self::V2Fingerprint(client, Box::new(key)));
         }
-        let versions = if options.version == 1 {
-            &[&TLS12]
+        let profile = if options.version == 1 {
+            tls_fingerprint::Profile::GoTls12
         } else {
-            DEFAULT_VERSIONS
+            tls_fingerprint::Profile::Go
         };
-        let mut config = tls::client_config(directory, tls_options, versions)?;
-        config.resumption = Resumption::disabled();
-        let client = tls::Client::with_config(options.server, config)?
+        let config = tls_fingerprint::go_config(directory, &tls_options, profile)?;
+        let client = tls::Client::with_config(options.server, config)
             .with_pin(tls::PinGate::new(options.tls.fingerprint));
         if options.version == 1 {
             Ok(Self::V1(client))

@@ -993,6 +993,43 @@ pub(crate) struct Regex {
     pattern: String,
 }
 
+/// Patterns that are only tested together, sharing one compiled program and one matching cache.
+#[derive(Default)]
+pub(crate) struct Set(Option<regex::RegexSet>);
+
+impl Set {
+    pub(crate) fn new(patterns: &[&str]) -> Result<Self, Error> {
+        if patterns.is_empty() {
+            return Ok(Self(None));
+        }
+        let translated = patterns
+            .iter()
+            .map(|pattern| {
+                let mut translated = String::new();
+                write(&mut translated, &parse(pattern)?.0);
+                Ok(translated)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        regex::RegexSetBuilder::new(translated)
+            .nest_limit(u32::MAX)
+            .size_limit(1 << 30)
+            .dfa_size_limit(SET_CACHE_SIZE)
+            .build()
+            .map(|set| Self(Some(set)))
+            .map_err(|_| Error {
+                code: LARGE,
+                expr: patterns[0].to_owned(),
+            })
+    }
+
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_some_and(|set| set.is_match(text))
+    }
+}
+
+/// The lazy DFA cache that each matching thread may keep for a [`Set`].
+const SET_CACHE_SIZE: usize = 256 * 1024;
+
 impl Regex {
     pub(crate) fn new(pattern: &str) -> Result<Self, Error> {
         let (root, names) = parse(pattern)?;

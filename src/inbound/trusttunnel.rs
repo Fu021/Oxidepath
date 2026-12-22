@@ -24,6 +24,7 @@ use crate::{
     tunnel::{
         Target,
         http::read_header,
+        replay::Replay,
         statistics::Manager,
         trusttunnel::{
             CHECK_HOST, ICMP_HOST, UDP_HEADER, UDP_HOST, decode_address, encode_address,
@@ -37,7 +38,6 @@ use super::{
     tls,
     tunnel::parse_target,
     uot,
-    websocket::Replay,
 };
 
 const INBOUND_TYPE: &str = "TrustTunnel";
@@ -137,9 +137,9 @@ impl Server {
             manager: Arc::clone(manager),
         };
         if stream.prefix == PREFACE {
-            serve_h2(stream, context).await
+            Box::pin(serve_h2(stream, context)).await
         } else {
-            serve_http1(BufReader::new(stream), &context).await
+            Box::pin(serve_http1(BufReader::new(stream), &context)).await
         }
     }
 

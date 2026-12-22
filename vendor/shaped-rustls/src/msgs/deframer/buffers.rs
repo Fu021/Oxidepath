@@ -196,7 +196,13 @@ impl DeframerVecBuffer {
 #[cfg(feature = "std")]
 impl DeframerVecBuffer {
     /// Read some bytes from `rd`, and add them to the buffer.
+    ///
+    /// Unlike upstream, a connection without pending bytes does not keep its buffer.
     pub(crate) fn read(&mut self, rd: &mut dyn io::Read, in_handshake: bool) -> io::Result<usize> {
+        if self.buf.is_empty() && !in_handshake {
+            self.buf = spare::take();
+        }
+
         if let Err(err) = self.prepare_read(in_handshake) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, err));
         }
@@ -205,7 +211,15 @@ impl DeframerVecBuffer {
         // we get a message with a length field out of range here,
         // we do a zero length read.  That looks like an EOF to
         // the next layer up, which is fine.
-        let new_bytes = rd.read(&mut self.buf[self.used..])?;
+        let new_bytes = match rd.read(&mut self.buf[self.used..]) {
+            Ok(new_bytes) => new_bytes,
+            Err(err) => {
+                if self.used == 0 {
+                    spare::put(mem::take(&mut self.buf));
+                }
+                return Err(err);
+            }
+        };
         self.used += new_bytes;
         Ok(new_bytes)
     }
@@ -271,6 +285,41 @@ impl DeframerVecBuffer {
         self.buf[start..end].copy_from_slice(bytes);
         self.used += len;
         Range { start, end }
+    }
+}
+
+/// Record buffers that the connections of a thread lend each other, already initialized.
+#[cfg(feature = "std")]
+mod spare {
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+
+    use super::MAX_WIRE_SIZE;
+
+    const MAX_SPARE: usize = 4;
+
+    std::thread_local! {
+        static SPARE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn take() -> Vec<u8> {
+        SPARE
+            .try_with(|spare| spare.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn put(buf: Vec<u8>) {
+        if buf.len() != MAX_WIRE_SIZE {
+            return;
+        }
+        let _ = SPARE.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < MAX_SPARE {
+                spare.push(buf);
+            }
+        });
     }
 }
 

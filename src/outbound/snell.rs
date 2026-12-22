@@ -239,7 +239,7 @@ impl Snell {
     ) -> io::Result<(snell::Stream, IpAddr)> {
         check_dialer_cycle(&self.id)?;
         snell::Stream::connect(
-            self.open_socket(config, resolver),
+            Box::pin(self.open_socket(config, resolver)),
             self.psk.clone(),
             &self.version,
             &self.user_key,

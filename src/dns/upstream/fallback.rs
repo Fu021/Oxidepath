@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use super::{RawDnsConfig, Server};
 use crate::{
-    dns::{hosts::DomainSet, record_ip},
+    dns::{domain_set::DomainSet, record_ip},
     rules::geodata::{GeoIp, GeoSite, Geodata, is_lan},
 };
 
@@ -96,7 +96,7 @@ impl Fallback {
         Ok(Some(Self {
             servers,
             lazy_query: config.fallback_lazy_query,
-            domains,
+            domains: domains.finish(),
             geosites,
             geoip,
             networks: IpNet::aggregate(&networks),

@@ -15,7 +15,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lru::LruCache;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, copy_bidirectional},
+    io::{AsyncBufReadExt, BufReader},
     sync::{Mutex, watch},
     time::timeout,
 };
@@ -24,10 +24,10 @@ use tokio_util::either::Either;
 use crate::{
     outbound::connect_origin,
     runtime::Snapshot,
-    tunnel::{Target, statistics::Manager},
+    tunnel::{Target, buffer, statistics::Manager},
 };
 
-use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream};
+use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream, run};
 
 mod head;
 
@@ -246,8 +246,8 @@ impl Proxy {
                 let (stream, unread) = parts.io.into_inner().into_parts();
                 let mut pending = parts.read_buf.to_vec();
                 pending.extend_from_slice(&unread);
-                let _ = peer
-                    .relay(
+                let _ = run(async move {
+                    peer.relay(
                         stream,
                         target,
                         &snapshot,
@@ -255,7 +255,9 @@ impl Proxy {
                         ("HTTPS", &user),
                         pending,
                     )
-                    .await;
+                    .await
+                })
+                .await;
             }
         });
         let mut response = status(StatusCode::OK);
@@ -401,7 +403,8 @@ fn upgrade_relay(client: OnUpgrade, origin: OnUpgrade, upstream: Upstream) {
         tokio::select! {
             _ = async {
                 if let (Ok(client), Ok(origin)) = tokio::join!(client, origin) {
-                    let _ = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
+                    let (mut client, mut origin) = (TokioIo::new(client), TokioIo::new(origin));
+                    let _ = buffer::relay(&mut client, &mut origin).await;
                 }
             } => {}
             _ = cancelled.changed() => {}

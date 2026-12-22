@@ -1,8 +1,9 @@
-"""Observe a live PUT while a loopback rule provider is waiting to respond."""
+"""Observe a live PUT, and a startup, while a loopback rule provider is waiting to respond."""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
+import subprocess
 import threading
 
 from controller_cases import LOOPBACK, TIMEOUT, request
@@ -108,6 +109,64 @@ def exercise_overlap(binary, running_process, socks_address, force, overlap):
     return results
 
 
+def exercise_startup_window(binary, running_process, socks_address):
+    """启动时规则集尚未下载完，监听端口已经打开。"""
+    controller, ready, socks, listener = available_ports(4)
+    results = {}
+    with (
+        rule_origin() as server, stream_origin() as echo, ThreadPoolExecutor(max_workers=1) as pool,
+        udp_socket() as sender, udp_socket(timeout=0.2) as origin,
+    ):
+        arrived, release = threading.Event(), threading.Event()
+        server.blocked["/slow"] = arrived, release
+        set_response(server, "/slow", INITIAL)
+        url = f"http://{LOOPBACK}:{server.server_port}/slow"
+        config = {
+            "external-controller": f"{LOOPBACK}:{controller}", "port": ready, "socks-port": socks,
+            "listeners": [named(listener)],
+            "rule-providers": {"slow": {"type": "http", "behavior": "domain", "url": url}},
+            "rules": ["RULE-SET,slow,REJECT", "MATCH,DIRECT"],
+        }
+        tcp_address = socks_address(LOOPBACK, echo)
+        udp_address = socks_address(LOOPBACK, origin.getsockname()[1])
+        with running_process(binary, json.dumps(config), ready):
+            try:
+                assert arrived.wait(timeout=TIMEOUT)
+                results["ports"] = port_state(controller, [ready, socks, listener])
+                results["rules"] = len(request(controller, "/rules")["body"]["rules"])
+                results["http"] = handshake(ready, echo)
+                results["socks"] = handshake(socks, echo, tcp_address)
+                results["named"] = handshake(listener, echo)
+                results["udp-dropped"] = dropped(sender, socks, origin, b"\0\0\0" + udp_address + b"early")
+                reload = pool.submit(submit, controller, config, True)
+                try:
+                    reload.result(timeout=0.5)
+                    results["reload-waits"] = False
+                except TimeoutError:
+                    results["reload-waits"] = True
+            finally:
+                release.set()
+            results["reload-status"] = reload.result()
+            wait_for_stream(ready, echo)
+            results["resumed-socks"] = handshake(socks, echo, tcp_address)
+            results["resumed-named"] = handshake(listener, echo)
+            results["resumed-udp"] = bool(round_trip(sender, socks, origin, udp_address, udp_address))
+        arrived.clear()
+        release.clear()
+        try:
+            with running_process(binary, json.dumps(config), ready) as (_, process):
+                assert arrived.wait(timeout=TIMEOUT)
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                    results["terminates"] = True
+                except subprocess.TimeoutExpired:
+                    results["terminates"] = False
+        finally:
+            release.set()
+    return {f"startup-window-{name}": value for name, value in results.items()}
+
+
 def exercise_reload_window(binary, running_process, socks_address):
     results = {}
     for force in (True, False):
@@ -115,4 +174,5 @@ def exercise_reload_window(binary, running_process, socks_address):
             prefix = f"reload-window-{'force' if force else 'put'}-{overlap}-"
             row = exercise_overlap(binary, running_process, socks_address, force, overlap)
             results.update({prefix + name: value for name, value in row.items()})
+    results.update(exercise_startup_window(binary, running_process, socks_address))
     return results

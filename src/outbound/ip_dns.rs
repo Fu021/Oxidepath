@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     dns::{
         DohServer, DoqServer, DotServer, QueryCache, Resolver, UpstreamWrapper, exchange_frame,
-        first_response, lookup_addresses_for, parse_response,
+        first_response, lookup_addresses_for, parse_datagram,
     },
     egress::AddressFamily,
     tunnel::{BoxedProxyStream, Target, quic},
@@ -171,7 +171,7 @@ impl RemoteDns {
                     .await
             }
         })
-        .await;
+        .await?;
         Ok(results
             .into_iter()
             .map(|ip| SocketAddr::new(ip, target.port))
@@ -333,7 +333,7 @@ impl Endpoint {
             loop {
                 let (len, from) = socket.recv_from(&mut buffer).await?;
                 if from == address
-                    && let Ok(response) = parse_response(&buffer[..len], request)
+                    && let Some(response) = parse_datagram(&buffer[..len], request)?
                 {
                     if !response.metadata.truncation {
                         return Ok(response);

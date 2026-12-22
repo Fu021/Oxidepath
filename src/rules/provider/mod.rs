@@ -23,16 +23,18 @@ use tokio::{
 pub(crate) static DOWNLOAD_LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
 
 mod bundle;
+mod classical;
 mod mrs;
 pub(crate) mod remote;
 
 use crate::{
     config::LogLevel,
-    dns::hosts::DomainSet,
+    dns::domain_set::DomainSet,
     logging,
     rules::{Match, geodata::Geodata},
     runtime::Snapshot,
 };
+pub(super) use classical::{Classical, Entry as ClassicalEntry};
 pub(super) use mrs::IpRanges;
 use mrs::MrsDomains;
 
@@ -64,45 +66,67 @@ impl Behavior {
             Self::Classical => 2,
         }
     }
+}
 
-    fn compile(self, entries: &[String], geodata: &Geodata) -> (Rules, usize) {
-        match self {
-            Self::Domain => {
-                let mut domains = DomainSet::default();
-                let count = entries
-                    .iter()
-                    .filter(|entry| !entry.contains('/') && domains.insert(entry))
-                    .count();
-                (Rules::Domain(domains), count)
-            }
-            Self::Ipcidr => {
-                let networks: Vec<IpNet> = entries
-                    .iter()
-                    .filter_map(|entry| entry.parse().ok())
-                    .collect();
-                let count = networks.len();
-                (Rules::Ipcidr(IpRanges::from_networks(networks)), count)
-            }
-            Self::Classical => {
-                // mihomo 跳过空条目。
-                let conditions: Vec<_> = entries
-                    .iter()
-                    .filter(|entry| !entry.is_empty())
-                    .filter_map(|entry| {
-                        Match::parse_provider(entry, geodata)
-                            .inspect_err(|error| {
-                                logging::print(
-                                    LogLevel::Warning,
-                                    &format!("parse classical rule [{entry}] error: {error}"),
-                                );
-                            })
-                            .ok()
-                    })
-                    .collect();
-                let count = conditions.len();
-                (Rules::Classical(conditions), count)
-            }
+/// Compiles rule entries one at a time, so that a list is never held as separate strings.
+struct Compiler<'a> {
+    rules: Rules,
+    networks: Vec<IpNet>,
+    count: usize,
+    geodata: &'a Geodata,
+}
+
+impl<'a> Compiler<'a> {
+    fn new(behavior: Behavior, geodata: &'a Geodata) -> Self {
+        Self {
+            rules: match behavior {
+                Behavior::Domain => Rules::Domain(DomainSet::default()),
+                Behavior::Ipcidr => Rules::Ipcidr(IpRanges::from_networks(Vec::new())),
+                Behavior::Classical => Rules::Classical(Classical::default()),
+            },
+            networks: Vec::new(),
+            count: 0,
+            geodata,
         }
+    }
+
+    fn add(&mut self, entry: &str) {
+        match &mut self.rules {
+            Rules::Domain(domains) => {
+                if !entry.contains('/') && domains.insert(entry) {
+                    self.count += 1;
+                }
+            }
+            Rules::Ipcidr(_) => {
+                if let Ok(network) = entry.parse() {
+                    self.networks.push(network);
+                    self.count += 1;
+                }
+            }
+            // mihomo 跳过空条目。
+            Rules::Classical(_) if entry.is_empty() => {}
+            Rules::Classical(rules) => match Match::parse_provider(entry, self.geodata) {
+                Ok(rule) => {
+                    rules.push(rule);
+                    self.count += 1;
+                }
+                Err(error) => logging::print(
+                    LogLevel::Warning,
+                    &format!("parse classical rule [{entry}] error: {error}"),
+                ),
+            },
+            Rules::MrsDomain(_) => unreachable!("MRS files are decoded separately"),
+        }
+    }
+
+    fn finish(self) -> (Rules, usize) {
+        let rules = match self.rules {
+            Rules::Domain(domains) => Rules::Domain(domains.finish()),
+            Rules::Ipcidr(_) => Rules::Ipcidr(IpRanges::from_networks(self.networks)),
+            Rules::Classical(rules) => Rules::Classical(rules.finish()),
+            rules @ Rules::MrsDomain(_) => rules,
+        };
+        (rules, self.count)
     }
 }
 
@@ -130,13 +154,14 @@ impl Format {
         contents: &[u8],
         geodata: &Geodata,
     ) -> io::Result<(Rules, usize)> {
-        let entries: Vec<String> = match self {
+        let mut compiler = Compiler::new(behavior, geodata);
+        match self {
             Self::Mrs => return mrs::decode(contents, behavior.mrs_byte()),
-            Self::Text => convert::text_entries(contents),
-            Self::Yaml => convert::yaml_entries(contents)
+            Self::Text => convert::text_entries(contents, |entry| compiler.add(&entry)),
+            Self::Yaml => convert::yaml_entries(contents, |entry| compiler.add(&entry))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        };
-        Ok(behavior.compile(&entries, geodata))
+        }
+        Ok(compiler.finish())
     }
 }
 
@@ -194,7 +219,7 @@ pub enum Rules {
     Domain(DomainSet),
     MrsDomain(MrsDomains),
     Ipcidr(IpRanges),
-    Classical(Vec<Match>),
+    Classical(Classical),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -249,7 +274,11 @@ impl RuleProvider {
         etag_support: bool,
         geodata: Geodata,
     ) -> io::Result<Self> {
-        let (rules, count) = raw.behavior.compile(&raw.payload, &geodata);
+        let mut compiler = Compiler::new(raw.behavior, &geodata);
+        for entry in &raw.payload {
+            compiler.add(entry);
+        }
+        let (rules, count) = compiler.finish();
         let (source, updated_at) = match raw.vehicle {
             Vehicle::Inline => (Source::Inline(raw.payload), Some(SystemTime::now())),
             Vehicle::File => (
@@ -345,9 +374,7 @@ impl RuleProvider {
     pub(crate) fn matches_ip(&self, address: std::net::IpAddr) -> bool {
         match &*self.rules() {
             Rules::Ipcidr(networks) => networks.contains(address),
-            Rules::Classical(conditions) => conditions
-                .iter()
-                .any(|condition| condition.matches_ip(address)),
+            Rules::Classical(rules) => rules.matches_ip(address),
             Rules::Domain(_) | Rules::MrsDomain(_) => false,
         }
     }
@@ -356,9 +383,7 @@ impl RuleProvider {
         match &*self.rules() {
             Rules::Domain(domains) => domains.contains(host),
             Rules::MrsDomain(domains) => domains.contains(host),
-            Rules::Classical(conditions) => conditions
-                .iter()
-                .any(|condition| condition.matches_domain(host)),
+            Rules::Classical(rules) => rules.matches_domain(host),
             Rules::Ipcidr(_) => false,
         }
     }
@@ -617,6 +642,7 @@ impl RuleProvider {
             etag,
             hash,
         };
+        crate::memory::release_soon();
     }
 }
 

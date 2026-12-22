@@ -18,6 +18,7 @@ use crate::{
     runtime::{Runtime, Snapshot},
     tunnel::{
         ProxyIo, Target, grpc, inner, mkcp,
+        replay::Replay,
         statistics::Manager,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address},
@@ -29,8 +30,7 @@ use super::{
     Binding, HANDSHAKE_TIMEOUT, Listener, Peer,
     named::Server as NamedServer,
     socks5_udp::{DatagramReply, Packet, run_session},
-    tls, v2ray_mux,
-    websocket::{self, Replay},
+    tls, v2ray_mux, websocket,
 };
 
 const INBOUND_TYPE: &str = "Vmess";

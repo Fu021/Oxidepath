@@ -426,7 +426,10 @@ impl Vmess {
         let stream = tls.connect(socket, config, dns).await?;
         let h2 = match &stream {
             Either::Right(layer) => match layer.as_ref() {
-                Either::Left(Either::Left(standard)) => {
+                Either::Left(Either::Left(ech)) => ech.get_ref().1.alpn_protocol() == Some(b"h2"),
+                Either::Left(Either::Right(standard))
+                    if matches!(tls, tls::TransportClient::Standard(_)) =>
+                {
                     standard.get_ref().1.alpn_protocol() == Some(b"h2")
                 }
                 Either::Right(Either::Right(Either::Left(jls))) => {

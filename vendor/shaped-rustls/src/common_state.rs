@@ -624,6 +624,9 @@ impl CommonState {
             match &err {
                 Error::InvalidCertificate(e) => e.clone().into(),
                 Error::PeerMisbehaved(_) => AlertDescription::IllegalParameter,
+                // Oxidepath's verifier reports rejections as `General`; Go sends
+                // bad_certificate for them.
+                Error::General(_) => AlertDescription::BadCertificate,
                 _ => AlertDescription::HandshakeFailure,
             },
             err,

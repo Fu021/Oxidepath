@@ -5,8 +5,8 @@ pub(crate) use server::Server;
 
 use std::{
     collections::BTreeMap,
-    future::{Future, pending},
-    io,
+    future::{Future, pending, poll_fn},
+    io, mem,
     net::IpAddr,
     ops::Range,
     pin::Pin,
@@ -20,8 +20,8 @@ use std::{
 
 use tokio::{
     io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadBuf,
-        ReadHalf, WriteHalf, copy_bidirectional_with_sizes, duplex, split,
+        AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf, duplex,
+        split,
     },
     net::TcpStream,
     sync::{mpsc, oneshot},
@@ -30,7 +30,7 @@ use tokio::{
 use tokio_util::{either::Either, sync::CancellationToken};
 
 use self::padding::{Scheme, write_record};
-use super::{BoxedProxyStream, shadowtls, shaped_tls, statistics::Guard};
+use super::{BoxedProxyStream, buffer, shadowtls, shaped_tls, statistics::Guard};
 
 const WASTE: u8 = 0;
 const SYN: u8 = 1;
@@ -44,7 +44,9 @@ const HEART_REQUEST: u8 = 8;
 const HEART_RESPONSE: u8 = 9;
 const SERVER_SETTINGS: u8 = 10;
 const HEADER_LEN: usize = 7;
-const BUFFER_LEN: usize = 16 * 1024;
+const BUFFER_LEN: usize = buffer::LARGE;
+/// mihomo copies uploads in 32 KiB reads, each sent as one PUSH frame.
+const UPLOAD_BUFFER_LEN: usize = buffer::LARGE;
 const STREAM_BUFFER_LEN: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -66,47 +68,59 @@ pub(crate) type SecureStream<Io> = Either<
 
 pub(crate) type Stream = Either<SecureStream<TcpStream>, BoxedProxyStream>;
 
-pub(crate) struct ClientStream {
-    pipe: DuplexStream,
-    direct: Option<oneshot::Sender<Direct>>,
+/// An opened stream. The session learns with its first use how it exchanges data, so that a
+/// relayed connection needs no pipe.
+pub(crate) enum ClientStream {
+    Opened(oneshot::Sender<Local>),
+    Piped(DuplexStream),
 }
 
 impl ClientStream {
     pub(crate) async fn relay_tcp(
-        mut self,
-        mut client: BufReader<TcpStream>,
+        self,
+        mut client: BoxedProxyStream,
         guard: Guard,
         download_buffer: usize,
     ) -> io::Result<()> {
-        if let Some(direct) = self.direct.take() {
-            let (complete, done) = oneshot::channel();
-            if direct
-                .send(Direct {
-                    client,
-                    guard,
-                    complete,
-                })
-                .is_err()
-            {
-                return Err(io::ErrorKind::BrokenPipe.into());
+        match self {
+            Self::Opened(session) if !cfg!(feature = "bench-anytls-relay") => {
+                let (complete, done) = oneshot::channel();
+                session
+                    .send(Local::Direct(Direct {
+                        client,
+                        guard,
+                        complete,
+                    }))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                done.await.unwrap_or(Ok(()))
             }
-            return done.await.unwrap_or(Ok(()));
+            stream => {
+                let mut origin = super::statistics::Metered { stream, guard };
+                buffer::relay_sized(&mut client, &mut origin, download_buffer).await
+            }
         }
-        let mut origin = super::statistics::Metered {
-            stream: self,
-            guard,
-        };
-        copy_bidirectional_with_sizes(&mut client, &mut origin, 8 * 1024, download_buffer).await?;
-        Ok(())
     }
 
     fn pipe(&mut self) -> Pin<&mut DuplexStream> {
-        self.direct.take();
-        Pin::new(&mut self.pipe)
+        if let Self::Opened(_) = self {
+            let (pipe, local) = duplex(STREAM_BUFFER_LEN);
+            if let Self::Opened(session) = mem::replace(self, Self::Piped(pipe)) {
+                // A closed session drops its end, which this pipe reports as closed.
+                let _ = session.send(Local::Pipe(local));
+            }
+        }
+        match self {
+            Self::Piped(pipe) => Pin::new(pipe),
+            Self::Opened(_) => unreachable!(),
+        }
     }
 
-    pub(crate) fn into_pipe(self) -> DuplexStream {
-        self.pipe
+    pub(crate) fn into_pipe(mut self) -> DuplexStream {
+        self.pipe();
+        match self {
+            Self::Piped(pipe) => pipe,
+            Self::Opened(_) => unreachable!(),
+        }
     }
 }
 
@@ -146,12 +160,19 @@ impl AsyncWrite for ClientStream {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.pipe.is_write_vectored()
+        // The pipe supports it, whether or not it exists yet.
+        true
     }
 }
 
-struct Direct {
-    client: BufReader<TcpStream>,
+/// The local end of a stream.
+pub(crate) enum Local {
+    Direct(Direct),
+    Pipe(DuplexStream),
+}
+
+pub(crate) struct Direct {
+    client: BoxedProxyStream,
     guard: Guard,
     complete: oneshot::Sender<io::Result<()>>,
 }
@@ -178,9 +199,8 @@ struct Idle {
 
 struct Open {
     destination: Vec<u8>,
-    local: DuplexStream,
     ready: oneshot::Sender<io::Result<()>>,
-    direct: Option<oneshot::Receiver<Direct>>,
+    local: oneshot::Receiver<Local>,
 }
 
 impl Client {
@@ -212,22 +232,14 @@ impl Client {
         destination: Vec<u8>,
         password: &[u8; 32],
         connect: impl Future<Output = io::Result<(Stream, IpAddr)>>,
-        direct_tcp: bool,
     ) -> io::Result<(ClientStream, IpAddr)> {
-        let (pipe, local) = duplex(STREAM_BUFFER_LEN);
+        let (session, local) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
-        let (direct, attach) = if direct_tcp && !cfg!(feature = "bench-anytls-relay") {
-            let (sender, receiver) = oneshot::channel();
-            (Some(sender), Some(receiver))
-        } else {
-            (None, None)
-        };
-        let client = ClientStream { pipe, direct };
+        let client = ClientStream::Opened(session);
         let mut open = Open {
             destination,
-            local,
             ready,
-            direct: attach,
+            local,
         };
         loop {
             let idle = self.pool.idle.lock().unwrap().pop_last();
@@ -265,7 +277,7 @@ impl Client {
         let session = Session {
             incoming: Incoming {
                 reader,
-                buffered: Vec::with_capacity(BUFFER_LEN),
+                buffered: Vec::new(),
                 offset: 0,
                 version: 0,
                 deadline: None,
@@ -346,7 +358,13 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self, mut open: Open, settings: String) {
+    async fn run(mut self, open: Open, settings: String) {
+        self.serve(open, settings).await;
+        // Closing a session sends the TLS close_notify alert.
+        let _ = timeout(CONTROL_TIMEOUT, self.outgoing.writer.shutdown()).await;
+    }
+
+    async fn serve(&mut self, mut open: Open, settings: String) {
         let mut id = 1_u32;
         let mut packet = Vec::new();
         append_frame(&mut packet, SETTINGS, 0, settings.as_bytes());
@@ -363,17 +381,12 @@ impl Session {
             if open.ready.send(result).is_err() || !written {
                 return;
             }
-            let direct = match open.direct {
-                Some(endpoint) => endpoint.await.ok(),
-                None => None,
-            };
-            let reusable = match direct {
-                Some(Direct {
+            let reusable = match open.local.await {
+                Ok(Local::Direct(Direct {
                     client,
                     guard,
                     mut complete,
-                }) => {
-                    drop(open.local);
+                })) => {
                     let mut cancelled = guard.cancelled.clone();
                     let result = tokio::select! {
                         biased;
@@ -385,7 +398,9 @@ impl Session {
                     let _ = complete.send(result);
                     reusable
                 }
-                None => self.relay(id, open.local, None).await.is_ok(),
+                Ok(Local::Pipe(local)) => self.relay(id, local, None).await.is_ok(),
+                // Dropped without use.
+                Err(_) => self.relay(id, tokio::io::empty(), None).await.is_ok(),
             };
             if !reusable {
                 return;
@@ -493,8 +508,11 @@ impl Incoming {
             }
             self.buffered.drain(..self.offset);
             self.offset = 0;
-            self.buffered.reserve(BUFFER_LEN);
-            if self.reader.read_buf(&mut self.buffered).await? == 0 {
+            let count = poll_fn(|context| {
+                buffer::poll_fill(context, &mut self.reader, &mut self.buffered, BUFFER_LEN)
+            })
+            .await?;
+            if count == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
@@ -624,16 +642,12 @@ impl Outgoing {
     async fn relay(
         &mut self,
         id: u32,
-        local: impl AsyncRead + Unpin,
+        mut local: impl AsyncRead + Unpin,
         finished: &CancellationToken,
         mut controls: mpsc::Receiver<(u8, u32)>,
         guard: Option<&Guard>,
     ) -> io::Result<()> {
-        let mut packet = Vec::with_capacity(HEADER_LEN + BUFFER_LEN);
-        let mut local = local.take(BUFFER_LEN as u64);
         loop {
-            packet.resize(HEADER_LEN, 0);
-            local.set_limit(BUFFER_LEN as u64);
             tokio::select! {
                 biased;
                 _ = finished.cancelled() => return Ok(()),
@@ -643,8 +657,8 @@ impl Outgoing {
                         return Ok(());
                     }
                 }
-                read = local.read_buf(&mut packet) => {
-                    let count = read?;
+                read = read_push(&mut local, id) => {
+                    let (count, mut packet) = read?;
                     if count == 0 {
                         self.send_control(FIN, id).await?;
                         finished.cancel();
@@ -653,12 +667,12 @@ impl Outgoing {
                     if let Some(guard) = guard {
                         guard.uploaded(count);
                     }
-                    packet[..HEADER_LEN].copy_from_slice(&frame_header(PUSH, id, count));
                     tokio::select! {
                         biased;
                         _ = finished.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
                         result = self.write(&mut packet) => result?,
                     }
+                    buffer::put(&mut packet);
                 }
             }
         }
@@ -679,6 +693,25 @@ impl Outgoing {
         let scheme = self.padding.read().unwrap().clone();
         scheme.write(&mut self.writer, self.packet, packet).await
     }
+}
+
+/// Reads the next upload and returns its length with the PUSH frame that carries it. Nothing is
+/// allocated while `local` has no data.
+async fn read_push(local: &mut (impl AsyncRead + Unpin), id: u32) -> io::Result<(usize, Vec<u8>)> {
+    poll_fn(|context| {
+        let mut packet = buffer::take(HEADER_LEN + UPLOAD_BUFFER_LEN);
+        packet.resize(HEADER_LEN, 0);
+        let result = buffer::poll_fill(context, local, &mut packet, UPLOAD_BUFFER_LEN);
+        if let Poll::Ready(Ok(count)) = result
+            && count > 0
+        {
+            packet[..HEADER_LEN].copy_from_slice(&frame_header(PUSH, id, count));
+            return Poll::Ready(Ok((count, packet)));
+        }
+        buffer::put(&mut packet);
+        result.map_ok(|count| (count, Vec::new()))
+    })
+    .await
 }
 
 fn setting<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {

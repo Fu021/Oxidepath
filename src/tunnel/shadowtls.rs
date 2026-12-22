@@ -9,12 +9,11 @@ use std::{
 
 use aws_lc_rs::hmac;
 use futures_util::{Sink, Stream as FuturesStream};
-use rustls_shaped as shaped;
+use rustls_shaped::{ClientConnection, ProtocolVersion};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
-use tokio_rustls::rustls::{ClientConnection, ProtocolVersion};
 use tokio_util::{
     bytes::{Buf, BufMut, Bytes, BytesMut},
     codec::{Decoder, Encoder, Framed},
@@ -42,19 +41,11 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> V2Handshake<Io> {
 
     pub fn into_stream(self, tls: ClientConnection) -> io::Result<V2Stream<Io>> {
         self.finish(
-            (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3))
-                .then(|| OuterConnection::Standard(Box::new(tls))),
+            (tls.protocol_version() == Some(ProtocolVersion::TLSv1_3)).then(|| Box::new(tls)),
         )
     }
 
-    pub fn into_shaped_stream(self, tls: shaped::ClientConnection) -> io::Result<V2Stream<Io>> {
-        self.finish(
-            (tls.protocol_version() == Some(shaped::ProtocolVersion::TLSv1_3))
-                .then(|| OuterConnection::Shaped(Box::new(tls))),
-        )
-    }
-
-    fn finish(self, outer_tls: Option<OuterConnection>) -> io::Result<V2Stream<Io>> {
+    fn finish(self, outer_tls: Option<Box<ClientConnection>>) -> io::Result<V2Stream<Io>> {
         if !self.received.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -190,12 +181,7 @@ impl<Codec: RecordCodec, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
 
 pub(crate) struct Records {
     proof: Option<[u8; PROOF_LEN]>,
-    outer_tls: Option<OuterConnection>,
-}
-
-enum OuterConnection {
-    Standard(Box<ClientConnection>),
-    Shaped(Box<shaped::ClientConnection>),
+    outer_tls: Option<Box<ClientConnection>>,
 }
 
 impl RecordCodec for Records {
@@ -229,23 +215,13 @@ impl Decoder for Records {
     }
 }
 
-fn consume_outer_record(tls: &mut OuterConnection, record: &[u8]) -> bool {
+fn consume_outer_record(tls: &mut ClientConnection, record: &[u8]) -> bool {
     let mut input = Cursor::new(record);
     while input.position() < record.len() as u64 {
-        let consumed = match tls {
-            OuterConnection::Standard(tls) => {
-                matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
-                    && tls.process_new_packets().is_ok_and(|state| {
-                        state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
-                    })
-            }
-            OuterConnection::Shaped(tls) => {
-                matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
-                    && tls.process_new_packets().is_ok_and(|state| {
-                        state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
-                    })
-            }
-        };
+        let consumed = matches!(tls.read_tls(&mut input), Ok(count) if count > 0)
+            && tls.process_new_packets().is_ok_and(|state| {
+                state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
+            });
         if !consumed {
             return false;
         }

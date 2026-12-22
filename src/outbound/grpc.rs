@@ -232,7 +232,10 @@ pub(super) async fn secure_stream<Io: ProxyIo + 'static>(
     let negotiated_h2 = match &stream {
         Either::Left(_) => true,
         Either::Right(secure) => match secure.as_ref() {
-            Either::Left(Either::Left(standard)) => {
+            Either::Left(Either::Left(ech)) => ech.get_ref().1.alpn_protocol() == Some(b"h2"),
+            Either::Left(Either::Right(standard))
+                if matches!(tls, Some(tls::TransportClient::Standard(_))) =>
+            {
                 standard.get_ref().1.alpn_protocol() == Some(b"h2")
             }
             Either::Right(Either::Right(Either::Left(jls))) => {

@@ -358,7 +358,7 @@ pub struct Config {
     pub rule_providers: HashMap<String, RuleProvider>,
     pub rules: RuleTable,
     pub sub_rules: HashMap<String, RuleTable>,
-    pub outbounds: Outbounds,
+    pub outbounds: Arc<Outbounds>,
     settings: RwLock<Settings>,
 }
 
@@ -657,7 +657,7 @@ impl Config {
             rule_providers,
             rules,
             sub_rules,
-            outbounds,
+            outbounds: Arc::new(outbounds),
             unified_delay: raw.unified_delay,
             connection_manager: None,
             custom_roots,
@@ -827,7 +827,7 @@ impl Config {
         }
         let ipv6 = self.settings().ipv6;
         if let Some(resolver) = resolver {
-            let addresses = resolver.lookup(host, ipv6, lookup).await;
+            let addresses = resolver.lookup(host, ipv6, lookup).await?;
             return Ok(addresses
                 .into_iter()
                 .map(|address| SocketAddr::new(address, port))

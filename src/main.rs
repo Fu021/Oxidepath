@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod age;
 mod cachefile;
 mod cli_tools;
@@ -14,6 +16,7 @@ mod http_files;
 mod inbound;
 mod iptables;
 mod logging;
+mod memory;
 mod ntp;
 mod outbound;
 mod process;
@@ -491,15 +494,30 @@ fn run() -> Result<(), Box<dyn Error>> {
             },
         ))?;
     if let Some(executable) = restart {
-        execute_restart(executable)?;
+        // 失败时已按 mihomo 记过 fatal 日志。
+        execute_restart(executable).map_err(|_| Reported)?;
     }
     Ok(())
 }
 
 fn execute_restart(executable: PathBuf) -> io::Result<()> {
-    let mut command = Command::new(executable);
     let mut arguments = env::args_os();
     let original_command = arguments.next();
+    let arguments: Vec<_> = arguments.collect();
+    // mihomo：`restarting: %q %q`，第二项是 `os.Args[1:]` 的 Go 切片写法。
+    logging::print(
+        config::LogLevel::Info,
+        &format!(
+            "restarting: {} [{}]",
+            logging::go_quote(&executable.to_string_lossy()),
+            arguments
+                .iter()
+                .map(|argument| logging::go_quote(&argument.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    );
+    let mut command = Command::new(executable);
     command.args(arguments);
     #[cfg(unix)]
     {
@@ -508,7 +526,9 @@ fn execute_restart(executable: PathBuf) -> io::Result<()> {
         if let Some(original_command) = original_command {
             command.arg0(original_command);
         }
-        Err(command.exec())
+        let error = command.exec();
+        logging::fatal(&format!("restarting: {}", logging::go_errno(&error)));
+        Err(error)
     }
     #[cfg(not(unix))]
     {
@@ -532,6 +552,7 @@ impl Error for Reported {}
 const WORKER_STACK_SIZE: usize = 8 << 20;
 
 fn main() -> ExitCode {
+    memory::configure();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.is::<Reported>() => ExitCode::FAILURE,

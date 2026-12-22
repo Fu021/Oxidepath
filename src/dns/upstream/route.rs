@@ -13,7 +13,9 @@ use crate::{
     egress,
     outbound::{Entry, Policy, Selection, SelectionContext},
     rules::RuleTable,
-    tunnel::{Network, RouteSource, Target, TcpTunnel, dial_policy, hysteria2},
+    tunnel::{
+        Network, RouteSource, Target, TcpTunnel, dial_error, dial_policy, hysteria2, resolve_error,
+    },
 };
 
 pub(super) mod datagram;
@@ -58,16 +60,27 @@ pub(super) struct Dialer<'a> {
     pub(super) resolver: &'a Arc<Resolver>,
 }
 
+/// Connects directly, naming the address in failures like Go's dialer.
+pub(super) async fn connect(
+    addresses: &[SocketAddr],
+    interface: Option<&str>,
+) -> io::Result<TcpStream> {
+    egress::connect(addresses, interface)
+        .await
+        .map_err(|error| dial_error(addresses, error))
+}
+
 impl Dialer<'_> {
     async fn addresses(&self, target: &Target) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = target.host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, target.port)]);
         }
-        let addresses = self.bootstrap.addresses(&target.host, target.port).await;
-        if addresses.is_empty() {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
-        }
-        Ok(addresses)
+        self.bootstrap.addresses(&target.host, target.port).await
+    }
+
+    /// Addresses for a direct TCP dial, whose lookup failures carry the dialer's prefix.
+    async fn dial_addresses(&self, target: &Target) -> io::Result<Vec<SocketAddr>> {
+        self.addresses(target).await.map_err(resolve_error)
     }
 
     async fn select(
@@ -137,25 +150,24 @@ impl Dialer<'_> {
         let (selection, interface) = self.select(target, destination, Network::Tcp).await;
         if let Some(node) = selection.policy.direct_node() {
             let mut addresses = if addresses.is_empty() {
-                self.addresses(target).await?
+                self.dial_addresses(target).await?
             } else {
                 addresses
             };
             node.dialing.order_addresses(&mut addresses);
-            let (stream, _) =
-                egress::connect_with(&addresses, node.dialing.socket_options()).await?;
+            let (stream, _) = egress::connect_with(&addresses, node.dialing.socket_options())
+                .await
+                .map_err(|error| dial_error(&addresses, error))?;
             return Ok(Either::Left(stream));
         }
         match selection.policy {
             Policy::Direct | Policy::Compatible => {
                 let addresses = if addresses.is_empty() {
-                    self.addresses(target).await?
+                    self.dial_addresses(target).await?
                 } else {
                     addresses
                 };
-                egress::connect(&addresses, interface)
-                    .await
-                    .map(Either::Left)
+                connect(&addresses, interface).await.map(Either::Left)
             }
             policy => {
                 let attempt =

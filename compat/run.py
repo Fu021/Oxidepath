@@ -140,7 +140,7 @@ from named_listener_tls_cases import exercise_named_listener_tls
 from outbound_cases import exercise_outbound, exercise_outbound_tls, exercise_outbound_udp
 from policy_cases import exercise_pass_policies, exercise_rematch, exercise_rule_resolve
 from port_rule_cases import exercise_port_rules
-from process_cases import exercise_process_rules
+from process_cases import exercise_process_log, exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
 from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
 from tls_fingerprint_extra_cases import exercise_tls_fingerprint_extra
@@ -1051,6 +1051,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(exercise_process_rules(
         binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
     ))
+    results.update(exercise_process_log(binary, running_service, socks_address))
     with dns_upstream() as upstream:
         results.update(exercise_dns(binary, upstream, running_service, check_config))
         results.update(exercise_dns_rcode(binary, upstream, running_service, check_config))

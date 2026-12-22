@@ -264,7 +264,7 @@ async fn serve(
                     match command {
                         shadowquic::CONNECT => {
                             let target = timeout_at(deadline, shadowquic::read_target(&mut receive)).await??;
-                            let mut stream = quic::Stream::new(send, receive, session, 32 * 1024);
+                            let mut stream = quic::Stream::new(send, receive, session);
                             if crate::tunnel::uot::Version::for_host(&target.host).is_some() || peer.mux_padding(&target).is_some() {
                                 return uot::dispatch(stream, target, &peer, &snapshot, &manager, (INBOUND_TYPE, &user)).await;
                             }

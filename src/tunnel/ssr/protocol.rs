@@ -75,10 +75,19 @@ impl Protocol {
             _ => return None,
         };
         let mut params = param.split(':');
-        let user = params
+        // Go `strconv.ParseUint(id, 10, 32)`：只接受十进制数字，不接受正负号。
+        let id = params
             .next()
-            .and_then(|id| id.parse::<u32>().ok())
-            .zip(params.next());
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|id| id.parse::<u32>().ok());
+        let secret = params.next();
+        if secret.is_some() && id.is_none() && matches!(kind, Kind::Aes(_) | Kind::Chain { .. }) {
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("Wrong protocol-param for {salt}, only digits are expected before ':'"),
+            );
+        }
+        let user = id.zip(secret);
         let (uid, user_key) = user
             .and_then(|(id, secret)| {
                 let user_key = match kind {

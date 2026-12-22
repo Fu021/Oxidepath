@@ -14,7 +14,7 @@ use ipnet::IpNet;
 use maxminddb::{PathElement, Reader};
 use serde::Deserialize;
 
-use super::{Fields, Loader, find_group, read_database};
+use super::{Contents, Fields, Loader, find_group, read_database};
 use crate::{config::LogLevel, dns::domain::lower_simple, rules::provider::IpRanges};
 
 fn log(message: &str) {
@@ -35,7 +35,7 @@ pub(crate) struct GeoIps {
 enum Database {
     /// Ranges per country with the number of CIDR entries, mihomo's `records`.
     Dat(HashMap<String, (Arc<IpRanges>, usize)>),
-    Mmdb(Option<Arc<Reader<Vec<u8>>>>),
+    Mmdb(Option<Arc<Reader<Contents>>>),
 }
 
 pub struct GeoIp {
@@ -58,7 +58,7 @@ enum Resolved {
         count: usize,
         inverted: bool,
     },
-    Mmdb(Arc<Reader<Vec<u8>>>),
+    Mmdb(Arc<Reader<Contents>>),
 }
 
 impl GeoIps {
@@ -95,7 +95,7 @@ impl GeoIps {
     pub(super) fn select(
         self: &Arc<Self>,
         country: &str,
-        load: impl Fn() -> Result<Vec<u8>, Box<dyn Error>>,
+        load: impl Fn() -> Result<Contents, Box<dyn Error>>,
     ) -> Result<GeoIp, Box<dyn Error>> {
         let country = lower_simple(country);
         if country.is_empty() {
@@ -167,14 +167,12 @@ impl GeoIps {
 
     pub(super) fn replace_mmdb(
         &self,
-        contents: Vec<u8>,
-        save: impl FnOnce(&[u8]) -> io::Result<()>,
+        save: impl FnOnce() -> io::Result<Contents>,
     ) -> io::Result<()> {
         let mut database = self.database.lock().unwrap();
         // mihomo closes the open reader before overwriting, opening it first if needed.
         self.announce_mmdb();
-        save(&contents)?;
-        let reader = Reader::from_source(contents).map_err(io::Error::other)?;
+        let reader = Reader::from_source(save()?).map_err(io::Error::other)?;
         *database = Database::Mmdb(Some(Arc::new(reader)));
         self.announced.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Release);
@@ -265,7 +263,7 @@ pub(super) fn read_ranges(entry: &[u8]) -> Result<IpRanges, Box<dyn Error>> {
     Ok(IpRanges::from_networks(networks))
 }
 
-fn mmdb_matches(reader: &Reader<Vec<u8>>, address: IpAddr, country: &str) -> bool {
+fn mmdb_matches(reader: &Reader<Contents>, address: IpAddr, country: &str) -> bool {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum MetaRecord<'a> {

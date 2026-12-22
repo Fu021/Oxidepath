@@ -240,9 +240,11 @@ pub(super) fn question(message: &Message) -> String {
     };
     let class = match u16::from(query.query_class) {
         1 => "IN".to_owned(),
+        2 => "CS".to_owned(),
         3 => "CH".to_owned(),
         4 => "HS".to_owned(),
         254 => "NONE".to_owned(),
+        255 => "ANY".to_owned(),
         code => format!("CLASS{code}"),
     };
     format!(

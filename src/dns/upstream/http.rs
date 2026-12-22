@@ -118,7 +118,7 @@ impl HttpServer {
         request: &Message,
     ) -> io::Result<Message> {
         if dialer.selector.is_direct() && !egress::uses_socket_options() {
-            return self.exchange_direct(Some(dialer.bootstrap), request).await;
+            return Box::pin(self.exchange_direct(Some(dialer.bootstrap), request)).await;
         }
         let target = self.target()?;
         match &self.transport {
@@ -136,8 +136,8 @@ impl HttpServer {
                 let selected = self
                     .select_preferred(
                         choice,
-                        http3.probe_routed(dialer, &target),
-                        self.probe_tls_routed(dialer, &target),
+                        Box::pin(http3.probe_routed(dialer, &target)),
+                        Box::pin(self.probe_tls_routed(dialer, &target)),
                     )
                     .await?;
                 let result = match selected {
@@ -227,8 +227,8 @@ impl HttpServer {
                 let selected = self
                     .select_preferred(
                         choice,
-                        http3.probe_direct(self, bootstrap),
-                        self.probe_tls_direct(bootstrap),
+                        Box::pin(http3.probe_direct(self, bootstrap)),
+                        Box::pin(self.probe_tls_direct(bootstrap)),
                     )
                     .await?;
                 let result = match selected {
@@ -465,14 +465,7 @@ impl Resolve for BootstrapResolver {
         let bootstrap = Arc::clone(&self.bootstrap);
         let port = self.port;
         Box::pin(async move {
-            let addresses = bootstrap.addresses(name.as_str(), port).await;
-            if addresses.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "HTTP DNS server could not be resolved",
-                )
-                .into());
-            }
+            let addresses = bootstrap.addresses(name.as_str(), port).await?;
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }

@@ -202,7 +202,7 @@ impl Hysteria {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
         self.client
-            .session(async {
+            .session(Box::pin(async {
                 let mut addresses = config
                     .lookup_proxy(
                         &self.server.host,
@@ -261,7 +261,7 @@ impl Hysteria {
                     }
                 }
                 Err(failure)
-            })
+            }))
             .await
     }
 }

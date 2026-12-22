@@ -1215,7 +1215,7 @@ rules:
 
 TrustTunnel 通过 TLS 上的 HTTP/2 发送 `CONNECT`，用 `Proxy-Authorization: Basic` 携带 `username` 和 `password`。`quic: true` 改用 HTTP/3。`alpn` 默认是 `h2`，启用 QUIC 时为 `h3`，自定义列表必须包含对应协议。`udp: true` 时，全部 UDP 数据报共用一条 `_udp2` 流。连接池默认最多 8 条连接，最空闲的连接已有 5 条流时才新建，可用 `max-connections`、`min-streams` 和 `max-streams` 调整。与 mihomo 一致，客户端半关闭 TCP 时会关闭整条隧道。`health-check: true` 时，连接空闲 7 秒会发送一次 `_check`，失败的连接会被丢弃。支持节点级拨号选项和 `dialer-proxy`；HTTP/3 需经支持 UDP 的代理串联。
 
-普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端使用标准 TLS。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
+普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端发送与 mihomo 相同的 Go 默认握手，这种握手没有浏览器特征，需要伪装时应设置指纹。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
 
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3，可配合 `chrome`、`chrome120`、`firefox` 和 `firefox120` 指纹使用。Safari、iOS、Edge 和 QQ 指纹与 ECH 同时启用时连接会失败。`random` 能否连接取决于进程选中的指纹。
 
@@ -2136,6 +2136,8 @@ secret: replace-with-a-secret
 通过 `PATCH /configs` 可以即时修改 `port`、`socks-port`、`redir-port`、`tproxy-port`、`mixed-port`、`allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。端口设为 `0` 关闭相应监听器，省略或传入 `null` 保留原值。空的允许列表会拒绝所有来源，空的免认证列表会恢复认证要求。普通 `PUT /configs` 保持当前默认监听设置，`PUT /configs?force=true` 和 `SIGHUP` 按完整配置重新应用。
 
 重载需要下载规则订阅时，`GET /configs`、`GET /rules` 和监听端口可能先于下载完成而更新。此时 HTTP CONNECT 和 SOCKS5 可以握手成功，但新连接还不能转发数据。已有 TCP 隧道仍可收发，UDP 数据报在加载期间会被丢弃。需要确认新连接可用时，请等 PUT 返回成功，再通过代理检查目标回显。
+
+启动时同样先打开监听端口和控制器，再下载订阅。全部订阅加载完成之前，新连接可以握手但不转发数据，因此不会按不完整的规则放行流量。控制器在此期间正常响应，停止信号立即生效。
 
 下载期间仍可用 PATCH 调整端口和模式。并发提交的下一次 PUT 会等待本次重载完成，再应用自己的配置。
 

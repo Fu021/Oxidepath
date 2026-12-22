@@ -20,7 +20,8 @@ use tokio::{
 
 use super::{
     DNS_TIMEOUT, MAX_DNS_PACKET, PROXY_LOOKUPS, QueryCache, RESPONSE_EDNS_SIZE, RawDnsConfig,
-    Resolver, hosts::Hosts, lookup_addresses_with, read_frame, write_frame,
+    Resolver, deadline_exceeded, hosts::Hosts, ip_not_found, lookup_addresses_with, read_frame,
+    write_frame,
 };
 use crate::{egress, rules::RuleSources, tunnel::Target};
 
@@ -279,11 +280,11 @@ impl Server {
             resolver: &resolver,
         };
         let mut response = match &self.endpoint {
-            Endpoint::Numeric(server) => server.exchange(&dialer, pkt, req).await?,
-            Endpoint::Named(server) => server.exchange(&dialer, pkt, req).await?,
-            Endpoint::Tls(server) => server.exchange(&dialer, pkt, req).await?,
-            Endpoint::Http(server) => server.exchange(&dialer, req).await?,
-            Endpoint::Quic(server) => server.exchange(&dialer, req).await?,
+            Endpoint::Numeric(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
+            Endpoint::Named(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
+            Endpoint::Tls(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
+            Endpoint::Http(server) => Box::pin(server.exchange(&dialer, req)).await?,
+            Endpoint::Quic(server) => Box::pin(server.exchange(&dialer, req)).await?,
             Endpoint::Rcode(code) => rcode_response(req, *code),
             Endpoint::EasyTier(name) => {
                 Box::pin(crate::outbound::easytier_dns(
@@ -303,9 +304,7 @@ impl Server {
                 ))
                 .await?
             }
-            Endpoint::System => system_exchange(req, bootstrap.listen)
-                .await
-                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
+            Endpoint::System => system_exchange(req, bootstrap.listen).await?,
             Endpoint::Dhcp(server) => {
                 let addresses = server.servers().await?;
                 // 与 mihomo 相同，以网卡名作为出站名：存在同名出站时走该出站，否则绑定网卡。
@@ -536,7 +535,7 @@ impl Upstreams {
         &self,
         request: &Message,
         resolver: &Arc<Resolver>,
-    ) -> Option<Message> {
+    ) -> io::Result<Message> {
         if let Some(servers) = self.proxy_policy.as_ref().and_then(|policy| {
             policy.servers(&request.queries[0].name, &resolver.config.rule_providers)
         }) {
@@ -549,7 +548,7 @@ impl Upstreams {
         &self,
         request: &Message,
         resolver: &Arc<Resolver>,
-    ) -> Option<Message> {
+    ) -> io::Result<Message> {
         let servers = if self.direct_follow_policy {
             self.policy
                 .as_ref()
@@ -567,7 +566,7 @@ impl Upstreams {
         &self,
         request: &Message,
         resolver: &Arc<Resolver>,
-    ) -> Option<Message> {
+    ) -> io::Result<Message> {
         let question = &request.queries[0];
         if let Some(servers) = self
             .policy
@@ -598,7 +597,7 @@ impl Upstreams {
         fallback: &Fallback,
         request: &Message,
         resolver: &Arc<Resolver>,
-    ) -> Option<Message> {
+    ) -> io::Result<Message> {
         let deadline = Instant::now() + DNS_TIMEOUT;
         let primary = self.exchange(&self.primary, request, resolver);
         let backup = self.exchange(&fallback.servers, request, resolver);
@@ -614,14 +613,15 @@ impl Upstreams {
         };
         if primary_response
             .as_ref()
-            .is_some_and(|response| fallback.accepts_primary(response))
+            .is_ok_and(|response| fallback.accepts_primary(response))
         {
             return primary_response;
         }
         match backup_response {
             Some(response) => response,
-            None if Instant::now() < deadline => timeout_at(deadline, backup).await.ok().flatten(),
-            None => None,
+            None => timeout_at(deadline, backup)
+                .await
+                .unwrap_or_else(|_| Err(deadline_exceeded())),
         }
     }
 
@@ -630,13 +630,13 @@ impl Upstreams {
         servers: &[Arc<Server>],
         request: &Message,
         resolver: &Arc<Resolver>,
-    ) -> Option<Message> {
+    ) -> io::Result<Message> {
         for server in servers {
             if let Endpoint::Rcode(code) = server.endpoint {
                 if server.wrapper.blocks_request(request) {
-                    return Some(UpstreamWrapper::empty_answer(request));
+                    return Ok(UpstreamWrapper::empty_answer(request));
                 }
-                return Some(rcode_response(request, code));
+                return Ok(rcode_response(request, code));
             }
         }
         first_response(servers, request, |server, packet, request| {
@@ -653,12 +653,12 @@ impl Upstreams {
     }
 }
 
-pub(super) async fn system_query(request: &Message) -> Option<Message> {
+pub(super) async fn system_query(request: &Message) -> io::Result<Message> {
     system_exchange(request, None).await
 }
 
-async fn system_exchange(request: &Message, listen: Option<SocketAddr>) -> Option<Message> {
-    let config = tokio::fs::read_to_string("/etc/resolv.conf").await.ok()?;
+async fn system_exchange(request: &Message, listen: Option<SocketAddr>) -> io::Result<Message> {
+    let config = tokio::fs::read_to_string("/etc/resolv.conf").await?;
     let servers = config
         .lines()
         .filter_map(|line| {
@@ -740,95 +740,122 @@ impl Bootstrap {
         &'a self,
         host: &'a str,
         port: u16,
-    ) -> Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(addresses) = self.hosts.addresses(host) {
-                return addresses
+            let usable = |addresses: Vec<IpAddr>| {
+                let addresses = addresses
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
                     .filter(|address| Some(*address) != self.listen)
-                    .collect();
+                    .collect::<Vec<_>>();
+                if addresses.is_empty() {
+                    Err(ip_not_found())
+                } else {
+                    Ok(addresses)
+                }
+            };
+            if let Some(addresses) = self.hosts.addresses(host) {
+                return usable(addresses);
             }
-            let Some(bootstrap) = self.weak.upgrade() else {
-                return Vec::new();
-            };
-            let Some(resolver) = self.resolver.get().and_then(Weak::upgrade) else {
-                return Vec::new();
-            };
+            let bootstrap = self.weak.upgrade().ok_or_else(ip_not_found)?;
+            let resolver = self
+                .resolver
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(ip_not_found)?;
             let cache = Arc::clone(
                 self.cache
                     .get_or_init(|| Arc::new(QueryCache::new(self.cache_size))),
             );
             let servers = Arc::clone(&self.servers);
             let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
-            lookup_addresses_with(host, self.ipv6, self.ipv6_timeout, move |request| {
-                let cache = Arc::clone(&cache);
-                let servers = Arc::clone(&servers);
-                let bootstrap = Arc::clone(&bootstrap);
-                let resolver = Arc::clone(&resolver);
-                let chain = chain.clone();
-                async move {
-                    cache
-                        .query(&request, |request| {
-                            let servers = Arc::clone(&servers);
-                            let bootstrap = Arc::clone(&bootstrap);
-                            let resolver = Arc::clone(&resolver);
-                            let chain = chain.clone();
-                            async move {
-                                first_response(&servers, &request, |server, packet, request| {
-                                    let bootstrap = Arc::clone(&bootstrap);
-                                    let resolver = Arc::clone(&resolver);
-                                    let chain = chain.clone();
-                                    PROXY_LOOKUPS.scope(chain, async move {
-                                        server
-                                            .exchange(bootstrap, resolver, &packet, &request)
-                                            .await
+            let addresses =
+                lookup_addresses_with(host, self.ipv6, self.ipv6_timeout, move |request| {
+                    let cache = Arc::clone(&cache);
+                    let servers = Arc::clone(&servers);
+                    let bootstrap = Arc::clone(&bootstrap);
+                    let resolver = Arc::clone(&resolver);
+                    let chain = chain.clone();
+                    async move {
+                        cache
+                            .query(&request, |request| {
+                                let servers = Arc::clone(&servers);
+                                let bootstrap = Arc::clone(&bootstrap);
+                                let resolver = Arc::clone(&resolver);
+                                let chain = chain.clone();
+                                async move {
+                                    first_response(&servers, &request, |server, packet, request| {
+                                        let bootstrap = Arc::clone(&bootstrap);
+                                        let resolver = Arc::clone(&resolver);
+                                        let chain = chain.clone();
+                                        PROXY_LOOKUPS.scope(chain, async move {
+                                            server
+                                                .exchange(bootstrap, resolver, &packet, &request)
+                                                .await
+                                        })
                                     })
-                                })
-                                .await
-                            }
-                        })
-                        .await
-                }
-            })
-            .await
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .filter(|address| Some(*address) != self.listen)
-            .collect()
+                                    .await
+                                }
+                            })
+                            .await
+                    }
+                })
+                .await?;
+            usable(addresses)
         })
     }
 }
 
+/// Returns the first usable answer. When every upstream fails, the error names the first
+/// failure like mihomo's `batchExchange`; it is a timeout if any upstream ran out of time.
 pub(crate) async fn first_response<Endpoint, Exchange>(
     servers: &[Endpoint],
     request: &Message,
     exchange: impl Fn(Endpoint, Arc<[u8]>, Message) -> Exchange,
-) -> Option<Message>
+) -> io::Result<Message>
 where
     Endpoint: Clone,
     Exchange: Future<Output = io::Result<Message>> + Send + 'static,
 {
     let mut request = request.clone();
     request.metadata.id = rand::random();
-    let packet: Arc<[u8]> = super::payload::encode_query(&request).ok()?.into();
+    let packet: Arc<[u8]> = super::payload::encode_query(&request)
+        .map_err(io::Error::other)?
+        .into();
     let mut exchanges = JoinSet::new();
     for server in servers {
         let response = exchange(server.clone(), Arc::clone(&packet), request.clone());
         exchanges.spawn(timeout(DNS_TIMEOUT, response));
     }
+    let mut first = None;
+    let mut timed_out = false;
     while let Some(result) = exchanges.join_next().await {
-        if let Ok(Ok(Ok(mut response))) = result
-            && !matches!(
-                response.metadata.response_code,
-                ResponseCode::ServFail | ResponseCode::Refused
-            )
-        {
-            response.signature = None;
-            return Some(response);
-        }
+        let error = match result {
+            Ok(Ok(Ok(mut response))) => match response.metadata.response_code {
+                ResponseCode::ServFail => io::Error::other("server failure: SERVFAIL"),
+                ResponseCode::Refused => io::Error::other("server failure: REFUSED"),
+                _ => {
+                    response.signature = None;
+                    return Ok(response);
+                }
+            },
+            Ok(Ok(Err(error))) => error,
+            Ok(Err(_)) => deadline_exceeded(),
+            Err(error) => error.into(),
+        };
+        timed_out |= error.kind() == io::ErrorKind::TimedOut;
+        first.get_or_insert(error);
     }
-    None
+    let kind = if timed_out {
+        io::ErrorKind::TimedOut
+    } else {
+        io::ErrorKind::Other
+    };
+    let message = match first {
+        Some(error) => format!("all DNS requests failed, first error: {error}"),
+        None => "all DNS requests failed".to_owned(),
+    };
+    Err(io::Error::new(kind, message))
 }
 
 fn rcode_response(request: &Message, code: ResponseCode) -> Message {
@@ -859,9 +886,9 @@ impl NamedServer {
             let address = *dialer
                 .bootstrap
                 .addresses(&self.host, self.port)
-                .await
+                .await?
                 .first()
-                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                .ok_or_else(ip_not_found)?;
             let server = NumericServer {
                 address,
                 transport: Transport::Udp,
@@ -926,7 +953,7 @@ impl NumericServer {
             );
         }
         exchange_frame(
-            egress::connect(&[self.address], None).await?,
+            route::connect(&[self.address], None).await?,
             packet,
             request,
         )
@@ -944,8 +971,21 @@ impl NumericServer {
         socket.send(packet).await?;
         let mut buffer = vec![0; MAX_DNS_PACKET];
         loop {
-            let size = socket.recv(&mut buffer).await?;
-            if let Ok(response) = parse_response(&buffer[..size], request) {
+            let size = match socket.recv(&mut buffer).await {
+                Ok(size) => size,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "read udp {}->{}: read: connection refused",
+                            socket.local_addr()?,
+                            self.address
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(response) = parse_datagram(&buffer[..size], request)? {
                 return Ok(response);
             }
         }
@@ -973,15 +1013,37 @@ pub(crate) async fn exchange_frame(
 ) -> io::Result<Message> {
     write_frame(&mut stream, packet).await?;
     stream.flush().await?;
-    parse_response(&read_frame(&mut stream).await?, request)
+    let packet = read_frame(&mut stream).await.map_err(|error| {
+        // Go 读到流结尾时的文案。
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(error.kind(), "EOF")
+        } else {
+            error
+        }
+    })?;
+    parse_response(&packet, request)
+}
+
+fn decode(packet: &[u8]) -> io::Result<Message> {
+    if packet.len() < 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns: short read",
+        ));
+    }
+    Message::from_vec(packet)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("dns: {error}")))
 }
 
 /// Like the miekg/dns client used by mihomo, only the message ID ties a reply to its query.
 pub(crate) fn parse_response(packet: &[u8], request: &Message) -> io::Result<Message> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream DNS response");
-    let response = Message::from_vec(packet).map_err(|_| invalid())?;
-    if response.metadata.id != request.metadata.id {
-        return Err(invalid());
-    }
-    Ok(response)
+    parse_datagram(packet, request)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dns: id mismatch"))
+}
+
+/// A datagram with another ID may answer an earlier query and is skipped, while an
+/// undecodable one fails the exchange.
+pub(crate) fn parse_datagram(packet: &[u8], request: &Message) -> io::Result<Option<Message>> {
+    let response = decode(packet)?;
+    Ok((response.metadata.id == request.metadata.id).then_some(response))
 }

@@ -5,7 +5,7 @@
 顶层 HTTP/SOCKS/混合/透明代理端口、旧式入站、端口转发与各类命名监听器的监听地址（多端口与 TCP+UDP 的排列），
 订阅初始化与退出提示；端口被占用、无权绑定透明代理、监听器设置有误（缺少证书、证书文件不存在、REALITY
 密钥与 short-id、Snell v6 模式与密钥、client-auth、ECH 密钥、未知加密方法）与 `bind-address` 不是 IP 时的启动错误，classical 规则集的逐条解析告警、在只取域名或 IP 的位置引用 classical
-规则集、GeoSite 属性选择器为空或筛不出条目、无效 hosts 条目与已弃用的 `sniffing` 告警，缺少配置文件时创建初始配置的提示，启动时解析失败的
+规则集、GeoSite 属性选择器为空或筛不出条目、SSR `protocol-param` 的用户 ID 不是数字、无效 hosts 条目与已弃用的 `sniffing` 告警，缺少配置文件时创建初始配置的提示，启动时解析失败的
 `fatal` 日志与退出码，以及 `warning` 级别和重载解析失败。端口、配置目录按名称归一化，行按排序后比较，
 因为固定版在多个 goroutine 中启动监听器，相对顺序不固定。用例假定以非 root 用户运行。
 """
@@ -362,6 +362,18 @@ def exercise(binary):
         "proxy-groups": [{"name": "G", "type": "select", "proxies": ["DIRECT"], "routing-mark": 5,
                           "interface-name": "lo", "dialer-proxy": "DIRECT"}],
         "rules": ["MATCH,G"],
+    }, ports, check=True)
+    ports = Ports("mixed")
+    ssr = {"type": "ssr", "server": LOOPBACK, "port": 1, "cipher": "aes-128-cfb", "password": "p", "obfs": "plain"}
+    # 用户 ID 不是十进制数字时告警，只有 auth_aes128 与 auth_chain 系列解析该参数。
+    results["ssr-protocol-param"] = run_case(binary, {
+        "mixed-port": ports["mixed"],
+        "proxies": [ssr | {"name": f"s{index}", "protocol": protocol, "protocol-param": param}
+                    for index, (protocol, param) in enumerate((
+                        ("auth_aes128_md5", "abc:key"), ("auth_aes128_sha1", "+1:key"), ("auth_chain_a", ":key"),
+                        ("auth_chain_b", "x:"), ("auth_sha1_v4", "abc:key"), ("auth_aes128_md5", "abc"),
+                        ("auth_chain_a", "12:key:extra"),
+                    ))],
     }, ports, check=True)
     ports = Ports("mixed")
     # 属性选择器为空或筛不出条目时告警；同一匹配器只建立一次，后面的同名选择器不再告警。

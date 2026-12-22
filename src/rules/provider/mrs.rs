@@ -211,27 +211,40 @@ impl IpRanges {
     }
 }
 
+/// mihomo 的紧凑域名前缀树，键为倒序域名，节点按广度优先编号。
 pub struct MrsDomains {
-    leaves: Vec<u8>,
+    leaves: Vec<u64>,
+    /// 每个节点依次为子边数个零和一个一。
+    bitmap: Vec<u64>,
     labels: Vec<u8>,
-    edges: Vec<u32>,
+    /// 第 `SELECT_STEP * n` 个一所在的位。
+    selects: Vec<u32>,
 }
+
+const SELECT_STEP: usize = 64;
 
 impl MrsDomains {
     fn read(input: &mut Input<'_>) -> io::Result<Self> {
-        let leaves = input.records(8)?;
-        let bitmap = input.records(8)?;
+        fn words(bytes: &[u8]) -> Vec<u64> {
+            bytes
+                .chunks_exact(8)
+                .map(|word| u64::from_be_bytes(word.try_into().unwrap()))
+                .collect()
+        }
+        let leaves = words(input.records(8)?);
+        let bitmap = words(input.records(8)?);
         let labels = input.records(1)?;
         let nodes = labels.len() + 1;
         let bits = labels.len() + nodes;
-        if leaves.len() != nodes.div_ceil(64) * 8
-            || bitmap.len() != bits.div_ceil(64) * 8
-            || (nodes..leaves.len() * 8).any(|index| bit(leaves, index))
-            || (bits..bitmap.len() * 8).any(|index| bit(bitmap, index))
+        if u32::try_from(bits).is_err()
+            || leaves.len() != nodes.div_ceil(64)
+            || bitmap.len() != bits.div_ceil(64)
+            || (nodes..leaves.len() * 64).any(|index| bit(&leaves, index))
+            || (bits..bitmap.len() * 64).any(|index| bit(&bitmap, index))
         {
             return Err(invalid("invalid MRS domain bitmap lengths"));
         }
-        let mut edges = Vec::with_capacity(nodes + 1);
+        let mut selects = Vec::with_capacity(nodes.div_ceil(SELECT_STEP));
         let mut edge = 0;
         let mut offset = 0;
         for node in 0..nodes {
@@ -239,8 +252,7 @@ impl MrsDomains {
                 return Err(invalid("disconnected node in MRS domain trie"));
             }
             let start = edge;
-            edges.push(start as u32);
-            while offset < bits && !bit(bitmap, offset) {
+            while offset < bits && !bit(&bitmap, offset) {
                 edge += 1;
                 offset += 1;
             }
@@ -252,42 +264,76 @@ impl MrsDomains {
             {
                 return Err(invalid("invalid edges in MRS domain trie"));
             }
+            if node % SELECT_STEP == 0 {
+                selects.push(offset as u32);
+            }
             offset += 1;
         }
         if offset != bits {
             return Err(invalid("inconsistent MRS domain trie topology"));
         }
-        edges.push(edge as u32);
         Ok(Self {
-            leaves: leaves.to_vec(),
+            leaves,
+            bitmap,
             labels: labels.to_vec(),
-            edges,
+            selects,
         })
+    }
+
+    /// 节点子边在 `labels` 中的范围。边 `n` 指向节点 `n + 1`。
+    fn edges(&self, node: usize) -> std::ops::Range<usize> {
+        let first = node.checked_sub(1).map_or(0, |last| self.select(last) + 1);
+        let mut word = first / 64;
+        let mut value = self.bitmap[word] & (u64::MAX << (first % 64));
+        while value == 0 {
+            word += 1;
+            value = self.bitmap[word];
+        }
+        let end = word * 64 + value.trailing_zeros() as usize;
+        first - node..end - node
+    }
+
+    /// 从零数起第 `index` 个一所在的位。
+    fn select(&self, index: usize) -> usize {
+        let start = self.selects[index / SELECT_STEP] as usize;
+        let mut remaining = index % SELECT_STEP;
+        let mut word = start / 64;
+        let mut value = self.bitmap[word] & (u64::MAX << (start % 64));
+        loop {
+            let ones = value.count_ones() as usize;
+            if remaining < ones {
+                for _ in 0..remaining {
+                    value &= value - 1;
+                }
+                return word * 64 + value.trailing_zeros() as usize;
+            }
+            remaining -= ones;
+            word += 1;
+            value = self.bitmap[word];
+        }
     }
 
     /// Stored keys in depth-first order, like mihomo's `DomainSet.keys`.
     pub(super) fn keys(&self) -> Vec<Vec<u8>> {
         let mut keys = Vec::new();
         let mut key = Vec::new();
-        // (node, next label index); popping a node also drops its label.
-        let mut stack = vec![(0usize, self.edges[0] as usize)];
+        // Remaining label indexes of each open node; popping a node also drops its label.
+        let mut stack = vec![self.edges(0)];
         if bit(&self.leaves, 0) {
             keys.push(Vec::new());
         }
-        while let Some((node, label)) = stack.last_mut() {
-            if *label == self.edges[*node + 1] as usize {
+        while let Some(labels) = stack.last_mut() {
+            let Some(index) = labels.next() else {
                 stack.pop();
                 key.pop();
                 continue;
-            }
-            let index = *label;
-            *label += 1;
+            };
             key.push(self.labels[index]);
             let child = index + 1;
             if bit(&self.leaves, child) {
                 keys.push(key.clone());
             }
-            stack.push((child, self.edges[child] as usize));
+            stack.push(self.edges(child));
         }
         keys
     }
@@ -303,8 +349,9 @@ impl MrsDomains {
                 }
                 continue;
             };
-            let start = self.edges[node] as usize;
-            let labels = &self.labels[start..self.edges[node + 1] as usize];
+            let edges = self.edges(node);
+            let start = edges.start;
+            let labels = &self.labels[edges];
             if labels.binary_search(&b'+').is_ok() {
                 return true;
             }
@@ -325,9 +372,8 @@ impl MrsDomains {
     }
 }
 
-fn bit(bitmap: &[u8], position: usize) -> bool {
-    let byte = (position / 64) * 8 + 7 - (position % 64) / 8;
-    bitmap[byte] & (1 << (position % 8)) != 0
+fn bit(bitmap: &[u64], position: usize) -> bool {
+    bitmap[position / 64] >> (position % 64) & 1 != 0
 }
 
 struct Input<'a>(&'a [u8]);

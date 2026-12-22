@@ -20,11 +20,11 @@ use tokio::{
 use tokio_util::either::Either;
 use url::{Position, Url};
 
-use super::{
-    Dialer, MAX_REDIRECTS, UpstreamOptions, check_size, check_status, https_dns_config,
-    redirect_target,
+use super::{Dialer, MAX_REDIRECTS, UpstreamOptions, check_size, check_status, redirect_target};
+use crate::{
+    outbound::{TlsClient, https_dns_client},
+    tunnel::{Target, shaped_tls},
 };
-use crate::{outbound::TlsClient, tunnel::Target};
 
 const MAX_IDLE_H1: usize = 8;
 
@@ -83,8 +83,7 @@ impl Client {
     ) -> io::Result<&TlsClient> {
         self.tls
             .get_or_init(|| {
-                https_dns_config(options.skip_cert_verify, &options.name_cert_verify)
-                    .and_then(|config| TlsClient::with_config(server, config))
+                https_dns_client(server, options.skip_cert_verify, &options.name_cert_verify)
                     .map_err(|error| error.to_string())
             })
             .as_ref()
@@ -238,7 +237,7 @@ impl Client {
         stream: S,
         server: &str,
         scheme: &str,
-    ) -> io::Result<(Either<S, Box<tokio_rustls::client::TlsStream<S>>>, bool)>
+    ) -> io::Result<(Either<S, Box<shaped_tls::Stream<S>>>, bool)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {

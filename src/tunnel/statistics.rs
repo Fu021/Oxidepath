@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime},
@@ -192,6 +192,9 @@ pub struct Guard {
     count_global: bool,
     /// 直连出站的回环登记，随连接记录一起释放。
     pub(crate) loopback: Option<crate::outbound::loopback::Registration>,
+    /// Keeps the nodes of a replaced configuration, and the sessions they own, open while the
+    /// connection uses them.
+    pub(crate) outbounds: Option<Arc<crate::outbound::Outbounds>>,
 }
 
 pub fn make_id() -> String {
@@ -266,6 +269,68 @@ pub fn dial_label(route: &Route, source: SocketAddr) -> String {
     format!("{proxy}{matched} {source} --> {}", log_destination(route))
 }
 
+/// 一次拨号的失败告警。与 mihomo 相同，重试期间每次尝试失败各记一条。
+pub struct DialReport {
+    network: &'static str,
+    label: String,
+    destination: String,
+    /// 最近一次失败是否已由重试循环记录。
+    reported: AtomicBool,
+}
+
+impl DialReport {
+    pub fn tcp(route: &Route, source: SocketAddr) -> Self {
+        Self {
+            network: "TCP",
+            label: dial_label(route, source),
+            destination: log_destination(route),
+            reported: AtomicBool::new(false),
+        }
+    }
+
+    /// `label` 由 [`dial_label`] 在路由后生成。
+    pub fn udp(label: &str) -> Self {
+        Self {
+            network: "UDP",
+            label: label.to_owned(),
+            destination: String::new(),
+            reported: AtomicBool::new(false),
+        }
+    }
+
+    /// 重试循环开始一次尝试，此后的失败尚未记录。
+    pub(super) fn attempt(&self) {
+        self.reported.store(false, Ordering::Relaxed);
+    }
+
+    /// 重试循环记录一次失败。
+    pub(super) fn failed(&self, error: &io::Error) {
+        self.log(error);
+        self.reported.store(true, Ordering::Relaxed);
+    }
+
+    /// 拨号以 `error` 结束，重试循环没有记录过它时补记。
+    pub(super) fn finish(&self, error: &io::Error) {
+        if !self.reported.load(Ordering::Relaxed) {
+            self.log(error);
+        }
+    }
+
+    fn log(&self, error: &io::Error) {
+        crate::logging::log(LogLevel::Warning, || {
+            let refused = self.network == "TCP"
+                && error.kind() == io::ErrorKind::ConnectionRefused
+                && error.get_ref().is_none();
+            let detail = if refused {
+                format!("dial tcp {}: connect: connection refused", self.destination)
+            } else {
+                error.to_string()
+            };
+            format!("[{}] dial {} error: {detail}", self.network, self.label)
+        });
+    }
+}
+
 impl Manager {
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
         crate::logging::subscribe()
@@ -273,28 +338,6 @@ impl Manager {
 
     fn publish_log(&self, level: LogLevel, message: impl FnOnce() -> String) {
         crate::logging::log(level, message);
-    }
-
-    pub fn dial_failed(&self, route: &Route, source: SocketAddr, error: &io::Error) {
-        self.publish_log(LogLevel::Warning, || {
-            let detail =
-                if error.kind() == io::ErrorKind::ConnectionRefused && error.get_ref().is_none() {
-                    format!(
-                        "dial tcp {}: connect: connection refused",
-                        log_destination(route)
-                    )
-                } else {
-                    error.to_string()
-                };
-            format!("[TCP] dial {} error: {detail}", dial_label(route, source))
-        });
-    }
-
-    /// 记录 UDP 会话的拨号失败，`label` 由 [`dial_label`] 在路由后生成。
-    pub fn udp_dial_failed(&self, label: &str, error: &io::Error) {
-        self.publish_log(LogLevel::Warning, || {
-            format!("[UDP] dial {label} error: {error}")
-        });
     }
 
     pub fn register(self: &Arc<Self>, metadata: Metadata, mode: Mode) -> Guard {
@@ -353,6 +396,7 @@ impl Manager {
             cancelled,
             count_global,
             loopback: None,
+            outbounds: None,
         }
     }
 
@@ -388,6 +432,11 @@ impl Manager {
             "upTotal": self.upload.load(Ordering::Relaxed),
             "downTotal": self.download.load(Ordering::Relaxed)
         })
+    }
+
+    /// The number of tracked connections.
+    pub(crate) fn active(&self) -> usize {
+        self.connections.lock().unwrap().len()
     }
 
     pub async fn tick(self: Arc<Self>) {

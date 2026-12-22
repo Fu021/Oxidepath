@@ -13,15 +13,14 @@ use tokio_util::either::Either;
 use crate::{
     outbound::{UDP_FRAME_LIMIT, encode_socks_address, trojan_password_key},
     runtime::Snapshot,
-    tunnel::{Target, grpc, shadowaead, statistics::Manager},
+    tunnel::{Target, grpc, replay::Replay, shadowaead, statistics::Manager},
 };
 
 use super::{
     HANDSHAKE_TIMEOUT, Peer, RelayStream,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
-    tls,
-    websocket::{self, Replay},
+    tls, websocket,
 };
 
 pub(super) struct Server {
@@ -82,9 +81,9 @@ impl Server {
         if self.websocket_path.is_empty() && self.grpc_path.is_none() {
             return if let Some(tls) = &self.tls {
                 let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
-                self.forward_raw(stream, peer, snapshot, manager).await
+                Box::pin(self.forward_raw(stream, peer, snapshot, manager)).await
             } else {
-                self.forward_raw(stream, peer, snapshot, manager).await
+                Box::pin(self.forward_raw(stream, peer, snapshot, manager)).await
             };
         }
         let stream = match &self.tls {
@@ -215,6 +214,7 @@ impl Server {
                     ("Trojan", user),
                     Vec::new(),
                 )
+                .await?
                 .await;
         }
         relay_udp(client, peer, snapshot, manager, user).await

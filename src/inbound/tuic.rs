@@ -121,7 +121,7 @@ async fn forward_tcp(
     let identity = (INBOUND_TYPE, &session.user[..]);
     if Version::for_host(&target.host).is_some() || peer.mux_padding(&target).is_some() {
         session.respond(&mut send, true).await?;
-        let stream = quic::Stream::new(send, receive, session.clone(), 8 * 1024);
+        let stream = quic::Stream::new(send, receive, session.clone());
         return uot::dispatch(stream, target, peer, snapshot, manager, identity).await;
     }
     let mut prefix = Vec::new();
@@ -136,7 +136,7 @@ async fn forward_tcp(
         )
         .await;
     session.respond(&mut send, origin.is_ok()).await?;
-    let mut stream = quic::Stream::new(send, receive, session.clone(), 8 * 1024);
+    let mut stream = quic::Stream::new(send, receive, session.clone());
     relay_opened(&mut stream, origin?, &prefix).await
 }
 

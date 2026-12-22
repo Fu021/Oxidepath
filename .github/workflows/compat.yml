@@ -305,6 +305,15 @@ jobs:
       - name: Compare configuration check output
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/check_output_cases.py --candidate target/debug/oxidepath
+      - name: Compare sniffed HTTP, TLS and QUIC payloads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/sniffer_payload_cases.py --candidate target/debug/oxidepath
+      - name: Compare outbound TLS on the wire
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/tls_wire_cases.py --candidate target/debug/oxidepath
+      - name: Compare DNS failure logs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/dns_failure_log_cases.py --candidate target/debug/oxidepath
       - name: Compare sniffing failure expiry
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/sniffer_failure_age_cases.py --candidate target/debug/oxidepath

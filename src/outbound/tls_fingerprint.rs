@@ -74,6 +74,24 @@ const SAFARI_SIGNATURES: &[u16] = &[
 const SAFARI16_SIGNATURES: &[u16] = &[
     0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 ];
+/// Go `crypto/tls` defaults, in the order used when the CPU accelerates AES-GCM.
+const GO_CIPHERS: &[u16] = &[
+    0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a, 0xc014, 0x1301, 0x1302,
+    0x1303,
+];
+const GO_CIPHERS_NO_AES: &[u16] = &[
+    0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xc009, 0xc013, 0xc00a, 0xc014, 0x1303, 0x1301,
+    0x1302,
+];
+const GO_TLS12_CIPHERS: usize = 10;
+const GO_SIGNATURES: &[u16] = &[
+    0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603,
+];
+const GO_CERTIFICATE_SIGNATURES: &[u16] = &[
+    0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603, 0x0201, 0x0203,
+];
+/// Follows X25519MLKEM768 with SecP256r1MLKEM768 and SecP384r1MLKEM1024.
+const GO_GROUPS: &[u16] = &[4587, 4589, 29, 23, 24, 25];
 const NIST_GROUPS: &[u16] = &[29, 23, 24];
 const CHROME_PQ_GROUPS: &[u16] = &[25497, 29, 23, 24];
 const APPLE_GROUPS: &[u16] = &[29, 23, 24, 25];
@@ -100,6 +118,10 @@ pub(super) enum Profile {
     Qq,
     Randomized,
     UnsupportedPsk,
+    /// The Go `crypto/tls` hello that mihomo sends without a client fingerprint.
+    Go,
+    /// The same with TLS 1.2 as the maximum version, used by ShadowTLS v1.
+    GoTls12,
 }
 
 impl Profile {
@@ -191,6 +213,34 @@ impl Profile {
                 alpn: false,
                 versions: &[],
             },
+            Self::Go | Self::GoTls12 => {
+                let ciphers = if aes_gcm_accelerated() {
+                    GO_CIPHERS
+                } else {
+                    GO_CIPHERS_NO_AES
+                };
+                let tls12_only = matches!(self, Self::GoTls12);
+                Definition {
+                    ciphers: if tls12_only {
+                        &ciphers[..GO_TLS12_CIPHERS]
+                    } else {
+                        ciphers
+                    },
+                    signatures: GO_SIGNATURES,
+                    groups: if tls12_only { APPLE_GROUPS } else { GO_GROUPS },
+                    order: &[0, 11, 0xff01, 23, 18, 5, 10, 13, 50, 16, 43, 51],
+                    decompressors: &[],
+                    hybrid_share: !tls12_only,
+                    p256_share: false,
+                    raw_key_share: None,
+                    shuffle: false,
+                    grease: false,
+                    padding: false,
+                    tls12_only,
+                    alpn: false,
+                    versions: TLS12_AND_13,
+                }
+            }
             Self::Randomized => randomized_definition(),
             Self::UnsupportedPsk => Definition {
                 ciphers: &CHROME_CIPHERS,
@@ -298,6 +348,20 @@ impl Profile {
             },
         }
     }
+}
+
+/// Go's `hasAESGCMHardwareSupport`, which decides whether AES-GCM precedes ChaCha20.
+fn aes_gcm_accelerated() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("aes")
+        && std::arch::is_x86_feature_detected!("pclmulqdq")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("ssse3");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    false
 }
 
 struct RandomizedSpec {
@@ -519,6 +583,8 @@ impl ClientHelloCustomizer for ClientHello {
                         0x0603, 0x0201, 0x0203,
                     ],
                 )?);
+            } else if definition.order.contains(&50) {
+                exact.push(signature_extension(50, GO_CERTIFICATE_SIGNATURES)?);
             } else if definition.order.contains(&ECH) {
                 let (aead, length) = if definition.shuffle {
                     (1, 144 + 32 * rng.random_range(0..4))
@@ -765,6 +831,29 @@ impl Client {
     }
 }
 
+/// The configuration mihomo uses for a connection without a client fingerprint.
+pub(super) fn go_config(
+    directory: &Path,
+    options: &tls::Options<'_>,
+    profile: Profile,
+) -> io::Result<Arc<ClientConfig>> {
+    let mut settings = client_settings(directory, options)?;
+    settings.accept_secp256r1_mlkem768();
+    let mut config = if profile == Profile::GoTls12 {
+        settings.config_tls12()?
+    } else {
+        settings.config(None)?
+    };
+    configure(&mut config, profile, Mode::Tls);
+    config.alpn_protocols = options
+        .alpn
+        .unwrap_or_default()
+        .iter()
+        .map(|protocol| protocol.as_bytes().to_vec())
+        .collect();
+    Ok(Arc::new(config))
+}
+
 pub(super) struct ShadowV2Client {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -803,7 +892,7 @@ impl ShadowV2Client {
             shaped_tls::Stream::connect(stream, Arc::clone(&self.config), self.name.clone())
                 .await?;
         let (handshake, tls) = stream.into_inner();
-        handshake.into_shaped_stream(tls)
+        handshake.into_stream(tls)
     }
 }
 

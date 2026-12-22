@@ -1,0 +1,107 @@
+//! Returns freed heap memory to the system. The glibc allocator keeps the pages of a released
+//! configuration or a burst of connections, so the process would stay at its peak size.
+
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use tokio::{
+    sync::Notify,
+    time::{self, Instant},
+};
+
+use crate::tunnel::statistics::Manager;
+
+/// Lets the tasks that still hold replaced data finish first.
+const SETTLE: Duration = Duration::from_millis(500);
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Allocations of at least this size get their own mapping and return to the system when freed.
+/// Relay buffers stay below it, because they come and go with every burst of data.
+pub(crate) const MAPPED_BLOCK: usize = 36 * 1024;
+const _: () =
+    assert!(MAPPED_BLOCK > crate::tunnel::buffer::LARGE + crate::tunnel::buffer::HEADROOM);
+/// The number of closed connections that is worth a pass over the heap.
+const BURST: usize = 32;
+/// How long closed connections may keep state.
+const LINGER: Duration = Duration::from_secs(20);
+
+fn requested() -> &'static Notify {
+    static REQUESTED: OnceLock<Notify> = OnceLock::new();
+    REQUESTED.get_or_init(Notify::new)
+}
+
+/// Schedules a release after large structures were dropped.
+pub(crate) fn release_soon() {
+    requested().notify_one();
+}
+
+/// Whether enough connections closed since the last release, given the most seen since then.
+fn burst_over(peak: usize, active: usize) -> bool {
+    peak >= active + BURST && active <= peak / 2
+}
+
+pub(crate) async fn watch(manager: Arc<Manager>) {
+    let mut peak = 0;
+    // Some state lingers, such as sockets of the TUN stack that are still closing, so each
+    // release is followed by a second one.
+    let mut second_pass = None;
+    loop {
+        let asked = time::timeout(CHECK_INTERVAL, requested().notified())
+            .await
+            .is_ok();
+        let active = manager.active();
+        peak = peak.max(active);
+        if asked {
+            time::sleep(SETTLE).await;
+            second_pass = Some(Instant::now() + LINGER);
+        } else if burst_over(peak, active) {
+            second_pass = Some(Instant::now() + LINGER);
+        } else if second_pass.is_some_and(|due| due <= Instant::now()) {
+            second_pass = None;
+        } else {
+            continue;
+        }
+        peak = active;
+        let _ = tokio::task::spawn_blocking(trim).await;
+    }
+}
+
+/// Limits heap fragmentation. Call it before the first thread starts.
+///
+/// By default glibc gives every thread its own heap and, once large blocks are freed, stops
+/// mapping them separately, so each reload leaves a larger heap with more holes behind.
+pub(crate) fn configure() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` only sets allocator parameters, and no other thread runs yet.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_BLOCK as libc::c_int);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim() {
+    // SAFETY: `malloc_trim` takes the allocator's own locks and touches only free memory.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim() {}
+
+#[cfg(test)]
+mod tests {
+    use super::burst_over;
+
+    #[test]
+    fn releases_only_after_a_burst_of_connections() {
+        assert!(!burst_over(0, 0));
+        assert!(!burst_over(31, 0));
+        assert!(burst_over(32, 0));
+        assert!(!burst_over(100, 60));
+        assert!(burst_over(100, 50));
+        assert!(!burst_over(40, 20));
+    }
+}

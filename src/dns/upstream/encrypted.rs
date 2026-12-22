@@ -90,13 +90,6 @@ impl EncryptedTarget {
         if let Some(address) = self.address() {
             return Ok(vec![address]);
         }
-        let addresses = bootstrap.addresses(&self.host, self.port).await;
-        if addresses.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "encrypted DNS upstream could not be resolved",
-            ));
-        }
-        Ok(addresses)
+        bootstrap.addresses(&self.host, self.port).await
     }
 }

@@ -8,7 +8,7 @@ from controller_cases import LOOPBACK, SECRET
 from hysteria2_handshake_cases import start_connect
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, wait_for_stream
-from sniffer_cases import IP_OVERRIDE, SNIFF_HOST
+from sniffer_cases import IP_OVERRIDE, SNIFF_HOST, sniff_log
 from udp_cases import udp_socket, wait_for_udp
 
 
@@ -79,9 +79,9 @@ def exercise_sniffer_quic(binary, reference, running_service, socks_address):
                 config = {
                     "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
                     "rules": [f"DOMAIN,{SNIFF_HOST},DIRECT", "MATCH,DIRECT"], "hosts": {SNIFF_HOST: IP_OVERRIDE},
-                    "sniffer": settings,
+                    "sniffer": settings, "log-level": "debug",
                 }
-                with running_service(binary, json.dumps(config), proxy):
+                with running_service(binary, json.dumps(config), proxy) as directory:
                     wait_for_controller(controller)
                     wait_for_udp(ready_sender, proxy, ready_target, socks_address(*ready_target.getsockname()))
                     for packet in packets:
@@ -102,4 +102,5 @@ def exercise_sniffer_quic(binary, reference, running_service, socks_address):
                         "host": metadata["host"], "sniff-host": metadata["sniffHost"], "rule": observed["rule"],
                         "destination": metadata["destinationIP"], "reply-original-address": reply == b"\0\0\0" + address + b"response",
                     }
+                    results[f"sniffer-quic-log-{label}"] = sniff_log(directory, port)
     return results
