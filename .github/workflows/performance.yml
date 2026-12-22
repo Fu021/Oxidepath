@@ -1,15 +1,6 @@
 name: Performance comparison
 
 on:
-  push:
-    branches: [perf/anytls-baseline]
-    paths:
-      - .github/workflows/performance.yml
-      - benchmarks/bench*.py
-      - compat/**
-      - src/**
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
     inputs:
       baseline_ref:
@@ -36,7 +27,8 @@ jobs:
         replica: [1, 2]
     env:
       BASELINE_REF: ${{ inputs.baseline_ref || 'b5767462000a67222c2feda739484cffcbc693a7' }}
-      COMPARE_CANDIDATE: ${{ (github.event_name == 'push' || inputs.compare_candidate) && 'true' || 'false' }}
+      COMPARE_CANDIDATE: ${{ inputs.compare_candidate && 'true' || 'false' }}
+      CARGO_INCREMENTAL: 0
       GOMAXPROCS: 4
       TOKIO_WORKER_THREADS: 4
     steps:
@@ -44,38 +36,48 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Restore Cargo cache
-        id: cargo-cache
+      - name: Restore Cargo registry cache
+        id: cargo-registry-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+      - name: Restore Rust target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
             ${{ runner.temp }}/oxidepath-baseline-target/release
             ${{ runner.temp }}/oxidepath-candidate-target/release
-          key: perf-v2-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: perf-target-v3-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
           restore-keys: |
-            perf-v2-${{ matrix.os }}-rust1.95.0-
+            perf-target-v3-${{ matrix.os }}-rust1.95.0-
       - name: Build baseline and candidate
         id: build
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
-          mkdir -p "$RUNNER_TEMP/oxidepath-baseline"
+          mkdir -p "$RUNNER_TEMP/oxidepath-baseline" "$RUNNER_TEMP/oxidepath-bins"
           baseline_commit=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
           git archive "$baseline_commit" | tar -x -C "$RUNNER_TEMP/oxidepath-baseline"
           baseline_target="$RUNNER_TEMP/oxidepath-baseline-target"
           candidate_target="$RUNNER_TEMP/oxidepath-candidate-target"
           CARGO_TARGET_DIR="$baseline_target" cargo +1.95.0 build --release --locked \
             --manifest-path "$RUNNER_TEMP/oxidepath-baseline/Cargo.toml"
-          baseline_binary="$baseline_target/release/oxidepath"
+          cp "$baseline_target/release/oxidepath" "$RUNNER_TEMP/oxidepath-bins/baseline"
+          baseline_binary="$RUNNER_TEMP/oxidepath-bins/baseline"
           candidate_binary="$baseline_binary"
           candidate_commit="$baseline_commit"
           if [[ "$COMPARE_CANDIDATE" == true ]]; then
             CARGO_TARGET_DIR="$candidate_target" cargo +1.95.0 build --release --locked
-            candidate_binary="$candidate_target/release/oxidepath"
+            cp "$candidate_target/release/oxidepath" "$RUNNER_TEMP/oxidepath-bins/candidate"
+            candidate_binary="$RUNNER_TEMP/oxidepath-bins/candidate"
             candidate_commit="$GITHUB_SHA"
             if cmp -s "$baseline_binary" "$candidate_binary"; then
               echo "::error::Baseline and candidate produced identical binaries"
@@ -91,24 +93,43 @@ jobs:
             '{baseline: $baseline, candidate: $candidate, harness: $harness,
               compare_candidate: $compare_candidate, run: $run, attempt: $attempt, replica: $replica}' \
             > "$RUNNER_TEMP/benchmark-results/build.json"
-      - name: Save Cargo cache
-        if: matrix.replica == 1 && steps.cargo-cache.outputs.cache-hit != 'true'
+      - name: Save Cargo registry cache
+        if: matrix.replica == 1 && steps.build.outcome == 'success' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+          key: ${{ steps.cargo-registry-cache.outputs.cache-primary-key }}
+      - name: Prune crate outputs before caching
+        id: prune-target-cache
+        if: matrix.replica == 1 && steps.build.outcome == 'success' && steps.target-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for dir in "$RUNNER_TEMP/oxidepath-baseline-target/release" "$RUNNER_TEMP/oxidepath-candidate-target/release"; do
+            rm -rf "$dir/oxidepath" "$dir/oxidepath.d" "$dir/examples" "$dir/incremental" \
+              "$dir/build/oxidepath"* "$dir/deps/"*oxidepath* "$dir/.fingerprint/oxidepath-"*
+          done
+      - name: Save Rust target cache
+        if: steps.prune-target-cache.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
             ${{ runner.temp }}/oxidepath-baseline-target/release
             ${{ runner.temp }}/oxidepath-candidate-target/release
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
       - name: Measure direct network and resource use
         env:
           CANDIDATE_BINARY: ${{ steps.build.outputs.candidate_binary }}
         run: |
           baseline=()
           if [[ "$COMPARE_CANDIDATE" == true ]]; then
-            baseline=(--baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath")
+            baseline=(--baseline "$RUNNER_TEMP/oxidepath-bins/baseline")
           fi
           python3 benchmarks/bench.py \
             --candidate "$CANDIDATE_BINARY" "${baseline[@]}" \
@@ -122,7 +143,7 @@ jobs:
         run: |
           baseline=()
           if [[ "$COMPARE_CANDIDATE" == true ]]; then
-            baseline=(--baseline "$RUNNER_TEMP/oxidepath-baseline-target/release/oxidepath")
+            baseline=(--baseline "$RUNNER_TEMP/oxidepath-bins/baseline")
           fi
           python3 benchmarks/bench.py --suite anytls \
             --candidate "$CANDIDATE_BINARY" "${baseline[@]}" \

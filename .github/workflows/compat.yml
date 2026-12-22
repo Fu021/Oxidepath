@@ -14,10 +14,31 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Restore Cargo registry cache
+        id: cargo-registry-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+      - name: Restore Rust target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug
+          key: compat-target-v1-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
+          restore-keys: |
+            compat-target-v1-${{ matrix.os }}-rust1.95.0-
       - name: Install Rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
@@ -30,9 +51,89 @@ jobs:
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings
           cargo +1.95.0 test --locked
           cargo +1.95.0 build --locked --bins --examples
+      - name: Save Cargo registry cache
+        if: steps.build.outcome == 'success' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-registry-cache.outputs.cache-primary-key }}
+      - name: Stage out crate outputs before caching
+        id: target-cache-stage
+        if: steps.build.outcome == 'success' && steps.target-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=".cache-stage-oxidepath"
+          rm -rf "$stage"
+          mkdir -p "$stage/top" "$stage/build" "$stage/deps" "$stage/fingerprint"
+          for name in oxidepath oxidepath.d examples incremental; do
+            if [ -e "target/debug/$name" ]; then
+              mv "target/debug/$name" "$stage/top/"
+            fi
+          done
+          shopt -s nullglob
+          for p in target/debug/build/oxidepath*; do
+            mv "$p" "$stage/build/"
+          done
+          for p in target/debug/deps/*oxidepath*; do
+            mv "$p" "$stage/deps/"
+          done
+          for p in target/debug/.fingerprint/oxidepath-*; do
+            mv "$p" "$stage/fingerprint/"
+          done
+      - name: Save Rust target cache
+        if: steps.target-cache-stage.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+      - name: Restore staged crate outputs
+        if: always() && steps.target-cache-stage.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=".cache-stage-oxidepath"
+          shopt -s nullglob
+          for p in "$stage/top/"*; do
+            mv "$p" target/debug/
+          done
+          for p in "$stage/build/"*; do
+            mkdir -p target/debug/build
+            mv "$p" target/debug/build/
+          done
+          for p in "$stage/deps/"*; do
+            mkdir -p target/debug/deps
+            mv "$p" target/debug/deps/
+          done
+          for p in "$stage/fingerprint/"*; do
+            mkdir -p target/debug/.fingerprint
+            mv "$p" target/debug/.fingerprint/
+          done
+          rm -rf "$stage"
+      - name: Restore WireGuard fixture cache
+        id: wireguard-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug/wireguard_fixture
+          key: wg-fixture-v1-${{ matrix.os }}-${{ hashFiles('compat/wireguard_fixture/**') }}
       - name: Build the WireGuard loopback fixture
         id: wireguard
-        run: go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .
+        run: |
+          if [ ! -x "$PWD/target/debug/wireguard_fixture" ]; then
+            go -C compat/wireguard_fixture build -mod=readonly -o "$PWD/target/debug/wireguard_fixture" .
+          fi
+      - name: Save WireGuard fixture cache
+        if: steps.wireguard.outcome == 'success' && steps.wireguard-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug/wireguard_fixture
+          key: ${{ steps.wireguard-cache.outputs.cache-primary-key }}
       - name: Add a loopback alias for DNS tests
         run: echo '127.0.0.1 oxidepath-system-host.test' | sudo tee -a /etc/hosts >/dev/null
       - name: Enable user namespaces for compatibility tests
@@ -58,11 +159,38 @@ jobs:
           sudo mkdir -p /dev/net
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 666 /dev/net/tun
+      - name: Restore compatibility asset cache
+        id: compat-assets-cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            .cache/mihomo
+            .cache/easytier
+            .cache/hysteria-v1
+            .cache/zerotier
+            .cache/tailscale
+          key: compat-assets-v1-${{ runner.arch }}-${{ hashFiles('compat/*reference*.json') }}
+          restore-keys: |
+            compat-assets-v1-${{ runner.arch }}-
       - name: Compare with the official reference
+        id: official-reference
         if: ${{ !cancelled() && steps.namespaces.outcome == 'success' && steps.wireguard.outcome == 'success' }}
         run: |
           unshare --map-current-user --pid --fork --mount-proc --kill-child \
             python3 compat/run.py --candidate target/debug/oxidepath
+      - name: Save compatibility asset cache
+        if: ${{ !cancelled() && steps.official-reference.outcome == 'success' && steps.compat-assets-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            .cache/mihomo
+            .cache/easytier
+            .cache/hysteria-v1
+            .cache/zerotier
+            .cache/tailscale
+          key: ${{ steps.compat-assets-cache.outputs.cache-primary-key }}
       - name: Compare loopback detection
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/loopback_cases.py --candidate target/debug/oxidepath
@@ -237,6 +365,23 @@ jobs:
       - name: Compare TUN inbounds
         if: ${{ !cancelled() && steps.network.outcome == 'success' }}
         run: python3 compat/tun_cases.py --candidate target/debug/oxidepath
+      - name: Restore Rust Anything cache
+        id: rust-anything-cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cache/rust-anything
+          key: rust-anything-v1-${{ runner.arch }}-${{ hashFiles('compat/reference.json', 'compat/rust_anything/tools.json', 'compat/rust_anything/Cargo.lock') }}
+          restore-keys: |
+            rust-anything-v1-${{ runner.arch }}-
       - name: Replay Go component behavior with Rust Anything
+        id: rust-anything
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 -m compat.rust_anything.check
+      - name: Save Rust Anything cache
+        if: ${{ !cancelled() && steps.rust-anything.outcome == 'success' && steps.rust-anything-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cache/rust-anything
+          key: ${{ steps.rust-anything-cache.outputs.cache-primary-key }}
