@@ -13,7 +13,6 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use ipnet::IpNet;
 use lru::LruCache;
 use serde::Deserialize;
 use tokio::{
@@ -28,7 +27,7 @@ use crate::{
     ranges::U16Ranges,
     rules::{
         RuleSources,
-        geodata::{GeoIp, GeoSite},
+        lists::{AddressList, DomainList},
     },
 };
 
@@ -108,10 +107,10 @@ pub(crate) struct Sniffer {
     probes: Vec<Probe>,
     force_dns_mapping: bool,
     parse_pure_ip: bool,
-    force_domain: Domains,
-    skip_domain: Domains,
-    skip_source: Addresses,
-    skip_destination: Addresses,
+    force_domain: DomainList,
+    skip_domain: DomainList,
+    skip_source: AddressList,
+    skip_destination: AddressList,
     /// Failed TCP sniffs per destination and when the count expires. Like mihomo's LRU, a
     /// failure refreshes the age and a lookup does not.
     failures: Mutex<LruCache<SocketAddr, (u8, Instant)>>,
@@ -133,7 +132,7 @@ pub(crate) struct Detected {
 
 pub(crate) struct UdpProbe<'a> {
     initial: quic::Initial,
-    skip_domain: &'a Domains,
+    skip_domain: &'a DomainList,
     override_destination: bool,
 }
 
@@ -143,7 +142,7 @@ impl UdpProbe<'_> {
             return Ok(None);
         };
         let host = lower_simple(host.trim_end_matches('.'));
-        if !valid_host(&host) || self.skip_domain.matches(&host, config) {
+        if !valid_host(&host) || self.skip_domain.matches(&host, &config.rule_providers) {
             return Err(());
         }
         Ok(Some(Detected {
@@ -151,20 +150,6 @@ impl UdpProbe<'_> {
             override_destination: self.override_destination,
         }))
     }
-}
-
-#[derive(Default)]
-struct Domains {
-    patterns: DomainSet,
-    sites: Vec<GeoSite>,
-    rule_sets: Vec<String>,
-}
-
-#[derive(Default)]
-struct Addresses {
-    networks: Vec<IpNet>,
-    regions: Vec<GeoIp>,
-    rule_sets: Vec<String>,
 }
 
 impl RawSniffer {
@@ -195,23 +180,34 @@ impl RawSniffer {
                 })
                 .collect::<io::Result<Vec<_>>>()?
         };
+        // 与 mihomo 相同的解析次序，多处出错时报告同一条。
+        let force_domain = DomainList::parse(
+            &self.force_domain,
+            DomainSet::default(),
+            "sniffer.force-domain",
+            sources,
+        )?;
+        let skip_source =
+            AddressList::parse(&self.skip_src_address, "sniffer.skip-src-address", sources)
+                .map_err(|error| format!("error in skip-src-address, error:{error}"))?;
+        let skip_destination =
+            AddressList::parse(&self.skip_dst_address, "sniffer.skip-dst-address", sources)
+                .map_err(|error| format!("error in skip-dst-address, error:{error}"))?;
+        let skip_domain = DomainList::parse(
+            &self.skip_domain,
+            DomainSet::default(),
+            "sniffer.skip-domain",
+            sources,
+        )?;
         Ok(Sniffer {
             enabled: self.enable,
             probes,
             force_dns_mapping: self.force_dns_mapping,
             parse_pure_ip: self.parse_pure_ip,
-            force_domain: Domains::parse(self.force_domain, sources, "sniffer.force-domain")?,
-            skip_domain: Domains::parse(self.skip_domain, sources, "sniffer.skip-domain")?,
-            skip_source: Addresses::parse(
-                self.skip_src_address,
-                sources,
-                "sniffer.skip-src-address",
-            )?,
-            skip_destination: Addresses::parse(
-                self.skip_dst_address,
-                sources,
-                "sniffer.skip-dst-address",
-            )?,
+            force_domain,
+            skip_domain,
+            skip_source,
+            skip_destination,
             failures: Mutex::new(LruCache::new(FAILURE_CAPACITY)),
         })
     }
@@ -257,107 +253,6 @@ impl Probe {
         }
         self.ports.iter().any(|range| range.contains(port))
     }
-}
-
-impl Domains {
-    fn parse(
-        values: Vec<String>,
-        sources: RuleSources<'_>,
-        adapter: &str,
-    ) -> Result<Self, Box<dyn Error>> {
-        let mut result = Self::default();
-        for value in values {
-            match value.split_once(':') {
-                Some((kind, names)) if kind.eq_ignore_ascii_case("geosite") => {
-                    for name in names.split(',') {
-                        let site = sources.geodata.site(name)?;
-                        crate::rules::log_geosite(&site, name, adapter);
-                        result.sites.push(site);
-                    }
-                }
-                Some((kind, names)) if kind.eq_ignore_ascii_case("rule-set") => {
-                    result.rule_sets.extend(rule_sets(names, sources, true)?);
-                }
-                _ if !result.patterns.insert(&value) => {
-                    return Err(format!("invalid sniffer domain pattern {value:?}").into());
-                }
-                _ => {}
-            }
-        }
-        Ok(result)
-    }
-
-    fn matches(&self, host: &str, config: &Config) -> bool {
-        !host.is_empty()
-            && (self.patterns.contains(host)
-                || self.sites.iter().any(|site| site.matches(host))
-                || self
-                    .rule_sets
-                    .iter()
-                    .any(|name| config.rule_providers[name].matches_domain(host)))
-    }
-}
-
-impl Addresses {
-    fn parse(
-        values: Vec<String>,
-        sources: RuleSources<'_>,
-        adapter: &str,
-    ) -> Result<Self, Box<dyn Error>> {
-        let mut result = Self::default();
-        for value in values {
-            match value.split_once(':') {
-                Some((kind, names)) if kind.eq_ignore_ascii_case("geoip") => {
-                    for name in names.split(',') {
-                        let region = sources.geodata.ip(name)?;
-                        crate::rules::log_geoip(&region, adapter);
-                        result.regions.push(region);
-                    }
-                }
-                Some((kind, names)) if kind.eq_ignore_ascii_case("rule-set") => {
-                    result.rule_sets.extend(rule_sets(names, sources, false)?);
-                }
-                _ => result.networks.push(value.parse()?),
-            }
-        }
-        result.networks = IpNet::aggregate(&result.networks);
-        Ok(result)
-    }
-
-    fn matches(&self, ip: IpAddr, config: &Config) -> bool {
-        self.networks.iter().any(|network| network.contains(&ip))
-            || self.regions.iter().any(|region| region.matches(ip))
-            || self
-                .rule_sets
-                .iter()
-                .any(|name| config.rule_providers[name].matches_ip(ip))
-    }
-}
-
-fn rule_sets(
-    names: &str,
-    sources: RuleSources<'_>,
-    domains: bool,
-) -> Result<Vec<String>, Box<dyn Error>> {
-    names
-        .split(',')
-        .map(|name| {
-            let provider = sources
-                .providers
-                .get(name)
-                .ok_or_else(|| format!("unknown sniffer rule set {name:?}"))?;
-            let supported = if domains {
-                provider.supports_domain_matching()
-            } else {
-                provider.supports_ip_matching()
-            };
-            if !supported {
-                return Err(format!("incompatible sniffer rule set {name:?}").into());
-            }
-            provider.warn_partial(if domains { "domain" } else { "ip" });
-            Ok(name.to_owned())
-        })
-        .collect()
 }
 
 impl Sniffer {
@@ -469,7 +364,7 @@ impl Sniffer {
         prefix: &mut Vec<u8>,
         http: Option<&Probe>,
         tls: Option<&Probe>,
-        skip_domain: &Domains,
+        skip_domain: &DomainList,
         config: &Config,
     ) -> Sniffed {
         if prefix.is_empty() {
@@ -492,7 +387,7 @@ impl Sniffer {
             match result {
                 Ok(Some(host)) => {
                     let host = lower_simple(host.trim_end_matches('.'));
-                    if !valid_host(&host) || skip_domain.matches(&host, config) {
+                    if !valid_host(&host) || skip_domain.matches(&host, &config.rule_providers) {
                         return Sniffed::Skipped;
                     }
                     return Sniffed::Found(Detected {
@@ -509,14 +404,16 @@ impl Sniffer {
     /// Whether `force-domain` matches the target host or the host recovered from its address.
     fn forced(&self, target: &Target, config: &Config, resolver: Option<&Resolver>) -> bool {
         let Ok(address) = target.host.parse::<IpAddr>() else {
-            return self.force_domain.matches(&target.host, config);
+            return self
+                .force_domain
+                .matches(&target.host, &config.rule_providers);
         };
         match resolver
             .and_then(|resolver| resolver.recover_host(address.to_canonical()).ok())
             .flatten()
         {
             Some(MappedHost::Real(host) | MappedHost::Fake(host)) => {
-                self.force_domain.matches(&host, config)
+                self.force_domain.matches(&host, &config.rule_providers)
             }
             None => false,
         }
@@ -531,21 +428,27 @@ impl Sniffer {
     ) -> bool {
         config.settings().sniffing
             && self.enabled
-            && !self.skip_source.matches(source.to_canonical(), config)
+            && !self
+                .skip_source
+                .matches(source.to_canonical(), &config.rule_providers)
             && self.should_probe(target, config, resolver)
     }
 
     fn should_probe(&self, target: &Target, config: &Config, resolver: Option<&Resolver>) -> bool {
         let Ok(address) = target.host.parse::<IpAddr>() else {
-            return config
-                .hosts
-                .resolve(&target.host)
-                .1
-                .is_none_or(|address| !self.skip_destination.matches(address, config))
-                && self.force_domain.matches(&target.host, config);
+            return config.hosts.resolve(&target.host).1.is_none_or(|address| {
+                !self
+                    .skip_destination
+                    .matches(address, &config.rule_providers)
+            }) && self
+                .force_domain
+                .matches(&target.host, &config.rule_providers);
         };
         let address = address.to_canonical();
-        if self.skip_destination.matches(address, config) {
+        if self
+            .skip_destination
+            .matches(address, &config.rule_providers)
+        {
             return false;
         }
         match resolver
@@ -553,9 +456,11 @@ impl Sniffer {
             .flatten()
         {
             Some(MappedHost::Real(host)) => {
-                self.force_dns_mapping || self.force_domain.matches(&host, config)
+                self.force_dns_mapping || self.force_domain.matches(&host, &config.rule_providers)
             }
-            Some(MappedHost::Fake(host)) => self.force_domain.matches(&host, config),
+            Some(MappedHost::Fake(host)) => {
+                self.force_domain.matches(&host, &config.rule_providers)
+            }
             None => self.parse_pure_ip,
         }
     }

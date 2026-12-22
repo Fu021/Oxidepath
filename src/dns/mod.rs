@@ -316,7 +316,7 @@ impl RawDnsConfig {
         let skipped_fallback = (matches!(self.enhanced_mode, EnhancedMode::FakeIp)
             && !matches!(self.fake_ip_filter_mode, FilterMode::Rule))
         .then(|| self.fallback.clone());
-        let upstreams = Upstreams::parse(
+        let mut upstreams = Upstreams::parse(
             &mut self,
             sources,
             listen.as_ref().map(|listen| listen.address),
@@ -331,13 +331,18 @@ impl RawDnsConfig {
             if ipv4.is_none() && ipv6.is_none() {
                 return Err("fake-ip mode requires at least one address range".into());
             }
-            if let Some(values) = skipped_fallback {
-                upstream::warn_fake_ip_skipped(&values);
-            }
+            let seed = skipped_fallback
+                .map(|values| upstream::fake_ip_seed(&values))
+                .unwrap_or_default();
             Some(FakeIpConfig {
                 ipv4,
                 ipv6,
-                filter: Filter::parse(self.fake_ip_filter_mode, self.fake_ip_filter, sources)?,
+                filter: Filter::parse(
+                    std::mem::take(&mut self.fake_ip_filter_mode),
+                    std::mem::take(&mut self.fake_ip_filter),
+                    seed,
+                    sources,
+                )?,
                 ttl: self.fake_ip_ttl.max(1) as u32,
                 store_ipv4: store_fake_ip.then(|| directory.join("oxidepath-fakeip.json")),
                 store_ipv6: store_fake_ip.then(|| directory.join("oxidepath-fakeip6.json")),
@@ -345,6 +350,7 @@ impl RawDnsConfig {
         } else {
             None
         };
+        upstreams.parse_fallback(&mut self, sources.geodata)?;
         Ok(Some(DnsConfig {
             listen,
             listen_errors,

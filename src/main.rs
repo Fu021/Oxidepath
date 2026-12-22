@@ -7,6 +7,7 @@ mod dns;
 mod egress;
 mod files;
 mod go_base64;
+mod go_netip;
 mod go_regexp;
 mod go_url;
 mod http_files;

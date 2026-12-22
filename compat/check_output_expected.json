@@ -96,6 +96,123 @@
       "configuration file <dir>/duplicate-proxy.yaml test failed"
     ]
   },
+  "fake-ip-list-bad-domain": {
+    "errors": [
+      "dns.fake-ip-filter[1]: invalid domain \"a..b\": label 2 is empty"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-list-bad-domain.yaml test failed"
+    ]
+  },
+  "fake-ip-list-ipcidr-set": {
+    "errors": [
+      "dns.fake-ip-filter[0] \"rule-set:ip\": rule provider type error, expect domain,actual IPCIDR"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-list-ipcidr-set.yaml test failed"
+    ]
+  },
+  "fake-ip-list-missing-set": {
+    "errors": [
+      "dns.fake-ip-filter[1] \"rule-set:nope\": not found rule-set: nope"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-list-missing-set.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-bad-action": {
+    "errors": [
+      "dns.fake-ip-filter[0] [DOMAIN,a.test,bogus] error: invalid action 'bogus', must be 'fake-ip' or 'real-ip'"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-bad-action.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-default": {
+    "errors": [
+      "dns.fake-ip-filter[0] [dns.msftncsi.com] error: invalid action '', must be 'fake-ip' or 'real-ip'"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-default.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-empty-payload": {
+    "errors": [
+      "dns.fake-ip-filter[0] [DOMAIN,,fake-ip] error: missing subsequent parameters: DOMAIN"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-empty-payload.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-ip-type": {
+    "errors": [
+      "dns.fake-ip-filter[0] [IP-CIDR,192.0.2.0/24,fake-ip] error: rule type 'IP-CIDR' not supported, only domain-based rules allowed"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-ip-type.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-ipcidr-set": {
+    "errors": [
+      "dns.fake-ip-filter[0] [RULE-SET,ip,real-ip] error: rule-set behavior is IPCIDR, must be domain or classical"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-ipcidr-set.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-logic": {
+    "errors": [
+      "dns.fake-ip-filter[0] [AND,((DOMAIN,a.test)),fake-ip] error: rule type 'AND' not supported, only domain-based rules allowed"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-logic.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-missing-set": {
+    "errors": [
+      "dns.fake-ip-filter[0] [RULE-SET,nope,fake-ip] error: rule-set 'nope' not found"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-missing-set.yaml test failed"
+    ]
+  },
+  "fake-ip-rule-unknown-type": {
+    "errors": [
+      "dns.fake-ip-filter[0] [BOGUS,x,fake-ip] error: unsupported rule type: BOGUS"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fake-ip-rule-unknown-type.yaml test failed"
+    ]
+  },
+  "fallback-filter-domain": {
+    "errors": [
+      "DNS FallbackDomain[1] format error: invalid domain \"a..b\": label 2 is empty"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fallback-filter-domain.yaml test failed"
+    ]
+  },
+  "fallback-filter-ipcidr": {
+    "errors": [
+      "DNS FallbackIP[1] format error: netip.ParsePrefix(\"1.2.3/8\"): ParseAddr(\"1.2.3\"): IPv4 address too short"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/fallback-filter-ipcidr.yaml test failed"
+    ]
+  },
   "group-empty": {
     "errors": [
       "proxy group[0]: g: `use` or `proxies` missing"
@@ -333,6 +450,60 @@
     "exit": 1,
     "tail": [
       "configuration file <dir>/snell-version-string.yaml test failed"
+    ]
+  },
+  "sniffer-list-force-domain": {
+    "errors": [
+      "sniffer.force-domain[1]: invalid domain \"a..b\": label 2 is empty"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-force-domain.yaml test failed"
+    ]
+  },
+  "sniffer-list-order": {
+    "errors": [
+      "error in skip-dst-address, error:netip.ParsePrefix(\"x\"): no '/'"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-order.yaml test failed"
+    ]
+  },
+  "sniffer-list-skip-domain-set": {
+    "errors": [
+      "sniffer.skip-domain[0] \"rule-set:nope\": not found rule-set: nope"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-skip-domain-set.yaml test failed"
+    ]
+  },
+  "sniffer-list-skip-dst-address": {
+    "errors": [
+      "error in skip-dst-address, error:netip.ParsePrefix(\"192.0.2.1/33\"): prefix length out of range"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-skip-dst-address.yaml test failed"
+    ]
+  },
+  "sniffer-list-skip-dst-domain-set": {
+    "errors": [
+      "error in skip-dst-address, error:rule provider type error, expect ipcidr,actual Domain"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-skip-dst-domain-set.yaml test failed"
+    ]
+  },
+  "sniffer-list-skip-src-address": {
+    "errors": [
+      "error in skip-src-address, error:netip.ParsePrefix(\"x\"): no '/'"
+    ],
+    "exit": 1,
+    "tail": [
+      "configuration file <dir>/sniffer-list-skip-src-address.yaml test failed"
     ]
   },
   "sniffer-unknown": {

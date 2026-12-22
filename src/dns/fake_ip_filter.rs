@@ -1,7 +1,9 @@
 use std::{collections::HashMap, error::Error};
 
 use super::hosts::DomainSet;
-use crate::rules::{Condition, RuleSources, geodata::GeoSite, provider::RuleProvider};
+use crate::rules::{
+    Condition, Match, RuleSources, geodata::GeoSite, lists::DomainList, provider::RuleProvider,
+};
 
 #[derive(Default)]
 pub(super) enum FilterMode {
@@ -39,9 +41,11 @@ enum Matcher {
 }
 
 impl Filter {
+    /// `seed` holds the fallback addresses mihomo adds to the blacklist and whitelist sets.
     pub(super) fn parse(
         mode: FilterMode,
         values: Vec<String>,
+        seed: DomainSet,
         sources: RuleSources<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         Ok(match mode {
@@ -50,43 +54,18 @@ impl Filter {
                     .iter()
                     .enumerate()
                     .map(|(index, value)| {
-                        Rule::parse(value, sources)
-                            .map_err(|error| format!("dns.fake-ip-filter[{index}]: {error}"))
+                        Rule::parse(value, sources).map_err(|error| {
+                            format!("dns.fake-ip-filter[{index}] [{value}] error: {error}")
+                        })
                     })
                     .collect::<Result<_, _>>()?,
             ),
             FilterMode::Blacklist | FilterMode::Whitelist => {
-                let mut patterns = DomainSet::default();
-                let mut rule_sets = Vec::new();
-                let mut geosites = Vec::new();
-                for value in values {
-                    let mut fields = value.split(':');
-                    let prefix = fields.next().unwrap_or_default();
-                    match (prefix.to_ascii_lowercase().as_str(), fields.next()) {
-                        ("rule-set", Some(names)) => {
-                            for name in names.split(',') {
-                                let name = rule_set(name, sources.providers)?;
-                                sources.providers[&name].warn_partial("domain");
-                                rule_sets.push(name);
-                            }
-                        }
-                        ("geosite", Some(names)) => {
-                            for name in names.split(',') {
-                                let site = sources.geodata.site(name)?;
-                                crate::rules::log_geosite(&site, name, "dns.fake-ip-filter");
-                                geosites.push(site);
-                            }
-                        }
-                        _ if !patterns.insert(&value) => {
-                            return Err(format!("invalid domain pattern {value:?}").into());
-                        }
-                        _ => {}
-                    }
-                }
+                let list = DomainList::parse(&values, seed, "dns.fake-ip-filter", sources)?;
                 Self::Domains {
-                    patterns,
-                    rule_sets,
-                    geosites,
+                    patterns: list.patterns,
+                    rule_sets: list.rule_sets,
+                    geosites: list.sites,
                     synthesize_matches: matches!(mode, FilterMode::Whitelist),
                 }
             }
@@ -123,43 +102,59 @@ impl Filter {
 }
 
 impl Rule {
-    fn parse(text: &str, sources: RuleSources<'_>) -> Result<Self, Box<dyn Error>> {
-        let fields: Vec<_> = text
-            .split(',')
-            .map(|field| field.trim_matches(' '))
-            .collect();
+    /// mihomo `parseFakeIPRules`：按 `ParseRulePayload(规则, true)` 拆分后先查动作，
+    /// 再查规则集，最后解析规则并要求为域名类规则或 `MATCH`。
+    fn parse(text: &str, sources: RuleSources<'_>) -> Result<Self, String> {
+        let fields: Vec<_> = text.split(',').map(str::trim).collect();
         let kind = fields[0].to_ascii_uppercase();
-        let mut classical = None;
-        let (matcher, action) = match (kind.as_str(), &fields[1..]) {
-            ("MATCH", [action, ..]) => (Matcher::Any, *action),
-            ("DOMAIN-REGEX", [payload @ .., action]) => (
-                Matcher::Domain(Condition::parse_domain(
-                    &kind,
-                    &payload.join(","),
-                    sources.geodata,
-                )?),
-                *action,
-            ),
-            ("RULE-SET", [name, action, ..]) => {
-                let name = rule_set(name, sources.providers)?;
-                classical = Some(name.clone());
-                (Matcher::RuleSet(name), *action)
+        let (payload, action, parameters) = match (kind.as_str(), &fields[1..]) {
+            (_, []) => (String::new(), "", &[][..]),
+            ("MATCH", [action, ..]) => (String::new(), *action, &[][..]),
+            (kind, [rest @ .., action]) if crate::rules::joins_payload(kind) => {
+                (rest.join(","), *action, &[][..])
             }
-            (_, [payload, action, ..]) => {
-                let condition = Condition::parse_domain(&kind, payload, sources.geodata)?;
-                condition.log_initial(payload, action);
-                (Matcher::Domain(condition), *action)
-            }
-            _ => return Err("missing fake-IP filter rule payload or action".into()),
+            (_, [payload]) => ((*payload).to_owned(), "", &[][..]),
+            (_, [payload, action, parameters @ ..]) => ((*payload).to_owned(), *action, parameters),
         };
-        let synthesize = match action.to_ascii_lowercase().as_str() {
+        let action = action.to_ascii_lowercase();
+        let synthesize = match action.as_str() {
             "fake-ip" => true,
             "real-ip" => false,
-            _ => return Err(format!("invalid fake-IP filter action {action:?}").into()),
+            _ => {
+                return Err(format!(
+                    "invalid action '{action}', must be 'fake-ip' or 'real-ip'"
+                ));
+            }
         };
-        if let Some(name) = classical {
-            sources.providers[&name].warn_fake_ip_rule();
+        if kind == "RULE-SET" {
+            let provider = sources
+                .providers
+                .get(&payload)
+                .ok_or_else(|| format!("rule-set '{payload}' not found"))?;
+            if !provider.supports_domain_matching() {
+                return Err(format!(
+                    "rule-set behavior is {}, must be domain or classical",
+                    provider.behavior_name()
+                ));
+            }
+            provider.warn_fake_ip_rule();
         }
+        let matcher = if kind == "MATCH" {
+            Matcher::Any
+        } else {
+            match Match::parse(&kind, &payload, parameters, sources).map_err(|e| e.to_string())? {
+                Match::RuleSet { name, .. } => Matcher::RuleSet(name),
+                Match::Condition(condition) if is_domain_rule(&kind) => {
+                    condition.log_initial(&payload, &action);
+                    Matcher::Domain(condition)
+                }
+                _ => {
+                    return Err(format!(
+                        "rule type '{kind}' not supported, only domain-based rules allowed"
+                    ));
+                }
+            }
+        };
         Ok(Self {
             matcher,
             synthesize,
@@ -167,15 +162,14 @@ impl Rule {
     }
 }
 
-fn rule_set(
-    name: &str,
-    providers: &HashMap<String, RuleProvider>,
-) -> Result<String, Box<dyn Error>> {
-    let provider = providers
-        .get(name)
-        .ok_or_else(|| format!("unknown rule set {name:?}"))?;
-    if !provider.supports_domain_matching() {
-        return Err(format!("expected a domain or classical rule set: {name:?}").into());
-    }
-    Ok(name.to_owned())
+fn is_domain_rule(kind: &str) -> bool {
+    matches!(
+        kind,
+        "DOMAIN"
+            | "DOMAIN-SUFFIX"
+            | "DOMAIN-KEYWORD"
+            | "DOMAIN-REGEX"
+            | "DOMAIN-WILDCARD"
+            | "GEOSITE"
+    )
 }

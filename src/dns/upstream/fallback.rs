@@ -50,44 +50,54 @@ impl Fallback {
         if config.fallback.is_empty() {
             return Ok(None);
         }
+        // 与 mihomo 相同，fallback 过滤条件在 DNS 其余配置之后解析。
         let filter = &mut config.fallback_filter;
         let geoip = filter
             .geoip
             .then(|| geodata.ip(&filter.geoip_code))
             .transpose()
-            .map_err(|error| format!("dns.fallback-filter.geoip: {error}"))?;
+            .map_err(|error| format!("load GeoIP dns fallback filter error, {error}"))?;
         if let Some(region) = &geoip {
             crate::rules::log_geoip(region, "dns.fallback-filter.geoip");
         }
         let networks = filter
             .ipcidr
             .iter()
-            .map(|value| {
-                value.parse().map_err(|error| {
-                    format!("invalid dns.fallback-filter.ipcidr {value:?}: {error}")
-                })
+            .enumerate()
+            .map(|(index, value)| {
+                crate::go_netip::parse_prefix(value)
+                    .map_err(|error| format!("DNS FallbackIP[{index}] format error: {error}"))
             })
             .collect::<Result<Vec<IpNet>, _>>()?;
-        let domains = DomainSet::parse(std::mem::take(&mut filter.domain))?;
+        let mut domains = DomainSet::default();
+        for (index, value) in filter.domain.iter().enumerate() {
+            domains
+                .try_insert(value)
+                .map_err(|error| format!("DNS FallbackDomain[{index}] format error: {error}"))?;
+        }
         if !filter.geosite.is_empty() {
             crate::logging::print(
                 crate::config::LogLevel::Warning,
                 "replace fallback-filter.geosite with nameserver-policy, it will be removed in the future",
             );
         }
+        let geosites = filter
+            .geosite
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let site = geodata.site(name).map_err(|error| {
+                    format!("DNS FallbackGeosite[{index}] format error: {error}")
+                })?;
+                crate::rules::log_geosite(&site, name, "dns.fallback-filter.geosite");
+                Ok::<_, String>(site)
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Some(Self {
             servers,
             lazy_query: config.fallback_lazy_query,
             domains,
-            geosites: filter
-                .geosite
-                .iter()
-                .map(|name| {
-                    let site = geodata.site(name)?;
-                    crate::rules::log_geosite(&site, name, "dns.fallback-filter.geosite");
-                    Ok::<_, Box<dyn Error>>(site)
-                })
-                .collect::<Result<_, _>>()?,
+            geosites,
             geoip,
             networks: IpNet::aggregate(&networks),
         }))
@@ -116,7 +126,8 @@ impl Fallback {
 
 /// mihomo 在 fake-ip 黑白名单模式下把非 IP 的 fallback 地址加入过滤域名集，
 /// 无法插入的地址只记一条告警。地址按 mihomo `parseNameServer` 的 `Addr` 还原。
-pub(in crate::dns) fn warn_fake_ip_skipped(values: &[String]) {
+pub(in crate::dns) fn fake_ip_seed(values: &[String]) -> DomainSet {
+    let mut set = DomainSet::default();
     let mut seen = Vec::new();
     for value in values {
         let Some(key) = go_nameserver_addr(value) else {
@@ -126,18 +137,16 @@ pub(in crate::dns) fn warn_fake_ip_skipped(values: &[String]) {
             continue;
         }
         if key.1.parse::<std::net::IpAddr>().is_err()
-            && let Err(reason) = crate::dns::domain::validate_domain_pattern(&key.1)
+            && let Err(error) = set.try_insert(&key.1)
         {
             crate::logging::print(
                 crate::config::LogLevel::Warning,
-                &format!(
-                    "skip fallback nameserver in fake-ip filter: invalid domain {}: {reason}",
-                    crate::logging::go_quote(&key.1)
-                ),
+                &format!("skip fallback nameserver in fake-ip filter: {error}"),
             );
         }
         seen.push(key);
     }
+    set
 }
 
 /// 返回 (网络类型与片段, 地址)，前者只用于与 mihomo 一样去重。

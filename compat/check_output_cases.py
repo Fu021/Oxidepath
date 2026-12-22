@@ -65,6 +65,45 @@ CASES = {
                                              "default-nameserver": ["udp://dial.test"]}}),
     "dns-default-empty": json.dumps({"dns": {"enable": True, "nameserver": ["1.1.1.1"], "default-nameserver": []}}),
     "dns-nameserver-empty": json.dumps({"dns": {"enable": True}}),
+    **{f"fake-ip-rule-{label}": json.dumps({
+        "rule-providers": {"ip": {"type": "inline", "behavior": "ipcidr", "payload": ["192.0.2.0/24"]}},
+        "dns": {"enable": True, "enhanced-mode": "fake-ip", "fake-ip-filter-mode": "rule", **filter},
+    }) for label, filter in {
+        "default": {},
+        "bad-action": {"fake-ip-filter": ["DOMAIN,a.test,bogus"]},
+        "missing-set": {"fake-ip-filter": ["RULE-SET,nope,fake-ip"]},
+        "ipcidr-set": {"fake-ip-filter": ["RULE-SET,ip,real-ip"]},
+        "ip-type": {"fake-ip-filter": ["IP-CIDR,192.0.2.0/24,fake-ip"]},
+        "unknown-type": {"fake-ip-filter": ["BOGUS,x,fake-ip"]},
+        "logic": {"fake-ip-filter": ["AND,((DOMAIN,a.test)),fake-ip"]},
+        "empty-payload": {"fake-ip-filter": ["DOMAIN,,fake-ip"]},
+    }.items()},
+    **{f"fake-ip-list-{label}": json.dumps({
+        "rule-providers": {"ip": {"type": "inline", "behavior": "ipcidr", "payload": ["192.0.2.0/24"]}},
+        "dns": {"enable": True, "enhanced-mode": "fake-ip", "fake-ip-filter": values},
+    }) for label, values in {
+        "bad-domain": ["ok.test", "a..b"],
+        "missing-set": ["ok.test", "rule-set:nope"],
+        "ipcidr-set": ["rule-set:ip"],
+    }.items()},
+    **{f"sniffer-list-{label}": json.dumps({
+        "rule-providers": {"d": {"type": "inline", "behavior": "domain", "payload": ["a.test"]}},
+        "sniffer": {"enable": True, "sniff": {"TLS": {"ports": [443]}}, **lists},
+    }) for label, lists in {
+        "force-domain": {"force-domain": ["+.ok.test", "a..b"]},
+        "skip-domain-set": {"skip-domain": ["rule-set:nope"]},
+        "skip-src-address": {"skip-src-address": ["192.0.2.0/24", "x"]},
+        "skip-dst-address": {"skip-dst-address": ["192.0.2.1/33"]},
+        "skip-dst-domain-set": {"skip-dst-address": ["rule-set:d"]},
+        "order": {"skip-domain": ["a..b"], "skip-dst-address": ["x"]},
+    }.items()},
+    **{f"fallback-filter-{label}": json.dumps({
+        "dns": {"enable": True, "nameserver": ["1.1.1.1"], "fallback": ["8.8.8.8"],
+                "fallback-filter": {"geoip": False, **options}},
+    }) for label, options in {
+        "ipcidr": {"ipcidr": ["192.0.2.0/24", "1.2.3/8"]},
+        "domain": {"domain": ["+.ok.test", "a..b"]},
+    }.items()},
     "sniffer-unknown": json.dumps({"sniffer": {"enable": True, "sniff": {"BOGUS": {"ports": [1]}}}}),
     "sniffer-unknown-sniffing": json.dumps({"sniffer": {"enable": True, "sniffing": ["tls", "bogus"]}}),
     "dns-respect-rules": json.dumps({"dns": {"enable": True, "nameserver": ["1.1.1.1"], "respect-rules": True}}),

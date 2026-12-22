@@ -330,6 +330,10 @@ impl RuleProvider {
         Arc::clone(&self.state.read().unwrap().rules)
     }
 
+    pub(crate) fn behavior_name(&self) -> &'static str {
+        self.behavior.name()
+    }
+
     pub(crate) fn supports_domain_matching(&self) -> bool {
         !matches!(self.behavior, Behavior::Ipcidr)
     }

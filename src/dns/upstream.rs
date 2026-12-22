@@ -35,7 +35,7 @@ mod tls;
 mod wrapper;
 
 use fallback::Fallback;
-pub(super) use fallback::{RawFallbackFilter, warn_fake_ip_skipped};
+pub(super) use fallback::{RawFallbackFilter, fake_ip_seed};
 pub(crate) use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
@@ -294,6 +294,8 @@ pub(super) struct Upstreams {
     policy: Option<Policy>,
     proxy_policy: Option<Policy>,
     fallback: Option<Fallback>,
+    /// Fallback servers awaiting their filter, which mihomo parses after the rest of `dns`.
+    pending_fallback: Vec<Arc<Server>>,
 }
 
 struct Bootstrap {
@@ -413,7 +415,8 @@ impl Upstreams {
             proxy,
             proxy_policy,
             policy,
-            fallback: Fallback::parse(fallback_servers, config, sources.geodata)?,
+            fallback: None,
+            pending_fallback: fallback_servers,
             bootstrap: Arc::new_cyclic(|weak| Bootstrap {
                 weak: weak.clone(),
                 resolver: OnceLock::new(),
@@ -426,6 +429,16 @@ impl Upstreams {
                 cache_size: config.resolved_cache_max_size(),
             }),
         })
+    }
+
+    pub(super) fn parse_fallback(
+        &mut self,
+        config: &mut RawDnsConfig,
+        geodata: &crate::rules::geodata::Geodata,
+    ) -> Result<(), Box<dyn Error>> {
+        let servers = std::mem::take(&mut self.pending_fallback);
+        self.fallback = Fallback::parse(servers, config, geodata)?;
+        Ok(())
     }
 
     pub(super) fn bind_resolver(&self, resolver: Weak<Resolver>) {

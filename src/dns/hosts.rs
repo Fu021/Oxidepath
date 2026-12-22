@@ -170,18 +170,18 @@ impl<Value: Clone> DomainMap<Value> {
 }
 
 impl DomainSet {
-    pub fn parse(patterns: Vec<String>) -> Result<Self, Box<dyn Error>> {
-        let mut set = Self::default();
-        for pattern in patterns {
-            if !set.insert(&pattern) {
-                return Err(format!("invalid domain pattern {pattern:?}").into());
-            }
-        }
-        Ok(set)
-    }
-
     pub fn insert(&mut self, pattern: &str) -> bool {
         self.0.insert(pattern, ()).is_ok()
+    }
+
+    /// Like mihomo's `DomainSetBuilder.Insert`, failing with `invalid domain "…": reason`.
+    pub(crate) fn try_insert(&mut self, pattern: &str) -> Result<(), String> {
+        self.0.insert(pattern, ()).map_err(|reason| {
+            format!(
+                "invalid domain {}: {reason}",
+                crate::logging::go_quote(pattern)
+            )
+        })
     }
 
     pub fn contains(&self, host: &str) -> bool {

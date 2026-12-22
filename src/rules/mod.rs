@@ -1,4 +1,5 @@
 pub(crate) mod geodata;
+pub(crate) mod lists;
 mod logical;
 pub(crate) mod provider;
 
@@ -636,7 +637,7 @@ fn wildcard_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// mihomo 中负载可含逗号、不带参数的规则类型。
-fn joins_payload(kind: &str) -> bool {
+pub(crate) fn joins_payload(kind: &str) -> bool {
     matches!(
         kind,
         "NOT"
@@ -704,7 +705,7 @@ impl Match {
         }
     }
 
-    fn parse(
+    pub(crate) fn parse(
         kind: &str,
         payload: &str,
         parameters: &[&str],
