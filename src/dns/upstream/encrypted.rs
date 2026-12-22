@@ -4,7 +4,6 @@ use std::{
 };
 
 use percent_encoding::percent_decode_str;
-use tokio_rustls::rustls::pki_types::ServerName;
 use url::{Host, Url};
 
 use super::Bootstrap;
@@ -67,7 +66,6 @@ impl EncryptedTarget {
                 ));
             }
         };
-        ServerName::try_from(host.as_str()).map_err(io::Error::other)?;
         let ip = host.parse().ok();
         Ok(Self {
             host,

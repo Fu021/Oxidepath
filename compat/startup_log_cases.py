@@ -257,14 +257,14 @@ def warning_case():
 
 
 ANCHORS = (
-    # UDP 与 TCP 的 DNS 监听提示先后不固定，只取先出现的一条。
-    "info Initial configuration complete", "info DNS server(",
+    # 固定版在协程中启动 DNS 监听，其提示与订阅初始化的先后不固定，不参与排序。
+    "info Initial configuration complete",
     "info Start initial compatible provider default", "warning <core> shutting down",
 )
 
 
 def order(lines):
-    """固定版按顺序完成解析、DNS 与订阅初始化，这几条提示的先后次序可以比较。"""
+    """固定版按顺序完成解析与订阅初始化，这几条提示的先后次序可以比较。"""
     seen = []
     for line in lines:
         anchor = next((anchor for anchor in ANCHORS if line.startswith(anchor)), None)
@@ -389,6 +389,21 @@ def exercise(binary):
                 "fake-ip-filter-mode": "rule", "nameserver": [f"{LOOPBACK}:1"],
                 "fake-ip-filter": ["RULE-SET,c,real-ip", "MATCH,fake-ip"]},
     }, ports, check=True)
+    ports = Ports("mixed")
+    results["fallback-fake-ip-filter"] = run_case(binary, {
+        "mixed-port": ports["mixed"],
+        "dns": {"enable": True, "enhanced-mode": "fake-ip", "nameserver": [f"{LOOPBACK}:1"],
+                "fallback-filter": {"geoip": False},
+                "fallback": ["system", "dhcp://system", "https://a..b/dns-query", "rcode://success",
+                             f"{LOOPBACK}:2", "tls://dns.test", "tcp://c..d", "udp://e..f:53",
+                             "quic://g..h", "http://user@i..j", "tls://bad..name:853#DIRECT"]},
+    }, ports, check=True)
+    ports = Ports("mixed")
+    dns_listen = {"mixed-port": ports["mixed"], "log-level": "info",
+                  "dns": {"enable": True, "listen": LOOPBACK, "nameserver": [f"{LOOPBACK}:1"]}}
+    reloaded = json.loads(json.dumps(dns_listen))
+    reloaded["dns"]["listen"] = f"{LOOPBACK}:99999"
+    results["dns-listen-errors"] = run_case(binary, dns_listen, ports, check=True, reload=json.dumps(reloaded))
     ports = Ports("mixed")
     results["classical-invalid-rules"] = run_case(binary, {
         "mixed-port": ports["mixed"],

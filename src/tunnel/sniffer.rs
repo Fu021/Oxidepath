@@ -236,7 +236,7 @@ impl Probe {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("unknown sniffer {name:?}"),
+                    format!("not find the sniffer[{name}]"),
                 ));
             }
         };

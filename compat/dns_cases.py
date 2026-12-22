@@ -224,6 +224,47 @@ def running_dns(binary, upstream, running_service, ipv6, hosts="", settings="", 
             yield port
 
 
+def exercise_named_plain_upstream(binary, running_service, check_config):
+    """UDP and TCP upstreams named by host, resolved through default-nameserver or hosts."""
+    results = {}
+    for name, server in (
+        ("udp", "dial.test:53"),
+        ("tcp", "tcp://dial.test"),
+        ("empty-label", "udp://a..b:53"),
+        ("bracket", "udp://[dial.test]:53"),
+    ):
+        config = {"dns": {"enable": True, "nameserver": [server]}}
+        results[f"dns-named-plain-config-{name}"] = check_config(binary, json.dumps(config))
+    for name, value in (("named", "udp://dial.test:53"), ("rcode", "rcode://success")):
+        config = {"dns": {"enable": True, "nameserver": ["127.0.0.1"], "default-nameserver": [value]}}
+        results[f"dns-named-plain-bootstrap-{name}"] = check_config(binary, json.dumps(config))
+    with dns_upstream() as upstream:
+        port = upstream.server_address[1]
+        for name, server, hosts, protocol in (
+            ("udp", f"udp://dial.test:{port}", "", "udp"),
+            ("tcp", f"tcp://dial.test:{port}", "", "udp"),
+            ("udp-truncated", f"udp://dial.test:{port}", "", "udp"),
+            ("hosts", f"udp://named.test:{port}", "hosts:\n  named.test: 127.0.0.1\n", "udp"),
+            ("missing", f"udp://missing.test:{port}", "", "udp"),
+        ):
+            query = "truncated.test." if name == "udp-truncated" else "forward.test."
+            before = Counter(upstream.queries)
+            settings = (
+                f"  default-nameserver: ['udp://{LOOPBACK}:{port}']\n"
+            )
+            with dns_config(upstream, False, hosts, settings) as (config, listen):
+                config = config.replace(f"udp://{LOOPBACK}:{port}']\n  default", f"{server}']\n  default", 1)
+                with running_service(binary, config, listen):
+                    response = dns_query(listen, query, "A", protocol)
+            # 重试次数随时序变化，只比较收到过哪些查询。
+            delta = [
+                "/".join(map(str, key)) for key in sorted(upstream.queries)
+                if upstream.queries[key] != before[key]
+            ]
+            results[f"dns-named-plain-{name}"] = {"response": response, "upstream-queries": delta}
+    return results
+
+
 def exercise_dns_stale(binary, running_service):
     name = "stale-cache.invalid."
     key = (name, 1)

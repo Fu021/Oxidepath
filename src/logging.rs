@@ -310,6 +310,59 @@ pub(crate) fn go_listen_error(network: &str, address: &str, error: &std::io::Err
     }
 }
 
+/// Go 的 `net.SplitHostPort`，错误文本与其 `AddrError` 相同。
+pub(crate) fn go_split_host_port(address: &str) -> Result<(&str, &str), String> {
+    let failure = |why: &str| {
+        if address.is_empty() {
+            why.to_owned()
+        } else {
+            format!("address {address}: {why}")
+        }
+    };
+    let colon = address
+        .rfind(':')
+        .ok_or_else(|| failure("missing port in address"))?;
+    let (host, start, end) = if address.starts_with('[') {
+        let close = address
+            .find(']')
+            .ok_or_else(|| failure("missing ']' in address"))?;
+        if close + 1 == address.len() {
+            return Err(failure("missing port in address"));
+        }
+        if close + 1 != colon {
+            return Err(failure(if address.as_bytes()[close + 1] == b':' {
+                "too many colons in address"
+            } else {
+                "missing port in address"
+            }));
+        }
+        (&address[1..close], 1, close + 1)
+    } else {
+        let host = &address[..colon];
+        if host.contains(':') {
+            return Err(failure("too many colons in address"));
+        }
+        (host, 0, 0)
+    };
+    if address[start..].contains('[') {
+        return Err(failure("unexpected '[' in address"));
+    }
+    if address[end..].contains(']') {
+        return Err(failure("unexpected ']' in address"));
+    }
+    Ok((host, &address[colon + 1..]))
+}
+
+/// Whether Go accepts a numeric port; named services are left to the caller.
+pub(crate) fn go_port_valid(port: &str) -> bool {
+    let digits = port.strip_prefix(['+', '-']).unwrap_or(port);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    !port.starts_with('-') && digits.parse::<u32>().is_ok_and(|port| port <= 0xffff)
+        || digits.bytes().all(|byte| byte == b'0')
+}
+
 /// Go 的 `strconv.Quote`（输入为有效 UTF-8）。
 pub(crate) fn go_quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -343,6 +396,26 @@ mod tests {
     use chrono::{FixedOffset, TimeZone, Utc};
 
     use super::*;
+
+    #[test]
+    fn splits_host_port_as_go() {
+        assert_eq!(go_split_host_port("127.0.0.1:53"), Ok(("127.0.0.1", "53")));
+        assert_eq!(go_split_host_port("[::1]:53"), Ok(("::1", "53")));
+        assert_eq!(go_split_host_port(":53"), Ok(("", "53")));
+        for (address, error) in [
+            ("127.0.0.1", "address 127.0.0.1: missing port in address"),
+            ("::1", "address ::1: too many colons in address"),
+            ("[::1]", "address [::1]: missing port in address"),
+            ("[::1]x:53", "address [::1]x:53: missing port in address"),
+            ("[::1", "address [::1: missing ']' in address"),
+            ("a]:53", "address a]:53: unexpected ']' in address"),
+        ] {
+            assert_eq!(go_split_host_port(address), Err(error.to_owned()));
+        }
+        assert!(go_port_valid("65535") && go_port_valid("+1") && go_port_valid("-0"));
+        assert!(go_port_valid("domain"));
+        assert!(!go_port_valid("65536") && !go_port_valid("-1") && !go_port_valid("99999999999"));
+    }
 
     #[test]
     fn invalid_bytes_quote_as_go() {

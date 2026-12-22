@@ -35,7 +35,7 @@ mod tls;
 mod wrapper;
 
 use fallback::Fallback;
-pub(super) use fallback::RawFallbackFilter;
+pub(super) use fallback::{RawFallbackFilter, warn_fake_ip_skipped};
 pub(crate) use http::HttpServer;
 use policy::Policy;
 pub(super) use policy::RawPolicy;
@@ -57,8 +57,17 @@ struct NumericServer {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct NamedServer {
+    host: String,
+    port: u16,
+    transport: Transport,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 enum Endpoint {
     Numeric(NumericServer),
+    /// A UDP or TCP upstream named by host, resolved through the bootstrap servers.
+    Named(NamedServer),
     Tls(Arc<TlsServer>),
     Http(Arc<HttpServer>),
     Quic(Arc<QuicServer>),
@@ -141,12 +150,24 @@ impl Endpoint {
             .strip_prefix('[')
             .and_then(|address| address.strip_suffix(']'))
             .unwrap_or(address);
-        let numeric = address
+        if let Ok(numeric) = address
             .parse::<SocketAddr>()
             .or_else(|_| bare.parse::<IpAddr>().map(|ip| (ip, 53).into()))
-            .map_err(|_| format!("DNS upstream requires a numeric address: {value:?}"))?;
-        Ok(Self::Numeric(NumericServer {
-            address: numeric,
+        {
+            return Ok(Self::Numeric(NumericServer {
+                address: numeric,
+                transport,
+            }));
+        }
+        // 与 mihomo 相同，主机名上游在查询时经 default-nameserver 解析。
+        let endpoint = url::Url::parse(&format!("udp://{address}"))?;
+        let host = match endpoint.host() {
+            Some(url::Host::Domain(host)) if !host.is_empty() => host.to_owned(),
+            _ => return Err(format!("DNS upstream requires a host: {value:?}").into()),
+        };
+        Ok(Self::Named(NamedServer {
+            host,
+            port: endpoint.port().unwrap_or(53),
             transport,
         }))
     }
@@ -157,7 +178,8 @@ impl Endpoint {
             Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
             Self::Quic(server) => server.address(),
-            Self::Rcode(_)
+            Self::Named(_)
+            | Self::Rcode(_)
             | Self::System
             | Self::EasyTier(_)
             | Self::Tailscale(_)
@@ -195,6 +217,7 @@ impl Server {
         };
         let mut response = match &self.endpoint {
             Endpoint::Numeric(server) => server.exchange(&dialer, pkt, req).await?,
+            Endpoint::Named(server) => server.exchange(&dialer, pkt, req).await?,
             Endpoint::Tls(server) => server.exchange(&dialer, pkt, req).await?,
             Endpoint::Http(server) => server.exchange(&dialer, req).await?,
             Endpoint::Quic(server) => server.exchange(&dialer, req).await?,
@@ -293,51 +316,47 @@ impl Upstreams {
         ipv6: bool,
         hosts: Arc<Hosts>,
     ) -> Result<Self, Box<dyn Error>> {
+        // 检查次序与 mihomo `parseDNS` 相同，多处出错时报告同一条。
         if config.nameserver.is_empty() {
-            return Err("dns.nameserver requires at least one explicit upstream".into());
-        }
-        if config.default_nameserver.is_empty() {
-            return Err("dns.default-nameserver requires at least one server".into());
+            return Err("if DNS configuration is turned on, NameServer cannot be empty".into());
         }
         if config.respect_rules && config.proxy_server_nameserver.is_empty() {
-            return Err("dns.respect-rules requires proxy-server-nameserver".into());
+            return Err(
+                "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
+            );
         }
+        let (respect_rules, prefer_h3) = (config.respect_rules, config.prefer_h3);
         let servers = parse_servers(
             &config.nameserver,
             listen,
             "nameserver",
-            config.respect_rules,
-            config.prefer_h3,
+            respect_rules,
+            prefer_h3,
         )?;
-        let mut bootstrap_servers = Vec::new();
-        for server in parse_servers(
-            &config.default_nameserver,
+        let fallback_servers = parse_servers(
+            &config.fallback,
             listen,
-            "default-nameserver",
-            false,
-            config.prefer_h3,
-        )? {
-            let valid = match &server.endpoint {
-                Endpoint::Numeric(_) | Endpoint::System => true,
-                Endpoint::Tls(tls) => tls.address().is_some(),
-                Endpoint::Http(http) => http.address().is_some(),
-                Endpoint::Quic(quic) => quic.address().is_some(),
-                Endpoint::Rcode(_)
-                | Endpoint::EasyTier(_)
-                | Endpoint::Tailscale(_)
-                | Endpoint::Dhcp(_) => false,
-            };
-            if !valid {
-                return Err("dns.default-nameserver requires numeric addresses".into());
-            }
-            bootstrap_servers.push(server);
-        }
+            "fallback",
+            respect_rules,
+            prefer_h3,
+        )?;
+        let policy = config
+            .nameserver_policy
+            .take()
+            .unwrap_or_default()
+            .compile(
+                "dns.nameserver-policy",
+                listen,
+                sources,
+                respect_rules,
+                prefer_h3,
+            )?;
         let proxy = parse_servers(
             &config.proxy_server_nameserver,
             listen,
             "proxy-server-nameserver",
             false,
-            config.prefer_h3,
+            prefer_h3,
         )?;
         let proxy_policy = config
             .proxy_server_nameserver_policy
@@ -348,37 +367,53 @@ impl Upstreams {
                 listen,
                 sources,
                 false,
-                config.prefer_h3,
+                prefer_h3,
             )?;
         if proxy_policy.is_some() && proxy.is_empty() {
-            return Err(
-                "dns.proxy-server-nameserver-policy requires proxy-server-nameserver".into(),
-            );
+            return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
+        }
+        let direct = parse_servers(
+            &config.direct_nameserver,
+            listen,
+            "direct-nameserver",
+            false,
+            prefer_h3,
+        )?;
+        if config.default_nameserver.is_empty() {
+            return Err("default nameserver should have at least one nameserver".into());
+        }
+        let mut bootstrap_servers = Vec::new();
+        for server in parse_servers(
+            &config.default_nameserver,
+            listen,
+            "default-nameserver",
+            false,
+            prefer_h3,
+        )? {
+            let valid = match &server.endpoint {
+                Endpoint::Numeric(_) | Endpoint::System => true,
+                Endpoint::Tls(tls) => tls.address().is_some(),
+                Endpoint::Http(http) => http.address().is_some(),
+                Endpoint::Quic(quic) => quic.address().is_some(),
+                Endpoint::Named(_)
+                | Endpoint::Rcode(_)
+                | Endpoint::EasyTier(_)
+                | Endpoint::Tailscale(_)
+                | Endpoint::Dhcp(_) => false,
+            };
+            if !valid {
+                return Err("default nameserver should be pure IP".into());
+            }
+            bootstrap_servers.push(server);
         }
         Ok(Self {
             primary: servers,
-            direct: parse_servers(
-                &config.direct_nameserver,
-                listen,
-                "direct-nameserver",
-                false,
-                config.prefer_h3,
-            )?,
+            direct,
             direct_follow_policy: config.direct_nameserver_follow_policy,
             proxy,
             proxy_policy,
-            policy: config
-                .nameserver_policy
-                .take()
-                .unwrap_or_default()
-                .compile(
-                    "dns.nameserver-policy",
-                    listen,
-                    sources,
-                    config.respect_rules,
-                    config.prefer_h3,
-                )?,
-            fallback: Fallback::parse(config, listen, sources.geodata)?,
+            policy,
+            fallback: Fallback::parse(fallback_servers, config, sources.geodata)?,
             bootstrap: Arc::new_cyclic(|weak| Bootstrap {
                 weak: weak.clone(),
                 resolver: OnceLock::new(),
@@ -709,6 +744,46 @@ fn rcode_response(request: &Message, code: ResponseCode) -> Message {
         edns.set_max_payload(RESPONSE_EDNS_SIZE);
     }
     response
+}
+
+impl NamedServer {
+    async fn exchange(
+        &self,
+        dialer: &Dialer<'_>,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        let target = Target {
+            host: self.host.clone(),
+            port: self.port,
+        };
+        if self.transport == Transport::Udp {
+            // mihomo 的 UDP 上游先经 default-nameserver 解析出一个地址。
+            let address = *dialer
+                .bootstrap
+                .addresses(&self.host, self.port)
+                .await
+                .first()
+                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            let server = NumericServer {
+                address,
+                transport: Transport::Udp,
+            };
+            let response = match dialer.udp(&target, address).await? {
+                Udp::Direct(interface) => server.exchange_udp(interface, packet, request).await?,
+                Udp::Proxy(entry) => {
+                    Box::pin(Datagram::open(dialer, &entry, address))
+                        .await?
+                        .exchange(packet, request)
+                        .await?
+                }
+            };
+            if !response.metadata.truncation {
+                return Ok(response);
+            }
+        }
+        exchange_frame(dialer.tcp(&target).await?, packet, request).await
+    }
 }
 
 impl NumericServer {

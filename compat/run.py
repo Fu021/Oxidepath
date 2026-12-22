@@ -44,7 +44,7 @@ from dialer_proxy_shadowsocks_cases import (
 from direct_node_cases import exercise_direct_node
 from dns_cases import (
     dns_config, dns_query, dns_upstream, exercise_dns, exercise_dns_rcode, exercise_fake_dns,
-    exercise_dns_stale, upstream_config,
+    exercise_dns_stale, exercise_named_plain_upstream, upstream_config,
 )
 from dns_fake_ip_rule_cases import exercise_fake_ip_lists, exercise_fake_ip_rules
 from dns_direct_cases import exercise_dns_direct
@@ -1051,6 +1051,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         results.update(exercise_dns(binary, upstream, running_service, check_config))
         results.update(exercise_dns_rcode(binary, upstream, running_service, check_config))
     results.update(exercise_dns_stale(binary, running_service))
+    results.update(exercise_named_plain_upstream(binary, running_service, check_config))
     results.update(exercise_system_hosts(
         binary, doq_fixture, running_service, echo_origin, probe, wait_for_forwarding, REPLY
     ))

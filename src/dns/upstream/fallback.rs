@@ -1,10 +1,10 @@
-use std::{error::Error, net::SocketAddr, sync::Arc};
+use std::{error::Error, sync::Arc};
 
 use hickory_proto::{op::Message, rr::Name};
 use ipnet::IpNet;
 use serde::Deserialize;
 
-use super::{RawDnsConfig, Server, parse_servers};
+use super::{RawDnsConfig, Server};
 use crate::{
     dns::{hosts::DomainSet, record_ip},
     rules::geodata::{GeoIp, GeoSite, Geodata, is_lan},
@@ -43,20 +43,13 @@ pub(super) struct Fallback {
 
 impl Fallback {
     pub(super) fn parse(
+        servers: Vec<Arc<Server>>,
         config: &mut RawDnsConfig,
-        listen: Option<SocketAddr>,
         geodata: &Geodata,
     ) -> Result<Option<Self>, Box<dyn Error>> {
         if config.fallback.is_empty() {
             return Ok(None);
         }
-        let servers = parse_servers(
-            &config.fallback,
-            listen,
-            "fallback",
-            config.respect_rules,
-            config.prefer_h3,
-        )?;
         let filter = &mut config.fallback_filter;
         let geoip = filter
             .geoip
@@ -118,5 +111,116 @@ impl Fallback {
                         .as_ref()
                         .is_none_or(|region| is_lan(address) || region.matches(address))
             })
+    }
+}
+
+/// mihomo 在 fake-ip 黑白名单模式下把非 IP 的 fallback 地址加入过滤域名集，
+/// 无法插入的地址只记一条告警。地址按 mihomo `parseNameServer` 的 `Addr` 还原。
+pub(in crate::dns) fn warn_fake_ip_skipped(values: &[String]) {
+    let mut seen = Vec::new();
+    for value in values {
+        let Some(key) = go_nameserver_addr(value) else {
+            continue;
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        if key.1.parse::<std::net::IpAddr>().is_err()
+            && let Err(reason) = crate::dns::domain::validate_domain_pattern(&key.1)
+        {
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!(
+                    "skip fallback nameserver in fake-ip filter: invalid domain {}: {reason}",
+                    crate::logging::go_quote(&key.1)
+                ),
+            );
+        }
+        seen.push(key);
+    }
+}
+
+/// 返回 (网络类型与片段, 地址)，前者只用于与 mihomo 一样去重。
+fn go_nameserver_addr(value: &str) -> Option<(String, String)> {
+    let server = if value == "system" {
+        "system://".to_owned()
+    } else if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("udp://[{value}]")
+    } else if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("udp://{value}")
+    };
+    let (scheme, rest) = server.split_once("://")?;
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let rest = rest.split_once('?').map_or(rest, |(rest, _)| rest);
+    let (authority, path) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
+    let (user, host) = authority
+        .rsplit_once('@')
+        .map_or(("", authority), |(user, host)| (user, host));
+    let (net, addr) = match scheme {
+        "udp" | "tcp" => (scheme, host_with_default_port(host, "53")?),
+        "tls" | "quic" => (scheme, host_with_default_port(host, "853")?),
+        "http" | "https" => {
+            let port = if scheme == "http" { "80" } else { "443" };
+            let user = if user.is_empty() {
+                String::new()
+            } else {
+                format!("{user}@")
+            };
+            let addr = host_with_default_port(host, port)?;
+            ("https", format!("{scheme}://{user}{addr}{path}"))
+        }
+        "system" => ("system", String::new()),
+        "dhcp" => match &value["dhcp://".len().min(value.len())..] {
+            "system" => ("system", String::new()),
+            interface => ("dhcp", interface.to_owned()),
+        },
+        "ts" | "tailscale" | "et" | "easytier" | "rcode" => (scheme, host.to_owned()),
+        _ => return None,
+    };
+    Some((format!("{net}#{fragment}"), addr))
+}
+
+/// Go `hostWithDefaultPort`：缺端口时补上默认端口，再按 `net.JoinHostPort` 拼回。
+fn host_with_default_port(host: &str, port: &str) -> Option<String> {
+    let (name, port) = if let Some(inner) = host.strip_prefix('[') {
+        let (name, tail) = inner.split_once(']')?;
+        match tail {
+            "" => (name, port),
+            tail => (name, tail.strip_prefix(':')?),
+        }
+    } else {
+        match host.matches(':').count() {
+            0 => (host, port),
+            1 => host.split_once(':')?,
+            _ => return None,
+        }
+    };
+    Some(if name.contains(':') {
+        format!("[{name}]:{port}")
+    } else {
+        format!("{name}:{port}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::go_nameserver_addr;
+
+    #[test]
+    fn restores_reference_nameserver_addresses() {
+        let addr = |value: &str| go_nameserver_addr(value).map(|(_, addr)| addr);
+        assert_eq!(addr("8.8.8.8").as_deref(), Some("8.8.8.8:53"));
+        assert_eq!(addr("::1").as_deref(), Some("[::1]:53"));
+        assert_eq!(addr("tls://a..b").as_deref(), Some("a..b:853"));
+        assert_eq!(
+            addr("https://x..y/dns-query#h3=true").as_deref(),
+            Some("https://x..y:443/dns-query")
+        );
+        assert_eq!(addr("http://i..j").as_deref(), Some("http://i..j:80"));
+        assert_eq!(addr("system").as_deref(), Some(""));
+        assert_eq!(addr("dhcp://system").as_deref(), Some(""));
+        assert_eq!(addr("dhcp://eth0").as_deref(), Some("eth0"));
     }
 }

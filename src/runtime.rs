@@ -822,7 +822,14 @@ impl Runtime {
 
     async fn replace_dns(self: &Arc<Self>, services: &mut Services, config: &Config) {
         let listen = config.dns.as_ref().and_then(|dns| dns.listen.as_ref());
+        let errors = config
+            .dns
+            .as_ref()
+            .map_or(&[][..], |dns| &dns.listen_errors);
         if services.dns.as_ref().map(|(address, _)| address) == listen {
+            for error in errors {
+                logging::print(LogLevel::Error, error);
+            }
             return;
         }
         if let Some((_, tasks)) = services.dns.take() {
@@ -832,6 +839,9 @@ impl Runtime {
             for task in tasks {
                 let _ = task.await;
             }
+        }
+        for error in errors {
+            logging::print(LogLevel::Error, error);
         }
         let Some((dns, address)) = config.dns.as_ref().zip(listen) else {
             return;

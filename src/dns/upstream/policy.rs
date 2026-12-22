@@ -72,8 +72,8 @@ impl RawPolicy {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let mut selectors = Vec::new();
-        let mut domains = None;
+        // mihomo 先解析全部条目的上游，再按展开后的序号校验各个域名。
+        let mut entries = Vec::with_capacity(self.0.len());
         for (patterns, addresses) in self.0 {
             let addresses = match &addresses {
                 Addresses::Single(address) => std::slice::from_ref(address),
@@ -87,6 +87,12 @@ impl RawPolicy {
                 prefer_h3,
             )?
             .into();
+            entries.push((patterns, servers));
+        }
+        let mut selectors = Vec::new();
+        let mut domains = None;
+        let mut index = 0usize;
+        for (patterns, servers) in entries {
             let rule_set_list = patterns
                 .split_once(':')
                 .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))
@@ -100,6 +106,8 @@ impl RawPolicy {
                 .unwrap_or(&patterns)
                 .split(',')
             {
+                let position = index;
+                index += 1;
                 let geosite = if geosite_list.is_some() {
                     Some(pattern)
                 } else if rule_set_list.is_none() {
@@ -145,7 +153,10 @@ impl RawPolicy {
                     .get_or_insert_with(DomainMap::default)
                     .insert(pattern, Arc::clone(&servers))
                     .map_err(|error| {
-                        format!("invalid DNS nameserver policy pattern {pattern:?}: {error}")
+                        format!(
+                            "{adapter}[{position}]: invalid domain {}: {error}",
+                            crate::logging::go_quote(pattern)
+                        )
                     })?;
             }
         }

@@ -2062,7 +2062,7 @@ DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-qu
 
 `dhcp://网卡名` 在 Linux 上从该网卡的 DHCPv4 服务器获取 DNS 地址，例如 `dhcp://eth0`。程序在该网卡上广播 DHCPDISCOVER，读取 OFFER 中的 DNS 选项，并经该网卡向这些服务器的 53 端口发送 UDP 查询，多个服务器同时查询并取第一个有效应答。若有与网卡同名的代理或代理组，则改经该节点转发。获取结果缓存 1 小时，网卡地址变化时重新获取；同一时刻只发出一次 DISCOVER，等待最多 60 秒。网卡不存在、没有 IPv4 地址或 OFFER 不含 DNS 选项时，该上游查询失败。该上游不能用作 `default-nameserver`，其他平台暂不支持。
 
-域名上游通过 `dns.default-nameserver` 解析。该字段接受 `system`/`system://` 及以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器，并可通过 `#代理名`、`#代理组名` 或 `#REJECT` 指定路由。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
+域名上游通过 `dns.default-nameserver` 或 hosts 解析，`udp://主机名:端口`、`tcp://主机名` 这类普通 DNS 上游也可以填写主机名。`default-nameserver` 接受 `system`/`system://` 及以 IP 为地址的 UDP、TCP、DoT、DoQ 或 HTTP(S) 服务器，并可通过 `#代理名`、`#代理组名` 或 `#REJECT` 指定路由。省略该字段时使用固定版的四个默认引导地址 `114.114.114.114`、`223.5.5.5`、`8.8.8.8`、`1.0.0.1`。
 
 在 DNS 上游地址后加 `#代理名` 或 `#代理组名`，例如 `'https://dns.example/dns-query#DNS出口'`，即可把上游连接交给对应出站。带空格的名称可写成 `#DNS%20Relay`。普通 UDP DNS、DoQ 和 HTTP/3 DoH 可经启用 UDP 的 AnyTLS、SOCKS5、Shadowsocks、Trojan、VLESS、VMess、Snell、Hysteria2 或 TUIC 出站转发；HTTP 出站不能转发 UDP。
 

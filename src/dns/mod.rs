@@ -160,6 +160,8 @@ impl Default for RawDnsConfig {
 
 pub struct DnsConfig {
     pub(crate) listen: Option<ListenAddress>,
+    /// Logged on every apply, as mihomo retries an address it failed to serve on.
+    pub(crate) listen_errors: Vec<String>,
     pub(crate) listen_routing_mark: u32,
     ipv6: bool,
     ipv6_timeout: Duration,
@@ -180,7 +182,31 @@ pub(crate) struct ListenAddress {
 }
 
 impl ListenAddress {
-    fn parse(requested: String) -> Option<Self> {
+    /// Returns the address to serve on, or the error lines mihomo logs when it cannot.
+    fn parse(requested: String) -> Result<Option<Self>, Vec<String>> {
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        let (_, port) = crate::logging::go_split_host_port(&requested)
+            .map_err(|error| vec![format!("Start DNS server error: {error}")])?;
+        if port.is_empty() || port == "0" {
+            return Ok(None);
+        }
+        if !crate::logging::go_port_valid(port) {
+            return Err(["UDP", "TCP"]
+                .into_iter()
+                .map(|network| {
+                    format!(
+                        "Start DNS server({network}) error: listen {}: address {port}: invalid port",
+                        network.to_ascii_lowercase()
+                    )
+                })
+                .collect());
+        }
+        Ok(Self::resolve(requested))
+    }
+
+    fn resolve(requested: String) -> Option<Self> {
         let (host, port) = requested.rsplit_once(':')?;
         let port = port.parse::<u16>().ok().filter(|&port| port != 0)?;
         let address = match host {
@@ -283,7 +309,13 @@ impl RawDnsConfig {
         if !self.enable {
             return Ok(None);
         }
-        let listen = ListenAddress::parse(std::mem::take(&mut self.listen));
+        let (listen, listen_errors) = match ListenAddress::parse(std::mem::take(&mut self.listen)) {
+            Ok(listen) => (listen, Vec::new()),
+            Err(errors) => (None, errors),
+        };
+        let skipped_fallback = (matches!(self.enhanced_mode, EnhancedMode::FakeIp)
+            && !matches!(self.fake_ip_filter_mode, FilterMode::Rule))
+        .then(|| self.fallback.clone());
         let upstreams = Upstreams::parse(
             &mut self,
             sources,
@@ -299,6 +331,9 @@ impl RawDnsConfig {
             if ipv4.is_none() && ipv6.is_none() {
                 return Err("fake-ip mode requires at least one address range".into());
             }
+            if let Some(values) = skipped_fallback {
+                upstream::warn_fake_ip_skipped(&values);
+            }
             Some(FakeIpConfig {
                 ipv4,
                 ipv6,
@@ -312,6 +347,7 @@ impl RawDnsConfig {
         };
         Ok(Some(DnsConfig {
             listen,
+            listen_errors,
             listen_routing_mark: self.listen_routing_mark as u32,
             ipv6: self.ipv6 && ipv6,
             ipv6_timeout,
