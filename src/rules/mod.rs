@@ -1053,10 +1053,22 @@ impl RuleTable {
             Mode::Rule => {
                 let mut rematches = HashSet::new();
                 'rematch: loop {
-                    let rules = config
-                        .sub_rules
-                        .get(&flow.special_rules)
-                        .unwrap_or(&config.rules);
+                    // mihomo `getRules` 每轮选表时都输出所用规则表。
+                    let rules = match config.sub_rules.get(&flow.special_rules) {
+                        Some(rules) => {
+                            crate::logging::log(crate::config::LogLevel::Debug, || {
+                                format!("[Rule] use {} rules", flow.special_rules)
+                            });
+                            rules
+                        }
+                        None => {
+                            crate::logging::print(
+                                crate::config::LogLevel::Debug,
+                                "[Rule] use default rules",
+                            );
+                            &config.rules
+                        }
+                    };
                     for rule in &rules.0 {
                         if rule.stats.lock().unwrap().disabled {
                             continue;

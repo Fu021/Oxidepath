@@ -14,12 +14,12 @@ from udp_cases import PAYLOAD, dropped, round_trip, udp_socket, wait_for_udp
 
 ROUTE_LOG = re.compile(
     r'level=(debug|warning) msg="((?:[^"\\]|\\.)*(?:match Pass rule|match Rematch rule|\[Rule\] rematch|'
-    r'UDP is not supported)(?:[^"\\]|\\.)*)"'
+    r'UDP is not supported|\[Rule\] use )(?:[^"\\]|\\.)*)"'
 )
 
 
 def route_log(directory):
-    """选路过程中的 PASS、重匹配与 UDP 跳过日志。连接次数随等待重试变化，按集合比较。"""
+    """选路过程中的规则表选择、PASS、重匹配与 UDP 跳过日志。连接次数随等待重试变化，按集合比较。"""
     text = (directory / "proxy.log").read_text(encoding="utf-8", errors="replace")
     return sorted({f"{level} {json.loads(chr(34) + message + chr(34))}" for level, message in ROUTE_LOG.findall(text)})
 

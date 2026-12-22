@@ -115,7 +115,7 @@
 
 透明 UDP 多目标用例记录了固定版的一个边界：同一客户端先访问真实地址，再访问映射到相同目标的 fake IP 时，回包源地址可能是该真实地址。
 
-`rematch` 出站差分覆盖 `REMATCH-NAME`、子规则表切换、连续重选、代理组内的 TCP 和 UDP 重选、循环及显式指定出站时的转发结果。连接列表显示重选名称、有效子规则表和最终出站。调试日志按 mihomo 输出 `match Rematch rule`、`rematch proxy … update metadata` 和循环告警，其中 `rematch-name` 取的是入站名。
+`rematch` 出站差分覆盖 `REMATCH-NAME`、子规则表切换、连续重选、代理组内的 TCP 和 UDP 重选、循环及显式指定出站时的转发结果。连接列表显示重选名称、有效子规则表和最终出站。调试日志按 mihomo 输出每轮选表的 `[Rule] use … rules`、`match Rematch rule`、`rematch proxy … update metadata` 和循环告警，其中 `rematch-name` 取的是入站名。
 
 IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` 中列出的来源。Oxidepath 的透明 TCP 仍执行现有 LAN 来源限制。
 
