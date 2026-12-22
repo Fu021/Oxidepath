@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import contextmanager
 import errno
 import json
+import re
 import socket
 import socketserver
 import struct
@@ -132,7 +133,7 @@ def upstream_config(upstream, transport="udp"):
 
 
 def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *, timeout=TIMEOUT, address=LOOPBACK):
-    qtype = RECORD_TYPES[kind]
+    qtype = RECORD_TYPES[kind] if isinstance(kind, str) else kind
     packet = struct.pack("!6H", identifier, 0x0100, 1, 0, 0, int(edns))
     packet += wire_name(name) + struct.pack("!HH", qtype, 1)
     if edns:
@@ -163,7 +164,7 @@ def dns_query(port, name, kind, protocol="udp", identifier=0x1357, edns=False, *
 
 
 def decode_dns_reply(response, name, kind, identifier, *, edns=False):
-    qtype = RECORD_TYPES[kind]
+    qtype = RECORD_TYPES[kind] if isinstance(kind, str) else kind
     reply_id, flags, question_count, answer_count, authority_count, additional_count = (
         struct.unpack_from("!6H", response)
     )
@@ -262,6 +263,59 @@ def exercise_named_plain_upstream(binary, running_service, check_config):
                 if upstream.queries[key] != before[key]
             ]
             results[f"dns-named-plain-{name}"] = {"response": response, "upstream-queries": delta}
+    return results
+
+
+DNS_DEBUG = re.compile(r'level=debug msg="(\[DNS\][^"]*)"')
+
+
+def exercise_dns_debug_log(binary, running_service):
+    """mihomo 的上游查询、应答摘要、缓存命中与截断重试调试日志。并发查询的先后不固定，按集合比较。"""
+    results = {}
+
+    def respond(packet, queries, protocol):
+        name, offset = read_name(packet, 12)
+        if name == "servfail.test.":
+            return packet[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0) + packet[12:offset + 4]
+        return upstream_response(packet, queries, protocol)
+
+    with dns_upstream(respond) as upstream:
+        port = upstream.server_address[1]
+        settings = f"  default-nameserver: ['{LOOPBACK}:{port}']\n"
+        plans = (
+            (f"udp://{LOOPBACK}:{port}", (
+                ("a", "forward.test.", "A", "udp"),
+                ("a-cached", "forward.test.", "A", "udp"),
+                ("aaaa", "Forward.Test.", "AAAA", "udp"),
+                ("https", "forward.test.", "HTTPS", "tcp"),
+                ("truncated", "truncated.test.", "A", "udp"),
+                ("servfail", "servfail.test.", "A", "udp"),
+                ("type128", "forward.test.", 128, "udp"),
+                ("type261", "forward.test.", 261, "udp"),
+                ("type65280", "forward.test.", 65280, "udp"),
+            )),
+            (f"tcp://{LOOPBACK}:{port}", (("tcp", "forward.test.", "A", "udp"),)),
+            (f"udp://dial.test:{port}", (
+                ("named", "forward.test.", "A", "udp"),
+                ("named-again", "forward.test.", "AAAA", "udp"),
+                ("named-truncated", "truncated.test.", "A", "udp"),
+            )),
+        )
+        for server, steps in plans:
+            with dns_config(upstream, True, "log-level: debug\n", settings) as (config, listen):
+                config = re.sub(r"  nameserver: \[[^\n]*\]\n", f"  nameserver: ['{server}']\n", config, count=1)
+                with running_service(binary, config, listen) as directory:
+                    log = directory / "proxy.log"
+                    for label, name, kind, protocol in steps:
+                        before = len(log.read_text(encoding="utf-8", errors="replace"))
+                        dns_query(listen, name, kind, protocol)
+                        time.sleep(0.5)
+                        lines = DNS_DEBUG.findall(log.read_text(encoding="utf-8", errors="replace")[before:])
+                        results[f"dns-debug-log-{label}"] = sorted({
+                            re.sub(r"expire at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$", "expire at <time>",
+                                   json.loads(f'"{line}"').replace(str(port), "<port>"))
+                            for line in lines
+                        })
     return results
 
 

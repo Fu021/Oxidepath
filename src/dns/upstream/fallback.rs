@@ -149,6 +149,22 @@ pub(in crate::dns) fn fake_ip_seed(values: &[String]) -> DomainSet {
     set
 }
 
+/// mihomo 为该上游创建的客户端的 `Address()`，用于调试日志。
+pub(super) fn go_client_address(value: &str) -> String {
+    let Some((key, addr)) = go_nameserver_addr(value) else {
+        return String::new();
+    };
+    match key.split_once('#').map_or("", |(net, _)| net) {
+        net @ ("udp" | "tcp" | "tls") => format!("{net}://{addr}"),
+        "rcode" => format!("rcode://{addr}"),
+        "ts" | "tailscale" => format!("tailscale://{addr}"),
+        "et" | "easytier" => format!("easytier://{addr}"),
+        // DoH 与 DoQ 直接使用地址；DHCP 客户端列出取得的服务器，取得前为空。
+        "dhcp" => String::new(),
+        _ => addr,
+    }
+}
+
 /// 返回 (网络类型与片段, 地址)，前者只用于与 mihomo 一样去重。
 fn go_nameserver_addr(value: &str) -> Option<(String, String)> {
     let server = if value == "system" {

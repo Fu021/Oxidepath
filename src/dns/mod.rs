@@ -34,6 +34,7 @@ pub(crate) mod domain;
 mod fake_ip_filter;
 pub(crate) mod hosts;
 mod payload;
+mod trace;
 mod upstream;
 
 use crate::{
@@ -732,11 +733,22 @@ impl QueryCache {
                     let expired = elapsed >= entry.lifetime;
                     let refresh = (expired && !entry.refreshing).then_some(entry.stored);
                     entry.refreshing |= expired;
-                    (entry.response(elapsed), refresh)
+                    (entry.response(elapsed), refresh, (entry.lifetime, elapsed))
                 })
             })
             .flatten();
-        if let Some((response, refresh)) = cached {
+        if let Some((response, refresh, remaining)) = cached {
+            crate::logging::log(LogLevel::Debug, || {
+                let expire = chrono::Local::now()
+                    + chrono::TimeDelta::from_std(remaining.0).unwrap_or_default()
+                    - chrono::TimeDelta::from_std(remaining.1).unwrap_or_default();
+                format!(
+                    "[DNS] cache hit {} --> {}, expire at {}",
+                    trace::domain(request),
+                    trace::summary(&response),
+                    expire.format("%Y-%m-%d %H:%M:%S")
+                )
+            });
             if let Some(stored) = refresh {
                 self.background(
                     cacheable.then_some((key, Some(stored))),

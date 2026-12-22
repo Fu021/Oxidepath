@@ -86,6 +86,8 @@ struct Server {
     endpoint: Endpoint,
     selector: Selector,
     wrapper: UpstreamWrapper,
+    /// mihomo's `dnsClient.Address()`, shown in debug logs.
+    address: String,
 }
 
 impl Endpoint {
@@ -193,7 +195,68 @@ impl Endpoint {
 }
 
 impl Server {
+    /// Exchanges with this upstream, logging like mihomo's `batchExchange`.
     async fn exchange(
+        &self,
+        bootstrap: Arc<Bootstrap>,
+        resolver: Arc<Resolver>,
+        packet: &[u8],
+        request: &Message,
+    ) -> io::Result<Message> {
+        if matches!(self.endpoint, Endpoint::Rcode(_)) {
+            return self
+                .exchange_quietly(bootstrap, resolver, packet, request)
+                .await;
+        }
+        crate::logging::log(crate::config::LogLevel::Debug, || {
+            format!(
+                "[DNS] resolve {} {} from {}",
+                super::trace::domain(request),
+                super::trace::qtype(request),
+                self.go_address()
+            )
+        });
+        let response = self
+            .exchange_quietly(bootstrap, resolver, packet, request)
+            .await?;
+        if !matches!(
+            response.metadata.response_code,
+            ResponseCode::ServFail | ResponseCode::Refused
+        ) {
+            crate::logging::log(crate::config::LogLevel::Debug, || {
+                format!(
+                    "[DNS] {} --> {} from {}",
+                    super::trace::domain(request),
+                    super::trace::summary(&response),
+                    self.go_address()
+                )
+            });
+        }
+        Ok(response)
+    }
+
+    fn go_address(&self) -> String {
+        match &self.endpoint {
+            // mihomo 每次读取系统 DNS 列表，读不到时退回默认引导地址。
+            Endpoint::System => {
+                let servers = std::fs::read_to_string("/etc/resolv.conf")
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        (fields.next()? == "nameserver")
+                            .then(|| fields.next()?.parse::<IpAddr>().ok())
+                            .flatten()
+                    })
+                    .map(|ip| format!("udp://{}", SocketAddr::new(ip, 53)))
+                    .collect::<Vec<_>>();
+                format!("system({})", servers.join(","))
+            }
+            _ => self.address.clone(),
+        }
+    }
+
+    async fn exchange_quietly(
         &self,
         bootstrap: Arc<Bootstrap>,
         resolver: Arc<Resolver>,
@@ -639,10 +702,12 @@ fn parse_servers(
             }
         })?;
         endpoint.check_listen(listen, field)?;
+        let address = fallback::go_client_address(value);
         let server = Arc::new(Server {
             endpoint,
             selector,
             wrapper,
+            address,
         });
         if !servers.contains(&server) {
             servers.push(server);
@@ -794,6 +859,7 @@ impl NamedServer {
             if !response.metadata.truncation {
                 return Ok(response);
             }
+            super::trace::log_truncated(&self.host, self.port, request);
         }
         exchange_frame(dialer.tcp(&target).await?, packet, request).await
     }
@@ -823,6 +889,7 @@ impl NumericServer {
             if !response.metadata.truncation {
                 return Ok(response);
             }
+            super::trace::log_truncated(&target.host, target.port, request);
         }
         exchange_frame(dialer.tcp(&target).await?, packet, request).await
     }
@@ -833,6 +900,11 @@ impl NumericServer {
             if !response.metadata.truncation {
                 return Ok(response);
             }
+            super::trace::log_truncated(
+                &self.address.ip().to_string(),
+                self.address.port(),
+                request,
+            );
         }
         exchange_frame(
             egress::connect(&[self.address], None).await?,
