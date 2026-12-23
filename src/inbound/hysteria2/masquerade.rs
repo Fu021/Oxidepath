@@ -5,10 +5,10 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Buf, Bytes, Frame, Incoming},
-    client::conn::{http1, http2},
+    client::conn::http1,
     header::{self, HeaderMap, HeaderValue},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
@@ -19,7 +19,7 @@ use crate::{
     http_files::{Body, empty, not_found, serve_file},
     outbound::https_dns_config,
     runtime::Snapshot,
-    tunnel::{Target, inner},
+    tunnel::{Target, go_http2, inner},
 };
 
 pub(super) type RequestStream = h3::server::RequestStream<super::streams::Stream, Bytes>;
@@ -173,7 +173,7 @@ impl Reverse {
                 .build()
                 .map_err(io::Error::other)?;
             *request.version_mut() = Version::HTTP_2;
-            let (mut sender, connection) = http2::handshake(TokioExecutor::new(), socket)
+            let (mut sender, connection) = go_http2::handshake(socket)
                 .await
                 .map_err(io::Error::other)?;
             let driver = AbortOnDropHandle::new(tokio::spawn(async move {

@@ -28,7 +28,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        quic,
+        go_http2, quic,
         statistics::make_id,
         trusttunnel::{CHECK_HOST, UDP_HEADER, UDP_HOST, decode_address, encode_address},
     },
@@ -442,9 +442,7 @@ impl TrustTunnel {
 }
 
 async fn handshake_h2(stream: impl ProxyIo + 'static, remote: IpAddr) -> io::Result<Connection> {
-    let (sender, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(io::Error::other)?;
+    let (sender, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
     let driver = tokio::spawn(async move {
         let _ = connection.await;
     });

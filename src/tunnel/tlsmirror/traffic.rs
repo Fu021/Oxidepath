@@ -9,7 +9,7 @@ use hyper::{
     header::{HOST, USER_AGENT},
     http::uri::Authority,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::Rng;
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use super::{Delay, Options, ProxyIo};
+use crate::tunnel::go_http2;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -121,9 +122,7 @@ impl Generator {
     ) -> io::Result<()> {
         let io = TokioIo::new(io);
         let mut sender = if h2 {
-            let (tx, driver) = http2::handshake(TokioExecutor::new(), io)
-                .await
-                .map_err(io::Error::other)?;
+            let (tx, driver) = go_http2::handshake(io).await.map_err(io::Error::other)?;
             tokio::spawn(driver);
             Sender::Http2(tx)
         } else {

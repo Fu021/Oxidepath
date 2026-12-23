@@ -9,14 +9,14 @@ use std::{
 use aws_lc_rs::hmac;
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, Response, StatusCode, body::Incoming, client, server, service::service_fn};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
 use super::Options;
 use crate::tunnel::{
-    ProxyIo, Target,
+    ProxyIo, Target, go_http2,
     protobuf::{Value, fields},
 };
 
@@ -135,10 +135,9 @@ impl Options {
 
 impl Verification {
     pub(crate) async fn confirm(self, stream: impl ProxyIo + 'static) -> io::Result<()> {
-        let (mut tx, driver) =
-            client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                .await
-                .map_err(io::Error::other)?;
+        let (mut tx, driver) = go_http2::handshake(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
         tokio::spawn(driver);
         let request = Request::post(format!("http://{}/", self.target.host))
             .body(Full::new(self.body))
@@ -196,7 +195,7 @@ impl Control {
                 Ok::<_, Infallible>(response)
             }
         });
-        server::conn::http2::Builder::new(TokioExecutor::new())
+        go_http2::server()
             .serve_connection(TokioIo::new(stream), service)
             .await
             .map_err(io::Error::other)

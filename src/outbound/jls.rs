@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use hyper::{Request, body::Bytes};
+use hyper::Request;
 use quinn_jls::rustls::jls::JlsUser;
 use rand::Rng;
 use rustls_shaped::{
@@ -33,7 +33,7 @@ use super::{
     scalar::Scalar,
     tls_fingerprint::{self, Notice, Profile},
 };
-use crate::tunnel::{go_error, http::read_header, shaped_tls};
+use crate::tunnel::{go_error, go_http2, http::read_header, shaped_tls};
 
 #[derive(Deserialize)]
 struct Options {
@@ -187,15 +187,7 @@ async fn visit<Io: AsyncRead + AsyncWrite + Unpin>(
         read_header(&mut tokio::io::BufReader::new(stream), 1 << 20).await?;
         return Ok(());
     }
-    let (mut sender, connection) = h2::client::Builder::new()
-        .enable_push(false)
-        .initial_window_size(4 << 20)
-        .max_frame_size(16 << 10)
-        .max_header_list_size(10 << 20)
-        .initial_connection_window_size((1 << 30) + 65535)
-        .handshake::<_, Bytes>(stream)
-        .await
-        .map_err(io::Error::other)?;
+    let (mut sender, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
     let request = Request::get(format!("https://{host}/"))
         .header("cookie", format!("padding={padding}"))
         .header("accept-encoding", "gzip")

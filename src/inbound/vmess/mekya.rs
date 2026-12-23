@@ -11,12 +11,8 @@ use axum::{
     http::{Request, Response, StatusCode},
 };
 use futures_util::stream;
-use hyper::{
-    body::Incoming,
-    server::conn::{http1, http2},
-    service::service_fn,
-};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::AsyncReadExt,
     sync::{Mutex as AsyncMutex, mpsc},
@@ -26,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{HANDSHAKE_TIMEOUT, Manager, Peer, Replay, Snapshot, serve_request, vmess};
 use crate::tunnel::{
-    ProxyIo,
+    ProxyIo, go_http2,
     mekya::{self, Options},
     mkcp,
 };
@@ -93,9 +89,7 @@ impl Server {
             async move { Ok::<_, Infallible>(handler.request(request).await) }
         });
         if &first == b"PRI " {
-            http2::Builder::new(TokioExecutor::new())
-                .serve_connection(io, service)
-                .await
+            go_http2::server().serve_connection(io, service).await
         } else {
             http1::Builder::new()
                 .timer(TokioTimer::new())

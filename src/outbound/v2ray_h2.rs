@@ -11,7 +11,7 @@ use rand::seq::IndexedRandom;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::tunnel::ProxyIo;
+use crate::tunnel::{ProxyIo, go_http2};
 
 use super::v2ray_http::escape_path;
 
@@ -51,7 +51,7 @@ impl Client {
     }
 
     pub async fn connect(&self, stream: impl ProxyIo + 'static) -> io::Result<Stream> {
-        let (client, connection) = client::handshake(stream).await.map_err(io::Error::other)?;
+        let (client, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
         tokio::spawn(async move {
             let _ = connection.await;
         });

@@ -2,7 +2,14 @@ mod fallback;
 mod upload;
 
 use std::{
-    collections::HashMap, convert::Infallible, error::Error, io, ops::RangeInclusive, sync::Arc,
+    collections::HashMap,
+    convert::Infallible,
+    error::Error,
+    future::poll_fn,
+    io,
+    ops::RangeInclusive,
+    sync::Arc,
+    task::{Poll, ready},
     time::Duration,
 };
 
@@ -10,14 +17,14 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
 };
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 use http_body_util::{BodyExt, LengthLimitError};
 use hyper::{
     body::{Body as HttpBody, Incoming},
-    server::conn::{http1, http2},
+    server::conn::http1,
     service::service_fn,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::Deserialize;
@@ -25,11 +32,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, duplex, join},
     time::sleep,
 };
-use tokio_util::{
-    io::{ReaderStream, StreamReader},
-    sync::CancellationToken,
-    task::AbortOnDropHandle,
-};
+use tokio_util::{io::StreamReader, sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     outbound::xhttp::{
@@ -38,7 +41,7 @@ use crate::{
         normalize_path,
     },
     runtime::Snapshot,
-    tunnel::{statistics::Manager, vless_encryption},
+    tunnel::{buffer, go_http2, statistics::Manager, vless_encryption},
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, User, serve_request};
@@ -142,9 +145,7 @@ impl Server {
         });
         let io = TokioIo::new(io);
         if http2 {
-            http2::Builder::new(TokioExecutor::new())
-                .serve_connection(io, service)
-                .await
+            go_http2::server().serve_connection(io, service).await
         } else {
             http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -374,20 +375,30 @@ impl Application {
         let (output, source) = duplex(64 * 1024);
         let transport = join(input, output);
         let task = AbortOnDropHandle::new(tokio::spawn(self.relay(transport, Bytes::new())));
-        let source = if encode.is_some() {
-            ReaderStream::with_capacity(source, crate::tunnel::grpc::MAX_WRITE)
+        let size = if encode.is_some() {
+            crate::tunnel::grpc::MAX_WRITE
         } else {
-            ReaderStream::new(source)
+            buffer::LARGE
         };
+        // 有数据时才借用缓冲区，按实际长度复制后归还，空闲的下载流不占用缓冲。
         Body::from_stream(stream::unfold(
             (source, task),
             move |(mut source, task)| async move {
-                let item = source.next().await?;
-                let item = item.map(|chunk| match encode {
-                    Some(encode) => encode(&chunk),
-                    None => chunk,
-                });
-                Some((item, (source, task)))
+                let chunk = poll_fn(|context| {
+                    let mut data = Vec::new();
+                    let count = ready!(buffer::poll_fill(context, &mut source, &mut data, size))?;
+                    let chunk = match encode {
+                        Some(encode) if count > 0 => encode(&data),
+                        _ => Bytes::copy_from_slice(&data),
+                    };
+                    buffer::put(&mut data);
+                    Poll::Ready(io::Result::Ok(chunk))
+                })
+                .await;
+                match chunk {
+                    Ok(chunk) if chunk.is_empty() => None,
+                    chunk => Some((chunk, (source, task))),
+                }
             },
         ))
     }

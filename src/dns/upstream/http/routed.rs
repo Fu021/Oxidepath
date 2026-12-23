@@ -11,7 +11,7 @@ use hyper::{
     client::conn::{http1, http2},
     header::{ACCEPT, HOST},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex as AsyncMutex,
@@ -23,7 +23,7 @@ use url::{Position, Url};
 use super::{Dialer, MAX_REDIRECTS, UpstreamOptions, check_size, check_status, redirect_target};
 use crate::{
     outbound::{TlsClient, https_dns_client},
-    tunnel::{Target, shaped_tls},
+    tunnel::{Target, go_http2, shaped_tls},
 };
 
 const MAX_IDLE_H1: usize = 8;
@@ -155,7 +155,7 @@ impl Client {
             .await?;
         let stream = TokioIo::new(stream);
         if is_h2 {
-            let (sender, connection) = http2::handshake(TokioExecutor::new(), stream)
+            let (sender, connection) = go_http2::handshake(stream)
                 .await
                 .map_err(io::Error::other)?;
             let driver = tokio::spawn(async move {
@@ -217,7 +217,7 @@ impl Client {
         let stream = TokioIo::new(stream);
         let request = build_request(url, is_h2)?;
         if is_h2 {
-            let (mut sender, driver) = http2::handshake(TokioExecutor::new(), stream)
+            let (mut sender, driver) = go_http2::handshake(stream)
                 .await
                 .map_err(io::Error::other)?;
             exchange(sender.send_request(request), driver, url)

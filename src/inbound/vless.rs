@@ -21,7 +21,7 @@ use tokio_util::either::Either;
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target, grpc,
+        Target, go_http2, grpc,
         replay::Replay,
         statistics::Manager,
         vision,
@@ -295,7 +295,7 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut connection = timeout(HANDSHAKE_TIMEOUT, h2::server::handshake(stream))
+        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
             .await?
             .map_err(io::Error::other)?;
         while let Some(accepted) = connection.accept().await {

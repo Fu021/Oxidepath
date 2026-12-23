@@ -126,17 +126,11 @@ static EMBEDDED_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| RootCertStore 
 });
 
 static ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
-    LazyLock::new(|| origin_connector(Vec::new(), Check::Trusted));
-static HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
-    LazyLock::new(|| origin_connector(http_alpn(), Check::Trusted));
-static ZERO_TRUST_HTTP_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
-    LazyLock::new(|| origin_connector(http_alpn(), Check::Embedded));
+    LazyLock::new(|| origin_connector(Check::Trusted));
+static ZERO_TRUST_ORIGIN_CONNECTOR: LazyLock<TlsConnector> =
+    LazyLock::new(|| origin_connector(Check::Embedded));
 
-fn http_alpn() -> Vec<Vec<u8>> {
-    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-}
-
-fn origin_connector(alpn: Vec<Vec<u8>>, check: Check) -> TlsConnector {
+fn origin_connector(check: Check) -> TlsConnector {
     let provider = Arc::new(default_provider());
     let signatures = provider.signature_verification_algorithms;
     let mut config = ClientConfig::builder_with_details(provider, crate::ntp::time_provider())
@@ -148,7 +142,6 @@ fn origin_connector(alpn: Vec<Vec<u8>>, check: Check) -> TlsConnector {
             signatures,
         }))
         .with_no_client_auth();
-    config.alpn_protocols = alpn;
     config.resumption = Resumption::disabled();
     TlsConnector::from(Arc::new(config))
 }
@@ -163,27 +156,15 @@ where
     ORIGIN_CONNECTOR.connect(parse_name(name)?, stream).await
 }
 
-pub(crate) async fn connect_http_origin<Stream>(
-    stream: Stream,
-    name: &str,
-) -> io::Result<TlsStream<Stream>>
-where
-    Stream: AsyncRead + AsyncWrite + Unpin,
-{
-    HTTP_ORIGIN_CONNECTOR
-        .connect(parse_name(name)?, stream)
-        .await
-}
-
 /// Connects to an HTTPS origin trusting only [`EMBEDDED_ROOTS`].
-pub(crate) async fn connect_zero_trust_http_origin<Stream>(
+pub(crate) async fn connect_zero_trust_origin<Stream>(
     stream: Stream,
     name: &str,
 ) -> io::Result<TlsStream<Stream>>
 where
     Stream: AsyncRead + AsyncWrite + Unpin,
 {
-    ZERO_TRUST_HTTP_ORIGIN_CONNECTOR
+    ZERO_TRUST_ORIGIN_CONNECTOR
         .connect(parse_name(name)?, stream)
         .await
 }

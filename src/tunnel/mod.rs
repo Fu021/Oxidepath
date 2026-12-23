@@ -2,6 +2,7 @@ pub(crate) mod anytls;
 mod brutal;
 pub(crate) mod buffer;
 pub(crate) mod go_error;
+pub(crate) mod go_http2;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria;

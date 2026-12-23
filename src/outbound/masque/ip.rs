@@ -26,7 +26,7 @@ use crate::outbound::{
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy},
+    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, go_http2},
 };
 
 const CONNECT_IP_MTU: usize = 1280;
@@ -145,9 +145,7 @@ impl Client {
         };
         let name = ServerName::try_from(proxy.server_name.clone()).map_err(invalid)?;
         let stream = tls.connect(name, socket).await?;
-        let (sender, connection) = h2::client::handshake(stream)
-            .await
-            .map_err(io::Error::other)?;
+        let (sender, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
         let driver = tokio::spawn(async move {
             let _ = connection.await;
         });

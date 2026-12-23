@@ -24,7 +24,7 @@ use hyper::{
     client::conn::{http1, http2},
     http::uri::Authority,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rand::Rng;
 use serde::Deserialize;
 use tokio::{
@@ -37,7 +37,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, quic},
+    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, go_http2, quic},
 };
 
 use super::{Dialing, datagram::quic_socket, reality, tls, v2ray_http::escape_path};
@@ -730,20 +730,17 @@ async fn handshake(
     keep_alive: i64,
     receive_window: u32,
 ) -> io::Result<Connection> {
-    let stream = TokioIo::new(stream);
     if http1 {
+        let stream = TokioIo::new(stream);
         let (client, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
         tokio::spawn(driver);
         Ok(Either::Left(client))
     } else {
-        let mut builder = http2::Builder::new(TokioExecutor::new());
+        let mut builder = go_http2::client();
         builder.timer(TokioTimer::new());
-        // Go's transport defaults the stream window to 4 MiB.
-        builder.initial_stream_window_size(if receive_window == 0 {
-            4 << 20
-        } else {
-            receive_window
-        });
+        if receive_window != 0 {
+            builder.initial_stream_window_size(receive_window);
+        }
         if keep_alive >= 0 {
             let seconds = if keep_alive == 0 {
                 45
@@ -753,6 +750,7 @@ async fn handshake(
             builder.keep_alive_interval(Duration::from_secs(seconds));
             builder.keep_alive_while_idle(true);
         }
+        let stream = TokioIo::new(go_http2::Opening::new(stream));
         let (client, driver) = builder.handshake(stream).await.map_err(io::Error::other)?;
         tokio::spawn(driver);
         Ok(Either::Right(client))

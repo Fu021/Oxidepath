@@ -19,7 +19,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 use crate::{
     outbound::{H2Stream, encode_socks_address, mux},
     runtime::Snapshot,
-    tunnel::{BoxedProxyStream, Target, statistics::Manager},
+    tunnel::{BoxedProxyStream, Target, go_http2, statistics::Manager},
 };
 
 use super::{
@@ -90,7 +90,7 @@ impl Session {
                 yamux::Mode::Server,
             ))),
             2 => Self::H2(Box::new(
-                h2::server::handshake(transport)
+                go_http2::accept_with_frame(transport, go_http2::MUX_FRAME)
                     .await
                     .map_err(io::Error::other)?,
             )),

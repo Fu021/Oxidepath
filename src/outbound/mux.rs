@@ -30,7 +30,7 @@ use super::{Entry, Policy, Selection, encode_socks_address, group::invalid, v2ra
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_policy, inner},
+    tunnel::{BoxedProxyStream, Target, dial_policy, go_http2, inner},
 };
 
 pub(crate) const DESTINATION: &str = "sp.mux.sing-box.arpa";
@@ -321,9 +321,10 @@ impl Mux {
         };
         let transport = match self.protocol {
             Protocol::H2 => {
-                let (sender, connection) = h2::client::handshake(stream)
-                    .await
-                    .map_err(io::Error::other)?;
+                let (sender, connection) =
+                    go_http2::connect_with_frame(stream, go_http2::MUX_FRAME)
+                        .await
+                        .map_err(io::Error::other)?;
                 let reader = tokio::spawn(async move {
                     let _ = connection.await;
                 });

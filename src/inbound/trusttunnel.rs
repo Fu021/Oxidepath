@@ -22,7 +22,7 @@ use crate::{
     outbound::v2ray_h2,
     runtime::Snapshot,
     tunnel::{
-        Target,
+        Target, go_http2,
         http::read_header,
         replay::Replay,
         statistics::Manager,
@@ -46,7 +46,6 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
 const HEADER_LIMIT: u64 = 1 << 20;
-const WINDOW: u32 = 1 << 20;
 const BRIDGE_BUFFER: usize = 64 * 1024;
 /// quinn reserves state for every stream the peer may open, so this cannot mirror
 pub(super) struct Server {
@@ -312,12 +311,7 @@ async fn serve_h2(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     context: Context,
 ) -> io::Result<()> {
-    let mut connection = h2::server::Builder::new()
-        .initial_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW)
-        .handshake::<_, Bytes>(stream)
-        .await
-        .map_err(io::Error::other)?;
+    let mut connection = go_http2::accept(stream).await.map_err(io::Error::other)?;
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {

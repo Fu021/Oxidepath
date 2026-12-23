@@ -6,11 +6,8 @@ use std::{
 };
 
 use axum::{Router, serve::Listener};
-use hyper::server::conn::{http1, http2};
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    service::TowerToHyperService,
-};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, lookup_host},
@@ -24,7 +21,7 @@ use crate::{
     inbound::tcp_options::TcpOptions,
     logging,
     runtime::{Runtime, bind_tcp_listener},
-    tunnel::statistics::Manager,
+    tunnel::{go_http2, statistics::Manager},
 };
 
 #[derive(Default)]
@@ -248,7 +245,7 @@ async fn serve_connection(
     let io = TokioIo::new(stream);
     let service = TowerToHyperService::new(router);
     if use_http2 {
-        let connection = http2::Builder::new(TokioExecutor::new()).serve_connection(io, service);
+        let connection = go_http2::server().serve_connection(io, service);
         tokio::pin!(connection);
         tokio::select! {
             _ = &mut connection => {}

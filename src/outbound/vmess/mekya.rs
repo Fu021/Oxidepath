@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use tokio::{
     io::DuplexStream,
     sync::{Mutex, mpsc},
@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use crate::tunnel::{
-    BoxedProxyStream,
+    BoxedProxyStream, go_http2,
     mekya::{self, Options},
     mkcp,
 };
@@ -31,9 +31,7 @@ impl Sender {
     async fn new(socket: BoxedProxyStream, h2: bool) -> io::Result<Self> {
         let io = TokioIo::new(socket);
         if h2 {
-            let (sender, connection) = http2::handshake(TokioExecutor::new(), io)
-                .await
-                .map_err(io::Error::other)?;
+            let (sender, connection) = go_http2::handshake(io).await.map_err(io::Error::other)?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });

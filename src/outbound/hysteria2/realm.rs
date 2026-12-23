@@ -10,10 +10,10 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Version,
     body::{Bytes, Incoming},
-    client::conn::{http1, http2},
+    client::conn::http1,
     header::{self, HeaderValue},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use rustls_shaped::ClientConfig;
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use crate::{
     dns::Resolver,
     egress,
     outbound::{Policy, group::invalid, tls, tls_fingerprint},
-    tunnel::{BoxedProxyStream, Network, Target, dial_via_proxy, select_dialer},
+    tunnel::{BoxedProxyStream, Network, Target, dial_via_proxy, go_http2, select_dialer},
 };
 
 use crate::tunnel::hysteria2::realm::{ConnectionInfo, LocalSocket};
@@ -316,7 +316,7 @@ impl Client {
         let stream = TokioIo::new(stream);
         let (response, driver) = if h2 {
             *request.version_mut() = Version::HTTP_2;
-            let (mut sender, connection) = http2::handshake(TokioExecutor::new(), stream)
+            let (mut sender, connection) = go_http2::handshake(stream)
                 .await
                 .map_err(io::Error::other)?;
             let driver = AbortOnDropHandle::new(tokio::spawn(async move {

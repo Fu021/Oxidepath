@@ -3,19 +3,19 @@ use std::io;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::Empty;
 use hyper::{
-    Request, Response, Uri, Version,
+    Request, Response,
     body::{Bytes, Incoming},
-    client::conn::{http1, http2},
+    client::conn::http1,
     header::{AUTHORIZATION, HOST, HeaderMap, HeaderValue},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use tokio_util::{either::Either, task::AbortOnDropHandle};
 use url::{Position, Url};
 
 use crate::{
     egress,
-    outbound::{connect_http_origin, connect_zero_trust_http_origin},
+    outbound::{connect_origin, connect_zero_trust_origin},
     runtime::Snapshot,
     tunnel::{Target, inner},
 };
@@ -58,49 +58,28 @@ pub(super) async fn get(
             Either::Right(egress::connect(&addresses, None).await?)
         }
     };
-    let (stream, http2) = if url.scheme() == "https" {
-        let stream = if zero_trust {
-            connect_zero_trust_http_origin(stream, &host).await?
+    // 固定版的下载客户端自带拨号函数，Go 因此不启用 HTTP/2，也不发送 ALPN。
+    let stream = if url.scheme() == "https" {
+        Either::Right(if zero_trust {
+            connect_zero_trust_origin(stream, &host).await?
         } else {
-            connect_http_origin(stream, &host).await?
-        };
-        let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        (Either::Right(stream), http2)
+            connect_origin(stream, &host).await?
+        })
     } else {
-        (Either::Left(stream), false)
+        Either::Left(stream)
     };
     let mut request = Request::new(Empty::<Bytes>::new());
     *request.headers_mut() = headers;
-    let stream = TokioIo::new(stream);
-    if http2 {
-        *request.version_mut() = Version::HTTP_2;
-        *request.uri_mut() = Uri::builder()
-            .scheme("https")
-            .authority(authority)
-            .path_and_query(path)
-            .build()
-            .map_err(io::Error::other)?;
-        let (mut sender, driver) = http2::handshake(TokioExecutor::new(), stream)
-            .await
-            .map_err(io::Error::other)?;
-        let connection = AbortOnDropHandle::new(tokio::spawn(async move {
-            let _ = driver.await;
-        }));
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(io::Error::other)?;
-        Ok((response, connection))
-    } else {
-        *request.uri_mut() = path.parse().map_err(io::Error::other)?;
-        let (mut sender, driver) = http1::handshake(stream).await.map_err(io::Error::other)?;
-        let connection = AbortOnDropHandle::new(tokio::spawn(async move {
-            let _ = driver.await;
-        }));
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(io::Error::other)?;
-        Ok((response, connection))
-    }
+    *request.uri_mut() = path.parse().map_err(io::Error::other)?;
+    let (mut sender, driver) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(io::Error::other)?;
+    let connection = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _ = driver.await;
+    }));
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(io::Error::other)?;
+    Ok((response, connection))
 }

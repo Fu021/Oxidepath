@@ -204,12 +204,23 @@ impl Client {
         Dial: Future<Output = io::Result<(Io, IpAddr)>>,
     {
         let mut connections = slot.connections.lock().await;
-        connections.retain(|connection| !connection.is_closed());
-        if let Some(connection) = connections
-            .iter()
-            .find(|connection| connection.has_capacity())
-        {
-            return Ok((connection.clone(), connection.reserve()));
+        loop {
+            connections.retain(|connection| !connection.is_closed());
+            if let Some(connection) = connections
+                .iter()
+                .find(|connection| connection.is_established() && connection.has_capacity())
+            {
+                return Ok((connection.clone(), connection.reserve()));
+            }
+            let Some(pending) = connections
+                .iter()
+                .find(|connection| !connection.is_established())
+            else {
+                break;
+            };
+            if !pending.established().await {
+                pending.retire();
+            }
         }
         let (stream, remote) = dial().await?;
         let connection = Connection::start(stream, remote, self.ping_interval).await?;

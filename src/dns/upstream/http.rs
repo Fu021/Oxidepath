@@ -20,7 +20,7 @@ use url::{Host, Url};
 use crate::{
     egress,
     outbound::https_dns_config,
-    tunnel::{Target, quic},
+    tunnel::{Target, go_http2, quic},
 };
 
 use super::{
@@ -380,7 +380,7 @@ impl HttpServer {
         bootstrap: Option<&Arc<Bootstrap>>,
         interface: Option<&str>,
     ) -> io::Result<Client> {
-        let mut builder = Client::builder()
+        let mut builder = go_http2::reqwest(Client::builder())
             .no_proxy()
             .timeout(DNS_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
