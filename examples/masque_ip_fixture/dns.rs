@@ -213,9 +213,10 @@ async fn serve_encrypted(
     }
 
     // 3. DoQ (UDP 18853)
-    let doq_quic = quinn::ServerConfig::with_crypto(Arc::new(
+    let mut doq_quic = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(tls_config(tls, &[b"doq"])?).map_err(io::Error::other)?,
     ));
+    doq_quic.transport_config(inner_transport());
     let doq_addr = SocketAddr::new(local, 18853);
     let doq_sock = StackUdpSocket::new(net.udp_bind(doq_addr).await?, doq_addr);
     let doq_ep = Endpoint::new_with_abstract_socket(
@@ -252,9 +253,10 @@ async fn serve_encrypted(
     });
 
     // 4. DoH3 (UDP 18443)
-    let doh3_quic = quinn::ServerConfig::with_crypto(Arc::new(
+    let mut doh3_quic = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(tls_config(tls, &[b"h3"])?).map_err(io::Error::other)?,
     ));
+    doh3_quic.transport_config(inner_transport());
     let doh3_addr = SocketAddr::new(local, 18443);
     let doh3_sock = StackUdpSocket::new(net.udp_bind(doh3_addr).await?, doh3_addr);
     let doh3_ep = Endpoint::new_with_abstract_socket(
@@ -388,6 +390,13 @@ impl Drop for StackUdpSocket {
     fn drop(&mut self) {
         self.worker.abort();
     }
+}
+
+/// Packets of the default size do not fit the tunnel once their IP and UDP headers are added.
+fn inner_transport() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_mtu(1200);
+    Arc::new(transport)
 }
 
 #[derive(Debug)]
