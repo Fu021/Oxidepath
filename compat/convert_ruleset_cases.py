@@ -196,8 +196,8 @@ def check_rule_files(binary):
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{controller}/providers/rules", timeout=2) as response:
                         listing = json.load(response)["providers"]
-                    # 控制器先于规则文件加载完成启动。
-                    if any(provider["ruleCount"] for provider in listing.values()):
+                    # 控制器先于规则文件加载完成启动，此前列表可能为 null。
+                    if any(provider["ruleCount"] for provider in (listing or {}).values()):
                         break
                     time.sleep(0.02)
                 except OSError:
