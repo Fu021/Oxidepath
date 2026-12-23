@@ -607,17 +607,23 @@ async fn receive_packet_association(
     }
 }
 
+/// 套接字建立后先登记端口再发送，否则连回本进程的首包可能赶在登记之前被检查。
 async fn send_direct(
     socket: &mut Option<Arc<UdpSocket>>,
+    registration: &mut Option<crate::outbound::loopback::Registration>,
+    detector: Option<&Arc<crate::outbound::loopback::Detector>>,
     address: SocketAddr,
     payload: &[u8],
     options: egress::SocketOptions<'_>,
 ) -> io::Result<usize> {
     let socket = match socket {
         Some(socket) => socket,
-        None => socket.insert(Arc::new(
-            egress::udp_dual_stack_with(address, options).await?,
-        )),
+        None => {
+            let opened = egress::udp_dual_stack_with(address, options).await?;
+            *registration =
+                detector.and_then(|detector| detector.register_port(opened.local_addr()));
+            socket.insert(Arc::new(opened))
+        }
     };
     socket
         .send_to(payload, egress::dual_stack_target(socket, address))
@@ -1144,13 +1150,11 @@ async fn serve_session(
                         .and_then(|(selection, ..)| selection.policy.direct_node())
                         .map(|node| node.dialing.socket_options())
                         .unwrap_or_default();
-                    if send_direct(&mut direct, address, &packet.payload, options).await.is_err() {
+                    if send_direct(
+                        &mut direct, &mut direct_loopback, loopback.as_ref(),
+                        address, &packet.payload, options,
+                    ).await.is_err() {
                         continue;
-                    }
-                    if direct_loopback.is_none()
-                        && let (Some(detector), Some(socket)) = (&loopback, &direct)
-                    {
-                        direct_loopback = detector.register_port(socket.local_addr());
                     }
                 }
                 if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules)) = route_info {
