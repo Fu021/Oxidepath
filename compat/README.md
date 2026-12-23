@@ -479,6 +479,8 @@ QUIC 出站线路用例（`compat/quic_client_cases.py`）在回环上接收 Hys
 
 QUIC 主动探测用例（`compat/quic_probe_cases.py`）以自行构造的 Initial 包探测 Hysteria2、TUIC 和 TrustTunnel 入站，共 147 项。ClientHello 部分变换套件、曲线、密钥份额、ALPN、传输参数和帧布局，比较 ServerHello、握手消息、各层级 CONNECTION_CLOSE 的错误码与原因、包布局与长度。其余部分发送过短数据报、未知版本、非法连接标识、未置固定位的报文、短包和非 QUIC 数据，比较版本协商与静默丢弃。
 
+背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，共 80 项。
+
 REALITY 线路用例（`compat/reality_wire_cases.py`）由固定版客户端经记录代理连接被测入站，伪装站点由脚本扮演并指定 ServerHello 的套件、曲线、随机数与后续加密记录的长度。用例比较入站回给客户端的 ServerHello 是否沿用站点的随机数和扩展顺序，EncryptedExtensions、证书、签名、Finished 与会话票据的记录是否补齐到站点对应记录的长度，以及站点回 TLS 1.2、告警、明文或提前断开时的转发与关闭行为。
 
 DNS 失败日志用例（`compat/dns_failure_log_cases.py`）让回环上游返回各种状态码、空应答、过短报文、不匹配的事务号或不应答，另有关闭的 UDP 与 TCP 端口、读完查询即断开的 TCP 上游和 `rcode://` 上游。每种情形各查询一次监听器和 `/dns/query`，再发起 TCP 连接和 UDP 数据报，比较应答码、上游收到的查询数以及涉及该域名的全部日志。同时打开 IPv6 时，两族都失败一律报告 `couldn't find ip`；只查 IPv4 时报告首个上游的具体错误。查询自身、整批查询与调用方的五秒期限同时到达，固定版报告哪一个先后不定，比较时归为同一记号。

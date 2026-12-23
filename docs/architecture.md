@@ -110,7 +110,7 @@ Hysteria2 和 TUIC 通过 `TransportConfig::receive_window_limits` 设置接收�
 
 ## 时钟校正
 
-`vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。发布到 crates.io 前需使用提供该接口的可发布依赖。
+`vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。AEAD-2022 的 TCP 写端在写入受阻后只上报已加密的长度；上游按重试时的缓冲长度上报，转发层在等待期间读入的数据会因此丢失。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
 `vendor/rustls/` 来自 `rustls 0.23.46`，上游提交为 `f04804fa13341a9b1dc02b5d1dd8a746f2c4b7fb`，crate 的 SHA-256 为 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`。新增服务端 ECH：`src/server/ech.rs` 依次试用 `ServerConfig.ech` 中的密钥解密外层 ClientHello 并重建内层 ClientHello，`hs.rs` 改用内层消息继续握手，`tls13.rs` 在 ServerHello 随机数和 HelloRetryRequest 扩展中写入接受确认，HelloRetryRequest 后的第二次 ClientHello 沿用同一 HPKE 上下文。行为参照 mihomo 所用 `metacubex/tls` 的 Go 服务端：不检查配置 ID，解密失败时回到外层握手且不发送重试配置。TCP TLS 与 QUIC 入站共用此实现。服务端另按 Go 的线路形态工作：`server/go.rs` 按 Go 的顺序选择套件、曲线和签名算法，编码固定长度的会话票据，并按 Go 的规则动态划分记录；握手消息逐条单独成记录，首个记录不是 TLS 时直接断开。`ServerConfig.go_tickets` 由 `inbound/tls_tickets.rs` 提供票据密钥；`ServerConfig.cover` 让 REALITY 入站沿用伪装站点的随机数，并把各条握手记录补齐到站点对应记录的长度。证书校验器返回一般错误时同样发送 `bad_certificate`。QUIC 客户端握手由 `client/go.rs` 按 Go 的顺序写出 ClientHello 扩展，不恢复会话。`vendor/rustls-jls/` 的客户端采用同样的写法，仅在 ShadowQUIC 开启 `zero-rtt` 时恢复会话。
 

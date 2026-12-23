@@ -325,6 +325,9 @@ jobs:
       - name: Verify QUIC inbounds under active probing
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/quic_probe_cases.py --candidate target/debug/oxidepath
+      - name: Verify stream integrity under backpressure
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/backpressure_cases.py --candidate target/debug/oxidepath
       - name: Verify REALITY inbound records on the wire
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/reality_wire_cases.py --candidate target/debug/oxidepath

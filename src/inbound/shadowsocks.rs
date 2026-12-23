@@ -886,3 +886,39 @@ fn normalize_2022_key(mut decoded: Vec<u8>, method: CipherKind) -> Result<String
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::poll_fn,
+        task::{Context, Waker},
+    };
+
+    use tokio::io::{AsyncReadExt, duplex};
+
+    use super::{CipherKind, EncryptedWriter, StreamType};
+
+    #[tokio::test]
+    async fn blocked_2022_write_reports_only_what_it_encrypted() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &[1; 16], &[2; 16]);
+        let (mut near, mut far) = duplex(64);
+        let mut write = |context: &mut Context<'_>, payload: &[u8]| {
+            writer
+                .poll_write_encrypted(context, &mut near, payload)
+                .map(|result| result.unwrap())
+        };
+        let payload = [3; 900];
+        assert!(write(&mut Context::from_waker(Waker::noop()), &payload[..300]).is_pending());
+        tokio::spawn(async move {
+            let mut sink = [0; 256];
+            while far.read(&mut sink).await.unwrap() != 0 {}
+        });
+        // 转发层在等待期间读入更多数据，以更长的缓冲重试。
+        assert_eq!(poll_fn(|context| write(context, &payload)).await, 300);
+        assert_eq!(
+            poll_fn(|context| write(context, &payload[300..])).await,
+            600
+        );
+    }
+}
