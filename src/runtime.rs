@@ -418,6 +418,8 @@ pub struct Runtime {
     services: Arc<Mutex<Services>>,
     provider_updates: Arc<AsyncRwLock<()>>,
     ui_updates: Mutex<()>,
+    /// 控制器回显的地理数据自动更新开关与间隔。mihomo 在订阅全部加载后才写入，客户端可据此判断配置已生效。
+    geo_updates: std::sync::Mutex<(bool, i64)>,
     /// 运行中的顶层 TUN 网卡名，供控制器回显。
     #[cfg(target_os = "linux")]
     tun_device: std::sync::Mutex<Option<String>>,
@@ -461,6 +463,7 @@ impl Runtime {
             })),
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
+            geo_updates: std::sync::Mutex::default(),
             #[cfg(target_os = "linux")]
             tun_device: std::sync::Mutex::default(),
             ntp: std::sync::Mutex::default(),
@@ -491,7 +494,15 @@ impl Runtime {
             snapshot.initialize_providers().await;
         }
         self.watch_providers(&mut *self.services.lock().await, snapshot);
+        *self.geo_updates.lock().unwrap() = (
+            snapshot.config.geo_auto_update,
+            snapshot.config.geo_update_interval,
+        );
         crate::memory::release_soon();
+    }
+
+    pub(crate) fn geo_updates(&self) -> (bool, i64) {
+        *self.geo_updates.lock().unwrap()
     }
 
     pub(crate) fn directory(&self) -> &Path {

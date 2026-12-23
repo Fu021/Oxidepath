@@ -216,11 +216,9 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
         json!(crate::egress::current_default_mark() as i32),
     );
     fields.insert("geox-url".into(), json!(config.geodata.urls()));
-    fields.insert("geo-auto-update".into(), json!(config.geo_auto_update));
-    fields.insert(
-        "geo-update-interval".into(),
-        json!(config.geo_update_interval),
-    );
+    let (geo_auto_update, geo_update_interval) = runtime.geo_updates();
+    fields.insert("geo-auto-update".into(), json!(geo_auto_update));
+    fields.insert("geo-update-interval".into(), json!(geo_update_interval));
     fields.insert("geodata-mode".into(), json!(config.geodata.dat_mode()));
     fields.insert("geodata-loader".into(), json!(config.geodata_loader));
     fields.insert("geosite-matcher".into(), json!(config.geosite_matcher));

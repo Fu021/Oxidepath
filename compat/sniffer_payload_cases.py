@@ -19,7 +19,7 @@ import socket
 import struct
 import sys
 import tempfile
-from threading import Thread
+from threading import Lock, Thread
 import time
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -468,6 +468,7 @@ def wildcard_origins():
 class Service:
     def __init__(self, directory, mixed, controller, origin):
         self.log, self.mixed, self.controller, self.origin = directory / "proxy.log", mixed, controller, origin
+        self.sources, self.sources_lock = set(), Lock()
 
     def lines(self, client, destination, host=None):
         """涉及该客户端端口或目标地址的日志。"""
@@ -525,9 +526,20 @@ class Service:
                 result.pop("sniff-host", None)
             return result
 
-    def datagrams(self, destination, packets, skipped=None):
-        with socket.socket(type=socket.SOCK_DGRAM) as client:
+    def source(self):
+        """源端口未被之前的用例用过。UDP 会话按源地址共用，重复的端口会并入旧会话，不再单独路由。"""
+        while True:
+            client = socket.socket(type=socket.SOCK_DGRAM)
             client.bind((CLIENT, 0))
+            port = client.getsockname()[1]
+            with self.sources_lock:
+                if port not in self.sources:
+                    self.sources.add(port)
+                    return client
+            client.close()
+
+    def datagrams(self, destination, packets, skipped=None):
+        with self.source() as client:
             for index, packet in enumerate(packets):
                 if index:
                     time.sleep(0.1)

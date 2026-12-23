@@ -4,7 +4,7 @@
 
 ## 安装
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.3) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.4) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
 
 使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要支持 proto3 可选字段的 `protoc`，建议使用 3.15 或更高版本。Ubuntu 22.04 自带的 3.12 需[通过 `PROTOC` 包装脚本](../.github/workflows/linux-packages.yml)启用 `--experimental_allow_proto3_optional`。
 
@@ -15,10 +15,10 @@ cargo install --path . --locked
 也可以不克隆仓库，直接编译某个已发布版本。
 
 ```sh
-cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.3 --locked oxidepath
+cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.4 --locked oxidepath
 ```
 
-部分依赖无法发布到 crates.io。从 `0.1.0-alpha.3` 之后的版本起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。
+部分依赖无法发布到 crates.io。从 `0.1.0-alpha.4` 起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。
 
 ## 发布版本
 
@@ -2137,7 +2137,7 @@ secret: replace-with-a-secret
 
 重载需要下载规则订阅时，`GET /configs`、`GET /rules` 和监听端口可能先于下载完成而更新。此时 HTTP CONNECT 和 SOCKS5 可以握手成功，但新连接还不能转发数据。已有 TCP 隧道仍可收发，UDP 数据报在加载期间会被丢弃。需要确认新连接可用时，请等 PUT 返回成功，再通过代理检查目标回显。
 
-启动时同样先打开监听端口和控制器，再下载订阅。全部订阅加载完成之前，新连接可以握手但不转发数据，因此不会按不完整的规则放行流量。控制器在此期间正常响应，停止信号立即生效。
+启动时同样先打开监听端口和控制器，再下载订阅。全部订阅加载完成之前，新连接可以握手但不转发数据，因此不会按不完整的规则放行流量。控制器在此期间正常响应，停止信号立即生效。`GET /configs` 的 `geo-update-interval` 在加载完成后才由 `0` 变为配置值，可用来判断启动是否完成。
 
 下载期间仍可用 PATCH 调整端口和模式。并发提交的下一次 PUT 会等待本次重载完成，再应用自己的配置。
 

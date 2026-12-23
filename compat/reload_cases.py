@@ -90,10 +90,15 @@ def wait_for_controller(port):
         try:
             status = request(port, "/version")["status"]
             assert status == 200, f"Controller on port {port} returned HTTP {status}"
-            return
+            break
         except ConnectionRefusedError:
             time.sleep(0.02)
-    raise TimeoutError("Controller did not start")
+    else:
+        raise TimeoutError("Controller did not start")
+    # 控制器先于订阅加载开始响应，`geo-update-interval` 在加载完成后才写入。订阅被用例有意阻塞时不再多等。
+    deadline = time.monotonic() + 2
+    while not request(port, "/configs")["body"].get("geo-update-interval") and time.monotonic() < deadline:
+        time.sleep(0.01)
 
 
 def applied_configs(controller):

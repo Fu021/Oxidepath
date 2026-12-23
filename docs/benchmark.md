@@ -76,6 +76,21 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 各方使用同一份配置，只有一处例外：meow-rs 的入站默认只接受 256 条并发连接，因此单独传入 `max-connections: 0`。meow-rs 会忽略 Trojan 节点的 `client-fingerprint`，TUN 的 `gvisor` 一档实际运行它自己的 lwIP 栈。
 
+2026-12-23 在 4 核 ARM64 主机上的结果如下，单位 MiB，每条连接一项为 KiB。[原始数据](../benchmarks/results/2026-12-23-linux-aarch64-four-way/)
+
+| 场景 | mihomo | meow-rs | alpha.3 | `9ff8f3c` |
+| --- | ---: | ---: | ---: | ---: |
+| 最简配置，空闲 | 37.3 | 15.2 | 20.9 | 20.6 |
+| 完整配置，空闲 | 70.5 | 49.4 | 166.5 | 34.7 |
+| 完整配置，1,000 条连接下载后 | 94.2 | 174.0 | 217.0 | 52.5 |
+| 完整配置，全部断开后 | 94.8 | 38.5 | 217.5 | 38.6 |
+| 完整配置，重载 10 次 | 92.5 | 76.2 | 377.2 | 47.1 |
+| TUN（gvisor），300 条连接下载后 | 69.7 | 51.6 | 81.1 | 61.6 |
+| TUN（gvisor），全部断开后 | 69.8 | 18.2 | 81.7 | 27.4 |
+| AnyTLS，每条空闲连接 | 75.6 | 70.0 | 55.9 | 24.2 |
+
+最简配置高于 meow-rs，主要因为映射的代码页更多，匿名内存接近。同批性能数据中，直连建连每次 CPU 比 mihomo 低 47%，AnyTLS 上传吞吐高 5%、CPU/GiB 低 18%。落后项为 AnyTLS 下载（吞吐低 8%，CPU/GiB 高 26%，其中比 alpha.3 高约 8%）、4 KiB 顺序回显（低 5%）和 UDP 每秒 3 万包（丢包 9.9%，mihomo 为 0.7%）。
+
 ### AnyTLS 下载转发实验
 
 [独立工作流](../.github/workflows/anytls-performance.yml) 的手动 `full` 档在 Linux x86-64 和 ARM64 各跑两台 runner。每台交错比较原版 mihomo `v1.19.34`、固定 main `74b9571`、三个同二进制的缓冲档和 [锁定版 meow-rs](../benchmarks/meow-lock.json)。实验只改变常规 TCP 入站转发 AnyTLS 下载的缓冲大小，上传维持 8 KiB，会话内部双工缓冲维持 64 KiB。跑 1、4、8、64 条并发流，每档六轮，让每组各占一次运行顺位。`x86-stress` 档只补测 x86-64 的 8、64 条并发流。meow-rs 校验回环服务端的叶证书 SHA-256，其他客户端使用临时 CA 与 SNI。工作流按架构和锁文件缓存 meow-rs 发布归档，每次解压前校验归档哈希。

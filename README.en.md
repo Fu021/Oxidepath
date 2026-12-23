@@ -14,7 +14,7 @@
 Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo using `v1.19.35` as the reference.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.3">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.4">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -35,7 +35,7 @@ Long-running TUN tests on live networks, additional transparent proxy platforms 
 
 ## Install and Try
 
-Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.3). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it, then use the [sample configuration](docs/usage.md#本机运行) to start a local HTTP or SOCKS proxy.
+Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.4). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it, then use the [sample configuration](docs/usage.md#本机运行) to start a local HTTP or SOCKS proxy.
 
 With the development build, run `oxidepath -t --f=config.yaml` to validate your configuration. `oxidepath convert-ruleset` converts text and YAML rule sets to and from MRS. `oxidepath generate` creates UUIDs, Shadowsocks 2022 passwords, and REALITY, WireGuard, ECH, VLESS encryption, and Sudoku keys. `oxidepath age` generates age keys and encrypts or decrypts files. `-post-up` and `-post-down` run commands after startup and before exit.
 

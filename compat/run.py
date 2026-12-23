@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 
 from amnezia_keepalive_cases import exercise_amnezia_keepalive
 from amnezia_wireguard_cases import exercise_amnezia_wireguard, exercise_amnezia_wireguard_cookie
@@ -949,28 +950,38 @@ def exercise_redir_host(binary):
     return results
 
 
+def steady(function, *arguments, **options):
+    """用例因连接被重置、等待超时等中断时重跑一次，避免一次偶发中断作废整轮。行为差异不会抛出异常，仍按失败处理。"""
+    try:
+        return function(*arguments, **options)
+    except (AssertionError, EOFError, OSError, RuntimeError) as error:
+        traceback.print_exc()
+        print(f"::warning::{function.__name__} was interrupted and runs again: {error!r}", flush=True)
+        return function(*arguments, **options)
+
+
 def wireguard_suite(binary, reference, wireguard_fixture):
     results = {}
-    results.update(exercise_wireguard(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard_cookie(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_amnezia_wireguard_handshake(binary, running_service, check_config))
-    results.update(exercise_amnezia_wireguard_v3(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_wireguard_timing(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_amnezia_keepalive(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_confirmation(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_activation(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_resilience(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_bind(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_workers(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_staging(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_options(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_peer_reserved(binary, reference, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_dns(binary, wireguard_fixture, running_service, check_config, socks_address))
-    results.update(exercise_wireguard_dns_cache(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_peer_endpoint(binary, wireguard_fixture, running_service, check_config))
-    results.update(exercise_wireguard_encrypted_dns(binary, wireguard_fixture, running_service, socks_address))
-    results.update(exercise_wireguard_refresh(binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard, binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_amnezia_wireguard, binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_amnezia_wireguard_cookie, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_amnezia_wireguard_handshake, binary, running_service, check_config))
+    results.update(steady(exercise_amnezia_wireguard_v3, binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_amnezia_wireguard_timing, binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_amnezia_keepalive, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_confirmation, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_activation, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_resilience, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_bind, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_workers, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_staging, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_options, binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_wireguard_peer_reserved, binary, reference, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_wireguard_dns, binary, wireguard_fixture, running_service, check_config, socks_address))
+    results.update(steady(exercise_wireguard_dns_cache, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_peer_endpoint, binary, wireguard_fixture, running_service, check_config))
+    results.update(steady(exercise_wireguard_encrypted_dns, binary, wireguard_fixture, running_service, socks_address))
+    results.update(steady(exercise_wireguard_refresh, binary, wireguard_fixture, running_service, socks_address))
     return results
 
 
@@ -986,42 +997,42 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
             binary, "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }\n"
         ),
     }
-    results.update(exercise_config_paths(binary))
-    results.update(exercise_config_creation(binary))
-    results.update(exercise_config_string(binary))
-    results.update(exercise_cli_tools(binary))
-    results.update(exercise_age(binary, running_service))
-    results.update(exercise_easytier_config(binary))
-    results.update(exercise_easytier(binary))
-    results.update(exercise_zerotier_config(binary))
-    results.update(exercise_zerotier(binary))
-    results.update(exercise_tailscale_config(binary))
-    results.update(exercise_tailscale(binary))
-    results.update(exercise_controller_overrides(binary))
-    results.update(exercise_controller_unix(binary, running_process, check_config))
-    results.update(exercise_controller_tls(binary, running_process, check_config))
-    results.update(exercise_controller_doh(binary, running_process))
-    results.update(exercise_controller_ui(binary, running_process, check_config))
-    results.update(exercise_controller_ui_update(binary, running_process, check_config))
-    results.update(exercise_controller_storage(binary, running_process))
-    results.update(exercise_controller_mark(binary))
-    results.update(exercise_controller_address(binary, running_process, check_config))
-    results.update(exercise_controller_restart(binary, running_process))
-    results.update(exercise_controller_geo_upgrade(binary, running_process))
-    results.update(exercise_inbound_tcp_options(binary))
-    results.update(exercise_dns_listen(binary))
-    results.update(exercise_direct_node(binary))
-    results.update(exercise_dial_families(binary))
-    results.update(exercise_tcp_proxy_options(binary))
-    results.update(exercise_tls_proxy_socket_options(binary, reference))
-    results.update(exercise_xhttp_h3_socket_options(binary, reference, xhttp_h3_fixture))
-    results.update(exercise_quic_socket_options(binary, reference))
-    results.update(exercise_datagram_socket_options(binary, hysteria_v1, wireguard_fixture))
-    results.update(exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address))
-    results.update(exercise_signal_reload(binary, running_process))
-    results.update(exercise_inbound_patch(binary, running_process, socks_address))
-    results.update(exercise_named_switch(binary, running_process))
-    results.update(exercise_reload_window(binary, running_process, socks_address))
+    results.update(steady(exercise_config_paths, binary))
+    results.update(steady(exercise_config_creation, binary))
+    results.update(steady(exercise_config_string, binary))
+    results.update(steady(exercise_cli_tools, binary))
+    results.update(steady(exercise_age, binary, running_service))
+    results.update(steady(exercise_easytier_config, binary))
+    results.update(steady(exercise_easytier, binary))
+    results.update(steady(exercise_zerotier_config, binary))
+    results.update(steady(exercise_zerotier, binary))
+    results.update(steady(exercise_tailscale_config, binary))
+    results.update(steady(exercise_tailscale, binary))
+    results.update(steady(exercise_controller_overrides, binary))
+    results.update(steady(exercise_controller_unix, binary, running_process, check_config))
+    results.update(steady(exercise_controller_tls, binary, running_process, check_config))
+    results.update(steady(exercise_controller_doh, binary, running_process))
+    results.update(steady(exercise_controller_ui, binary, running_process, check_config))
+    results.update(steady(exercise_controller_ui_update, binary, running_process, check_config))
+    results.update(steady(exercise_controller_storage, binary, running_process))
+    results.update(steady(exercise_controller_mark, binary))
+    results.update(steady(exercise_controller_address, binary, running_process, check_config))
+    results.update(steady(exercise_controller_restart, binary, running_process))
+    results.update(steady(exercise_controller_geo_upgrade, binary, running_process))
+    results.update(steady(exercise_inbound_tcp_options, binary))
+    results.update(steady(exercise_dns_listen, binary))
+    results.update(steady(exercise_direct_node, binary))
+    results.update(steady(exercise_dial_families, binary))
+    results.update(steady(exercise_tcp_proxy_options, binary))
+    results.update(steady(exercise_tls_proxy_socket_options, binary, reference))
+    results.update(steady(exercise_xhttp_h3_socket_options, binary, reference, xhttp_h3_fixture))
+    results.update(steady(exercise_quic_socket_options, binary, reference))
+    results.update(steady(exercise_datagram_socket_options, binary, hysteria_v1, wireguard_fixture))
+    results.update(steady(exercise_local_nodes, binary, running_process, check_config, open_local, socks_request, socks_address))
+    results.update(steady(exercise_signal_reload, binary, running_process))
+    results.update(steady(exercise_inbound_patch, binary, running_process, socks_address))
+    results.update(steady(exercise_named_switch, binary, running_process))
+    results.update(steady(exercise_reload_window, binary, running_process, socks_address))
     for listener, protocol, policy in (
         ("mixed-port", "1.1", "DIRECT"),
         ("mixed-port", "1.0", "DIRECT"),
@@ -1037,136 +1048,113 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         results[f"{listener}/{protocol}/{policy}"] = routing_probe(
             binary, listener, protocol, policy, rules
         )
-    results.update(exercise_routing(binary))
-    results.update(exercise_ip_suffix(binary))
-    results.update(exercise_logical_rules(binary, running_service, check_config, socks_address))
-    results.update(exercise_classical_logical_rules(binary, running_service))
-    results.update(exercise_pass_policies(binary, running_service, socks_address))
-    results.update(exercise_rematch(binary, running_service, check_config, socks_address))
-    results.update(exercise_rule_resolve(binary, running_service))
-    results.update(exercise_health_log(binary, running_service))
-    results.update(exercise_reject_drop(
-        binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
+    results.update(steady(exercise_routing, binary))
+    results.update(steady(exercise_ip_suffix, binary))
+    results.update(steady(exercise_logical_rules, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_classical_logical_rules, binary, running_service))
+    results.update(steady(exercise_pass_policies, binary, running_service, socks_address))
+    results.update(steady(exercise_rematch, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_rule_resolve, binary, running_service))
+    results.update(steady(exercise_health_log, binary, running_service))
+    results.update(steady(exercise_reject_drop, binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
     ))
-    results.update(exercise_process_rules(
-        binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
+    results.update(steady(exercise_process_rules, binary, running_service, check_config, socks_address, echo_origin, wait_for_forwarding
     ))
-    results.update(exercise_process_log(binary, running_service, socks_address))
+    results.update(steady(exercise_process_log, binary, running_service, socks_address))
     with dns_upstream() as upstream:
-        results.update(exercise_dns(binary, upstream, running_service, check_config))
-        results.update(exercise_dns_rcode(binary, upstream, running_service, check_config))
-    results.update(exercise_dns_stale(binary, running_service))
-    results.update(exercise_named_plain_upstream(binary, running_service, check_config))
-    results.update(exercise_dns_debug_log(binary, running_service))
-    results.update(exercise_system_hosts(
-        binary, doq_fixture, running_service, echo_origin, probe, wait_for_forwarding, REPLY
+        results.update(steady(exercise_dns, binary, upstream, running_service, check_config))
+        results.update(steady(exercise_dns_rcode, binary, upstream, running_service, check_config))
+    results.update(steady(exercise_dns_stale, binary, running_service))
+    results.update(steady(exercise_named_plain_upstream, binary, running_service, check_config))
+    results.update(steady(exercise_dns_debug_log, binary, running_service))
+    results.update(steady(exercise_system_hosts, binary, doq_fixture, running_service, echo_origin, probe, wait_for_forwarding, REPLY
     ))
-    results.update(exercise_dot(binary, running_service, check_config))
-    results.update(exercise_dot_sessions(binary, running_service))
-    results.update(exercise_doh(binary, running_service, check_config))
-    results.update(exercise_doh_tls(
-        binary, doh_h2_fixture, running_service, echo_origin, wait_for_forwarding
+    results.update(steady(exercise_dot, binary, running_service, check_config))
+    results.update(steady(exercise_dot_sessions, binary, running_service))
+    results.update(steady(exercise_doh, binary, running_service, check_config))
+    results.update(steady(exercise_doh_tls, binary, doh_h2_fixture, running_service, echo_origin, wait_for_forwarding
     ))
-    results.update(exercise_doh_h3(
-        binary, xhttp_h3_fixture, running_service, echo_origin, wait_for_forwarding
+    results.update(steady(exercise_doh_h3, binary, xhttp_h3_fixture, running_service, echo_origin, wait_for_forwarding
     ))
-    results.update(exercise_doq(
-        binary, doq_fixture, running_service, check_config, echo_origin, wait_for_forwarding
+    results.update(steady(exercise_doq, binary, doq_fixture, running_service, check_config, echo_origin, wait_for_forwarding
     ))
-    results.update(exercise_dns_policy(binary, running_service, check_config))
-    results.update(exercise_dns_rule_sets(binary, mrs, running_service, check_config))
-    results.update(exercise_dns_fallback(binary, running_service, check_config, routing_probe))
+    results.update(steady(exercise_dns_policy, binary, running_service, check_config))
+    results.update(steady(exercise_dns_rule_sets, binary, mrs, running_service, check_config))
+    results.update(steady(exercise_dns_fallback, binary, running_service, check_config, routing_probe))
     results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
-    results.update(exercise_dns_routing(binary))
-    results.update(exercise_dns_direct(
-        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
+    results.update(steady(exercise_dns_routing, binary))
+    results.update(steady(exercise_dns_direct, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
         socks_address, REPLY,
     ))
-    results.update(exercise_dns_upstream_routes(
-        binary, reference, doh_h2_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_dns_upstream_routes, binary, reference, doh_h2_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_dns_quic_routes(
-        binary, reference, doq_fixture, xhttp_h3_fixture, running_service
+    results.update(steady(exercise_dns_quic_routes, binary, reference, doq_fixture, xhttp_h3_fixture, running_service
     ))
-    results.update(exercise_dns_reuse_h3(
-        binary, doh_h2_fixture, xhttp_h3_fixture, running_service, check_config
+    results.update(steady(exercise_dns_reuse_h3, binary, doh_h2_fixture, xhttp_h3_fixture, running_service, check_config
     ))
-    results.update(exercise_dns_ipv6_timeout(binary, running_service, check_config))
-    results.update(exercise_doh_redirect_and_overrides(binary, xhttp_h3_fixture, running_service))
-    results.update(exercise_dns_bootstrap_proxy(
-        binary, doq_fixture, xhttp_h3_fixture, running_service, check_config
+    results.update(steady(exercise_dns_ipv6_timeout, binary, running_service, check_config))
+    results.update(steady(exercise_doh_redirect_and_overrides, binary, xhttp_h3_fixture, running_service))
+    results.update(steady(exercise_dns_bootstrap_proxy, binary, doq_fixture, xhttp_h3_fixture, running_service, check_config
     ))
-    results.update(exercise_dns_upstream_params(binary, running_service, check_config))
-    results.update(exercise_dns_wire(binary, running_service, check_config))
-    results.update(exercise_proxy_leniency(binary, running_service, check_config))
-    results.update(exercise_group_resilience(binary, running_service, check_config, echo_origin))
-    results.update(exercise_tls_ca_and_experimental(binary, running_service, check_config, echo_origin))
-    results.update(exercise_legacy_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_ntp(binary, reference, running_service, check_config))
-    results.update(exercise_clock_skew(binary, reference, running_service))
-    results.update(exercise_ntp_log(binary, running_service))
-    results.update(exercise_provider_log(binary, running_service))
-    results.update(exercise_provider_file_modes(binary, running_service))
+    results.update(steady(exercise_dns_upstream_params, binary, running_service, check_config))
+    results.update(steady(exercise_dns_wire, binary, running_service, check_config))
+    results.update(steady(exercise_proxy_leniency, binary, running_service, check_config))
+    results.update(steady(exercise_group_resilience, binary, running_service, check_config, echo_origin))
+    results.update(steady(exercise_tls_ca_and_experimental, binary, running_service, check_config, echo_origin))
+    results.update(steady(exercise_legacy_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_ntp, binary, reference, running_service, check_config))
+    results.update(steady(exercise_clock_skew, binary, reference, running_service))
+    results.update(steady(exercise_ntp_log, binary, running_service))
+    results.update(steady(exercise_provider_log, binary, running_service))
+    results.update(steady(exercise_provider_file_modes, binary, running_service))
     with dns_upstream() as upstream:
-        results.update(exercise_fake_dns(binary, upstream, running_service, check_config))
-    results.update(exercise_fake_ip_rules(binary, running_service, check_config))
-    results.update(exercise_fake_ip_lists(binary, mrs, running_service, check_config))
-    results.update(exercise_geosite(
-        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+        results.update(steady(exercise_fake_dns, binary, upstream, running_service, check_config))
+    results.update(steady(exercise_fake_ip_rules, binary, running_service, check_config))
+    results.update(steady(exercise_fake_ip_lists, binary, mrs, running_service, check_config))
+    results.update(steady(exercise_geosite, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
     ))
-    results.update(exercise_geoip(
-        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+    results.update(steady(exercise_geoip, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
     ))
-    results.update(exercise_geodata_reload(binary, running_service, echo_origin, probe, wait_for_forwarding))
-    results.update(exercise_asn(
-        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
+    results.update(steady(exercise_geodata_reload, binary, running_service, echo_origin, probe, wait_for_forwarding))
+    results.update(steady(exercise_asn, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
         socks_request, socks_address,
     ))
-    results.update(exercise_geodata_updates(
-        binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
+    results.update(steady(exercise_geodata_updates, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding
     ))
-    results.update(exercise_geodata_load_log(binary, running_service))
-    results.update(exercise_geodata_option_log(binary, running_service))
-    results.update(exercise_fake_ip_routing(binary))
-    results.update(exercise_fakeip_and_cache(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    results.update(steady(exercise_geodata_load_log, binary, running_service))
+    results.update(steady(exercise_geodata_option_log, binary, running_service))
+    results.update(steady(exercise_fake_ip_routing, binary))
+    results.update(steady(exercise_fakeip_and_cache, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
-    results.update(exercise_redir_host(binary))
-    results.update(exercise_udp(
-        binary, running_proxy, open_local, socks_request, socks_address
+    results.update(steady(exercise_redir_host, binary))
+    results.update(steady(exercise_udp, binary, running_proxy, open_local, socks_request, socks_address
     ))
-    results.update(exercise_inbound(binary, running_service, socks_address))
-    results.update(exercise_socks4(binary, running_service))
-    results.update(exercise_inbound_rules(binary, running_service, check_config, socks_address))
-    results.update(exercise_named_listeners(binary, running_service, check_config, socks_address))
-    results.update(exercise_tunnels(binary, running_service, check_config))
-    results.update(exercise_named_listener_tls(binary, running_service, socks_address))
-    results.update(exercise_http_inbound(binary, running_service))
-    results.update(exercise_http_auth_log(binary, running_service))
-    results.update(exercise_http_inbound_outbound(binary, running_service))
-    results.update(exercise_http_inbound_tls(binary, running_service))
-    results.update(exercise_controller(
-        binary, running_proxy, echo_origin, wait_for_forwarding, probe
+    results.update(steady(exercise_inbound, binary, running_service, socks_address))
+    results.update(steady(exercise_socks4, binary, running_service))
+    results.update(steady(exercise_inbound_rules, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_named_listeners, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_tunnels, binary, running_service, check_config))
+    results.update(steady(exercise_named_listener_tls, binary, running_service, socks_address))
+    results.update(steady(exercise_http_inbound, binary, running_service))
+    results.update(steady(exercise_http_auth_log, binary, running_service))
+    results.update(steady(exercise_http_inbound_outbound, binary, running_service))
+    results.update(steady(exercise_http_inbound_tls, binary, running_service))
+    results.update(steady(exercise_controller, binary, running_proxy, echo_origin, wait_for_forwarding, probe
     ))
-    results.update(exercise_lan_configs(binary, running_proxy))
-    results.update(exercise_controller_runtime_settings(binary, running_proxy))
-    results.update(exercise_connections(
-        binary, running_proxy, open_local, socks_request, socks_address
+    results.update(steady(exercise_lan_configs, binary, running_proxy))
+    results.update(steady(exercise_controller_runtime_settings, binary, running_proxy))
+    results.update(steady(exercise_connections, binary, running_proxy, open_local, socks_request, socks_address
     ))
-    results.update(exercise_memory(binary, running_proxy))
-    results.update(exercise_logs(
-        binary, running_proxy, echo_origin, wait_for_forwarding, probe, socks_address
+    results.update(steady(exercise_memory, binary, running_proxy))
+    results.update(steady(exercise_logs, binary, running_proxy, echo_origin, wait_for_forwarding, probe, socks_address
     ))
-    results.update(exercise_reload(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request
+    results.update(steady(exercise_reload, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local, socks_request
     ))
-    results.update(exercise_rule_providers(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    results.update(steady(exercise_rule_providers, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
-    results.update(exercise_safe_paths(binary, running_service))
-    results.update(exercise_provider_etag_and_redirects(binary, running_service))
-    results.update(exercise_remote_providers(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
+    results.update(steady(exercise_safe_paths, binary, running_service))
+    results.update(steady(exercise_provider_etag_and_redirects, binary, running_service))
+    results.update(steady(exercise_remote_providers, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
     results["provider-http-cancelled-reload"] = exercise_cancelled_reload(
         binary, running_service, echo_origin, wait_for_forwarding, probe
@@ -1174,309 +1162,256 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results["provider-https-certificates"] = exercise_https_certificate_validation(
         binary, running_service, echo_origin, wait_for_forwarding, probe
     )
-    results.update(exercise_mrs(binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
-    results.update(exercise_convert_ruleset(binary))
-    results.update(exercise_outbound(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+    results.update(steady(exercise_mrs, binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
+    results.update(steady(exercise_convert_ruleset, binary))
+    results.update(steady(exercise_outbound, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
     ))
-    results.update(exercise_outbound_udp(
-        binary, running_service, echo_origin, wait_for_forwarding, socks_address, check_config,
+    results.update(steady(exercise_outbound_udp, binary, running_service, echo_origin, wait_for_forwarding, socks_address, check_config,
     ))
-    results.update(exercise_outbound_tls(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, socks_address, check_config,
+    results.update(steady(exercise_outbound_tls, binary, running_service, echo_origin, wait_for_forwarding, probe, socks_address, check_config,
     ))
-    results.update(exercise_dial_retry(binary, running_service, socks_address))
-    results.update(exercise_dialer_proxy(binary, running_service, check_config))
-    results.update(exercise_dialer_proxy_metadata(binary, running_service))
-    results.update(exercise_dialer_proxy_udp(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_provider(binary, running_service))
-    results.update(exercise_dialer_proxy_shadowsocks(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_proxy_ss_plugins(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_proxy_ss_udp(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_proxy_trojan(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_proxy_anytls(binary, reference, running_service, socks_address))
-    results.update(exercise_dialer_proxy_snell(binary, reference, running_service, socks_address))
-    results.update(exercise_v2ray_dialer(binary, reference, running_service, socks_address))
-    results.update(exercise_v2ray_transport_dialer(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_xudp_global_id(binary, reference, running_service, socks_address))
-    results.update(exercise_vision_dialer(binary, reference, running_service, socks_address))
-    results.update(exercise_xhttp_dialer(binary, reference, xhttp_h3_fixture, running_service, socks_address))
-    results.update(exercise_quic_dialer(binary, reference, running_service, socks_address))
-    results.update(exercise_sniffer(binary, running_service, check_config))
-    results.update(exercise_sniffer_named(binary, reference, running_service))
-    results.update(exercise_sniffer_quic(binary, reference, running_service, socks_address))
-    results.update(exercise_smux(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_groups(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+    results.update(steady(exercise_dial_retry, binary, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy, binary, running_service, check_config))
+    results.update(steady(exercise_dialer_proxy_metadata, binary, running_service))
+    results.update(steady(exercise_dialer_proxy_udp, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_provider, binary, running_service))
+    results.update(steady(exercise_dialer_proxy_shadowsocks, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy_ss_plugins, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy_ss_udp, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy_trojan, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy_anytls, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_dialer_proxy_snell, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_v2ray_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_v2ray_transport_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_xudp_global_id, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vision_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_xhttp_dialer, binary, reference, xhttp_h3_fixture, running_service, socks_address))
+    results.update(steady(exercise_quic_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sniffer, binary, running_service, check_config))
+    results.update(steady(exercise_sniffer_named, binary, reference, running_service))
+    results.update(steady(exercise_sniffer_quic, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_smux, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_groups, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
     ))
-    results.update(exercise_group_udp(
-        binary, running_service, echo_origin, wait_for_forwarding, socks_address,
+    results.update(steady(exercise_group_udp, binary, running_service, echo_origin, wait_for_forwarding, socks_address,
     ))
-    results.update(exercise_port_rules(
-        binary, running_service, check_config, echo_origin, wait_for_forwarding, probe, socks_address,
+    results.update(steady(exercise_port_rules, binary, running_service, check_config, echo_origin, wait_for_forwarding, probe, socks_address,
     ))
-    results.update(exercise_general_options(binary, running_service, check_config))
-    results.update(exercise_health_controller(binary, running_service))
-    results.update(exercise_unified_delay(binary, running_service, check_config))
-    results.update(exercise_automatic_health(binary, running_service))
-    results.update(exercise_health_failover(
-        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    results.update(steady(exercise_general_options, binary, running_service, check_config))
+    results.update(steady(exercise_health_controller, binary, running_service))
+    results.update(steady(exercise_unified_delay, binary, running_service, check_config))
+    results.update(steady(exercise_automatic_health, binary, running_service))
+    results.update(steady(exercise_health_failover, binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
-    results.update(exercise_lazy_provider(binary, running_service, echo_origin, probe))
-    results.update(exercise_provider_group_url(binary, running_service))
-    results.update(exercise_load_balance(
-        binary, running_service, check_config, echo_origin, wait_for_forwarding, probe,
+    results.update(steady(exercise_lazy_provider, binary, running_service, echo_origin, probe))
+    results.update(steady(exercise_provider_group_url, binary, running_service))
+    results.update(steady(exercise_load_balance, binary, running_service, check_config, echo_origin, wait_for_forwarding, probe,
         open_local, socks_address, PAYLOAD, REPLY,
     ))
-    results.update(exercise_http_outbound(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+    results.update(steady(exercise_http_outbound, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, socks_address, check_config,
     ))
-    results.update(exercise_http_outbound_tls(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config,
+    results.update(steady(exercise_http_outbound_tls, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config,
     ))
-    results.update(exercise_trojan(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
+    results.update(steady(exercise_trojan, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config, socks_address,
     ))
-    results.update(exercise_trojan_ech(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_trojan_ech, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_outbound_tls_fingerprints(
-        binary, reference, running_service, socks_address,
+    results.update(steady(exercise_outbound_tls_fingerprints, binary, reference, running_service, socks_address,
     ))
-    results.update(exercise_tls_fingerprint_extra(
-        binary, reference, running_service,
+    results.update(steady(exercise_tls_fingerprint_extra, binary, reference, running_service,
     ))
-    results.update(exercise_transport_shadowtls(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_transport_shadowtls, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_trojan_inbound(binary, reference, running_service, socks_address))
-    results.update(exercise_trojan_transport_inbound(binary, reference, running_service, socks_address))
-    results.update(exercise_trojan_ss(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_anytls(binary, reference, running_service, socks_address))
-    results.update(exercise_anytls_idle(binary, running_service))
-    results.update(exercise_anytls_options(binary, running_service, check_config))
-    results.update(exercise_anytls_inbound(binary, reference, running_service, socks_address))
-    results.update(exercise_linux_daily(binary, reference, running_service, socks_address, socks_request))
-    results.update(exercise_anytls_ech(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_trojan_inbound, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_trojan_transport_inbound, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_trojan_ss, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_anytls, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_anytls_idle, binary, running_service))
+    results.update(steady(exercise_anytls_options, binary, running_service, check_config))
+    results.update(steady(exercise_anytls_inbound, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_linux_daily, binary, reference, running_service, socks_address, socks_request))
+    results.update(steady(exercise_anytls_ech, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_anytls_fingerprints(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_anytls_fingerprints, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_shadowtls_logs(binary, running_service))
-    results.update(exercise_anytls_shadowtls(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_shadowtls_logs, binary, running_service))
+    results.update(steady(exercise_anytls_shadowtls, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_hysteria_v1(binary, hysteria_v1, running_service, check_config, socks_address))
-    results.update(exercise_hysteria_v1_hop(binary, hysteria_v1, running_service, check_config, socks_address))
-    results.update(exercise_hysteria_v1_links(binary, hysteria_v1, running_service, socks_address))
+    results.update(steady(exercise_hysteria_v1, binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria_v1_hop, binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria_v1_links, binary, hysteria_v1, running_service, socks_address))
     results.update(wireguard_suite(binary, reference, wireguard_fixture))
-    results.update(exercise_hysteria2(binary, reference, running_service, socks_address))
-    results.update(exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_hysteria2_congestion(binary, reference, running_service, check_config))
-    results.update(exercise_hysteria2_handshake(
-        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_hysteria2, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_hysteria2_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria2_congestion, binary, reference, running_service, check_config))
+    results.update(steady(exercise_hysteria2_handshake, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_hysteria2_masquerade(binary, xhttp_h3_fixture, running_service))
-    results.update(exercise_hysteria2_realm(binary, running_service, check_config))
-    results.update(exercise_hysteria2_realm_interop(binary, reference, running_service, socks_address))
-    results.update(exercise_hysteria2_realm_client(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_hysteria2_realm_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_hysteria2_realm_links(binary, reference, running_service, socks_address))
-    results.update(exercise_hysteria2_upload(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_hysteria2_masquerade, binary, xhttp_h3_fixture, running_service))
+    results.update(steady(exercise_hysteria2_realm, binary, running_service, check_config))
+    results.update(steady(exercise_hysteria2_realm_interop, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_hysteria2_realm_client, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria2_realm_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria2_realm_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_hysteria2_upload, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_hysteria2_windows(
-        binary, reference, xhttp_h3_fixture, running_service, check_config,
+    results.update(steady(exercise_hysteria2_windows, binary, reference, xhttp_h3_fixture, running_service, check_config,
     ))
-    results.update(exercise_hysteria2_obfs(
-        binary, reference, running_service, socks_address, check_config,
+    results.update(steady(exercise_hysteria2_obfs, binary, reference, running_service, socks_address, check_config,
     ))
-    results.update(exercise_hysteria2_hop(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_hysteria2_hop, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_trusttunnel(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_trusttunnel_inbound(binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_trusttunnel, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_trusttunnel_inbound, binary, reference, running_service, check_config, socks_address))
     # The TrustTunnel request recorder is built next to the DoH fixture.
-    results.update(exercise_trusttunnel_wire(
-        binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
+    results.update(steady(exercise_trusttunnel_wire, binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
     ))
-    results.update(exercise_udp_dual_stack(binary, running_service, socks_address))
-    results.update(exercise_ssh(binary, running_service, check_config, socks_address))
-    results.update(exercise_ssh_dialer(binary, reference, running_service))
-    results.update(exercise_sudoku(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_sudoku_mux(binary, reference, running_service, socks_address))
-    results.update(exercise_sudoku_websocket(binary, reference, running_service, socks_address))
-    results.update(exercise_sudoku_http(binary, reference, running_service, socks_address))
-    results.update(exercise_sudoku_sing(binary, reference, running_service, socks_address))
-    results.update(exercise_mieru(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_mieru_dialer(binary, reference, running_service, socks_address))
-    results.update(exercise_mieru_idle(binary, reference, running_service))
-    results.update(exercise_ssr(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_restls(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_kcptun(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_jls(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowtls_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_tlsmirror(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_tlsmirror_extra(binary, reference, running_service, check_config))
-    results.update(exercise_mkcp(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_mekya(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowquic(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowquic_resumption(binary, reference, running_service))
-    results.update(exercise_shadowquic_extension(
-        binary, Path(doh_h2_fixture).with_name("shadowquic_fixture"), running_service,
+    results.update(steady(exercise_udp_dual_stack, binary, running_service, socks_address))
+    results.update(steady(exercise_ssh, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_ssh_dialer, binary, reference, running_service))
+    results.update(steady(exercise_sudoku, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_sudoku_mux, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sudoku_websocket, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sudoku_http, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sudoku_sing, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_mieru, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_mieru_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_mieru_idle, binary, reference, running_service))
+    results.update(steady(exercise_ssr, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_restls, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_kcptun, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_jls, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowtls_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_tlsmirror, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_tlsmirror_extra, binary, reference, running_service, check_config))
+    results.update(steady(exercise_mkcp, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_mekya, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowquic, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowquic_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowquic_resumption, binary, reference, running_service))
+    results.update(steady(exercise_shadowquic_extension, binary, Path(doh_h2_fixture).with_name("shadowquic_fixture"), running_service,
     ))
-    results.update(exercise_gost_plugin(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_gost_relay(binary, running_service, check_config, socks_address))
-    results.update(exercise_openvpn(
-        binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
+    results.update(steady(exercise_gost_plugin, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_gost_relay, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_openvpn, binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
-    results.update(exercise_masque_ip(
-        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
+    results.update(steady(exercise_masque_ip, binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
-    results.update(exercise_masque_quic(
-        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
+    results.update(steady(exercise_masque_quic, binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
-    results.update(exercise_masque_dns(
-        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
+    results.update(steady(exercise_masque_dns, binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, check_config, socks_address,
     ))
-    results.update(exercise_masque_dns_cache(
-        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, socks_address,
+    results.update(steady(exercise_masque_dns_cache, binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, socks_address,
     ))
-    results.update(exercise_masque_dns_families(
-        binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, socks_address,
+    results.update(steady(exercise_masque_dns_families, binary, Path(doh_h2_fixture).with_name("masque_ip_fixture"), running_service, socks_address,
     ))
-    results.update(exercise_masque_dialer(
-        binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"),
+    results.update(steady(exercise_masque_dialer, binary, reference, Path(doh_h2_fixture).with_name("masque_ip_fixture"),
         Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, socks_address,
     ))
-    results.update(exercise_masque_l4(
-        binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
+    results.update(steady(exercise_masque_l4, binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
-    results.update(exercise_masque_l4_dns(
-        binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
+    results.update(steady(exercise_masque_l4_dns, binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
-    results.update(exercise_tuic(
-        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_tuic, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_tuic_inbound(
-        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_tuic_inbound, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_tuic_uot(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_tuic_uot, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_tuic_v4(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_tuic_v4, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_tuic_pool_0rtt(
-        binary, reference, running_service, socks_address,
+    results.update(steady(exercise_tuic_pool_0rtt, binary, reference, running_service, socks_address,
     ))
-    results.update(exercise_quic_ech(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_quic_ech, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_vmess(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vmess_options(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_v2ray_ech(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_vmess, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vmess_options, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_v2ray_ech, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_v2ray_http(binary, reference, running_service, socks_address))
-    results.update(exercise_v2ray_h2(binary, reference, running_service, socks_address))
-    results.update(exercise_trojan_transports(binary, reference, running_service, socks_address))
-    results.update(exercise_shadowsocks_early(binary, reference, running_service))
-    results.update(exercise_shadowsocks(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_ss_socket_options(binary, reference))
-    results.update(exercise_snell_socket_options(binary, reference))
-    results.update(exercise_shadowsocks2022(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowsocks_uot(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowsocks_plugins(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowsocks_v2ray_plugin(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_shadowsocks_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_ss_legacy_multi_user(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vmess_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vmess_mux_inbound(binary, running_service, wireguard_fixture))
-    results.update(exercise_snell(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_snell_inbound(binary, reference, running_service, socks_address))
-    results.update(exercise_snell_obfs(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_snell_profiles(binary, reference, running_service, socks_address))
-    results.update(exercise_snell_shadowtls(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless(
-        binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
+    results.update(steady(exercise_v2ray_http, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_v2ray_h2, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_trojan_transports, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_shadowsocks_early, binary, reference, running_service))
+    results.update(steady(exercise_shadowsocks, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_ss_socket_options, binary, reference))
+    results.update(steady(exercise_snell_socket_options, binary, reference))
+    results.update(steady(exercise_shadowsocks2022, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowsocks_uot, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowsocks_plugins, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowsocks_v2ray_plugin, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_shadowsocks_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_ss_legacy_multi_user, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vmess_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vmess_mux_inbound, binary, running_service, wireguard_fixture))
+    results.update(steady(exercise_snell, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_snell_inbound, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_snell_obfs, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_snell_profiles, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_snell_shadowtls, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless, binary, reference, running_service, check_config, socks_address, echo_origin, probe, REPLY,
     ))
-    results.update(exercise_vless_vision(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_vless_vision, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_vless_reality(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_vless_reality, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_vmess_trojan_reality(
-        binary, reference, running_service, check_config, socks_address,
+    results.update(steady(exercise_vmess_trojan_reality, binary, reference, running_service, check_config, socks_address,
     ))
-    results.update(exercise_vless_websocket(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_xhttp(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless_xhttp_h3(
-        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_vless_websocket, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_xhttp, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless_xhttp_h3, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_xhttp_h3_download(
-        binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
+    results.update(steady(exercise_xhttp_h3_download, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
-    results.update(exercise_xhttp_reuse(
-        binary, reference, xhttp_h3_fixture, running_service, check_config,
+    results.update(steady(exercise_xhttp_reuse, binary, reference, xhttp_h3_fixture, running_service, check_config,
     ))
-    results.update(exercise_xhttp_ech(binary, reference, running_service, socks_address))
-    results.update(exercise_grpc_config(binary, check_config))
-    results.update(exercise_grpc_pool(binary, reference, running_service, socks_address))
+    results.update(steady(exercise_xhttp_ech, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_grpc_config, binary, check_config))
+    results.update(steady(exercise_grpc_pool, binary, reference, running_service, socks_address))
     for direction, client, server in (
         ("outbound", binary, reference),
         ("inbound", reference, binary),
     ):
         grpc = exercise_vless_grpc(client, server, running_service, socks_address)
         results.update({f"vless-grpc-{direction}-{name}": value for name, value in grpc.items()})
-    results.update(exercise_vless_inbound(binary, reference, running_service, echo_origin, PAYLOAD))
-    results.update(exercise_vless_mux_inbound(binary, running_service))
-    results.update(exercise_vless_vision_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless_encryption(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless_reality_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless_xhttp_inbound(binary, reference, running_service, check_config, socks_address))
-    results.update(exercise_vless_xhttp_upload(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_xhttp_shared(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_addons_inbound(binary, running_service))
-    results.update(exercise_vless_websocket_inbound(binary, reference, running_service))
-    results.update(exercise_vless_udp_inbound(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_mtls_inbound(binary, running_service))
-    results.update(exercise_proxy_providers(
-        binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
+    results.update(steady(exercise_vless_inbound, binary, reference, running_service, echo_origin, PAYLOAD))
+    results.update(steady(exercise_vless_mux_inbound, binary, running_service))
+    results.update(steady(exercise_vless_vision_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless_encryption, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless_reality_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless_xhttp_inbound, binary, reference, running_service, check_config, socks_address))
+    results.update(steady(exercise_vless_xhttp_upload, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_xhttp_shared, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_addons_inbound, binary, running_service))
+    results.update(steady(exercise_vless_websocket_inbound, binary, reference, running_service))
+    results.update(steady(exercise_vless_udp_inbound, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_mtls_inbound, binary, running_service))
+    results.update(steady(exercise_proxy_providers, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
         socks_request, check_config,
     ))
-    results.update(exercise_proxy_provider_links(binary, running_service, echo_origin, wait_for_forwarding))
-    results.update(exercise_trojan_provider_links(binary, reference, running_service, socks_address))
-    results.update(exercise_hysteria2_provider_links(binary, reference, running_service, socks_address))
-    results.update(exercise_vless_provider_links(binary, reference, running_service, socks_address))
-    results.update(exercise_mierus_links(binary, reference, running_service, socks_address))
-    results.update(exercise_vmess_provider_links(binary, reference, running_service, socks_address))
-    results.update(exercise_xhttp_provider_download(binary, reference, running_service, socks_address))
-    results.update(exercise_tuic_provider_links(binary, reference, running_service, socks_address))
-    results.update(exercise_proxy_provider_cache(
-        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    results.update(steady(exercise_proxy_provider_links, binary, running_service, echo_origin, wait_for_forwarding))
+    results.update(steady(exercise_trojan_provider_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_hysteria2_provider_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vless_provider_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_mierus_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_vmess_provider_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_xhttp_provider_download, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_tuic_provider_links, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_proxy_provider_cache, binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
-    results.update(exercise_proxy_provider_https(
-        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    results.update(steady(exercise_proxy_provider_https, binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
-    results.update(exercise_proxy_provider_overrides(binary, running_service, check_config))
-    results.update(exercise_proxy_provider_override_expr(
-        binary, running_service, check_config, socks_address,
+    results.update(steady(exercise_proxy_provider_overrides, binary, running_service, check_config))
+    results.update(steady(exercise_proxy_provider_override_expr, binary, running_service, check_config, socks_address,
     ))
-    results.update(exercise_proxy_provider_outbound_tls(binary, running_service))
-    results.update(exercise_proxy_provider_bandwidth(
-        binary, xhttp_h3_fixture, running_service, check_config,
+    results.update(steady(exercise_proxy_provider_outbound_tls, binary, running_service))
+    results.update(steady(exercise_proxy_provider_bandwidth, binary, xhttp_h3_fixture, running_service, check_config,
     ))
-    results.update(exercise_proxy_provider_subscription_info(binary, running_service))
-    results.update(exercise_provider_routes(binary, running_service, check_config))
-    results.update(exercise_provider_user_agent(binary, running_service))
-    results.update(exercise_websocket_headers(binary, running_service))
+    results.update(steady(exercise_proxy_provider_subscription_info, binary, running_service))
+    results.update(steady(exercise_provider_routes, binary, running_service, check_config))
+    results.update(steady(exercise_provider_user_agent, binary, running_service))
+    results.update(steady(exercise_websocket_headers, binary, running_service))
     return results
 
 

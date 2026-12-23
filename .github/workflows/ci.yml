@@ -1,4 +1,4 @@
-name: Compatibility
+name: CI
 
 on:
   push:
@@ -293,6 +293,9 @@ jobs:
       - name: Compare UDP session expiry over TCP-carried outbounds
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/udp_session_timeout_tcp_cases.py --candidate target/debug/oxidepath
+      - name: Compare UDP session expiry over pooled and QUIC outbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/udp_session_pool_cases.py --candidate target/debug/oxidepath
       - name: Compare standard output logs
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/stdout_log_cases.py --candidate target/debug/oxidepath

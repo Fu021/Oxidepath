@@ -125,7 +125,7 @@ def exercise_startup_window(binary, running_process, socks_address):
             "external-controller": f"{LOOPBACK}:{controller}", "port": ready, "socks-port": socks,
             "listeners": [named(listener)],
             "rule-providers": {"slow": {"type": "http", "behavior": "domain", "url": url}},
-            "rules": ["RULE-SET,slow,REJECT", "MATCH,DIRECT"],
+            "rules": ["RULE-SET,slow,REJECT", "MATCH,DIRECT"], "geo-update-interval": 36,
         }
         tcp_address = socks_address(LOOPBACK, echo)
         udp_address = socks_address(LOOPBACK, origin.getsockname()[1])
@@ -134,6 +134,7 @@ def exercise_startup_window(binary, running_process, socks_address):
                 assert arrived.wait(timeout=TIMEOUT)
                 results["ports"] = port_state(controller, [ready, socks, listener])
                 results["rules"] = len(request(controller, "/rules")["body"]["rules"])
+                results["geo-interval"] = request(controller, "/configs")["body"]["geo-update-interval"]
                 results["http"] = handshake(ready, echo)
                 results["socks"] = handshake(socks, echo, tcp_address)
                 results["named"] = handshake(listener, echo)
@@ -148,6 +149,8 @@ def exercise_startup_window(binary, running_process, socks_address):
                 release.set()
             results["reload-status"] = reload.result()
             wait_for_stream(ready, echo)
+            wait_for_controller(controller)
+            results["resumed-geo-interval"] = request(controller, "/configs")["body"]["geo-update-interval"]
             results["resumed-socks"] = handshake(socks, echo, tcp_address)
             results["resumed-named"] = handshake(listener, echo)
             results["resumed-udp"] = bool(round_trip(sender, socks, origin, udp_address, udp_address))
