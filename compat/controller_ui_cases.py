@@ -13,6 +13,16 @@ from signal_reload_cases import wait_for
 
 def asset(port, path, method='GET', headers=None):
     connection = HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
+    # 重载会重建控制器，期间端口短暂关闭。
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        try:
+            connection.connect()
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
     try:
         connection.request(method, path, headers=headers or {})
         response = connection.getresponse()

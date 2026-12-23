@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import secrets
 import select
 import socket
 import subprocess
@@ -36,7 +37,8 @@ def issue_certificate(directory, authority, name, extensions):
     )
     openssl(
         "x509", "-req", "-days", "1", "-in", request, "-CA", authority[0],
-        "-CAkey", authority[1], "-CAcreateserial", "-extfile", extension_file,
+        # 随机序列号的编码长度不固定，会改变线路上的证书长度。
+        "-CAkey", authority[1], "-set_serial", f"0x5a{secrets.token_hex(19)}", "-extfile", extension_file,
         "-out", certificate,
     )
     return certificate, key
