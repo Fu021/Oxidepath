@@ -16,6 +16,7 @@ import time
 from controller_cases import LOOPBACK, TIMEOUT
 from node_failure_cases import LINE
 from reload_cases import available_ports
+from shadowsocks_cases import stream_origin, wait_for_stream
 from tls_fingerprint_extra_cases import _parse_hello
 from tls_fixtures import certificate_authority, issue_certificate
 from vmess_cases import UUID
@@ -75,6 +76,8 @@ def exercise_jls_hello(binary, running_service):
             "rules": ["MATCH,DIRECT"],
         }
         with running_service(binary, json.dumps(config), proxy):
+            # 固定版先打开端口再接受连接，此时到达的连接会被直接关闭。
+            wait_for_stream(proxy, stack.enter_context(stream_origin()))
             for name, entry in zip(cases, entries):
                 with socket.create_connection((LOOPBACK, entry), timeout=TIMEOUT) as client:
                     client.sendall(b"CONNECT target.test:443 HTTP/1.1\r\n\r\n")

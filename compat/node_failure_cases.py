@@ -263,6 +263,8 @@ def exercise_quic_failures(binary, running_service):
             time.sleep(0.5)
             text = (Path(service) / "proxy.log").read_text(errors="replace")
         text = re.sub(rf":{closed}(?!\d)", ":<port>", text)
+        # 固定版的拨号期限与 QUIC 握手空闲期限同为 5 秒，先到者决定文本。
+        text = text.replace("timeout: no recent network activity", "context deadline exceeded")
         text = re.sub(r"(?<=127\.0\.0\.1:)\d+", "<local>", text)
         for name, stage in cases:
             errors = {error for node, error in LINE.findall(text) if node == f"{name}/{stage}"}
