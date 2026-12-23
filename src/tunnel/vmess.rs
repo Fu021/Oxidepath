@@ -29,13 +29,15 @@ use tokio_util::{
 };
 
 use super::{
-    Target,
+    Target, buffer,
     vless::{encode_target, read_target},
 };
 
 const TAG_SIZE: usize = 16;
 const MAX_FRAME: usize = 16_384;
 pub(crate) const MAX_PAYLOAD: usize = 15_000;
+/// 转发缓冲为分块首部、校验值与填充留出的长度。
+const HEADROOM: usize = 114;
 const CHUNK_STREAM: u8 = 1;
 const MASK_LENGTH: u8 = 4;
 const GLOBAL_PADDING: u8 = 8;
@@ -282,10 +284,7 @@ impl Client {
 
 impl Handshake {
     pub fn bind<Transport: AsyncRead + AsyncWrite>(self, stream: Transport) -> Stream<Transport> {
-        Stream {
-            framed: Framed::new(stream, self.codec),
-            data: Bytes::new(),
-        }
+        Stream::new(stream, self.codec, 0)
     }
 }
 
@@ -752,12 +751,72 @@ impl Encoder<Bytes> for Codec {
     }
 }
 
-pub(crate) type PacketSink<Transport> = SplitSink<Framed<Transport, Codec>, Bytes>;
-pub(crate) type PacketSource<Transport> = SplitStream<Framed<Transport, Codec>>;
+/// 让开头若干字节与其后的数据分开写出：mihomo 的服务端把应答头与首块分开发送。
+pub(crate) struct Opening<Transport> {
+    transport: Transport,
+    left: usize,
+}
+
+impl<Transport: AsyncRead + Unpin> AsyncRead for Opening<Transport> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.transport).poll_read(context, output)
+    }
+}
+
+impl<Transport: AsyncWrite + Unpin> AsyncWrite for Opening<Transport> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.left == 0 {
+            return Pin::new(&mut self.transport).poll_write(context, input);
+        }
+        let input = &input[..input.len().min(self.left)];
+        // 这次额外的写出不应让外层重复登记预留长度。
+        let (written, _) =
+            buffer::measured(|| Pin::new(&mut self.transport).poll_write(context, input));
+        let count = ready!(written)?;
+        self.left -= count;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.transport).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.transport).poll_shutdown(context)
+    }
+}
+
+type Transported<Transport> = Framed<Opening<Transport>, Codec>;
+pub(crate) type PacketSink<Transport> = SplitSink<Transported<Transport>, Bytes>;
+pub(crate) type PacketSource<Transport> = SplitStream<Transported<Transport>>;
 
 pub(crate) struct Stream<Transport> {
-    framed: Framed<Transport, Codec>,
+    framed: Transported<Transport>,
     data: Bytes,
+}
+
+impl<Transport: AsyncRead + AsyncWrite> Stream<Transport> {
+    /// 开头的 `opening` 个字节单独写出，之后每个分块写出一次。
+    fn new(transport: Transport, codec: Codec, opening: usize) -> Self {
+        let transport = Opening {
+            transport,
+            left: opening,
+        };
+        let mut framed = Framed::new(transport, codec);
+        framed.set_backpressure_boundary(1);
+        Self {
+            framed,
+            data: Bytes::new(),
+        }
+    }
 }
 
 impl<Transport: AsyncRead + AsyncWrite + Unpin> Stream<Transport> {
@@ -817,15 +876,24 @@ impl<Transport: AsyncWrite + Unpin> AsyncWrite for Stream<Transport> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut framed = Pin::new(&mut self.get_mut().framed);
-        ready!(Sink::<&[u8]>::poll_ready(framed.as_mut(), context))?;
+        let framed = &mut self.get_mut().framed;
+        buffer::reserve(HEADROOM);
+        ready!(Sink::<&[u8]>::poll_ready(Pin::new(&mut *framed), context))?;
+        if framed.codec().writer.is_none() && framed.codec().prefix.is_none() {
+            // 不加密也不分块的正文原样写出，不经编码缓冲。
+            return Pin::new(framed.get_mut()).poll_write(context, input);
+        }
         let count = input.len().min(MAX_PAYLOAD);
-        framed.start_send(&input[..count])?;
+        Pin::new(framed).start_send(&input[..count])?;
         Poll::Ready(Ok(count))
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Sink::<&[u8]>::poll_flush(Pin::new(&mut self.get_mut().framed), context)
+        let framed = &mut self.get_mut().framed;
+        ready!(Sink::<&[u8]>::poll_flush(Pin::new(framed), context))?;
+        // 转发层只在暂时没有数据时刷新，空闲连接不必留着缓冲。
+        *framed.write_buffer_mut() = BytesMut::new();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1059,6 +1127,7 @@ impl Server {
         if let Some(reader) = reader.as_mut().filter(|_| cipher == Cipher::AesCfb) {
             reader.cfb = Some(Cfb::Decrypt(cfb_decrypt(&request_key, request_iv)?));
         }
+        let opening = prefix.len();
         let codec = Codec {
             prefix: Some(prefix),
             response: None,
@@ -1067,10 +1136,7 @@ impl Server {
             response_cfb_body: false,
             frame: None,
         };
-        let stream = Stream {
-            framed: Framed::new(transport, codec),
-            data: Bytes::new(),
-        };
+        let stream = Stream::new(transport, codec, opening);
         Ok((&self.identities[index].name, command, stream))
     }
 

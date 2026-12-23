@@ -21,7 +21,7 @@ use tokio_util::either::Either;
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target, go_http2, grpc,
+        Target, buffer, go_http2, grpc,
         replay::Replay,
         statistics::Manager,
         vision,
@@ -175,7 +175,9 @@ impl Server {
                 return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
             }
             stream.get_mut().0.allow_buffering();
-            return Box::pin(self.serve_transport(stream, peer, snapshot, manager)).await;
+            let negotiated = tls::is_http2(&stream);
+            return Box::pin(self.serve_transport(stream, negotiated, peer, snapshot, manager))
+                .await;
         }
         if vision && let Some(tls) = &self.tls {
             let stream = timeout(
@@ -185,63 +187,59 @@ impl Server {
             .await??;
             return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
         }
+        let mut negotiated = false;
         let stream = match &self.tls {
-            Some(tls) => Either::Right(Box::new(
-                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
-            )),
+            Some(tls) => {
+                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                negotiated = tls::is_http2(&stream);
+                Either::Right(Box::new(stream))
+            }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, peer, snapshot, manager).await
+        self.serve_transport(stream, negotiated, peer, snapshot, manager)
+            .await
     }
 
+    /// `negotiated` 表示外层 TLS 已协商出 HTTP/2。
     pub(super) async fn serve_transport(
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        negotiated: bool,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         if let Some(xhttp) = &self.xhttp {
-            let mut first = [0; 4];
-            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
-            let stream = Replay {
-                prefix: Bytes::copy_from_slice(&first),
-                stream,
-            };
             return xhttp
-                .serve(
-                    stream,
-                    &first == b"PRI ",
-                    &self.users,
-                    peer,
-                    snapshot,
-                    manager,
-                )
+                .serve(stream, negotiated, &self.users, peer, snapshot, manager)
                 .await;
         }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
-            if self.websocket_path.is_empty() {
-                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
-            }
-            let mut first = [0; 4];
-            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
-            prefix = Bytes::copy_from_slice(&first);
-            if &first == b"PRI " {
+            let http2 = negotiated || {
+                let (read, http2) =
+                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                prefix = read.into();
+                http2
+            };
+            if http2 {
                 return self
                     .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
                     .await;
+            }
+            if self.websocket_path.is_empty() {
+                return Ok(());
             }
         }
         let stream = Replay { prefix, stream };
         let (stream, early_data) = if self.websocket_path.is_empty() {
             (Either::Left(stream), Bytes::new())
         } else {
-            let (transport, early_data) = timeout(
-                HANDSHAKE_TIMEOUT,
-                websocket::accept(BufReader::new(stream), &self.websocket_path),
-            )
-            .await??;
+            let Some((transport, early_data)) =
+                websocket::accept(BufReader::new(stream), &self.websocket_path).await?
+            else {
+                return Ok(());
+            };
             (Either::Right(transport), early_data)
         };
         serve_request(
@@ -273,7 +271,9 @@ impl Server {
             Either::Left(Response {
                 stream,
                 early_data: Bytes::new(),
-                header_written: 0,
+                header_sent: false,
+                merged: Vec::new(),
+                merged_sent: 0,
             })
         };
         relay_request(
@@ -301,6 +301,7 @@ impl Server {
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
+            let websocket_path = self.websocket_path.clone();
             let peer = peer.clone();
             let manager = Arc::clone(manager);
             let users = Arc::clone(&self.users);
@@ -308,7 +309,8 @@ impl Server {
             let snapshot = Arc::clone(snapshot);
             tokio::spawn(async move {
                 let result = async {
-                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                    let Some(stream) = grpc::accept(request, response, &path, &websocket_path)?
+                    else {
                         return Ok(());
                     };
                     serve_request(
@@ -365,7 +367,9 @@ async fn serve_request(
         let stream = BufReader::new(Response {
             stream: encrypted,
             early_data: Bytes::new(),
-            header_written: 0,
+            header_sent: false,
+            merged: Vec::new(),
+            merged_sent: 0,
         });
         return relay_request(
             stream,
@@ -380,7 +384,9 @@ async fn serve_request(
     let mut stream = BufReader::new(Response {
         stream,
         early_data,
-        header_written: 0,
+        header_sent: false,
+        merged: Vec::new(),
+        merged_sent: 0,
     });
     let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, users)).await??;
     if header.vision {
@@ -408,21 +414,22 @@ async fn read_request<'a>(
     stream: &mut (impl AsyncRead + Unpin),
     users: &'a HashMap<[u8; 16], User>,
 ) -> io::Result<Header<'a>> {
-    let mut header = [0; 19];
-    stream.read_exact(&mut header).await?;
-    if header[0] != 0 {
+    // 版本不符时立即断开，不等其余字节，与 mihomo 相同。
+    if stream.read_u8().await? != 0 {
         return Err(invalid("unsupported VLESS version"));
     }
-    let uuid: [u8; 16] = header[1..17].try_into().unwrap();
+    let mut header = [0; 18];
+    stream.read_exact(&mut header).await?;
+    let uuid: [u8; 16] = header[..16].try_into().unwrap();
     let user = users
         .get(&uuid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown VLESS user"))?;
-    let (command, vision) = if header[17] == 0 {
-        (header[18], false)
+    let (command, vision) = if header[16] == 0 {
+        (header[17], false)
     } else {
         let mut buffer = [0; 255];
-        let addons = &mut buffer[..usize::from(header[17])];
-        addons[0] = header[18];
+        let addons = &mut buffer[..usize::from(header[16])];
+        addons[0] = header[17];
         stream.read_exact(&mut addons[1..]).await?;
         let flow = read_addon_flow(addons)?;
         let vision = flow.as_bytes() == vision::FLOW;
@@ -546,10 +553,31 @@ enum Request {
     Mux,
 }
 
+/// 应答头与首段数据合为一次写出，没有数据时不发送。
 struct Response<Stream> {
     stream: Stream,
     early_data: Bytes,
-    header_written: usize,
+    header_sent: bool,
+    merged: Vec<u8>,
+    merged_sent: usize,
+}
+
+impl<Stream: AsyncWrite + Unpin> Response<Stream> {
+    fn poll_merged(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.merged_sent < self.merged.len() {
+            let left = &self.merged[self.merged_sent..];
+            let count = ready!(Pin::new(&mut self.stream).poll_write(context, left))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.merged_sent += count;
+        }
+        if self.merged_sent > 0 {
+            self.merged_sent = 0;
+            buffer::put(&mut self.merged);
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl<Stream: AsyncRead + Unpin> AsyncRead for Response<Stream> {
@@ -577,22 +605,30 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Response<Stream> {
             return Poll::Ready(Ok(0));
         }
         const HEADER: [u8; 2] = [0, 0];
-        while self.header_written < HEADER.len() {
-            let remaining = &HEADER[self.header_written..];
-            let written = ready!(Pin::new(&mut self.stream).poll_write(context, remaining))?;
-            if written == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.header_written += written;
+        ready!(self.poll_merged(context))?;
+        if self.header_sent {
+            return Pin::new(&mut self.stream).poll_write(context, input);
         }
-        Pin::new(&mut self.stream).poll_write(context, input)
+        buffer::reserve(HEADER.len());
+        let input = &input[..input.len().min(buffer::LARGE)];
+        self.merged = buffer::take(HEADER.len() + input.len());
+        self.merged.extend_from_slice(&HEADER);
+        self.merged.extend_from_slice(input);
+        self.header_sent = true;
+        // 内容已经取走，发送受阻时由之后的写入或刷新继续。
+        if let Poll::Ready(Err(error)) = self.poll_merged(context) {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(input.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_merged(context))?;
         Pin::new(&mut self.stream).poll_flush(context)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_merged(context))?;
         Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }

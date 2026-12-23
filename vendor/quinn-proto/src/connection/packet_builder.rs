@@ -346,6 +346,7 @@ fn track(
         return;
     };
 
+    let sent_bytes = size as u64;
     let size = match padded || ack_eliciting {
         true => size as u16,
         false => 0,
@@ -363,6 +364,13 @@ fn track(
 
     conn.path
         .sent(exact_number, packet, &mut conn.spaces[space_id]);
+    conn.path.congestion.on_packet_sent(
+        now,
+        exact_number,
+        sent_bytes,
+        conn.path.in_flight.bytes,
+        ack_eliciting,
+    );
     conn.stats.path.sent_packets += 1;
     conn.reset_keep_alive(now);
     if size != 0 {

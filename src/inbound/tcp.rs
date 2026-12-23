@@ -73,13 +73,13 @@ async fn serve_wrapped(
             Box::pin(server.serve(stream, user, peer, snapshot, manager)).await
         }
         Server::Trojan(server) => {
-            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
+            Box::pin(server.serve_transport(stream, false, peer, snapshot, manager)).await
         }
         Server::Vless(server) => {
-            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
+            Box::pin(server.serve_transport(stream, false, peer, snapshot, manager)).await
         }
         Server::Vmess(server) => {
-            Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await
+            Box::pin(server.serve_transport(stream, false, peer, snapshot, manager)).await
         }
         Server::AnyTls(server) => {
             Box::pin(server.serve_transport(stream, peer, snapshot, manager)).await

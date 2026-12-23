@@ -21,7 +21,7 @@ use super::{
     encode_v4_packet, encode_v5_packet, parse_v4, parse_v5, send_native_v5, send_stream,
 };
 use crate::tunnel::{
-    Target,
+    Target, bbr,
     quic::datagram_transport,
     udp_fragments::{Fragment, Reassembly},
     vless::{decode_packet_address, encode_packet_address, parse_standard_uuid},
@@ -94,23 +94,9 @@ impl Server {
                     .congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()));
             }
             "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-                let profile = match options.profile.as_str() {
-                    "conservative" => congestion::BbrProfile::Conservative,
-                    "aggressive" => congestion::BbrProfile::Aggressive,
-                    _ => congestion::BbrProfile::Standard,
-                };
-                let mut config = congestion::BbrConfig::default();
-                config.profile(profile);
-                let cwnd = if options.cwnd == 0 {
-                    32
-                } else {
-                    options.cwnd.max(4)
-                };
-                let initial = (cwnd as u64)
-                    .saturating_mul(1280)
-                    .min(u64::MAX / 1_000_000_000);
-                config.initial_window(initial);
-                transport.congestion_controller_factory(Arc::new(config));
+                let profile = bbr::Profile::named(&options.profile);
+                let bbr = bbr::Config::new(options.cwnd, profile);
+                transport.congestion_controller_factory(Arc::new(bbr));
             }
             _ => {}
         }

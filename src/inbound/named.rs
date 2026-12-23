@@ -703,6 +703,7 @@ impl NamedListener {
                 max_datagram_frame_size: raw.max_datagram_frame_size.unwrap_or_default(),
                 disable_mtu_discovery: raw.disable_mtu_discovery.unwrap_or_default(),
                 congestion: raw.congestion_controller.unwrap_or_default(),
+                profile: raw.bbr_profile.unwrap_or_default(),
             })
             .map_err(|error| error.to_string())?;
             (None, Some(Server::ShadowQuic(Box::new(server))), None)

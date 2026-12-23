@@ -5,20 +5,20 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     error::Error,
-    future::poll_fn,
     io,
     ops::RangeInclusive,
+    pin::Pin,
     sync::Arc,
-    task::{Poll, ready},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use axum::{
     body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version, header},
 };
 use futures_util::{TryStreamExt, stream};
-use http_body_util::{BodyExt, LengthLimitError};
+use http_body_util::LengthLimitError;
 use hyper::{
     body::{Body as HttpBody, Incoming},
     server::conn::http1,
@@ -29,10 +29,15 @@ use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, duplex, join},
-    time::sleep,
+    io::{AsyncRead, AsyncWrite, BufReader, join},
+    sync::mpsc,
+    time::{sleep, timeout},
 };
-use tokio_util::{io::StreamReader, sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::{
+    io::StreamReader,
+    sync::{CancellationToken, PollSender},
+    task::AbortOnDropHandle,
+};
 
 use crate::{
     outbound::xhttp::{
@@ -41,7 +46,19 @@ use crate::{
         normalize_path,
     },
     runtime::Snapshot,
-    tunnel::{buffer, go_http2, statistics::Manager, vless_encryption},
+    tunnel::{
+        buffer,
+        go_http1::{self, Answer},
+        go_http2, grpc,
+        replay::Replay,
+        statistics::Manager,
+        vless_encryption,
+    },
+};
+
+use crate::inbound::{
+    IDLE_TIMEOUT,
+    websocket::{self, Accepted},
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, User, serve_request};
@@ -123,10 +140,16 @@ impl Server {
         }))
     }
 
+    /// 其他传输共用的 `ServeMux` 模式。只有 XHTTP 时 mihomo 不使用 `ServeMux`。
+    fn mux(&self) -> Option<&str> {
+        (self.grpc_path.is_some() || !self.websocket_path.is_empty())
+            .then_some(&self.websocket_path)
+    }
+
     pub(super) async fn serve(
         self: &Arc<Self>,
-        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        http2: bool,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        negotiated: bool,
         users: &Arc<HashMap<[u8; 16], User>>,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
@@ -139,23 +162,51 @@ impl Server {
             snapshot: Arc::clone(snapshot),
             manager: Arc::clone(manager),
         };
-        let service = service_fn(move |request| {
-            let application = application.clone();
-            async move { Ok::<_, Infallible>(application.respond(request).await) }
-        });
-        let io = TokioIo::new(io);
-        if http2 {
-            go_http2::server().serve_connection(io, service).await
-        } else {
-            http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HANDSHAKE_TIMEOUT)
-                .half_close(true)
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await
+        if negotiated {
+            return application.serve_http2(stream).await;
         }
-        .map_err(io::Error::other)
+        let (prefix, http2) = timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+        let stream = Replay {
+            prefix: prefix.into(),
+            stream,
+        };
+        if http2 {
+            return application.serve_http2(stream).await;
+        }
+        // 其余请求按 Go 的规则应答，遇到 XHTTP 请求时再原样交给 hyper。
+        let other = |request: &go_http1::Request| {
+            let path = request.decoded_path();
+            path.starts_with(&self.path) || self.grpc_path.as_deref() == Some(&path)
+        };
+        let accepted = websocket::accept_or(BufReader::new(stream), self.mux(), other).await?;
+        let (request, stream) = match accepted {
+            Some(Accepted::Other(request, stream)) => (request, stream),
+            Some(Accepted::Upgraded(stream, early_data)) => {
+                application.relay(stream, early_data).await;
+                return Ok(());
+            }
+            None => return Ok(()),
+        };
+        let service = service_fn(move |request: Request<Incoming>| {
+            let application = application.clone();
+            async move {
+                let head = request.method() == Method::HEAD;
+                let close = request.version() == Version::HTTP_11
+                    && has_token(request.headers(), header::CONNECTION, "close");
+                let response = application.respond(request.map(Body::new)).await;
+                Ok::<_, Infallible>(arrange(response, false, head, close))
+            }
+        });
+        let io = TokioIo::new(Replay::unbuffer(request.raw, stream));
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(IDLE_TIMEOUT)
+            .half_close(true)
+            .title_case_headers(true)
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await
+            .map_err(io::Error::other)
     }
 }
 
@@ -169,7 +220,38 @@ struct Application {
 }
 
 impl Application {
-    async fn respond(self, request: Request<Incoming>) -> Response<Body> {
+    async fn serve_http2(
+        self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ) -> io::Result<()> {
+        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
+            .await?
+            .map_err(io::Error::other)?;
+        while let Some(accepted) = connection.accept().await {
+            let (request, sender) = accepted.map_err(io::Error::other)?;
+            let application = self.clone();
+            tokio::spawn(async move {
+                let server = &application.server;
+                if let Some(path) = &server.grpc_path
+                    && request.uri().path() == &**path
+                    && !path.starts_with(&server.path)
+                    && grpc::matches_request(&request)
+                {
+                    if let Ok(Some(stream)) = grpc::accept(request, sender, path, "") {
+                        application.relay(stream, Bytes::new()).await;
+                    }
+                    return;
+                }
+                let head = request.method() == Method::HEAD;
+                let request = go_http2::RequestBody::wrap(request);
+                let response = application.respond(request).await;
+                let _ = go_http2::reply(arrange(response, true, head, false), sender).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn respond(self, request: Request<Body>) -> Response<Body> {
         let path = percent_decode_str(request.uri().path()).decode_utf8_lossy();
         let Some(suffix) = path.strip_prefix(&self.server.path) else {
             let path = path.into_owned();
@@ -234,7 +316,7 @@ impl Application {
                 return not_found(response);
             }
             stream_headers(&mut response, false);
-            *response.body_mut() = self.stream(request_body(request.into_body()), None);
+            *response.body_mut() = self.stream(request_body(request.into_body()), false);
             return response;
         }
 
@@ -245,7 +327,7 @@ impl Application {
             }
             let input = self.server.sessions.download(session, entry);
             stream_headers(&mut response, !self.server.no_sse_header);
-            *response.body_mut() = self.stream(input, None);
+            *response.body_mut() = self.stream(input, false);
             return response;
         }
         if sequence.is_empty() && matches!(self.server.mode.as_str(), "" | "auto" | "stream-up") {
@@ -262,7 +344,7 @@ impl Application {
     fn stream_upload(
         &self,
         mut response: Response<Body>,
-        request: Request<Incoming>,
+        request: Request<Body>,
         session: Arc<Session>,
     ) -> Response<Body> {
         let closed = CancellationToken::new();
@@ -306,7 +388,7 @@ impl Application {
     async fn packet_upload(
         &self,
         mut response: Response<Body>,
-        request: Request<Incoming>,
+        request: Request<Body>,
         session: Arc<Session>,
         sequence: &str,
     ) -> Response<Body> {
@@ -324,7 +406,7 @@ impl Application {
             {
                 return plain_error(response, StatusCode::PAYLOAD_TOO_LARGE, "body too large\n");
             }
-            match to_bytes(Body::new(body), maximum).await {
+            match to_bytes(body, maximum).await {
                 Ok(data) => data,
                 Err(error)
                     if error
@@ -371,34 +453,20 @@ impl Application {
         response
     }
 
-    fn stream(self, input: Input, encode: Option<fn(&[u8]) -> Bytes>) -> Body {
-        let (output, source) = duplex(64 * 1024);
+    /// 下行正文。每次写入成为一段，`grpc` 时各自封装为一条消息。
+    fn stream(self, input: Input, grpc: bool) -> Body {
+        let (sender, receiver) = mpsc::channel(1);
+        let output = Output {
+            sender: PollSender::new(sender),
+            grpc,
+        };
         let transport = join(input, output);
         let task = AbortOnDropHandle::new(tokio::spawn(self.relay(transport, Bytes::new())));
-        let size = if encode.is_some() {
-            crate::tunnel::grpc::MAX_WRITE
-        } else {
-            buffer::LARGE
-        };
-        // 有数据时才借用缓冲区，按实际长度复制后归还，空闲的下载流不占用缓冲。
         Body::from_stream(stream::unfold(
-            (source, task),
-            move |(mut source, task)| async move {
-                let chunk = poll_fn(|context| {
-                    let mut data = Vec::new();
-                    let count = ready!(buffer::poll_fill(context, &mut source, &mut data, size))?;
-                    let chunk = match encode {
-                        Some(encode) if count > 0 => encode(&data),
-                        _ => Bytes::copy_from_slice(&data),
-                    };
-                    buffer::put(&mut data);
-                    Poll::Ready(io::Result::Ok(chunk))
-                })
-                .await;
-                match chunk {
-                    Ok(chunk) if chunk.is_empty() => None,
-                    chunk => Some((chunk, (source, task))),
-                }
+            (receiver, task),
+            |(mut receiver, task)| async move {
+                let chunk: Bytes = receiver.recv().await?;
+                Some((Ok::<_, Infallible>(chunk), (receiver, task)))
             },
         ))
     }
@@ -425,6 +493,115 @@ impl Application {
     }
 }
 
+/// 把每次写入的内容作为一段交给应答正文，边界与写入相同。
+struct Output {
+    sender: PollSender<Bytes>,
+    grpc: bool,
+}
+
+impl AsyncWrite for Output {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.grpc {
+            buffer::reserve(grpc::HEADROOM);
+        }
+        let closed = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+        ready!(self.sender.poll_reserve(context)).map_err(closed)?;
+        let input = &input[..input.len().min(buffer::LARGE)];
+        let chunk = if self.grpc {
+            grpc::encode_frame(input)
+        } else {
+            Bytes::copy_from_slice(input)
+        };
+        self.sender.send_item(chunk).map_err(closed)?;
+        Poll::Ready(Ok(input.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.sender.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// 按 Go 服务端的顺序排列应答头：字段按名称排序，HTTP/1.1 随后是 `Date`、`Content-Length` 与
+/// `Connection`，HTTP/2 随后是 `content-length` 与 `date`。
+fn arrange(response: Response<Body>, http2: bool, head: bool, close: bool) -> Response<Body> {
+    let (mut parts, mut body) = response.into_parts();
+    let mut fields: Vec<_> = std::mem::take(&mut parts.headers)
+        .into_iter()
+        .filter_map(|(name, value)| Some((name?, value)))
+        .collect();
+    fields.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+    let mut length = fields
+        .iter()
+        .position(|(name, _)| name == header::CONTENT_LENGTH)
+        .map(|index| fields.remove(index).1);
+    if length.is_none() && parts.status != StatusCode::SWITCHING_PROTOCOLS {
+        length = body
+            .size_hint()
+            .exact()
+            .filter(|length| !head || *length > 0)
+            .map(HeaderValue::from);
+    }
+    if head && body.size_hint().exact().is_some() {
+        body = Body::empty();
+    }
+    let length = length.map(|length| (header::CONTENT_LENGTH, length));
+    let date = HeaderValue::from_str(&go_http1::date())
+        .ok()
+        .map(|date| (header::DATE, date));
+    if http2 {
+        fields.extend(length.into_iter().chain(date));
+    } else {
+        fields.extend(date.into_iter().chain(length));
+        if close {
+            fields.push((header::CONNECTION, HeaderValue::from_static("close")));
+        }
+    }
+    for (name, value) in fields {
+        parts.headers.append(name, value);
+    }
+    Response::from_parts(parts, body)
+}
+
+/// 把 Go `ServeMux` 的应答转成 hyper 的应答。
+fn answered(answer: Answer) -> Response<Body> {
+    let mut response = Response::new(Body::from(answer.body));
+    *response.status_mut() = StatusCode::from_u16(answer.status).unwrap_or_default();
+    let headers = response.headers_mut();
+    for (name, value) in answer.headers {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    if let Some(length) = answer.length {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    response
+}
+
+fn has_token(headers: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().eq_ignore_ascii_case(token))
+}
+
 fn stream_headers(response: &mut Response<Body>, sse: bool) {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -437,7 +614,7 @@ fn stream_headers(response: &mut Response<Body>, sse: bool) {
     }
 }
 
-fn request_body(body: Incoming) -> Input {
+fn request_body(body: Body) -> Input {
     Box::pin(StreamReader::new(
         body.into_data_stream().map_err(io::Error::other),
     ))
@@ -463,7 +640,7 @@ fn without_port(host: &str) -> &str {
 fn mirror_header(
     response: &mut HeaderMap,
     output: header::HeaderName,
-    request: &Request<Incoming>,
+    request: &Request<Body>,
     input: header::HeaderName,
 ) {
     response.insert(

@@ -5,20 +5,22 @@ use axum::{
     http::{HeaderValue, Request, Response, StatusCode, Version, header},
 };
 use futures_util::TryStreamExt;
-use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::{
     inbound::websocket,
-    tunnel::{grpc, websocket::Websocket},
+    tunnel::{
+        go_http1::{self, Route},
+        grpc,
+        websocket::Websocket,
+    },
 };
 
-use super::{Application, not_found, plain_error};
+use super::{Application, answered, plain_error};
 
 impl Application {
-    pub(super) fn fallback(self, mut request: Request<Incoming>, path: &str) -> Response<Body> {
+    pub(super) fn fallback(self, mut request: Request<Body>, path: &str) -> Response<Body> {
         if self
             .server
             .grpc_path
@@ -32,8 +34,7 @@ impl Application {
                     .into_data_stream()
                     .map_err(io::Error::other),
             );
-            let mut response =
-                Response::new(self.stream(Box::pin(input), Some(grpc::encode_frame)));
+            let mut response = Response::new(self.stream(Box::pin(input), true));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(grpc::CONTENT_TYPE),
@@ -43,17 +44,20 @@ impl Application {
                 .insert(header::TE, HeaderValue::from_static("trailers"));
             return response;
         }
-        let websocket_path = &self.server.websocket_path;
-        let matches_websocket = path == websocket_path
-            || websocket_path.ends_with('/') && path.starts_with(websocket_path);
-        if websocket_path.is_empty() || !matches_websocket {
-            return not_found(Response::new(Body::empty()));
+        let uri = request.uri();
+        if let Route::Answered(answer) = go_http1::route(
+            self.server.mux(),
+            request.method().as_str(),
+            uri.path(),
+            uri.query(),
+        ) {
+            return answered(answer);
         }
         // mihomo v1.19.35 rejects requests without a WebSocket upgrade before checking for HTTP/2.
         let upgrade = request
             .headers()
             .get(header::UPGRADE)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+            .is_some_and(|value| websocket::is_upgrade(value.as_bytes()));
         if !upgrade {
             return plain_error(
                 Response::new(Body::empty()),
@@ -61,7 +65,7 @@ impl Application {
                 "Bad Request\n",
             );
         }
-        if request.version() != Version::HTTP_11 {
+        if request.version() == Version::HTTP_2 {
             return plain_error(
                 Response::new(Body::empty()),
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -3,14 +3,22 @@
 //! 库默认的 64 KiB 流窗口在高延迟线路上会限制单流速度，SETTINGS 也构成可识别的特征，因此所有 HTTP/2 连接都从这里取参数。
 
 use std::{
+    future::poll_fn,
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 
-use hyper::body::{Body, Bytes};
+use axum::{
+    body::Body,
+    http::{HeaderValue, Request, Response, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+use super::{buffer, go_http1};
 
 const CLIENT_STREAM_WINDOW: u32 = 4 << 20;
 /// Go 在初始的 65535 之外再追加 1 GiB。
@@ -28,7 +36,7 @@ const HEADER_TABLE: u32 = 4096;
 /// sing-mux 把可接收的帧长设为其缓冲区大小。
 pub(crate) const MUX_FRAME: u32 = 32 << 10;
 
-const PREFACE: usize = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len();
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_HEADER: usize = 9;
 
 pub(crate) type Client<Io> = (
@@ -64,7 +72,7 @@ pub(crate) type HyperClient<Io, B> = (
 pub(crate) async fn handshake<Io, B>(stream: TokioIo<Io>) -> hyper::Result<HyperClient<Io, B>>
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    B: Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+    B: HttpBody<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
         + Unpin
         + Send
         + 'static,
@@ -93,16 +101,18 @@ pub(crate) fn reqwest(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder
         .http2_max_header_list_size(CLIENT_HEADERS)
 }
 
+pub(crate) type Server<Io> = h2::server::Connection<Frames<Io>, Bytes>;
+
 pub(crate) async fn accept<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
-) -> Result<h2::server::Connection<Io, Bytes>, h2::Error> {
+) -> Result<Server<Io>, h2::Error> {
     accept_with_frame(stream, SERVER_FRAME).await
 }
 
 pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     frame: u32,
-) -> Result<h2::server::Connection<Io, Bytes>, h2::Error> {
+) -> Result<Server<Io>, h2::Error> {
     h2::server::Builder::new()
         .header_table_size(HEADER_TABLE)
         .max_concurrent_streams(SERVER_STREAMS)
@@ -110,7 +120,7 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
         .initial_connection_window_size(SERVER_WINDOW)
         .max_frame_size(frame)
         .max_header_list_size(SERVER_HEADERS)
-        .handshake(stream)
+        .handshake(Frames::new(stream))
         .await
 }
 
@@ -126,11 +136,298 @@ pub(crate) fn server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
     builder
 }
 
+/// HTTP/2 请求的正文。
+pub(crate) struct RequestBody {
+    stream: h2::RecvStream,
+    length: Option<u64>,
+}
+
+impl RequestBody {
+    pub(crate) fn wrap(request: Request<h2::RecvStream>) -> Request<Body> {
+        let length = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok()?.parse().ok());
+        request.map(|stream| Body::new(Self { stream, length }))
+    }
+}
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = h2::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
+        let Some(chunk) = ready!(self.stream.poll_data(context)) else {
+            return Poll::Ready(None);
+        };
+        Poll::Ready(Some(chunk.and_then(|chunk| {
+            self.stream.flow_control().release_capacity(chunk.len())?;
+            Ok(Frame::data(chunk))
+        })))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.stream.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.length
+            .map_or_else(SizeHint::default, SizeHint::with_exact)
+    }
+}
+
+/// 发出应答，对端重置流时丢弃其余正文。
+pub(crate) async fn reply(
+    response: Response<Body>,
+    mut sender: h2::server::SendResponse<Bytes>,
+) -> Result<(), h2::Error> {
+    let (parts, mut body) = response.into_parts();
+    let mut ended = body.is_end_stream();
+    let mut stream = sender.send_response(Response::from_parts(parts, ()), ended)?;
+    while !ended {
+        let frame = tokio::select! {
+            frame = body.frame() => frame,
+            reset = poll_fn(|context| stream.poll_reset(context)) => return reset.map(drop),
+        };
+        let Some(frame) = frame else {
+            return stream.send_data(Bytes::new(), true);
+        };
+        let Some(mut data) = frame.ok().and_then(|frame| frame.into_data().ok()) else {
+            stream.send_reset(h2::Reason::INTERNAL_ERROR);
+            return Ok(());
+        };
+        ended = body.is_end_stream();
+        while !data.is_empty() {
+            stream.reserve_capacity(data.len());
+            let Some(capacity) = poll_fn(|context| stream.poll_capacity(context)).await else {
+                return Ok(());
+            };
+            let chunk = data.split_to(capacity?.min(data.len()));
+            stream.send_data(chunk, ended && data.is_empty())?;
+        }
+    }
+    Ok(())
+}
+
+/// 处理函数只写状态码时的应答头。没有正文就结束的应答带长度。
+pub(crate) fn head(status: StatusCode, end: bool) -> Response<()> {
+    let mut response = Response::new(());
+    *response.status_mut() = status;
+    if end {
+        let length = HeaderValue::from_static("0");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length);
+    }
+    if let Ok(date) = HeaderValue::from_str(&go_http1::date()) {
+        response.headers_mut().insert(header::DATE, date);
+    }
+    response
+}
+
+/// 识别明文的 HTTP/2 前言，返回读出的字节和是否匹配。
+///
+/// 与 Go 相同，先比较前 14 字节，相符才等待其余部分。
+pub(crate) async fn preface(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>, bool)> {
+    let mut prefix = Vec::with_capacity(PREFACE.len());
+    for end in [14, PREFACE.len()] {
+        while prefix.len() < end {
+            let mut left = (&mut *stream).take((end - prefix.len()) as u64);
+            if left.read_buf(&mut prefix).await? == 0 {
+                return Ok((prefix, false));
+            }
+        }
+        if prefix != PREFACE[..end] {
+            return Ok((prefix, false));
+        }
+    }
+    Ok((prefix, true))
+}
+
+/// 按 Go 的方式切分写出：DATA 与 HEADERS 帧的首部和内容合在一起，每帧单独写出一次，其他帧可以合并。
+///
+/// 经 TLS 传输时写出的边界就是记录的边界。首部与内容分开会让每个 DATA 帧多出一条长度固定的记录，几帧
+/// 合并又会少掉 Go 必有的短记录。
+pub(crate) struct Frames<Io> {
+    inner: Io,
+    /// 当前 DATA 或 HEADERS 帧尚未收下的长度。
+    left: usize,
+    pending: Vec<u8>,
+    sent: usize,
+}
+
+/// 一次写出的上限，为 TLS 记录长度的整数倍，长帧分几次写出时记录仍与一次写出相同。
+const MAX_WRITE: usize = 2 * (16 << 10);
+
+impl<Io> Frames<Io> {
+    pub(crate) fn new(inner: Io) -> Self {
+        Self {
+            inner,
+            left: 0,
+            pending: Vec::new(),
+            sent: 0,
+        }
+    }
+
+    /// 从 `input` 中收下接下来应当一次写出的内容，返回其长度。
+    fn collect(&mut self, input: &[io::IoSlice<'_>]) -> usize {
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const CONTINUATION: u8 = 9;
+        let mut source = Source { input, offset: 0 };
+        let total = source.remaining();
+        self.pending = buffer::take(total.min(MAX_WRITE));
+        if self.left > 0 {
+            self.left -= source.copy(self.left.min(MAX_WRITE), &mut self.pending);
+            return self.pending.len();
+        }
+        while let Some(header) = source.peek() {
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let frame = FRAME_HEADER + length;
+            let alone = matches!(header[3], DATA | HEADERS);
+            let room = MAX_WRITE - self.pending.len();
+            if !self.pending.is_empty() && (alone || frame > room) {
+                break;
+            }
+            self.left = frame - source.copy(frame.min(room), &mut self.pending);
+            // 分成几帧的头部不拆开。
+            if self.left > 0
+                || header[3] == DATA
+                || alone && source.peek().is_none_or(|next| next[3] != CONTINUATION)
+            {
+                break;
+            }
+        }
+        if self.pending.is_empty() {
+            source.copy(total.min(MAX_WRITE), &mut self.pending);
+        }
+        self.pending.len()
+    }
+}
+
+/// 依次读取分散的输入。
+struct Source<'a, 'b> {
+    input: &'a [io::IoSlice<'b>],
+    offset: usize,
+}
+
+impl Source<'_, '_> {
+    fn remaining(&self) -> usize {
+        self.input.iter().map(|part| part.len()).sum::<usize>() - self.offset
+    }
+
+    fn copy(&mut self, length: usize, output: &mut Vec<u8>) -> usize {
+        let start = output.len();
+        while output.len() - start < length
+            && let Some(part) = self.input.first()
+        {
+            let part = &part[self.offset..];
+            let count = part.len().min(length - (output.len() - start));
+            output.extend_from_slice(&part[..count]);
+            self.offset += count;
+            if count == part.len() {
+                self.input = &self.input[1..];
+                self.offset = 0;
+            }
+        }
+        output.len() - start
+    }
+
+    /// 接下来一帧的首部，不移动位置。
+    fn peek(&self) -> Option<[u8; FRAME_HEADER]> {
+        let mut header = [0; FRAME_HEADER];
+        let mut bytes = self
+            .input
+            .iter()
+            .flat_map(|part| part.iter())
+            .skip(self.offset);
+        for byte in &mut header {
+            *byte = *bytes.next()?;
+        }
+        Some(header)
+    }
+}
+
+impl<Io: AsyncWrite + Unpin> Frames<Io> {
+    fn poll_drain(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.sent < self.pending.len() {
+            let count =
+                ready!(Pin::new(&mut self.inner).poll_write(context, &self.pending[self.sent..]))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.sent += count;
+        }
+        if self.sent > 0 {
+            self.sent = 0;
+            buffer::put(&mut self.pending);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<Io> Drop for Frames<Io> {
+    fn drop(&mut self) {
+        buffer::put(&mut self.pending);
+    }
+}
+
+impl<Io: AsyncRead + Unpin> AsyncRead for Frames<Io> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(context, output)
+    }
+}
+
+impl<Io: AsyncWrite + Unpin> AsyncWrite for Frames<Io> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(context, &[io::IoSlice::new(input)])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_drain(context))?;
+        let count = self.collect(input);
+        // 数据已收下，未写完的部分由后续的写出或刷新继续。
+        match self.poll_drain(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(count)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(context))?;
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(context))?;
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
 /// 让客户端的连接前言、SETTINGS 和连接窗口更新合为一次写出。
 ///
 /// Go 在一次写入中发出这三部分，随后才发请求头。h2 会单独写出 24 字节的前言，在外层 TLS 上多出一条长度固定的记录。
 pub(crate) struct Opening<Io> {
-    inner: Io,
+    inner: Frames<Io>,
     held: Vec<u8>,
     sent: usize,
     state: State,
@@ -146,7 +443,7 @@ enum State {
 impl<Io> Opening<Io> {
     pub(crate) fn new(inner: Io) -> Self {
         Self {
-            inner,
+            inner: Frames::new(inner),
             held: Vec::new(),
             sent: 0,
             state: State::Holding,
@@ -157,8 +454,8 @@ impl<Io> Opening<Io> {
 impl<Io: AsyncWrite + Unpin> Opening<Io> {
     /// 暂存开头的字节，返回本次接收的长度。前言之后的一次写入截到连接窗口更新为止。
     fn hold(&mut self, input: &[u8]) -> usize {
-        if self.held.len() < PREFACE {
-            let length = input.len().min(PREFACE - self.held.len());
+        if self.held.len() < PREFACE.len() {
+            let length = input.len().min(PREFACE.len() - self.held.len());
             self.held.extend_from_slice(&input[..length]);
             return length;
         }
@@ -173,8 +470,9 @@ impl<Io: AsyncWrite + Unpin> Opening<Io> {
             return Poll::Ready(Ok(()));
         }
         while self.sent < self.held.len() {
-            let count =
-                ready!(Pin::new(&mut self.inner).poll_write(context, &self.held[self.sent..]))?;
+            let count = ready!(
+                Pin::new(&mut self.inner.inner).poll_write(context, &self.held[self.sent..])
+            )?;
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -325,6 +623,47 @@ mod tests {
         assert_eq!(received[expected.len() + 3], 1);
         assert_eq!(writes.lock().unwrap()[0], expected);
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn data_frames_are_written_one_by_one() {
+        let frame = |kind: u8, length: usize| {
+            let mut frame = (length as u32).to_be_bytes()[1..].to_vec();
+            frame.extend([kind, 0, 0, 0, 0, 1]);
+            frame.resize(FRAME_HEADER + length, 7);
+            frame
+        };
+        let (local, mut remote) = duplex(1 << 20);
+        let writes = std::sync::Arc::<std::sync::Mutex<Vec<Vec<u8>>>>::default();
+        let mut frames = Frames::new(Writes(local, std::sync::Arc::clone(&writes)));
+        let sent = [
+            frame(4, 6),
+            frame(8, 4),
+            frame(1, 40),
+            frame(9, 5),
+            frame(0, 100),
+            frame(0, 70_000),
+            frame(8, 4),
+            frame(0, 0),
+        ]
+        .concat();
+        let (first, second) = sent.split_at(150);
+        let mut buffer = tokio_util::bytes::Buf::chain(first, second);
+        while tokio_util::bytes::Buf::has_remaining(&buffer) {
+            tokio::io::AsyncWriteExt::write_buf(&mut frames, &mut buffer)
+                .await
+                .unwrap();
+        }
+        let mut received = vec![0; sent.len()];
+        remote.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, sent);
+        let lengths = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>();
+        assert_eq!(lengths, [28, 63, 109, 32768, 32768, 4473, 13, 9]);
     }
 
     #[test]

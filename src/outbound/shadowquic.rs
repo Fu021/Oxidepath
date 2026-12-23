@@ -51,6 +51,7 @@ pub(crate) struct Options {
     congestion_controller: String,
     #[serde(deserialize_with = "super::hysteria2::congestion_window")]
     cwnd: i64,
+    bbr_profile: String,
     #[serde(deserialize_with = "super::hysteria2::bandwidth")]
     up: u64,
     #[serde(deserialize_with = "super::hysteria2::bandwidth")]
@@ -174,6 +175,7 @@ impl ShadowQuic {
             &mut transport,
             &options.congestion_controller,
             options.cwnd,
+            &options.bbr_profile,
         );
         let mut client = ClientConfig::new(Arc::new(crypto));
         client

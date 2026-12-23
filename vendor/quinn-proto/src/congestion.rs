@@ -3,14 +3,13 @@
 use crate::Instant;
 use crate::connection::RttEstimator;
 use std::any::Any;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig, BbrProfile};
+pub use bbr::{Bbr, BbrConfig};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
@@ -19,6 +18,45 @@ pub trait Controller: Send + Sync {
     /// One or more packets were just sent
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
+
+    /// Override the window-based pacer. Return `Some(now)` to send `bytes` immediately, or `None`
+    /// to use the default pacer.
+    #[allow(unused_variables)]
+    fn pacing_deadline(&self, now: Instant, bytes: u64) -> Option<Instant> {
+        None
+    }
+
+    /// Track a single packet. `in_flight` already includes it.
+    #[allow(unused_variables)]
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        packet: u64,
+        bytes: u64,
+        in_flight: u64,
+        ack_eliciting: bool,
+    ) {
+    }
+
+    /// Whether to report the packets of every batch through `on_packets`.
+    fn tracks_packets(&self) -> bool {
+        false
+    }
+
+    /// One acknowledgement or loss timeout was processed.
+    ///
+    /// `acked` and `lost` list the packet numbers and sizes of ack-eliciting packets in ascending
+    /// order, including lost MTU probes. `prior_in_flight` predates the batch.
+    #[allow(unused_variables)]
+    fn on_packets(
+        &mut self,
+        now: Instant,
+        prior_in_flight: u64,
+        acked: &[(u64, u64)],
+        lost: &[(u64, u64)],
+        rtt: &RttEstimator,
+    ) {
+    }
 
     /// Packet deliveries were confirmed
     ///
@@ -65,11 +103,6 @@ pub trait Controller: Send + Sync {
 
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
-
-    /// Optional sender pacing rate in bytes per second.
-    fn pacing_rate(&self) -> Option<NonZeroU64> {
-        None
-    }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {

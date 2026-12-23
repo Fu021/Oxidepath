@@ -39,6 +39,11 @@ pub(crate) struct Options<'a> {
     pub ech_key: &'a str,
 }
 
+/// 握手是否协商出 HTTP/2。
+pub(super) fn is_http2<Io>(stream: &tokio_rustls::server::TlsStream<Io>) -> bool {
+    stream.get_ref().1.alpn_protocol() == Some(b"h2")
+}
+
 impl Options<'_> {
     pub fn acceptor(self, directory: &Path, alpn: Vec<Vec<u8>>) -> io::Result<Option<TlsAcceptor>> {
         Ok(self

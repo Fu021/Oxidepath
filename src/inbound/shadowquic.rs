@@ -61,6 +61,7 @@ pub(super) struct Options {
     pub(super) max_datagram_frame_size: i64,
     pub(super) disable_mtu_discovery: bool,
     pub(super) congestion: String,
+    pub(super) profile: String,
 }
 
 pub(super) struct Server {
@@ -151,7 +152,12 @@ impl Server {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        shadowquic::configure_congestion(&mut transport, &options.congestion, options.cwnd);
+        shadowquic::configure_congestion(
+            &mut transport,
+            &options.congestion,
+            options.cwnd,
+            &options.profile,
+        );
         config.transport_config(Arc::new(transport));
         Ok(Self {
             revision,

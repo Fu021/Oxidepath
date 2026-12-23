@@ -86,18 +86,24 @@ impl Server {
                 Box::pin(self.forward_raw(stream, peer, snapshot, manager)).await
             };
         }
+        let mut negotiated = false;
         let stream = match &self.tls {
-            Some(tls) => Either::Right(Box::new(
-                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
-            )),
+            Some(tls) => {
+                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                negotiated = tls::is_http2(&stream);
+                Either::Right(Box::new(stream))
+            }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, peer, snapshot, manager).await
+        self.serve_transport(stream, negotiated, peer, snapshot, manager)
+            .await
     }
 
+    /// `negotiated` 表示外层 TLS 已协商出 HTTP/2。
     pub(super) async fn serve_transport(
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        negotiated: bool,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -111,26 +117,26 @@ impl Server {
         }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
-            if self.websocket_path.is_empty() {
-                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
-            }
-            let mut first = [0; 4];
-            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
-            prefix = Bytes::copy_from_slice(&first);
-            if &first == b"PRI " {
+            let http2 = negotiated || {
+                let (read, http2) =
+                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                prefix = read.into();
+                http2
+            };
+            if http2 {
                 return self
                     .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
                     .await;
             }
+            if self.websocket_path.is_empty() {
+                return Ok(());
+            }
         }
-        let (transport, early_data) = timeout(
-            HANDSHAKE_TIMEOUT,
-            websocket::accept(
-                BufReader::new(Replay { prefix, stream }),
-                &self.websocket_path,
-            ),
-        )
-        .await??;
+        let stream = BufReader::new(Replay { prefix, stream });
+        let Some((transport, early_data)) = websocket::accept(stream, &self.websocket_path).await?
+        else {
+            return Ok(());
+        };
         let transport = Replay {
             prefix: early_data,
             stream: transport,
@@ -163,6 +169,7 @@ impl Server {
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
+            let websocket_path = self.websocket_path.clone();
             let peer = peer.clone();
             let manager = Arc::clone(manager);
             let users = Arc::clone(&self.users);
@@ -170,7 +177,8 @@ impl Server {
             let snapshot = Arc::clone(snapshot);
             tokio::spawn(async move {
                 let result = async {
-                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                    let Some(stream) = grpc::accept(request, response, &path, &websocket_path)?
+                    else {
                         return Ok(());
                     };
                     if let Some(cipher) = ss_cipher {

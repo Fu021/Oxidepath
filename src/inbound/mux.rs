@@ -7,7 +7,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use axum::{body::Bytes, http::Response};
+use axum::http::StatusCode;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy, sink, split},
@@ -51,7 +51,7 @@ pub(super) async fn serve(
 }
 
 enum Session {
-    H2(Box<h2::server::Connection<BoxedProxyStream, Bytes>>),
+    H2(Box<go_http2::Server<BoxedProxyStream>>),
     Yamux(Box<yamux::Connection<Compat<BoxedProxyStream>>>),
     Smux(Box<tokio_smux::Session>),
 }
@@ -106,7 +106,7 @@ impl Session {
                 };
                 let (request, mut response) = result.map_err(io::Error::other)?;
                 let send = response
-                    .send_response(Response::new(()), false)
+                    .send_response(go_http2::head(StatusCode::OK, false), false)
                     .map_err(io::Error::other)?;
                 Some(Box::new(H2Stream::from_streams(request.into_body(), send)))
             }

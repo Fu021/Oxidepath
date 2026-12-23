@@ -15,7 +15,7 @@ use std::{
 use hyper::body::Bytes;
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, Runtime, SendStream,
-    TokioRuntime, VarInt, congestion::BbrProfile,
+    TokioRuntime, VarInt,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::outbound::Dialing;
-use crate::tunnel::{Target, hysteria2::brutal, quic, udp_fragments::Fragment};
+use crate::tunnel::{Target, bbr, hysteria2::brutal, quic, udp_fragments::Fragment};
 pub(crate) use hop::PortHopping;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -137,7 +137,7 @@ impl Dialer {
                 format!("unsupported Hysteria transport {:?}", self.protocol),
             ));
         }
-        let bandwidth = Arc::new(brutal::Bandwidth::new(0, BbrProfile::Standard));
+        let bandwidth = Arc::new(brutal::Bandwidth::new(0, bbr::Profile::Standard));
         let mut transport = quic::datagram_transport();
         transport
             .stream_receive_window(self.stream_window)

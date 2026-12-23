@@ -13,7 +13,7 @@ use tokio_tungstenite::{
         Error, Message,
         error::ProtocolError,
         protocol::{
-            Role,
+            Role, WebSocketConfig,
             frame::{
                 Frame,
                 coding::{Data, OpCode},
@@ -22,7 +22,12 @@ use tokio_tungstenite::{
     },
 };
 
+use super::buffer;
+
 const MAX_WRITE: usize = 64 * 1024;
+const READ_BUFFER: usize = 16 * 1024;
+/// 转发缓冲为帧首部留出的最大长度。
+const HEADROOM: usize = 14;
 
 /// 按需把一帧的首部与内容分两次写出。
 ///
@@ -105,8 +110,12 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Websocket<Stream> {
             split: false,
             header: 0,
         };
+        // 每帧各写一次，与 mihomo 相同。库默认给收发各备 128 KiB，按连接计过大。
+        let config = WebSocketConfig::default()
+            .read_buffer_size(READ_BUFFER)
+            .write_buffer_size(0);
         Self {
-            socket: WebSocketStream::from_partially_read(stream, prefix, role, None).await,
+            socket: WebSocketStream::from_partially_read(stream, prefix, role, Some(config)).await,
             received: Bytes::new(),
             role,
             detached: None,
@@ -173,6 +182,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Websocket<Stream> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
+        buffer::reserve(HEADROOM);
         if self.detached.is_some() {
             ready!(self.poll_drain(context))?;
             let mut frame = Frame::message(

@@ -2,7 +2,7 @@
 //! buffers, and a relay direction borrows one only while it has bytes in flight.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::poll_fn,
     io, mem,
     pin::Pin,
@@ -20,6 +20,25 @@ const MAX_SPARE: usize = 4;
 
 thread_local! {
     static SPARE: RefCell<[Vec<Vec<u8>>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+thread_local! {
+    static RESERVED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 分帧层在写入时登记自己要占用的长度。
+///
+/// mihomo 转发时从 32 KiB 的缓冲中为目的端各层的首部和填充留出位置，因此每次读入的长度、进而每帧的
+/// 长度取决于协议组合。转发层据此决定之后每次读多少。
+pub(crate) fn reserve(length: usize) {
+    RESERVED.set(RESERVED.get() + length);
+}
+
+/// 执行一次写入，返回其结果和各层登记的长度之和。
+pub(crate) fn measured<T>(write: impl FnOnce() -> T) -> (T, usize) {
+    let outer = RESERVED.replace(0);
+    let result = write();
+    (result, RESERVED.replace(outer))
 }
 
 const fn class(size: usize) -> (usize, usize) {
@@ -77,6 +96,8 @@ pub(crate) fn poll_fill(
 
 struct Direction {
     buffer: Vec<u8>,
+    capacity: usize,
+    /// 每次读入的上限，为目的端各层留出位置后的长度。
     size: usize,
     start: usize,
     need_flush: bool,
@@ -88,6 +109,7 @@ impl Direction {
     fn new(size: usize) -> Self {
         Self {
             buffer: Vec::new(),
+            capacity: size,
             size,
             start: 0,
             need_flush: false,
@@ -101,7 +123,7 @@ impl Direction {
         context: &mut Context<'_>,
         source: &mut (impl AsyncRead + Unpin),
     ) -> Poll<io::Result<()>> {
-        let room = self.size - self.buffer.len();
+        let room = self.size.saturating_sub(self.buffer.len());
         let count = ready!(poll_fill(context, source, &mut self.buffer, room))?;
         self.read_done = count == 0;
         Poll::Ready(Ok(()))
@@ -139,10 +161,13 @@ impl Direction {
                 }
             }
             while self.start < self.buffer.len() {
-                match destination
-                    .as_mut()
-                    .poll_write(context, &self.buffer[self.start..])
-                {
+                let (written, reserved) = measured(|| {
+                    destination
+                        .as_mut()
+                        .poll_write(context, &self.buffer[self.start..])
+                });
+                self.size = self.size.min(self.capacity - reserved);
+                match written {
                     Poll::Ready(count) => {
                         let count = count?;
                         if count == 0 {

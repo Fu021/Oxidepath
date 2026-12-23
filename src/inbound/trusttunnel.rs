@@ -3,7 +3,7 @@ use std::{
     time::SystemTime,
 };
 
-use axum::http::{HeaderMap, Method, Response, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use hyper::body::{Buf, Bytes};
 use quinn::{Connection, Endpoint, TokioRuntime, crypto::rustls::QuicServerConfig};
 use tokio::{
@@ -363,12 +363,8 @@ fn respond_h2(
     status: StatusCode,
     end: bool,
 ) -> io::Result<h2::SendStream<Bytes>> {
-    let response = Response::builder()
-        .status(status)
-        .body(())
-        .map_err(io::Error::other)?;
     respond
-        .send_response(response, end)
+        .send_response(go_http2::head(status, end), end)
         .map_err(io::Error::other)
 }
 
@@ -391,12 +387,8 @@ async fn serve_h3_request(
         Route::Icmp => StatusCode::NOT_IMPLEMENTED,
         Route::Check | Route::Udp(_) | Route::Tcp(..) => StatusCode::OK,
     };
-    let response = Response::builder()
-        .status(status)
-        .body(())
-        .map_err(io::Error::other)?;
     stream
-        .send_response(response)
+        .send_response(go_http2::head(status, false))
         .await
         .map_err(io::Error::other)?;
     let (user, target, udp) = match route {

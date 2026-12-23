@@ -12,29 +12,30 @@ use std::{
 use quinn_jls::{
     Connection, TransportConfig,
     congestion::{
-        BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
-        RttEstimator,
+        Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig, RttEstimator,
     },
 };
 
-use crate::tunnel::brutal::DeliveryRate;
+use crate::tunnel::{bbr, brutal::DeliveryRate};
 
 const UNCHANGED: u64 = u64::MAX;
 const INITIAL_WINDOW: u64 = 10_240;
 
 struct Factory {
     initial: Arc<dyn ControllerFactory + Send + Sync>,
-    bbr: Arc<BbrConfig>,
+    bbr: bbr::Config,
 }
 
-pub(crate) fn configure(transport: &mut TransportConfig, algorithm: &str, cwnd: i64) {
-    let mut bbr = BbrConfig::default();
-    let packets = if cwnd == 0 { 32 } else { cwnd.max(4) as u64 };
-    bbr.initial_window(packets.saturating_mul(1280).min(u64::MAX / 1_000_000_000));
-    let bbr = Arc::new(bbr);
+pub(crate) fn configure(
+    transport: &mut TransportConfig,
+    algorithm: &str,
+    cwnd: i64,
+    profile: &str,
+) {
+    let bbr = bbr::Config::new(cwnd, bbr::Profile::named(profile));
     let initial: Arc<dyn ControllerFactory + Send + Sync> = match algorithm {
         "new_reno" => Arc::new(NewRenoConfig::default()),
-        "bbr" | "bbr_meta_v2" => bbr.clone(),
+        "bbr" | "bbr_meta_v2" => Arc::new(bbr),
         _ => Arc::new(CubicConfig::default()),
     };
     transport.congestion_controller_factory(Arc::new(Factory { initial, bbr }));
@@ -44,11 +45,12 @@ impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
         Box::new(Negotiated {
             initial: self.initial.clone().build(now, mtu),
-            bbr: self.bbr.clone(),
+            bbr: self.bbr,
             target: Arc::new(AtomicU64::new(UNCHANGED)),
             active: UNCHANGED,
             mtu,
             rtt: Duration::ZERO,
+            min_rtt: Duration::ZERO,
             sender: Sender::new(now, 0),
         })
     }
@@ -113,11 +115,12 @@ impl Sender {
 
 struct Negotiated {
     initial: Box<dyn Controller>,
-    bbr: Arc<BbrConfig>,
+    bbr: bbr::Config,
     target: Arc<AtomicU64>,
     active: u64,
     mtu: u16,
     rtt: Duration,
+    min_rtt: Duration,
     sender: Sender,
 }
 
@@ -129,19 +132,53 @@ impl Negotiated {
         }
         self.active = target;
         if target == 0 {
-            self.initial = self.bbr.clone().build(now, self.mtu);
+            self.initial = Box::new(self.bbr.build(now, self.mtu, self.min_rtt));
         }
         self.sender = Sender::new(now, target);
     }
 }
 
 impl Controller for Negotiated {
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        packet: u64,
+        bytes: u64,
+        in_flight: u64,
+        ack_eliciting: bool,
+    ) {
+        self.refresh(now);
+        if self.sender.rate == 0 {
+            self.initial
+                .on_packet_sent(now, packet, bytes, in_flight, ack_eliciting);
+        } else {
+            self.sender.sent(now, bytes, self.mtu);
+        }
+    }
+
+    fn tracks_packets(&self) -> bool {
+        self.sender.rate == 0 && self.initial.tracks_packets()
+    }
+
+    fn on_packets(
+        &mut self,
+        now: Instant,
+        prior_in_flight: u64,
+        acked: &[(u64, u64)],
+        lost: &[(u64, u64)],
+        rtt: &RttEstimator,
+    ) {
+        self.min_rtt = rtt.min();
+        if self.sender.rate == 0 {
+            self.initial
+                .on_packets(now, prior_in_flight, acked, lost, rtt);
+        }
+    }
+
     fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
         self.refresh(now);
         if self.sender.rate == 0 {
             self.initial.on_sent(now, bytes, last);
-        } else {
-            self.sender.sent(now, bytes, self.mtu);
         }
     }
 
@@ -230,7 +267,11 @@ impl Controller for Negotiated {
     }
 
     fn pacing_deadline(&self, now: Instant, bytes: u64) -> Option<Instant> {
-        (self.sender.rate != 0).then(|| self.sender.deadline(now, bytes, self.mtu))
+        if self.sender.rate == 0 {
+            self.initial.pacing_deadline(now, bytes)
+        } else {
+            Some(self.sender.deadline(now, bytes, self.mtu))
+        }
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -246,11 +287,12 @@ impl Controller for Negotiated {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             initial: self.initial.clone_box(),
-            bbr: self.bbr.clone(),
+            bbr: self.bbr,
             target: self.target.clone(),
             active: self.active,
             mtu: self.mtu,
             rtt: self.rtt,
+            min_rtt: self.min_rtt,
             sender: self.sender.clone(),
         })
     }

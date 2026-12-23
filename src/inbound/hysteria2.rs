@@ -18,13 +18,13 @@ use std::{
 };
 
 use hyper::{Request, Response, body::Bytes};
-use quinn::{Connection, congestion::BbrProfile};
+use quinn::Connection;
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 use crate::{
     runtime::Snapshot,
     tunnel::{
-        Target,
+        Target, bbr,
         hysteria2::{Obfuscation, ReceiveWindows, server},
         statistics::Manager,
         udp_fragments::Reassembly,
@@ -109,11 +109,7 @@ impl Server {
                     options.max_connection_window,
                 ),
                 cwnd: options.cwnd,
-                profile: match options.bbr_profile.as_str() {
-                    "conservative" => BbrProfile::Conservative,
-                    "aggressive" => BbrProfile::Aggressive,
-                    _ => BbrProfile::Standard,
-                },
+                profile: bbr::Profile::named(&options.bbr_profile),
             },
         )?;
         let masquerade = Masquerade::parse(&options.masquerade)?;
@@ -177,7 +173,7 @@ impl Server {
         let snapshot = Arc::clone(snapshot);
         let masquerade = Arc::clone(&self.masquerade);
         pages.spawn(async move {
-            let _ = masquerade.respond(stream, request, &snapshot).await;
+            let _ = Box::pin(masquerade.respond(stream, request, &snapshot)).await;
         });
     }
 }

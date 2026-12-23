@@ -3,7 +3,6 @@ use std::{
     future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
-    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -15,25 +14,20 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, UdpPoller,
-    congestion::{BbrConfig, BbrProfile, Controller, ControllerFactory},
+    congestion::{BbrConfig, Controller, ControllerFactory},
     udp::{RecvMeta, Transmit},
 };
 use quinn_proto::RttEstimator;
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 
-use crate::tunnel::brutal::DeliveryRate;
+use crate::tunnel::{bbr, brutal::DeliveryRate};
 
 const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
 const INITIAL_WINDOW: u64 = 10240;
-const DEFAULT_BBR_WINDOW_PACKETS: i64 = 32;
-const MIN_BBR_WINDOW_PACKETS: i64 = 4;
-const INITIAL_PACKET_SIZE: u64 = 1280;
-const MAX_BBR_WINDOW: u64 = u64::MAX / 1_000_000_000;
 
 #[derive(Debug)]
 pub(in crate::tunnel) struct Bandwidth {
-    bbr: Arc<BbrConfig>,
-    bbr_window: u64,
+    bbr: bbr::Config,
     authenticated: AtomicBool,
     target: AtomicU64,
     rate: AtomicU64,
@@ -41,20 +35,9 @@ pub(in crate::tunnel) struct Bandwidth {
 }
 
 impl Bandwidth {
-    pub fn new(packets: i64, profile: BbrProfile) -> Self {
-        let packets = if packets == 0 {
-            DEFAULT_BBR_WINDOW_PACKETS
-        } else {
-            packets.max(MIN_BBR_WINDOW_PACKETS)
-        };
-        let bbr_window = (packets as u64)
-            .saturating_mul(INITIAL_PACKET_SIZE)
-            .min(MAX_BBR_WINDOW);
-        let mut bbr = BbrConfig::default();
-        bbr.initial_window(bbr_window).profile(profile);
+    pub fn new(packets: i64, profile: bbr::Profile) -> Self {
         Self {
-            bbr: Arc::new(bbr),
-            bbr_window,
+            bbr: bbr::Config::new(packets, profile),
             authenticated: AtomicBool::new(false),
             target: AtomicU64::new(0),
             rate: AtomicU64::new(0),
@@ -78,7 +61,7 @@ impl Bandwidth {
 }
 
 #[derive(Debug)]
-pub(super) struct ServerFactory(pub i64, pub BbrProfile);
+pub(super) struct ServerFactory(pub i64, pub bbr::Profile);
 
 impl ControllerFactory for ServerFactory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
@@ -105,6 +88,7 @@ impl ControllerFactory for Bandwidth {
             bandwidth: self,
             delivery: DeliveryRate::new(now),
             rtt: Duration::ZERO,
+            min_rtt: Duration::ZERO,
             mtu: u64::from(mtu),
             pending_acks: 0,
         })
@@ -117,6 +101,7 @@ struct Brutal {
     bandwidth: Arc<Bandwidth>,
     delivery: DeliveryRate,
     rtt: Duration,
+    min_rtt: Duration,
     mtu: u64,
     pending_acks: u64,
 }
@@ -124,7 +109,8 @@ struct Brutal {
 impl Brutal {
     fn bbr(&mut self, now: Instant) -> &mut dyn Controller {
         if !self.authenticated && self.bandwidth.authenticated.load(Ordering::Acquire) {
-            self.bbr = self.bandwidth.bbr.clone().build(now, self.mtu as u16);
+            let bbr = self.bandwidth.bbr;
+            self.bbr = Box::new(bbr.build(now, self.mtu as u16, self.min_rtt));
             self.authenticated = true;
         }
         self.bbr.as_mut()
@@ -132,7 +118,7 @@ impl Brutal {
 
     fn bbr_window(&self, window: impl FnOnce(&dyn Controller) -> u64) -> u64 {
         if !self.authenticated && self.bandwidth.authenticated.load(Ordering::Acquire) {
-            self.bandwidth.bbr_window
+            self.bandwidth.bbr.initial_window()
         } else {
             window(self.bbr.as_ref())
         }
@@ -147,6 +133,39 @@ impl Brutal {
 }
 
 impl Controller for Brutal {
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        packet: u64,
+        bytes: u64,
+        in_flight: u64,
+        ack_eliciting: bool,
+    ) {
+        if self.bandwidth.target() == 0 {
+            self.bbr(now)
+                .on_packet_sent(now, packet, bytes, in_flight, ack_eliciting);
+        }
+    }
+
+    fn tracks_packets(&self) -> bool {
+        self.bandwidth.target() == 0
+    }
+
+    fn on_packets(
+        &mut self,
+        now: Instant,
+        prior_in_flight: u64,
+        acked: &[(u64, u64)],
+        lost: &[(u64, u64)],
+        rtt: &RttEstimator,
+    ) {
+        self.min_rtt = rtt.min();
+        if self.bandwidth.target() == 0 {
+            self.bbr(now)
+                .on_packets(now, prior_in_flight, acked, lost, rtt);
+        }
+    }
+
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet: u64) {
         if self.bandwidth.target() == 0 {
             self.bbr(now).on_sent(now, bytes, last_packet);
@@ -227,9 +246,9 @@ impl Controller for Brutal {
         }
     }
 
-    fn pacing_rate(&self) -> Option<NonZeroU64> {
+    fn pacing_deadline(&self, now: Instant, bytes: u64) -> Option<Instant> {
         if self.authenticated && self.bandwidth.target() == 0 {
-            self.bbr.pacing_rate()
+            self.bbr.pacing_deadline(now, bytes)
         } else {
             None
         }
@@ -242,6 +261,7 @@ impl Controller for Brutal {
             bandwidth: Arc::clone(&self.bandwidth),
             delivery: self.delivery,
             rtt: self.rtt,
+            min_rtt: self.min_rtt,
             mtu: self.mtu,
             pending_acks: self.pending_acks,
         })

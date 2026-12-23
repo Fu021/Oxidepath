@@ -18,7 +18,7 @@ use std::{
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use futures_util::stream;
-use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     body::{Body, Buf, Bytes, Frame, Incoming},
     client::conn::{http1, http2},
@@ -795,9 +795,31 @@ fn response_body(response: hyper::Response<Incoming>, require_ok: bool) -> io::R
 }
 
 fn full_body(bytes: Bytes) -> RequestBody {
-    Full::new(bytes)
-        .map_err(|error| match error {})
-        .boxed_unsync()
+    Chunks(bytes).map_err(|error| match error {}).boxed_unsync()
+}
+
+/// 长度已知的正文。Go 每次最多从中读取 512 KiB，因此一个 DATA 帧不会更长。
+struct Chunks(Bytes);
+
+impl hyper::body::Body for Chunks {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let length = self.0.len().min(512 << 10);
+        Poll::Ready((length > 0).then(|| Ok(Frame::data(self.0.split_to(length)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.0.len() as u64)
+    }
 }
 
 fn stream_body(input: impl AsyncRead + Unpin + Send + 'static) -> RequestBody {

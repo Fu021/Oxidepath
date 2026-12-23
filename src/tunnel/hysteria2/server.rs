@@ -7,10 +7,7 @@ use std::{
 };
 
 use hyper::{Method, Request, Response, body::Bytes};
-use quinn::{
-    Connection, Endpoint, Runtime, TokioRuntime, congestion::BbrProfile,
-    crypto::rustls::QuicServerConfig,
-};
+use quinn::{Connection, Endpoint, Runtime, TokioRuntime, crypto::rustls::QuicServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls::ServerConfig;
 
@@ -19,7 +16,7 @@ use super::{
     padding, parse_datagram, read_string, read_varint, send_datagram, write_string,
 };
 use crate::tunnel::{
-    Target,
+    Target, bbr,
     quic::{UNLIMITED_STREAMS, datagram_transport},
     udp_fragments::Fragment,
     udp_fragments::Reassembly,
@@ -44,7 +41,7 @@ pub(crate) struct Options {
     pub udp_mtu: usize,
     pub windows: ReceiveWindows,
     pub cwnd: i64,
-    pub profile: BbrProfile,
+    pub profile: bbr::Profile,
 }
 
 impl Server {

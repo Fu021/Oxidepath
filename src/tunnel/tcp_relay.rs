@@ -176,7 +176,7 @@ mod linux {
         guard: &Guard,
     ) -> io::Result<()> {
         let switched = {
-            let mut upload = BufferedDirection::new(BUFFER_SIZE);
+            let mut upload = BufferedDirection::new(buffer::LARGE);
             let mut download = BufferedDirection::new(buffer::LARGE);
             poll_fn(|context| {
                 let can_switch = |upload: &BufferedDirection,
@@ -266,6 +266,7 @@ mod linux {
 
     struct BufferedDirection {
         buffer: Vec<u8>,
+        capacity: usize,
         size: usize,
         start: usize,
         flushing: bool,
@@ -277,6 +278,7 @@ mod linux {
         fn new(size: usize) -> Self {
             Self {
                 buffer: Vec::new(),
+                capacity: size,
                 size,
                 start: 0,
                 flushing: false,
@@ -323,11 +325,13 @@ mod linux {
                 ready!(destination.poll_shutdown(context))?;
                 self.closed = true;
             } else {
-                let count = ready!(
+                let (written, reserved) = buffer::measured(|| {
                     destination
                         .as_mut()
                         .poll_write(context, &self.buffer[self.start..])
-                )?;
+                });
+                self.size = self.size.min(self.capacity - reserved);
+                let count = ready!(written)?;
                 if count == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }

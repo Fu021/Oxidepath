@@ -19,10 +19,7 @@ use std::{
 };
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
-use quinn::{
-    AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, TokioRuntime, VarInt,
-    congestion::BbrProfile,
-};
+use quinn::{AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, TokioRuntime, VarInt};
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
@@ -37,7 +34,7 @@ use super::{
     quic,
     udp_fragments::{Fragment, Reassembly},
 };
-use crate::outbound::Dialing;
+use crate::{outbound::Dialing, tunnel::bbr};
 pub(crate) use hop::PortHopping;
 pub(crate) use obfs::Obfuscation;
 
@@ -89,7 +86,7 @@ pub(crate) struct Dialer {
     upload: u64,
     download: u64,
     congestion_window: i64,
-    bbr_profile: BbrProfile,
+    bbr_profile: bbr::Profile,
     windows: ReceiveWindows,
     dialing: Dialing,
 }
@@ -250,7 +247,7 @@ impl Dialer {
         upload: u64,
         download: u64,
         congestion_window: i64,
-        bbr_profile: BbrProfile,
+        bbr_profile: bbr::Profile,
         windows: ReceiveWindows,
     ) -> Self {
         Self {

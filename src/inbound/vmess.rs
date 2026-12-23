@@ -5,7 +5,7 @@ use std::{io, net::SocketAddr, path::Path, sync::Arc};
 use axum::body::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncWrite, BufReader},
     net::UdpSocket,
     sync::mpsc,
     task::JoinSet,
@@ -103,13 +103,17 @@ impl Server {
         if let Some(mirror) = &self.mirror {
             return Box::pin(self.serve_mirror(mirror, stream, peer, snapshot, manager)).await;
         }
+        let mut negotiated = false;
         let stream = match &self.tls {
-            Some(tls) => Either::Right(Box::new(
-                timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??,
-            )),
+            Some(tls) => {
+                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                negotiated = tls::is_http2(&stream);
+                Either::Right(Box::new(stream))
+            }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, peer, snapshot, manager).await
+        self.serve_transport(stream, negotiated, peer, snapshot, manager)
+            .await
     }
 
     async fn serve_mirror(
@@ -123,12 +127,15 @@ impl Server {
         let dest = super::tunnel::parse_target(&mirror.dest).ok_or(io::ErrorKind::InvalidInput)?;
         let carrier = inner::connect(snapshot, &mirror.proxy, dest).await?;
         let stream = tlsmirror::server(stream, carrier, mirror).await?;
-        self.serve_transport(stream, peer, snapshot, manager).await
+        self.serve_transport(stream, false, peer, snapshot, manager)
+            .await
     }
 
+    /// `negotiated` 表示外层 TLS 已协商出 HTTP/2。
     pub(super) async fn serve_transport(
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        negotiated: bool,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
@@ -138,27 +145,30 @@ impl Server {
         }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
-            if self.websocket_path.is_empty() {
-                return self.serve_grpc(stream, path, peer, snapshot, manager).await;
-            }
-            let mut first = [0; 4];
-            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
-            prefix = Bytes::copy_from_slice(&first);
-            if &first == b"PRI " {
+            let http2 = negotiated || {
+                let (read, http2) =
+                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                prefix = read.into();
+                http2
+            };
+            if http2 {
                 return self
                     .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
                     .await;
+            }
+            if self.websocket_path.is_empty() {
+                return Ok(());
             }
         }
         let stream = Replay { prefix, stream };
         if self.websocket_path.is_empty() {
             return serve_request(stream, &self.vmess, peer, snapshot, manager).await;
         }
-        let (transport, early_data) = timeout(
-            HANDSHAKE_TIMEOUT,
-            websocket::accept(BufReader::new(stream), &self.websocket_path),
-        )
-        .await??;
+        let Some((transport, early_data)) =
+            websocket::accept(BufReader::new(stream), &self.websocket_path).await?
+        else {
+            return Ok(());
+        };
         let transport = Replay {
             prefix: early_data,
             stream: transport,
@@ -180,13 +190,15 @@ impl Server {
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
+            let websocket_path = self.websocket_path.clone();
             let peer = peer.clone();
             let manager = Arc::clone(manager);
             let vmess = Arc::clone(&self.vmess);
             let snapshot = Arc::clone(snapshot);
             tokio::spawn(async move {
                 let result = async {
-                    let Some(stream) = grpc::accept(request, response, &path)? else {
+                    let Some(stream) = grpc::accept(request, response, &path, &websocket_path)?
+                    else {
                         return Ok(());
                     };
                     serve_request(stream, &vmess, &peer, &snapshot, &manager).await

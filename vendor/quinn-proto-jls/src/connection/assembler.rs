@@ -382,7 +382,10 @@ fn insert_ordered(data: &mut VecDeque<Buffer>, buffer: Buffer) {
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+///
+/// Every lost packet of a bulk transfer leaves a gap until its retransmission arrives, so a long
+/// fast path exceeds upstream's 1024. mihomo's quic-go accepts the same 20000 gaps.
+const MAX_CHUNKS: usize = 20_000;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///

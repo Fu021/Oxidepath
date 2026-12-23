@@ -20,7 +20,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{CONTENT_TYPE, Incoming, Stream};
+use super::{CONTENT_TYPE, DEFAULT_FRAME, Incoming, Outgoing, Stream};
 use crate::tunnel::go_http2;
 
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,13 +128,18 @@ impl Connection {
     }
 
     pub(crate) async fn open(&self, request: Request<()>) -> Result<Stream, h2::Error> {
+        let established = self.is_established();
         let (response, send) = self
             .sender
             .clone()
             .ready()
             .await?
             .send_request(request, false)?;
-        Ok(Stream::new(Incoming::Waiting(response), send))
+        let mut stream = Stream::new(Incoming::Waiting(response), Outgoing::Open(send));
+        if !established {
+            stream.frame = DEFAULT_FRAME;
+        }
+        Ok(stream)
     }
 }
 

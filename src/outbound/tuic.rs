@@ -15,7 +15,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, quic,
+        Target, bbr, quic,
         statistics::make_id,
         tuic::{Association, Auth, Client, MAX_DATAGRAM, PACKET_OVERHEAD, RelayMode, Session},
         uot,
@@ -190,22 +190,8 @@ impl Tuic {
         match options.congestion_controller.as_str() {
             "" | "cubic" => {}
             "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-                let profile = match options.bbr_profile.as_str() {
-                    "conservative" => congestion::BbrProfile::Conservative,
-                    "aggressive" => congestion::BbrProfile::Aggressive,
-                    _ => congestion::BbrProfile::Standard,
-                };
-                let mut bbr = congestion::BbrConfig::default();
-                bbr.profile(profile);
-                let cwnd = if options.cwnd == 0 {
-                    32
-                } else {
-                    options.cwnd.max(4)
-                };
-                let initial = (cwnd as u64)
-                    .saturating_mul(1280)
-                    .min(u64::MAX / 1_000_000_000);
-                bbr.initial_window(initial);
+                let profile = bbr::Profile::named(&options.bbr_profile);
+                let bbr = bbr::Config::new(options.cwnd, profile);
                 transport.congestion_controller_factory(Arc::new(bbr));
             }
             "new_reno" | "new-reno" => {

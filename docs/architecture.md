@@ -89,6 +89,10 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
 
+`vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新。发布到 crates.io 前需改用包含这些行为的可发布依赖。
+
+`tunnel/go_http1.rs` 按 Go `net/http` 校验 HTTP/1.x 请求，并给出 `ServeMux` 的路由与应答原文，WebSocket、gRPC 和 XHTTP 入站共用。`tunnel/go_http2.rs` 给出 HTTP/2 连接的参数，并把每个 HEADERS 和 DATA 帧单独写出，经 TLS 时与 Go 一样一帧起一条记录。`tunnel/buffer.rs` 的转发缓冲按目的端各层登记的首部和填充长度缩小每次读入的长度，与 mihomo 预留缓冲头尾空间的结果相同，因此持续传输时每帧、每条记录的长度也相同。
+
 ## 内存占用
 
 常驻内存以固定版 mihomo 为上限，由以下几处共同控制。
@@ -105,6 +109,8 @@ Hysteria2 和 TUIC 通过 `TransportConfig::receive_window_limits` 设置接收�
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
 
 这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
+
+`tunnel/bbr.rs` 按 mihomo 的 `transport/tuic/congestion_v2` 实现 BBR，Hysteria、Hysteria2、TUIC 和 ShadowQUIC 共用。每个数据报记录发出时的累计发送量和确认量，带宽由两次快照之间的速率得出，乱序、确认聚合和瓶颈变窄时的估计与固定版一致。上游 Quinn 的 BBR 按相邻两个包的间隔估计带宽，且估计值只升不降，线路稍有抖动就会发出数倍于实际带宽的数据。两份 QUIC 库为此在 `Controller` 上增加逐包接口 `on_packet_sent`、`on_packets` 和 `pacing_deadline`，自带的算法不受影响。接收端单条流允许的乱序缺口数从 1024 提高到与 quic-go 相同的 20000，超过上限的连接会被关闭。
 
 `vendor/quinn-proto/` 与 `vendor/quinn-proto-jls/` 另增 `process_switches` 模块，对应 quic-go 的 `QUIC_GO_DISABLE_ECN` 与 `QUIC_GO_DISABLE_GSO` 环境变量。`config.rs` 在应用配置时按 `experimental` 设置，只会从启用改为禁用。新建路径据此决定是否标记 ECT(0)，发送时据此限制每次只发一个数据报。
 

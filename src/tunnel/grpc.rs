@@ -6,14 +6,22 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use axum::http::{Method, Request, Response, StatusCode, header};
 use futures_util::Stream as StreamSource;
 use h2::{RecvStream, SendStream, client::ResponseFuture, server::SendResponse};
 use hyper::body::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::{
+    buffer,
+    go_http1::{self, Answer, Route},
+};
+
 pub(crate) const CONTENT_TYPE: &str = "application/grpc";
-pub(crate) const MAX_WRITE: usize = 8192;
+/// 每条消息承载一次写入的内容，与 mihomo 相同。转发缓冲为它的首部留出这么多字节。
+pub(crate) const HEADROOM: usize = 16;
+/// 对端的 SETTINGS 到达前建立的流，Go 客户端始终按默认帧长切分。
+pub(crate) const DEFAULT_FRAME: usize = 16 << 10;
 
 pub(crate) fn service_path(service: &str) -> String {
     if service.starts_with('/') {
@@ -23,33 +31,48 @@ pub(crate) fn service_path(service: &str) -> String {
     }
 }
 
+/// 接受 gRPC 请求。其他请求按 Go 的 `ServeMux` 应答，此时返回 `None`。
 pub(crate) fn accept(
     request: Request<RecvStream>,
     mut response: SendResponse<Bytes>,
     path: &str,
+    websocket_path: &str,
 ) -> io::Result<Option<Stream>> {
-    if request.uri().path() != path || !matches_request(&request) {
-        let mut rejected = Response::new(());
-        *rejected.status_mut() = StatusCode::NOT_FOUND;
-        response
-            .send_response(rejected, true)
-            .map_err(io::Error::other)?;
-        return Ok(None);
+    if request.uri().path() == path && matches_request(&request) {
+        return Ok(Some(Stream::new(
+            Incoming::Ready(request.into_body()),
+            Outgoing::Answering(response),
+        )));
     }
-    let mut reply = Response::new(());
-    reply
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE));
-    reply
-        .headers_mut()
-        .insert(header::TE, HeaderValue::from_static("trailers"));
-    let send = response
-        .send_response(reply, false)
+    let (method, uri) = (request.method().as_str(), request.uri());
+    let answer = match go_http1::route(Some(websocket_path), method, uri.path(), uri.query()) {
+        Route::Answered(answer) => answer,
+        // HTTP/2 不能升级为 WebSocket。
+        Route::Matched => Answer::text(400, "Bad Request"),
+    };
+    let body = Bytes::from(answer.body.clone());
+    let mut send = response
+        .send_response(http2_head(&answer)?, body.is_empty())
         .map_err(io::Error::other)?;
-    Ok(Some(Stream::new(
-        Incoming::Ready(request.into_body()),
-        send,
-    )))
+    if !body.is_empty() {
+        send.send_data(body, true).map_err(io::Error::other)?;
+    }
+    Ok(None)
+}
+
+/// 应答头，字段顺序与 Go 的 HTTP/2 服务端相同。
+fn http2_head(answer: &Answer) -> io::Result<Response<()>> {
+    let mut response = Response::builder().status(answer.status);
+    for (name, value) in &answer.headers {
+        response = response.header(*name, value);
+    }
+    if let Some(length) = answer.length {
+        response = response.header(header::CONTENT_LENGTH, length);
+    }
+    response
+        .header(header::DATE, go_http1::date())
+        .body(())
+        .map_err(io::Error::other)
 }
 
 pub(crate) fn matches_request(request: &Request<impl Sized>) -> bool {
@@ -65,9 +88,18 @@ enum Incoming {
     Ready(RecvStream),
 }
 
+enum Outgoing {
+    /// 服务端的应答头随首段数据发出，与 Go 的处理函数未刷新时相同。
+    Answering(SendResponse<Bytes>),
+    Open(SendStream<Bytes>),
+}
+
 pub(crate) struct Stream {
     incoming: Incoming,
-    send: SendStream<Bytes>,
+    outgoing: Outgoing,
+    /// 单个 DATA 帧的上限，对端允许的更小时由 h2 再切分。
+    frame: usize,
+    server: bool,
     decoder: Decoder,
     pending: Bytes,
     send_closed: bool,
@@ -75,10 +107,12 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    fn new(incoming: Incoming, send: SendStream<Bytes>) -> Self {
+    fn new(incoming: Incoming, outgoing: Outgoing) -> Self {
         Self {
             incoming,
-            send,
+            server: matches!(outgoing, Outgoing::Answering(_)),
+            outgoing,
+            frame: usize::MAX,
             decoder: Decoder::default(),
             pending: Bytes::new(),
             send_closed: false,
@@ -86,20 +120,68 @@ impl Stream {
         }
     }
 
+    /// 发出尚未发送的应答头。`end` 表示没有正文。
+    fn answer(&mut self, end: bool) -> io::Result<&mut SendStream<Bytes>> {
+        if let Outgoing::Answering(response) = &mut self.outgoing {
+            let head = Answer {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", CONTENT_TYPE.to_owned()),
+                    ("TE", "trailers".to_owned()),
+                ],
+                body: String::new(),
+                length: end.then_some(0),
+            };
+            let send = response
+                .send_response(http2_head(&head)?, end)
+                .map_err(io::Error::other)?;
+            self.outgoing = Outgoing::Open(send);
+        }
+        match &mut self.outgoing {
+            Outgoing::Open(send) => Ok(send),
+            Outgoing::Answering(_) => unreachable!(),
+        }
+    }
+
     fn poll_send(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending.is_empty() {
-            self.send.reserve_capacity(self.pending.len());
-            if self.send.capacity() == 0 {
-                ready!(self.send.poll_capacity(context))
+            let length = self.pending.len().min(self.frame);
+            let send = self.answer(false)?;
+            send.reserve_capacity(length);
+            if send.capacity() == 0 {
+                ready!(send.poll_capacity(context))
                     .ok_or(io::ErrorKind::BrokenPipe)?
                     .map_err(io::Error::other)?;
             }
-            let count = self.pending.len().min(self.send.capacity());
-            self.send
-                .send_data(self.pending.split_to(count), false)
+            let count = length.min(send.capacity());
+            let data = self.pending.split_to(count);
+            self.answer(false)?
+                .send_data(data, false)
                 .map_err(io::Error::other)?;
         }
         Poll::Ready(Ok(()))
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.send_closed {
+            return Ok(());
+        }
+        self.send_closed = true;
+        if matches!(self.outgoing, Outgoing::Answering(_)) {
+            return self.answer(true).map(drop);
+        }
+        self.answer(false)?
+            .send_data(Bytes::new(), true)
+            .map_err(io::Error::other)
+    }
+}
+
+impl Drop for Stream {
+    /// Go 的处理函数返回后总会正常结束应答，不会重置流。
+    fn drop(&mut self) {
+        if self.server {
+            let _ = self.finish();
+        }
     }
 }
 
@@ -168,12 +250,15 @@ impl<Source: StreamSource<Item = io::Result<Bytes>> + Unpin> AsyncRead for BodyR
     }
 }
 
+/// mihomo 直接跳过内容长度之前的 6 字节，不校验其取值。
+const FIXED_PREFIX: u32 = 6;
+
 #[derive(Default)]
 struct Decoder {
     received: Bytes,
-    prefix: [u8; 11],
-    prefix_len: usize,
-    remaining: u32,
+    /// 当前消息中已读过的首部长度：gRPC 首部、字段标记和变长的内容长度。
+    prefix: u32,
+    remaining: u64,
 }
 
 impl Decoder {
@@ -189,10 +274,10 @@ impl Decoder {
         loop {
             if self.received.is_empty() {
                 let Some(chunk) = ready!(next(context)) else {
-                    return Poll::Ready(if self.prefix_len == 0 && self.remaining == 0 {
+                    return Poll::Ready(if self.prefix < FIXED_PREFIX {
                         Ok(())
                     } else {
-                        Err(io::ErrorKind::UnexpectedEof.into())
+                        Err(invalid_message())
                     });
                 };
                 let chunk = chunk?;
@@ -201,42 +286,30 @@ impl Decoder {
                 }
                 self.received = chunk;
             }
-            if self.remaining != 0 {
-                let count = (self.remaining as usize)
+            if self.prefix == 0 && self.remaining != 0 {
+                let count = usize::try_from(self.remaining)
+                    .unwrap_or(usize::MAX)
                     .min(self.received.len())
                     .min(output.remaining());
                 output.put_slice(&self.received.split_to(count));
-                self.remaining -= count as u32;
+                self.remaining -= count as u64;
                 return Poll::Ready(Ok(()));
             }
             let byte = self.received.get_u8();
-            self.prefix[self.prefix_len] = byte;
-            self.prefix_len += 1;
-            if self.prefix_len >= 7 && (byte < 128 || self.prefix_len == self.prefix.len()) {
-                self.remaining = payload_len(&self.prefix[..self.prefix_len])?;
-                self.prefix_len = 0;
+            if self.prefix >= FIXED_PREFIX {
+                let shift = (self.prefix - FIXED_PREFIX) * 7;
+                if shift == 63 && byte > 1 {
+                    return Poll::Ready(Err(invalid_message()));
+                }
+                self.remaining |= u64::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    self.prefix = 0;
+                    continue;
+                }
             }
+            self.prefix += 1;
         }
     }
-}
-
-fn payload_len(prefix: &[u8]) -> io::Result<u32> {
-    let encoded = &prefix[6..];
-    if prefix[0] != 0
-        || prefix[5] != 10
-        || encoded.last().is_some_and(|byte| *byte >= 128)
-        || encoded.get(4).is_some_and(|byte| *byte > 15)
-    {
-        return Err(invalid_message());
-    }
-    let payload = encoded.iter().enumerate().fold(0, |length, (index, byte)| {
-        length | (u32::from(byte & 0x7f) << (index * 7))
-    });
-    let envelope = u32::from_be_bytes(prefix[1..5].try_into().unwrap());
-    if payload.checked_add(1 + encoded.len() as u32) != Some(envelope) {
-        return Err(invalid_message());
-    }
-    Ok(payload)
 }
 
 impl AsyncWrite for Stream {
@@ -251,10 +324,10 @@ impl AsyncWrite for Stream {
         if self.send_closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        buffer::reserve(HEADROOM);
         ready!(self.poll_send(context))?;
-        let count = input.len().min(MAX_WRITE);
-        self.pending = encode_frame(&input[..count]);
-        Poll::Ready(Ok(count))
+        self.pending = encode_frame(input);
+        Poll::Ready(Ok(input.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -264,10 +337,7 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.send_closed {
             ready!(self.poll_send(context))?;
-            self.send
-                .send_data(Bytes::new(), true)
-                .map_err(io::Error::other)?;
-            self.send_closed = true;
+            self.finish()?;
         }
         Poll::Ready(Ok(()))
     }

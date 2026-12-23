@@ -13,12 +13,14 @@ use tokio_util::either::Either;
 
 use crate::outbound::SecuredStream;
 
-use super::{vless::ResponseHeader, vless_encryption::EncryptedStream};
+use super::{buffer, vless::ResponseHeader, vless_encryption::EncryptedStream};
 
 pub(crate) const FLOW: &[u8; 16] = b"xtls-rprx-vision";
 const TLS_HEADER: usize = 5;
-const MAX_TLS_RECORD: usize = 16384 + TLS_HEADER;
 const MAX_CONTENT: usize = 8192 - 16 - 5;
+/// mihomo 转发时在缓冲中为一帧的首部和最长填充留出的长度。服务端开始转发时已读过首帧，不再为 UUID 留位。
+const CLIENT_ROOM: usize = 16 + FRAME_HEADER + 500 + 900;
+const SERVER_ROOM: usize = FRAME_HEADER + 500 + 900;
 const FRAME_HEADER: usize = 5;
 const TLS_APPLICATION_DATA: &[u8] = &[0x17, 0x03, 0x03];
 const CONTINUE: u8 = 0;
@@ -176,6 +178,8 @@ pub(crate) struct Stream<Io = TcpStream> {
     content_read: usize,
     outgoing: Vec<u8>,
     written: usize,
+    /// 一次写入中已经过滤、尚待切块发出的长度。
+    reshaping: usize,
     switch_after_flush: bool,
 }
 
@@ -210,7 +214,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         Self {
             tls,
             uuid,
-            filter: TlsFilter::new(server),
+            filter: TlsFilter::new(),
             response: (!server).then(ResponseHeader::default),
             opening: Some(request.unwrap_or_else(|| vec![0, 0])),
             first_frame: true,
@@ -222,6 +226,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             content_read: 0,
             outgoing: Vec::new(),
             written: 0,
+            reshaping: 0,
             switch_after_flush: false,
         }
     }
@@ -376,7 +381,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         self.content
             .extend_from_slice(&self.received[start..start + content]);
         self.content_read = 0;
-        self.filter.received(&self.content);
+        self.filter.inspect(&self.content);
         self.received.clear();
         self.first_frame = false;
         self.read_mode = mode;
@@ -495,43 +500,54 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     ) -> Poll<io::Result<usize>> {
         let stream = self.get_mut();
         ready!(stream.flush_pending(context))?;
-        match stream.write_mode {
-            Mode::Tls => Pin::new(&mut stream.tls).poll_write(context, input),
-            Mode::Direct => stream.poll_write_direct(context, input),
-            Mode::Padded => {
-                if input.is_empty() {
-                    return Poll::Ready(Ok(0));
-                }
-                let length = if input.len() < MAX_CONTENT {
-                    input.len()
-                } else {
-                    input
-                        .windows(TLS_APPLICATION_DATA.len())
-                        .rposition(|window| window == TLS_APPLICATION_DATA)
-                        .filter(|offset| (21..=MAX_CONTENT).contains(offset))
-                        .unwrap_or(4096)
-                };
-                let content = &input[..length];
-                let command = stream.filter.sent(content);
-                let uuid = stream.opening.take().map(|opening| {
-                    stream.outgoing = opening;
-                    &stream.uuid
-                });
-                append_frame(
-                    &mut stream.outgoing,
-                    uuid,
-                    command,
-                    content,
-                    stream.filter.tls,
-                );
-                match command {
-                    END => stream.write_mode = Mode::Tls,
-                    DIRECT => stream.switch_after_flush = true,
-                    _ => {}
-                }
-                Poll::Ready(Ok(length))
-            }
+        if stream.write_mode == Mode::Direct {
+            return stream.poll_write_direct(context, input);
         }
+        // 填充结束后仍沿用同样的预留，mihomo 只在开始转发时计算一次。
+        if stream.reshaping == 0 {
+            buffer::reserve(if stream.response.is_some() {
+                CLIENT_ROOM
+            } else {
+                SERVER_ROOM
+            });
+        }
+        if stream.write_mode == Mode::Tls && stream.reshaping == 0 {
+            return Pin::new(&mut stream.tls).poll_write(context, input);
+        }
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // 每次写入只过滤一次，随后切成若干块各自发出。填充中途结束时，余下的块仍按同样的长度发出。
+        if stream.reshaping == 0 {
+            stream.filter.inspect(input);
+            stream.reshaping = input.len();
+        }
+        let input = &input[..stream.reshaping.min(input.len())];
+        let content = &input[..chunk(input)];
+        if stream.write_mode == Mode::Tls {
+            let count = ready!(Pin::new(&mut stream.tls).poll_write(context, content))?;
+            stream.reshaping -= count;
+            return Poll::Ready(Ok(count));
+        }
+        let command = stream.filter.command(content);
+        let uuid = stream.opening.take().map(|opening| {
+            stream.outgoing = opening;
+            &stream.uuid
+        });
+        append_frame(
+            &mut stream.outgoing,
+            uuid,
+            command,
+            content,
+            stream.filter.tls,
+        );
+        stream.reshaping -= content.len();
+        match command {
+            END => stream.write_mode = Mode::Tls,
+            DIRECT => stream.switch_after_flush = true,
+            _ => {}
+        }
+        Poll::Ready(Ok(content.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -593,127 +609,100 @@ fn append_frame(
     output.resize(output.len() + padding, 0);
 }
 
+/// 一次写入的首块长度。整段不足一块时原样发出，否则在最后一条应用数据记录前切开，找不到合适的位置时
+/// 取半块。
+fn chunk(input: &[u8]) -> usize {
+    if input.len() < MAX_CONTENT {
+        return input.len();
+    }
+    input
+        .windows(TLS_APPLICATION_DATA.len())
+        .rposition(|window| window == TLS_APPLICATION_DATA)
+        .filter(|offset| (21..=MAX_CONTENT).contains(offset))
+        .unwrap_or(4096)
+}
+
+fn find(content: &[u8], pattern: &[u8]) -> Option<usize> {
+    content
+        .windows(pattern.len())
+        .position(|window| window == pattern)
+}
+
+/// 识别内层 TLS，判断方式和计数与 mihomo 一致：收发两个方向共用一份状态。
 struct TlsFilter {
-    server: bool,
     budget: u8,
     tls: bool,
-    server_hello: Vec<u8>,
-    saw_server_hello: bool,
+    tls12_or_above: bool,
     direct: bool,
+    cipher: u16,
+    server_hello: usize,
 }
 
 impl TlsFilter {
-    fn new(server: bool) -> Self {
+    fn new() -> Self {
         Self {
-            server,
             budget: 8,
             tls: false,
-            server_hello: Vec::new(),
-            saw_server_hello: false,
+            tls12_or_above: false,
             direct: false,
+            cipher: 0,
+            server_hello: 0,
         }
     }
 
-    fn received(&mut self, content: &[u8]) {
-        if self.server {
-            self.client_hello(content);
-        } else {
-            self.server_hello(content);
-        }
-    }
-
-    fn server_hello(&mut self, content: &[u8]) {
-        if content.is_empty() || self.budget == 0 && self.server_hello.is_empty() {
+    fn inspect(&mut self, content: &[u8]) {
+        if self.budget == 0 || content.is_empty() {
             return;
         }
-        self.budget = self.budget.saturating_sub(1);
-        let content = if self.server_hello.is_empty() {
-            if self.saw_server_hello {
-                return;
-            }
-            let Some(start) = content
-                .windows(6)
-                .position(|header| header.starts_with(&[0x16, 0x03, 0x03]) && header[5] == 2)
-            else {
-                return;
-            };
-            &content[start..]
-        } else {
+        self.budget -= 1;
+        let short = |offset: usize| {
             content
+                .get(offset..offset + 2)
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
         };
-        let available = MAX_TLS_RECORD - self.server_hello.len();
-        self.server_hello
-            .extend_from_slice(&content[..content.len().min(available)]);
-        self.tls = true;
-        self.saw_server_hello = true;
-        let size = TLS_HEADER
-            + usize::from(u16::from_be_bytes([
-                self.server_hello[3],
-                self.server_hello[4],
-            ]));
-        if let Some(record) = self.server_hello.get(..size) {
-            self.direct = eligible_server_hello(record);
-            self.server_hello.clear();
-            self.budget = 0;
-        } else if size > MAX_TLS_RECORD {
-            self.server_hello.clear();
-        }
-    }
-
-    fn client_hello(&mut self, content: &[u8]) {
-        if self.budget != 0 && !content.is_empty() {
-            self.budget -= 1;
-            if content
-                .windows(6)
-                .any(|header| header.starts_with(&[0x16, 0x03]) && header[5] == 1)
-            {
+        let mut start = 0;
+        if let Some(index) = find(content, &[0x16, 0x03, 0x03]) {
+            start = index;
+            if content.len() > index + 5 && content.starts_with(&[0x16, 0x03, 0x03]) {
+                self.tls = true;
+                if content[5] == 2 {
+                    self.server_hello = usize::from(short(3).unwrap_or(0)) + TLS_HEADER;
+                    self.tls12_or_above = true;
+                    if content.len() >= 79
+                        && self.server_hello >= 79
+                        && let Some(cipher) = short(44 + usize::from(content[43]))
+                    {
+                        self.cipher = cipher;
+                    }
+                }
+            }
+        } else if let Some(index) = find(content, &[0x16, 0x03]) {
+            start = index;
+            if content.get(index + 5) == Some(&1) {
                 self.tls = true;
             }
         }
+        if self.server_hello > 0 {
+            let end = content.len().min(start + self.server_hello);
+            self.server_hello -= end - start;
+            if find(&content[start..end], &[0, 0x2b, 0, 2, 3, 4]).is_some() {
+                self.direct |= matches!(self.cipher, 0x1301..=0x1304);
+                self.budget = 0;
+            } else if self.server_hello == 0 {
+                self.budget = 0;
+            }
+        }
     }
 
-    fn sent(&mut self, content: &[u8]) -> u8 {
-        if self.server {
-            self.server_hello(content);
-        } else {
-            self.client_hello(content);
-        }
+    fn command(&self, content: &[u8]) -> u8 {
         if self.tls && content.len() > 6 && content.starts_with(TLS_APPLICATION_DATA) {
             if self.direct { DIRECT } else { END }
-        } else if !self.saw_server_hello && self.budget <= 1 {
+        } else if !self.tls12_or_above && self.budget <= 1 {
             END
         } else {
             CONTINUE
         }
     }
-}
-
-fn eligible_server_hello(record: &[u8]) -> bool {
-    let Some(session_length) = record.get(43) else {
-        return false;
-    };
-    let cipher = 44 + usize::from(*session_length);
-    let Some(entry) = record.get(cipher..cipher + 5) else {
-        return false;
-    };
-    if !matches!(u16::from_be_bytes([entry[0], entry[1]]), 0x1301..=0x1304) {
-        return false;
-    }
-    let length = usize::from(u16::from_be_bytes([entry[3], entry[4]]));
-    let Some(mut extensions) = record.get(cipher + 5..cipher + 5 + length) else {
-        return false;
-    };
-    while let Some(header) = extensions.first_chunk::<4>() {
-        let size = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        if header[..2] == [0, 0x2b] && size == 2 && extensions.get(4..6) == Some(&[3, 4]) {
-            return true;
-        }
-        let Some(rest) = extensions.get(4 + size..) else {
-            break;
-        };
-        extensions = rest;
-    }
-    false
 }
 
 fn invalid(message: &'static str) -> io::Error {

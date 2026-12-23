@@ -1601,9 +1601,9 @@ rules:
 
 文件和远程订阅可导入 `hysteria2+realm://` 与 `hy2+realm://` 分享链接。链接的用户信息是信令令牌，主机与端口组成 HTTPS 信令地址，路径是 Realm 名称。用 `auth` 指定数据端密码，用多个 `stun` 参数指定不同的 STUN 服务器。
 
-`cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以适应 Quinn 的带宽计算范围。
+`cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以避免溢出。
 
-`bbr-profile` 可选 `standard`、`conservative` 或 `aggressive`。省略、留空或传入未知值时使用 `standard`。BBR 模式下，档位调整启动和带宽探测的参数，包括发送节奏、窗口增益及启动阶段退出条件。Quinn 的带宽采样和丢包恢复与 mihomo 使用的实现存在差异，逐包行为仍待验证。
+`bbr-profile` 可选 `standard`、`conservative` 或 `aggressive`。省略、留空或传入未知值时使用 `standard`。BBR 模式下，档位调整启动和带宽探测的参数，包括发送节奏、窗口增益及启动阶段退出条件。带宽采样、窗口和发送节奏按 mihomo 使用的 BBR 实现。
 
 `initial-stream-receive-window` 和 `initial-connection-receive-window` 以字节设置 QUIC 在握手中通告的初始流接收窗口和连接接收窗口。`max-stream-receive-window` 和 `max-connection-receive-window` 设置相应的自动增长上限。四项均可省略或设为零，以使用流窗口 8 MiB、连接窗口 20 MiB 的默认值。客户端按读取速度和 RTT 调整窗口。增长上限低于初始值时，相应窗口保持初始大小。
 
@@ -1646,7 +1646,7 @@ rules:
   - MATCH,DIRECT
 ```
 
-TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`，使用 Quinn 的相应实现。
+TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`。`bbr` 按 mihomo 的实现，另两种使用 Quinn 的实现。
 
 设置 `udp-over-stream: true` 可使用 QUIC 双向流传输 UDP，`udp-over-stream-version` 支持 `1` 和 `2`，默认版本为 `1`。
 
