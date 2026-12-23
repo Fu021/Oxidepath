@@ -401,7 +401,10 @@ def _exercise_direction(
                 ]
 
             # Restart server so old 0-RTT tickets are unknown (expired)
-            with running_service(server_bin, json.dumps(srv_cfg_1), srv_native_port):
+            restarted, = available_ports(1)
+            with running_service(server_bin, json.dumps(srv_cfg_1 | {"mixed-port": restarted}), srv_native_port):
+                # 固定版先打开端口再接受连接，此时到达的连接会被直接关闭。
+                wait_for_stream(restarted, ready)
                 # 3rd connection uses stale ticket -> fails, server sends noise, client invalidates cached ticket
                 stale_ok = forwards(proxy2_port, "wn.test", origin)
                 stale_sent, stale_recv = tap_native.requests.get(timeout=TIMEOUT)

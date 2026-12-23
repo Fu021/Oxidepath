@@ -212,7 +212,11 @@ def _provider_nodes(binary, running_service, payload):
         deadline = time.monotonic() + 2
         while True:
             body = request(controller, "/providers/proxies/p").get("body") or {}
-            if not body.get("updatedAt", "0001").startswith("0001") or time.monotonic() > deadline:
+            if time.monotonic() > deadline:
+                break
+            if not body.get("updatedAt", "0001").startswith("0001"):
+                # 节点列表先于更新时间读取，可能还是加载前的内容。
+                body = request(controller, "/providers/proxies/p").get("body") or {}
                 break
             time.sleep(0.02)
     return [{key: node.get(key) for key in NODE_FIELDS} for node in body.get("proxies", [])]
