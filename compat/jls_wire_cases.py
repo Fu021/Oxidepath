@@ -51,6 +51,9 @@ def describe(listener, name):
     if any(name.endswith(fingerprint) for fingerprint in SHUFFLED):
         # 扩展顺序逐次随机，只保留 GREASE 的位置。
         hello["extension-order"] = None
+    if name.endswith("chrome120"):
+        # GREASE ECH 的长度随机，较短时整包不足 512 字节才补填充，约占四分之一。
+        hello["padded"] = None
     return hello
 
 
