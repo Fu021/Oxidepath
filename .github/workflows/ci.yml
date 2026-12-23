@@ -1,21 +1,35 @@
 name: CI
 
+# 每次推送：检查代码，并让当前版本在两种架构上跑完全部用例，记下行为。
+# 用例分给多台机器，每台再并发运行。最后由 compat.yml 把记录与固定版的基线逐项比较。
 on:
   push:
+    branches: ['**']
+    paths-ignore: ['docs/**', 'benchmarks/**', '**.md']
   pull_request:
 
 permissions:
+  actions: read
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  # 保留行号供回溯使用，省去其余调试信息的编译、链接和传输。
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  linux:
+  check:
+    name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    env:
-      CARGO_INCREMENTAL: 0
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -36,23 +50,20 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug
-          key: compat-target-v1-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
+          key: check-target-v1-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
           restore-keys: |
-            compat-target-v1-${{ matrix.os }}-rust1.95.0-
+            check-target-v1-${{ matrix.os }}-rust1.95.0-
       - name: Install Rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
-      - name: Check and build
+      - name: Check and test
         id: build
         run: |
           cargo +1.95.0 fmt --all -- --check
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings
           cargo +1.95.0 test --locked
-          cargo +1.95.0 build --locked --bins --examples
-          # 固定版启动时同步写 cache.db，磁盘繁忙会拖长它丢弃连接的窗口，用例目录因此放在内存盘。
-          echo "TMPDIR=/dev/shm" >> "$GITHUB_ENV"
       - name: Save Cargo registry cache
         if: steps.build.outcome == 'success' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -117,6 +128,66 @@ jobs:
             mv "$p" target/debug/.fingerprint/
           done
           rm -rf "$stage"
+      - name: Restore Rust Anything cache
+        id: rust-anything-cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cache/rust-anything
+          key: rust-anything-v1-${{ runner.arch }}-${{ hashFiles('compat/reference.json', 'compat/rust_anything/tools.json', 'compat/rust_anything/Cargo.lock') }}
+          restore-keys: |
+            rust-anything-v1-${{ runner.arch }}-
+      - name: Replay Go component behavior with Rust Anything
+        id: rust-anything
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 -m compat.rust_anything.check
+      - name: Save Rust Anything cache
+        if: ${{ !cancelled() && steps.rust-anything.outcome == 'success' && steps.rust-anything-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cache/rust-anything
+          key: ${{ steps.rust-anything-cache.outputs.cache-primary-key }}
+
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Restore Cargo registry cache
+        id: cargo-registry-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+      - name: Restore Rust target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug
+          key: build-target-v1-${{ matrix.os }}-rust1.95.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
+          restore-keys: |
+            build-target-v1-${{ matrix.os }}-rust1.95.0-
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Build the binary and the fixtures
+        id: build
+        run: cargo +1.95.0 build --locked --bins --examples
       - name: Restore WireGuard fixture cache
         id: wireguard-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -136,6 +207,106 @@ jobs:
         with:
           path: target/debug/wireguard_fixture
           key: ${{ steps.wireguard-cache.outputs.cache-primary-key }}
+      - name: Pack the binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin/target/debug/examples"
+          cp target/debug/oxidepath target/debug/wireguard_fixture "$RUNNER_TEMP/bin/target/debug/"
+          find target/debug/examples -maxdepth 1 -type f -executable -name '*_fixture' \
+            -exec cp {} "$RUNNER_TEMP/bin/target/debug/examples/" \;
+          tar -C "$RUNNER_TEMP/bin" -cf - target | zstd -T0 -3 -o "$RUNNER_TEMP/binaries.tar.zst"
+          ls -l "$RUNNER_TEMP/binaries.tar.zst"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: binaries-${{ matrix.os }}
+          path: ${{ runner.temp }}/binaries.tar.zst
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Save Cargo registry cache
+        if: steps.build.outcome == 'success' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-registry-cache.outputs.cache-primary-key }}
+      - name: Stage out crate outputs before caching
+        id: target-cache-stage
+        if: steps.build.outcome == 'success' && steps.target-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=".cache-stage-oxidepath"
+          rm -rf "$stage"
+          mkdir -p "$stage/top" "$stage/build" "$stage/deps" "$stage/fingerprint"
+          for name in oxidepath oxidepath.d examples incremental; do
+            if [ -e "target/debug/$name" ]; then
+              mv "target/debug/$name" "$stage/top/"
+            fi
+          done
+          shopt -s nullglob
+          for p in target/debug/build/oxidepath*; do
+            mv "$p" "$stage/build/"
+          done
+          for p in target/debug/deps/*oxidepath*; do
+            mv "$p" "$stage/deps/"
+          done
+          for p in target/debug/.fingerprint/oxidepath-*; do
+            mv "$p" "$stage/fingerprint/"
+          done
+      - name: Save Rust target cache
+        if: steps.target-cache-stage.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+      - name: Restore staged crate outputs
+        if: always() && steps.target-cache-stage.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=".cache-stage-oxidepath"
+          shopt -s nullglob
+          for p in "$stage/top/"*; do
+            mv "$p" target/debug/
+          done
+          for p in "$stage/build/"*; do
+            mkdir -p target/debug/build
+            mv "$p" target/debug/build/
+          done
+          for p in "$stage/deps/"*; do
+            mkdir -p target/debug/deps
+            mv "$p" target/debug/deps/
+          done
+          for p in "$stage/fingerprint/"*; do
+            mkdir -p target/debug/.fingerprint
+            mv "$p" target/debug/.fingerprint/
+          done
+          rm -rf "$stage"
+
+  record:
+    name: Record (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binaries-${{ matrix.os }}
+          path: ${{ runner.temp }}
+      - name: Unpack the binaries
+        run: tar --zstd -xf "$RUNNER_TEMP/binaries.tar.zst"
       - name: Add a loopback alias for DNS tests
         run: echo '127.0.0.1 oxidepath-system-host.test' | sudo tee -a /etc/hosts >/dev/null
       - name: Enable user namespaces for compatibility tests
@@ -163,7 +334,6 @@ jobs:
           sudo chmod 666 /dev/net/tun
       - name: Restore compatibility asset cache
         id: compat-assets-cache
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -175,14 +345,32 @@ jobs:
           key: compat-assets-v1-${{ runner.arch }}-${{ hashFiles('compat/*reference*.json') }}
           restore-keys: |
             compat-assets-v1-${{ runner.arch }}-
-      - name: Compare with the official reference
-        id: official-reference
-        if: ${{ !cancelled() && steps.namespaces.outcome == 'success' && steps.wireguard.outcome == 'success' }}
+      # 基线、用例和夹具与上次核对时相同就不再运行固定版。
+      - name: Look up the verified baseline
+        id: baseline
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .baseline-verified
+          key: baseline-v1-${{ matrix.os }}-${{ hashFiles('compat/**/*.py', 'compat/**/*.json', 'compat/**/*.jsonl', 'compat/**/*.go', 'compat/**/go.*', 'examples/**', '!compat/durations.json') }}
+          lookup-only: true
+      - name: Record the behavior
+        env:
+          REFERENCE: ${{ steps.baseline.outputs.cache-hit != 'true' && '--reference' || '' }}
+          SHARD: ${{ matrix.shard }}/4
         run: |
-          unshare --map-current-user --pid --fork --mount-proc --kill-child \
-            python3 compat/run.py --candidate target/debug/oxidepath
+          # 固定版启动时同步写 cache.db，磁盘繁忙会拖长它丢弃连接的窗口，用例目录因此放在内存盘。
+          export TMPDIR=/dev/shm
+          # shellcheck disable=SC2086
+          python3 compat/behavior.py record --candidate target/debug/oxidepath \
+            --shard "$SHARD" --output "$RUNNER_TEMP/behavior-${SHARD%/*}.json" $REFERENCE
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: behavior-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/behavior-*.json
+          retention-days: 90
+          if-no-files-found: error
       - name: Save compatibility asset cache
-        if: ${{ !cancelled() && steps.official-reference.outcome == 'success' && steps.compat-assets-cache.outputs.cache-hit != 'true' }}
+        if: matrix.shard == 1 && steps.compat-assets-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -193,227 +381,8 @@ jobs:
             .cache/zerotier
             .cache/tailscale
           key: ${{ steps.compat-assets-cache.outputs.cache-primary-key }}
-      - name: Compare loopback detection
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/loopback_cases.py --candidate target/debug/oxidepath
-      - name: Compare mihomo cache migration
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/cachefile_cases.py --candidate target/debug/oxidepath
-      - name: Compare Shadowsocks methods
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/shadowsocks_cipher_cases.py --candidate target/debug/oxidepath
-      - name: Compare REALITY inbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/reality_inbound_cases.py --candidate target/debug/oxidepath
-      - name: Compare ECH inbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/ech_inbound_cases.py --candidate target/debug/oxidepath
-      - name: Compare listener certificate reloads
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/listener_certificate_reload_cases.py --candidate target/debug/oxidepath
-      - name: Compare VMess client certificates
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/vmess_mtls_inbound_cases.py --candidate target/debug/oxidepath
-      - name: Compare legacy inbound addresses
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/legacy_addresses_cases.py --candidate target/debug/oxidepath
-      - name: Compare listen hostnames
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/listen_hostname_cases.py --candidate target/debug/oxidepath
-      - name: Compare HTTP request heads
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/http_request_head_cases.py --candidate target/debug/oxidepath
-      - name: Compare named listener port contention
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/named_port_contention_cases.py --candidate target/debug/oxidepath
-      - name: Compare REJECT-DROP holds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/reject_drop_hold_cases.py --candidate target/debug/oxidepath
-      - name: Compare direct dial retries
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/direct_dial_retry_cases.py --candidate target/debug/oxidepath
-      - name: Compare proxy dial retries
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/proxy_dial_retry_cases.py --candidate target/debug/oxidepath
-      - name: Compare proxy handshake replies
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/proxy_handshake_reply_cases.py --candidate target/debug/oxidepath
-      - name: Compare proxy UDP dial retries
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/proxy_udp_dial_retry_cases.py --candidate target/debug/oxidepath
-      - name: Compare SOCKS5 UDP replies
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/socks5_udp_reply_cases.py --candidate target/debug/oxidepath
-      - name: Compare inbound handshake edges
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/inbound_handshake_edge_cases.py --candidate target/debug/oxidepath
-      - name: Compare UDP session timeouts
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/udp_session_timeout_cases.py --candidate target/debug/oxidepath
-      - name: Compare url-test tolerance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/url_test_tolerance_cases.py --candidate target/debug/oxidepath
-      - name: Compare nested group selection
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/nested_group_cases.py --candidate target/debug/oxidepath
-      - name: Compare sniffer failure counting
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/sniffer_failure_cases.py --candidate target/debug/oxidepath
-      - name: Compare regexp2 syntax
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/regex_syntax_cases.py --candidate target/debug/oxidepath
-      - name: Compare Go regexp syntax
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/go_regexp_cases.py --candidate target/debug/oxidepath
-      - name: Compare share link URL parsing
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/share_link_url_cases.py --candidate target/debug/oxidepath
-      - name: Compare VMess link WebSocket paths
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/vmess_link_path_cases.py --candidate target/debug/oxidepath
-      - name: Compare Shadowsocks link user info decoding
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/ss_link_userinfo_cases.py --candidate target/debug/oxidepath
-      - name: Compare provider entry handling
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/provider_entry_cases.py --candidate target/debug/oxidepath
-      - name: Compare share link name counting
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/share_link_name_cases.py --candidate target/debug/oxidepath
-      - name: Compare delay test failures
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/delay_failure_cases.py --candidate target/debug/oxidepath
-      - name: Compare controller configuration and proxy views
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/configs_echo_cases.py --candidate target/debug/oxidepath
-      - name: Compare proxies served by the process's own listeners
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/self_listener_cases.py --candidate target/debug/oxidepath
-      - name: Compare outbound TLS trust pools
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/ca_pool_cases.py --candidate target/debug/oxidepath
-      - name: Compare UDP session expiry over TCP-carried outbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/udp_session_timeout_tcp_cases.py --candidate target/debug/oxidepath
-      - name: Compare UDP session expiry over pooled and QUIC outbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/udp_session_pool_cases.py --candidate target/debug/oxidepath
-      - name: Compare standard output logs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/stdout_log_cases.py --candidate target/debug/oxidepath
-      - name: Compare UDP sessions shared across inbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/udp_nat_shared_cases.py --candidate target/debug/oxidepath
-      - name: Compare startup, reload and shutdown logs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/startup_log_cases.py --candidate target/debug/oxidepath
-      - name: Compare configuration check output
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/check_output_cases.py --candidate target/debug/oxidepath
-      - name: Compare sniffed HTTP, TLS and QUIC payloads
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/sniffer_payload_cases.py --candidate target/debug/oxidepath
-      - name: Compare outbound TLS on the wire
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/tls_wire_cases.py --candidate target/debug/oxidepath
-      - name: Verify inbound TLS under active probing
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/tls_probe_cases.py --candidate target/debug/oxidepath
-      - name: Verify the first flight of QUIC outbounds
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/quic_client_cases.py --candidate target/debug/oxidepath
-      - name: Verify QUIC inbounds under active probing
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/quic_probe_cases.py --candidate target/debug/oxidepath
-      - name: Compare HTTP/2 connection openings
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/h2_preface_cases.py --candidate target/debug/oxidepath
-      - name: Verify stream integrity under backpressure
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/backpressure_cases.py --candidate target/debug/oxidepath
-      - name: Verify REALITY inbound records on the wire
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/reality_wire_cases.py --candidate target/debug/oxidepath
-      - name: Compare DNS failure logs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/dns_failure_log_cases.py --candidate target/debug/oxidepath
-      - name: Compare sniffing failure expiry
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/sniffer_failure_age_cases.py --candidate target/debug/oxidepath
-      - name: Compare WebSocket upgrade replies
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/websocket_upgrade_cases.py --candidate target/debug/oxidepath
-      - name: Compare fake-ip reverse mapping
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/fake_ip_mapping_cases.py --candidate target/debug/oxidepath
-      - name: Compare HTTPS delay tests
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/delay_https_cases.py --candidate target/debug/oxidepath
-      - name: Compare provider retry intervals
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/provider_retry_cases.py --candidate target/debug/oxidepath
-      - name: Compare outbound certificate reloads
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/outbound_certificate_reload_cases.py --candidate target/debug/oxidepath
-      - name: Compare delay queries
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/delay_query_cases.py --candidate target/debug/oxidepath
-      - name: Compare unknown config fields
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/unknown_fields_cases.py --candidate target/debug/oxidepath
-      - name: Compare listener certificate errors
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/listener_certificate_errors_cases.py --candidate target/debug/oxidepath
-      - name: Compare listener field scope
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/listener_field_scope_cases.py --candidate target/debug/oxidepath
-      - name: Compare structure decoding
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/structure_decode_cases.py --candidate target/debug/oxidepath
-      - name: Compare YAML boundaries
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/yaml_boundary_cases.py --candidate target/debug/oxidepath
-      - name: Compare HTTP keep-alive request heads
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/http_keepalive_head_cases.py --candidate target/debug/oxidepath
-      - name: Compare rule bundles
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 compat/bundle_cases.py --candidate target/debug/oxidepath
-      - name: Compare QUIC ECN marking
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/quic_ecn_cases.py --candidate target/debug/oxidepath
-      - name: Compare DHCP DNS upstreams
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/dhcp_cases.py --candidate target/debug/oxidepath
-      - name: Compare core upgrade failures
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/upgrade_cases.py --candidate target/debug/oxidepath
-      - name: Compare transparent proxy inbounds
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/transparent_cases.py --candidate target/debug/oxidepath
-      - name: Compare iptables automation
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/iptables_cases.py --candidate target/debug/oxidepath
-      - name: Compare TUN inbounds
-        if: ${{ !cancelled() && steps.network.outcome == 'success' }}
-        run: python3 compat/tun_cases.py --candidate target/debug/oxidepath
-      - name: Restore Rust Anything cache
-        id: rust-anything-cache
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: .cache/rust-anything
-          key: rust-anything-v1-${{ runner.arch }}-${{ hashFiles('compat/reference.json', 'compat/rust_anything/tools.json', 'compat/rust_anything/Cargo.lock') }}
-          restore-keys: |
-            rust-anything-v1-${{ runner.arch }}-
-      - name: Replay Go component behavior with Rust Anything
-        id: rust-anything
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 -m compat.rust_anything.check
-      - name: Save Rust Anything cache
-        if: ${{ !cancelled() && steps.rust-anything.outcome == 'success' && steps.rust-anything-cache.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: .cache/rust-anything
-          key: ${{ steps.rust-anything-cache.outputs.cache-primary-key }}
+
+  compat:
+    name: Compat
+    needs: record
+    uses: ./.github/workflows/compat.yml

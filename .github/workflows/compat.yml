@@ -1,0 +1,57 @@
+name: Compat
+
+# 把 CI 记录的行为与固定版的基线逐项比较，并核对没有漏跑的用例。
+# 只读取记录，不运行被测程序。改正基线后可以手动运行，填入 CI 的运行编号重新比较。
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: CI run that recorded the behavior
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  compare:
+    name: Compare (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: behavior-${{ matrix.os }}-?
+          path: recordings
+          merge-multiple: true
+          run-id: ${{ inputs.run-id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Compare with the pinned reference
+        id: compare
+        run: |
+          set -o pipefail
+          python3 compat/behavior.py compare recordings/*.json --durations durations.json | tee comparison.txt
+      - name: Summarize
+        if: ${{ !cancelled() }}
+        run: |
+          { echo '```'; head -c 60000 comparison.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^reference-2:' comparison.txt; then echo verified > .baseline-verified; fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: durations-${{ matrix.os }}
+          path: durations.json
+      - name: Remember the verified baseline
+        if: steps.compare.outcome == 'success' && hashFiles('.baseline-verified') != ''
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .baseline-verified
+          key: baseline-v1-${{ matrix.os }}-${{ hashFiles('compat/**/*.py', 'compat/**/*.json', 'compat/**/*.jsonl', 'compat/**/*.go', 'compat/**/go.*', 'examples/**', '!compat/durations.json') }}

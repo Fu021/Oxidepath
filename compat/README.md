@@ -10,6 +10,17 @@
 
 固定版扫描 `/proc` 时可能因宿主机上的进程退出而中止查找。CI 中的全量差分在独立 PID 命名空间中运行，保留当前用户 ID。本地可在同一测试命令前加上 `unshare --map-current-user --pid --fork --mount-proc --kill-child`。进程规则用例在连接前绑定专用回环源地址和独立端口，使套接字查找不受其他用例的临时端口复用影响。
 
+`compat/behavior.py` 并发运行全部用例组和带 `--candidate` 参数的独立脚本，把观测与比较分开：
+
+```sh
+python3 compat/behavior.py record --candidate target/debug/oxidepath --output behavior.json
+python3 compat/behavior.py compare behavior.json
+```
+
+`record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，结果以重跑为准，`compare` 会对这些组给出警告。`compare` 只读取记录，漏跑、重复、失败或与 `expected.json` 不同都会报错，改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
+
+[CI](../.github/workflows/ci.yml) 按分片记录两种架构上的行为，再由 [Compat](../.github/workflows/compat.yml) 比较。固定版、用例或夹具有改动时，CI 同时记录两轮固定版，核对通过后不再重复，直到这些文件再次变化。
+
 控制器路由标记和入站 TCP 选项用例使用 `unshare -rn` 创建临时网络命名空间，需要系统支持用户和网络命名空间及 iproute2。入站 TCP 选项用例还需要 Linux MPTCP 和 `pidfd_getfd`，用于读取测试进程的实际监听选项和验证内核回退。
 
 `python3 compat/run.py --inbound-patch-only --candidate target/debug/oxidepath` 对照 PATCH、强制 PUT 与 SIGHUP 下的默认 HTTP、SOCKS 和混合端口。用例同时检查控制器报告、实际 TCP/UDP 绑定、既有连接、交换端口、重复提交、占用解除后的恢复、普通 PUT 保留设置和访问控制变化。混合端口的 UDP 绑定失败后仍报告端口，SOCKS 相同情况下报告零。信号重载时，先通过独立命名监听器确认已恢复转发，再核对端口。

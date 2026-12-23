@@ -954,7 +954,18 @@ def exercise_redir_host(binary):
     return results
 
 
+# 并发运行时由 `behavior.py` 设置，决定当前进程是否执行某个用例组并记录结果。
+dispatch = None
+
+
 def steady(function, *arguments, **options):
+    if dispatch is not None:
+        name = arguments[0] if function in (keyed, prefixed) else function.__name__
+        return dispatch(name, lambda: attempt(function, *arguments, **options))
+    return attempt(function, *arguments, **options)
+
+
+def attempt(function, *arguments, **options):
     """用例因连接被重置、等待超时等中断时重跑一次，避免一次偶发中断作废整轮。行为差异不会抛出异常，仍按失败处理。"""
     try:
         return function(*arguments, **options)
@@ -962,6 +973,14 @@ def steady(function, *arguments, **options):
         traceback.print_exc()
         print(f"::warning::{function.__name__} was interrupted and runs again: {error!r}", flush=True)
         return function(*arguments, **options)
+
+
+def keyed(name, function, *arguments):
+    return {name: function(*arguments)}
+
+
+def prefixed(prefix, function, *arguments):
+    return {prefix + name: value for name, value in function(*arguments).items()}
 
 
 def wireguard_suite(binary, reference, wireguard_fixture):
@@ -989,7 +1008,7 @@ def wireguard_suite(binary, reference, wireguard_fixture):
     return results
 
 
-def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture):
+def exercise_basics(binary):
     results = {
         "config-file": check_config(binary, CONFIG + "rules: [ 'MATCH,DIRECT' ]\n"),
         "config-stdin": check_config(binary, "mixed-port: 0\n", stdin=True),
@@ -1001,6 +1020,27 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
             binary, "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }\n"
         ),
     }
+    for listener, protocol, policy in (
+        ("mixed-port", "1.1", "DIRECT"),
+        ("mixed-port", "1.0", "DIRECT"),
+        ("mixed-port", "socks5", "DIRECT"),
+        ("mixed-port", "1.1", "REJECT"),
+        ("mixed-port", "socks5", "REJECT"),
+        ("port", "1.1", "DIRECT"),
+        ("socks-port", "socks5", "DIRECT"),
+    ):
+        rules = ["MATCH,DIRECT"]
+        if policy == "REJECT":
+            rules.insert(0, "DST-PORT,{target},REJECT")
+        results[f"{listener}/{protocol}/{policy}"] = routing_probe(
+            binary, listener, protocol, policy, rules
+        )
+    return results
+
+
+def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture):
+    results = {}
+    results.update(steady(exercise_basics, binary))
     results.update(steady(exercise_config_paths, binary))
     results.update(steady(exercise_config_creation, binary))
     results.update(steady(exercise_config_string, binary))
@@ -1037,21 +1077,6 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_inbound_patch, binary, running_process, socks_address))
     results.update(steady(exercise_named_switch, binary, running_process))
     results.update(steady(exercise_reload_window, binary, running_process, socks_address))
-    for listener, protocol, policy in (
-        ("mixed-port", "1.1", "DIRECT"),
-        ("mixed-port", "1.0", "DIRECT"),
-        ("mixed-port", "socks5", "DIRECT"),
-        ("mixed-port", "1.1", "REJECT"),
-        ("mixed-port", "socks5", "REJECT"),
-        ("port", "1.1", "DIRECT"),
-        ("socks-port", "socks5", "DIRECT"),
-    ):
-        rules = ["MATCH,DIRECT"]
-        if policy == "REJECT":
-            rules.insert(0, "DST-PORT,{target},REJECT")
-        results[f"{listener}/{protocol}/{policy}"] = routing_probe(
-            binary, listener, protocol, policy, rules
-        )
     results.update(steady(exercise_routing, binary))
     results.update(steady(exercise_ip_suffix, binary))
     results.update(steady(exercise_logical_rules, binary, running_service, check_config, socks_address))
@@ -1085,7 +1110,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_dns_policy, binary, running_service, check_config))
     results.update(steady(exercise_dns_rule_sets, binary, mrs, running_service, check_config))
     results.update(steady(exercise_dns_fallback, binary, running_service, check_config, routing_probe))
-    results["dns-policy-dial"] = exercise_dns_policy_dial(binary)
+    results.update(steady(keyed, "dns-policy-dial", exercise_dns_policy_dial, binary))
     results.update(steady(exercise_dns_routing, binary))
     results.update(steady(exercise_dns_direct, binary, running_service, check_config, echo_origin, probe, wait_for_forwarding,
         socks_address, REPLY,
@@ -1160,12 +1185,14 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_provider_etag_and_redirects, binary, running_service))
     results.update(steady(exercise_remote_providers, binary, running_service, echo_origin, wait_for_forwarding, probe, check_config
     ))
-    results["provider-http-cancelled-reload"] = exercise_cancelled_reload(
-        binary, running_service, echo_origin, wait_for_forwarding, probe
-    )
-    results["provider-https-certificates"] = exercise_https_certificate_validation(
-        binary, running_service, echo_origin, wait_for_forwarding, probe
-    )
+    results.update(steady(
+        keyed, "provider-http-cancelled-reload", exercise_cancelled_reload,
+        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
+    results.update(steady(
+        keyed, "provider-https-certificates", exercise_https_certificate_validation,
+        binary, running_service, echo_origin, wait_for_forwarding, probe,
+    ))
     results.update(steady(exercise_mrs, binary, mrs, running_service, echo_origin, wait_for_forwarding, probe))
     results.update(steady(exercise_convert_ruleset, binary))
     results.update(steady(exercise_outbound, binary, running_service, echo_origin, wait_for_forwarding, probe, open_local,
@@ -1384,8 +1411,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         ("outbound", binary, reference),
         ("inbound", reference, binary),
     ):
-        grpc = exercise_vless_grpc(client, server, running_service, socks_address)
-        results.update({f"vless-grpc-{direction}-{name}": value for name, value in grpc.items()})
+        results.update(steady(prefixed, f"vless-grpc-{direction}-", exercise_vless_grpc, client, server, running_service, socks_address))
     results.update(steady(exercise_vless_inbound, binary, reference, running_service, echo_origin, PAYLOAD))
     results.update(steady(exercise_vless_mux_inbound, binary, running_service))
     results.update(steady(exercise_vless_vision_inbound, binary, reference, running_service, check_config, socks_address))
