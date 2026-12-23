@@ -30,6 +30,7 @@ from anytls_idle_cases import exercise_anytls_idle
 from anytls_inbound_cases import exercise_anytls_inbound
 from anytls_options_cases import exercise_anytls_options
 from anytls_shadowtls_cases import exercise_anytls_shadowtls
+from session_log_cases import exercise_session_logs, exercise_sudoku_logs
 from shadowtls_log_cases import exercise_shadowtls_logs
 from health_log_cases import exercise_health_log
 from asn_cases import exercise_asn
@@ -144,6 +145,7 @@ from port_rule_cases import exercise_port_rules
 from process_cases import exercise_process_log, exercise_process_rules
 from quic_ech_cases import exercise_quic_ech
 from tls_fingerprint_outbound_cases import exercise_outbound_tls_fingerprints
+from tls_log_cases import exercise_tls_logs
 from tls_fingerprint_extra_cases import exercise_tls_fingerprint_extra
 from tls_proxy_socket_cases import exercise_tls_proxy_socket_options
 from transport_shadowtls_cases import exercise_transport_shadowtls
@@ -160,6 +162,7 @@ from mieru_cases import exercise_mieru, exercise_mieru_dialer, exercise_mieru_id
 from mieru_sub_cases import exercise_mierus_links
 from ssr_cases import exercise_ssr
 from jls_cases import exercise_jls
+from jls_wire_cases import exercise_jls_wire
 from kcptun_cases import exercise_kcptun
 from restls_cases import exercise_restls
 from tlsmirror_cases import exercise_tlsmirror
@@ -177,6 +180,7 @@ from masque_quic_cases import exercise_masque_quic
 from masque_dns_cases import exercise_masque_dns
 from remote_dns_cache_cases import exercise_masque_dns_cache, exercise_masque_dns_families, exercise_wireguard_dns_cache
 from masque_dialer_cases import exercise_masque_dialer
+from node_failure_cases import exercise_dial_attempts, exercise_node_failures, exercise_quic_failures
 from sudoku_cases import exercise_sudoku, exercise_sudoku_mux, exercise_sudoku_sing
 from sudoku_split_cases import exercise_sudoku_http
 from sudoku_ws_cases import exercise_sudoku_websocket
@@ -1238,6 +1242,13 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_anytls_fingerprints, binary, reference, running_service, check_config, socks_address,
     ))
     results.update(steady(exercise_shadowtls_logs, binary, running_service))
+    results.update(steady(exercise_tls_logs, binary, running_service, socks_address))
+    results.update(steady(exercise_node_failures, binary, running_service))
+    results.update(steady(exercise_dial_attempts, binary, running_service))
+    results.update(steady(exercise_quic_failures, binary, running_service))
+    results.update(steady(exercise_jls_wire, binary, running_service))
+    results.update(steady(exercise_session_logs, binary, running_service, socks_address))
+    results.update(steady(exercise_sudoku_logs, binary, running_service))
     results.update(steady(exercise_anytls_shadowtls, binary, reference, running_service, check_config, socks_address,
     ))
     results.update(steady(exercise_hysteria_v1, binary, hysteria_v1, running_service, check_config, socks_address))
@@ -1570,7 +1581,9 @@ def main():
                 if args.subset == "kcptun":
                     return exercise_kcptun(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "jls":
-                    return exercise_jls(binary, reference, running_service, check_config, socks_address)
+                    return exercise_jls(binary, reference, running_service, check_config, socks_address) | steady(
+                        exercise_jls_wire, binary, running_service,
+                    )
                 if args.subset == "dial-retry":
                     return exercise_dial_retry(binary, running_service, socks_address)
                 if args.subset == "smux":

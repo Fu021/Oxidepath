@@ -121,7 +121,7 @@ def exercise_tls_fingerprint_extra(binary, reference, running_service):
         trust = {"SSL_CERT_FILE": str(ca[0])}
 
         # 1. Config check accepts deprecated PSK fingerprints and new profiles
-        for fp in ("android", "chrome_psk_shuffle", "chrome_pq", "randomized",
+        for fp in ("android", "360", "chrome_psk_shuffle", "chrome_pq", "randomized",
                    "chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk"):
             results[f"tls-fp-extra-check-{fp}"] = _check_config_ok(binary, {
                 "proxies": [{
@@ -132,7 +132,7 @@ def exercise_tls_fingerprint_extra(binary, reference, running_service):
             })
 
         # 2. Wire ClientHello inspection
-        wire_fps = ("android", "chrome_psk_shuffle", "chrome_pq", "randomized")
+        wire_fps = ("android", "360", "chrome_psk_shuffle", "chrome_pq", "randomized")
         listeners = {}
         try:
             proxy_port = available_ports(1)[0]
@@ -190,13 +190,8 @@ def exercise_tls_fingerprint_extra(binary, reference, running_service):
                             "cert-compression": h1["cert-compression"],
                             "padded": h1["padded"],
                         }
-                        if fp == "android":
-                            # shaped-rustls always emits supported_versions (43) even for TLS 1.2-only;
-                            # verify that if present it only advertises TLS 1.2 (0x0303) and all other
-                            # extensions match the exact Android OkHttp set and order.
-                            summary["extensions"] = [e for e in h1["extensions"] if e != 43]
-                            summary["versions"] = [v for v in h1["versions"] if v != 0x0303]
-                            summary["extension-order"] = [e for e in h1["extension-order"] if e != 43]
+                        if fp in ("android", "360"):
+                            summary["extension-order"] = h1["extension-order"]
                         results[f"tls-fp-extra-wire-{fp}"] = summary
         finally:
             for s in listeners.values():
@@ -228,7 +223,7 @@ def exercise_tls_fingerprint_extra(binary, reference, running_service):
         }
         proxies = []
         rules = [f"DST-PORT,{ready},DIRECT"]
-        fwd_fps = ("android", "chrome_psk_shuffle", "chrome_pq", "randomized")
+        fwd_fps = ("android", "360", "chrome_psk_shuffle", "chrome_pq", "randomized")
         for i, fp in enumerate(fwd_fps):
             proxies.append({
                 "name": f"Tr{i}", "type": "trojan", "server": LOOPBACK, "port": tr_port,

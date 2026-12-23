@@ -39,11 +39,18 @@ fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
+const REJECTION: &str = "reject loopback connection to: ";
+
 fn rejected(target: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!("reject loopback connection to: {target}"),
+        format!("{REJECTION}{target}"),
     )
+}
+
+/// 判断拨号是否因回环而被拒绝。错误可能已经过出站包装，因此按文本识别。
+pub(crate) fn is_rejection(error: &io::Error) -> bool {
+    error.to_string().contains(REJECTION)
 }
 
 /// 判断地址是否属于本机网卡。能绑定说明地址已配置在本机接口上。

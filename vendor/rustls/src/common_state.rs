@@ -51,6 +51,8 @@ pub struct CommonState {
     message_fragmenter: MessageFragmenter,
     pub(crate) received_plaintext: ChunkVecBuffer,
     pub(crate) sendable_tls: ChunkVecBuffer,
+    /// Set if this is a TCP server which behaves like Go's.
+    pub(crate) go: Option<Box<crate::server::go::Records>>,
     queued_key_update_message: Option<Vec<u8>>,
 
     /// Protocol whose key schedule should be used. Unused for TLS < 1.3.
@@ -86,6 +88,7 @@ impl CommonState {
             message_fragmenter: MessageFragmenter::default(),
             received_plaintext: ChunkVecBuffer::new(Some(DEFAULT_RECEIVED_PLAINTEXT_LIMIT)),
             sendable_tls: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
+            go: None,
             queued_key_update_message: None,
             protocol: Protocol::Tcp,
             quic: quic::Quic::default(),
@@ -367,6 +370,10 @@ impl CommonState {
             Limit::No => payload.len(),
         };
 
+        if self.go.is_some() {
+            return self.send_appdata_like_go(payload.split_at(len).0, stop_for_key_update);
+        }
+
         let iter = self
             .message_fragmenter
             .fragment_payload(
@@ -402,6 +409,82 @@ impl CommonState {
         }
 
         len
+    }
+
+    /// [`Self::send_appdata_encrypt`] with the record sizes of Go.
+    fn send_appdata_like_go(
+        &mut self,
+        mut payload: OutboundChunks<'_>,
+        stop_for_key_update: bool,
+    ) -> usize {
+        let len = payload.len();
+        if len == 0 || !self.check_pre_encrypt_action((len as u64 - 1) / 1024) {
+            return len;
+        }
+        if let (Some(records), Some(suite)) = (&mut self.go, self.suite) {
+            records.set_suite(suite.suite());
+        }
+        let mut sent = 0;
+        while !payload.is_empty() {
+            if stop_for_key_update
+                && self.negotiated_version == Some(ProtocolVersion::TLSv1_3)
+                && self.record_layer.write_seq() > 0
+                && self.record_layer.pre_encrypt_action(1) != PreEncryptAction::Nothing
+            {
+                self.refresh_traffic_keys_pending = true;
+                return sent;
+            }
+            let size = self
+                .go
+                .as_mut()
+                .map_or(usize::MAX, |records| records.next());
+            let (now, later) = payload.split_at(size);
+            sent += now.len();
+            self.send_single_fragment(OutboundPlainMessage {
+                typ: ContentType::ApplicationData,
+                version: ProtocolVersion::TLSv1_2,
+                payload: now,
+            });
+            payload = later;
+        }
+        len
+    }
+
+    /// Sends a TLS1.3 record of `size` bytes including its header, padding `payload`.
+    ///
+    /// Nothing queued is sent if `payload` does not fit.
+    pub(crate) fn send_padded(
+        &mut self,
+        typ: ContentType,
+        payload: &[u8],
+        size: usize,
+    ) -> Result<(), Error> {
+        const HEADER_TYPE_AND_TAG: usize = 5 + 1 + 16;
+        let Some(padding) = size
+            .checked_sub(HEADER_TYPE_AND_TAG + payload.len())
+            // REALITY puts at least one byte into every record.
+            .filter(|padding| payload.len() + padding > 0)
+        else {
+            self.sendable_tls = ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT));
+            return Err(Error::General(
+                "the handshake does not fit the records of the cover".into(),
+            ));
+        };
+        let mut padded = Vec::with_capacity(payload.len() + padding);
+        padded.extend_from_slice(payload);
+        let mut last = typ;
+        if padding > 0 {
+            // The encrypter appends the type, which is the last zero of the padding here.
+            padded.push(typ.into());
+            padded.resize(payload.len() + padding, 0);
+            last = ContentType::Unknown(0);
+        }
+        self.send_single_fragment(OutboundPlainMessage {
+            typ: last,
+            version: ProtocolVersion::TLSv1_3,
+            payload: padded.as_slice().into(),
+        });
+        Ok(())
     }
 
     fn send_single_fragment(&mut self, m: OutboundPlainMessage<'_>) {
@@ -506,7 +589,11 @@ impl CommonState {
     // Put m into sendable_tls for writing.
     fn queue_tls_message(&mut self, m: OutboundOpaqueMessage) {
         self.perhaps_write_key_update();
-        self.sendable_tls.append(m.encode());
+        let encoded = m.encode();
+        if let Some(records) = &mut self.go {
+            records.wrote(encoded.len());
+        }
+        self.sendable_tls.append(encoded);
     }
 
     pub(crate) fn perhaps_write_key_update(&mut self) {
@@ -597,6 +684,11 @@ impl CommonState {
             return Ok(());
         }
 
+        // Go gives up on any `close_notify`.
+        if self.go.is_some() && alert.description == AlertDescription::CloseNotify {
+            return Err(Error::AlertReceived(alert.description));
+        }
+
         // Warnings are nonfatal for TLS1.2, but outlawed in TLS1.3
         // (except, for no good reason, user_cancelled).
         let err = Error::AlertReceived(alert.description);
@@ -624,6 +716,9 @@ impl CommonState {
             match &err {
                 Error::InvalidCertificate(e) => e.clone().into(),
                 Error::PeerMisbehaved(_) => AlertDescription::IllegalParameter,
+                // Oxidepath's verifier reports rejections as `General`; Go sends
+                // bad_certificate for them.
+                Error::General(_) => AlertDescription::BadCertificate,
                 _ => AlertDescription::HandshakeFailure,
             },
             err,
@@ -636,7 +731,10 @@ impl CommonState {
         err: impl Into<Error>,
     ) -> Error {
         debug_assert!(!self.sent_fatal_alert);
-        let m = Message::build_alert(AlertLevel::Fatal, desc);
+        let mut m = Message::build_alert(AlertLevel::Fatal, desc);
+        if self.go.is_some() && self.negotiated_version.is_none() {
+            m.version = ProtocolVersion::TLSv1_0;
+        }
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;
         err.into()
@@ -1097,6 +1195,7 @@ impl KxState {
 pub(crate) struct HandshakeFlight<'a, const TLS13: bool> {
     pub(crate) transcript: &'a mut HandshakeHash,
     body: Vec<u8>,
+    separate: bool,
 }
 
 impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
@@ -1104,6 +1203,15 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
         Self {
             transcript,
             body: Vec::new(),
+            separate: false,
+        }
+    }
+
+    /// Sends each message in a record of its own if `common` behaves like Go.
+    pub(crate) fn for_server(transcript: &'a mut HandshakeHash, common: &CommonState) -> Self {
+        Self {
+            separate: common.go.is_some(),
+            ..Self::new(transcript)
         }
     }
 
@@ -1115,17 +1223,53 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
     }
 
     pub(crate) fn finish(self, common: &mut CommonState) {
-        common.send_msg(
-            Message {
-                version: match TLS13 {
-                    true => ProtocolVersion::TLSv1_3,
-                    false => ProtocolVersion::TLSv1_2,
+        let mut send = |body: Vec<u8>| {
+            common.send_msg(
+                Message {
+                    version: match TLS13 {
+                        true => ProtocolVersion::TLSv1_3,
+                        false => ProtocolVersion::TLSv1_2,
+                    },
+                    payload: MessagePayload::HandshakeFlight(Payload::new(body)),
                 },
-                payload: MessagePayload::HandshakeFlight(Payload::new(self.body)),
-            },
-            TLS13,
-        );
+                TLS13,
+            );
+        };
+        if !self.separate {
+            return send(self.body);
+        }
+        // Go puts each message in its own record.
+        for message in handshake_messages(&self.body) {
+            send(message.to_vec());
+        }
     }
+
+    /// Sends the messages in records with the given sizes, or in one if only that has a size.
+    pub(crate) fn finish_like(
+        self,
+        records: &[usize; 5],
+        common: &mut CommonState,
+    ) -> Result<(), Error> {
+        if records[1] == 0 {
+            return common.send_padded(ContentType::Handshake, &self.body, records[0]);
+        }
+        for (message, size) in handshake_messages(&self.body).zip(records) {
+            common.send_padded(ContentType::Handshake, message, *size)?;
+        }
+        Ok(())
+    }
+}
+
+fn handshake_messages(mut flight: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        let [_, a, b, c, ..] = *flight else {
+            return None;
+        };
+        let size = 4 + u32::from_be_bytes([0, a, b, c]) as usize;
+        let (message, rest) = flight.split_at(size.min(flight.len()));
+        flight = rest;
+        Some(message)
+    })
 }
 
 #[cfg(feature = "tls12")]

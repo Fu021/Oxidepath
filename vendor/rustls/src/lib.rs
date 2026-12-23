@@ -584,6 +584,7 @@ pub mod client {
     mod client_conn;
     mod common;
     mod ech;
+    pub(crate) mod go;
     pub(super) mod handy;
     mod hs;
     #[cfg(test)]
@@ -627,6 +628,7 @@ pub mod server {
     pub(crate) mod builder;
     mod common;
     mod ech;
+    pub(crate) mod go;
     pub(crate) mod handy;
     mod hs;
     mod server_conn;
@@ -644,7 +646,7 @@ pub mod server {
     pub use handy::ServerSessionMemoryCache;
     pub use handy::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
     pub use server_conn::{
-        Accepted, ClientHello, ProducesTickets, ResolvesServerCert, ServerConfig,
+        Accepted, ClientHello, CoverHandshake, ProducesTickets, ResolvesServerCert, ServerConfig,
         ServerConnectionData, StoresServerSessions, UnbufferedServerConnection,
     };
     #[cfg(feature = "std")]

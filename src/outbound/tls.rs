@@ -16,8 +16,8 @@ use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
     rustls::{
-        CertificateError, ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error,
-        RootCertStore, SignatureScheme, SupportedProtocolVersion,
+        ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error, RootCertStore,
+        SignatureScheme, SupportedProtocolVersion,
         client::{
             EchConfig, ResolvesClientCert, Resumption,
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -41,7 +41,7 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::{Resolver, resolve_ech},
-    tunnel::shaped_tls,
+    tunnel::{go_error, shaped_tls},
 };
 
 use super::{jls, reality, shadowtls, tls_fingerprint};
@@ -279,18 +279,29 @@ pub(crate) struct Client {
 ///
 /// Transports that the reference wraps per connection also reload the client certificate
 /// files then, so with `credentials` set, files that no longer load fail the dial.
+///
+/// A dial that passes logs the client fingerprint it is about to use.
 #[derive(Clone, Default)]
 pub(crate) struct PinGate {
-    unusable: bool,
+    unusable: Option<String>,
     credentials: Option<ClientCredentials>,
+    notice: tls_fingerprint::Notice,
 }
 
 impl PinGate {
     pub(super) fn new(fingerprint: &str) -> Self {
         Self {
-            unusable: !fingerprint.is_empty() && parse_fingerprint(fingerprint).is_err(),
+            unusable: validate_fingerprint(fingerprint)
+                .err()
+                .map(|error| error.to_string()),
             credentials: None,
+            notice: tls_fingerprint::Notice::default(),
         }
+    }
+
+    pub(super) fn with_client_fingerprint(mut self, name: &str) -> Self {
+        self.notice = tls_fingerprint::Notice::new(name);
+        self
     }
 
     pub(super) fn with_credentials(mut self, credentials: Option<ClientCredentials>) -> Self {
@@ -299,12 +310,13 @@ impl PinGate {
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
-        if self.unusable {
-            return Err(invalid("expected a SHA-256 TLS certificate fingerprint"));
+        if let Some(reason) = &self.unusable {
+            return Err(invalid(reason));
         }
         if let Some(credentials) = &self.credentials {
             credentials.usable()?;
         }
+        self.notice.log();
         Ok(())
     }
 }
@@ -336,7 +348,7 @@ impl TcpSecurity {
         let shadow = security
             .shadow
             .client(server, directory, options, fingerprint, enabled)?;
-        let jls = jls::client(security.jls, server, options.alpn, enabled)?;
+        let jls = jls::client(security.jls, server, options.alpn, fingerprint, enabled)?;
         if let Some(client) = security
             .restls
             .client(server, fingerprint, options, enabled)?
@@ -391,11 +403,13 @@ impl TransportClient {
         }
         // The reference wraps these transports per connection and reloads the client
         // certificate each time.
-        let gate = PinGate::new(options.fingerprint).with_credentials(client_credentials(
-            directory,
-            options.certificate,
-            options.private_key,
-        )?);
+        let gate = PinGate::new(options.fingerprint)
+            .with_credentials(client_credentials(
+                directory,
+                options.certificate,
+                options.private_key,
+            )?)
+            .with_client_fingerprint(client_fingerprint);
         if let Some(profile) = tls_fingerprint::Profile::parse(client_fingerprint)? {
             return Ok(Self::Fingerprint(Box::new(
                 tls_fingerprint::Client::new(server, directory, options, profile, ech, http1_only)?
@@ -526,7 +540,7 @@ pub(super) struct EchClient {
 }
 
 impl EchClient {
-    fn with_pin(mut self, pin: PinGate) -> Self {
+    pub(super) fn with_pin(mut self, pin: PinGate) -> Self {
         self.pin = pin;
         self
     }
@@ -936,9 +950,7 @@ impl CertificateCheck {
         let active;
         let (roots, chain, name) = match self.check {
             Check::Skip => return Ok(()),
-            Check::Invalid => {
-                return Err(CertificateError::ApplicationVerificationFailure.into());
-            }
+            Check::Invalid => return Err(rejected("certificate fingerprints do not match")),
             Check::ChainOnly(ref roots) => (Cow::Borrowed(roots), intermediates, None),
             Check::Trusted => {
                 active = active_roots();
@@ -960,7 +972,7 @@ impl CertificateCheck {
                 let index = intermediates
                     .iter()
                     .position(|certificate| matches_fingerprint(certificate, &expected))
-                    .ok_or(CertificateError::ApplicationVerificationFailure)?;
+                    .ok_or_else(|| rejected("certificate fingerprints do not match"))?;
                 let mut roots = RootCertStore::empty();
                 roots.add(intermediates[index].clone())?;
                 let name = self.name.as_ref().or_else(|| {
@@ -969,13 +981,43 @@ impl CertificateCheck {
                 (Cow::Owned(roots), &intermediates[..index], name)
             }
         };
-        let leaf = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(&leaf, &roots, chain, now, signatures.all)?;
-        if let Some(name) = name {
-            verify_server_name(&leaf, name)?;
+        // `crypto/tls` 自行校验时带前缀，`name-cert-verify` 与证书指纹走的 `VerifyConnection` 不带。
+        let prefix = if self.name.is_some() || matches!(self.check, Check::Pinned(_)) {
+            ""
+        } else {
+            go_error::VERIFY_FAILED
+        };
+        let failed = |reason: String| rejected(format!("{prefix}{reason}"));
+        let details = go_error::Leaf::parse(end_entity);
+        if let Some(reason) = details.expired(now) {
+            return Err(failed(reason));
         }
-        Ok(())
+        let leaf = ParsedCertificate::try_from(end_entity)?;
+        if let Some(name) = name
+            && verify_server_name(&leaf, name).is_err()
+        {
+            return Err(failed(details.mismatch(name)));
+        }
+        verify_server_cert_signed_by_trust_anchor(&leaf, &roots, chain, now, signatures.all)
+            .or_else(|error| {
+                // webpki 不接受把 CA 证书当作叶证书，Go 则信任直接放进根证书池的叶证书，
+                // 例如 `openssl req -x509` 生成的自签名证书。
+                if trusted_directly(&roots, end_entity) {
+                    Ok(())
+                } else {
+                    Err(failed(go_error::chain_error(&error)))
+                }
+            })
     }
+}
+
+fn rejected(reason: impl Into<String>) -> Error {
+    Error::General(reason.into())
+}
+
+fn trusted_directly(roots: &RootCertStore, certificate: &CertificateDer<'_>) -> bool {
+    let mut own = RootCertStore::empty();
+    own.add(certificate.clone().into_owned()).is_ok() && roots.roots.contains(&own.roots[0])
 }
 
 /// OpenVPN verifies the server-auth chain against its inline CA without a DNS name.
@@ -1049,16 +1091,48 @@ pub(crate) fn validate_fingerprint(value: &str) -> io::Result<()> {
 }
 
 fn parse_fingerprint(value: &str) -> io::Result<[u8; 32]> {
+    if matches!(
+        value,
+        "chrome"
+            | "firefox"
+            | "safari"
+            | "ios"
+            | "android"
+            | "edge"
+            | "360"
+            | "qq"
+            | "random"
+            | "randomized"
+    ) {
+        return Err(invalid(
+            "`fingerprint` is used for TLS certificate pinning. If you need to specify the browser fingerprint, use `client-fingerprint`",
+        ));
+    }
     let compact = value.replace(':', "");
-    let hex = compact.trim();
-    let mut fingerprint = [0; 32];
-    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid("expected a SHA-256 TLS certificate fingerprint"));
-    }
-    for (index, byte) in fingerprint.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..][..2], 16).map_err(invalid)?;
-    }
-    Ok(fingerprint)
+    let digits = compact.trim();
+    let bytes = hex::decode(digits).map_err(|_| {
+        // Go 按字节解码，先报非法字符，再报奇数长度。
+        let reason = digits
+            .bytes()
+            .find(|byte| !byte.is_ascii_hexdigit())
+            .map_or_else(
+                || "odd length hex string".to_owned(),
+                |byte| {
+                    let character = char::from(byte);
+                    if character.is_control() {
+                        format!("invalid byte: U+{byte:04X}")
+                    } else {
+                        format!("invalid byte: U+{byte:04X} '{character}'")
+                    }
+                },
+            );
+        invalid(format!(
+            "fingerprint string decode error: encoding/hex: {reason}"
+        ))
+    })?;
+    bytes
+        .try_into()
+        .map_err(|_| invalid("fingerprint string length error,need sha256 fingerprint"))
 }
 
 fn matches_fingerprint(certificate: &CertificateDer<'_>, expected: &[u8; 32]) -> bool {

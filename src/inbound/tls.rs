@@ -13,7 +13,7 @@ use tokio_rustls::{
         client::danger::HandshakeSignatureValid,
         crypto::{
             CryptoProvider, WebPkiSupportedAlgorithms,
-            aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES},
+            aws_lc_rs::{default_provider, hpke::ALL_SUPPORTED_SUITES, kx_group},
             verify_tls12_signature, verify_tls13_signature,
         },
         pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
@@ -26,7 +26,7 @@ use tokio_rustls::{
     },
 };
 
-use crate::outbound::tls_material;
+use crate::{outbound::tls_material, tunnel::tls_cbc};
 
 #[derive(Hash)]
 pub(crate) struct Options<'a> {
@@ -54,7 +54,17 @@ impl Options<'_> {
         {
             return Ok(None);
         }
-        let provider = Arc::new(default_provider());
+        let mut provider = default_provider();
+        tls_cbc::plain::enable(&mut provider, tls_cbc::GO_DEFAULTS);
+        // Go's order, without the groups that the provider lacks.
+        provider.kx_groups = vec![
+            kx_group::X25519MLKEM768,
+            kx_group::SECP256R1MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ];
+        let provider = Arc::new(provider);
         let verifier = self.verifier(directory, &provider)?;
         let (certificate, private_key) = match (self.certificate, self.private_key) {
             ("", "") if verifier.offer_client_auth() => {
@@ -89,6 +99,7 @@ impl Options<'_> {
             .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
         config.alpn_protocols = alpn;
+        config.go_tickets = Some(super::tls_tickets::ticketer()?);
         if !self.ech_key.is_empty() {
             config.ech = Some(Arc::new(ech_keys(directory, self.ech_key)?));
         }

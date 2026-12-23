@@ -172,9 +172,12 @@ impl TrustTunnel {
                 QuicClientConfig::try_from(tls::client_config(directory, tls_options, &[&TLS13])?)
                     .map_err(io::Error::other)?;
             let mut transport = quinn::TransportConfig::default();
-            transport.max_idle_timeout(Some(
-                QUIC_IDLE_TIMEOUT.try_into().map_err(io::Error::other)?,
-            ));
+            transport
+                .max_idle_timeout(Some(
+                    QUIC_IDLE_TIMEOUT.try_into().map_err(io::Error::other)?,
+                ))
+                .stream_receive_window(131_072_u32.into())
+                .max_concurrent_bidi_streams(0_u32.into());
             let mut config = quinn::ClientConfig::new(Arc::new(tls));
             config.transport_config(Arc::new(transport));
             Transport::H3 {

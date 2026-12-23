@@ -9,7 +9,7 @@ use kernel::KernelConnection;
 
 use crate::common_state::{CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, State};
 use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
-use crate::error::{Error, PeerMisbehaved};
+use crate::error::{Error, InvalidMessage, PeerMisbehaved};
 use crate::log::trace;
 use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
@@ -1012,6 +1012,13 @@ impl<Data> ConnectionCore<Data> {
         let locator = Locator::new(buffer);
 
         loop {
+            if self.common_state.go.is_some()
+                && self.common_state.negotiated_version.is_none()
+                && !self.check_first_record_like_go(&mut buffer[buffer_progress.processed()..])?
+            {
+                return Ok(None);
+            }
+
             let mut iter = DeframerIter::new(&mut buffer[buffer_progress.processed()..]);
 
             let (message, processed) = loop {
@@ -1123,7 +1130,14 @@ impl<Data> ConnectionCore<Data> {
             let message = unborrowed.reborrow(&Delocator::new(buffer));
             self.hs_deframer
                 .input_message(message, &locator, buffer_progress.processed());
-            self.hs_deframer.coalesce(buffer)?;
+            if let Err(error) = self.hs_deframer.coalesce(buffer) {
+                return Err(match self.common_state.go {
+                    Some(_) => self
+                        .common_state
+                        .send_fatal_alert(AlertDescription::InternalError, error),
+                    None => error.into(),
+                });
+            }
 
             self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
 
@@ -1136,6 +1150,58 @@ impl<Data> ConnectionCore<Data> {
                 return Ok(self.take_handshake_message(buffer, buffer_progress));
             }
         }
+    }
+
+    /// Go's checks of a record received before the version is negotiated.
+    ///
+    /// Returns `false` if more data is needed.
+    fn check_first_record_like_go(&mut self, record: &mut [u8]) -> Result<bool, Error> {
+        const MAX_CIPHERTEXT: u16 = 16384 + 2048;
+        const ALERT: u8 = 21;
+        const HANDSHAKE: u8 = 22;
+
+        let [typ, major, minor, high, low, ..] = *record else {
+            return Ok(false);
+        };
+        let length = u16::from_be_bytes([high, low]);
+        let mut fail = |alert, error: InvalidMessage| {
+            Err(self
+                .common_state
+                .send_fatal_alert(alert, error))
+        };
+        if typ == 0x80 {
+            return fail(
+                AlertDescription::ProtocolVersion,
+                InvalidMessage::InvalidContentType,
+            );
+        }
+        // This does not look like TLS, so it is not answered with an alert.
+        if typ != ALERT && typ != HANDSHAKE {
+            return Err(InvalidMessage::InvalidContentType.into());
+        }
+        if major >= 0x10 {
+            return Err(InvalidMessage::UnknownProtocolVersion.into());
+        }
+        if length > MAX_CIPHERTEXT {
+            return fail(
+                AlertDescription::RecordOverflow,
+                InvalidMessage::MessageTooLarge,
+            );
+        }
+        if record.len() < 5 + usize::from(length) {
+            return Ok(false);
+        }
+        if length == 0 || (typ == ALERT && length != 2) {
+            return fail(
+                AlertDescription::UnexpectedMessage,
+                InvalidMessage::InvalidEmptyPayload,
+            );
+        }
+        // Other versions are ignored.
+        if major != 3 || minor == 0 {
+            record[1..3].copy_from_slice(&[3, 1]);
+        }
+        Ok(true)
     }
 
     fn handle_deframe_error(&mut self, error: Error, state: Option<&dyn State<Data>>) -> Error {

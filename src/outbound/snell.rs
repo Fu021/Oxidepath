@@ -78,6 +78,7 @@ impl SnellTransport {
         if mode == "jls" {
             return Ok(Self::Jls(super::jls::Client::parse(
                 options.obfs_opts.clone(),
+                &options.client_fingerprint,
             )?));
         }
         if mode == "shadow-tls" {

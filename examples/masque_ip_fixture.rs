@@ -68,7 +68,9 @@ async fn main() -> Result<(), Failure> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let mut server_transport = quinn::TransportConfig::default();
-    server_transport.initial_mtu(1452);
+    server_transport
+        .initial_mtu(1452)
+        .datagram_receive_buffer_size(Some(1024 * 1024));
     let mut quic_server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     quic_server.transport_config(Arc::new(server_transport));
     let endpoint = Endpoint::server(quic_server, address)?;

@@ -340,6 +340,12 @@ impl ProducesTickets for TicketRotator {
             .encrypt(message)
     }
 
+    fn encrypt_sized(&self, message: &[u8], size: usize) -> Option<Vec<u8>> {
+        self.maybe_roll(UnixTime::now())?
+            .current
+            .encrypt_sized(message, size)
+    }
+
     fn decrypt(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
         let state = self.maybe_roll(UnixTime::now())?;
 

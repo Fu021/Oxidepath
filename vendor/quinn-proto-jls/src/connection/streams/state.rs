@@ -65,6 +65,9 @@ impl StreamRecv {
     }
 }
 
+/// Streams of one direction that a peer may have open at once, whatever limit was advertised
+const MAX_OPEN_REMOTE_STREAMS: u64 = 1 << 16;
+
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
@@ -259,8 +262,7 @@ impl StreamsState {
         self.validate_receive_id(id).inspect_err(|_| {
             debug!("received illegal STREAM frame");
         })?;
-
-        self.insert_remote(id);
+        self.insert_remote(id)?;
 
         let Some(rs) = self
             .recv
@@ -311,8 +313,7 @@ impl StreamsState {
         self.validate_receive_id(id).inspect_err(|_| {
             debug!("received illegal RESET_STREAM frame");
         })?;
-
-        self.insert_remote(id);
+        self.insert_remote(id)?;
 
         let Some(rs) = self
             .recv
@@ -360,12 +361,15 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
-        self.insert_remote(id);
-
+    pub fn received_stop_sending(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+    ) -> Result<(), TransportError> {
+        self.insert_remote(id)?;
         let max_send_data = self.max_send_data(id);
         let Some(stream_opt) = self.send.get_mut(&id) else {
-            return;
+            return Ok(());
         };
         let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
@@ -373,6 +377,7 @@ impl StreamsState {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
         }
+        Ok(())
     }
 
     pub(crate) fn reset_acked(&mut self, id: StreamId) {
@@ -790,9 +795,8 @@ impl StreamsState {
             self.validate_receive_id(id).inspect_err(|_| {
                 debug!("received illegal MAX_STREAM_DATA frame");
             })?;
+            self.insert_remote(id)?;
         }
-
-        self.insert_remote(id);
 
         let write_limit = self.write_limit();
         let max_send_data = self.max_send_data(id);
@@ -875,21 +879,28 @@ impl StreamsState {
         if self.side == id.initiator() {
             match id.dir() {
                 Dir::Uni => {
-                    return Err(TransportError::STREAM_STATE_ERROR(
-                        "illegal operation on send-only stream",
-                    ));
+                    return Err(TransportError::STREAM_STATE_ERROR(format!(
+                        "invalid frame for receive stream {}",
+                        u64::from(id)
+                    )));
                 }
                 Dir::Bi if id.index() >= self.next[Dir::Bi as usize] => {
-                    return Err(TransportError::STREAM_STATE_ERROR(
-                        "operation on unopened stream",
-                    ));
+                    return Err(TransportError::STREAM_STATE_ERROR(format!(
+                        "peer attempted to open stream {}",
+                        u64::from(id)
+                    )));
                 }
                 Dir::Bi => {}
             };
         } else {
             let limit = self.max_remote[id.dir() as usize];
             if id.index() >= limit {
-                return Err(TransportError::STREAM_LIMIT_ERROR(""));
+                let last = StreamId::new(id.initiator(), id.dir(), limit.saturating_sub(1));
+                let last = if limit == 0 { -1 } else { u64::from(last) as i64 };
+                return Err(TransportError::STREAM_LIMIT_ERROR(format!(
+                    "peer tried to open stream {} (current limit: {last})",
+                    u64::from(id)
+                )));
             }
         }
         Ok(())
@@ -944,29 +955,35 @@ impl StreamsState {
 
     /// Allocate state for remotely-initiated streams up to and including `id`
     ///
-    /// A frame for index N implicitly opens `0..N`, so the skipped indices need slots too.
-    fn insert_remote(&mut self, id: StreamId) {
-        let dir_idx = id.dir() as usize;
-
+    /// A frame for index N implicitly opens `0..N`, so the skipped indices need slots too. The
+    /// advertised limit may be far higher than what this endpoint is willing to track.
+    fn insert_remote(&mut self, id: StreamId) -> Result<(), TransportError> {
+        let dir = id.dir() as usize;
+        let next = self.next_remote[dir];
         if id.initiator() == self.side
             // STREAM/RESET_STREAM/MAX_STREAM_DATA enforce this in `validate_receive_id`, but
             // STOP_SENDING does not
-            || id.index() >= self.max_remote[dir_idx]
-            || id.index() < self.next_remote[dir_idx]
+            || id.index() >= self.max_remote[dir]
+            || id.index() < next
         {
-            return;
+            return Ok(());
+        }
+        let closed = self.max_remote[dir] - self.allocated_remote_count[dir];
+        if id.index() - closed >= MAX_OPEN_REMOTE_STREAMS {
+            return Err(TransportError::STREAM_LIMIT_ERROR("too many open streams"));
         }
 
-        for i in self.next_remote[dir_idx]..=id.index() {
-            let tid = StreamId::new(!self.side, id.dir(), i);
+        for index in next..=id.index() {
+            let id = StreamId::new(!self.side, id.dir(), index);
             let recv = self.free_recv.pop();
-            assert!(self.recv.insert(tid, recv).is_none());
+            assert!(self.recv.insert(id, recv).is_none());
             if id.dir() == Dir::Bi {
-                assert!(self.send.insert(tid, None).is_none());
+                assert!(self.send.insert(id, None).is_none());
             }
         }
-        self.next_remote[dir_idx] = id.index() + 1;
-        self.opened[dir_idx] = true;
+        self.next_remote[dir] = id.index() + 1;
+        self.opened[dir] = true;
+        Ok(())
     }
 
     /// Adds credits to the connection flow control window
@@ -1562,7 +1579,7 @@ mod tests {
         };
 
         let error_code = 0u32.into();
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(
             stream
                 .state
@@ -1577,7 +1594,7 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
 
         // A duplicate frame is a no-op
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(stream.state.events.is_empty());
     }
 

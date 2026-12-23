@@ -104,12 +104,34 @@ pub trait ProducesTickets: Debug + Send + Sync {
     /// will continue.
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>>;
 
+    /// Like [`Self::encrypt`], for a ticket of `size` bytes if `plain` is small enough.
+    ///
+    /// Padding may follow the plaintext returned by [`Self::decrypt`].
+    fn encrypt_sized(&self, plain: &[u8], size: usize) -> Option<Vec<u8>> {
+        let _ = size;
+        self.encrypt(plain)
+    }
+
     /// Decrypt `cipher`, validating its authenticity protection
     /// and recovering the plaintext.  `cipher` is fully attacker
     /// controlled, so this decryption must be side-channel free,
     /// panic-proof, and otherwise bullet-proof.  If the decryption
     /// fails, return None.
     fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// What an observer sees of the handshake that [`ServerConfig::cover`] imitates.
+#[derive(Clone, Debug)]
+pub struct CoverHandshake {
+    /// The random of the ServerHello.
+    pub random: [u8; 32],
+
+    /// Sizes, including the header, of the records with EncryptedExtensions, Certificate,
+    /// CertificateVerify, Finished and a session ticket.
+    ///
+    /// All messages share the first record if the second size is zero. A ticket of size zero
+    /// is left out.
+    pub records: [usize; 5],
 }
 
 /// How to choose a certificate chain and signing key for use
@@ -302,6 +324,15 @@ pub struct ServerConfig {
     /// choose the top ciphersuite in the server list
     /// which is supported by the client.
     pub ignore_client_order: bool,
+
+    /// Behave like the server of Go's `crypto/tls`, encrypting sessions with this ticketer.
+    ///
+    /// `ignore_client_order`, `session_storage`, `ticketer` and `send_tls13_tickets` are then
+    /// unused, except that QUIC connections keep using the settings for sessions.
+    pub go_tickets: Option<Arc<dyn ProducesTickets>>,
+
+    /// Imitate the handshake of another server in TLS1.3, as REALITY does. No tickets are sent.
+    pub cover: Option<CoverHandshake>,
 
     /// The maximum size of plaintext input to be emitted in a single TLS record.
     /// A value of None is equivalent to the [TLS maximum] of 16 kB.
@@ -1230,6 +1261,10 @@ impl ConnectionCore<ServerConnectionData> {
         common.set_max_fragment_size(config.max_fragment_size)?;
         common.enable_secret_extraction = config.enable_secret_extraction;
         common.fips = config.fips();
+        if (config.go_tickets.is_some() || config.cover.is_some())
+            && extra_exts.transport_parameters.is_none() {
+            common.go = Some(Box::default());
+        }
         Ok(Self::new(
             Box::new(hs::ExpectClientHello::new(config, extra_exts)),
             ServerConnectionData::default(),

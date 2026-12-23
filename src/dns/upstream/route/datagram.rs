@@ -159,7 +159,7 @@ impl Datagram {
                 Transport::Mieru(Box::new(Box::pin(proxy.associate(config, routed)).await?))
             }
             Entry::GostRelay(proxy) => Transport::GostRelay(Box::new(
-                Box::pin(proxy.associate(address, config, routed, None)).await?,
+                Box::pin(proxy.associate(address, config, routed)).await?,
             )),
             Entry::Masque(proxy) => {
                 Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))

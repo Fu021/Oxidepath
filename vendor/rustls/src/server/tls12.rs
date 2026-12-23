@@ -120,6 +120,7 @@ mod client_hello {
             // which is passed to start_resumption and concludes
             // our handling of the ClientHello.
             //
+            let go = cx.common.go.is_some();
             let mut ticket_received = false;
             let resume_data = client_hello
                 .session_ticket
@@ -131,10 +132,7 @@ mod client_hello {
                 .and_then(|ticket| {
                     ticket_received = true;
                     debug!("Ticket received");
-                    let data = self
-                        .config
-                        .ticketer
-                        .decrypt(ticket.bytes());
+                    let data = ticketer(&self.config, cx.common).decrypt(ticket.bytes());
                     if data.is_none() {
                         debug!("Ticket didn't decrypt");
                     }
@@ -143,7 +141,7 @@ mod client_hello {
                 .or_else(|| {
                     // Perhaps resume?  If we received a ticket, the sessionid
                     // does not correspond to a real session.
-                    if client_hello.session_id.is_empty() || ticket_received {
+                    if client_hello.session_id.is_empty() || ticket_received || go {
                         return None;
                     }
 
@@ -151,9 +149,18 @@ mod client_hello {
                         .session_storage
                         .get(client_hello.session_id.as_ref())
                 })
-                .and_then(|x| persist::ServerSessionValue::read_bytes(&x).ok())
+                .and_then(|x| match go {
+                    true => crate::server::go::session(&x),
+                    false => persist::ServerSessionValue::read_bytes(&x).ok(),
+                })
                 .filter(|resumedata| {
-                    hs::can_resume(self.suite.into(), &cx.data.sni, self.using_ems, resumedata)
+                    hs::can_resume(
+                        go,
+                        self.suite.into(),
+                        &cx.data.sni,
+                        self.using_ems,
+                        resumedata,
+                    )
                 });
 
             if let Some(data) = resume_data {
@@ -161,11 +168,19 @@ mod client_hello {
             }
 
             // Now we have chosen a ciphersuite, we can make kx decisions.
-            let sigschemes = self
+            let mut sigschemes = self
                 .suite
                 .resolve_sig_schemes(&sigschemes_ext);
+            if go {
+                // Go follows the order of the client.
+                sigschemes.sort_by_key(|scheme| {
+                    sigschemes_ext
+                        .iter()
+                        .position(|offered| offered == scheme)
+                });
+            }
 
-            if sigschemes.is_empty() {
+            if sigschemes.is_empty() && !go {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::HandshakeFailure,
                     PeerIncompatible::NoSignatureSchemesInCommon,
@@ -175,7 +190,7 @@ mod client_hello {
             let mut ocsp_response = server_key.get_ocsp();
 
             // If we're not offered a ticket or a potential session ID, allocate a session ID.
-            if !self.config.session_storage.can_cache() {
+            if go || !self.config.session_storage.can_cache() {
                 self.session_id = SessionId::empty();
             } else if self.session_id.is_empty() && !ticket_received {
                 self.session_id = SessionId::random(self.config.provider.secure_random)?;
@@ -184,7 +199,8 @@ mod client_hello {
             cx.common.kx_state = KxState::Start(selected_kxg);
             cx.common.handshake_kind = Some(HandshakeKind::Full);
 
-            let mut flight = HandshakeFlightTls12::new(&mut self.transcript);
+            let mut flight =
+                HandshakeFlightTls12::for_server(&mut self.transcript, cx.common);
 
             self.send_ticket = emit_server_hello(
                 &mut flight,
@@ -200,6 +216,13 @@ mod client_hello {
                 self.extra_exts,
             )?;
             emit_certificate(&mut flight, server_key.get_cert());
+            if go && crate::server::go::choose_scheme(server_key.get_key(), &sigschemes).is_none() {
+                flight.finish(cx.common);
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    PeerIncompatible::NoSignatureSchemesInCommon,
+                ));
+            }
             if let Some(ocsp_response) = ocsp_response {
                 emit_cert_status(&mut flight, ocsp_response);
             }
@@ -209,6 +232,7 @@ mod client_hello {
                 selected_kxg,
                 server_key.get_key(),
                 &self.randoms,
+                go,
             )?;
             let doing_client_auth = emit_certificate_req(&mut flight, &self.config)?;
             emit_server_hello_done(&mut flight);
@@ -258,7 +282,8 @@ mod client_hello {
             }
 
             self.session_id = *id;
-            let mut flight = HandshakeFlightTls12::new(&mut self.transcript);
+            let mut flight =
+                HandshakeFlightTls12::for_server(&mut self.transcript, cx.common);
             self.send_ticket = emit_server_hello(
                 &mut flight,
                 &self.config,
@@ -297,7 +322,7 @@ mod client_hello {
                     &mut self.transcript,
                     self.using_ems,
                     cx,
-                    &*self.config.ticketer,
+                    &self.config,
                     now,
                 )?;
             }
@@ -334,7 +359,7 @@ mod client_hello {
     ) -> Result<bool, Error> {
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(config, cx, ocsp_response, hello, resumedata)?;
-        ep.process_tls12(config, hello, using_ems);
+        ep.process_tls12(config, hello, using_ems, cx.common.go.is_some());
 
         let sh = HandshakeMessagePayload(HandshakePayload::ServerHello(ServerHelloPayload {
             legacy_version: ProtocolVersion::TLSv1_2,
@@ -371,6 +396,7 @@ mod client_hello {
         selected_group: &'static dyn SupportedKxGroup,
         signing_key: &dyn sign::SigningKey,
         randoms: &ConnectionRandoms,
+        go: bool,
     ) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let kx = selected_group.start()?;
         let kx_params = ServerKeyExchangeParams::new(&*kx);
@@ -380,9 +406,11 @@ mod client_hello {
         msg.extend(randoms.server);
         kx_params.encode(&mut msg);
 
-        let signer = signing_key
-            .choose_scheme(&sigschemes)
-            .ok_or_else(|| Error::General("incompatible signing key".to_string()))?;
+        let signer = match go {
+            true => crate::server::go::choose_scheme(signing_key, &sigschemes),
+            false => signing_key.choose_scheme(&sigschemes),
+        };
+        let signer = signer.ok_or_else(|| Error::General("incompatible signing key".to_string()))?;
         let sigscheme = signer.scheme();
         let sig = signer.sign(&msg)?;
 
@@ -474,8 +502,12 @@ impl State<ServerConnectionData> for ExpectCertificate {
 
         let client_cert = match cert_chain.split_first() {
             None if mandatory => {
+                let go = cx.common.go.is_some();
                 return Err(cx.common.send_fatal_alert(
-                    AlertDescription::CertificateRequired,
+                    match go {
+                        true => AlertDescription::HandshakeFailure,
+                        false => AlertDescription::CertificateRequired,
+                    },
                     Error::NoCertificatesPresented,
                 ));
             }
@@ -779,22 +811,34 @@ fn get_server_connection_value_tls12(
     v
 }
 
+fn ticketer<'a>(config: &'a ServerConfig, common: &CommonState) -> &'a dyn ProducesTickets {
+    match (&common.go, &config.go_tickets) {
+        (Some(_), Some(ticketer)) => &**ticketer,
+        _ => &*config.ticketer,
+    }
+}
+
 fn emit_ticket(
     secrets: &ConnectionSecrets,
     transcript: &mut HandshakeHash,
     using_ems: bool,
     cx: &mut ServerContext<'_>,
-    ticketer: &dyn ProducesTickets,
+    config: &ServerConfig,
     now: UnixTime,
 ) -> Result<(), Error> {
-    let plain = get_server_connection_value_tls12(secrets, using_ems, cx, now).get_encoding();
+    let ticketer = ticketer(config, cx.common);
+    let session = get_server_connection_value_tls12(secrets, using_ems, cx, now);
 
     // If we can't produce a ticket for some reason, we can't
     // report an error. Send an empty one.
-    let ticket = ticketer
-        .encrypt(&plain)
-        .unwrap_or_default();
-    let ticket_lifetime = ticketer.lifetime();
+    let (ticket, ticket_lifetime) = match cx.common.go {
+        Some(_) => (super::go::ticket(ticketer, session), 0),
+        None => (
+            ticketer.encrypt(&session.get_encoding()),
+            ticketer.lifetime(),
+        ),
+    };
+    let ticket = ticket.unwrap_or_default();
 
     let m = Message {
         version: ProtocolVersion::TLSv1_2,
@@ -905,7 +949,7 @@ impl State<ServerConnectionData> for ExpectFinished {
                     &mut self.transcript,
                     self.using_ems,
                     cx,
-                    &*self.config.ticketer,
+                    &self.config,
                     now,
                 )?;
             }

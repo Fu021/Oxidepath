@@ -11,6 +11,7 @@ use pki_types::{CertificateDer, DnsName};
 
 #[cfg(feature = "tls12")]
 use crate::crypto::ActiveKeyExchange;
+use crate::client::go;
 use crate::crypto::SecureRandom;
 use crate::enums::{
     CertificateCompressionAlgorithm, CertificateType, CipherSuite, EchClientHelloType,
@@ -978,6 +979,9 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        /// Encode the extensions like Go's `crypto/tls`.
+        pub(crate) go: bool,
     }
 }
 
@@ -1010,6 +1014,7 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            go,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1038,10 +1043,29 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            go,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
+        if self.go {
+            let inner = matches!(self.encrypted_client_hello, Some(EncryptedClientHello::Inner));
+            let compressed = self
+                .encrypted_client_hello_outer
+                .as_deref()
+                .unwrap_or_default();
+            return go::EXTENSIONS
+                .iter()
+                .copied()
+                .filter(|ext| match go::is_constant(*ext) {
+                    true => {
+                        !(inner && *ext == ExtensionType::RenegotiationInfo)
+                            && !compressed.contains(ext)
+                    }
+                    false => self.contains(*ext),
+                })
+                .collect();
+        }
         let mut exts = self.order_insensitive_extensions_in_random_order();
         exts.extend(&self.contiguous_extensions);
 
@@ -1105,6 +1129,9 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
         for item in order {
+            if self.go && go::encode(item, body.buf) {
+                continue;
+            }
             self.encode_one(item, body.buf);
         }
     }
@@ -1180,13 +1207,11 @@ pub(crate) struct ServerExtensionsInput<'a> {
 
 extension_struct! {
     pub(crate) struct ServerExtensions<'a> {
-        /// Supported EC point formats (RFC4492)
-        ExtensionType::ECPointFormats =>
-            pub(crate) ec_point_formats: Option<SupportedEcPointFormats>,
+        // In the order Go's `crypto/tls` encodes them.
 
-        /// Server name indication acknowledgement (RFC6066)
-        ExtensionType::ServerName =>
-            pub(crate) server_name_ack: Option<()>,
+        /// Certificate status acknowledgement (RFC6066)
+        ExtensionType::StatusRequest =>
+            pub(crate) certificate_status_request_ack: Option<()>,
 
         /// Session ticket acknowledgement (RFC5077)
         ExtensionType::SessionTicket =>
@@ -1195,9 +1220,17 @@ extension_struct! {
         ExtensionType::RenegotiationInfo =>
             pub(crate) renegotiation_info: Option<PayloadU8>,
 
+        /// Extended master secret is in use (RFC7627)
+        ExtensionType::ExtendedMasterSecret =>
+            pub(crate) extended_master_secret_ack: Option<()>,
+
         /// Selected ALPN protocol (RFC7301)
         ExtensionType::ALProtocolNegotiation =>
             pub(crate) selected_protocol: Option<SingleProtocolName>,
+
+        /// Selected TLS version (RFC8446)
+        ExtensionType::SupportedVersions =>
+            pub(crate) selected_version: Option<ProtocolVersion>,
 
         /// Key exchange server share (RFC8446)
         ExtensionType::KeyShare =>
@@ -1207,25 +1240,9 @@ extension_struct! {
         ExtensionType::PreSharedKey =>
             pub(crate) preshared_key: Option<u16>,
 
-        /// Required client certificate type (RFC7250)
-        ExtensionType::ClientCertificateType =>
-            pub(crate) client_certificate_type: Option<CertificateType>,
-
-        /// Selected server certificate type (RFC7250)
-        ExtensionType::ServerCertificateType =>
-            pub(crate) server_certificate_type: Option<CertificateType>,
-
-        /// Extended master secret is in use (RFC7627)
-        ExtensionType::ExtendedMasterSecret =>
-            pub(crate) extended_master_secret_ack: Option<()>,
-
-        /// Certificate status acknowledgement (RFC6066)
-        ExtensionType::StatusRequest =>
-            pub(crate) certificate_status_request_ack: Option<()>,
-
-        /// Selected TLS version (RFC8446)
-        ExtensionType::SupportedVersions =>
-            pub(crate) selected_version: Option<ProtocolVersion>,
+        /// Supported EC point formats (RFC4492)
+        ExtensionType::ECPointFormats =>
+            pub(crate) ec_point_formats: Option<SupportedEcPointFormats>,
 
         /// QUIC transport parameters (RFC9001)
         ExtensionType::TransportParameters =>
@@ -1239,13 +1256,25 @@ extension_struct! {
         ExtensionType::EarlyData =>
             pub(crate) early_data_ack: Option<()>,
 
-        /// Ticket request hint (RFC9149)
-        ExtensionType::TicketRequest =>
-            pub(crate) ticket_request: Option<ServerTicketRequestHint>,
-
         /// Encrypted inner client hello response (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHello =>
             pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
+
+        /// Server name indication acknowledgement (RFC6066)
+        ExtensionType::ServerName =>
+            pub(crate) server_name_ack: Option<()>,
+
+        /// Required client certificate type (RFC7250)
+        ExtensionType::ClientCertificateType =>
+            pub(crate) client_certificate_type: Option<CertificateType>,
+
+        /// Selected server certificate type (RFC7250)
+        ExtensionType::ServerCertificateType =>
+            pub(crate) server_certificate_type: Option<CertificateType>,
+
+        /// Ticket request hint (RFC9149)
+        ExtensionType::TicketRequest =>
+            pub(crate) ticket_request: Option<ServerTicketRequestHint>,
     } + {
         pub(crate) unknown_extensions: BTreeSet<u16>,
     }
@@ -1756,9 +1785,8 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |_unk| {
-                Err(InvalidMessage::UnknownCertificateExtension)
-            })?;
+            // Go ignores unknown extensions. Signed certificate timestamps are among them.
+            out.read_one(&mut sub, |_unk| Ok(()))?;
         }
 
         Ok(out)

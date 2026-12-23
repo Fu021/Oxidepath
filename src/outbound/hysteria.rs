@@ -223,7 +223,7 @@ impl Hysteria {
                     io::ErrorKind::AddrNotAvailable,
                     "no Hysteria server address",
                 );
-                for address in addresses {
+                for address in addresses.into_iter().map(crate::egress::convert_ip4p) {
                     let (address, relay) = if self.ports.is_empty() {
                         let relay =
                             quic_socket(address, &self.dialer_proxy, config, resolver).await?;

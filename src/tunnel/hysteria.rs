@@ -15,7 +15,7 @@ use std::{
 use hyper::body::Bytes;
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, Runtime, SendStream,
-    TokioRuntime, TransportConfig, VarInt, congestion::BbrProfile,
+    TokioRuntime, VarInt, congestion::BbrProfile,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
@@ -138,7 +138,7 @@ impl Dialer {
             ));
         }
         let bandwidth = Arc::new(brutal::Bandwidth::new(0, BbrProfile::Standard));
-        let mut transport = TransportConfig::default();
+        let mut transport = quic::datagram_transport();
         transport
             .stream_receive_window(self.stream_window)
             .receive_window(self.connection_window)
@@ -161,6 +161,10 @@ impl Dialer {
             transport.mtu_discovery_config(None);
         }
         config.transport_config(Arc::new(transport));
+        let endpoint = match &relay {
+            Some(_) => quinn::EndpointConfig::default(),
+            None => quic::endpoint_config(self.dialing.socket_options()),
+        };
         let mut socket = match relay {
             Some(socket) => socket,
             None => {
@@ -172,7 +176,8 @@ impl Dialer {
         if let Some(obfuscation) = &self.obfuscation {
             socket = obfuscation.wrap(socket);
         }
-        let endpoint = quic::relayed_endpoint(brutal::Socket::wrap(socket, bandwidth.clone()))?;
+        let endpoint =
+            quic::wrapped_endpoint(endpoint, brutal::Socket::wrap(socket, bandwidth.clone()))?;
         let (endpoint, connection) =
             quic::connect_endpoint(endpoint, &config, address, server_name).await?;
         let (mut send, mut receive) = connection.open_bi().await.map_err(io::Error::other)?;

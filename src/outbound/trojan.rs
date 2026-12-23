@@ -17,8 +17,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy,
-        shadowaead, statistics::make_id,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        reach_server, shadowaead, statistics::make_id,
     },
 };
 
@@ -254,20 +254,25 @@ impl Trojan {
         let dial = || dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver);
         let resolver = resolver.map(Arc::as_ref);
         if let Transport::Grpc(client) = &self.transport {
-            let (stream, remote) = client
-                .connect_with(|| async {
-                    let (socket, remote) = dial().await?;
-                    Ok((
-                        grpc::secure_stream(socket, Some(&self.tls), config, resolver).await?,
-                        remote,
-                    ))
-                })
-                .await?;
+            let connect = client.connect_with(|| async {
+                let (socket, remote) = reach_server(&self.server, dial()).await?;
+                Ok((
+                    grpc::secure_stream(socket, Some(&self.tls), config, resolver).await?,
+                    remote,
+                ))
+            });
+            let (stream, remote) = reach_server(&self.server, connect).await?;
             return Ok((Box::new(self.open_grpc(stream, &header).await?), remote));
         }
-        let (socket, remote) = dial().await?;
-        let stream = self.tls.connect(socket, config, resolver).await?;
-        Ok((Box::new(self.open_stream(stream, &header).await?), remote))
+        reach_server(&self.server, async {
+            let (socket, remote) = dial().await?;
+            let stream = self.tls.connect(socket, config, resolver).await?;
+            Ok((
+                Box::new(self.open_stream(stream, &header).await?) as BoxedProxyStream,
+                remote,
+            ))
+        })
+        .await
     }
 
     async fn open(
@@ -279,21 +284,23 @@ impl Trojan {
     ) -> io::Result<(TrojanStream, IpAddr)> {
         let header = self.request_header(command, target)?;
         if let Transport::Grpc(client) = &self.transport {
-            let (stream, remote) = client
-                .connect(
-                    &self.server,
-                    Some(&self.tls),
-                    config,
-                    resolver,
-                    Some(&self.dialing),
-                )
-                .await?;
+            let connect = client.connect(
+                &self.server,
+                Some(&self.tls),
+                config,
+                resolver,
+                Some(&self.dialing),
+            );
+            let (stream, remote) = reach_server(&self.server, connect).await?;
             return Ok((self.open_grpc(stream, &header).await?, remote));
         }
-        let (socket, remote) =
-            dial_server(&self.server, config, resolver, Some(&self.dialing)).await?;
-        let stream = self.tls.connect(socket, config, resolver).await?;
-        Ok((self.open_stream(stream, &header).await?, remote))
+        reach_server(&self.server, async {
+            let (socket, remote) =
+                dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
+            let stream = self.tls.connect(socket, config, resolver).await?;
+            Ok((self.open_stream(stream, &header).await?, remote))
+        })
+        .await
     }
 
     fn request_header(&self, command: u8, target: &Target) -> io::Result<Vec<u8>> {

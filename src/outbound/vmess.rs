@@ -15,7 +15,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy, mkcp,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_server,
+        dial_via_proxy, mkcp, reach_server,
         statistics::make_id,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
@@ -336,6 +337,15 @@ impl Vmess {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VmessStream, IpAddr)> {
+        reach_server(&self.server, self.establish(command, config, resolver)).await
+    }
+
+    async fn establish(
+        &self,
+        command: Command<'_>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(VmessStream, IpAddr)> {
         check_dialer_cycle(&self.id)?;
         let handshake = self.client.handshake(command)?;
         if let Some(client) = &self.mekya {
@@ -371,7 +381,7 @@ impl Vmess {
             } else {
                 client
                     .connect_with(|| async {
-                        let (socket, remote) = dial().await?;
+                        let (socket, remote) = reach_server(&self.server, dial()).await?;
                         Ok((
                             grpc::secure_stream(socket, self.tls.as_ref(), config, dns).await?,
                             remote,
@@ -386,7 +396,7 @@ impl Vmess {
         }
         if self.dialer_proxy.is_empty() {
             let (socket, remote) =
-                dial_server(&self.server, config, dns, Some(&self.dialing)).await?;
+                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
             let stream = self
                 .open_transport(socket, &handshake.request, config, dns)
                 .await?;
@@ -408,7 +418,7 @@ impl Vmess {
         let dns = resolver.map(Arc::as_ref);
         let (socket, remote): (BoxedProxyStream, IpAddr) = if self.dialer_proxy.is_empty() {
             let (socket, remote) =
-                dial_server(&self.server, config, dns, Some(&self.dialing)).await?;
+                dial_endpoint_with(&self.server, config, dns, Some(&self.dialing)).await?;
             (Box::new(socket), remote)
         } else {
             dial_via_proxy(&self.id, &self.dialer_proxy, &self.server, config, resolver).await?

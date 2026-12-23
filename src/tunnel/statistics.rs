@@ -471,7 +471,32 @@ impl Manager {
     }
 }
 
+/// Counts the uploads of a connection apart from its [`Guard`].
+pub(crate) struct Uploads {
+    /// Absent when the connection does not count towards the global traffic.
+    manager: Option<Arc<Manager>>,
+    connection: Arc<Connection>,
+}
+
+impl Uploads {
+    pub(crate) fn add(&self, amount: usize) {
+        self.connection
+            .upload
+            .fetch_add(amount as u64, Ordering::Relaxed);
+        if let Some(manager) = &self.manager {
+            manager.upload.fetch_add(amount as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Guard {
+    pub(crate) fn uploads(&self) -> Uploads {
+        Uploads {
+            manager: self.count_global.then(|| Arc::clone(&self.manager)),
+            connection: Arc::clone(&self.connection),
+        }
+    }
+
     pub fn uploaded(&self, amount: usize) {
         self.connection
             .upload

@@ -51,6 +51,8 @@ jobs:
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings
           cargo +1.95.0 test --locked
           cargo +1.95.0 build --locked --bins --examples
+          # 固定版启动时同步写 cache.db，磁盘繁忙会拖长它丢弃连接的窗口，用例目录因此放在内存盘。
+          echo "TMPDIR=/dev/shm" >> "$GITHUB_ENV"
       - name: Save Cargo registry cache
         if: steps.build.outcome == 'success' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -314,6 +316,18 @@ jobs:
       - name: Compare outbound TLS on the wire
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/tls_wire_cases.py --candidate target/debug/oxidepath
+      - name: Verify inbound TLS under active probing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/tls_probe_cases.py --candidate target/debug/oxidepath
+      - name: Verify the first flight of QUIC outbounds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/quic_client_cases.py --candidate target/debug/oxidepath
+      - name: Verify QUIC inbounds under active probing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/quic_probe_cases.py --candidate target/debug/oxidepath
+      - name: Verify REALITY inbound records on the wire
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 compat/reality_wire_cases.py --candidate target/debug/oxidepath
       - name: Compare DNS failure logs
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 compat/dns_failure_log_cases.py --candidate target/debug/oxidepath

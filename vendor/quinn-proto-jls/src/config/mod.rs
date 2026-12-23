@@ -20,7 +20,7 @@ use crate::crypto::rustls::{QuicServerConfig, configured_provider};
 use crate::{
     DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
     TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
-    cid_generator::{ConnectionIdGenerator, HashedConnectionIdGenerator},
+    cid_generator::ConnectionIdGenerator,
     crypto::{self, HandshakeTokenKey, HmacKey},
     shared::ConnectionId,
 };
@@ -43,13 +43,12 @@ pub struct EndpointConfig {
     ///
     /// Create a cid generator for local cid in Endpoint struct
     pub(crate) connection_id_generator_factory:
-        Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
+        Option<Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>>,
     pub(crate) supported_versions: Vec<u32>,
     pub(crate) jls_forward: Option<Arc<JlsForward>>,
     pub(crate) jls_budget: Arc<std::sync::Mutex<crate::connection::jls::Budget>>,
     pub(crate) grease_quic_bit: bool,
-    /// Minimum interval between outgoing stateless reset packets
-    pub(crate) min_reset_interval: Duration,
+    pub(crate) initial_mtu_limit: Option<Arc<dyn Fn(SocketAddr) -> u16 + Send + Sync>>,
     /// Optional seed to be used internally for random number generation
     pub(crate) rng_seed: Option<[u8; 32]>,
 }
@@ -57,19 +56,31 @@ pub struct EndpointConfig {
 impl EndpointConfig {
     /// Create a default config with a particular `reset_key`
     pub fn new(reset_key: Arc<dyn HmacKey>) -> Self {
-        let cid_factory =
-            || -> Box<dyn ConnectionIdGenerator> { Box::<HashedConnectionIdGenerator>::default() };
-        Self {
+        let config = Self {
             reset_key,
-            max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
-            connection_id_generator_factory: Arc::new(cid_factory),
+            max_udp_payload_size: 1452u32.into(), // Ethernet MTU minus IPv6 + UDP headers
+            connection_id_generator_factory: None,
             supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
             jls_forward: None,
             jls_budget: Default::default(),
-            grease_quic_bit: true,
-            min_reset_interval: Duration::from_millis(20),
+            grease_quic_bit: false,
+            initial_mtu_limit: None,
             rng_seed: None,
-        }
+        };
+        // The upstream tests are written against the upstream defaults.
+        #[cfg(test)]
+        let config = Self {
+            max_udp_payload_size: 1472u32.into(),
+            connection_id_generator_factory: Some(Arc::new(|| {
+                Box::<crate::HashedConnectionIdGenerator>::default()
+            })),
+            supported_versions: [1, crate::VERSION_2]
+                .into_iter()
+                .chain(0xff00_001d..=0xff00_0022)
+                .collect(),
+            ..config
+        };
+        config
     }
 
     /// Install a nonblocking server-side JLS datagram router. Return true to
@@ -91,12 +102,12 @@ impl EndpointConfig {
     /// connections involving that  `Endpoint`. A custom CID generator allows applications to embed
     /// information in local connection IDs, e.g. to support stateless packet-level load balancers.
     ///
-    /// Defaults to [`HashedConnectionIdGenerator`].
+    /// Defaults to random IDs of 4 bytes for servers and to empty IDs for clients, as in quic-go.
     pub fn cid_generator(
         &mut self,
         factory: Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
     ) -> &mut Self {
-        self.connection_id_generator_factory = factory;
+        self.connection_id_generator_factory = Some(factory);
         self
     }
 
@@ -136,6 +147,25 @@ impl EndpointConfig {
         self.max_udp_payload_size.into()
     }
 
+    /// Bound [`TransportConfig::initial_mtu`] by what the route to a peer can carry
+    ///
+    /// `limit` returns the largest UDP payload that fits the route to the given address.
+    pub fn initial_mtu_limit(
+        &mut self,
+        limit: impl Fn(SocketAddr) -> u16 + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.initial_mtu_limit = Some(Arc::new(limit));
+        self
+    }
+
+    pub(crate) fn initial_mtu(&self, transport: &TransportConfig, remote: SocketAddr) -> u16 {
+        let mtu = transport.get_initial_mtu();
+        match &self.initial_mtu_limit {
+            Some(limit) if mtu > crate::INITIAL_MTU => mtu.min(limit(remote)).max(crate::INITIAL_MTU),
+            _ => mtu,
+        }
+    }
+
     /// Override supported QUIC versions
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
         self.supported_versions = supported_versions;
@@ -149,21 +179,6 @@ impl EndpointConfig {
     /// desired.
     pub fn grease_quic_bit(&mut self, value: bool) -> &mut Self {
         self.grease_quic_bit = value;
-        self
-    }
-
-    /// Minimum interval between outgoing stateless reset packets
-    ///
-    /// Defaults to 20ms. Limits the impact of attacks which flood an endpoint with garbage packets,
-    /// e.g. [ISAKMP/IKE amplification]. Larger values provide a stronger defense, but may delay
-    /// detection of some error conditions by clients. Using a [`ConnectionIdGenerator`] with a low
-    /// rate of false positives in [`validate`](ConnectionIdGenerator::validate) reduces the risk
-    /// incurred by a small minimum reset interval.
-    ///
-    /// [ISAKMP/IKE
-    /// amplification]: https://bughunters.google.com/blog/5960150648750080/preventing-cross-service-udp-loops-in-quic#isakmp-ike-amplification-vs-quic
-    pub fn min_reset_interval(&mut self, value: Duration) -> &mut Self {
-        self.min_reset_interval = value;
         self
     }
 
@@ -589,7 +604,8 @@ impl ClientConfig {
             crypto,
             token_store: Arc::new(TokenMemoryCache::default()),
             initial_dst_cid_provider: Arc::new(|| {
-                RandomConnectionIdGenerator::new(MAX_CID_SIZE).generate_cid()
+                let len = rand::random_range(8..=MAX_CID_SIZE);
+                RandomConnectionIdGenerator::new(len).generate_cid()
             }),
             version: 1,
         }

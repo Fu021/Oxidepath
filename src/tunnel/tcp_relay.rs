@@ -397,15 +397,7 @@ mod linux {
         let mut splice_available = true;
         loop {
             // Allocated once there is something to read, so that an idle direction holds nothing.
-            let mut buffer = source
-                .async_io(Interest::READABLE, || {
-                    let mut buffer = Lent(buffer::take(BUFFER_SIZE));
-                    retry(|| {
-                        recv(source, spare_capacity(&mut buffer.0), RecvFlags::empty()).map(|_| ())
-                    })?;
-                    Ok(buffer)
-                })
-                .await?;
+            let mut buffer = receive(source).await?;
             let count = buffer.0.len();
             if count == 0 {
                 break;
@@ -429,6 +421,34 @@ mod linux {
             }
         }
         retry(|| shutdown(destination, Shutdown::Write))
+    }
+
+    /// A read that does not fill the buffer has emptied the socket. As tokio does for its own
+    /// reads, this waits for the next readiness event instead of reading again to find nothing.
+    async fn receive(source: &TcpStream) -> io::Result<Lent> {
+        loop {
+            let mut partial = None;
+            let result = source.try_io(Interest::READABLE, || {
+                let mut buffer = Lent(buffer::take(BUFFER_SIZE));
+                retry(|| {
+                    recv(source, spare_capacity(&mut buffer.0), RecvFlags::empty()).map(|_| ())
+                })?;
+                if !buffer.0.is_empty() && buffer.0.len() < BUFFER_SIZE {
+                    partial = Some(buffer);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(buffer)
+            });
+            match result {
+                Ok(buffer) => return Ok(buffer),
+                Err(error) if error.kind() != io::ErrorKind::WouldBlock => return Err(error),
+                Err(_) => {}
+            }
+            if let Some(buffer) = partial {
+                return Ok(buffer);
+            }
+            source.readable().await?;
+        }
     }
 
     async fn write(

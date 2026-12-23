@@ -443,6 +443,10 @@ fn apply_extension_plan(
 
     for extension in extensions.disabled_extensions() {
         match ExtensionType::from(extension.0) {
+            // TLS 1.2 clients predate this extension, and servers then use the legacy version.
+            ExtensionType::SupportedVersions if !supported_versions.tls13 => {
+                exts.supported_versions = None;
+            }
             ExtensionType::SupportedVersions
             | ExtensionType::SignatureAlgorithms
             | ExtensionType::KeyShare => {
@@ -1399,7 +1403,8 @@ fn emit_client_hello_for_retry(
     };
     let ch = match client_hello_finalizer.as_deref() {
         Some(finalizer) => {
-            let (ch, session_id) = finalize_client_hello(ch, finalizer)?;
+            let (ch, random, session_id) = finalize_client_hello(ch, finalizer)?;
+            input.random = random;
             input.session_id = session_id;
             ch
         }
@@ -1478,7 +1483,7 @@ fn emit_client_hello_for_retry(
 fn finalize_client_hello(
     ch: Message<'static>,
     finalizer: &dyn FinalizesClientHello,
-) -> Result<(Message<'static>, SessionId), Error> {
+) -> Result<(Message<'static>, Random, SessionId), Error> {
     let Message { version, payload } = ch;
     let MessagePayload::Handshake { encoded, .. } = payload else {
         return Err(Error::General(
@@ -1493,6 +1498,8 @@ fn finalize_client_hello(
     let session_id = SessionId::from_bytes(&finalized[session_id_range.clone()])
         .map_err(|_| Error::General("finalized ClientHello session id is invalid".into()))?;
     let parsed = validate_finalized_client_hello(&original, &finalized, session_id_range)?;
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&finalized[CLIENT_RANDOM]);
 
     Ok((
         Message {
@@ -1502,9 +1509,13 @@ fn finalize_client_hello(
                 encoded: Payload::new(finalized),
             },
         },
+        Random(random),
         session_id,
     ))
 }
+
+/// The random within an encoded ClientHello or ServerHello handshake message.
+const CLIENT_RANDOM: core::ops::Range<usize> = 6..38;
 
 fn validate_finalized_client_hello(
     original: &[u8],
@@ -1517,11 +1528,13 @@ fn validate_finalized_client_hello(
         ));
     }
 
-    if original[..session_id_range.start] != finalized[..session_id_range.start]
+    if original[..CLIENT_RANDOM.start] != finalized[..CLIENT_RANDOM.start]
+        || original[CLIENT_RANDOM.end..session_id_range.start]
+            != finalized[CLIENT_RANDOM.end..session_id_range.start]
         || original[session_id_range.end..] != finalized[session_id_range.end..]
     {
         return Err(Error::General(
-            "ClientHello finalizer may only change legacy session id bytes".into(),
+            "ClientHello finalizer may only change random and legacy session id bytes".into(),
         ));
     }
 
@@ -1732,6 +1745,17 @@ impl State<ClientConnectionData> for ExpectServerHello {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
         trace!("We got ServerHello {server_hello:#?}");
+
+        if let Some(finalizer) = self
+            .input
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.finalizer.as_ref())
+        {
+            if let MessagePayload::Handshake { encoded, .. } = &m.payload {
+                finalizer.observe_server_hello(encoded.bytes());
+            }
+        }
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
         let config = &self.input.config;

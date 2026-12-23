@@ -16,8 +16,9 @@ use aws_lc_rs::{
 };
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::TcpStream,
+    select,
     time::timeout,
     try_join,
 };
@@ -27,6 +28,7 @@ use tokio_rustls::{
         ServerConfig, SignatureAlgorithm, SignatureScheme,
         crypto::aws_lc_rs::{default_provider, sign::any_supported_type},
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer},
+        server::CoverHandshake,
         sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
         version::TLS13,
     },
@@ -163,20 +165,22 @@ impl Server {
             copy_bidirectional(&mut stream, &mut cover).await?;
             return Ok(None);
         };
-        let reply = timeout(HANDSHAKE_TIMEOUT, handshake::read_greeting(&mut cover, 2)).await??;
-        let Some(hello) = reply
-            .handshake
-            .as_deref()
-            .and_then(handshake::Server::parse)
-        else {
-            let mut cover = Replay {
-                prefix: reply.wire,
-                stream: cover,
-            };
-            copy_bidirectional(&mut stream, &mut cover).await?;
-            return Ok(None);
+        let reply = timeout(HANDSHAKE_TIMEOUT, handshake::read_cover(&mut cover)).await??;
+        let (hello, records, missing) = match reply {
+            handshake::Cover::Handshake {
+                hello,
+                records,
+                missing,
+            } => (hello, records, missing),
+            handshake::Cover::Other(prefix) => {
+                let mut cover = Replay {
+                    prefix,
+                    stream: cover,
+                };
+                copy_bidirectional(&mut stream, &mut cover).await?;
+                return Ok(None);
+            }
         };
-        drop(cover);
 
         let mut provider = default_provider();
         provider
@@ -184,7 +188,7 @@ impl Server {
             .retain(|suite| u16::from(suite.suite()) == hello.cipher);
         provider
             .kx_groups
-            .sort_by_key(|group| u16::from(group.name()) != hello.group);
+            .retain(|group| u16::from(group.name()) == hello.group);
         let certified_key = CertifiedKey::new(
             vec![certificate(&self.public_key, &key)],
             Arc::new(RealitySigningKey(Arc::clone(&self.signing_key))),
@@ -195,15 +199,21 @@ impl Server {
                 .map_err(io::Error::other)?
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
-        config.send_tls13_tickets = 0;
+        config.cover = Some(CoverHandshake {
+            random: hello.random,
+            records,
+        });
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let stream = RecordStream::new(Replay {
             prefix: greeting.wire,
             stream,
         });
-        timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
-            .await?
-            .map(Some)
+        let handshake = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+        select! {
+            result = handshake => result?.map(Some),
+            // A cover which gives up ends the handshake, as it would for its own clients.
+            error = cover_closed(cover, missing) => Err(error),
+        }
     }
 
     fn authenticate(&self, mut message: Vec<u8>) -> Option<[u8; 32]> {
@@ -257,6 +267,20 @@ impl SigningKey for RealitySigningKey {
 
     fn algorithm(&self) -> SignatureAlgorithm {
         self.0.algorithm()
+    }
+}
+
+/// Completes when the cover closes the connection instead of waiting for the client.
+async fn cover_closed(mut cover: impl AsyncRead + Unpin, missing: usize) -> io::Error {
+    let mut rest = (&mut cover).take(missing as u64);
+    let received = match tokio::io::copy(&mut rest, &mut tokio::io::sink()).await {
+        Ok(_) => cover.read(&mut [0; 1]).await,
+        Err(error) => Err(error),
+    };
+    match received {
+        Ok(0) => io::ErrorKind::UnexpectedEof.into(),
+        Ok(_) => std::future::pending().await,
+        Err(error) => error,
     }
 }
 

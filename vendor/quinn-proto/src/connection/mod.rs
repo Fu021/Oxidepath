@@ -10,7 +10,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use frame::StreamMetaVec;
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
@@ -46,6 +46,8 @@ pub use assembler::Chunk;
 mod cid_state;
 use cid_state::CidState;
 
+mod client_hello;
+
 mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
@@ -54,7 +56,7 @@ mod mtud;
 mod pacing;
 
 mod packet_builder;
-use packet_builder::PacketBuilder;
+use packet_builder::{HeldPacket, PacketBuilder};
 
 mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
@@ -170,8 +172,6 @@ pub struct Connection {
     retry_src_cid: Option<ConnectionId>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
-    /// Whether the spin bit is in use for this connection
-    spin_enabled: bool,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -278,6 +278,7 @@ impl Connection {
             client_hello: None,
         });
         let mut rng = StdRng::from_seed(rng_seed);
+        let initial_mtu = endpoint_config.initial_mtu(&config, remote);
         let mut this = Self {
             endpoint_config,
             crypto,
@@ -289,7 +290,7 @@ impl Connection {
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
-            path: PathData::new(remote, allow_mtud, None, 0, now, &config),
+            path: PathData::new(remote, allow_mtud, None, 0, now, &config, initial_mtu),
             path_counter: 0,
             allow_mtud,
             local_ip,
@@ -312,7 +313,6 @@ impl Connection {
             retry_src_cid: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
-            spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
             spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
             highest_space: SpaceId::Initial,
@@ -479,6 +479,10 @@ impl Connection {
         // packets, this can be earlier than the start of the current QUIC packet.
         let mut datagram_start = 0;
         let mut segment_size = usize::from(self.path.current_mtu());
+        if self.side.is_server() && self.peer_params.initial_src_cid.is_none() {
+            // quic-go servers stay at the minimum until they know the client's parameters.
+            segment_size = segment_size.min(MIN_INITIAL_SIZE.into());
+        }
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
@@ -528,7 +532,10 @@ impl Connection {
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
         let mut sent_frames = None;
-        let mut pad_datagram = false;
+        let mut held_initial: Option<HeldPacket> = None;
+        let mut discard_initial = false;
+        // Size that the current datagram has to fill
+        let mut pad_datagram_to = 0;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
 
@@ -583,7 +590,7 @@ impl Connection {
             } else {
                 unreachable!("tried to send {:?} packet without keys", space_id)
             };
-            if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
+            if !coalesce || buf_capacity - buf_end < MIN_COALESCED_PACKET_SPACE {
                 // We need to send 1 more datagram and extend the buffer for that.
 
                 // Is 1 more datagram allowed?
@@ -655,10 +662,6 @@ impl Connection {
 
                 // Finish current packet
                 if let Some(mut builder) = builder_storage.take() {
-                    if pad_datagram {
-                        builder.pad_to(min_mtu);
-                    }
-
                     if num_datagrams > 1 || pad_datagram_to_mtu {
                         // If too many padding bytes would be required to continue the GSO batch
                         // after this packet, end the GSO batch here. Ensures that fixed-size frames
@@ -673,16 +676,18 @@ impl Connection {
                         // MTU. Loss probes are the only packets for which we might grow
                         // `buf_capacity` by less than `segment_size`.
                         const MAX_PADDING: usize = 16;
-                        let packet_len_unpadded = cmp::max(builder.min_size, buf.len())
-                            - datagram_start
-                            + builder.tag_len;
+                        let packet_len_unpadded = cmp::max(
+                            cmp::max(builder.min_size, buf.len()) - datagram_start
+                                + builder.tag_len,
+                            pad_datagram_to,
+                        );
                         if (packet_len_unpadded + MAX_PADDING < segment_size
                             && !pad_datagram_to_mtu)
                             || datagram_start + segment_size > buf_capacity
                         {
                             trace!(
                                 "GSO truncated by demand for {} padding bytes or loss probe",
-                                segment_size - packet_len_unpadded
+                                segment_size.saturating_sub(packet_len_unpadded)
                             );
                             builder_storage = Some(builder);
                             break;
@@ -690,10 +695,22 @@ impl Connection {
 
                         // Pad the current datagram to GSO segment size so it can be included in the
                         // GSO batch.
-                        builder.pad_to(segment_size as u16);
+                        pad_datagram_to = segment_size;
                     }
 
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    match held_initial.take() {
+                        Some(initial) => {
+                            builder.finish_and_track(now, self, sent_frames.take(), buf);
+                            initial.finish_and_track(now, self, pad_datagram_to, buf);
+                        }
+                        None => {
+                            builder.pad_to(pad_datagram_to);
+                            builder.finish_and_track(now, self, sent_frames.take(), buf);
+                        }
+                    }
+                    if mem::take(&mut discard_initial) {
+                        self.discard_space(now, SpaceId::Initial);
+                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -729,6 +746,10 @@ impl Connection {
                 // Allocate space for another datagram
                 let next_datagram_size_limit = match self.spaces[space_id].loss_probes {
                     0 => segment_size,
+                    _ if space_id != SpaceId::Data => {
+                        self.spaces[space_id].loss_probes -= 1;
+                        segment_size
+                    }
                     _ => {
                         self.spaces[space_id].loss_probes -= 1;
                         // Clamp the datagram to at most the minimum MTU to ensure that loss probes
@@ -751,7 +772,7 @@ impl Connection {
                 }
                 num_datagrams += 1;
                 coalesce = true;
-                pad_datagram = false;
+                pad_datagram_to = 0;
                 datagram_start = buf.len();
 
                 debug_assert_eq!(
@@ -763,8 +784,12 @@ impl Connection {
                 // We can append/coalesce the next packet into the current
                 // datagram.
                 // Finish current packet without adding extra padding
-                if let Some(builder) = builder_storage.take() {
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                match builder_storage.take() {
+                    Some(builder) if builder.space == SpaceId::Initial => {
+                        held_initial = Some(builder.hold(sent_frames.take(), buf));
+                    }
+                    Some(builder) => builder.finish_and_track(now, self, sent_frames.take(), buf),
+                    None => {}
                 }
             }
 
@@ -780,7 +805,11 @@ impl Connection {
             {
                 // A client stops both sending and processing Initial packets when it
                 // sends its first Handshake packet.
-                self.discard_space(now, SpaceId::Initial);
+                match held_initial {
+                    // Its keys are still needed for the packet in this datagram.
+                    Some(_) => discard_initial = true,
+                    None => self.discard_space(now, SpaceId::Initial),
+                }
             }
             if let Some(ref mut prev) = self.prev_crypto {
                 prev.update_unacked = false;
@@ -804,29 +833,15 @@ impl Connection {
             coalesce = coalesce && !builder.short_header;
 
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
-            pad_datagram |=
-                space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+            if space_id == SpaceId::Initial
+                && (self.side.is_client() || (ack_eliciting && !close))
+            {
+                pad_datagram_to = segment_size;
+            }
 
             if close {
                 trace!("sending CONNECTION_CLOSE");
-                // Encode ACKs before the ConnectionClose message, to give the receiver
-                // a better approximate on what data has been processed. This is
-                // especially important with ack delay, since the peer might not
-                // have gotten any other ACK for the data earlier on.
-                if !self.spaces[space_id].pending_acks.ranges().is_empty() {
-                    // Reserve room for CONNECTION_CLOSE even when an Initial token leaves
-                    // little space after the header.
-                    Self::try_populate_acks(
-                        now,
-                        self.receiving_ecn,
-                        &mut SentFrames::default(),
-                        &mut self.spaces[space_id],
-                        buf,
-                        &mut self.stats,
-                        builder.max_size - frame::ConnectionClose::SIZE_BOUND,
-                    );
-                }
-
+                builder.padding_start = Some(buf.len());
                 if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
                     let max_frame_size = builder.max_size - buf.len();
                     match self.state {
@@ -869,7 +884,7 @@ impl Connection {
 
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
-            if space_id == SpaceId::Data && num_datagrams == 1 {
+            if space_id == SpaceId::Data && num_datagrams == 1 && held_initial.is_none() {
                 if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
@@ -878,7 +893,7 @@ impl Connection {
                     buf.write(frame::FrameType::PATH_RESPONSE);
                     buf.write(token);
                     self.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
+                    builder.pad_to(MIN_INITIAL_SIZE.into());
                     builder.finish_and_track(
                         now,
                         self,
@@ -916,7 +931,12 @@ impl Connection {
                     && self.datagrams.outgoing.is_empty()),
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
-            pad_datagram |= sent.requires_padding;
+            if sent.requires_padding {
+                pad_datagram_to = pad_datagram_to.max(min_mtu.into());
+            }
+            if space_id == SpaceId::Initial {
+                builder.padding_start = Some(sent.ack_end);
+            }
 
             if sent.largest_acked.is_some() {
                 self.spaces[space_id].pending_acks.acks_sent();
@@ -933,21 +953,29 @@ impl Connection {
 
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
-            if pad_datagram {
-                builder.pad_to(min_mtu);
-            }
-
             // If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,
             // then padding it to `segment_size` would risk failure to recover from a reduction in
             // path MTU.
             // Loss probes are the only packets for which we might grow `buf_capacity`
             // by less than `segment_size`.
             if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
-                builder.pad_to(segment_size as u16);
+                pad_datagram_to = segment_size;
             }
 
             let last_packet_number = builder.exact_number;
-            builder.finish_and_track(now, self, sent_frames, buf);
+            match held_initial {
+                Some(initial) => {
+                    builder.finish_and_track(now, self, sent_frames, buf);
+                    initial.finish_and_track(now, self, pad_datagram_to, buf);
+                }
+                None => {
+                    builder.pad_to(pad_datagram_to);
+                    builder.finish_and_track(now, self, sent_frames, buf);
+                }
+            }
+            if discard_initial {
+                self.discard_space(now, SpaceId::Initial);
+            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -994,7 +1022,7 @@ impl Connection {
                 self.stats.frame_tx.immediate_ack += 1;
             }
 
-            builder.pad_to(probe_size);
+            builder.pad_to(probe_size.into());
             let sent_frames = SentFrames {
                 non_retransmits: true,
                 ..Default::default()
@@ -1076,7 +1104,7 @@ impl Connection {
         // to at least the smallest allowed maximum datagram size of 1200 bytes,
         // unless the anti-amplification limit for the path does not permit
         // sending a datagram of this size
-        builder.pad_to(MIN_INITIAL_SIZE);
+        builder.pad_to(MIN_INITIAL_SIZE.into());
 
         builder.finish(self, now, buf);
         self.stats.udp_tx.on_sent(1, buf.len());
@@ -1296,6 +1324,17 @@ impl Connection {
         }
     }
 
+    /// Close a connection whose first packet was unacceptable, at every level that has keys
+    pub(crate) fn refuse(
+        &mut self,
+        now: Instant,
+        reason: TransportError,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        self.close_inner(now, Close::Connection(reason.into()));
+        self.poll_transmit(now, 1, buf)
+    }
+
     /// Control datagrams
     pub fn datagrams(&mut self) -> Datagrams<'_> {
         Datagrams { conn: self }
@@ -1441,7 +1480,10 @@ impl Connection {
     /// faster or reduce loss to settle on optimal values by restarting from the initial
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
-        self.path.reset(now, &self.config);
+        let initial_mtu = self
+            .endpoint_config
+            .initial_mtu(&self.config, self.path.remote);
+        self.path.reset(now, &self.config, initial_mtu);
         self.datagrams().drop_oversized();
     }
 
@@ -1485,7 +1527,7 @@ impl Connection {
         ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if ack.largest >= self.spaces[space].next_packet_number {
-            return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
+            return Err(TransportError::PROTOCOL_VIOLATION("received ACK for an unsent packet"));
         }
         let new_largest = {
             let space = &mut self.spaces[space];
@@ -1938,6 +1980,9 @@ impl Connection {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
+        if !self.path.rtt.has_measurement() {
+            return self.path.rtt.pto_base();
+        }
         self.path.rtt.pto_base() + max_ack_delay
     }
 
@@ -2128,22 +2173,23 @@ impl Connection {
         debug_assert!(space <= expected, "received out-of-order CRYPTO data");
 
         let end = crypto.offset + crypto.data.len() as u64;
+        let limit = self.config.crypto_buffer_size as u64;
+        if end > limit {
+            return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(format!(
+                "received invalid offset {end} on crypto stream, maximum allowed {limit}"
+            )));
+        }
         if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
             warn!(
                 "received new {:?} CRYPTO data when expecting {:?}",
                 space, expected
             );
             return Err(TransportError::PROTOCOL_VIOLATION(
-                "new data at unexpected encryption level",
+                "received crypto data after change of encryption level",
             ));
         }
 
         let space = &mut self.spaces[space];
-        let max = end.saturating_sub(space.crypto_stream.bytes_read());
-        if max > self.config.crypto_buffer_size as u64 {
-            return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
-        }
-
         space
             .crypto_stream
             .insert(crypto.offset, crypto.data.clone(), payload_len)
@@ -2191,10 +2237,15 @@ impl Connection {
             }
             self.spaces[space].crypto_offset += outgoing.len() as u64;
             trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-            self.spaces[space].pending.crypto.push_back(frame::Crypto {
-                offset,
-                data: outgoing,
-            });
+            let pending = &mut self.spaces[space].pending.crypto;
+            if space == SpaceId::Initial && offset == 0 && self.side.is_client() {
+                pending.extend(client_hello::split(outgoing));
+            } else {
+                pending.push_back(frame::Crypto {
+                    offset,
+                    data: outgoing,
+                });
+            }
         }
     }
 
@@ -2535,10 +2586,7 @@ impl Connection {
                 self.spaces[SpaceId::Initial]
                     .pending
                     .crypto
-                    .push_back(frame::Crypto {
-                        offset: 0,
-                        data: client_hello,
-                    });
+                    .extend(client_hello::split(client_hello));
 
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
@@ -2712,7 +2760,15 @@ impl Connection {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
         let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze())? {
+        if packet.payload.is_empty() {
+            // Too short for quic-go to remove its header protection
+            return Ok(());
+        }
+        let level = match packet.header.space() {
+            SpaceId::Initial => "Initial",
+            _ => "Handshake",
+        };
+        for result in frame::Iter::new_early(packet.payload.freeze(), level)? {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2738,12 +2794,7 @@ impl Connection {
                     self.state = State::Draining;
                     return Ok(());
                 }
-                _ => {
-                    let mut err =
-                        TransportError::PROTOCOL_VIOLATION("illegal frame type in handshake");
-                    err.frame = Some(frame.ty());
-                    return Err(err);
-                }
+                _ => unreachable!("rejected by the iterator"),
             }
         }
 
@@ -2879,9 +2930,10 @@ impl Connection {
                 Frame::StreamDataBlocked { id, offset } => {
                     if id.initiator() == self.side.side() && id.dir() == Dir::Uni {
                         debug!("got STREAM_DATA_BLOCKED on send-only {}", id);
-                        return Err(TransportError::STREAM_STATE_ERROR(
-                            "STREAM_DATA_BLOCKED on send-only stream",
-                        ));
+                        return Err(TransportError::STREAM_STATE_ERROR(format!(
+                            "invalid frame for receive stream {}",
+                            u64::from(id)
+                        )));
                     }
                     debug!(
                         stream = %id,
@@ -2903,16 +2955,18 @@ impl Connection {
                     if id.initiator() != self.side.side() {
                         if id.dir() == Dir::Uni {
                             debug!("got STOP_SENDING on recv-only {}", id);
-                            return Err(TransportError::STREAM_STATE_ERROR(
-                                "STOP_SENDING on recv-only stream",
-                            ));
+                            return Err(TransportError::STREAM_STATE_ERROR(format!(
+                                "invalid frame for send stream {}",
+                                u64::from(id)
+                            )));
                         }
                     } else if self.streams.is_local_unopened(id) {
-                        return Err(TransportError::STREAM_STATE_ERROR(
-                            "STOP_SENDING on unopened stream",
-                        ));
+                        return Err(TransportError::STREAM_STATE_ERROR(format!(
+                            "peer attempted to open stream {}",
+                            u64::from(id)
+                        )));
                     }
-                    self.streams.received_stop_sending(id, error_code);
+                    self.streams.received_stop_sending(id, error_code)?;
                 }
                 Frame::RetireConnectionId { sequence } => {
                     let allow_more_cids = self
@@ -2933,7 +2987,7 @@ impl Connection {
                     );
                     if self.rem_cids.active().is_empty() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
-                            "NEW_CONNECTION_ID when CIDs aren't in use",
+                            "received NEW_CONNECTION_ID frame but zero-length connection IDs are in use",
                         ));
                     }
                     if frame.retire_prior_to > frame.sequence {
@@ -2977,10 +3031,12 @@ impl Connection {
                         ..
                     } = &self.side
                     else {
-                        return Err(TransportError::PROTOCOL_VIOLATION("client sent NEW_TOKEN"));
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "received NEW_TOKEN frame from the client",
+                        ));
                     };
                     if token.is_empty() {
-                        return Err(TransportError::FRAME_ENCODING_ERROR("empty token"));
+                        return Err(TransportError::FRAME_ENCODING_ERROR("token must not be empty"));
                     }
                     trace!("got new token");
                     token_store.insert(server_name, token);
@@ -3023,7 +3079,7 @@ impl Connection {
                 Frame::HandshakeDone => {
                     if self.side.is_server() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
-                            "client sent HANDSHAKE_DONE",
+                            "received a HANDSHAKE_DONE frame",
                         ));
                     }
                     if self.spaces[SpaceId::Handshake].crypto.is_some() {
@@ -3053,7 +3109,6 @@ impl Connection {
         if let Some(reason) = close {
             self.error = Some(reason.into());
             self.state = State::Draining;
-            self.close = true;
         }
 
         if remote != self.path.remote
@@ -3095,6 +3150,7 @@ impl Connection {
                 self.path_counter,
                 now,
                 &self.config,
+                self.endpoint_config.initial_mtu(&self.config, remote),
             )
         };
         new_path.challenge = Some(self.rng.random());
@@ -3190,14 +3246,6 @@ impl Connection {
                 self.stats.frame_tx.handshake_done.saturating_add(1);
         }
 
-        // PING
-        if mem::replace(&mut space.ping_pending, false) {
-            trace!("PING");
-            buf.write(frame::FrameType::PING);
-            sent.non_retransmits = true;
-            self.stats.frame_tx.ping += 1;
-        }
-
         // IMMEDIATE_ACK
         if mem::replace(&mut space.immediate_ack_pending, false) {
             trace!("IMMEDIATE_ACK");
@@ -3217,6 +3265,16 @@ impl Connection {
                 &mut self.stats,
                 max_size,
             );
+        }
+
+        sent.ack_end = buf.len();
+
+        // PING
+        if mem::replace(&mut space.ping_pending, false) {
+            trace!("PING");
+            buf.write(frame::FrameType::PING);
+            sent.non_retransmits = true;
+            self.stats.frame_tx.ping += 1;
         }
 
         // ACK_FREQUENCY
@@ -3277,6 +3335,7 @@ impl Connection {
         }
 
         // CRYPTO
+        let mut crypto_frames = Vec::new();
         while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
@@ -3309,12 +3368,23 @@ impl Connection {
                 truncated.offset,
                 truncated.data.len()
             );
+            let start = buf.len();
             truncated.encode(buf);
+            crypto_frames.push(start..buf.len());
             self.stats.frame_tx.crypto += 1;
             sent.retransmits.get_or_create().crypto.push_back(truncated);
             if !frame.data.is_empty() {
                 frame.offset += len as u64;
                 space.pending.crypto.push_front(frame);
+            }
+        }
+        // As in quic-go, the order of the frames within a packet is random.
+        if let (Some(first), true) = (crypto_frames.first(), crypto_frames.len() > 1) {
+            let start = first.start;
+            let ordered = buf.split_off(start);
+            crypto_frames.shuffle(&mut self.rng);
+            for frame in crypto_frames {
+                buf.extend_from_slice(&ordered[frame.start - start..frame.end - start]);
             }
         }
 
@@ -3516,19 +3586,47 @@ impl Connection {
 
     /// Handle transport parameters received from the peer
     fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
-        if Some(self.orig_rem_cid) != params.initial_src_cid
-            || (self.side.is_client()
-                && (Some(self.initial_dst_cid) != params.original_dst_cid
-                    || self.retry_src_cid != params.retry_src_cid))
-        {
-            return Err(TransportError::TRANSPORT_PARAMETER_ERROR(
-                "CID authentication failure",
-            ));
-        }
+        self.check_peer_cids(&params)
+            .map_err(TransportError::TRANSPORT_PARAMETER_ERROR)?;
 
         self.set_peer_params(params);
 
         Ok(())
+    }
+
+    fn check_peer_cids(&self, params: &TransportParameters) -> Result<(), String> {
+        let check = |name, expected: ConnectionId, received: Option<ConnectionId>| match received {
+            Some(received) if received == expected => Ok(()),
+            // The parameter is missing only for a Retry.
+            None => Err(format!("missing {name}")),
+            Some(received) => Err(format!(
+                "expected {name} to equal {}, is {}",
+                CidText(expected),
+                CidText(received)
+            )),
+        };
+        check(
+            "initial_source_connection_id",
+            self.orig_rem_cid,
+            params.initial_src_cid,
+        )?;
+        if self.side.is_server() {
+            return Ok(());
+        }
+        check(
+            "original_destination_connection_id",
+            self.initial_dst_cid,
+            params.original_dst_cid,
+        )?;
+        match (self.retry_src_cid, params.retry_src_cid) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => {
+                Err("received retry_source_connection_id, although no Retry was performed".into())
+            }
+            (Some(expected), received) => {
+                check("retry_source_connection_id", expected, received)
+            }
+        }
     }
 
     fn set_peer_params(&mut self, params: TransportParameters) {
@@ -4063,12 +4161,27 @@ pub enum Event {
     DatagramsUnblocked,
 }
 
+/// A connection ID as quic-go prints it
+struct CidText(ConnectionId);
+
+impl fmt::Display for CidText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("(empty)");
+        }
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Space that quic-go wants before it adds another packet to a datagram
+const MIN_COALESCED_PACKET_SPACE: usize = 128;
 
 /// Minimal remaining size to allow packet coalescing, excluding cryptographic tag
 ///
@@ -4100,6 +4213,8 @@ struct SentFrames {
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
     requires_padding: bool,
+    /// Position in the buffer after the ACK frame, where quic-go puts padding
+    ack_end: usize,
 }
 
 impl SentFrames {
@@ -4138,17 +4253,13 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        // With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
-        // a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
-        for (token_len, ack_fits) in [
-            (1083, true),
-            (1084, true),
-            (1085, false),
-            (1100, false),
-            // Exactly enough frame space for CONNECTION_CLOSE alone.
-            (1119, false),
-        ] {
+        let mut config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        config.initial_dst_cid_provider(Arc::new(|| {
+            crate::RandomConnectionIdGenerator::new(20).generate_cid()
+        }));
+        // With 41 bytes of header overhead and a 16-byte tag, the last length leaves exactly
+        // enough frame space for CONNECTION_CLOSE.
+        for token_len in [1083, 1100, 1118] {
             config
                 .token_store
                 .insert("localhost", vec![0; token_len].into());
@@ -4189,7 +4300,7 @@ mod tests {
             .unwrap();
             assert!(rest.is_none());
             let mut packet = packet.finish(Some(&*keys.header.remote)).unwrap();
-            assert_eq!(packet.header_data.len(), 40 + token_len);
+            assert_eq!(packet.header_data.len(), 41 + token_len);
             keys.packet
                 .remote
                 .decrypt(0, &packet.header_data, &mut packet.payload)
@@ -4198,12 +4309,6 @@ mod tests {
                 .unwrap()
                 .map(Result::unwrap)
                 .filter(|frame| !matches!(frame, Frame::Padding));
-            if ack_fits {
-                assert!(
-                    matches!(frames.next(), Some(Frame::Ack(_))),
-                    "token {token_len}"
-                );
-            }
             assert!(
                 matches!(
                     frames.next(),

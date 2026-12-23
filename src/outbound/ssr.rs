@@ -141,6 +141,7 @@ impl Ssr {
         let address = addresses
             .into_iter()
             .next()
+            .map(crate::egress::convert_ip4p)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let socket = DatagramTransport::open_with(
             address,

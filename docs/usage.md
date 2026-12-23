@@ -185,7 +185,7 @@ skip-auth-prefixes: [192.168.1.20/32]
 - Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理、DNS 和端口转发 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
-- `experimental.dialer-ip4p-convert: true` 在 TCP 拨号时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental.quic-go-disable-ecn` 默认为 `true`，此时所有 QUIC 出站、入站和 DNS 上游的报文都不带 ECN 标记，设为 `false` 后标记 ECT(0)。`quic-go-disable-gso: true` 关闭 QUIC 的 UDP 分段卸载。与 mihomo 设置 quic-go 环境变量的做法相同，这两项一旦在任一次加载的配置中为真，进程内后续配置无法再打开；启动前将 `QUIC_GO_DISABLE_ECN` 或 `QUIC_GO_DISABLE_GSO` 环境变量设为真也会关闭对应功能。`fingerprints` 可通过配置检查，mihomo 同样不使用其值。
+- `experimental.dialer-ip4p-convert: true` 在 TCP 拨号及解析 Shadowsocks、ShadowsocksR、SOCKS5、Hysteria 与 WireGuard 的 UDP 服务器地址时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental.quic-go-disable-ecn` 默认为 `true`，此时所有 QUIC 出站、入站和 DNS 上游的报文都不带 ECN 标记，设为 `false` 后标记 ECT(0)。`quic-go-disable-gso: true` 关闭 QUIC 的 UDP 分段卸载。与 mihomo 设置 quic-go 环境变量的做法相同，这两项一旦在任一次加载的配置中为真，进程内后续配置无法再打开；启动前将 `QUIC_GO_DISABLE_ECN` 或 `QUIC_GO_DISABLE_GSO` 环境变量设为真也会关闭对应功能。`fingerprints` 可通过配置检查，mihomo 同样不使用其值。
 - `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书及程序内嵌的 Mozilla 根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。系统根证书遵循 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`；环境变量 `DISABLE_SYSTEM_CA=true` 或 `DISABLE_EMBED_CA=true` 分别去掉系统根证书或内嵌根证书，取值按 Go `strconv.ParseBool` 解析（`1`、`t`、`true` 等），无法解析时视为未设置。
 
 `GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
@@ -981,7 +981,7 @@ proxies:
     plugin-opts: {host: cover.example, username: alice, password: replace-jls-password}
 ```
 
-Snell 监听器使用相同的 `jls-config`。Snell 节点在 `obfs-opts` 中设置 `mode: jls`，并填写与上例 `plugin-opts` 相同的字段。两端可用 `alpn` 列表约定协议，默认提供 `h2` 和 `http/1.1`。Shadowsocks 原生 UDP 单独传输，UDP over TCP 和 Snell 的 UDP 会话随 TCP 使用 JLS。
+Snell 监听器使用相同的 `jls-config`。Snell 节点在 `obfs-opts` 中设置 `mode: jls`，并填写与上例 `plugin-opts` 相同的字段。两端可用 `alpn` 列表约定协议，默认提供 `h2` 和 `http/1.1`。节点可设置 `client-fingerprint`，让外层 TLS 使用对应浏览器的 ClientHello；`android` 和 `360` 只支持 TLS 1.2，不能与 JLS 同用。Shadowsocks 原生 UDP 单独传输，UDP over TCP 和 Snell 的 UDP 会话随 TCP 使用 JLS。
 
 监听器要求 `dest` 为主机和端口，且至少提供一组非空用户名与密码。省略 `sni` 时取 `dest` 的主机名。服务端发出握手响应前认证失败时，已读取的数据和后续流量一起转发到 `dest`。省略 `proxy` 时按内部连接选路。回退的 `rate-limit` 单位为 bit/s，收发分别计速，默认值 0 表示不限速。已开始应答的握手失败后直接关闭连接。
 
@@ -1215,7 +1215,7 @@ rules:
 
 TrustTunnel 通过 TLS 上的 HTTP/2 发送 `CONNECT`，用 `Proxy-Authorization: Basic` 携带 `username` 和 `password`。`quic: true` 改用 HTTP/3。`alpn` 默认是 `h2`，启用 QUIC 时为 `h3`，自定义列表必须包含对应协议。`udp: true` 时，全部 UDP 数据报共用一条 `_udp2` 流。连接池默认最多 8 条连接，最空闲的连接已有 5 条流时才新建，可用 `max-connections`、`min-streams` 和 `max-streams` 调整。与 mihomo 一致，客户端半关闭 TCP 时会关闭整条隧道。`health-check: true` 时，连接空闲 7 秒会发送一次 `_check`，失败的连接会被丢弃。支持节点级拨号选项和 `dialer-proxy`；HTTP/3 需经支持 UDP 的代理串联。
 
-普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN，受 `shaped-rustls` 限制仍携带 `supported_versions: [TLS 1.2]`），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端发送与 mihomo 相同的 Go 默认握手，这种握手没有浏览器特征，需要伪装时应设置指纹。`360` 依赖 `rustls` 不支持的 TLS 1.2 CBC 套件，暂不支持。
+普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge`、`360` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端发送与 mihomo 相同的 Go 默认握手，这种握手没有浏览器特征，需要伪装时应设置指纹。`360` 是旧版浏览器的 TLS 1.2 指纹，只提供 CBC 和 RC4 套件，服务端须接受 ECDHE 加 AES-CBC（SHA-1，或 AES-128 加 SHA-256），新服务端可能拒绝。证书入站与 mihomo 一样默认接受 ECDHE 加 AES-CBC-SHA1。
 
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3，可配合 `chrome`、`chrome120`、`firefox` 和 `firefox120` 指纹使用。Safari、iOS、Edge 和 QQ 指纹与 ECH 同时启用时连接会失败。`random` 能否连接取决于进程选中的指纹。
 

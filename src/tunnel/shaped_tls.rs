@@ -25,6 +25,7 @@ use tokio::{
     net::TcpStream,
 };
 
+use super::{go_error, tls_cbc};
 use crate::outbound::{CertificateCheck, ClientCredentials};
 
 #[cfg(target_os = "linux")]
@@ -74,7 +75,8 @@ impl ClientSettings {
     }
 
     pub(crate) fn new(check: CertificateCheck, credentials: Option<ClientCredentials>) -> Self {
-        let provider = default_provider();
+        let mut provider = default_provider();
+        tls_cbc::shaped::enable(&mut provider, tls_cbc::ALL);
         let verifier = Verifier {
             check,
             certificate_algorithms: tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
@@ -168,7 +170,9 @@ pub(crate) trait Session: Unpin {
     fn receive(&mut self, io: &mut dyn Read) -> io::Result<usize>;
     fn process(&mut self) -> io::Result<()>;
     fn send(&mut self, io: &mut dyn Write) -> io::Result<usize>;
-    fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    /// Fails with `WouldBlock` without plaintext, and is empty at the end of the stream.
+    fn plaintext(&mut self) -> io::Result<&[u8]>;
+    fn consume(&mut self, length: usize);
     fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize>;
     fn close(&mut self);
     /// The bytes that TLS adds to each application data record.
@@ -176,7 +180,7 @@ pub(crate) trait Session: Unpin {
 }
 
 macro_rules! session {
-    ($ty:ty) => {
+    ($ty:ty, $describe:path) => {
         impl Session for $ty {
             fn handshaking(&self) -> bool {
                 self.is_handshaking()
@@ -188,21 +192,18 @@ macro_rules! session {
                 self.read_tls(io)
             }
             fn process(&mut self) -> io::Result<()> {
-                self.process_new_packets().map(|_| ()).map_err(|error| {
-                    // Certificate rejections already carry their full description.
-                    let message = error.to_string();
-                    invalid(
-                        message
-                            .strip_prefix("unexpected error: ")
-                            .unwrap_or(&message),
-                    )
-                })
+                self.process_new_packets()
+                    .map(|_| ())
+                    .map_err(|error| invalid($describe(&error)))
             }
             fn send(&mut self, io: &mut dyn Write) -> io::Result<usize> {
                 self.write_tls(io)
             }
-            fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.reader().read(buf)
+            fn plaintext(&mut self) -> io::Result<&[u8]> {
+                self.reader().into_first_chunk()
+            }
+            fn consume(&mut self, length: usize) {
+                self.reader().consume(length);
             }
             fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.writer().write(buf)
@@ -261,8 +262,8 @@ impl RecordSizes {
     }
 }
 
-session!(ClientConnection);
-session!(quinn_jls::rustls::Connection);
+session!(ClientConnection, go_error::shaped_tls_error);
+session!(quinn_jls::rustls::Connection, go_error::jls_error);
 
 pub(crate) struct Stream<Io = TcpStream, T = ClientConnection> {
     socket: Io,
@@ -378,14 +379,24 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> AsyncRead for Stream<Io, T>
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let filled = buffer.filled().len();
         loop {
-            match self.tls.read_plain(buffer.initialize_unfilled()) {
-                Ok(length) => {
-                    buffer.advance(length);
-                    return Poll::Ready(Ok(()));
+            while buffer.remaining() > 0 {
+                match self.tls.plaintext() {
+                    Ok([]) => return Poll::Ready(Ok(())),
+                    Ok(plaintext) => {
+                        let length = plaintext.len().min(buffer.remaining());
+                        buffer.put_slice(&plaintext[..length]);
+                        self.tls.consume(length);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // Data read before the failure is delivered first.
+                    Err(_) if buffer.filled().len() > filled => break,
+                    Err(error) => return Poll::Ready(Err(error)),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Poll::Ready(Err(error)),
+            }
+            if buffer.filled().len() > filled {
+                return Poll::Ready(Ok(()));
             }
             ready!(self.read_tls(context))?;
         }
@@ -496,7 +507,7 @@ impl ServerCertVerifier for Verifier {
                 now,
                 self.certificate_algorithms,
             )
-            .map_err(|error| Error::General(error.to_string()))?;
+            .map_err(|error| Error::General(go_error::tls_error(&error)))?;
         Ok(ServerCertVerified::assertion())
     }
 

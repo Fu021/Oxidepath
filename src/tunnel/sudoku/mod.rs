@@ -704,7 +704,12 @@ impl Replay {
 pub(crate) struct Suspicious<Io> {
     pub io: Io,
     pub recorded: Vec<u8>,
+    /// What mihomo names as failing, empty when `error` says it all.
+    pub stage: &'static str,
+    pub error: io::Error,
 }
+
+const READ_FAILED: &str = "handshake read failed: ";
 
 enum Probe {
     Match,
@@ -793,13 +798,31 @@ impl Server {
                 }
                 candidates = next;
                 let recorded = [prefix.as_slice(), &buffered].concat();
-                if candidates.is_empty() || buffered.len() >= 64 * 1024 {
-                    return Err(Suspicious { io, recorded });
+                let failed = |io, stage, error| Suspicious {
+                    io,
+                    recorded,
+                    stage,
+                    error,
+                };
+                if candidates.is_empty() {
+                    let error = invalid_data("handshake table selection failed");
+                    return Err(failed(io, "", error));
+                }
+                if buffered.len() >= 64 * 1024 {
+                    let error = invalid_data("handshake probe exceeded 65536 bytes");
+                    return Err(failed(io, "", error));
                 }
                 let mut chunk = [0; 4096];
                 match tokio::time::timeout_at(deadline, io.read(&mut chunk)).await {
                     Ok(Ok(read)) if read > 0 => buffered.extend_from_slice(&chunk[..read]),
-                    _ => return Err(Suspicious { io, recorded }),
+                    result => {
+                        let error = match result {
+                            Ok(Ok(_)) => io::ErrorKind::UnexpectedEof.into(),
+                            Ok(Err(error)) => error,
+                            Err(_) => io::ErrorKind::TimedOut.into(),
+                        };
+                        return Err(failed(io, "handshake probe read failed: ", error));
+                    }
                 }
             }
         }
@@ -818,21 +841,30 @@ impl Server {
             recorded.extend_from_slice(&buffered);
         }
         let result = match stream.feed(&buffered) {
-            Ok(()) => tokio::time::timeout_at(deadline, self.accept(&mut stream, &table))
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-            Err(error) => Err(error),
+            Ok(()) => match tokio::time::timeout_at(deadline, stream.read_message()).await {
+                Ok(Ok(message)) => {
+                    tokio::time::timeout_at(deadline, self.accept(&mut stream, &table, message))
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                        .map_err(|error| ("", error))
+                }
+                Ok(Err(error)) => Err((READ_FAILED, error)),
+                Err(_) => Err((READ_FAILED, io::ErrorKind::TimedOut.into())),
+            },
+            Err(error) => Err((READ_FAILED, error)),
         };
         match result {
             Ok(()) => {
                 stream.recorded = None;
                 Ok(stream)
             }
-            Err(_) => {
+            Err((stage, error)) => {
                 let recorded = stream.recorded.take().unwrap_or_default();
                 Err(Suspicious {
                     io: stream.into_inner(),
                     recorded,
+                    stage,
+                    error,
                 })
             }
         }
@@ -842,15 +874,17 @@ impl Server {
         &self,
         stream: &mut Stream<Io>,
         selected: &Arc<Table>,
+        (kind, hello): (u8, Vec<u8>),
     ) -> io::Result<()> {
-        let (kind, hello) = stream.read_message().await?;
         if kind != KIP_CLIENT_HELLO {
             return Err(invalid_data(format!(
                 "unexpected handshake message: {kind}"
             )));
         }
         if hello.len() < HELLO_MINIMUM {
-            return Err(invalid_data("kip protocol error: client hello too short"));
+            return Err(invalid_data(
+                "decode client hello failed: kip protocol error: client hello too short",
+            ));
         }
         if skewed(&hello) {
             return Err(invalid_data("time skew/replay"));
@@ -873,11 +907,15 @@ impl Server {
                     .tables
                     .iter()
                     .find(|table| table.hint == hint)
-                    .ok_or_else(|| invalid_data(format!("unknown table hint: {hint}")))?;
+                    .ok_or_else(|| {
+                        invalid_data(format!(
+                            "resolve table hint failed: unknown table hint: {hint}"
+                        ))
+                    })?;
                 if !Arc::ptr_eq(hinted, selected) {
                     if !(hinted.uplink.layout.ascii && selected.uplink.layout.ascii) {
                         return Err(invalid_data(format!(
-                            "table hint {hint} mismatches probed uplink table"
+                            "resolve table hint failed: table hint {hint} mismatches probed uplink table"
                         )));
                     }
                     stream.encoder = self.streams_for(hinted).0;

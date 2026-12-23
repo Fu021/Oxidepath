@@ -91,8 +91,14 @@ impl Client {
         } else {
             tls_fingerprint::Profile::parse(options.client_fingerprint)?
         };
+        let gate = tls::PinGate::new(options.tls.fingerprint);
+        let gate = if options.version == 1 {
+            gate
+        } else {
+            gate.with_client_fingerprint(options.client_fingerprint)
+        };
         if options.version == 3 {
-            let mut config = shaped_tls::ClientSettings::new(
+            let settings = shaped_tls::ClientSettings::new(
                 tls::CertificateCheck::new(
                     options.tls.skip_cert_verify,
                     options.tls.name_cert_verify,
@@ -103,8 +109,12 @@ impl Client {
                     options.tls.certificate,
                     options.tls.private_key,
                 )?,
-            )
-            .config(None)?;
+            );
+            let mut config = if profile.is_some_and(tls_fingerprint::Profile::tls12_only) {
+                settings.config_tls12()?
+            } else {
+                settings.config(None)?
+            };
             config.cert_decompressors.clear();
             config.cert_compressors.clear();
             if let Some(profile) = profile {
@@ -126,7 +136,7 @@ impl Client {
                     config,
                     password: options.password,
                 })?,
-                tls::PinGate::new(options.tls.fingerprint),
+                gate,
             ));
         }
         let tls_options = tls::Options {
@@ -139,7 +149,8 @@ impl Client {
                 directory,
                 tls_options,
                 profile,
-            )?;
+            )?
+            .with_pin(gate);
             let key = hmac::Key::new(
                 hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
                 options.password.as_bytes(),
@@ -152,8 +163,7 @@ impl Client {
             tls_fingerprint::Profile::Go
         };
         let config = tls_fingerprint::go_config(directory, &tls_options, profile)?;
-        let client = tls::Client::with_config(options.server, config)
-            .with_pin(tls::PinGate::new(options.tls.fingerprint));
+        let client = tls::Client::with_config(options.server, config).with_pin(gate);
         if options.version == 1 {
             Ok(Self::V1(client))
         } else {

@@ -11,11 +11,28 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, SendStream, TokioRuntime,
+    TransportConfig, VarInt,
 };
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::egress;
+
+/// Bytes of received datagrams that a connection keeps until they are read.
+const DATAGRAM_BUFFER: usize = 1_250_000;
+
+/// The number of streams that the servers of mihomo allow a client to open.
+pub(crate) const UNLIMITED_STREAMS: VarInt = match VarInt::from_u64(1 << 60) {
+    Ok(streams) => streams,
+    Err(_) => panic!("the number of streams is out of range"),
+};
+
+/// The defaults of quic-go with datagrams enabled.
+pub(crate) fn datagram_transport() -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+    transport
+}
 
 pub(crate) async fn connect(
     config: &ClientConfig,
@@ -48,13 +65,41 @@ pub(crate) async fn connect_over(
     connect_endpoint(endpoint, config, address, server_name).await
 }
 
+/// An endpoint configuration for sockets that send straight to the network.
+///
+/// The first packets have the 1280 bytes of quic-go. Where the route is too narrow for them, as
+/// over Tailscale, they shrink to the 1200 bytes that every QUIC path carries.
+pub(crate) fn endpoint_config(options: egress::SocketOptions<'_>) -> EndpointConfig {
+    /// The size that quic-go starts with and what the obfuscations of Hysteria add to it.
+    const COMFORTABLE: usize = 1280 + 8;
+
+    let interface = options.interface.map(str::to_owned);
+    let mark = options.mark;
+    let mut config = EndpointConfig::default();
+    config.initial_mtu_limit(move |remote| {
+        let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
+        let options = egress::SocketOptions {
+            interface: interface.as_deref(),
+            mark,
+            ..egress::SocketOptions::default()
+        };
+        match egress::route_payload(remote, options) {
+            Some(payload) if payload < COMFORTABLE => 1200,
+            _ => u16::MAX,
+        }
+    });
+    config
+}
+
 pub(crate) fn relayed_endpoint(socket: Arc<dyn AsyncUdpSocket>) -> io::Result<Endpoint> {
-    Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )
+    wrapped_endpoint(EndpointConfig::default(), socket)
+}
+
+pub(crate) fn wrapped_endpoint(
+    config: EndpointConfig,
+    socket: Arc<dyn AsyncUdpSocket>,
+) -> io::Result<Endpoint> {
+    Endpoint::new_with_abstract_socket(config, None, socket, Arc::new(TokioRuntime))
 }
 
 pub(crate) fn client_endpoint(
@@ -74,12 +119,9 @@ pub(crate) fn client_endpoint_with(
     address: SocketAddr,
     options: egress::SocketOptions<'_>,
 ) -> io::Result<Endpoint> {
-    if options.interface.is_none() && options.mark == 0 && !egress::uses_socket_options() {
-        return Endpoint::client(egress::udp_address(address));
-    }
     let socket = udp_socket_with(address, options)?;
     Endpoint::new(
-        EndpointConfig::default(),
+        endpoint_config(options),
         None,
         socket,
         Arc::new(TokioRuntime),

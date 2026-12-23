@@ -28,7 +28,7 @@ impl VarInt {
     }
 
     /// Succeeds iff `x` < 2^62
-    pub fn from_u64(x: u64) -> Result<Self, VarIntBoundsExceeded> {
+    pub const fn from_u64(x: u64) -> Result<Self, VarIntBoundsExceeded> {
         if x < 2u64.pow(62) {
             Ok(Self(x))
         } else {

@@ -20,7 +20,9 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_server, dial_via_proxy, inner, select_dialer,
+        BoxedProxyStream, Network, Target, dial_server, dial_via_proxy,
+        go_error::read_full,
+        inner, reach_server, select_dialer,
         statistics::{Guard, make_id},
     },
 };
@@ -284,7 +286,9 @@ impl Socks5 {
         target: &Target,
     ) -> io::Result<BoxedProxyStream> {
         let mut stream = match &self.tls {
-            Some(tls) => Either::Right(tls.connect_stream(stream).await?),
+            Some(tls) => {
+                Either::Right(reach_server(&self.server, tls.connect_stream(stream)).await?)
+            }
             None => Either::Left(stream),
         };
         self.handshake(&mut stream, 1, target).await?;
@@ -318,7 +322,9 @@ impl Socks5 {
                 .iter()
                 .find(|address| address.is_ipv4())
                 .or(addresses.first());
-            relay.set_ip(preferred.map_or(peer, SocketAddr::ip));
+            relay.set_ip(
+                preferred.map_or(peer, |address| crate::egress::convert_ip4p(*address).ip()),
+            );
         }
         // mihomo sends to the relay from an unconnected socket and reads replies from any source.
         let options = dialing.map(Dialing::socket_options).unwrap_or_default();
@@ -373,23 +379,26 @@ impl Socks5 {
                 .0
         };
         let mut control = match &self.tls {
-            Some(tls) => Either::Right(tls.connect_stream(stream).await?),
+            Some(tls) => {
+                Either::Right(reach_server(&self.server, tls.connect_stream(stream)).await?)
+            }
             None => Either::Left(stream),
         };
         let mut relay = self.negotiate_relay(&mut control).await?;
         if relay.ip().is_unspecified() {
             let peer = match relay_peer {
                 Some(peer) => peer,
-                None => config
-                    .lookup_proxy(
-                        &self.server.host,
-                        self.server.port,
-                        resolver.map(Arc::as_ref),
-                    )
-                    .await?
-                    .first()
-                    .ok_or(io::ErrorKind::AddrNotAvailable)?
-                    .ip(),
+                None => {
+                    let addresses = config
+                        .lookup_proxy(
+                            &self.server.host,
+                            self.server.port,
+                            resolver.map(Arc::as_ref),
+                        )
+                        .await?;
+                    let address = addresses.first().ok_or(io::ErrorKind::AddrNotAvailable)?;
+                    crate::egress::convert_ip4p(*address).ip()
+                }
             };
             relay.set_ip(peer);
         }
@@ -411,7 +420,7 @@ impl Socks5 {
 
     async fn transport(&self, stream: TcpStream) -> io::Result<Stream> {
         match &self.tls {
-            Some(tls) => tls.connect(stream).await,
+            Some(tls) => reach_server(&self.server, tls.connect(stream)).await,
             None => Ok(Either::Left(stream)),
         }
     }
@@ -426,17 +435,15 @@ impl Socks5 {
         stream.write_all(&[5, 1, method]).await?;
         stream.flush().await?;
         let mut response = [0; 2];
-        stream.read_exact(&mut response).await?;
+        read_full(stream, &mut response).await?;
         // Like mihomo, only username and password authentication is followed. Any other method
         // than none fails, and a server that skips authentication is accepted.
         if response[0] != 5 {
-            return Err(invalid_reply("upstream SOCKS5 version error"));
+            return Err(invalid_reply("SOCKS version error"));
         }
         if response[1] == 2 {
             let Some((username, password)) = &self.credentials else {
-                return Err(invalid_reply(
-                    "upstream SOCKS5 server requires authentication",
-                ));
+                return Err(invalid_reply("auth failed"));
             };
             let mut auth = vec![1, username.len() as u8];
             auth.extend_from_slice(username.as_bytes());
@@ -444,14 +451,12 @@ impl Socks5 {
             auth.extend_from_slice(password.as_bytes());
             stream.write_all(&auth).await?;
             stream.flush().await?;
-            stream.read_exact(&mut response).await?;
+            read_full(stream, &mut response).await?;
             if response[1] != 0 {
-                return Err(invalid_reply("upstream SOCKS5 authentication failed"));
+                return Err(invalid_reply("rejected username/password"));
             }
         } else if response[1] != 0 {
-            return Err(invalid_reply(
-                "upstream SOCKS5 server requires authentication",
-            ));
+            return Err(invalid_reply("SOCKS need auth"));
         }
 
         let mut request = vec![5, command, 0];
@@ -478,28 +483,32 @@ impl Socks5 {
 
         // mihomo reads past the version, status and reserved bytes without checking them, so a
         // refusal still completes the handshake and the connection fails once it is used.
-        let mut reply = [0; 4];
-        stream.read_exact(&mut reply).await?;
-        let address = match reply[3] {
+        read_full(stream, &mut [0; 3]).await?;
+        let mut kind = [0; 1];
+        read_full(stream, &mut kind).await?;
+        let (ip, port) = match kind[0] {
             1 => {
-                let mut address = [0; 4];
-                stream.read_exact(&mut address).await?;
-                Some(IpAddr::from(address))
+                let mut reply = [0; 6];
+                read_full(stream, &mut reply).await?;
+                let [a, b, c, d, port @ ..] = reply;
+                (IpAddr::from([a, b, c, d]), port)
             }
             3 => {
-                let length = usize::from(stream.read_u8().await?);
-                stream.read_exact(&mut [0; 255][..length]).await?;
-                None
+                let mut length = [0; 1];
+                read_full(stream, &mut length).await?;
+                read_full(stream, &mut [0; 257][..usize::from(length[0]) + 2]).await?;
+                return Ok(None);
             }
             4 => {
-                let mut address = [0; 16];
-                stream.read_exact(&mut address).await?;
-                Some(IpAddr::from(address).to_canonical())
+                let mut reply = [0; 18];
+                read_full(stream, &mut reply).await?;
+                let (address, port) = reply.split_first_chunk::<16>().unwrap();
+                (IpAddr::from(*address).to_canonical(), [port[0], port[1]])
             }
-            _ => return Err(invalid_reply("invalid upstream SOCKS5 address type")),
+            // `ErrAddressNotSupported` of mihomo.
+            _ => return Err(invalid_reply("SOCKS error: 8")),
         };
-        let port = stream.read_u16().await?;
-        Ok(address.map(|address| SocketAddr::new(address, port)))
+        Ok(Some(SocketAddr::new(ip, u16::from_be_bytes(port))))
     }
 }
 

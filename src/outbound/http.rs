@@ -4,12 +4,15 @@ use axum::http::{HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     net::TcpStream,
 };
 use tokio_util::either::Either;
 
-use crate::tunnel::{BoxedProxyStream, Target, http::read_header, statistics::make_id};
+use crate::tunnel::{BoxedProxyStream, Target, reach_server, statistics::make_id};
 
 use super::{
     Dialing,
@@ -120,7 +123,7 @@ impl Http {
         target: &Target,
     ) -> io::Result<BufReader<Stream>> {
         let stream = match &self.tls {
-            Some(tls) => tls.connect(stream).await?,
+            Some(tls) => reach_server(&self.server, tls.connect(stream)).await?,
             None => Either::Left(stream),
         };
         self.handshake(stream, target).await
@@ -132,7 +135,9 @@ impl Http {
         target: &Target,
     ) -> io::Result<BoxedProxyStream> {
         let stream = match &self.tls {
-            Some(tls) => Either::Right(tls.connect_stream(stream).await?),
+            Some(tls) => {
+                Either::Right(reach_server(&self.server, tls.connect_stream(stream)).await?)
+            }
             None => Either::Left(stream),
         };
         Ok(Box::new(self.handshake(stream, target).await?))
@@ -167,31 +172,21 @@ impl Http {
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
 
-        let header = read_header(&mut stream, MAX_RESPONSE_HEADER)
-            .await
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    // `read_header` 在读到结尾或超出上限时都报此错；Go 不限制应答头长度，两者都按读到结尾处理。
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")
-                } else {
-                    error
-                }
-            })?;
-        check_response(&header)?;
+        read_response(&mut (&mut stream).take(MAX_RESPONSE_HEADER)).await?;
         Ok(stream)
     }
 }
 
-/// 按 mihomo（Go `http.ReadResponse` 与 HTTP 出站）的规则检查 CONNECT 应答并给出相同的错误文本。
-fn check_response(header: &[u8]) -> io::Result<()> {
-    let text = String::from_utf8_lossy(header);
-    let mut lines = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line));
-    let line = lines.next().unwrap_or_default();
+/// 按 mihomo（Go `http.ReadResponse` 与 HTTP 出站）的规则逐行检查 CONNECT 应答并给出相同的错误文本。
+/// 读到结尾和超出上限都按读到结尾处理，Go 不限制应答头长度。
+async fn read_response(stream: &mut (impl AsyncBufRead + Unpin)) -> io::Result<()> {
+    let line = read_line(stream).await?;
     let quoted = crate::logging::go_quote;
     let Some((proto, status)) = line.split_once(' ') else {
-        return Err(invalid(format!("malformed HTTP response {}", quoted(line))));
+        return Err(invalid(format!(
+            "malformed HTTP response {}",
+            quoted(&line)
+        )));
     };
     let status = status.trim_start_matches(' ');
     let code_text = status.split_once(' ').map_or(status, |(code, _)| code);
@@ -203,10 +198,26 @@ fn check_response(header: &[u8]) -> io::Result<()> {
     if !go_http_version(proto) {
         return Err(invalid(format!("malformed HTTP version {}", quoted(proto))));
     }
-    for line in lines.take_while(|line| !line.is_empty()) {
-        if !line.contains(':') {
-            return Err(invalid(format!("malformed MIME header line: {line}")));
+    let mut first = true;
+    loop {
+        let line = read_line(stream).await?;
+        if line.is_empty() {
+            break;
         }
+        if line.starts_with([' ', '\t']) {
+            if first {
+                return Err(invalid(format!(
+                    "malformed MIME header initial line: {}",
+                    quoted(&line)
+                )));
+            }
+        } else if !line.contains(':') {
+            return Err(invalid(format!(
+                "malformed MIME header: missing colon: {}",
+                quoted(&line)
+            )));
+        }
+        first = false;
     }
     match code {
         200 => Ok(()),
@@ -215,6 +226,20 @@ fn check_response(header: &[u8]) -> io::Result<()> {
         500.. => Err(invalid(status)),
         code => Err(invalid(format!("can not connect remote err code: {code}"))),
     }
+}
+
+/// Go 的 `textproto.Reader.ReadLine`：结尾前没有换行的内容也算一行。
+async fn read_line(stream: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
+    let mut line = Vec::new();
+    if stream.read_until(b'\n', &mut line).await? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF",
+        ));
+    }
+    let line = line.strip_suffix(b"\n").unwrap_or(&line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Ok(String::from_utf8_lossy(line).into_owned())
 }
 
 /// Go 的 `http.ParseHTTPVersion`。

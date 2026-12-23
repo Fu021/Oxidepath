@@ -2,16 +2,19 @@ use std::{
     collections::{HashMap, VecDeque},
     future, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::{
     net::UdpSocket,
-    sync::{Mutex, Semaphore, mpsc},
+    sync::{Mutex, Semaphore, mpsc, watch},
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,10 +30,10 @@ use crate::{
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
-        Network, Route, Target, hysteria, hysteria2, reported, retry_gost_handshake,
-        retry_proxy_handshake, retry_within_budget, route_target,
+        Network, Route, Target, hysteria, hysteria2, reported, retry_proxy_dial,
+        retry_within_budget, route_target,
         sniffer::{Detected, UdpProbe},
-        statistics::{DialReport, Guard, Manager, Metadata, dial_label},
+        statistics::{DialReport, Guard, Manager, Metadata, Uploads, dial_label},
     },
 };
 
@@ -42,6 +45,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_SIZE: usize = 128;
 const MAX_CLIENTS: usize = 1024;
+/// 直连会话每次被唤醒后最多连续转发的回包数。
+const REPLY_BATCH: usize = 16;
 
 pub(super) struct Packet {
     pub target: Target,
@@ -268,6 +273,77 @@ impl PacketAssociation {
 struct Session {
     sender: mpsc::Sender<Packet>,
     reply: Option<Arc<ReplyTarget>>,
+    shortcut: Arc<Shortcut>,
+}
+
+/// 直连会话的上行捷径。目标已由会话解析过、且没有数据报在会话中排队时，监听任务直接从会话的
+/// 出站套接字发出数据报，会话任务只转发回包。
+#[derive(Default)]
+struct Shortcut {
+    /// 已交给会话、尚未处理完的数据报数。
+    queued: AtomicUsize,
+    path: std::sync::Mutex<Option<DirectPath>>,
+}
+
+struct DirectPath {
+    socket: Arc<UdpSocket>,
+    destinations: HashMap<String, IpAddr>,
+    uploads: Uploads,
+    cancelled: watch::Receiver<bool>,
+    loading: Arc<AtomicBool>,
+    last_sent: Instant,
+}
+
+impl Shortcut {
+    /// 发出数据报并返回 `true`；需要由会话处理时返回 `false`。
+    fn send(&self, packet: &Packet) -> bool {
+        if self.queued.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mut path = self.path.lock().unwrap();
+        let Some(path) = path.as_mut() else {
+            return false;
+        };
+        let Some(ip) = path.destinations.get(&packet.target.host) else {
+            return false;
+        };
+        if path.loading.load(Ordering::Acquire) || *path.cancelled.borrow() {
+            return false;
+        }
+        let address = SocketAddr::new(*ip, packet.target.port);
+        let target = egress::dual_stack_target(&path.socket, address);
+        match path.socket.try_send_to(&packet.payload, target) {
+            Ok(_) => {
+                path.uploads.add(packet.payload.len());
+                path.last_sent = Instant::now();
+                true
+            }
+            Err(error) => error.kind() != io::ErrorKind::WouldBlock,
+        }
+    }
+
+    fn last_sent(&self) -> Option<Instant> {
+        let path = self.path.lock().unwrap();
+        path.as_ref().map(|path| path.last_sent)
+    }
+}
+
+/// 会话处理完一个排队数据报。
+struct Processed<'a>(&'a Shortcut);
+
+impl Drop for Processed<'_> {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 会话结束时收回捷径，随后的数据报不会再从旧套接字发出。
+struct ShortcutOwner(Arc<Shortcut>);
+
+impl Drop for ShortcutOwner {
+    fn drop(&mut self) {
+        self.0.path.lock().unwrap().take();
+    }
 }
 
 type Sessions = Mutex<HashMap<SocketAddr, Session>>;
@@ -362,8 +438,16 @@ pub(super) async fn listen_source(
             if let Some(reply) = &session.reply {
                 reply.update(&relay.listener, matches!(relay.source, Source::Binding(_)));
             }
+            if session.shortcut.send(&packet) {
+                continue;
+            }
+            session.shortcut.queued.fetch_add(1, Ordering::Relaxed);
             match session.sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                Ok(()) => continue,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    session.shortcut.queued.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
                 Err(mpsc::error::TrySendError::Closed(packet)) => {
                     session_map.remove(&peer);
                     relay.start_session(packet, peer, dscp, &mut session_map, &mut tasks);
@@ -409,12 +493,17 @@ impl Relay {
         };
         let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
         let _ = sender.try_send(packet);
+        let shortcut = Arc::new(Shortcut {
+            queued: AtomicUsize::new(1),
+            ..Shortcut::default()
+        });
         let shared = (!transparent).then(|| ReplyTarget::new(Arc::clone(&self.listener), !raw));
         session_map.insert(
             peer,
             Session {
                 sender: sender.clone(),
                 reply: shared.clone(),
+                shortcut: Arc::clone(&shortcut),
             },
         );
         let sessions = Arc::clone(&self.sessions);
@@ -431,13 +520,15 @@ impl Relay {
                     listener: inbound,
                 };
                 let context = (inbound_type, "");
-                if let Some(target) = shared {
-                    let reply = SharedReply { target, peer };
-                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
-                } else {
-                    let reply = transparent::Reply::new(peer, sender.clone());
-                    run_session(receiver, reply, &snapshot, &inbound, &manager, context).await;
-                }
+                let reply: Box<dyn ReplySink> = match shared {
+                    Some(target) => Box::new(SharedReply { target, peer }),
+                    None => Box::new(transparent::Reply::new(peer, sender.clone())),
+                };
+                let shortcut = Some(ShortcutOwner(shortcut));
+                Box::pin(serve_session(
+                    receiver, reply, &snapshot, &inbound, &manager, context, shortcut,
+                ))
+                .await;
             }
             let mut sessions = sessions.lock().await;
             if sessions
@@ -517,14 +608,16 @@ async fn receive_packet_association(
 }
 
 async fn send_direct(
-    socket: &mut Option<UdpSocket>,
+    socket: &mut Option<Arc<UdpSocket>>,
     address: SocketAddr,
     payload: &[u8],
     options: egress::SocketOptions<'_>,
 ) -> io::Result<usize> {
     let socket = match socket {
         Some(socket) => socket,
-        None => socket.insert(egress::udp_dual_stack_with(address, options).await?),
+        None => socket.insert(Arc::new(
+            egress::udp_dual_stack_with(address, options).await?,
+        )),
     };
     socket
         .send_to(payload, egress::dual_stack_target(socket, address))
@@ -607,7 +700,7 @@ pub(super) fn run_session<'a>(
 ) -> BoxFuture<'a, ()> {
     let reply = Box::new(reply);
     Box::pin(serve_session(
-        receiver, reply, snapshot, inbound, manager, context,
+        receiver, reply, snapshot, inbound, manager, context, None,
     ))
 }
 
@@ -618,6 +711,7 @@ async fn serve_session(
     inbound: &Peer,
     manager: &Arc<Manager>,
     (inbound_type, user): (&'static str, &str),
+    shortcut: Option<ShortcutOwner>,
 ) {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_deref();
@@ -629,7 +723,7 @@ async fn serve_session(
         inbound.dscp,
         user,
     );
-    let mut direct = None;
+    let mut direct: Option<Arc<UdpSocket>> = None;
     let mut loopback = None;
     let mut direct_loopback = None;
     let mut association: Option<Socks5Association> = None;
@@ -653,6 +747,7 @@ async fn serve_session(
     let mut sniffed = None;
     let mut probed = false;
     let mut label = String::new();
+    let mut idle = std::pin::pin!(sleep_until(expires));
     loop {
         let (relay, control) = match &mut association {
             Some(association) => (Some(&association.datagrams), Some(&mut association.control)),
@@ -661,13 +756,24 @@ async fn serve_session(
         tokio::select! {
             _ = cancelled(&mut guard) => break,
             _ = association_closed(control) => break,
-            result = timeout_at(expires, async {
+            // 期限在每个数据报后推后，到点时才重设定时器。
+            () = &mut idle => {
+                if let Some(sent) = shortcut.as_ref().and_then(|shortcut| shortcut.0.last_sent()) {
+                    expires = expires.max(sent + IDLE_TIMEOUT);
+                }
+                if expires <= Instant::now() {
+                    break;
+                }
+                idle.as_mut().reset(expires);
+            }
+            packet = async {
                 match pending.pop_front() {
                     Some(packet) => Some(packet),
                     None => receiver.recv().await,
                 }
-            }) => {
-                let Ok(Some(packet)) = result else { break };
+            } => {
+                let Some(packet) = packet else { break };
+                let _processed = shortcut.as_ref().map(|shortcut| Processed(&shortcut.0));
                 if snapshot.loading() && !matches!(inbound.listener, Listener::Inner(_)) {
                     continue;
                 }
@@ -740,7 +846,10 @@ async fn serve_session(
                             }
                         }
                         Ok(None) => {}
-                        Err(_) => continue,
+                        Err(error) => {
+                            crate::tunnel::log_unmapped(&error);
+                            continue;
+                        }
                     }
                 }
                 let ip_tunnel = if let Some((selection, ..)) = &route_info
@@ -816,7 +925,16 @@ async fn serve_session(
                         result = lookup => result,
                     } {
                         Ok(Ok(addresses)) => addresses,
-                        Ok(Err(_)) | Err(_) => continue,
+                        result => {
+                            if route_info.is_none()
+                                && let Ok(Err(error)) = result
+                            {
+                                crate::logging::log(crate::config::LogLevel::Warning, || {
+                                    format!("[UDP] Resolve Ip error: {error}")
+                                });
+                            }
+                            continue;
+                        }
                     };
                     if target.host.parse::<IpAddr>().is_err()
                         && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
@@ -833,9 +951,9 @@ async fn serve_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let adapter @ Entry::Socks5(proxy) = entry.udp_adapter()
+                    && let Entry::Socks5(proxy) = entry.udp_adapter()
                 {
-                    let open = retry_proxy_handshake(adapter, || {
+                    let open = retry_proxy_dial(|| {
                         proxy.associate(config, snapshot.resolver.as_ref())
                     });
                     let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
@@ -848,10 +966,10 @@ async fn serve_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let adapter @ Entry::Trojan(proxy) = entry.udp_adapter()
+                    && let Entry::Trojan(proxy) = entry.udp_adapter()
                 {
                     // mihomo retries a UDP dial like a TCP one.
-                    let open = retry_proxy_handshake(adapter, || {
+                    let open = retry_proxy_dial(|| {
                         proxy.associate(address, config, snapshot.resolver.as_ref())
                     });
                     let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
@@ -861,10 +979,10 @@ async fn serve_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let adapter @ Entry::Shadowsocks(proxy) = entry.udp_adapter()
+                    && let Entry::Shadowsocks(proxy) = entry.udp_adapter()
                 {
                     let shared = snapshot.resolver.as_ref();
-                    let open = retry_proxy_handshake(adapter, || async move {
+                    let open = retry_proxy_dial(|| async move {
                         if let Some(version) = proxy.uot {
                             return proxy
                                 .associate_uot(version, address, config, shared)
@@ -882,10 +1000,10 @@ async fn serve_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && let Entry::GostRelay(proxy) = entry.udp_adapter()
                 {
-                    let open = retry_gost_handshake(|deadline| {
-                        Box::pin(proxy.associate(address, config, snapshot.resolver.as_ref(), Some(deadline)))
+                    let open = retry_proxy_dial(|| {
+                        proxy.associate(address, config, snapshot.resolver.as_ref())
                     });
-                    let Some(opened) = associate(expires, &label, open).await else {
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     framed = Some(FramedAssociation::GostRelay(Box::new(opened)));
@@ -895,7 +1013,7 @@ async fn serve_session(
                     && matches!(entry.udp_adapter(), Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let shared = snapshot.resolver.as_ref();
-                    let open = retry_proxy_handshake(entry.udp_adapter(), || async move {
+                    let open = retry_proxy_dial(|| async move {
                         let resolver = shared;
                         match entry.udp_adapter() {
                             Entry::Mux(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Mux),
@@ -919,9 +1037,9 @@ async fn serve_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && let adapter @ Entry::AnyTls(proxy) = entry.udp_adapter()
+                    && let Entry::AnyTls(proxy) = entry.udp_adapter()
                 {
-                    let open = retry_proxy_handshake(adapter, || {
+                    let open = retry_proxy_dial(|| {
                         proxy.associate(address, config, snapshot.resolver.as_ref())
                     });
                     let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
@@ -933,18 +1051,18 @@ async fn serve_session(
                     && let Policy::Proxy(entry) = &selection.policy
                     && matches!(entry.udp_adapter(), Entry::Hysteria(_) | Entry::Hysteria2(_) | Entry::Tuic(_) | Entry::ShadowQuic(_))
                 {
-                    let open = async {
+                    let shared = snapshot.resolver.as_ref();
+                    let open = retry_proxy_dial(|| async move {
+                        let resolver = shared;
                         match entry.udp_adapter() {
-                            Entry::Hysteria(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::Hysteria),
-                            Entry::Hysteria2(proxy) => crate::tunnel::hysteria2::retry_handshake(|| {
-                                proxy.associate(config, snapshot.resolver.as_ref())
-                            }).await.map(PacketAssociation::Hysteria2),
-                            Entry::Tuic(proxy) => proxy.associate(address, config, snapshot.resolver.as_ref()).await.map(PacketAssociation::Tuic),
-                            Entry::ShadowQuic(proxy) => proxy.associate(config, snapshot.resolver.as_ref()).await.map(Box::new).map(PacketAssociation::ShadowQuic),
+                            Entry::Hysteria(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(PacketAssociation::Hysteria),
+                            Entry::Hysteria2(proxy) => proxy.associate(config, resolver).await.map(PacketAssociation::Hysteria2),
+                            Entry::Tuic(proxy) => proxy.associate(address, config, resolver).await.map(PacketAssociation::Tuic),
+                            Entry::ShadowQuic(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(PacketAssociation::ShadowQuic),
                             _ => unreachable!(),
                         }
-                    };
-                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, Box::pin(open)).await else {
+                    });
+                    let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
                     packet_association = Some(opened);
@@ -1058,6 +1176,18 @@ async fn serve_session(
                     let destination = if config.hosts.find(&host).is_some() {
                         Destination::HostsLookup(host)
                     } else {
+                        if direct_route
+                            && let (Some(shortcut), Some(socket), Some(guard)) = (&shortcut, &direct, &guard)
+                        {
+                            shortcut.0.path.lock().unwrap().get_or_insert_with(|| DirectPath {
+                                socket: Arc::clone(socket),
+                                destinations: HashMap::new(),
+                                uploads: guard.uploads(),
+                                cancelled: guard.cancelled.clone(),
+                                loading: snapshot.loading_state(),
+                                last_sent: Instant::now(),
+                            }).destinations.insert(key.clone(), address.ip());
+                        }
                         Destination::Ip(address.ip())
                     };
                     destinations.insert(key, destination);
@@ -1083,10 +1213,26 @@ async fn serve_session(
                     expires = Instant::now() + IDLE_TIMEOUT;
                 }
             }
-            result = receive(direct.as_ref(), &mut buffer) => {
-                let Ok((size, source)) = result else { break };
-                let source = SocketAddr::new(source.ip().to_canonical(), source.port());
-                send_reply(reply.as_mut(), source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
+            result = receive(direct.as_deref(), &mut buffer) => {
+                let mut result = result;
+                let mut remaining = REPLY_BATCH;
+                let failed = loop {
+                    let Ok((size, source)) = result else { break true };
+                    let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+                    send_reply(reply.as_mut(), source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break false;
+                    }
+                    let Some(socket) = &direct else { break false };
+                    result = socket.try_recv_from(&mut buffer);
+                    if matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                        break false;
+                    }
+                };
+                if failed {
+                    break;
+                }
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {

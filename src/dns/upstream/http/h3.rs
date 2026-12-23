@@ -48,7 +48,9 @@ impl Client {
         let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = TransportConfig::default();
-        transport.keep_alive_interval(Some(KEEP_ALIVE));
+        transport
+            .max_concurrent_bidi_streams(0_u32.into())
+            .keep_alive_interval(Some(KEEP_ALIVE));
         config.transport_config(Arc::new(transport));
         Ok(Self {
             config,

@@ -117,7 +117,10 @@ impl Plugin {
             "kcptun" => Ok(Self::KcpTun(Box::new(kcptun::Client::new(
                 serde_json::from_value(raw).map_err(invalid)?,
             )?))),
-            "jls" => Ok(Self::Jls(super::jls::Client::parse(raw)?)),
+            "jls" => Ok(Self::Jls(super::jls::Client::parse(
+                raw,
+                &options.client_fingerprint,
+            )?)),
             "shadow-tls" => {
                 let parsed: ShadowTlsPluginOptions =
                     serde_json::from_value(raw).map_err(|error| {
@@ -423,6 +426,7 @@ impl Shadowsocks {
         addresses
             .into_iter()
             .next()
+            .map(crate::egress::convert_ip4p)
             .ok_or(io::ErrorKind::AddrNotAvailable.into())
     }
 

@@ -44,7 +44,7 @@ mod client_hello {
     use crate::enums::SignatureScheme;
     use crate::msgs::base::{Payload, PayloadU8};
     use crate::msgs::ccs::ChangeCipherSpecPayload;
-    use crate::msgs::enums::{Compression, NamedGroup};
+    use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
     use crate::msgs::handshake::{
         CertificatePayloadTls13, CertificateRequestExtensions, CertificateRequestPayloadTls13,
         ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions, KeyShareEntry, Random,
@@ -123,8 +123,13 @@ mod client_hello {
         fn attempt_tls13_ticket_decryption(
             &mut self,
             ticket: &[u8],
+            go: bool,
         ) -> Option<persist::ServerSessionValue> {
-            if self.config.ticketer.enabled() {
+            if let (true, Some(ticketer)) = (go, &self.config.go_tickets) {
+                ticketer
+                    .decrypt(ticket)
+                    .and_then(|plain| super::super::go::session(&plain))
+            } else if self.config.ticketer.enabled() {
                 self.config
                     .ticketer
                     .decrypt(ticket)
@@ -153,17 +158,30 @@ mod client_hello {
                 ));
             }
 
+            if cx.common.is_quic()
+                && client_hello.early_data_request.is_some()
+                && client_hello.preshared_key_offer.is_none()
+            {
+                // Go checks this for QUIC only.
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::EarlyDataExtensionWithoutResumption,
+                ));
+            }
+
             sigschemes_ext.retain(SignatureScheme::supported_in_tls13);
 
-            let shares_ext = client_hello
-                .key_shares
-                .as_ref()
-                .ok_or_else(|| {
-                    cx.common.send_fatal_alert(
+            let go = cx.common.go.is_some();
+            let shares_ext = match &client_hello.key_shares {
+                Some(shares) => &shares[..],
+                None if go => &[],
+                None => {
+                    return Err(cx.common.send_fatal_alert(
                         AlertDescription::HandshakeFailure,
                         PeerIncompatible::KeyShareExtensionRequired,
-                    )
-                })?;
+                    ));
+                }
+            };
 
             if client_hello.has_keyshare_extension_with_duplicates() {
                 return Err(cx.common.send_fatal_alert(
@@ -315,12 +333,18 @@ mod client_hello {
 
                 for (i, psk_id) in psk_offer.identities.iter().enumerate() {
                     let maybe_resume_data = self
-                        .attempt_tls13_ticket_decryption(&psk_id.identity.0)
+                        .attempt_tls13_ticket_decryption(&psk_id.identity.0, go)
                         .map(|resumedata| {
                             resumedata.set_freshness(psk_id.obfuscated_ticket_age, now)
                         })
                         .filter(|resumedata| {
-                            hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
+                            hs::can_resume(
+                                go,
+                                self.suite.into(),
+                                &cx.data.sni,
+                                false,
+                                resumedata,
+                            )
                         });
 
                     let Some(resume) = maybe_resume_data else {
@@ -358,7 +382,9 @@ mod client_hello {
             } else {
                 // RFC 9149: if the client sent a ticket_request extension and the
                 // server has configured a max, honor the client's request.
-                self.send_tickets = if self.config.max_tls13_tickets > 0 {
+                self.send_tickets = if go {
+                    usize::from(self.config.go_tickets.is_some())
+                } else if self.config.max_tls13_tickets > 0 {
                     if let Some(req) = &client_hello.ticket_request {
                         let requested = usize::from(if resumedata.is_some() {
                             req.resumption_count
@@ -382,6 +408,15 @@ mod client_hello {
             }
 
             let full_handshake = resumedata.is_none();
+            if go
+                && full_handshake
+                && super::super::go::choose_scheme(server_key.get_key(), &sigschemes_ext).is_none()
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    PeerIncompatible::NoSignatureSchemesInCommon,
+                ));
+            }
             self.transcript.add_message(chm);
             let key_schedule = emit_server_hello(
                 &mut self.transcript,
@@ -412,7 +447,8 @@ mod client_hello {
             }
 
             let mut ocsp_response = server_key.get_ocsp();
-            let mut flight = HandshakeFlightTls13::new(&mut self.transcript);
+            let mut flight =
+                HandshakeFlightTls13::for_server(&mut self.transcript, cx.common);
             let doing_early_data = emit_encrypted_extensions(
                 &mut flight,
                 self.suite,
@@ -476,7 +512,43 @@ mod client_hello {
 
             cx.common.check_aligned_handshake()?;
             let key_schedule_traffic =
-                emit_finished_tls13(flight, &self.randoms, cx, key_schedule, &self.config);
+                emit_finished_tls13(flight, &self.randoms, cx, key_schedule, &self.config)?;
+
+            if let Some(size) = self
+                .config
+                .cover
+                .as_ref()
+                .map(|cover| cover.records[4])
+                .filter(|size| *size > 0)
+            {
+                // The client discards this empty record.
+                cx.common
+                    .send_padded(ContentType::ApplicationData, &[], size)?;
+            }
+
+            if go && !doing_client_auth && self.send_tickets > 0 {
+                // The client's Finished is predictable, so Go sends the ticket with ours.
+                let mut transcript = self.transcript.clone();
+                let verify_data =
+                    key_schedule_traffic.expect_client_finish(&transcript.current_hash());
+                let mut finished = Vec::new();
+                HandshakeMessagePayload(HandshakePayload::Finished(Payload::new(
+                    verify_data.as_ref(),
+                )))
+                .encode(&mut finished);
+                transcript.add(&finished);
+                let resumption = key_schedule_traffic.resumption(&transcript.current_hash());
+                let mut flight = HandshakeFlightTls13::for_server(&mut transcript, cx.common);
+                ExpectFinished::emit_ticket(
+                    &mut flight,
+                    self.suite,
+                    cx,
+                    &resumption,
+                    &self.config,
+                )?;
+                flight.finish(cx.common);
+                self.send_tickets = 0;
+            }
 
             if !doing_client_auth && self.config.send_half_rtt_data {
                 // Application data can be sent immediately after Finished, in one
@@ -562,6 +634,9 @@ mod client_hello {
             ..Default::default()
         });
 
+        if let Some(cover) = &config.cover {
+            randoms.server = cover.random;
+        }
         let server_hello = |random: [u8; 32], extensions| Message {
             version: ProtocolVersion::TLSv1_2,
             payload: MessagePayload::handshake(HandshakeMessagePayload(
@@ -658,6 +733,11 @@ mod client_hello {
                         supported_versions: Some(ProtocolVersion::TLSv1_3),
                         encrypted_client_hello: encrypted_client_hello
                             .map(|bytes| Payload::new(bytes.to_vec())),
+                        order: Some(vec![
+                            ExtensionType::SupportedVersions,
+                            ExtensionType::KeyShare,
+                            ExtensionType::EncryptedClientHello,
+                        ]),
                         ..Default::default()
                     },
                 }),
@@ -870,9 +950,11 @@ mod client_hello {
     ) -> Result<(), Error> {
         let message = construct_server_verify_message(&flight.transcript.current_hash());
 
-        let signer = signing_key
-            .choose_scheme(schemes)
-            .ok_or_else(|| {
+        let signer = match common.go {
+            Some(_) => super::super::go::choose_scheme(signing_key, schemes),
+            None => signing_key.choose_scheme(schemes),
+        };
+        let signer = signer.ok_or_else(|| {
                 common.send_fatal_alert(
                     AlertDescription::HandshakeFailure,
                     PeerIncompatible::NoSignatureSchemesInCommon,
@@ -897,7 +979,7 @@ mod client_hello {
         cx: &mut ServerContext<'_>,
         key_schedule: KeyScheduleHandshake,
         config: &ServerConfig,
-    ) -> KeyScheduleTrafficWithClientFinishedPending {
+    ) -> Result<KeyScheduleTrafficWithClientFinishedPending, Error> {
         let handshake_hash = flight.transcript.current_hash();
         let verify_data = key_schedule.sign_server_finish(&handshake_hash);
         let verify_data_payload = Payload::new(verify_data.as_ref());
@@ -907,16 +989,19 @@ mod client_hello {
         trace!("sending finished {fin:?}");
         flight.add(fin);
         let hash_at_server_fin = flight.transcript.current_hash();
-        flight.finish(cx.common);
+        match &config.cover {
+            Some(cover) => flight.finish_like(&cover.records, cx.common)?,
+            None => flight.finish(cx.common),
+        }
 
         // Now move to application data keys.  Read key change is deferred until
         // the Finish message is received & validated.
-        key_schedule.into_traffic_with_client_finished_pending(
+        Ok(key_schedule.into_traffic_with_client_finished_pending(
             hash_at_server_fin,
             &*config.key_log,
             &randoms.client,
             cx.common,
-        )
+        ))
     }
 }
 
@@ -1371,6 +1456,22 @@ impl ExpectFinished {
         config: &ServerConfig,
     ) -> Result<(), Error> {
         let secure_random = config.provider.secure_random;
+        if let (Some(_), Some(ticketer)) = (&cx.common.go, &config.go_tickets) {
+            // There is only one ticket per connection, so the nonce is empty.
+            let now = config.current_time()?;
+            let session = get_server_session_value(suite, resumption, cx, &[], now, 0);
+            if let Some(ticket) = super::go::ticket(&**ticketer, session) {
+                flight.add(HandshakeMessagePayload(
+                    HandshakePayload::NewSessionTicketTls13(NewSessionTicketPayloadTls13::new(
+                        super::go::TICKET_LIFETIME,
+                        rand::random_u32(secure_random)?,
+                        Vec::new(),
+                        ticket,
+                    )),
+                ));
+            }
+            return Ok(());
+        }
         let nonce = rand::random_vec(secure_random, 32)?;
         let age_add = rand::random_u32(secure_random)?;
 
@@ -1454,7 +1555,7 @@ impl State<ServerConnectionData> for ExpectFinished {
         let (key_schedule_traffic, resumption) =
             key_schedule_before_finished.into_traffic(self.transcript.current_hash());
 
-        let mut flight = HandshakeFlightTls13::new(&mut self.transcript);
+        let mut flight = HandshakeFlightTls13::for_server(&mut self.transcript, cx.common);
         for _ in 0..self.send_tickets {
             Self::emit_ticket(&mut flight, self.suite, cx, &resumption, &self.config)?;
         }

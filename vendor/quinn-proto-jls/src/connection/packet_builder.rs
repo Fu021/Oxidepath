@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
 use super::{Connection, SentFrames, spaces::SentPacket};
@@ -7,7 +6,7 @@ use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
-    packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+    packet::{Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
 };
 
 pub(super) struct PacketBuilder {
@@ -24,6 +23,8 @@ pub(super) struct PacketBuilder {
     /// frames
     pub(super) max_size: usize,
     pub(super) tag_len: usize,
+    /// Absolute position in the associated buffer where padding goes, instead of the end
+    pub(super) padding_start: Option<usize>,
     pub(super) _span: tracing::span::EnteredSpan,
 }
 
@@ -91,11 +92,8 @@ impl PacketBuilder {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
                 number,
-                spin: if conn.spin_enabled {
-                    conn.spin
-                } else {
-                    conn.rng.random()
-                },
+                // quic-go does not use the spin bit.
+                spin: false,
                 key_phase: conn.key_phase,
             },
             SpaceId::Data => Header::Long {
@@ -124,11 +122,6 @@ impl PacketBuilder {
             }),
         };
         let partial_encode = header.encode(buffer);
-        // ShadowQUIC reserves packets with the fixed bit clear for fallback,
-        // even when a peer advertises RFC 9287 support.
-        if !conn.config.shadowquic && conn.peer_params.grease_quic_bit && conn.rng.random() {
-            buffer[partial_encode.start] ^= FIXED_BIT;
-        }
 
         let (sample_size, tag_len) = if let Some(crypto) = &space.crypto {
             (
@@ -187,6 +180,7 @@ impl PacketBuilder {
             min_size,
             max_size,
             tag_len,
+            padding_start: None,
             ack_eliciting,
             _span: span,
         })
@@ -194,13 +188,13 @@ impl PacketBuilder {
 
     /// Append the minimum amount of padding to the packet such that, after encryption, the
     /// enclosing datagram will occupy at least `min_size` bytes
-    pub(super) fn pad_to(&mut self, min_size: u16) {
+    pub(super) fn pad_to(&mut self, min_size: usize) {
         // The datagram might already have a larger minimum size than the caller is requesting, if
         // e.g. we're coalescing packets and have populated more than `min_size` bytes with packets
         // already.
         self.min_size = Ord::max(
             self.min_size,
-            self.datagram_start + (min_size as usize) - self.tag_len,
+            (self.datagram_start + min_size).saturating_sub(self.tag_len),
         );
     }
 
@@ -211,59 +205,55 @@ impl PacketBuilder {
         sent: Option<SentFrames>,
         buffer: &mut Vec<u8>,
     ) {
-        let ack_eliciting = self.ack_eliciting;
-        let exact_number = self.exact_number;
-        let space_id = self.space;
+        let (exact_number, space_id, ack_eliciting) =
+            (self.exact_number, self.space, self.ack_eliciting);
         let (size, padded) = self.finish(conn, now, buffer);
-        let Some(sent) = sent else {
-            return;
-        };
-
-        let size = match padded || ack_eliciting {
-            true => size as u16,
-            false => 0,
-        };
-
-        let packet = SentPacket {
-            path_generation: conn.path.generation(),
-            largest_acked: sent.largest_acked,
-            time_sent: now,
+        track(
+            now,
+            conn,
+            sent,
+            (space_id, exact_number, ack_eliciting),
             size,
-            ack_eliciting,
-            retransmits: sent.retransmits,
-            stream_frames: sent.stream_frames,
-        };
+            padded,
+        );
+    }
 
-        conn.path
-            .sent(exact_number, packet, &mut conn.spaces[space_id]);
-        conn.stats.path.sent_packets += 1;
-        conn.reset_keep_alive(now);
-        if size != 0 {
-            if ack_eliciting {
-                conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
-                if conn.permit_idle_reset {
-                    conn.reset_idle_timeout(now, space_id);
-                }
-                conn.permit_idle_reset = false;
-            }
-            conn.set_loss_detection_timer(now);
-            conn.path.pacing.on_transmit(size);
+    /// Complete the packet except for encryption, so that padding can still be added
+    pub(super) fn hold(mut self, sent: Option<SentFrames>, buffer: &mut Vec<u8>) -> HeldPacket {
+        let padded = self.pad(buffer);
+        buffer.resize(buffer.len() + self.tag_len, 0);
+        HeldPacket {
+            builder: self,
+            sent,
+            end: buffer.len(),
+            padded,
         }
+    }
+
+    /// Append padding up to `min_size`, returning whether there was any
+    fn pad(&mut self, buffer: &mut Vec<u8>) -> bool {
+        let missing = self.min_size.saturating_sub(buffer.len());
+        if missing != 0 {
+            let end = buffer.len();
+            insert_padding(buffer, self.padding_start.unwrap_or(end), missing);
+        }
+        missing != 0
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added
     pub(super) fn finish(
-        self,
+        mut self,
         conn: &mut Connection,
         now: Instant,
         buffer: &mut Vec<u8>,
     ) -> (usize, bool) {
-        let pad = buffer.len() < self.min_size;
-        if pad {
-            trace!("PADDING * {}", self.min_size - buffer.len());
-            buffer.resize(self.min_size, 0);
-        }
+        let padded = self.pad(buffer);
+        buffer.resize(buffer.len() + self.tag_len, 0);
+        (self.encrypt(conn, now, buffer), padded)
+    }
 
+    /// Encrypt the packet that ends with `buffer`, returning its length
+    fn encrypt(self, conn: &mut Connection, now: Instant, buffer: &mut [u8]) -> usize {
         let space = &conn.spaces[self.space];
         let (header_crypto, packet_crypto) = if let Some(crypto) = &space.crypto {
             (&*crypto.header.local, &*crypto.packet.local)
@@ -280,7 +270,6 @@ impl PacketBuilder {
             "Mismatching crypto tag len"
         );
 
-        buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
         self.partial_encode.finish(
@@ -299,6 +288,92 @@ impl PacketBuilder {
             conn.orig_rem_cid,
         );
 
-        (len, pad)
+        len
+    }
+}
+
+/// A packet that precedes others in its datagram and takes the padding of all of them
+///
+/// quic-go pads the Initial packet, whose length is visible, rather than the last one.
+pub(super) struct HeldPacket {
+    builder: PacketBuilder,
+    sent: Option<SentFrames>,
+    end: usize,
+    padded: bool,
+}
+
+impl HeldPacket {
+    /// Encrypt the packet once the datagram, which has to fill `min_size`, is complete
+    pub(super) fn finish_and_track(
+        mut self,
+        now: Instant,
+        conn: &mut Connection,
+        min_size: usize,
+        buffer: &mut Vec<u8>,
+    ) {
+        let missing = (self.builder.datagram_start + min_size).saturating_sub(buffer.len());
+        if missing != 0 {
+            let start = self.builder.padding_start;
+            insert_padding(buffer, start.unwrap_or(self.end - self.builder.tag_len), missing);
+            self.end += missing;
+            self.padded = true;
+        }
+        let packet = (
+            self.builder.space,
+            self.builder.exact_number,
+            self.builder.ack_eliciting,
+        );
+        let size = self.builder.encrypt(conn, now, &mut buffer[..self.end]);
+        track(now, conn, self.sent, packet, size, self.padded);
+    }
+}
+
+fn insert_padding(buffer: &mut Vec<u8>, position: usize, count: usize) {
+    trace!("PADDING * {}", count);
+    buffer.resize(buffer.len() + count, 0);
+    buffer[position..].rotate_right(count);
+}
+
+fn track(
+    now: Instant,
+    conn: &mut Connection,
+    sent: Option<SentFrames>,
+    (space_id, exact_number, ack_eliciting): (SpaceId, u64, bool),
+    size: usize,
+    padded: bool,
+) {
+    let Some(sent) = sent else {
+        return;
+    };
+
+    let size = match padded || ack_eliciting {
+        true => size as u16,
+        false => 0,
+    };
+
+    let packet = SentPacket {
+        path_generation: conn.path.generation(),
+        largest_acked: sent.largest_acked,
+        time_sent: now,
+        size,
+        ack_eliciting,
+        retransmits: sent.retransmits,
+        stream_frames: sent.stream_frames,
+    };
+
+    conn.path
+        .sent(exact_number, packet, &mut conn.spaces[space_id]);
+    conn.stats.path.sent_packets += 1;
+    conn.reset_keep_alive(now);
+    if size != 0 {
+        if ack_eliciting {
+            conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+            if conn.permit_idle_reset {
+                conn.reset_idle_timeout(now, space_id);
+            }
+            conn.permit_idle_reset = false;
+        }
+        conn.set_loss_detection_timer(now);
+        conn.path.pacing.on_transmit(size);
     }
 }

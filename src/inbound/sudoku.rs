@@ -9,6 +9,8 @@ use tokio::{
 };
 
 use crate::{
+    config::LogLevel,
+    logging::log,
     runtime::Snapshot,
     tunnel::{
         inner,
@@ -152,7 +154,12 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
+        let client = peer.source;
+        log(LogLevel::Debug, || format!("[Sudoku] accepted {client}"));
         if let Some(error) = &self.rejected {
+            log(LogLevel::Debug, || {
+                format!("[Sudoku] handshake failed from {client}: invalid config: {error}")
+            });
             return Err(invalid(format!("invalid config: {error}")));
         }
         let deadline = Instant::now() + self.timeout;
@@ -200,7 +207,8 @@ impl Server {
                         prefix = header;
                         buffered = rest;
                     }
-                    Err((recorded, _)) => {
+                    Err((recorded, error)) => {
+                        suspicious(&stream, client, "invalid http header: ", &error);
                         return self.fall_back(stream, recorded, snapshot).await;
                     }
                 }
@@ -213,6 +221,7 @@ impl Server {
         {
             Ok(session) => session,
             Err(rejected) => {
+                suspicious(&rejected.io, client, rejected.stage, &rejected.error);
                 return self
                     .fall_back(rejected.io, rejected.recorded, snapshot)
                     .await;
@@ -227,7 +236,15 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (kind, payload) = session.read_session().await?;
+        let (kind, payload) = session.read_session().await.inspect_err(|error| {
+            log(LogLevel::Warning, || {
+                format!(
+                    "[Sudoku] read session failed from {}: {}",
+                    peer.source,
+                    describe(None, error)
+                )
+            });
+        })?;
         match kind {
             KIP_OPEN_TCP => {
                 let (target, _) = sudoku::decode_address(&payload)
@@ -322,6 +339,26 @@ impl<W: AsyncWrite + Unpin + Send> DatagramReply for Reply<W> {
         if self.0.write_all(buffer).await.is_ok() {
             let _ = self.0.flush().await;
         }
+    }
+}
+
+fn suspicious(stream: &TcpStream, client: SocketAddr, stage: &str, error: &io::Error) {
+    log(LogLevel::Warning, || {
+        format!(
+            "[Sudoku] suspicious handshake from {client}: {stage}{}",
+            describe(stream.local_addr().ok().zip(Some(client)), error)
+        )
+    });
+}
+
+/// `error` as Go words it for a read between the local and the client address.
+fn describe(addresses: Option<(SocketAddr, SocketAddr)>, error: &io::Error) -> String {
+    match (error.kind(), addresses) {
+        (io::ErrorKind::UnexpectedEof, _) => "EOF".to_owned(),
+        (io::ErrorKind::TimedOut, Some((local, client))) => {
+            format!("read tcp {local}->{client}: i/o timeout")
+        }
+        _ => error.to_string(),
     }
 }
 

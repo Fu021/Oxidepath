@@ -11,11 +11,10 @@ fn oversized_cached_initial_token() {
     for (token_len, mtu, fits) in [
         (0, 1200, true),
         (1080, 1200, true),
-        // The 40-byte header overhead and 16-byte tag leave exactly 25 bytes
-        // for frames with a 1119-byte token, enough for CONNECTION_CLOSE.
+        // The 41-byte header overhead and 16-byte tag leave exactly 25 bytes
+        // for frames with a 1118-byte token, enough for CONNECTION_CLOSE.
         (1118, 1200, true),
-        (1119, 1200, true),
-        (1120, 1200, false),
+        (1119, 1200, false),
         (1140, 1200, false),
         (1200, 1200, false),
         (1200, 1500, true),
@@ -24,6 +23,9 @@ fn oversized_cached_initial_token() {
         Arc::get_mut(&mut config.transport)
             .unwrap()
             .initial_mtu(mtu);
+        config.initial_dst_cid_provider(Arc::new(|| {
+            RandomConnectionIdGenerator::new(20).generate_cid()
+        }));
         config
             .token_store
             .insert("localhost", vec![0; token_len].into());
@@ -59,8 +61,7 @@ fn oversized_retry_token() {
     for (token_len, fits) in [
         (64, true),
         (1118, true),
-        (1119, true),
-        (1120, false),
+        (1119, false),
         (1140, false),
         (1200, false),
     ] {

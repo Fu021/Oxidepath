@@ -8,8 +8,8 @@ use std::{
 
 use hyper::{Method, Request, Response, body::Bytes};
 use quinn::{
-    Connection, Endpoint, EndpointConfig, Runtime, TokioRuntime, TransportConfig,
-    congestion::BbrProfile, crypto::rustls::QuicServerConfig,
+    Connection, Endpoint, Runtime, TokioRuntime, congestion::BbrProfile,
+    crypto::rustls::QuicServerConfig,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls::ServerConfig;
@@ -18,7 +18,12 @@ use super::{
     DEFAULT_UDP_MTU, MAX_ADDRESS, MAX_DATAGRAM, MAX_PADDING, Obfuscation, ReceiveWindows, brutal,
     padding, parse_datagram, read_string, read_varint, send_datagram, write_string,
 };
-use crate::tunnel::{Target, udp_fragments::Fragment, udp_fragments::Reassembly};
+use crate::tunnel::{
+    Target,
+    quic::{UNLIMITED_STREAMS, datagram_transport},
+    udp_fragments::Fragment,
+    udp_fragments::Reassembly,
+};
 
 pub(crate) struct Server {
     quic: quinn::ServerConfig,
@@ -46,9 +51,9 @@ impl Server {
     pub(crate) fn new(tls: ServerConfig, options: Options) -> io::Result<Self> {
         let tls = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut quic = quinn::ServerConfig::with_crypto(Arc::new(tls));
-        let mut transport = TransportConfig::default();
+        let mut transport = datagram_transport();
         transport
-            .max_concurrent_bidi_streams(1024_u32.into())
+            .max_concurrent_bidi_streams(UNLIMITED_STREAMS)
             .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .stream_receive_window(options.windows.stream)
@@ -94,7 +99,7 @@ impl Server {
             socket = obfuscation.wrap(socket, None);
         }
         Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
+            crate::tunnel::quic::endpoint_config(crate::egress::SocketOptions::default()),
             Some(self.quic.clone()),
             socket,
             Arc::new(TokioRuntime),

@@ -12,13 +12,16 @@ use std::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_server, dial_via_proxy, statistics::make_id},
+    tunnel::{
+        BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, go_stage, server_error,
+        statistics::make_id,
+    },
 };
 
 use super::{
@@ -176,7 +179,7 @@ impl GostRelay {
         udp: bool,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let (mut stream, remote) = if self.dialer_proxy.is_empty() {
-            let (stream, remote) = dial_server(
+            let (stream, remote) = dial_endpoint_with(
                 &self.server,
                 config,
                 resolver.map(Arc::as_ref),
@@ -228,13 +231,16 @@ impl GostRelay {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
         udp: bool,
-        deadline: Option<Instant>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        let send = self.send_request(target, config, resolver, udp);
-        let (stream, remote) = match deadline {
-            Some(limit) => timeout_at(limit, send).await??,
-            None => send.await?,
+        let send = go_stage(self.send_request(target, config, resolver, udp));
+        let label = if udp {
+            "udp connect error"
+        } else {
+            "connect error"
         };
+        let (stream, remote) = send
+            .await
+            .map_err(|error| server_error(&self.server, label, error))?;
         // Since mihomo v1.19.35 the response is read on the first read: GOST sends it
         // with the target's first bytes, so waiting for it here would stall client-first
         // protocols.
@@ -273,20 +279,9 @@ impl GostRelay {
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         timeout(
             Duration::from_secs(10),
-            self.open(target, config, resolver, false, None),
+            self.open(target, config, resolver, false),
         )
         .await?
-    }
-
-    pub async fn connect_routed(
-        &self,
-        target: &Target,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-        deadline: Instant,
-    ) -> io::Result<(BoxedProxyStream, IpAddr)> {
-        self.open(target, config, resolver, false, Some(deadline))
-            .await
     }
 
     pub async fn associate(
@@ -294,13 +289,12 @@ impl GostRelay {
         address: SocketAddr,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-        deadline: Option<Instant>,
     ) -> io::Result<Association> {
         let target = Target {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        let (stream, _) = self.open(&target, config, resolver, true, deadline).await?;
+        let (stream, _) = self.open(&target, config, resolver, true).await?;
         let (read, write) = tokio::io::split(stream);
         let framed = LengthDelimitedCodec::builder()
             .length_field_type::<u16>()

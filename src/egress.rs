@@ -72,7 +72,8 @@ pub(crate) fn configure(defaults: &Defaults) {
     DEFAULT_MARK.store(defaults.routing_mark as u32, Ordering::Relaxed);
 }
 
-fn convert_ip4p(address: SocketAddr) -> SocketAddr {
+/// The server address behind an IP4P one, which carries an IPv4 address and port.
+pub(crate) fn convert_ip4p(address: SocketAddr) -> SocketAddr {
     if IP4P_CONVERT.load(Ordering::Relaxed)
         && let SocketAddr::V6(v6) = address
     {
@@ -80,7 +81,16 @@ fn convert_ip4p(address: SocketAddr) -> SocketAddr {
         if octets[0] == 0x20 && octets[1] == 0x01 && octets[2] == 0x00 && octets[3] == 0x00 {
             let port = u16::from_be_bytes([octets[10], octets[11]]);
             let ip = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-            return SocketAddr::from((ip, port));
+            let converted = SocketAddr::from((ip, port));
+            // mihomo formats the 16 address bytes as a string.
+            let message = [
+                b"Convert IP4P address ",
+                &octets[..],
+                format!(" to {converted}").as_bytes(),
+            ]
+            .concat();
+            crate::logging::print_bytes(crate::config::LogLevel::Debug, &message);
+            return converted;
         }
     }
     address
@@ -441,6 +451,25 @@ pub(crate) fn configure_socket(
         }
     }
     Ok(())
+}
+
+/// The largest UDP payload that the route to `address` carries in one piece, if known.
+#[cfg(target_os = "linux")]
+pub(crate) fn route_payload(address: SocketAddr, options: SocketOptions<'_>) -> Option<usize> {
+    let socket = std::net::UdpSocket::bind(udp_address(address)).ok()?;
+    configure_socket(SockRef::from(&socket), address, options).ok()?;
+    socket.connect(address).ok()?;
+    let (mtu, headers) = if address.is_ipv4() {
+        (rustix::net::sockopt::ip_mtu(&socket).ok()?, 28)
+    } else {
+        (rustix::net::sockopt::ipv6_mtu(&socket).ok()?, 48)
+    };
+    (mtu as usize).checked_sub(headers)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn route_payload(_: SocketAddr, _: SocketOptions<'_>) -> Option<usize> {
+    None
 }
 
 #[cfg(not(target_os = "linux"))]

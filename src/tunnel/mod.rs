@@ -1,6 +1,7 @@
 pub(crate) mod anytls;
 mod brutal;
 pub(crate) mod buffer;
+pub(crate) mod go_error;
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod hysteria;
@@ -29,6 +30,7 @@ pub(crate) mod ssr;
 pub(crate) mod statistics;
 pub(crate) mod sudoku;
 pub(crate) mod tcp_relay;
+pub(crate) mod tls_cbc;
 pub(crate) mod tlsmirror;
 pub(crate) mod trusttunnel;
 pub(crate) mod tuic;
@@ -42,6 +44,7 @@ pub(crate) mod websocket;
 pub(crate) mod xudp;
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     io,
     net::{IpAddr, SocketAddr},
@@ -140,7 +143,7 @@ pub(crate) trait ProxyIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<Io: AsyncRead + AsyncWrite + Unpin + Send> ProxyIo for Io {}
 
-pub(crate) type WrappedStream<Io> = Either<Box<jls::Stream<Io>>, tokio::io::DuplexStream>;
+pub(crate) type WrappedStream<Io> = Either<Box<shaped_tls::Stream<Io>>, tokio::io::DuplexStream>;
 pub(crate) type BoxedProxyStream = Box<dyn ProxyIo>;
 
 tokio::task_local! {
@@ -178,9 +181,24 @@ fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
 
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 
+struct Dial {
+    /// When the dial gives up, so that the stage in progress reports its own timeout.
+    deadline: Instant,
+    /// The addresses of its last TCP connection, which Go's socket errors name.
+    socket: Cell<Option<(SocketAddr, SocketAddr)>>,
+}
+
+impl Dial {
+    fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            socket: Cell::new(None),
+        }
+    }
+}
+
 tokio::task_local! {
-    /// When the current dial gives up, so that the stage in progress reports its own timeout.
-    static DIAL_DEADLINE: Instant;
+    static DIAL: Dial;
     /// Where the current dial logs its failed attempts.
     static DIAL_REPORT: Arc<DialReport>;
 }
@@ -214,19 +232,54 @@ where
 
     let deadline = Instant::now() + DIAL_BUDGET;
     let dial = retry_dial(attempt, retryable_dial_error, Some(deadline));
-    timeout_at(deadline + GRACE, DIAL_DEADLINE.scope(deadline, dial)).await?
+    timeout_at(deadline + GRACE, DIAL.scope(Dial::until(deadline), dial))
+        .await
+        .map_err(|_| crate::dns::deadline_exceeded())?
 }
 
-/// Runs one stage of a dial within the deadline of [`DIAL_DEADLINE`], if there is one.
+/// Runs one stage of a dial within the deadline of [`DIAL`], if there is one.
 async fn within_dial<Value>(
     stage: impl Future<Output = io::Result<Value>>,
     expired: impl FnOnce() -> io::Error,
 ) -> io::Result<Value> {
-    match DIAL_DEADLINE.try_with(|deadline| *deadline) {
+    match DIAL.try_with(|dial| dial.deadline) {
         Ok(deadline) => timeout_at(deadline, stage)
             .await
             .unwrap_or_else(|_| Err(expired())),
         Err(_) => stage.await,
+    }
+}
+
+/// 完成一次对节点服务器的建连，失败时像 mihomo 的出站一样包装为 `<服务器> connect error: …`。
+/// 拨号期限先到时由正在进行的阶段报告，因此这里稍晚于 [`within_dial`] 的各阶段到期。
+pub(crate) fn reach_server<Value>(
+    endpoint: &Target,
+    connect: impl Future<Output = io::Result<Value>>,
+) -> impl Future<Output = io::Result<Value>> {
+    let stage = go_stage(connect);
+    async move { stage.await.map_err(|error| connect_error(endpoint, error)) }
+}
+
+/// 完成拨号的一个阶段，失败时给出 Go 的错误文本。
+///
+/// 各阶段层层嵌套，因此先移到堆上再返回，否则外层状态机要为每一层各留一份空间。
+pub(crate) fn go_stage<Value>(
+    stage: impl Future<Output = io::Result<Value>>,
+) -> impl Future<Output = io::Result<Value>> {
+    const MARGIN: Duration = Duration::from_millis(10);
+
+    let stage = Box::pin(stage);
+    async move {
+        let result = match DIAL.try_with(|dial| dial.deadline + MARGIN) {
+            Ok(deadline) => timeout_at(deadline, stage)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+            Err(_) => stage.await,
+        };
+        result.map_err(|error| {
+            let socket = DIAL.try_with(|dial| dial.socket.get()).ok().flatten();
+            go_error::socket_error(error, socket)
+        })
     }
 }
 
@@ -247,14 +300,11 @@ fn notify_groups_success(snapshot: &Snapshot, selection: &Selection) {
 }
 
 fn auto_group_retryable(error: &io::Error) -> bool {
-    !matches!(
-        error.kind(),
-        io::ErrorKind::PermissionDenied
-            | io::ErrorKind::Unsupported
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NotFound
-            | io::ErrorKind::InvalidInput
-    )
+    retryable_dial_error(error)
+        && !matches!(
+            error.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        )
 }
 
 pub(crate) async fn dial(
@@ -295,15 +345,6 @@ pub(crate) async fn dial(
                     {
                         Ok((rejected(false), IpAddr::from([0, 0, 0, 0])))
                     }
-                    Policy::Proxy(proxy) if matches!(proxy.as_ref(), Entry::GostRelay(_)) => {
-                        let Entry::GostRelay(relay) = proxy.as_ref() else {
-                            unreachable!()
-                        };
-                        relay
-                            .connect_routed(&route.target, config, resolver, deadline)
-                            .await
-                            .map(|(stream, remote)| (chained_stream(stream), remote))
-                    }
                     policy => {
                         dial_checked(
                             policy,
@@ -338,23 +379,16 @@ pub(crate) async fn dial(
             }
             Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut)))
         };
-        let open = DIAL_DEADLINE.scope(Instant::now() + DIAL_BUDGET, open);
+        let open = DIAL.scope(Dial::until(Instant::now() + DIAL_BUDGET), open);
         return match limit {
-            Some(limit) => timeout(limit, open).await?,
+            Some(limit) => timeout(limit, open)
+                .await
+                .map_err(|_| crate::dns::deadline_exceeded())?,
             None => open.await,
         };
     }
 
     let policy = &route.selection.policy;
-    if let Policy::Proxy(proxy) = policy
-        && let Entry::GostRelay(relay) = proxy.as_ref()
-    {
-        let (stream, remote) = retry_gost_handshake(|deadline| {
-            relay.connect_routed(&route.target, config, resolver, deadline)
-        })
-        .await?;
-        return Ok((chained_stream(stream), remote));
-    }
     let detector = config.outbounds.policy_loopback(policy);
     if let (Some(detector), Some(source)) = (detector, route.source) {
         detector.check_connection(source, &route_label(&route.target))?;
@@ -363,14 +397,16 @@ pub(crate) async fn dial(
         let attempt = || dial_policy(policy, &route.target, config, resolver);
         if matches!(policy, Policy::Direct | Policy::Compatible) || policy.direct_node().is_some() {
             retry_within_budget(attempt).await
-        } else if let Policy::Proxy(proxy) = policy {
-            retry_proxy_handshake(proxy, attempt).await
+        } else if let Policy::Proxy(_) = policy {
+            retry_proxy_dial(attempt).await
         } else {
             attempt().await
         }
     };
     let result = match limit {
-        Some(limit) => timeout(limit, open).await?,
+        Some(limit) => timeout(limit, open)
+            .await
+            .map_err(|_| crate::dns::deadline_exceeded())?,
         None => open.await,
     };
     if let (Ok((stream, _)), Some(detector)) = (&result, detector) {
@@ -379,82 +415,30 @@ pub(crate) async fn dial(
     result
 }
 
-pub(crate) async fn retry_gost_handshake<Value, Attempt>(
-    attempt: impl Fn(Instant) -> Attempt,
-) -> io::Result<Value>
-where
-    Attempt: Future<Output = io::Result<Value>>,
-{
-    let deadline = Instant::now() + DIAL_BUDGET;
-    retry_dial(
-        || attempt(deadline),
-        retryable_handshake_error,
-        Some(deadline),
-    )
-    .await
-}
-
-pub(crate) async fn retry_proxy_handshake<Value, Attempt>(
-    proxy: &Entry,
+/// Dials through a proxy, retrying like mihomo's tunnel does for all of them. Protocols that send
+/// their request lazily only fail here when the connection does, those with a handshake also on its
+/// failure.
+pub(crate) async fn retry_proxy_dial<Value, Attempt>(
     attempt: impl Fn() -> Attempt,
 ) -> io::Result<Value>
 where
     Attempt: Future<Output = io::Result<Value>>,
 {
-    // The callers of all protocols share one state machine, so it must not embed the attempts.
-    let attempt = || Box::pin(attempt());
-    match proxy {
-        Entry::Hysteria2(_) => hysteria2::retry_handshake(attempt).await,
-        Entry::Mux(mux) if mux.uses_brutal() => {
-            retry_dial(
-                attempt,
-                |error| error.kind() == io::ErrorKind::ConnectionRefused,
-                None,
-            )
-            .await
-        }
-        // mihomo's tunnel retries every proxy dial. Protocols that send their request lazily only
-        // fail here when the TCP connection does, those with a handshake also on its failure.
-        Entry::Http(_)
-        | Entry::Socks5(_)
-        | Entry::ZeroTier(_)
-        | Entry::Tailscale(_)
-        | Entry::AnyTls(_)
-        | Entry::Trojan(_)
-        | Entry::Shadowsocks(_)
-        | Entry::Snell(_)
-        | Entry::Ssh(_)
-        | Entry::Ssr(_)
-        | Entry::Mieru(_)
-        | Entry::Sudoku(_)
-        | Entry::TrustTunnel(_)
-        | Entry::Vless(_)
-        | Entry::Vmess(_) => retry_within_budget(attempt).await,
-        _ => attempt().await,
-    }
+    retry_within_budget(|| go_stage(attempt())).await
 }
 
 /// mihomo retries every dial error except unresolvable targets, unusable address families and
 /// loopback rejections.
 fn retryable_dial_error(error: &io::Error) -> bool {
-    !matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::AddrNotAvailable | io::ErrorKind::PermissionDenied
-    )
-}
-
-fn retryable_handshake_error(error: &io::Error) -> bool {
-    // A complete GOST Relay refusal ends this dial. Truncated or malformed replies can recover.
-    matches!(
-        error.kind(),
-        io::ErrorKind::InvalidData
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::TimedOut
-    )
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::AddrNotAvailable => false,
+        // Refusals of servers and of the system are retried, those of our own rules are not.
+        io::ErrorKind::PermissionDenied => {
+            error.raw_os_error().is_some()
+                || error.get_ref().is_some() && !crate::outbound::loopback::is_rejection(error)
+        }
+        _ => true,
+    }
 }
 
 async fn retry_dial<Value, Attempt>(
@@ -543,6 +527,15 @@ async fn dial_checked(
 }
 
 pub(crate) async fn dial_policy(
+    policy: &Policy,
+    target: &Target,
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+) -> io::Result<(TcpTunnel, IpAddr)> {
+    go_stage(dial_policy_stream(policy, target, config, resolver)).await
+}
+
+async fn dial_policy_stream(
     policy: &Policy,
     target: &Target,
     config: &Arc<Config>,
@@ -975,6 +968,10 @@ pub(crate) fn resolve_error(error: io::Error) -> io::Error {
 
 /// mihomo 出站的 `fmt.Errorf("%s connect error: %w", addr, err)`，`addr` 为配置的服务器和端口。
 fn connect_error(endpoint: &Target, error: io::Error) -> io::Error {
+    server_error(endpoint, "connect error", error)
+}
+
+pub(crate) fn server_error(endpoint: &Target, label: &str, error: io::Error) -> io::Error {
     let host = if endpoint.host.contains(':') {
         format!("[{}]", endpoint.host)
     } else {
@@ -982,7 +979,7 @@ fn connect_error(endpoint: &Target, error: io::Error) -> io::Error {
     };
     io::Error::new(
         error.kind(),
-        format!("{host}:{} connect error: {error}", endpoint.port),
+        format!("{host}:{} {label}: {error}", endpoint.port),
     )
 }
 
@@ -1039,10 +1036,21 @@ async fn dial_tcp(
         .await
         .map_err(|error| dial_error(&addresses, error))?;
     stream.set_nodelay(true)?;
+    let _ = DIAL.try_with(|dial| {
+        let local = stream.local_addr().ok();
+        dial.socket.set(local.map(|local| (local, address)));
+    });
     if proxy {
         crate::outbound::mux::brutal::connected(&stream);
     }
     Ok((stream, address.ip().to_canonical()))
+}
+
+/// Logs a destination in the fake-IP range that no name maps to.
+pub(crate) fn log_unmapped(error: &io::Error) {
+    crate::logging::log(crate::config::LogLevel::Debug, || {
+        format!("[Metadata PreHandle] error: {error}")
+    });
 }
 
 pub(crate) async fn route_target(
@@ -1059,7 +1067,18 @@ pub(crate) async fn route_target(
         .ok()
         .map(|address| address.to_canonical());
     let mapping = match literal.zip(resolver) {
-        Some((address, resolver)) => resolver.recover_host(address)?,
+        Some((address, resolver)) => resolver.recover_host(address).inspect_err(|error| {
+            log_unmapped(error);
+            if matches!(network, Network::Tcp) {
+                crate::logging::log(crate::config::LogLevel::Debug, || {
+                    format!(
+                        "[Metadata PreHandle] failed to sniff a domain for connection {} --> {}, give up",
+                        source.address,
+                        SocketAddr::new(address, target.port)
+                    )
+                });
+            }
+        })?,
         None => None,
     };
     let (host, destination, dial_ip) = match &mapping {

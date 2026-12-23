@@ -16,7 +16,7 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, anytls, check_dialer_cycle, dial_endpoint_with,
-        dial_via_proxy, statistics::make_id, uot,
+        dial_via_proxy, go_stage, statistics::make_id, uot,
     },
 };
 
@@ -200,6 +200,11 @@ impl AnyTls {
                 Ok((Either::Right(stream), peer))
             }
         });
+        let connect = async {
+            go_stage(connect).await.map_err(|error| {
+                io::Error::new(error.kind(), format!("failed to create session: {error}"))
+            })
+        };
         self.session
             .open(destination, &self.password, connect)
             .await
@@ -247,9 +252,13 @@ impl Transport {
             options
                 .restls_opts
                 .client(server, &options.client_fingerprint, tls_options, true)?;
-        if let Some(client) =
-            super::jls::client(options.jls_opts.as_ref(), server, tls_options.alpn, true)?
-        {
+        if let Some(client) = super::jls::client(
+            options.jls_opts.as_ref(),
+            server,
+            tls_options.alpn,
+            &options.client_fingerprint,
+            true,
+        )? {
             if version != 0 || restls.is_some() {
                 return Err(super::group::invalid(
                     "security modes are mutually exclusive",
@@ -278,24 +287,21 @@ impl Transport {
             )?)));
         }
         let ech = options.ech_opts.parse(server)?;
+        let gate = tls::PinGate::new(&options.fingerprint)
+            .with_client_fingerprint(&options.client_fingerprint);
         if let Some(profile) = tls_fingerprint::Profile::parse(&options.client_fingerprint)? {
-            return Ok(Self::Fingerprint(tls_fingerprint::Client::new(
-                server,
-                directory,
-                tls_options,
-                profile,
-                ech,
-                false,
-            )?));
+            return Ok(Self::Fingerprint(
+                tls_fingerprint::Client::new(server, directory, tls_options, profile, ech, false)?
+                    .with_pin(gate),
+            ));
         }
         match ech {
-            Some(source) => Ok(Self::Ech(Box::new(tls::EchClient::new(
-                server,
-                directory,
-                tls_options,
-                source,
-            )?))),
-            None => Ok(Self::Tls(tls::Client::new(server, directory, tls_options)?)),
+            Some(source) => Ok(Self::Ech(Box::new(
+                tls::EchClient::new(server, directory, tls_options, source)?.with_pin(gate),
+            ))),
+            None => Ok(Self::Tls(
+                tls::Client::new(server, directory, tls_options)?.with_pin(gate),
+            )),
         }
     }
 

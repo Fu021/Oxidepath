@@ -116,14 +116,17 @@ pub trait CapturesClientHello: fmt::Debug + Send + Sync {
 ///
 /// The input bytes are the encoded TLS handshake message, including its
 /// handshake header and excluding any record-layer header. The first
-/// implementation only permits changing the legacy session id bytes; all other
-/// ClientHello bytes must remain unchanged. This mirrors the uTLS/Xray REALITY
-/// flow without exposing rustls key exchange internals or allowing arbitrary
-/// ClientHello rewrites.
+/// implementation only permits changing the random and legacy session id bytes;
+/// all other ClientHello bytes must remain unchanged. This mirrors the uTLS/Xray
+/// REALITY and JLS flows without exposing rustls key exchange internals or
+/// allowing arbitrary ClientHello rewrites.
 pub trait FinalizesClientHello: fmt::Debug + Send + Sync {
     /// Finalize the encoded ClientHello before it is captured, added to the
     /// transcript, or written to the peer.
     fn finalize_client_hello(&self, bytes: &mut Vec<u8>) -> Result<(), Error>;
+
+    /// Observes the encoded ServerHello before the client acts on it.
+    fn observe_server_hello(&self, _bytes: &[u8]) {}
 }
 
 /// Receives the X25519 key share material used in the ClientHello.
@@ -820,9 +823,12 @@ impl ClientHelloRawExtension {
                 "ClientHello raw extension payload cannot exceed 65535 bytes".into(),
             ));
         }
+        // rustls names the last two without implementing them; browser profiles send them.
         if !matches!(
             ExtensionType::from(extension_type),
             ExtensionType::Unknown(_)
+                | ExtensionType::NextProtocolNegotiation
+                | ExtensionType::ChannelId
         ) {
             return Err(Error::General(
                 "ClientHello raw extension type must be unknown".into(),

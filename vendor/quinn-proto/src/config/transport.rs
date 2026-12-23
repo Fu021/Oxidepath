@@ -48,6 +48,7 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    pub(crate) max_datagram_frame_size: u16,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
@@ -322,6 +323,14 @@ impl TransportConfig {
         self
     }
 
+    /// Largest DATAGRAM frame that the peer is told it may send
+    ///
+    /// Only announced while [`Self::datagram_receive_buffer_size`] accepts datagrams.
+    pub fn max_datagram_frame_size(&mut self, value: u16) -> &mut Self {
+        self.max_datagram_frame_size = value;
+        self
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
@@ -389,27 +398,31 @@ impl TransportConfig {
 
 impl Default for TransportConfig {
     fn default() -> Self {
-        const EXPECTED_RTT: u32 = 100; // ms
-        const MAX_STREAM_BANDWIDTH: u32 = 12500 * 1000; // bytes/s
-        // Window size needed to avoid pipeline
-        // stalls
-        const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
+        // The values that quic-go falls back to
+        const STREAM_RWND: u32 = 2 * 1024 * 1024;
+        const RWND: u32 = STREAM_RWND / 2 * 3;
+        const MAX_STREAM_RWND: u32 = 6 * 1024 * 1024;
+        const MAX_RWND: u32 = 15 * 1024 * 1024;
 
-        Self {
+        let config = Self {
             max_concurrent_bidi_streams: 100u32.into(),
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
-            receive_window: VarInt::MAX,
-            receive_window_limits: None,
-            send_window: (8 * STREAM_RWND).into(),
+            receive_window: RWND.into(),
+            receive_window_limits: Some(ReceiveWindowLimits {
+                stream: MAX_STREAM_RWND.into(),
+                connection: MAX_RWND.into(),
+                now: crate::Instant::now,
+            }),
+            send_window: 10_000_000,
             send_fairness: true,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
-            initial_mtu: INITIAL_MTU,
+            initial_rtt: Duration::from_millis(100), // as in quic-go
+            initial_mtu: 1280, // as in quic-go
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
@@ -419,7 +432,8 @@ impl Default for TransportConfig {
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
-            datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            datagram_receive_buffer_size: None,
+            max_datagram_frame_size: 16383,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
@@ -429,7 +443,19 @@ impl Default for TransportConfig {
             enable_segmentation_offload: true,
 
             qlog_sink: QlogSink::default(),
-        }
+        };
+        // The upstream tests are written against the upstream defaults.
+        #[cfg(test)]
+        let config = Self {
+            receive_window: VarInt::MAX,
+            receive_window_limits: None,
+            send_window: (8 * STREAM_RWND).into(),
+            initial_rtt: Duration::from_millis(333),
+            initial_mtu: INITIAL_MTU,
+            datagram_receive_buffer_size: Some(1_250_000),
+            ..config
+        };
+        config
     }
 }
 
@@ -457,6 +483,7 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
+            max_datagram_frame_size,
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
@@ -490,6 +517,7 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            .field("max_datagram_frame_size", max_datagram_frame_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);

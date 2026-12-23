@@ -388,26 +388,24 @@ impl TransportConfig {
 
 impl Default for TransportConfig {
     fn default() -> Self {
-        const EXPECTED_RTT: u32 = 100; // ms
-        const MAX_STREAM_BANDWIDTH: u32 = 12500 * 1000; // bytes/s
-        // Window size needed to avoid pipeline
-        // stalls
-        const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
+        // The values that quic-go falls back to
+        const STREAM_RWND: u32 = 2 * 1024 * 1024;
+        const RWND: u32 = STREAM_RWND / 2 * 3;
 
-        Self {
+        let config = Self {
             max_concurrent_bidi_streams: 100u32.into(),
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
-            receive_window: VarInt::MAX,
-            send_window: (8 * STREAM_RWND).into(),
+            receive_window: RWND.into(),
+            send_window: 10_000_000,
             send_fairness: true,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
-            initial_mtu: INITIAL_MTU,
+            initial_rtt: Duration::from_millis(100), // as in quic-go
+            initial_mtu: 1280, // as in quic-go
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
@@ -419,7 +417,7 @@ impl Default for TransportConfig {
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
-            datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            datagram_receive_buffer_size: None,
             max_datagram_frame_size: None,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
@@ -430,7 +428,18 @@ impl Default for TransportConfig {
             enable_segmentation_offload: true,
 
             qlog_sink: QlogSink::default(),
-        }
+        };
+        // The upstream tests are written against the upstream defaults.
+        #[cfg(test)]
+        let config = Self {
+            receive_window: VarInt::MAX,
+            send_window: (8 * STREAM_RWND).into(),
+            initial_rtt: Duration::from_millis(333),
+            initial_mtu: INITIAL_MTU,
+            datagram_receive_buffer_size: Some(1_250_000),
+            ..config
+        };
+        config
     }
 }
 

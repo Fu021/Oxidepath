@@ -5,7 +5,7 @@ use std::{
 
 use axum::http::{HeaderMap, Method, Response, StatusCode, header};
 use hyper::body::{Buf, Bytes};
-use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicServerConfig};
+use quinn::{Connection, Endpoint, TokioRuntime, crypto::rustls::QuicServerConfig};
 use tokio::{
     io::{
         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, duplex,
@@ -49,9 +49,6 @@ const HEADER_LIMIT: u64 = 1 << 20;
 const WINDOW: u32 = 1 << 20;
 const BRIDGE_BUFFER: usize = 64 * 1024;
 /// quinn reserves state for every stream the peer may open, so this cannot mirror
-/// mihomo's effectively unlimited 1<<60; 1024 still exceeds any client pool's per-connection use.
-const MAX_STREAMS: u32 = 1024;
-
 pub(super) struct Server {
     tls: TlsAcceptor,
     quic: Option<quinn::ServerConfig>,
@@ -84,7 +81,7 @@ impl Server {
                 .max_idle_timeout(Some(
                     QUIC_IDLE_TIMEOUT.try_into().map_err(io::Error::other)?,
                 ))
-                .max_concurrent_bidi_streams(MAX_STREAMS.into());
+                .max_concurrent_bidi_streams(crate::tunnel::quic::UNLIMITED_STREAMS);
             quic.transport_config(Arc::new(transport));
             Some(quic)
         } else {
@@ -100,12 +97,9 @@ impl Server {
 
     pub(super) fn endpoint(&self, socket: std::net::UdpSocket) -> io::Result<Endpoint> {
         let config = self.quic.clone().ok_or(io::ErrorKind::InvalidInput)?;
-        Endpoint::new(
-            EndpointConfig::default(),
-            Some(config),
-            socket,
-            Arc::new(TokioRuntime),
-        )
+        let mut endpoint = crate::tunnel::quic::endpoint_config(Default::default());
+        endpoint.supported_versions(vec![1]);
+        Endpoint::new(endpoint, Some(config), socket, Arc::new(TokioRuntime))
     }
 
     pub(super) async fn serve(

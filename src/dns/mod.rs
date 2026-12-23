@@ -990,7 +990,10 @@ impl Resolver {
             let mut pool = pool.lock().unwrap();
             if pool.contains(ip) {
                 let name = pool.reverse.get(&ip).cloned().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "fake DNS record is missing")
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("fake DNS record {ip} missing"),
+                    )
                 })?;
                 pool.storage.touch(&name);
                 return Ok(Some(MappedHost::Fake(name)));

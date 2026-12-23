@@ -20,8 +20,8 @@ use std::{
 
 use hyper::{Request, body::Bytes, header::HeaderValue};
 use quinn::{
-    AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, TokioRuntime, TransportConfig,
-    VarInt, congestion::BbrProfile,
+    AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, TokioRuntime, VarInt,
+    congestion::BbrProfile,
 };
 use rand::{Rng, distr::Alphanumeric};
 use tokio::{
@@ -32,7 +32,7 @@ use tokio::{
 };
 
 use super::{
-    Target, quic,
+    Target, go_error, quic,
     udp_fragments::{Fragment, Reassembly},
 };
 use crate::outbound::Dialing;
@@ -75,7 +75,7 @@ struct HandshakeTimeout;
 
 impl std::fmt::Display for HandshakeTimeout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Hysteria2 handshake timed out")
+        formatter.write_str("context deadline exceeded")
     }
 }
 
@@ -188,7 +188,7 @@ impl Client {
         let dial = dial();
         let task = tokio::spawn(async move {
             let result = match timeout_at(deadline, dial).await {
-                Ok(result) => result,
+                Ok(result) => result.map_err(|error| go_error::socket_error(error, None)),
                 Err(_) => Err(handshake_timeout_error()),
             };
             let _ = complete.send(Some(result.map(Arc::new).map_err(Arc::new)));
@@ -315,7 +315,7 @@ impl Dialer {
             self.bbr_profile,
         ));
         let mut config = config.clone();
-        let mut transport = TransportConfig::default();
+        let mut transport = quic::datagram_transport();
         transport
             .stream_receive_window(self.windows.stream)
             .receive_window(self.windows.connection)
@@ -358,8 +358,8 @@ impl Dialer {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "Hysteria2 authentication failed with HTTP {}",
-                        response.status()
+                        "authentication failed, status code: {}",
+                        response.status().as_u16()
                     ),
                 ));
             }
@@ -420,6 +420,10 @@ impl Dialer {
                 None,
             ));
         }
+        let config = match &relay {
+            Some(_) => quinn::EndpointConfig::default(),
+            None => quic::endpoint_config(self.dialing.socket_options()),
+        };
         let mut socket = if let Some(socket) = relay {
             if hopping.is_some() {
                 return Err(io::Error::new(
@@ -444,7 +448,7 @@ impl Dialer {
         if let Some(bandwidth) = bandwidth {
             socket = brutal::Socket::wrap(socket, bandwidth);
         }
-        let endpoint = quic::relayed_endpoint(socket)?;
+        let endpoint = quic::wrapped_endpoint(config, socket)?;
         Ok((endpoint, hopping))
     }
 }

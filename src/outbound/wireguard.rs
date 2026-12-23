@@ -166,9 +166,15 @@ impl Peer {
             .await?;
         // mihomo resolves peer endpoints with the node's ip-version.
         dialing.order_addresses(&mut addresses);
+        // An address literal reaches the reference's bind without conversion.
+        let literal = self.endpoint.host.parse::<std::net::IpAddr>().is_ok();
         addresses
             .into_iter()
             .next()
+            .map(|address| match literal {
+                true => address,
+                false => crate::egress::convert_ip4p(address),
+            })
             .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
     }
 }

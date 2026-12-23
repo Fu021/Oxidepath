@@ -85,7 +85,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
-`vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。另有两处改动：证书校验器返回一般错误时发送 `bad_certificate` 告警，与 Go 一致；没有待处理字节的连接把读缓冲还给所在线程，供其他连接借用。发布到 crates.io 前需改用包含该能力的可发布依赖。
+`vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。另有四处改动：证书校验器返回一般错误时发送 `bad_certificate` 告警，与 Go 一致；没有待处理字节的连接把读缓冲还给所在线程，供其他连接借用；ClientHello 编码后的最后一步除会话标识外还可改写随机数，并能观察 ServerHello 原文，供 JLS 认证使用；允许以原始字节附加 NPN 与 Channel ID 扩展，供 `360` 指纹使用。发布到 crates.io 前需改用包含该能力的可发布依赖。
 
 `vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
 
@@ -104,12 +104,14 @@ Hysteria2 和 TUIC 通过 `TransportConfig::receive_window_limits` 设置接收�
 
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
 
+这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
+
 `vendor/quinn-proto/` 与 `vendor/quinn-proto-jls/` 另增 `process_switches` 模块，对应 quic-go 的 `QUIC_GO_DISABLE_ECN` 与 `QUIC_GO_DISABLE_GSO` 环境变量。`config.rs` 在应用配置时按 `experimental` 设置，只会从启用改为禁用。新建路径据此决定是否标记 ECT(0)，发送时据此限制每次只发一个数据报。
 
 ## 时钟校正
 
 `vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
-`vendor/rustls/` 来自 `rustls 0.23.46`，上游提交为 `f04804fa13341a9b1dc02b5d1dd8a746f2c4b7fb`，crate 的 SHA-256 为 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`。新增服务端 ECH：`src/server/ech.rs` 依次试用 `ServerConfig.ech` 中的密钥解密外层 ClientHello 并重建内层 ClientHello，`hs.rs` 改用内层消息继续握手，`tls13.rs` 在 ServerHello 随机数和 HelloRetryRequest 扩展中写入接受确认，HelloRetryRequest 后的第二次 ClientHello 沿用同一 HPKE 上下文。行为参照 mihomo 所用 `metacubex/tls` 的 Go 服务端：不检查配置 ID，解密失败时回到外层握手且不发送重试配置。TCP TLS 与 QUIC 入站共用此实现。
+`vendor/rustls/` 来自 `rustls 0.23.46`，上游提交为 `f04804fa13341a9b1dc02b5d1dd8a746f2c4b7fb`，crate 的 SHA-256 为 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`。新增服务端 ECH：`src/server/ech.rs` 依次试用 `ServerConfig.ech` 中的密钥解密外层 ClientHello 并重建内层 ClientHello，`hs.rs` 改用内层消息继续握手，`tls13.rs` 在 ServerHello 随机数和 HelloRetryRequest 扩展中写入接受确认，HelloRetryRequest 后的第二次 ClientHello 沿用同一 HPKE 上下文。行为参照 mihomo 所用 `metacubex/tls` 的 Go 服务端：不检查配置 ID，解密失败时回到外层握手且不发送重试配置。TCP TLS 与 QUIC 入站共用此实现。服务端另按 Go 的线路形态工作：`server/go.rs` 按 Go 的顺序选择套件、曲线和签名算法，编码固定长度的会话票据，并按 Go 的规则动态划分记录；握手消息逐条单独成记录，首个记录不是 TLS 时直接断开。`ServerConfig.go_tickets` 由 `inbound/tls_tickets.rs` 提供票据密钥；`ServerConfig.cover` 让 REALITY 入站沿用伪装站点的随机数，并把各条握手记录补齐到站点对应记录的长度。证书校验器返回一般错误时同样发送 `bad_certificate`。QUIC 客户端握手由 `client/go.rs` 按 Go 的顺序写出 ClientHello 扩展，不恢复会话。`vendor/rustls-jls/` 的客户端采用同样的写法，仅在 ShadowQUIC 开启 `zero-rtt` 时恢复会话。
 
 `vendor/shadowsocks-crypto/` 来自 `shadowsocks-crypto 0.6.2`，上游提交为 `86dbc757e7c51c9d072aeabbcc758d50622f1db5`，crate 的 SHA-256 为 `3d038a3d17586f1c1ab3c1c3b9e4d5ef8fba98fb3890ad740c8487038b2e2ca5`。新增 `2022-blake3-aes-128-ccm` 与 `2022-blake3-aes-256-ccm`，UDP 分离头和身份头沿用 AES 路径。XChaCha8-Poly1305 改为与 sing-shadowsocks 相同，用 20 轮 HChaCha 派生子密钥。`vendor/shadowsocks/` 的 `aead-cipher-2022` 特性随之启用 `v2-extra`，发布到 crates.io 前同样需要可发布的依赖。

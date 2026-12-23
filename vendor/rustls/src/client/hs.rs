@@ -16,7 +16,7 @@ use crate::check::inappropriate_handshake_message;
 use crate::client::client_conn::ClientConnectionData;
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
-use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
+use crate::client::{ClientConfig, EchMode, EchStatus, go, tls13};
 use crate::common_state::{CommonState, HandshakeKind, KxState, State};
 use crate::conn::ConnectionRandoms;
 use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
@@ -84,7 +84,10 @@ impl ClientHelloInput {
         cx: &mut ClientContext<'_>,
         config: Arc<ClientConfig>,
     ) -> Result<Self, Error> {
-        let mut resuming = ClientSessionValue::retrieve(&server_name, &config, cx);
+        let mut resuming = match cx.common.is_quic() {
+            true => None,
+            false => ClientSessionValue::retrieve(&server_name, &config, cx),
+        };
         let session_id = match &mut resuming {
             Some(_resuming) => {
                 debug!("Resuming session");
@@ -157,7 +160,7 @@ impl ClientHelloInput {
             Some(tls13::initial_key_share(
                 &self.config,
                 &self.server_name,
-                &mut cx.common.kx_state,
+                cx.common,
             )?)
         } else {
             None
@@ -318,7 +321,8 @@ fn emit_client_hello_for_retry(
         exts.cookie = Some(cookie.clone());
     }
 
-    if supported_versions.tls13 {
+    // quic-go clients without a session cache do not ask for tickets.
+    if supported_versions.tls13 && !cx.common.is_quic() {
         // We could support PSK_KE here too. Such connections don't
         // have forward secrecy, and are similar to TLS1.2 resumption.
         exts.preshared_key_modes = Some(PskKeyExchangeModes {
@@ -377,6 +381,7 @@ fn emit_client_hello_for_retry(
     // Extensions MAY be randomized
     // but they also need to keep the same order as the previous ClientHello
     exts.order_seed = input.hello.extension_order_seed;
+    exts.go = cx.common.is_quic();
 
     let mut cipher_suites: Vec<_> = config
         .provider
@@ -387,6 +392,10 @@ fn emit_client_hello_for_retry(
             false => None,
         })
         .collect();
+
+    if cx.common.is_quic() {
+        go::sort_suites(&mut cipher_suites);
+    }
 
     if supported_versions.tls12 {
         // We don't do renegotiation at all, in fact.

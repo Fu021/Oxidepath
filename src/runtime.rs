@@ -237,6 +237,10 @@ impl Drop for LoadingGuard<'_> {
 }
 
 impl Snapshot {
+    pub(crate) fn loading_state(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.loading)
+    }
+
     pub(crate) fn loading(&self) -> bool {
         self.loading.load(Ordering::Acquire)
     }

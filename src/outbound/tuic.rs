@@ -17,7 +17,7 @@ use crate::{
     tunnel::{
         Target, quic,
         statistics::make_id,
-        tuic::{Association, Auth, Client, RelayMode, Session},
+        tuic::{Association, Auth, Client, MAX_DATAGRAM, PACKET_OVERHEAD, RelayMode, Session},
         uot,
         vless::parse_standard_uuid,
     },
@@ -154,7 +154,7 @@ impl Tuic {
             private_key: &options.private_key,
             alpn: Some(options.alpn.as_deref().unwrap_or(&default_alpn)),
         };
-        let mut transport = TransportConfig::default();
+        let mut transport = quic::datagram_transport();
         let (stream_window, max_stream_window) = receive_window(
             options.recv_window_conn,
             DEFAULT_STREAM_WINDOW,
@@ -221,6 +221,18 @@ impl Tuic {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
+        let max_datagram = if options.max_datagram_frame_size == 0 {
+            let base = if options.max_udp_relay_packet_size == 0 {
+                1252
+            } else {
+                options.max_udp_relay_packet_size
+            };
+            base.saturating_add(PACKET_OVERHEAD)
+        } else {
+            options.max_datagram_frame_size
+        }
+        .min(MAX_DATAGRAM);
+        transport.max_datagram_frame_size(max_datagram as u16);
         let transport = Arc::new(transport);
         let tls = match ech {
             Some(source) => Tls::Ech {
@@ -262,19 +274,7 @@ impl Tuic {
         } else {
             options.request_timeout
         });
-        let packet_overhead = if options.token.is_empty() { 36 } else { 29 };
-        let max_datagram = if options.max_datagram_frame_size == 0 {
-            let base = if options.max_udp_relay_packet_size == 0 {
-                1252
-            } else {
-                options.max_udp_relay_packet_size
-            };
-            base.saturating_add(packet_overhead)
-        } else {
-            options.max_datagram_frame_size
-        }
-        .min(1400);
-        let max_udp_packet = max_datagram.saturating_sub(packet_overhead);
+        let max_udp_packet = max_datagram.saturating_sub(PACKET_OVERHEAD);
         let _ = options.fast_open;
         Ok(Self {
             name: options.name,

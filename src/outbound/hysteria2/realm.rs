@@ -205,7 +205,12 @@ impl Client {
                 &self.token,
                 Some(serde_json::to_vec(&local)?),
             )
-            .await?
+            .await
+            // An unknown realm may appear later, so unlike an unknown host this is worth a retry.
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => io::Error::other(error),
+                _ => error,
+            })?
             .json()
             .await?;
         let metadata = remote.metadata()?;

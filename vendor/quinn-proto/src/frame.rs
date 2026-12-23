@@ -272,10 +272,13 @@ impl fmt::Display for ConnectionClose {
 
 impl From<TransportError> for ConnectionClose {
     fn from(x: TransportError) -> Self {
+        // Like quic-go, keep the details of crypto errors to ourselves: anyone on the path can
+        // read an Initial packet, and the wording would give away the TLS library.
+        let crypto = (0x100..0x200).contains(&u64::from(x.code));
         Self {
             error_code: x.code,
             frame_type: x.frame,
-            reason: x.reason.into(),
+            reason: if crypto { Bytes::new() } else { x.reason.into() },
         }
     }
 }
@@ -545,22 +548,31 @@ impl NewToken {
 pub(crate) struct Iter {
     bytes: Bytes,
     last_ty: Option<FrameType>,
+    /// Encryption level of a packet that precedes the exchange of application data
+    early_level: Option<&'static str>,
 }
 
 impl Iter {
+    /// Frames of an Initial or Handshake packet, which may be of a few types only
+    pub(crate) fn new_early(payload: Bytes, level: &'static str) -> Result<Self, TransportError> {
+        Ok(Self {
+            early_level: Some(level),
+            ..Self::new(payload)?
+        })
+    }
+
     pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
         if payload.is_empty() {
             // "An endpoint MUST treat receipt of a packet containing no frames as a
             // connection error of type PROTOCOL_VIOLATION."
             // https://www.rfc-editor.org/rfc/rfc9000.html#name-frames-and-frame-types
-            return Err(TransportError::PROTOCOL_VIOLATION(
-                "packet payload is empty",
-            ));
+            return Err(TransportError::PROTOCOL_VIOLATION("empty packet"));
         }
 
         Ok(Self {
             bytes: payload,
             last_ty: None,
+            early_level: None,
         })
     }
 
@@ -575,6 +587,18 @@ impl Iter {
     fn try_next(&mut self) -> Result<Frame, IterErr> {
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
+        // Parameters that this endpoint sends do not enable acknowledgement frequency.
+        if !matches!(ty.0, 0x00..=0x1e | 0x30 | 0x31) {
+            return Err(IterErr::InvalidFrameId);
+        }
+        if let Some(level) = self.early_level {
+            if !matches!(ty.0, 0x00..=0x03 | 0x06 | 0x1c) {
+                return Err(IterErr::Malformed(format!(
+                    "{} not allowed at encryption level {level}",
+                    ty.0
+                )));
+            }
+        }
         Ok(match ty {
             FrameType::PADDING => Frame::Padding,
             FrameType::RESET_STREAM => Frame::ResetStream(ResetStream {
@@ -656,11 +680,18 @@ impl Iter {
                 let sequence = self.bytes.get_var()?;
                 let retire_prior_to = self.bytes.get_var()?;
                 if retire_prior_to > sequence {
-                    return Err(IterErr::Malformed);
+                    return Err(IterErr::Malformed(format!(
+                        "Retire Prior To value ({retire_prior_to}) larger than Sequence Number ({sequence})"
+                    )));
                 }
                 let length = self.bytes.get::<u8>()? as usize;
-                if length > MAX_CID_SIZE || length == 0 {
-                    return Err(IterErr::Malformed);
+                if length == 0 {
+                    return Err(IterErr::Malformed(
+                        "invalid zero-length connection ID".into(),
+                    ));
+                }
+                if length > MAX_CID_SIZE {
+                    return Err(IterErr::Malformed("invalid Connection ID length".into()));
                 }
                 if length > self.bytes.remaining() {
                     return Err(IterErr::UnexpectedEnd);
@@ -750,7 +781,7 @@ impl Iterator for Iter {
 #[derive(Debug)]
 pub(crate) struct InvalidFrame {
     pub(crate) ty: Option<FrameType>,
-    pub(crate) reason: &'static str,
+    pub(crate) reason: String,
 }
 
 impl From<InvalidFrame> for TransportError {
@@ -765,12 +796,15 @@ impl From<InvalidFrame> for TransportError {
 fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
     let total_len = buf.remaining();
     let first_block = buf.get_var()?;
-    let mut smallest = largest.checked_sub(first_block).ok_or(IterErr::Malformed)?;
+    let invalid = || IterErr::Malformed("AckFrame: ACK frame contains invalid ACK ranges".into());
+    let mut smallest = largest
+        .checked_sub(first_block)
+        .ok_or_else(|| IterErr::Malformed("invalid first ACK range".into()))?;
     for _ in 0..n {
         let gap = buf.get_var()?;
-        smallest = smallest.checked_sub(gap + 2).ok_or(IterErr::Malformed)?;
+        smallest = smallest.checked_sub(gap + 2).ok_or_else(invalid)?;
         let block = buf.get_var()?;
-        smallest = smallest.checked_sub(block).ok_or(IterErr::Malformed)?;
+        smallest = smallest.checked_sub(block).ok_or_else(invalid)?;
     }
     Ok(total_len - buf.remaining())
 }
@@ -778,16 +812,16 @@ fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, Iter
 enum IterErr {
     UnexpectedEnd,
     InvalidFrameId,
-    Malformed,
+    Malformed(String),
 }
 
 impl IterErr {
-    fn reason(&self) -> &'static str {
-        use IterErr::*;
-        match *self {
-            UnexpectedEnd => "unexpected end",
-            InvalidFrameId => "invalid frame ID",
-            Malformed => "malformed",
+    /// The reason in the words of quic-go
+    fn reason(self) -> String {
+        match self {
+            Self::UnexpectedEnd => "EOF".into(),
+            Self::InvalidFrameId => "unknown frame type".into(),
+            Self::Malformed(reason) => reason,
         }
     }
 }
@@ -942,8 +976,6 @@ impl AckFrequency {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::coding::Codec;
-    use assert_matches::assert_matches;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
         Iter::new(Bytes::from(buf))
@@ -979,30 +1011,4 @@ mod test {
         }
     }
 
-    #[test]
-    fn ack_frequency_coding() {
-        let mut buf = Vec::new();
-        let original = AckFrequency {
-            sequence: VarInt(42),
-            ack_eliciting_threshold: VarInt(20),
-            request_max_ack_delay: VarInt(50_000),
-            reordering_threshold: VarInt(1),
-        };
-        original.encode(&mut buf);
-        let frames = frames(buf);
-        assert_eq!(frames.len(), 1);
-        match &frames[0] {
-            Frame::AckFrequency(decoded) => assert_eq!(decoded, &original),
-            x => panic!("incorrect frame {x:?}"),
-        }
-    }
-
-    #[test]
-    fn immediate_ack_coding() {
-        let mut buf = Vec::new();
-        FrameType::IMMEDIATE_ACK.encode(&mut buf);
-        let frames = frames(buf);
-        assert_eq!(frames.len(), 1);
-        assert_matches!(&frames[0], Frame::ImmediateAck);
-    }
 }

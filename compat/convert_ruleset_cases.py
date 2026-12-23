@@ -196,7 +196,10 @@ def check_rule_files(binary):
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{controller}/providers/rules", timeout=2) as response:
                         listing = json.load(response)["providers"]
-                    break
+                    # 控制器先于规则文件加载完成启动。
+                    if any(provider["ruleCount"] for provider in listing.values()):
+                        break
+                    time.sleep(0.02)
                 except OSError:
                     time.sleep(0.1)
             results["rule-file-exit"] = process.poll()

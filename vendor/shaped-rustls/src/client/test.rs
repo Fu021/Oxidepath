@@ -264,7 +264,7 @@ mod tests {
         let Error::General(message) = err else {
             panic!("unexpected error: {err:?}");
         };
-        assert!(message.contains("may only change legacy session id bytes"));
+        assert!(message.contains("may only change random and legacy session id bytes"));
     }
 
     #[test]
@@ -3862,7 +3862,7 @@ impl FinalizesClientHello for MutatingClientHelloFinalizer {
         self.called
             .store(true, Ordering::SeqCst);
         match self.mutation {
-            ClientHelloFinalizerMutation::NonSessionByte => bytes[10] ^= 0xff,
+            ClientHelloFinalizerMutation::NonSessionByte => bytes[5] ^= 0xff,
             ClientHelloFinalizerMutation::Length => bytes.push(0),
         }
         Ok(())

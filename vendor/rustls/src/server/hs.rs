@@ -37,6 +37,7 @@ pub(super) type NextStateOrError<'a> = Result<NextState<'a>, Error>;
 pub(super) type ServerContext<'a> = crate::common_state::Context<'a, ServerConnectionData>;
 
 pub(super) fn can_resume(
+    any_name: bool,
     suite: SupportedCipherSuite,
     sni: &Option<DnsName<'_>>,
     using_ems: bool,
@@ -54,7 +55,7 @@ pub(super) fn can_resume(
     // a compatible PSK (if any) and cipher suite."
     resumedata.cipher_suite == suite.suite()
         && (resumedata.extended_ms == using_ems || (resumedata.extended_ms && !using_ems))
-        && &resumedata.sni == sni
+        && (any_name || &resumedata.sni == sni)
 }
 
 #[derive(Default)]
@@ -111,7 +112,14 @@ impl ExtensionProcessing {
 
                 self.extensions.selected_protocol =
                     Some(SingleProtocolName::new(selected_protocol.clone()));
-            } else if !our_protocols.is_empty() {
+            } else if !our_protocols.is_empty()
+                // Go lets HTTP/1.1 clients connect to servers which only list `h2`.
+                && !(cx.common.go.is_some()
+                    && our_protocols.iter().any(|ours| ours == b"h2")
+                    && their_protocols
+                        .iter()
+                        .any(|theirs| theirs.as_ref() == b"http/1.1"))
+            {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::NoApplicationProtocol,
                     Error::NoApplicationProtocol,
@@ -189,6 +197,7 @@ impl ExtensionProcessing {
         config: &ServerConfig,
         hello: &ClientHelloPayload,
         using_ems: bool,
+        go: bool,
     ) {
         // Renegotiation.
         // (We don't do reneg at all, but would support the secure version if we did.)
@@ -203,10 +212,14 @@ impl ExtensionProcessing {
             self.extensions.renegotiation_info = Some(PayloadU8::new(Vec::new()));
         }
 
+        if go && hello.ec_point_formats.is_some() {
+            self.extensions.ec_point_formats = Some(crate::msgs::handshake::SupportedEcPointFormats::default());
+        }
+
         // Tickets:
         // If we get any SessionTicket extension and have tickets enabled,
         // we send an ack.
-        if hello.session_ticket.is_some() && config.ticketer.enabled() {
+        if hello.session_ticket.is_some() && (go || config.ticketer.enabled()) {
             self.send_ticket = true;
             self.extensions.session_ticket_ack = Some(());
         }
@@ -457,7 +470,17 @@ impl ExpectClientHello {
         };
         let certkey = ActiveCertifiedKey::from_certified_key(&certkey);
 
-        let (suite, skxg) = self
+        if version == ProtocolVersion::TLSv1_3
+            && cx.common.go.is_some()
+            && client_hello.early_data_request.is_some()
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                PeerMisbehaved::EarlyDataExtensionWithoutResumption,
+            ));
+        }
+
+        let (suite, mut skxg) = self
             .choose_suite_and_kx_group(
                 version,
                 certkey.get_key().algorithm(),
@@ -472,6 +495,33 @@ impl ExpectClientHello {
                 cx.common
                     .send_fatal_alert(AlertDescription::HandshakeFailure, incompat)
             })?;
+
+        if self.config.go_tickets.is_some() {
+            if version == ProtocolVersion::TLSv1_3 {
+                let offered = client_hello
+                    .named_groups
+                    .as_deref()
+                    .unwrap_or_default();
+                let shares = client_hello
+                    .key_shares
+                    .as_deref()
+                    .unwrap_or_default();
+                if let Some(group) =
+                    super::go::choose_group(&self.config.provider.kx_groups, offered, |group| {
+                        shares
+                            .iter()
+                            .any(|share| share.group == group)
+                    })
+                {
+                    skxg = group;
+                }
+            } else if tls13_enabled && super::go::is_fallback(&client_hello.cipher_suites) {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::InappropriateFallback,
+                    PeerIncompatible::Tls12NotOfferedOrEnabled,
+                ));
+            }
+        }
 
         // RFC 9846 section 4.2.4: the server must negotiate the same cipher suite it
         // named in its HelloRetryRequest
@@ -629,8 +679,17 @@ impl ExpectClientHello {
         // proposes FFDHE4096 and we only support FFDHE2048), so we ignore that requirement here,
         // and continue to send HandshakeFailure.
 
-        let suite = if self.config.ignore_client_order {
-            suitable_suites_iter.find(|suite| client_suites.contains(&suite.suite()))
+        let suite = if self.config.go_tickets.is_some() {
+            super::go::choose_suite(
+                &suitable_suites_iter
+                    .copied()
+                    .collect::<Vec<_>>(),
+                client_suites,
+            )
+        } else if self.config.ignore_client_order {
+            suitable_suites_iter
+                .find(|suite| client_suites.contains(&suite.suite()))
+                .copied()
         } else {
             let suitable_suites = suitable_suites_iter.collect::<Vec<_>>();
             client_suites
@@ -640,6 +699,7 @@ impl ExpectClientHello {
                         .iter()
                         .find(|x| *client_suite == x.suite())
                 })
+                .copied()
                 .copied()
         }
         .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
@@ -657,18 +717,18 @@ impl ExpectClientHello {
 
         if selected_version == ProtocolVersion::TLSv1_3 {
             // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`
-            return Ok((*suite, *maybe_skxg.unwrap()));
+            return Ok((suite, *maybe_skxg.unwrap()));
         }
 
         // For TLS1.2, the server can unilaterally choose a DHE group if it has one and
         // there was no better option.
         match maybe_skxg {
-            Some(skxg) => Ok((*suite, *skxg)),
+            Some(skxg) => Ok((suite, *skxg)),
             None if suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE) => {
                 // If kx for the selected cipher suite is DHE and no DHE groups are specified in the extension,
                 // the server is free to choose DHE params, we choose the first DHE kx group of the provider.
                 if let Some(server_selected_ffdhe_skxg) = first_supported_dhe_kxg {
-                    Ok((*suite, *server_selected_ffdhe_skxg))
+                    Ok((suite, *server_selected_ffdhe_skxg))
                 } else {
                     Err(PeerIncompatible::NoKxGroupsInCommon)
                 }
@@ -738,6 +798,18 @@ pub(super) fn process_client_hello<'m>(
         require_handshake_msg!(m, HandshakeType::ClientHello, HandshakePayload::ClientHello)?;
     trace!("we got a clienthello {client_hello:?}");
 
+    if cx.common.go.is_some() {
+        // The version decides on the record version of alerts.
+        cx.common.negotiated_version = match &client_hello.supported_versions {
+            Some(versions) if versions.tls13 => Some(ProtocolVersion::TLSv1_3),
+            Some(versions) if versions.tls12 => Some(ProtocolVersion::TLSv1_2),
+            None if u16::from(client_hello.client_version) >= 0x0303 => {
+                Some(ProtocolVersion::TLSv1_2)
+            }
+            _ => None,
+        };
+    }
+
     if !client_hello
         .compression_methods
         .contains(&Compression::Null)
@@ -785,6 +857,21 @@ pub(super) fn process_client_hello<'m>(
         cx.data.sni = Some(sni.clone());
     } else if cx.data.sni != sni {
         return Err(PeerMisbehaved::ServerNameDifferedOnRetry.into());
+    }
+
+    if cx.common.go.is_some() && client_hello.signature_schemes.is_none() {
+        // Go notices the lack of schemes for TLS1.2 only when it signs.
+        return match cx.common.negotiated_version {
+            Some(ProtocolVersion::TLSv1_3) => Err(cx.common.send_fatal_alert(
+                AlertDescription::MissingExtension,
+                PeerIncompatible::SignatureAlgorithmsExtensionRequired,
+            )),
+            Some(_) => Ok((client_hello, Vec::new())),
+            None => Err(cx.common.send_fatal_alert(
+                AlertDescription::ProtocolVersion,
+                PeerIncompatible::Tls12NotOffered,
+            )),
+        };
     }
 
     let sig_schemes = client_hello

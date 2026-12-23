@@ -10,14 +10,14 @@ use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
 use crate::check::inappropriate_handshake_message;
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
 use crate::client::ech::{self, EchState, EchStatus};
-use crate::client::{ClientConfig, ClientSessionStore, hs};
+use crate::client::{ClientConfig, ClientSessionStore, go, hs};
 use crate::common_state::{
     CommonState, HandshakeFlightTls13, HandshakeKind, KxState, Protocol, Side, State,
 };
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
 use crate::crypto::hash::Hash;
-use crate::crypto::{ActiveKeyExchange, SharedSecret};
+use crate::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
 use crate::enums::{
     AlertDescription, ContentType, HandshakeType, ProtocolVersion, SignatureScheme,
 };
@@ -306,9 +306,23 @@ fn validate_server_hello(
 pub(super) fn initial_key_share(
     config: &ClientConfig,
     server_name: &ServerName<'_>,
-    kx_state: &mut KxState,
+    common: &mut CommonState,
 ) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-    let group = config
+    let hybrid = match common.is_quic() {
+        true => go::first_group(&config.provider.kx_groups),
+        false => None,
+    };
+    let group = hybrid.unwrap_or_else(|| preferred_group(config, server_name));
+
+    common.kx_state = KxState::Start(group);
+    group.start()
+}
+
+fn preferred_group(
+    config: &ClientConfig,
+    server_name: &ServerName<'_>,
+) -> &'static dyn SupportedKxGroup {
+    config
         .resumption
         .store
         .kx_hint(server_name)
@@ -321,10 +335,7 @@ pub(super) fn initial_key_share(
                 .copied()
                 .next()
                 .expect("No kx groups configured")
-        });
-
-    *kx_state = KxState::Start(group);
-    group.start()
+        })
 }
 
 /// This implements the horrifying TLS1.3 hack where PSK binders have a

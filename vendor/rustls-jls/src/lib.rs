@@ -585,6 +585,7 @@ pub mod client {
     mod common;
     mod ech;
     pub(super) mod handy;
+    pub(crate) mod go;
     mod hs;
     #[cfg(test)]
     mod test;

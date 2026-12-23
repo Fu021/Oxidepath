@@ -208,7 +208,13 @@ def _provider_nodes(binary, running_service, payload):
         "rules": ["MATCH,DIRECT"],
     }
     with running_service(binary, json.dumps(cfg), proxy, files={"links.txt": payload}):
-        body = request(controller, "/providers/proxies/p").get("body") or {}
+        # 端口先于订阅文件加载完成打开；无有效节点的内容始终不会写入更新时间。
+        deadline = time.monotonic() + 2
+        while True:
+            body = request(controller, "/providers/proxies/p").get("body") or {}
+            if not body.get("updatedAt", "0001").startswith("0001") or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
     return [{key: node.get(key) for key in NODE_FIELDS} for node in body.get("proxies", [])]
 
 

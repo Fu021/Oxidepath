@@ -62,11 +62,12 @@ impl PathData {
         generation: u64,
         now: Instant,
         config: &TransportConfig,
+        initial_mtu: u16,
     ) -> Self {
         let congestion = config
             .congestion_controller_factory
             .clone()
-            .build(now, config.get_initial_mtu());
+            .build(now, initial_mtu);
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -74,7 +75,7 @@ impl PathData {
             pacing: Pacer::new(
                 config.initial_rtt,
                 congestion.initial_window(),
-                config.get_initial_mtu(),
+                initial_mtu,
                 now,
             ),
             congestion,
@@ -88,10 +89,10 @@ impl PathData {
                 .as_ref()
                 .filter(|_| allow_mtud)
                 .map_or(
-                    MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
+                    MtuDiscovery::disabled(initial_mtu, config.min_mtu),
                     |mtud_config| {
                         MtuDiscovery::new(
-                            config.get_initial_mtu(),
+                            initial_mtu,
                             config.min_mtu,
                             peer_max_udp_payload_size,
                             mtud_config.clone(),
@@ -139,13 +140,13 @@ impl PathData {
     /// Resets RTT, congestion control, pacing and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig, initial_mtu: u16) {
         self.rtt = RttEstimator::new(config.initial_rtt);
         self.congestion = config
             .congestion_controller_factory
             .clone()
-            .build(now, config.get_initial_mtu());
-        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+            .build(now, initial_mtu);
+        self.mtud.reset(initial_mtu, config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -327,8 +328,16 @@ impl RttEstimator {
         self.min
     }
 
-    // PTO computed as described in RFC9002#6.2.1
+    pub(super) fn has_measurement(&self) -> bool {
+        self.smoothed.is_some()
+    }
+
+    // PTO computed as described in RFC9002#6.2.1, except that, as in quic-go, it is
+    // twice the initial RTT until the first sample.
     pub(crate) fn pto_base(&self) -> Duration {
+        if !self.has_measurement() {
+            return self.latest * 2;
+        }
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
     }
 
@@ -466,7 +475,7 @@ mod tests {
         let now = Instant::now();
         let config = TransportConfig::default();
         let remote = "203.0.113.1:4433".parse().unwrap();
-        let mut path = PathData::new(remote, true, None, 0, now, &config);
+        let mut path = PathData::new(remote, true, None, 0, now, &config, config.get_initial_mtu());
         let mtu = path.current_mtu();
         let window = path.congestion.window();
 
@@ -486,7 +495,7 @@ mod tests {
                 .is_some()
         );
 
-        path.reset(now, &config);
+        path.reset(now, &config, config.get_initial_mtu());
 
         assert_eq!(
             path.pacing.delay(

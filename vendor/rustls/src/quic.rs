@@ -1034,8 +1034,8 @@ impl Version {
 
     fn key_update_label(&self) -> &'static [u8] {
         match self {
-            Self::V1Draft | Self::V1 => b"quic ku",
-            Self::V2 => b"quicv2 ku",
+            // quic-go keeps the label of version 1 for version 2.
+            Self::V1Draft | Self::V1 | Self::V2 => b"quic ku",
         }
     }
 }

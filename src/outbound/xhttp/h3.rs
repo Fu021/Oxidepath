@@ -158,6 +158,7 @@ fn quic_config(tls: ClientConfig, keep_alive: i64) -> io::Result<quinn::ClientCo
     let tls = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut transport = quinn::TransportConfig::default();
     transport
+        .max_concurrent_bidi_streams(0_u32.into())
         .keep_alive_interval((keep_alive >= 0).then(|| {
             Duration::from_secs(if keep_alive == 0 {
                 10

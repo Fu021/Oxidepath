@@ -30,14 +30,16 @@ use rustls_shaped::{
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::config::LogLevel;
 use crate::tunnel::{
+    go_error,
     reality::{authentication_key, short_id},
     shaped_tls,
 };
 
 use super::{
     CertificateCheck,
-    tls_fingerprint::{self, Mode, Profile},
+    tls_fingerprint::{self, Mode, Notice, Profile},
 };
 
 #[derive(Default, Deserialize)]
@@ -101,6 +103,7 @@ pub(super) struct Client {
     config: Config,
     name: ServerName<'static>,
     profile: Option<Profile>,
+    notice: Notice,
     cover: Arc<CertificateCheck>,
 }
 
@@ -110,6 +113,7 @@ impl Client {
             config,
             name: ServerName::try_from(name.to_owned()).map_err(invalid)?,
             profile: Profile::parse(fingerprint)?,
+            notice: Notice::new(fingerprint),
             cover: Arc::new(CertificateCheck::new(false, "", "")?),
         })
     }
@@ -118,6 +122,7 @@ impl Client {
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
+        self.notice.log();
         let profile = self
             .profile
             .ok_or_else(|| invalid("REALITY requires a client fingerprint"))?;
@@ -149,7 +154,11 @@ impl Client {
         config.resumption = Resumption::disabled();
         let mut stream =
             shaped_tls::Stream::connect(socket, Arc::new(config), self.name.clone()).await?;
-        if session.authenticated.load(Ordering::Relaxed) {
+        let authenticated = session.authenticated.load(Ordering::Relaxed);
+        crate::logging::log(LogLevel::Debug, || {
+            format!("REALITY Authentication: {authenticated}, AEAD: *gcm.GCM")
+        });
+        if authenticated {
             return Ok(stream);
         }
         let _ = stream.shutdown().await;
@@ -291,7 +300,12 @@ impl ServerCertVerifier for Session {
                     tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
                         .signature_verification_algorithms,
                 )
-                .map_err(|error| Error::General(error.to_string()))?;
+                .map_err(|error| {
+                    // uTLS 的 REALITY 自行校验证书，不带 `crypto/tls` 的前缀。
+                    let text = go_error::tls_error(&error);
+                    let text = text.strip_prefix(go_error::VERIFY_FAILED).unwrap_or(&text);
+                    Error::General(text.to_owned())
+                })?;
         }
         Ok(ServerCertVerified::assertion())
     }

@@ -486,6 +486,23 @@ impl KeyScheduleTrafficWithClientFinishedPending {
             .set_decrypter(&self.handshake_client_traffic_secret, common);
     }
 
+    /// The verify data the client will send, given the transcript up to our Finished.
+    pub(crate) fn expect_client_finish(&self, hs_hash: &hash::Output) -> hmac::Tag {
+        self.before_finished
+            .ks
+            .sign_finish(&self.handshake_client_traffic_secret, hs_hash)
+    }
+
+    /// The secrets for tickets, given the transcript up to the client's Finished.
+    pub(crate) fn resumption(&self, hs_hash: &hash::Output) -> KeyScheduleResumption {
+        let ks = &self.before_finished.ks;
+        KeyScheduleResumption {
+            ks: ks.inner,
+            resumption_master_secret: ks
+                .derive(SecretKind::ResumptionMasterSecret, hs_hash.as_ref()),
+        }
+    }
+
     pub(crate) fn sign_client_finish(
         self,
         hs_hash: &hash::Output,

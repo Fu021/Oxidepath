@@ -74,6 +74,15 @@ const SAFARI_SIGNATURES: &[u16] = &[
 const SAFARI16_SIGNATURES: &[u16] = &[
     0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 ];
+const BROWSER360_CIPHERS: &[u16] = &[
+    0xc00a, 0xc014, 0x0039, 0x006b, 0x0035, 0x003d, 0xc007, 0xc009, 0xc023, 0xc011, 0xc013, 0xc027,
+    0x0033, 0x0067, 0x0032, 0x0005, 0x0004, 0x002f, 0x003c, 0x000a,
+];
+const BROWSER360_SIGNATURES: &[u16] = &[
+    0x0401, 0x0501, 0x0201, 0x0403, 0x0503, 0x0203, 0x0402, 0x0202,
+];
+const NEXT_PROTOCOL: u16 = 13172;
+const CHANNEL_ID: u16 = 30031;
 /// Go `crypto/tls` defaults, in the order used when the CPU accelerates AES-GCM.
 const GO_CIPHERS: &[u16] = &[
     0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a, 0xc014, 0x1301, 0x1302,
@@ -93,6 +102,7 @@ const GO_CERTIFICATE_SIGNATURES: &[u16] = &[
 /// Follows X25519MLKEM768 with SecP256r1MLKEM768 and SecP384r1MLKEM1024.
 const GO_GROUPS: &[u16] = &[4587, 4589, 29, 23, 24, 25];
 const NIST_GROUPS: &[u16] = &[29, 23, 24];
+const P_GROUPS: &[u16] = &[23, 24, 25];
 const CHROME_PQ_GROUPS: &[u16] = &[25497, 29, 23, 24];
 const APPLE_GROUPS: &[u16] = &[29, 23, 24, 25];
 const FIREFOX_GROUPS: &[u16] = &[29, 23, 24, 25, 256, 257];
@@ -116,6 +126,7 @@ pub(super) enum Profile {
     Android,
     Edge,
     Qq,
+    Browser360,
     Randomized,
     UnsupportedPsk,
     /// The Go `crypto/tls` hello that mihomo sends without a client fingerprint.
@@ -124,7 +135,77 @@ pub(super) enum Profile {
     GoTls12,
 }
 
+/// What mihomo logs about `client-fingerprint` each time a node dials.
+#[derive(Clone, Default)]
+pub(super) enum Notice {
+    #[default]
+    Silent,
+    Specified(&'static str),
+    Random(&'static str),
+    Unknown(Box<str>),
+}
+
+impl Notice {
+    pub(super) fn new(name: &str) -> Self {
+        match (name, Profile::parse(name)) {
+            ("" | "none", _) => Self::Silent,
+            ("random", Ok(Some(profile))) => Self::Random(profile.client()),
+            (_, Ok(Some(profile))) => Self::Specified(profile.client()),
+            _ => Self::Unknown(name.into()),
+        }
+    }
+
+    pub(super) fn log(&self) {
+        use crate::{config::LogLevel, logging::log};
+
+        static PICKED: std::sync::Once = std::sync::Once::new();
+        match self {
+            Self::Silent => {}
+            Self::Specified(client) => {
+                log(LogLevel::Debug, || {
+                    format!("use specified fingerprint:{client}")
+                });
+            }
+            Self::Random(client) => {
+                PICKED.call_once(|| {
+                    log(LogLevel::Debug, || {
+                        format!("initial random HelloID:{}", client.to_ascii_lowercase())
+                    });
+                });
+                log(LogLevel::Debug, || {
+                    format!("use initial random HelloID:{client}")
+                });
+            }
+            Self::Unknown(name) => {
+                log(LogLevel::Warning, || {
+                    format!("wrong clientFingerprint:{name}")
+                });
+            }
+        }
+    }
+}
+
 impl Profile {
+    /// The client name in uTLS.
+    pub(super) fn client(self) -> &'static str {
+        match self {
+            Self::Chrome
+            | Self::Chrome120
+            | Self::ChromePskShuffle
+            | Self::ChromePq
+            | Self::UnsupportedPsk => "Chrome",
+            Self::Firefox | Self::Firefox120 => "Firefox",
+            Self::Safari | Self::Safari16 => "Safari",
+            Self::Ios => "iOS",
+            Self::Android => "Android",
+            Self::Edge => "Edge",
+            Self::Qq => "QQBrowser",
+            Self::Browser360 => "360Browser",
+            Self::Randomized => "Randomized",
+            Self::Go | Self::GoTls12 => "Golang",
+        }
+    }
+
     pub(super) fn parse(value: &str) -> io::Result<Option<Self>> {
         match value {
             "chrome" => Ok(Some(Self::Chrome)),
@@ -139,6 +220,7 @@ impl Profile {
             "android" => Ok(Some(Self::Android)),
             "edge" => Ok(Some(Self::Edge)),
             "qq" => Ok(Some(Self::Qq)),
+            "360" => Ok(Some(Self::Browser360)),
             "randomized" => Ok(Some(Self::Randomized)),
             "chrome_psk" | "chrome_padding_psk_shuffle" | "chrome_pq_psk" => {
                 Ok(Some(Self::UnsupportedPsk))
@@ -154,15 +236,16 @@ impl Profile {
                     }
                 })))
             }
-            "360" => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("TLS client fingerprint {value} is not supported"),
-            )),
             _ => Ok(None),
         }
     }
 
-    fn definition(self) -> Definition {
+    /// Whether the hello offers TLS 1.2 at most and has no `supported_versions` extension.
+    pub(super) fn tls12_only(self) -> bool {
+        self.definition().tls12_only
+    }
+
+    fn definition(self) -> Definition<'static> {
         match self {
             Self::Chrome | Self::Chrome120 | Self::ChromePskShuffle | Self::ChromePq => {
                 Definition {
@@ -201,7 +284,7 @@ impl Profile {
                 ciphers: ANDROID_CIPHERS,
                 signatures: ANDROID_SIGNATURES,
                 groups: NIST_GROUPS,
-                order: &[0, 23, 0xff01, 10, 11, 5, 13, 43],
+                order: &[0, 23, 0xff01, 10, 11, 5, 13],
                 decompressors: &[],
                 hybrid_share: false,
                 p256_share: false,
@@ -211,6 +294,22 @@ impl Profile {
                 padding: false,
                 tls12_only: true,
                 alpn: false,
+                versions: &[],
+            },
+            Self::Browser360 => Definition {
+                ciphers: BROWSER360_CIPHERS,
+                signatures: BROWSER360_SIGNATURES,
+                groups: P_GROUPS,
+                order: &[0, 0xff01, 10, 11, 35, NEXT_PROTOCOL, 16, CHANNEL_ID, 5, 13],
+                decompressors: &[],
+                hybrid_share: false,
+                p256_share: false,
+                raw_key_share: None,
+                shuffle: false,
+                grease: false,
+                padding: false,
+                tls12_only: true,
+                alpn: true,
                 versions: &[],
             },
             Self::Go | Self::GoTls12 => {
@@ -374,7 +473,7 @@ struct RandomizedSpec {
     versions: &'static [u16],
 }
 
-fn randomized_definition() -> Definition {
+fn randomized_definition() -> Definition<'static> {
     static SPEC: OnceLock<RandomizedSpec> = OnceLock::new();
     let spec = SPEC.get_or_init(|| {
         let mut rng = rand::rng();
@@ -438,11 +537,11 @@ fn randomized_definition() -> Definition {
     }
 }
 
-struct Definition {
+struct Definition<'a> {
     ciphers: &'static [u16],
     signatures: &'static [u16],
     groups: &'static [u16],
-    order: &'static [u16],
+    order: &'a [u16],
     decompressors: &'static [&'static dyn CertDecompressor],
     hybrid_share: bool,
     p256_share: bool,
@@ -467,7 +566,11 @@ pub(super) enum Mode {
     Ech,
     ShadowTlsV2,
     ShadowTlsV3,
-    Reality { hybrid: bool },
+    Reality {
+        hybrid: bool,
+    },
+    /// 与 `Tls` 相同，另按自定义的 ALPN 去掉 ALPS。
+    Jls,
 }
 
 impl ClientHelloCustomizer for ClientHello {
@@ -477,10 +580,25 @@ impl ClientHelloCustomizer for ClientHello {
     ) -> Result<Option<ClientHelloPlan>, Error> {
         if self.profile == Profile::UnsupportedPsk {
             return Err(Error::General(
-                "TLS PSK fingerprint requires a client session cache".into(),
+                "tls: empty psk detected; remove the psk extension for this connection or set OmitEmptyPsk to true to conceal it in utls".into(),
             ));
         }
-        let definition = self.profile.definition();
+        let mut definition: Definition<'_> = self.profile.definition();
+        let order;
+        if self.mode == Mode::Jls {
+            let offers = |name: &[u8]| context.alpn_protocols.iter().any(|item| item == name);
+            order = definition
+                .order
+                .iter()
+                .copied()
+                .filter(|extension| match extension {
+                    16 => !context.alpn_protocols.is_empty(),
+                    17513 | 17613 => offers(b"h2"),
+                    _ => true,
+                })
+                .collect::<Vec<_>>();
+            definition.order = &order;
+        }
         let ech = self.mode == Mode::Ech;
         let shadow_v3 = self.mode == Mode::ShadowTlsV3;
         // Since mihomo v1.19.35 ShadowTLS v2 keeps X25519MLKEM768.
@@ -517,6 +635,7 @@ impl ClientHelloCustomizer for ClientHello {
             .filter_map(|extension| {
                 let data: &[u8] = match extension {
                     28 => b"\x40\x01",
+                    &NEXT_PROTOCOL | &CHANNEL_ID => b"",
                     34 => b"\x00\x08\x04\x03\x05\x03\x06\x03\x02\x03",
                     17513 | 17613 => b"\x00\x03\x02h2",
                     _ => return None,
@@ -617,8 +736,21 @@ impl ClientHelloCustomizer for ClientHello {
         if !raw.is_empty() {
             plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(raw)?);
         }
-        if !definition.tls12_only && !definition.order.contains(&45) {
-            plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![45])?);
+        let omitted = [
+            (45, !definition.tls12_only),
+            // Go names TLS 1.2 in `supported_versions`, unlike the browsers that predate TLS 1.3.
+            (
+                43,
+                definition.tls12_only && !matches!(self.mode, Mode::Reality { .. }),
+            ),
+            (23, true),
+        ]
+        .into_iter()
+        .filter(|(extension, applies)| *applies && !definition.order.contains(extension))
+        .map(|(extension, _)| extension)
+        .collect::<Vec<u16>>();
+        if !omitted.is_empty() {
+            plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(omitted)?);
         }
         let mut order = if shadow_v3 {
             let mut order = vec![0, 11, 35, 0xff01, 23, 18, 5, 10, 13, 50, 16, 43, 51, 45];
@@ -661,7 +793,7 @@ impl ClientHelloCustomizer for ClientHello {
         if definition.padding
             && matches!(
                 self.mode,
-                Mode::Tls | Mode::ShadowTlsV2 | Mode::Reality { .. }
+                Mode::Tls | Mode::ShadowTlsV2 | Mode::Reality { .. } | Mode::Jls
             )
         {
             order.push(21);
@@ -779,7 +911,7 @@ impl Client {
         ech: Option<&[u8]>,
         http1_only: bool,
     ) -> io::Result<Arc<ClientConfig>> {
-        let mut config = if profile.definition().tls12_only && ech.is_none() {
+        let mut config = if profile.tls12_only() && ech.is_none() {
             settings.config_tls12()?
         } else {
             settings.config(ech)?
@@ -854,6 +986,29 @@ pub(super) fn go_config(
     Ok(Arc::new(config))
 }
 
+/// JLS 客户端的配置。证书校验由 JLS 替换，这里只决定 ClientHello。
+pub(super) fn jls_config(
+    profile: Option<Profile>,
+    alpn: Option<&[String]>,
+) -> io::Result<ClientConfig> {
+    let check = tls::CertificateCheck::new(false, "", "")?;
+    let mut settings = shaped_tls::ClientSettings::new(check, None);
+    if profile.is_none() {
+        settings.accept_secp256r1_mlkem768();
+    }
+    let mut config = settings.config(None)?;
+    configure(&mut config, profile.unwrap_or(Profile::Go), Mode::Jls);
+    let protocols = |list: &[String]| list.iter().map(|name| name.as_bytes().to_vec()).collect();
+    match alpn {
+        Some(alpn) => config.alpn_protocols = protocols(alpn),
+        None if profile.is_none() => {
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        None => {}
+    }
+    Ok(config)
+}
+
 pub(super) struct ShadowV2Client {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -861,6 +1016,11 @@ pub(super) struct ShadowV2Client {
 }
 
 impl ShadowV2Client {
+    pub(super) fn with_pin(mut self, pin: tls::PinGate) -> Self {
+        self.pin = pin;
+        self
+    }
+
     pub(super) fn new(
         name: &str,
         directory: &Path,
@@ -869,7 +1029,12 @@ impl ShadowV2Client {
     ) -> io::Result<Self> {
         let name = ServerName::try_from(name.to_owned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let mut config = client_settings(directory, &options)?.config(None)?;
+        let settings = client_settings(directory, &options)?;
+        let mut config = if profile.tls12_only() {
+            settings.config_tls12()?
+        } else {
+            settings.config(None)?
+        };
         configure(&mut config, profile, Mode::ShadowTlsV2);
         if let Some([protocol]) = options.alpn
             && protocol == "http/1.1"
@@ -911,7 +1076,11 @@ fn client_settings(
 
 pub(super) fn configure(config: &mut ClientConfig, profile: Profile, mode: Mode) {
     let definition = profile.definition();
-    config.alpn_protocols = if definition.alpn {
+    config.alpn_protocols = if profile == Profile::Browser360 {
+        [&b"spdy/2"[..], b"spdy/3", b"spdy/3.1", b"http/1.1"]
+            .map(<[u8]>::to_vec)
+            .into()
+    } else if definition.alpn {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         Vec::new()

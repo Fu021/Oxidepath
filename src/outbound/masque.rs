@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicClientConfig};
+use quinn::{Connection, Endpoint, TokioRuntime, crypto::rustls::QuicClientConfig};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use serde::Deserialize;
 use tokio::{sync::Mutex, time::timeout};
@@ -254,7 +254,7 @@ impl Masque {
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
             let attempt = async {
-                let mut endpoint_config = EndpointConfig::default();
+                let mut endpoint_config = quic::endpoint_config(self.dialing.socket_options());
                 endpoint_config
                     .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
                 let runtime = Arc::new(TokioRuntime);
@@ -348,7 +348,7 @@ impl Masque {
 }
 
 fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quic::datagram_transport();
     transport
         .initial_mtu(1242)
         .keep_alive_interval(Some(Duration::from_secs(30)));

@@ -38,7 +38,11 @@ const PACKET_HEADER_V4: usize = 8;
 const PACKET_HEADER_V5: usize = 10;
 const MAX_IP_ADDRESS: usize = 19;
 const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
-const MAX_NATIVE_FRAGMENT: usize = 1168;
+/// What mihomo sets aside in a datagram for the packet header and an address.
+pub(crate) const PACKET_OVERHEAD: usize = 27;
+/// The largest datagram frame that mihomo announces or sends.
+pub(crate) const MAX_DATAGRAM: usize = 1400;
+const MAX_NATIVE_FRAGMENT: usize = MAX_DATAGRAM - PACKET_OVERHEAD;
 const RECEIVE_QUEUE: usize = 64;
 const MAX_PACKET_STREAMS: usize = 32;
 
@@ -455,11 +459,14 @@ async fn send_native_v5(
     let datagram_limit = connection
         .max_datagram_size()
         .ok_or(io::ErrorKind::BrokenPipe)?;
-    let part_size = datagram_limit
+    let room = datagram_limit
         .checked_sub(PACKET_HEADER_V5 + destination.len())
         .filter(|size| *size != 0)
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .min(max_fragment);
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut part_size = payload.len().clamp(1, max_fragment);
+    if part_size > room {
+        part_size = room.min(datagram_limit.saturating_sub(PACKET_OVERHEAD).max(1));
+    }
     let count = u8::try_from(payload.len().div_ceil(part_size).max(1))
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     for index in 0..count {

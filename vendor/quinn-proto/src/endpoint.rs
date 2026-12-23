@@ -18,9 +18,9 @@ use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
-    Side, Transmit, TransportConfig, TransportError,
-    cid_generator::ConnectionIdGenerator,
+    Duration, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
+    Side, Transmit, TransportConfig, TransportError, TransportErrorCode,
+    cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     coding::BufMutExt,
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionError, SideArgs},
@@ -52,7 +52,6 @@ pub struct Endpoint {
     /// Whether the underlying UDP socket promises not to fragment packets
     allow_mtud: bool,
     /// Time at which a stateless reset was most recently sent
-    last_stateless_reset: Option<Instant>,
     /// Buffered Initial and 0-RTT messages for pending incoming connections
     incoming_buffers: Slab<IncomingBuffer>,
     all_incoming_buffers_total_bytes: u64,
@@ -83,11 +82,16 @@ impl Endpoint {
             },
             index: ConnectionIndex::default(),
             connections: Slab::new(),
-            local_cid_generator: (config.connection_id_generator_factory.as_ref())(),
+            local_cid_generator: match &config.connection_id_generator_factory {
+                Some(factory) => factory(),
+                None => Box::new(RandomConnectionIdGenerator::new(match server_config {
+                    Some(_) => 4,
+                    None => 0,
+                })),
+            },
             config,
             server_config,
             allow_mtud,
-            last_stateless_reset: None,
             incoming_buffers: Slab::new(),
             all_incoming_buffers_total_bytes: 0,
         }
@@ -172,7 +176,7 @@ impl Endpoint {
             Err(PacketDecodeError::UnsupportedVersion {
                 src_cid,
                 dst_cid,
-                version,
+                ..
             }) => {
                 if self.server_config.is_none() {
                     debug!("dropping packet with unsupported version");
@@ -193,12 +197,11 @@ impl Endpoint {
                     dst_cid: src_cid,
                 }
                 .encode(buf);
-                // Grease with a reserved version
-                buf.write::<u32>(match version {
-                    0x0a1a_2a3a => 0x0a1a_2a4a,
-                    _ => 0x0a1a_2a3a,
-                });
-                for &version in &self.config.supported_versions {
+                // Grease with a reserved version, at a random position like quic-go
+                let mut versions = self.config.supported_versions.clone();
+                let position = self.rng.random_range(0..=versions.len());
+                versions.insert(position, (self.rng.random::<u32>() | 0x0a0a_0a0a) & 0xfafa_fafa);
+                for version in versions {
                     buf.write(version);
                 }
                 return Some(DatagramEvent::Response(Transmit {
@@ -256,82 +259,11 @@ impl Endpoint {
                 dst_cid
             );
             None
-        } else if !event.first_decode.is_initial()
-            && self.local_cid_generator.validate(dst_cid).is_err()
-        {
-            debug!("dropping packet with invalid CID");
-            None
-        } else if dst_cid.is_empty() {
-            trace!("dropping unrecognized short packet without ID");
-            None
         } else {
-            // If we got this far, we're receiving a seemingly valid packet for an unknown
-            // connection. Send a stateless reset if possible.
-            self.stateless_reset(now, datagram_len, addresses, *dst_cid, buf)
-                .map(DatagramEvent::Response)
+            // quic-go sends stateless resets only with a key, which mihomo does not set.
+            debug!("dropping packet for unknown connection {}", dst_cid);
+            None
         }
-    }
-
-    fn stateless_reset(
-        &mut self,
-        now: Instant,
-        inciting_dgram_len: usize,
-        addresses: FourTuple,
-        dst_cid: ConnectionId,
-        buf: &mut Vec<u8>,
-    ) -> Option<Transmit> {
-        if self
-            .last_stateless_reset
-            .is_some_and(|last| last + self.config.min_reset_interval > now)
-        {
-            debug!("ignoring unexpected packet within minimum stateless reset interval");
-            return None;
-        }
-
-        /// Minimum amount of padding for the stateless reset to look like a short-header packet
-        const MIN_PADDING_LEN: usize = 5;
-
-        // Prevent amplification attacks and reset loops by ensuring we pad to at most 1 byte
-        // smaller than the inciting packet.
-        let max_padding_len = match inciting_dgram_len.checked_sub(RESET_TOKEN_SIZE) {
-            Some(headroom) if headroom > MIN_PADDING_LEN => headroom - 1,
-            _ => {
-                debug!(
-                    "ignoring unexpected {} byte packet: not larger than minimum stateless reset size",
-                    inciting_dgram_len
-                );
-                return None;
-            }
-        };
-
-        debug!(
-            "sending stateless reset for {} to {}",
-            dst_cid, addresses.remote
-        );
-        self.last_stateless_reset = Some(now);
-        // Resets with at least this much padding can't possibly be distinguished from real packets
-        const IDEAL_MIN_PADDING_LEN: usize = MIN_PADDING_LEN + MAX_CID_SIZE;
-        let padding_len = if max_padding_len <= IDEAL_MIN_PADDING_LEN {
-            max_padding_len
-        } else {
-            self.rng
-                .random_range(IDEAL_MIN_PADDING_LEN..max_padding_len)
-        };
-        buf.reserve(padding_len + RESET_TOKEN_SIZE);
-        buf.resize(padding_len, 0);
-        self.rng.fill_bytes(&mut buf[0..padding_len]);
-        buf[0] = 0b0100_0000 | (buf[0] >> 2);
-        buf.extend_from_slice(&ResetToken::new(&*self.config.reset_key, dst_cid));
-
-        debug_assert!(buf.len() < inciting_dgram_len);
-
-        Some(Transmit {
-            destination: addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: addresses.local_ip,
-        })
     }
 
     /// Initiate a connection
@@ -360,7 +292,6 @@ impl Endpoint {
         let params = TransportParameters::new(
             &config.transport,
             &self.config,
-            self.local_cid_generator.as_ref(),
             loc_cid,
             None,
             &mut self.rng,
@@ -444,9 +375,7 @@ impl Endpoint {
 
         let Some(server_config) = &self.server_config else {
             debug!("packet for unrecognized connection {}", dst_cid);
-            return self
-                .stateless_reset(event.now, datagram_len, addresses, *dst_cid, buf)
-                .map(DatagramEvent::Response);
+            return None;
         };
 
         if datagram_len < MIN_INITIAL_SIZE as usize {
@@ -477,15 +406,8 @@ impl Endpoint {
             }
         };
 
-        if let Err(reason) = self.early_validate_first_packet(header) {
-            return Some(DatagramEvent::Response(self.initial_close(
-                header.version,
-                addresses,
-                &crypto,
-                &header.src_cid,
-                reason,
-                buf,
-            )));
+        if !self.has_valid_destination(header) {
+            return None;
         }
 
         let packet = match event.first_decode.finish(Some(&*crypto.header.remote)) {
@@ -626,7 +548,6 @@ impl Endpoint {
         let mut params = TransportParameters::new(
             &server_config.transport,
             &self.config,
-            self.local_cid_generator.as_ref(),
             loc_cid,
             Some(&server_config),
             &mut self.rng,
@@ -687,6 +608,13 @@ impl Endpoint {
                 debug!("handshake failed: {}", e);
                 self.handle_event(ch, EndpointEvent(EndpointEventInner::Drained));
                 let response = match e {
+                    // quic-go compares the connection IDs once it has all keys, whereas it stops at
+                    // any other fault before it derives the handshake keys.
+                    ConnectionError::TransportError(ref e)
+                        if e.code == TransportErrorCode::TRANSPORT_PARAMETER_ERROR =>
+                    {
+                        conn.refuse(incoming.received_at, e.clone(), buf)
+                    }
                     ConnectionError::TransportError(ref e) => Some(self.initial_close(
                         version,
                         incoming.addresses,
@@ -702,11 +630,8 @@ impl Endpoint {
         }
     }
 
-    /// Check if we should refuse a connection attempt regardless of the packet's contents
-    fn early_validate_first_packet(
-        &mut self,
-        header: &ProtectedInitialHeader,
-    ) -> Result<(), TransportError> {
+    /// Whether the destination of a first packet has a legal length
+    fn has_valid_destination(&self, header: &ProtectedInitialHeader) -> bool {
         // RFC9000 §7.2 dictates that initial (client-chosen) destination CIDs must be at least 8
         // bytes. If this is a Retry packet, then the length must instead match our usual CID
         // length. If we ever issue non-Retry address validation tokens via `NEW_TOKEN`, then we'll
@@ -716,15 +641,13 @@ impl Endpoint {
                 || header.dst_cid.len() != self.local_cid_generator.cid_len())
         {
             debug!(
-                "rejecting connection due to invalid DCID length {}",
+                "ignoring connection due to invalid DCID length {}",
                 header.dst_cid.len()
             );
-            return Err(TransportError::PROTOCOL_VIOLATION(
-                "invalid destination CID length",
-            ));
+            return false;
         }
 
-        Ok(())
+        true
     }
 
     /// Reject this incoming connection attempt

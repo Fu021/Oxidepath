@@ -16,7 +16,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_server, dial_via_proxy,
+        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
+        go_stage, reach_server,
         statistics::make_id,
         vision,
         vless::{
@@ -369,6 +370,36 @@ impl Vless {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(VlessStream, IpAddr)> {
+        let connect = self.establish(command, target, config, resolver);
+        if matches!(self.transport, Transport::Grpc(_)) {
+            // mihomo 的 gRPC 节点先返回连接，握手失败在首次读写时才出现，不带服务器地址。
+            return connect.await;
+        }
+        if matches!(self.transport, Transport::Xhttp(_)) {
+            // 期限到时 mihomo 的 XHTTP 客户端报告请求被取消。
+            let connect = async {
+                go_stage(connect).await.map_err(|error| {
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && error.to_string() == "context deadline exceeded"
+                    {
+                        io::Error::new(error.kind(), "context canceled")
+                    } else {
+                        error
+                    }
+                })
+            };
+            return reach_server(&self.server, connect).await;
+        }
+        reach_server(&self.server, connect).await
+    }
+
+    async fn establish(
+        &self,
+        command: u8,
+        target: Option<&Target>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<(VlessStream, IpAddr)> {
         if matches!(self.transport, Transport::Xhttp(_)) {
             return self.open_xhttp(command, target, config, resolver).await;
         }
@@ -407,7 +438,7 @@ impl Vless {
             ));
         }
         let (socket, remote) =
-            dial_server(&self.server, config, resolver, Some(&self.dialing)).await?;
+            dial_endpoint_with(&self.server, config, resolver, Some(&self.dialing)).await?;
         if self.vision && self.encryption.is_none() {
             let stream = self.open_vision(socket, header, config, resolver).await?;
             return Ok((Either::Right(Either::Left(Box::new(stream))), remote));
@@ -452,7 +483,7 @@ impl Vless {
             {
                 let (stream, remote) = client
                     .connect_with(|| async {
-                        let (socket, remote) = dial().await?;
+                        let (socket, remote) = reach_server(&self.server, dial()).await?;
                         Ok((
                             grpc::secure_stream(socket, self.tls.as_deref(), config, dns).await?,
                             remote,
@@ -475,7 +506,7 @@ impl Vless {
             if let Transport::Grpc(client) = &self.transport {
                 let (mut stream, remote) = client
                     .connect_with(|| async {
-                        let (socket, remote) = dial().await?;
+                        let (socket, remote) = reach_server(&self.server, dial()).await?;
                         Ok((
                             grpc::secure_stream(socket, self.tls.as_deref(), config, dns).await?,
                             remote,

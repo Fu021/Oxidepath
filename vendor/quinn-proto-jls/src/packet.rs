@@ -581,10 +581,12 @@ impl ProtectedHeader {
         grease_quic_bit: bool,
     ) -> Result<Self, PacketDecodeError> {
         let first = buf.get::<u8>()?;
-        if !grease_quic_bit && first & FIXED_BIT == 0 {
-            return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
-        }
+        // Like quic-go, answer and accept version negotiation whatever the bit says.
+        let fixed = grease_quic_bit || first & FIXED_BIT != 0;
         if first & LONG_HEADER_FORM == 0 {
+            if !fixed {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             let spin = first & SPIN_BIT != 0;
 
             Ok(Self::Short {
@@ -617,6 +619,9 @@ impl ProtectedHeader {
                 });
             }
 
+            if !fixed {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             match LongHeaderType::from_byte(first, version)? {
                 LongHeaderType::Initial => {
                     let token_len = buf.get_var()? as usize;
@@ -688,9 +693,8 @@ pub(crate) enum PacketNumber {
 impl PacketNumber {
     pub(crate) fn new(n: u64, largest_acked: u64) -> Self {
         let range = (n - largest_acked) * 2;
-        if range < 1 << 8 {
-            Self::U8(n as u8)
-        } else if range < 1 << 16 {
+        // quic-go never uses a single byte.
+        if range < 1 << 16 {
             Self::U16(n as u16)
         } else if range < 1 << 24 {
             Self::U24(n as u32)
@@ -844,12 +848,13 @@ impl LongHeaderType {
 impl From<LongHeaderType> for u8 {
     fn from(ty: LongHeaderType) -> Self {
         use {LongHeaderType::*, LongType::*};
-        match ty {
-            Initial => LONG_HEADER_FORM | FIXED_BIT,
-            Standard(ZeroRtt) => LONG_HEADER_FORM | FIXED_BIT | (0x1 << 4),
-            Standard(Handshake) => LONG_HEADER_FORM | FIXED_BIT | (0x2 << 4),
-            Retry => LONG_HEADER_FORM | FIXED_BIT | (0x3 << 4),
-        }
+        let bits = match ty {
+            Initial => 0,
+            Standard(ZeroRtt) => 1,
+            Standard(Handshake) => 2,
+            Retry => 3,
+        };
+        LONG_HEADER_FORM | FIXED_BIT | (bits << 4)
     }
 }
 
@@ -934,7 +939,7 @@ mod tests {
 
     #[test]
     fn pn_encode() {
-        check_pn(PacketNumber::new(0x10, 0), &hex!("10"));
+        check_pn(PacketNumber::new(0x10, 0), &hex!("0010"));
         check_pn(PacketNumber::new(0x100, 0), &hex!("0100"));
         check_pn(PacketNumber::new(0x10000, 0), &hex!("010000"));
     }

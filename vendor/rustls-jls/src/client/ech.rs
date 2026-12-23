@@ -625,6 +625,7 @@ impl EchState {
         };
 
         inner_hello.order_seed = outer_hello.order_seed;
+        inner_hello.go = outer_hello.go;
 
         // The inner hello will always have an inner variant of the ECH extension added.
         // See Section 6.1 rule 4.
@@ -653,6 +654,7 @@ impl EchState {
                 ExtensionType::ExtendedMasterSecret
                     | ExtensionType::SessionTicket
                     | ExtensionType::ECPointFormats
+                    | ExtensionType::RenegotiationInfo
             ) {
                 continue;
             }

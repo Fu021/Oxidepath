@@ -175,10 +175,6 @@ impl Mux {
         })))
     }
 
-    pub(crate) fn uses_brutal(&self) -> bool {
-        self.options.brutal.is_some()
-    }
-
     pub fn connect<'a>(
         &'a self,
         target: &'a Target,

@@ -8,26 +8,29 @@ use std::{
 
 use hyper::body::Bytes;
 use quinn::{
-    Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime, TransportConfig,
-    congestion, crypto::rustls::QuicServerConfig,
+    Connection, Endpoint, RecvStream, SendStream, TokioRuntime, VarInt, congestion,
+    crypto::rustls::QuicServerConfig,
 };
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncReadExt, task::JoinSet, time::timeout};
 use tokio_rustls::rustls::ServerConfig;
 
 use super::{
-    AUTHENTICATE, CONNECT, DISSOCIATE, MAX_NATIVE_FRAGMENT, MAX_UDP_PAYLOAD, PACKET,
-    PACKET_HEADER_V5, Protocol, RESPONSE, RelayMode, VERSION_V4, VERSION_V5, encode_v4_packet,
-    encode_v5_packet, parse_v4, parse_v5, send_native_v5, send_stream,
+    AUTHENTICATE, CONNECT, DISSOCIATE, MAX_DATAGRAM, MAX_NATIVE_FRAGMENT, MAX_UDP_PAYLOAD, PACKET,
+    PACKET_HEADER_V5, PACKET_OVERHEAD, Protocol, RESPONSE, RelayMode, VERSION_V4, VERSION_V5,
+    encode_v4_packet, encode_v5_packet, parse_v4, parse_v5, send_native_v5, send_stream,
 };
 use crate::tunnel::{
     Target,
+    quic::datagram_transport,
     udp_fragments::{Fragment, Reassembly},
     vless::{decode_packet_address, encode_packet_address, parse_standard_uuid},
 };
 
 const UDP_BUFFER: usize = PACKET_HEADER_V5 + 259 + MAX_UDP_PAYLOAD;
 const USER_TIMEOUT: u64 = 1000;
+/// The number of streams that mihomo allows a client to open.
+const MAX_STREAMS: VarInt = VarInt::from_u32(u32::MAX);
 const MAX_INCOMING_STREAMS: usize = 32;
 const STREAM_WINDOW: u32 = 15 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
@@ -60,7 +63,7 @@ pub(crate) struct Options {
 impl Server {
     pub(crate) fn new(mut tls: ServerConfig, options: Options) -> io::Result<Self> {
         tls.max_early_data_size = u32::MAX;
-        let mut transport = TransportConfig::default();
+        let mut transport = datagram_transport();
         transport
             .max_idle_timeout(Some(
                 Duration::from_millis(if options.idle == 0 {
@@ -71,8 +74,8 @@ impl Server {
                 .try_into()
                 .map_err(io::Error::other)?,
             ))
-            .max_concurrent_bidi_streams(1024_u32.into())
-            .max_concurrent_uni_streams(1024_u32.into())
+            .max_concurrent_bidi_streams(MAX_STREAMS)
+            .max_concurrent_uni_streams(MAX_STREAMS)
             .stream_receive_window((STREAM_WINDOW / 10).into())
             .receive_window((CONNECTION_WINDOW / 10).into())
             .receive_window_limits(
@@ -80,6 +83,11 @@ impl Server {
                 CONNECTION_WINDOW.into(),
                 std::time::Instant::now,
             );
+        let datagram = match options.max_fragment {
+            0 => MAX_DATAGRAM,
+            size => size.saturating_add(PACKET_OVERHEAD).min(MAX_DATAGRAM),
+        };
+        transport.max_datagram_frame_size(datagram as u16);
         match options.congestion.as_str() {
             "new_reno" | "new-reno" => {
                 transport
@@ -161,7 +169,7 @@ impl Server {
 
     pub(crate) fn endpoint(&self, socket: UdpSocket) -> io::Result<Endpoint> {
         Endpoint::new(
-            EndpointConfig::default(),
+            crate::tunnel::quic::endpoint_config(crate::egress::SocketOptions::default()),
             Some(self.quic.clone()),
             socket,
             Arc::new(TokioRuntime),

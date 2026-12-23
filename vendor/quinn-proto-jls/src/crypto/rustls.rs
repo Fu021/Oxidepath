@@ -1,4 +1,4 @@
-use std::{any::Any, io, str, sync::Arc};
+use std::{any::Any, str, sync::Arc};
 
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
 use aws_lc_rs::aead;
@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use ring::aead;
 pub use rustls::Error;
 use rustls::{
-    self, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
+    self, AlertDescription, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
@@ -112,15 +112,13 @@ impl crypto::Session for TlsSession {
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         self.inner.read_hs(buf).map_err(|e| {
-            if let Some(alert) = self.inner.alert() {
-                TransportError {
-                    code: TransportErrorCode::crypto(alert.into()),
-                    frame: None,
-                    reason: e.to_string(),
-                    crypto: Some(Arc::new(e)),
-                }
-            } else {
-                TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
+            // Go reports what it cannot frame, such as an oversized message, as an internal error.
+            let alert = self.inner.alert().unwrap_or(AlertDescription::InternalError);
+            TransportError {
+                code: TransportErrorCode::crypto(alert.into()),
+                frame: None,
+                reason: e.to_string(),
+                crypto: Some(Arc::new(e)),
             }
         })?;
         // A resumed JLS client may already have handed streams to its
@@ -158,7 +156,7 @@ impl crypto::Session for TlsSession {
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
         match self.inner.quic_transport_parameters() {
             None => Ok(None),
-            Some(buf) => match TransportParameters::read(self.side(), &mut io::Cursor::new(buf)) {
+            Some(buf) => match TransportParameters::read(self.side(), buf) {
                 Ok(params) => Ok(Some(params)),
                 Err(e) => Err(e.into()),
             },

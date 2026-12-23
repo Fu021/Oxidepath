@@ -47,6 +47,7 @@ mod sudoku;
 pub(crate) mod tcp;
 pub(crate) mod tcp_options;
 pub(crate) mod tls;
+mod tls_tickets;
 pub(crate) mod transparent;
 mod trojan;
 mod trusttunnel;

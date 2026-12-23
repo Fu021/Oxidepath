@@ -242,7 +242,7 @@ impl DeframerVecBuffer {
         // At this point, the buffer resizing logic below should reduce the buffer size.
         let allow_max = match is_joining_hs {
             true => MAX_HANDSHAKE_SIZE as usize,
-            false => MAX_WIRE_SIZE,
+            false => DATA_WINDOW,
         };
 
         if self.used >= allow_max {
@@ -288,13 +288,18 @@ impl DeframerVecBuffer {
     }
 }
 
+/// Room for application data. Unlike upstream, it holds two full TLS 1.3 records, so that a fast
+/// download needs fewer reads.
+const DATA_WINDOW: usize = 33 * 1024;
+const _: () = assert!(DATA_WINDOW > MAX_WIRE_SIZE);
+
 /// Record buffers that the connections of a thread lend each other, already initialized.
 #[cfg(feature = "std")]
 mod spare {
     use alloc::vec::Vec;
     use std::cell::RefCell;
 
-    use super::MAX_WIRE_SIZE;
+    use super::DATA_WINDOW;
 
     const MAX_SPARE: usize = 4;
 
@@ -311,7 +316,7 @@ mod spare {
     }
 
     pub(super) fn put(buf: Vec<u8>) {
-        if buf.len() != MAX_WIRE_SIZE {
+        if buf.len() != DATA_WINDOW {
             return;
         }
         let _ = SPARE.try_with(|spare| {
