@@ -17,7 +17,7 @@ use crate::{
     egress,
     outbound::{connect_origin, connect_zero_trust_origin},
     runtime::Snapshot,
-    tunnel::{Target, inner},
+    tunnel::{Target, inner, opening::Quiet},
 };
 
 pub(super) async fn get(
@@ -66,7 +66,7 @@ pub(super) async fn get(
             connect_origin(stream, &host).await?
         })
     } else {
-        Either::Left(stream)
+        Either::Left(Quiet::new(stream))
     };
     let mut request = Request::new(Empty::<Bytes>::new());
     *request.headers_mut() = headers;

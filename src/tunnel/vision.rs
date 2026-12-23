@@ -165,7 +165,8 @@ pub(crate) struct Stream<Io = TcpStream> {
     uuid: [u8; 16],
     filter: TlsFilter,
     response: Option<ResponseHeader>,
-    send_uuid: bool,
+    /// 首帧之前的 VLESS 头，客户端为请求头，服务端为应答头。首帧随它一起发出，并带 UUID。
+    opening: Option<Vec<u8>>,
     first_frame: bool,
     drain_tls: bool,
     read_mode: Mode,
@@ -179,29 +180,39 @@ pub(crate) struct Stream<Io = TcpStream> {
 }
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
-    pub fn new(tls: SecuredStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
-        Self::with_role(OuterStream::ClientTls(Box::new(tls)), uuid, false)
+    /// `request` 是尚未发出的 VLESS 请求头，与首段数据合并发出；没有数据时由刷新单独发出。
+    pub fn new(tls: SecuredStream<RecordStream<Io>>, uuid: [u8; 16], request: Vec<u8>) -> Self {
+        Self::with_role(OuterStream::ClientTls(Box::new(tls)), uuid, Some(request))
     }
 
     pub(crate) fn server(tls: ServerTlsStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
-        Self::with_role(OuterStream::ServerTls(Box::new(tls)), uuid, true)
+        Self::with_role(OuterStream::ServerTls(Box::new(tls)), uuid, None)
     }
 
-    pub(crate) fn client_encrypted(stream: EncryptedStream<Io>, uuid: [u8; 16]) -> Self {
-        Self::with_role(OuterStream::Encrypted(Box::new(stream)), uuid, false)
+    pub(crate) fn client_encrypted(
+        stream: EncryptedStream<Io>,
+        uuid: [u8; 16],
+        request: Vec<u8>,
+    ) -> Self {
+        Self::with_role(
+            OuterStream::Encrypted(Box::new(stream)),
+            uuid,
+            Some(request),
+        )
     }
 
     pub(crate) fn server_encrypted(stream: EncryptedStream<Io>, uuid: [u8; 16]) -> Self {
-        Self::with_role(OuterStream::Encrypted(Box::new(stream)), uuid, true)
+        Self::with_role(OuterStream::Encrypted(Box::new(stream)), uuid, None)
     }
 
-    fn with_role(tls: OuterStream<Io>, uuid: [u8; 16], server: bool) -> Self {
+    fn with_role(tls: OuterStream<Io>, uuid: [u8; 16], request: Option<Vec<u8>>) -> Self {
+        let server = request.is_none();
         Self {
             tls,
             uuid,
             filter: TlsFilter::new(server),
             response: (!server).then(ResponseHeader::default),
-            send_uuid: server,
+            opening: Some(request.unwrap_or_else(|| vec![0, 0])),
             first_frame: true,
             drain_tls: false,
             read_mode: Mode::Padded,
@@ -502,12 +513,10 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
                 };
                 let content = &input[..length];
                 let command = stream.filter.sent(content);
-                let uuid = if std::mem::take(&mut stream.send_uuid) {
-                    stream.outgoing.extend_from_slice(&[0, 0]);
-                    Some(&stream.uuid)
-                } else {
-                    None
-                };
+                let uuid = stream.opening.take().map(|opening| {
+                    stream.outgoing = opening;
+                    &stream.uuid
+                });
                 append_frame(
                     &mut stream.outgoing,
                     uuid,
@@ -527,6 +536,19 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        if stream.response.is_some()
+            && let Some(request) = stream.opening.take()
+        {
+            // 没有数据可以同行，请求头带一帧长填充单独发出。
+            stream.outgoing = request;
+            append_frame(
+                &mut stream.outgoing,
+                Some(&stream.uuid),
+                CONTINUE,
+                &[],
+                true,
+            );
+        }
         ready!(stream.flush_pending(context))?;
         if stream.write_mode == Mode::Direct {
             stream.poll_flush_direct(context)
@@ -544,10 +566,6 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
             Pin::new(&mut stream.tls).poll_shutdown(context)
         }
     }
-}
-
-pub(crate) fn append_initial(output: &mut Vec<u8>, uuid: &[u8; 16]) {
-    append_frame(output, Some(uuid), CONTINUE, &[], true);
 }
 
 fn append_frame(

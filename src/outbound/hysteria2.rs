@@ -22,6 +22,7 @@ use crate::{
         hysteria2::{
             Association, Client, Dialer, Obfuscation, PortHopping, ReceiveWindows, Session,
         },
+        opening::Opening,
         quic,
         statistics::make_id,
     },
@@ -208,7 +209,7 @@ impl Hysteria2 {
         target: &Target,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<(quic::Stream, IpAddr)> {
+    ) -> io::Result<(quic::Stream<Opening<quinn::SendStream>>, IpAddr)> {
         let session = self.session(config, resolver).await?;
         let remote = session.remote_ip();
         Ok((session.connect(target).await?, remote))

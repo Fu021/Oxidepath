@@ -27,7 +27,7 @@ use crate::{
     config::LogLevel,
     ranges::U16Ranges,
     runtime::Snapshot,
-    tunnel::{Network, Target, dial_policy},
+    tunnel::{Network, Target, dial_policy, opening::Quiet},
 };
 
 use super::{Member, Policy, SelectionContext, connect_origin, group::invalid};
@@ -393,7 +393,7 @@ async fn http_head(
     let stream = if tls {
         Either::Right(Box::new(connect_origin(stream, &host).await?))
     } else {
-        Either::Left(stream)
+        Either::Left(Quiet::new(stream))
     };
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await

@@ -24,7 +24,7 @@ use tokio_util::either::Either;
 use crate::{
     outbound::connect_origin,
     runtime::Snapshot,
-    tunnel::{Target, buffer, statistics::Manager},
+    tunnel::{Target, buffer, opening::Quiet, statistics::Manager},
 };
 
 use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream, run};
@@ -278,7 +278,7 @@ impl Proxy {
             Some(name) => Either::Right(Box::new(
                 timeout(DIAL_TIMEOUT, connect_origin(stream, &name)).await??,
             )),
-            None => Either::Left(stream),
+            None => Either::Left(Quiet::new(stream)),
         };
         let (sender, connection) = http1::handshake(TokioIo::new(io))
             .await

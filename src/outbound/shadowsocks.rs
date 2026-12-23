@@ -281,6 +281,14 @@ impl Shadowsocks {
         })
     }
 
+    pub(crate) fn sends_request_with_data(&self) -> bool {
+        matches!(self.credentials, CipherCredentials::Legacy(_))
+            && matches!(
+                self.plugin,
+                Plugin::ResTls(_) | Plugin::ShadowTls(_) | Plugin::Jls(_)
+            )
+    }
+
     pub(crate) fn kcptun(&self) -> Option<&kcptun::Client> {
         match &self.plugin {
             Plugin::KcpTun(client) => Some(client),
@@ -372,10 +380,7 @@ impl Shadowsocks {
         let mut address = Vec::new();
         encode_socks_address(target, &mut address)?;
         let mut stream = credentials.stream(socket);
-        if matches!(
-            self.plugin,
-            Plugin::ResTls(_) | Plugin::ShadowTls(_) | Plugin::Jls(_)
-        ) {
+        if self.sends_request_with_data() {
             return Ok(Either::Left(stream.with_destination(address)));
         }
         stream.write_all(&address).await?;

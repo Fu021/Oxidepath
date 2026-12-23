@@ -24,8 +24,63 @@ use tokio_tungstenite::{
 
 const MAX_WRITE: usize = 64 * 1024;
 
+/// 按需把一帧的首部与内容分两次写出。
+///
+/// mihomo 的客户端写协议请求头和预读数据时先写帧首部再写内容，转发数据时才合成一次。
+/// 经 TLS 传输时，这决定了记录的条数和长度。
+struct Splitter<Stream> {
+    stream: Stream,
+    /// 下一次写出从帧首开始，且需要分开。
+    split: bool,
+    header: usize,
+}
+
+impl<Stream: AsyncRead + Unpin> AsyncRead for Splitter<Stream> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(context, output)
+    }
+}
+
+impl<Stream: AsyncWrite + Unpin> AsyncWrite for Splitter<Stream> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.split
+            && let [_, length, ..] = *input
+        {
+            self.split = false;
+            self.header = match length & 0x7f {
+                126 => 4,
+                127 => 10,
+                _ => 2,
+            } + if length & 0x80 == 0 { 0 } else { 4 };
+        }
+        if self.header == 0 {
+            return Pin::new(&mut self.stream).poll_write(context, input);
+        }
+        let limit = self.header.min(input.len());
+        let count = ready!(Pin::new(&mut self.stream).poll_write(context, &input[..limit]))?;
+        self.header -= count;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
 pub(crate) struct Websocket<Stream> {
-    socket: WebSocketStream<Stream>,
+    socket: WebSocketStream<Splitter<Stream>>,
     received: Bytes,
     role: Role,
     /// Frames still to be written after the peer ended its stream without a
@@ -39,7 +94,17 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Websocket<Stream> {
         Self::with_prefix(stream, role, Vec::new()).await
     }
 
+    /// 下一帧的首部与内容分两次写出。此前的数据须已刷新。
+    pub fn split_next_frame(&mut self) {
+        self.socket.get_mut().split = true;
+    }
+
     pub async fn with_prefix(stream: Stream, role: Role, prefix: Vec<u8>) -> Self {
+        let stream = Splitter {
+            stream,
+            split: false,
+            header: 0,
+        };
         Self {
             socket: WebSocketStream::from_partially_read(stream, prefix, role, None).await,
             received: Bytes::new(),

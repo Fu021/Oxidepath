@@ -68,11 +68,12 @@ use tokio_util::either::Either;
 
 pub(crate) use dialing::Dialing;
 pub(crate) use local::LocalKind;
+pub(crate) use websocket::split_next_frame;
 
 type V2rayTransport<Io = TcpStream> = Either<
     tls::Stream<Io>,
     Either<
-        Box<websocket::Transport<tls::Stream<Io>>>,
+        Box<websocket::Opened<tls::Stream<Io>>>,
         Either<Box<crate::tunnel::grpc::Stream>, V2rayHttpTransport<Io>>,
     >,
 >;
@@ -409,6 +410,16 @@ impl Entry {
             Self::Tuic(proxy) => &proxy.dialer_proxy,
             Self::Mux(proxy) => proxy.inner.dialer_proxy(),
             _ => "",
+        }
+    }
+
+    /// mihomo 在隧道拨通后才写请求头，并带上已缓冲的首段数据的出站，对应 Go 的 `NeedHandshake`。
+    pub(crate) fn sends_request_with_data(&self) -> bool {
+        match self {
+            Self::Vless(_) | Self::Hysteria2(_) | Self::Mux(_) => true,
+            Self::Vmess(proxy) => proxy.sends_early_data(),
+            Self::Shadowsocks(proxy) => proxy.sends_request_with_data(),
+            _ => false,
         }
     }
 

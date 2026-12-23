@@ -30,7 +30,10 @@ use super::{Entry, Policy, Selection, encode_socks_address, group::invalid, v2ra
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_policy, go_http2, inner},
+    tunnel::{
+        BoxedProxyStream, Target, dial_policy, go_http2, inner,
+        opening::{Opening, Quiet},
+    },
 };
 
 pub(crate) const DESTINATION: &str = "sp.mux.sing-box.arpa";
@@ -233,7 +236,7 @@ impl Mux {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Stream> {
         let lease = self.offer(config, resolver).await?;
-        let mut stream = match lease.0.transport.open().await {
+        let stream = match lease.0.transport.open().await {
             Ok(stream) => stream,
             Err(error) => {
                 lease.0.failed.store(true, Ordering::Relaxed);
@@ -242,9 +245,8 @@ impl Mux {
         };
         let mut header = flags.to_be_bytes().to_vec();
         encode_socks_address(target, &mut header)?;
-        stream.write_all(&header).await?;
         Ok(Stream {
-            stream,
+            stream: Opening::new(stream, header),
             lease,
             response_pending: true,
         })
@@ -316,8 +318,9 @@ impl Mux {
         let stream: BoxedProxyStream = if self.options.padding {
             Box::new(padding::client(stream, self.protocol.wire()).await?)
         } else {
-            stream.write_all(&[0, self.protocol.wire()]).await?;
-            stream
+            let opening = Opening::new(stream, vec![0, self.protocol.wire()]);
+            // 复用库会先刷新再写首帧，前导字节要等首帧同行。
+            Box::new(Quiet::new(opening))
         };
         let transport = match self.protocol {
             Protocol::H2 => {
@@ -354,7 +357,7 @@ impl Mux {
 }
 
 struct Stream {
-    stream: BoxedProxyStream,
+    stream: Opening<BoxedProxyStream>,
     lease: Lease,
     response_pending: bool,
 }

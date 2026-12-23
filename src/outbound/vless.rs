@@ -17,7 +17,9 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        go_stage, reach_server,
+        go_stage,
+        opening::Opening,
+        reach_server,
         statistics::make_id,
         vision,
         vless::{
@@ -79,7 +81,7 @@ pub(crate) struct VlessOptions {
 
 enum Transport {
     Tcp,
-    WebSocket(websocket::Client),
+    WebSocket(Arc<websocket::Client>),
     Grpc(grpc::Client),
     Http(v2ray_http::Client),
     H2(v2ray_h2::Client),
@@ -110,8 +112,18 @@ type XhttpTransport = Box<Either<xhttp::Stream, xhttp::h3::Stream>>;
 type UnpaddedTransport = Either<V2rayTransport, Either<XhttpTransport, BoxedProxyStream>>;
 
 pub(crate) struct UnpaddedStream {
-    stream: UnpaddedTransport,
+    stream: Opening<UnpaddedTransport>,
     response: ResponseHeader,
+}
+
+impl UnpaddedStream {
+    /// `header` 与首段数据合并发出，见 [`Opening`]。
+    fn new(stream: UnpaddedTransport, header: Vec<u8>) -> Self {
+        Self {
+            stream: Opening::new(stream, header),
+            response: ResponseHeader::default(),
+        }
+    }
 }
 
 pub(crate) struct VlessAssociation {
@@ -153,12 +165,12 @@ impl Vless {
             None
         };
         let transport = match options.network.as_str() {
-            "ws" => Transport::WebSocket(websocket::Client::new(
+            "ws" => Transport::WebSocket(Arc::new(websocket::Client::new(
                 &options.server,
                 options.tls,
                 true,
                 options.ws_opts,
-            )?),
+            )?)),
             "grpc" => Transport::Grpc(grpc::Client::new(
                 &options.server,
                 super::scalar::dial_port(options.port),
@@ -314,7 +326,7 @@ impl Vless {
             Some((self.id.as_str(), self.dialer_proxy.as_str()))
         };
         let dialer = xhttp::Dialer::new(config, resolver, proxy, &self.dialing);
-        let (mut stream, remote) = if client.is_pooled() {
+        let (stream, remote) = if client.is_pooled() {
             let (stream, remote) = client
                 .connect_pooled(&self.server, self.tls.as_ref(), &dialer)
                 .await?;
@@ -335,12 +347,11 @@ impl Vless {
             let encrypted = self.finish_encrypted(enc, Box::new(stream), header).await?;
             return Ok((encrypted, remote));
         }
-        stream.write_all(&header).await?;
         Ok((
-            Either::Left(UnpaddedStream {
-                stream: Either::Right(Either::Left(Box::new(stream))),
-                response: ResponseHeader::default(),
-            }),
+            Either::Left(UnpaddedStream::new(
+                Either::Right(Either::Left(Box::new(stream))),
+                header,
+            )),
             remote,
         ))
     }
@@ -412,7 +423,7 @@ impl Vless {
             if self.vision && self.encryption.is_none() {
                 return Err(invalid("VLESS Vision requires TLS over TCP"));
             }
-            let (mut stream, remote) = client
+            let (stream, remote) = client
                 .connect(
                     &self.server,
                     self.tls.as_deref(),
@@ -425,15 +436,11 @@ impl Vless {
                 let encrypted = self.finish_encrypted(enc, Box::new(stream), header).await?;
                 return Ok((encrypted, remote));
             }
-            stream.write_all(&header).await?;
-            stream.flush().await?;
             return Ok((
-                Either::Left(UnpaddedStream {
-                    stream: Either::Left(Either::Right(Either::Right(Either::Left(Box::new(
-                        stream,
-                    ))))),
-                    response: ResponseHeader::default(),
-                }),
+                Either::Left(UnpaddedStream::new(
+                    Either::Left(Either::Right(Either::Right(Either::Left(Box::new(stream))))),
+                    header,
+                )),
                 remote,
             ));
         }
@@ -453,10 +460,10 @@ impl Vless {
             return Ok((encrypted, remote));
         }
         Ok((
-            Either::Left(UnpaddedStream {
-                stream: Either::Left(self.open_transport(stream, &header).await?),
-                response: ResponseHeader::default(),
-            }),
+            Either::Left(UnpaddedStream::new(
+                Either::Left(self.open_transport(stream).await?),
+                header,
+            )),
             remote,
         ))
     }
@@ -504,7 +511,7 @@ impl Vless {
         }
         let (stream, remote): (BoxedProxyStream, IpAddr) =
             if let Transport::Grpc(client) = &self.transport {
-                let (mut stream, remote) = client
+                let (stream, remote) = client
                     .connect_with(|| async {
                         let (socket, remote) = reach_server(&self.server, dial()).await?;
                         Ok((
@@ -513,8 +520,6 @@ impl Vless {
                         ))
                     })
                     .await?;
-                stream.write_all(&header).await?;
-                stream.flush().await?;
                 (Box::new(stream), remote)
             } else {
                 let (socket, remote) = dial().await?;
@@ -522,16 +527,13 @@ impl Vless {
                     Some(tls) => tls.connect(socket, config, dns).await?,
                     None => Stream::Left(socket),
                 };
-                (
-                    Box::new(self.open_transport(stream, &header).await?),
-                    remote,
-                )
+                (Box::new(self.open_transport(stream).await?), remote)
             };
         Ok((
-            Either::Left(UnpaddedStream {
-                stream: Either::Right(Either::Right(stream)),
-                response: ResponseHeader::default(),
-            }),
+            Either::Left(UnpaddedStream::new(
+                Either::Right(Either::Right(stream)),
+                header,
+            )),
             remote,
         ))
     }
@@ -540,24 +542,19 @@ impl Vless {
         &self,
         enc: &Arc<vless_encryption::ClientInstance>,
         stream: BoxedProxyStream,
-        mut header: Vec<u8>,
+        header: Vec<u8>,
     ) -> io::Result<VlessStream> {
-        let mut encrypted = enc.handshake(stream).await?;
-        if self.vision {
-            vision::append_initial(&mut header, &self.uuid);
-            encrypted.write_all(&header).await?;
-            encrypted.flush().await?;
-            Ok(Either::Right(Either::Right(Box::new(
-                vision::Stream::client_encrypted(encrypted, self.uuid),
+        let encrypted = enc.handshake(stream).await?;
+        Ok(if self.vision {
+            Either::Right(Either::Right(Box::new(vision::Stream::client_encrypted(
+                encrypted, self.uuid, header,
             ))))
         } else {
-            encrypted.write_all(&header).await?;
-            encrypted.flush().await?;
-            Ok(Either::Left(UnpaddedStream {
-                stream: Either::Right(Either::Right(Box::new(encrypted))),
-                response: ResponseHeader::default(),
-            }))
-        }
+            Either::Left(UnpaddedStream::new(
+                Either::Right(Either::Right(Box::new(encrypted))),
+                header,
+            ))
+        })
     }
 
     async fn open_transport_raw<Io: ProxyIo + 'static>(
@@ -566,9 +563,9 @@ impl Vless {
     ) -> io::Result<BoxedProxyStream> {
         Ok(match &self.transport {
             Transport::Tcp => Box::new(stream),
-            Transport::WebSocket(websocket) => Box::new(websocket.connect(stream, &[]).await?),
+            Transport::WebSocket(websocket) => Box::new(websocket.open(stream).await?),
             Transport::Grpc(_) | Transport::Xhttp(_) => unreachable!(),
-            Transport::Http(client) => Box::new(client.connect(stream, &[]).await?),
+            Transport::Http(client) => Box::new(client.connect(stream)),
             Transport::H2(client) => Box::new(client.connect(stream).await?),
         })
     }
@@ -576,7 +573,7 @@ impl Vless {
     async fn open_vision<Io: ProxyIo>(
         &self,
         socket: Io,
-        mut header: Vec<u8>,
+        header: Vec<u8>,
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> io::Result<vision::Stream<Io>> {
@@ -585,7 +582,7 @@ impl Vless {
             .as_ref()
             .filter(|_| matches!(self.transport, Transport::Tcp))
             .ok_or_else(|| invalid("VLESS Vision requires TLS over TCP"))?;
-        let mut stream = tls
+        let stream = tls
             .connect_stream(vision::RecordStream::new(socket), config, resolver)
             .await?;
         let version = match &stream {
@@ -599,35 +596,25 @@ impl Vless {
         if !version {
             return Err(invalid("VLESS Vision requires an outer TLS 1.3 connection"));
         }
-        vision::append_initial(&mut header, &self.uuid);
-        stream.write_all(&header).await?;
-        stream.flush().await?;
-        Ok(vision::Stream::new(stream, self.uuid))
+        Ok(vision::Stream::new(stream, self.uuid, header))
     }
 
     async fn open_transport<Io: ProxyIo + 'static>(
         &self,
-        mut stream: Stream<Io>,
-        header: &[u8],
+        stream: Stream<Io>,
     ) -> io::Result<V2rayTransport<Io>> {
         Ok(match &self.transport {
-            Transport::Tcp => {
-                stream.write_all(header).await?;
-                stream.flush().await?;
-                Either::Left(stream)
+            Transport::Tcp => Either::Left(stream),
+            Transport::WebSocket(websocket) => {
+                Either::Right(Either::Left(Box::new(websocket.open(stream).await?)))
             }
-            Transport::WebSocket(websocket) => Either::Right(Either::Left(Box::new(
-                websocket.connect(stream, header).await?,
-            ))),
             Transport::Grpc(_) | Transport::Xhttp(_) => unreachable!(),
             Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Box::new(client.connect(stream, header).await?),
+                Box::new(client.connect(stream)),
             )))),
-            Transport::H2(client) => {
-                let mut h2 = client.connect(stream).await?;
-                h2.write_all(header).await?;
-                Either::Right(Either::Right(Either::Right(Either::Right(Box::new(h2)))))
-            }
+            Transport::H2(client) => Either::Right(Either::Right(Either::Right(Either::Right(
+                Box::new(client.connect(stream).await?),
+            )))),
         })
     }
 }
@@ -769,7 +756,7 @@ impl UnpaddedStream {
     pub(crate) fn reality_tcp(
         &mut self,
     ) -> Option<(&mut crate::tunnel::shaped_tls::Stream, &mut ResponseHeader)> {
-        let Either::Left(Either::Left(Stream::Right(secured))) = &mut self.stream else {
+        let Either::Left(Either::Left(Stream::Right(secured))) = self.stream.opened()? else {
             return None;
         };
         let Either::Left(Either::Right(reality)) = secured.as_mut() else {

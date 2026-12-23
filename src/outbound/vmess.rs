@@ -16,7 +16,9 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_server,
-        dial_via_proxy, mkcp, reach_server,
+        dial_via_proxy, mkcp,
+        opening::Opening,
+        reach_server,
         statistics::make_id,
         tlsmirror,
         vless::{PACKET_ADDR_HOST, decode_packet_address, encode_packet_address, parse_uuid},
@@ -81,7 +83,7 @@ pub(crate) struct VmessOptions {
 
 enum Transport {
     Tcp,
-    Websocket(websocket::Client),
+    Websocket(Arc<websocket::Client>),
     Grpc(grpc::Client),
     Http(v2ray_http::Client),
     H2(v2ray_h2::Client),
@@ -144,12 +146,12 @@ impl Vmess {
             .alter_id
             .ok_or_else(|| invalid("VMess outbounds require alterId"))?;
         let transport = match options.network.as_str() {
-            "ws" => Transport::Websocket(websocket::Client::new(
+            "ws" => Transport::Websocket(Arc::new(websocket::Client::new(
                 &options.server,
                 options.tls,
                 false,
                 options.ws_opts,
-            )?),
+            )?)),
             "grpc" => Transport::Grpc(grpc::Client::new(
                 &options.server,
                 super::scalar::dial_port(options.port),
@@ -282,6 +284,10 @@ impl Vmess {
         })
     }
 
+    pub(crate) fn sends_early_data(&self) -> bool {
+        matches!(&self.transport, Transport::Websocket(client) if client.sends_early_data())
+    }
+
     pub fn xudp(&self) -> bool {
         self.encoding == PacketEncoding::Xudp
     }
@@ -400,13 +406,24 @@ impl Vmess {
             let stream = self
                 .open_transport(socket, &handshake.request, config, dns)
                 .await?;
-            Ok((handshake.bind(Either::Left(stream)), remote))
+            let stream = if self.sends_early_data() {
+                let stream = Opening::new(stream, handshake.request.clone());
+                Either::Right(Box::new(stream) as BoxedProxyStream)
+            } else {
+                Either::Left(stream)
+            };
+            Ok((handshake.bind(stream), remote))
         } else {
             let (socket, remote) = dial().await?;
             let stream = self
                 .open_transport(socket, &handshake.request, config, dns)
                 .await?;
-            Ok((handshake.bind(Either::Right(Box::new(stream))), remote))
+            let stream: BoxedProxyStream = if self.sends_early_data() {
+                Box::new(Opening::new(stream, handshake.request.clone()))
+            } else {
+                Box::new(stream)
+            };
+            Ok((handshake.bind(Either::Right(stream)), remote))
         }
     }
 
@@ -629,13 +646,20 @@ impl Vmess {
                 stream.flush().await?;
                 Either::Left(stream)
             }
+            // 启用早期数据时，请求头与首段数据一起编入升级请求，由调用方挂起。
+            Transport::Websocket(client) if client.sends_early_data() => {
+                Either::Right(Either::Left(Box::new(client.open(stream).await?)))
+            }
             Transport::Websocket(client) => Either::Right(Either::Left(Box::new(
-                client.connect(stream, request).await?,
+                websocket::Opened::Ready(client.connect(stream, request).await?),
             ))),
             Transport::Grpc(_) => unreachable!(),
-            Transport::Http(client) => Either::Right(Either::Right(Either::Right(Either::Left(
-                Box::new(client.connect(stream, request).await?),
-            )))),
+            Transport::Http(client) => {
+                let mut http = client.connect(stream);
+                http.write_all(request).await?;
+                http.flush().await?;
+                Either::Right(Either::Right(Either::Right(Either::Left(Box::new(http)))))
+            }
             Transport::H2(client) => {
                 let mut h2 = client.connect(stream).await?;
                 h2.write_all(request).await?;

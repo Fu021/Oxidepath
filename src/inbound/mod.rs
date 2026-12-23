@@ -8,8 +8,9 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
+    time::timeout,
 };
 use tokio_rustls::server::TlsStream;
 
@@ -17,7 +18,7 @@ use crate::{
     outbound::{Entry, Policy},
     runtime::Snapshot,
     tunnel::{
-        Network, RouteSource, Target, TcpTunnel, buffer, dial, rejected,
+        Early, Network, RouteSource, Target, TcpTunnel, buffer, dial, expect_prefix, rejected,
         replay::Replay,
         reported, route_target,
         statistics::{DialReport, Manager, Metadata, Metered},
@@ -405,9 +406,44 @@ impl Peer {
         (inbound_type, user): (&'static str, &str),
         prefix: &mut Vec<u8>,
     ) -> io::Result<Metered<TcpTunnel>> {
+        /// mihomo 拨号期间等待客户端首段数据的时间，以及一次读取的上限。
+        const PEEK_TIME: Duration = Duration::from_millis(200);
+        const PEEK_SIZE: usize = 4096;
+
         let sniff_host = self.sniff(client, prefix, &mut target, snapshot).await;
-        self.open_with_host(target, snapshot, manager, inbound_type, user, &sniff_host)
-            .await
+        let early = Early::new(std::mem::take(prefix));
+        let peek = async {
+            if early.is_empty() {
+                let mut data = Vec::with_capacity(PEEK_SIZE);
+                if let Ok(Ok(1..)) = timeout(PEEK_TIME, client.read_buf(&mut data)).await {
+                    early.received(data);
+                }
+            }
+            std::future::pending().await
+        };
+        let open = self.open_with_host(
+            target,
+            snapshot,
+            manager,
+            inbound_type,
+            user,
+            &sniff_host,
+            Some(&early),
+        );
+        // 先轮询预读，连接就绪时已到达的数据才能与请求头同行。
+        let opened = tokio::select! {
+            biased;
+            never = peek => never,
+            opened = open => opened,
+        };
+        let (unsent, sent) = early.finish();
+        *prefix = unsent;
+        let mut origin = opened?;
+        origin.guard.uploaded(sent);
+        if !prefix.is_empty() {
+            expect_prefix(&mut origin.stream);
+        }
+        Ok(origin)
     }
 
     async fn sniff(
@@ -446,10 +482,11 @@ impl Peer {
         inbound_type: &'static str,
         user: &str,
     ) -> io::Result<Metered<TcpTunnel>> {
-        self.open_with_host(target, snapshot, manager, inbound_type, user, "")
+        self.open_with_host(target, snapshot, manager, inbound_type, user, "", None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_with_host(
         &self,
         target: Target,
@@ -458,6 +495,7 @@ impl Peer {
         inbound_type: &'static str,
         user: &str,
         sniff_host: &str,
+        early: Option<&Early>,
     ) -> io::Result<Metered<TcpTunnel>> {
         if snapshot.loading() && !matches!(self.listener, Listener::Inner(_)) {
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -491,7 +529,7 @@ impl Peer {
             }
             _ => {
                 let report = DialReport::tcp(&route, self.source);
-                let dial = dial(&mut route, snapshot, Some(DIAL_TIMEOUT));
+                let dial = dial(&mut route, snapshot, Some(DIAL_TIMEOUT), early);
                 let (stream, remote) = Box::pin(reported(report, dial)).await?;
                 (stream, remote.to_string())
             }

@@ -46,7 +46,7 @@ pub(crate) async fn connect(
     .await?
     .filter(|route| !matches!(route.selection.policy, Policy::Reject | Policy::RejectDrop))
     .ok_or(io::ErrorKind::PermissionDenied)?;
-    let (stream, _) = Box::pin(dial(&mut route, snapshot, None)).await?;
+    let (stream, _) = Box::pin(dial(&mut route, snapshot, None, None)).await?;
     Ok(stream)
 }
 

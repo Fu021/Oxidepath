@@ -490,6 +490,8 @@ QUIC 出站线路用例（`compat/quic_client_cases.py`）在回环上接收 Hys
 
 QUIC 主动探测用例（`compat/quic_probe_cases.py`）以自行构造的 Initial 包探测 Hysteria2、TUIC 和 TrustTunnel 入站，共 147 项。ClientHello 部分变换套件、曲线、密钥份额、ALPN、传输参数和帧布局，比较 ServerHello、握手消息、各层级 CONNECTION_CLOSE 的错误码与原因、包布局与长度。其余部分发送过短数据报、未知版本、非法连接标识、未置固定位的报文、短包和非 QUIC 数据，比较版本协商与静默丢弃。
 
+首包合并用例（`compat/first_flight_cases.py`）比较请求头与首段数据在线路上的分段。固定版的 VLESS（含 Vision 和加密）、sing-mux、Hysteria2、启用早期数据的 WebSocket 和 Shadowsocks 的 TLS 类插件在建立连接后不立即发请求头。拨号期间最多用 200 毫秒预读客户端数据，拨通时与请求头一次写出，没有数据才单独发请求头。UDP 关联、延迟测试和 `dialer-proxy` 不经过隧道，请求头随首次写出发送。用例在每种传输上分别让数据随 CONNECT 到达、在拨号期间到达和始终不到达，比较 TLS 记录的条数与长度，含随机填充的只比较条数。WebSocket 的请求头帧由固定版分两次写出，帧首部单独成为一条 TLS 记录，候选程序相同。Hysteria2 的分段在 QUIC 加密之内，未作线路比较。
+
 HTTP/2 开头用例（`compat/h2_preface_cases.py`）比较 HTTP/2 连接开头的字节，共 20 项。客户端覆盖 VMess、VLESS 和 Trojan 的 HTTP/2 与 gRPC 传输、XHTTP、h2mux、TrustTunnel、MASQUE 和 DoH，前三个帧的类型、SETTINGS 的顺序与取值、连接窗口增量均与固定版相同。服务端覆盖 gRPC、XHTTP、h2mux、TrustTunnel 和控制器，取值相同，但 SETTINGS 的参数顺序由 HTTP/2 库决定，与固定版不同。规则下载不发送 ALPN，使用 HTTP/1.1。REALITY 认证失败后不发送数据，直接断开。
 
 背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，另有 VMess 帧计数回绕，共 82 项。

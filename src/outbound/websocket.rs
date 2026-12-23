@@ -3,13 +3,15 @@ use std::{
     io,
     net::Ipv6Addr,
     pin::Pin,
-    task::{Context, Poll, ready},
+    sync::Arc,
+    task::{Context, Poll, Waker, ready},
 };
 
 use crate::go_url;
-use crate::tunnel::{http::read_header, websocket::Websocket};
+use crate::tunnel::{ProxyIo, http::read_header, websocket::Websocket};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio_tungstenite::tungstenite::{
@@ -24,7 +26,7 @@ const MAX_RESPONSE_HEADER: u64 = 64 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
-pub(super) struct Options {
+pub(crate) struct Options {
     pub(super) path: String,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) max_early_data: i64,
@@ -33,7 +35,7 @@ pub(super) struct Options {
     pub(super) v2ray_http_upgrade_fast_open: bool,
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     /// The escaped request path and query, or `None` when the reference fails the dial because
     /// the configured path is not a URL.
     target: Option<(String, String)>,
@@ -124,6 +126,29 @@ impl Client {
 
     pub fn is_fast_open(&self) -> bool {
         self.fast_open
+    }
+
+    /// 启用早期数据时，mihomo 等到首次写出才发升级请求。
+    pub fn sends_early_data(&self) -> bool {
+        self.early_data.is_some()
+    }
+
+    /// 像 mihomo 一样完成升级。启用早期数据时推迟到首次写出，以便把首段数据编入请求。
+    pub async fn open<Io: ProxyIo + 'static>(
+        self: &Arc<Self>,
+        stream: Io,
+    ) -> io::Result<Opened<Io>> {
+        Ok(if self.sends_early_data() {
+            Opened::Waiting {
+                client: Arc::clone(self),
+                stream: Some(stream),
+                reader: None,
+            }
+        } else if self.fast_open {
+            Opened::FastOpen(self.connect_fast_open(stream).await?)
+        } else {
+            Opened::Ready(self.connect(stream, &[]).await?)
+        })
     }
 
     fn build_request<'a>(
@@ -217,7 +242,12 @@ impl Client {
         let mut transport = if self.raw_upgrade {
             Either::Left(stream)
         } else {
-            Either::Right(Websocket::new(stream, Role::Client).await)
+            let mut socket = Websocket::new(stream, Role::Client).await;
+            if self.early_data.is_none() || !initial.is_empty() {
+                // 首帧是协议的请求头。
+                socket.split_next_frame();
+            }
+            Either::Right(socket)
         };
         if !self.fast_open {
             transport.write_all(initial).await?;
@@ -241,6 +271,113 @@ impl Client {
             response_header: Vec::new(),
             confirmed: false,
         })
+    }
+}
+
+/// 随后写出的是预读到的数据，见 [`Websocket::split_next_frame`]。
+pub(crate) fn split_next_frame<Io: AsyncRead + AsyncWrite + Unpin>(stream: &mut Transport<Io>) {
+    if let Either::Right(socket) = stream {
+        socket.split_next_frame();
+    }
+}
+
+/// [`Client::open`] 建立的连接，使用方都把它放在堆上。
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Opened<Io = Stream> {
+    Ready(Transport<Io>),
+    FastOpen(FastOpenUpgrade<Io>),
+    Waiting {
+        client: Arc<Client>,
+        stream: Option<Io>,
+        reader: Option<Waker>,
+    },
+    Dialing(BoxFuture<'static, io::Result<Transport<Io>>>),
+}
+
+impl<Io: ProxyIo + 'static> Opened<Io> {
+    fn poll_open(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Self::Dialing(dial) = self {
+            *self = Self::Ready(ready!(dial.as_mut().poll(context))?);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<Io: ProxyIo + 'static> AsyncRead for Opened<Io> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_open(context))?;
+        match this {
+            Self::Ready(stream) => Pin::new(stream).poll_read(context, output),
+            Self::FastOpen(stream) => Pin::new(stream).poll_read(context, output),
+            Self::Waiting { reader, .. } => {
+                *reader = Some(context.waker().clone());
+                Poll::Pending
+            }
+            Self::Dialing(_) => unreachable!(),
+        }
+    }
+}
+
+impl<Io: ProxyIo + 'static> AsyncWrite for Opened<Io> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Self::Waiting {
+            client,
+            stream,
+            reader,
+        } = this
+        {
+            let (client, data) = (Arc::clone(client), input.to_vec());
+            let stream = stream.take().expect("the transport is taken only once");
+            if let Some(reader) = reader.take() {
+                reader.wake();
+            }
+            *this = Self::Dialing(Box::pin(async move { client.connect(stream, &data).await }));
+            // 数据已随升级请求收下，失败在后续的刷新或写出时报告。
+            return match this.poll_open(context) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                _ => Poll::Ready(Ok(input.len())),
+            };
+        }
+        ready!(this.poll_open(context))?;
+        match this {
+            Self::Ready(stream) => Pin::new(stream).poll_write(context, input),
+            Self::FastOpen(stream) => Pin::new(stream).poll_write(context, input),
+            Self::Waiting { .. } | Self::Dialing(_) => unreachable!(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_open(context))?;
+        match this {
+            Self::Ready(stream) => Pin::new(stream).poll_flush(context),
+            Self::FastOpen(stream) => Pin::new(stream).poll_flush(context),
+            Self::Waiting { .. } | Self::Dialing(_) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_open(context))?;
+        match this {
+            Self::Ready(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::FastOpen(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::Waiting { stream, .. } => match stream {
+                Some(stream) => Pin::new(stream).poll_shutdown(context),
+                None => Poll::Ready(Ok(())),
+            },
+            Self::Dialing(_) => Poll::Ready(Ok(())),
+        }
     }
 }
 

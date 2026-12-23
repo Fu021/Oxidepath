@@ -32,7 +32,9 @@ use tokio::{
 };
 
 use super::{
-    Target, go_error, quic,
+    Target, go_error,
+    opening::Opening,
+    quic,
     udp_fragments::{Fragment, Reassembly},
 };
 use crate::outbound::Dialing;
@@ -475,7 +477,11 @@ impl Session {
         self.connection.remote_address().ip().to_canonical()
     }
 
-    pub async fn connect(self: &Arc<Self>, target: &Target) -> io::Result<quic::Stream> {
+    /// 请求与首段数据合并发出，见 [`Opening`]。
+    pub async fn connect(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> io::Result<quic::Stream<Opening<quinn::SendStream>>> {
         let address = if target.host.contains(':') {
             format!("[{}]:{}", target.host, target.port)
         } else {
@@ -487,10 +493,9 @@ impl Session {
         let mut request = vec![0x44, 0x01];
         write_string(&mut request, address.as_bytes());
         write_string(&mut request, padding(64..512).as_bytes());
-        let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
-        send.write_all(&request).await.map_err(io::Error::from)?;
+        let (send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
         Ok(quic::Stream::new(
-            send,
+            Opening::new(send, request),
             ReceiveStream::Response(Box::pin(read_response(receive))),
             Arc::clone(self) as Arc<dyn Send + Sync>,
         ))

@@ -15,6 +15,7 @@ pub(crate) mod kcptun;
 pub(crate) mod mekya;
 pub(crate) mod mieru;
 pub(crate) mod mkcp;
+pub(crate) mod opening;
 mod protobuf;
 pub(crate) mod quic;
 pub(crate) mod reality;
@@ -54,7 +55,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     time::{Duration, Instant, sleep, timeout, timeout_at},
 };
@@ -308,10 +309,75 @@ fn auto_group_retryable(error: &io::Error) -> bool {
         )
 }
 
+/// 拨号期间从客户端预读到的首段数据。
+///
+/// mihomo 拨通后把已缓冲的数据与挂起的请求头一次写出；没有数据时只写请求头。
+#[derive(Default)]
+pub(crate) struct Early {
+    data: std::sync::Mutex<Vec<u8>>,
+    sent: std::sync::atomic::AtomicUsize,
+}
+
+impl Early {
+    pub(crate) fn new(data: Vec<u8>) -> Self {
+        Self {
+            data: data.into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn received(&self, data: Vec<u8>) {
+        *self.data.lock().unwrap() = data;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.lock().unwrap().is_empty()
+    }
+
+    /// 尚未发出的数据，以及已随请求头发出的字节数。
+    pub(crate) fn finish(self) -> (Vec<u8>, usize) {
+        let mut data = self.data.into_inner().unwrap();
+        let sent = self.sent.into_inner();
+        if sent == data.len() {
+            return (Vec::new(), sent);
+        }
+        data.drain(..sent);
+        (data, sent)
+    }
+
+    /// 让挂起请求头的出站开始发送。失败时数据保留，供重试再次发送。
+    async fn open(&self, policy: &Policy, stream: &mut TcpTunnel) -> io::Result<()> {
+        let Policy::Proxy(proxy) = policy else {
+            return Ok(());
+        };
+        if !proxy.sends_request_with_data() {
+            return Ok(());
+        }
+        let data = self.data.lock().unwrap().clone();
+        stream.write_all(&data).await?;
+        stream.flush().await?;
+        self.sent
+            .store(data.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// 随后写出的是预读到的数据。mihomo 的 Trojan 经 WebSocket 发送它时，帧首部与内容分开写。
+pub(crate) fn expect_prefix(stream: &mut TcpTunnel) {
+    if let Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(
+        Either::Right(Either::Left(Either::Left(Either::Left(websocket)))),
+    ))))) = stream
+    {
+        crate::outbound::split_next_frame(websocket);
+    }
+}
+
+/// `early` 为空时，挂起的请求头留给调用方首次写出。
 pub(crate) async fn dial(
     route: &mut Route,
     snapshot: &Snapshot,
     limit: Option<Duration>,
+    early: Option<&Early>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_ref();
@@ -347,14 +413,21 @@ pub(crate) async fn dial(
                         Ok((rejected(false), IpAddr::from([0, 0, 0, 0])))
                     }
                     policy => {
-                        dial_checked(
-                            policy,
-                            &route.target,
-                            route.source,
-                            &mut route.loopback,
-                            config,
-                            resolver,
-                        )
+                        async {
+                            let mut connected = dial_checked(
+                                policy,
+                                &route.target,
+                                route.source,
+                                &mut route.loopback,
+                                config,
+                                resolver,
+                            )
+                            .await?;
+                            if let Some(early) = early {
+                                go_stage(early.open(policy, &mut connected.0)).await?;
+                            }
+                            Ok(connected)
+                        }
                         .await
                     }
                 };
@@ -395,7 +468,13 @@ pub(crate) async fn dial(
         detector.check_connection(source, &route_label(&route.target))?;
     }
     let open = async {
-        let attempt = || dial_policy(policy, &route.target, config, resolver);
+        let attempt = || async {
+            let mut connected = dial_policy(policy, &route.target, config, resolver).await?;
+            if let Some(early) = early {
+                early.open(policy, &mut connected.0).await?;
+            }
+            Ok(connected)
+        };
         if matches!(policy, Policy::Direct | Policy::Compatible) || policy.direct_node().is_some() {
             retry_within_budget(attempt).await
         } else if let Policy::Proxy(_) = policy {
@@ -861,7 +940,12 @@ async fn dial_policy_endpoint(
                 Entry::Hysteria2(proxy) => {
                     let (stream, remote) =
                         Box::pin(proxy.connect(target, config, shared_resolver)).await?;
-                    Some((Either::Right(Either::Left(Box::new(stream))), remote))
+                    Some((
+                        Either::Right(Either::Right(Either::Right(
+                            Box::new(stream) as BoxedProxyStream
+                        ))),
+                        remote,
+                    ))
                 }
                 Entry::Tuic(proxy) => {
                     let (stream, remote) =
