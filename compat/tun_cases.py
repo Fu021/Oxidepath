@@ -42,6 +42,24 @@ def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+def dns_wire_reference(reference, golden):
+    """固定版偶尔有一次上游查询数秒内未送达并返回 SERVFAIL，须有两轮与已固化的官方记录一致。"""
+    import run
+
+    matched = 0
+    for remaining in reversed(range(5)):
+        observed = exercise_tun(reference, dns_wire=True)
+        if observed == golden:
+            matched += 1
+            if matched == 2:
+                return observed
+        elif matched + remaining < 2:
+            run.compare(golden, observed, "DNS wire reference")
+        else:
+            changed = sorted(key for key in golden.keys() | observed.keys() if golden.get(key) != observed.get(key))
+            print(f"DNS wire reference differs, observing again: {', '.join(changed)}", file=sys.stderr)
+
+
 def command(*arguments):
     try:
         subprocess.run(arguments, check=True, capture_output=True, text=True)
@@ -543,9 +561,7 @@ def main():
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, patch=True), "patch candidate")
             observations["patch"] = observed
-            observed = exercise_tun(reference, dns_wire=True)
-            run.compare(observed, exercise_tun(reference, dns_wire=True), "DNS wire reference repeat")
-            run.compare(golden["dns-wire"], observed, "DNS wire reference")
+            observed = dns_wire_reference(reference, golden["dns-wire"])
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, dns_wire=True), "DNS wire candidate")
             observations["dns-wire"] = observed

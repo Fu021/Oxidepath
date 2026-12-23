@@ -41,7 +41,7 @@ QUIC 出站使用 ECH 时，内层 ClientHello 的填充长度按 ECH 标准的�
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。脚本还比较日志中与 iptables 有关的行（`-log` 键），链名同样换成 `core_`。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 152 项场景、66 项自动路由及重定向场景、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致；候选只运行一次，不重试。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
