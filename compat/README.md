@@ -479,7 +479,7 @@ QUIC 出站线路用例（`compat/quic_client_cases.py`）在回环上接收 Hys
 
 QUIC 主动探测用例（`compat/quic_probe_cases.py`）以自行构造的 Initial 包探测 Hysteria2、TUIC 和 TrustTunnel 入站，共 147 项。ClientHello 部分变换套件、曲线、密钥份额、ALPN、传输参数和帧布局，比较 ServerHello、握手消息、各层级 CONNECTION_CLOSE 的错误码与原因、包布局与长度。其余部分发送过短数据报、未知版本、非法连接标识、未置固定位的报文、短包和非 QUIC 数据，比较版本协商与静默丢弃。
 
-背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，共 80 项。
+背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，另有 VMess 帧计数回绕，共 82 项。
 
 REALITY 线路用例（`compat/reality_wire_cases.py`）由固定版客户端经记录代理连接被测入站，伪装站点由脚本扮演并指定 ServerHello 的套件、曲线、随机数与后续加密记录的长度。用例比较入站回给客户端的 ServerHello 是否沿用站点的随机数和扩展顺序，EncryptedExtensions、证书、签名、Finished 与会话票据的记录是否补齐到站点对应记录的长度，以及站点回 TLS 1.2、告警、明文或提前断开时的转发与关闭行为。
 
@@ -601,7 +601,7 @@ TUIC v4 用例连接固定版 `token` 认证服务端，验证配置选项、IPv
 
 VMess 用例使用固定版服务端，验证 `cipher` 配置、老式认证、超过单帧长度的 TCP 载荷、数据帧填充和长度认证、证书名称和 UUID 拒绝。UDP 用例覆盖会话复用，以及使用 XUDP 或 packetaddr 向 IPv4 和 IPv6 转发。传输选项用例验证明文 gRPC、WebSocket early data 和 HTTP Upgrade Fast Open。
 
-VMess AEAD 的长流存在明确差异。固定版使用的 `sing-vmess v0.2.5` 在同一密钥下递增 16 位帧计数器，计数器耗尽后回绕。Oxidepath 每个方向最多处理 65,536 个加密帧，下一帧返回错误，以防同一密钥重复使用 nonce。数据帧大小受写入分块影响，断流边界以帧数计。AES-GCM 逐字节回环观测中，固定版的第 65,537 次回显成功，Oxidepath 在第 65,536 次之后断开。单元测试覆盖 AES-GCM 和 ChaCha20-Poly1305、有无认证长度的最后一帧与超限拒绝。
+VMess AEAD 的帧计数器为 16 位，耗尽后与固定版使用的 `sing-vmess v0.2.5` 一样回绕，长连接不会中断。背压完整性用例逐字节回显 66,000 次，单元测试覆盖 AES-GCM 和 ChaCha20-Poly1305、有无认证长度的回绕。
 
 VMess 和 VLESS 的 HTTP 传输用例检查默认请求、自定义方法与请求头、路径转义，以及收到 HTTP/1.0 非 2xx 响应头后的 TCP 和 UDP 转发。
 

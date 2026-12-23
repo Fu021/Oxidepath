@@ -3,6 +3,8 @@
 发送端以随机长度的小块写入，接收端先停顿再分批读取，使隧道两侧的套接字反复写满。
 转发层在写入受阻期间会继续读取来源，此时编码层若误报已写长度，数据会从流的中间丢失。
 被测程序分别作为客户端和服务端，另一端为固定版，逐个协议比较上传和下载内容的长度与摘要。
+
+VMess 另作逐字节回显，次数超过其 16 位帧计数器，确认计数回绕后连接不中断。
 """
 
 import argparse
@@ -28,6 +30,7 @@ KEY128 = base64.b64encode(bytes(range(16))).decode()
 KEY256 = base64.b64encode(bytes(range(32))).decode()
 CONTENT = random.Random(2022).randbytes(SIZE)
 SENT = [SIZE, hashlib.sha256(CONTENT).hexdigest()]
+ECHOES = 66_000
 
 
 def send_in_pieces(stream):
@@ -59,8 +62,13 @@ class Origin(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(DEADLINE)
         try:
-            if self.request.recv(1) == b"D":
+            mode = self.request.recv(1)
+            if mode == b"D":
                 send_in_pieces(self.request)
+            elif mode == b"E":
+                self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                while data := self.request.recv(4096):
+                    self.request.sendall(data)
             else:
                 self.request.sendall(json.dumps(receive_slowly(self.request)).encode() + b"\n")
         except OSError:
@@ -85,6 +93,15 @@ def transfer(proxy, origin, direction):
         if direction == "download":
             client.sendall(b"D")
             return receive_slowly(client)
+        if direction == "echo":
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            client.sendall(b"E")
+            for index in range(ECHOES):
+                byte = bytes([index & 255])
+                client.sendall(byte)
+                if client.recv(1) != byte:
+                    return f"stopped after {index}"
+            return SENT
         client.sendall(b"U")
         send_in_pieces(client)
         with client.makefile("rb") as stream:
@@ -197,7 +214,7 @@ def observe(server_binary, client_binary, only=None):
         ):
             for name, proxy in zip(cases, ports[1::2]):
                 wait_for_stream(proxy, echo)
-                for direction in ("download", "upload"):
+                for direction in ("download", "upload", *(("echo",) if name == "vmess" else ())):
                     try:
                         outcome = transfer(proxy, origin, direction)
                     except OSError as error:

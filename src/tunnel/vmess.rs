@@ -481,7 +481,8 @@ struct Frames {
     key: Option<LessSafeKey>,
     cfb: Option<Cfb>,
     iv: [u8; 12],
-    count: u32,
+    /// 与各 VMess 实现一样在耗尽后回绕，拒绝回绕会让长连接中断。
+    count: u16,
     mask: Option<Shake128Reader>,
     global_padding: bool,
     length_cipher: Option<(LessSafeKey, [u8; 12])>,
@@ -554,11 +555,9 @@ impl Frames {
         }
     }
 
-    fn nonce(&self, mut iv: [u8; 12]) -> io::Result<Nonce> {
-        let counter =
-            u16::try_from(self.count).map_err(|_| invalid("VMess frame nonce exhausted"))?;
-        iv[..2].copy_from_slice(&counter.to_be_bytes());
-        Ok(Nonce::assume_unique_for_key(iv))
+    fn nonce(&self, mut iv: [u8; 12]) -> Nonce {
+        iv[..2].copy_from_slice(&self.count.to_be_bytes());
+        Nonce::assume_unique_for_key(iv)
     }
 
     fn prefix_size(&self) -> usize {
@@ -581,7 +580,7 @@ impl Frames {
             Some((key, iv)) => {
                 let mut encrypted = input.split_to(self.prefix_size());
                 let length = key
-                    .open_in_place(self.nonce(*iv)?, Aad::empty(), &mut encrypted)
+                    .open_in_place(self.nonce(*iv), Aad::empty(), &mut encrypted)
                     .map_err(crypto_error)?;
                 Ok(usize::from(u16::from_be_bytes(length.try_into().unwrap())) + TAG_SIZE)
             }
@@ -593,7 +592,7 @@ impl Frames {
         if let Some((key, iv)) = &self.length_cipher {
             let mut encoded = ((length - TAG_SIZE) as u16).to_be_bytes();
             let tag = key
-                .seal_in_place_separate_tag(self.nonce(*iv)?, Aad::empty(), &mut encoded)
+                .seal_in_place_separate_tag(self.nonce(*iv), Aad::empty(), &mut encoded)
                 .map_err(crypto_error)?;
             output.extend_from_slice(&encoded);
             output.extend_from_slice(tag.as_ref());
@@ -621,10 +620,10 @@ impl Frames {
         }
         if let Some(key) = &self.key {
             let length = key
-                .open_in_place(self.nonce(self.iv)?, Aad::empty(), data.as_mut())
+                .open_in_place(self.nonce(self.iv), Aad::empty(), data.as_mut())
                 .map_err(crypto_error)?
                 .len();
-            self.count += 1;
+            self.count = self.count.wrapping_add(1);
             data.truncate(length);
         }
         Ok(())
@@ -645,7 +644,7 @@ impl Frames {
             output.truncate(start + frame.len());
             return Ok(());
         }
-        let nonce = self.key.as_ref().map(|_| self.nonce(self.iv)).transpose()?;
+        let nonce = self.key.as_ref().map(|_| self.nonce(self.iv));
         let padding = self.padding();
         let length = data.len() + padding + self.key.as_ref().map_or(0, |_| TAG_SIZE);
         output.reserve(self.prefix_size() + length);
@@ -656,7 +655,7 @@ impl Frames {
             let tag = key
                 .seal_in_place_separate_tag(nonce, Aad::empty(), &mut output[offset..])
                 .map_err(crypto_error)?;
-            self.count += 1;
+            self.count = self.count.wrapping_add(1);
             output.extend_from_slice(tag.as_ref());
         }
         let offset = output.len();
@@ -1352,34 +1351,22 @@ mod tests {
     }
 
     #[test]
-    fn aead_frame_limit_allows_the_last_nonce_and_rejects_the_next_frame() {
+    fn aead_frame_counter_wraps_like_other_implementations() {
         for cipher in [Cipher::AesGcm, Cipher::ChaCha20] {
             for length_key in [None, Some(([8; 16], [9; 16]))] {
                 let make_frames = || Frames::new(cipher, &[2; 16], [3; 16], 0, length_key).unwrap();
                 let mut writer = make_frames();
                 let mut reader = make_frames();
-                writer.count = u32::from(u16::MAX);
-                reader.count = u32::from(u16::MAX);
-
-                let payload = b"last frame";
-                let mut wire = BytesMut::new();
-                writer.seal(payload, &mut wire).unwrap();
-                assert_eq!(reader.open_length(&mut wire).unwrap(), wire.len());
-                reader.open(&mut wire).unwrap();
-                assert_eq!(&wire[..], payload);
-
-                let mut next = BytesMut::new();
-                let write_error = writer.seal(payload, &mut next).unwrap_err();
-                assert_eq!(write_error.to_string(), "VMess frame nonce exhausted");
-                assert!(next.is_empty());
-
-                let read_error = reader.open(&mut BytesMut::new()).unwrap_err();
-                assert_eq!(read_error.to_string(), "VMess frame nonce exhausted");
-                if length_key.is_some() {
-                    let mut prefix = BytesMut::zeroed(reader.prefix_size());
-                    let length_error = reader.open_length(&mut prefix).unwrap_err();
-                    assert_eq!(length_error.to_string(), "VMess frame nonce exhausted");
+                writer.count = u16::MAX;
+                reader.count = u16::MAX;
+                for payload in [b"last frame", b"next frame"] {
+                    let mut wire = BytesMut::new();
+                    writer.seal(payload, &mut wire).unwrap();
+                    assert_eq!(reader.open_length(&mut wire).unwrap(), wire.len());
+                    reader.open(&mut wire).unwrap();
+                    assert_eq!(&wire[..], payload);
                 }
+                assert_eq!(writer.count, 1);
             }
         }
     }
