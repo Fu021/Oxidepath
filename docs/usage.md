@@ -2074,7 +2074,9 @@ fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。
 
 启用 DNS 时默认读取 `/etc/hosts`，配置中的 `hosts` 优先。设置 `dns.use-system-hosts: false` 可关闭系统 hosts；设置 `dns.use-hosts: false` 可让 DNS 查询跳过两类 hosts。系统文件在内存中缓存五秒后重新读取。
 
-DNS 查询命中过期缓存时先返回 TTL 为一秒的旧记录，再在后台请求上游。同一缓存条目在刷新期间会合并后续查询触发的刷新。
+未启用 `dns` 时，域名由程序向 `/etc/resolv.conf` 中的服务器查询，应答按 TTL 缓存，重载配置后仍然有效，控制器清理 DNS 缓存时一并清理。查询不附加 `search` 后缀，也不读取 `/etc/hosts`，需要的条目可写在顶层 `hosts` 中。`ipv6: false` 时不查询 AAAA。文件缺失或没有可用的 `nameserver` 时改用 `114.114.114.114` 和 `8.8.8.8`。`nameserver fe80::1%eth0` 这样带网卡名的链路本地地址可以使用。
+
+DNS 查询命中过期缓存时先返回 TTL 为一秒的旧记录，再在后台请求上游。同时到达的相同查询只向上游发送一次，等待期间加入的查询共用同一个结果。
 
 DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853`，两者均支持连接复用与断线重连。DoT 可附加 `#disable-reuse=true` 关闭复用。DoQ 使用 TLS 1.3、`doq` ALPN 和 RFC 9250 报文格式。
 

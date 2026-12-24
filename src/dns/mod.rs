@@ -6,7 +6,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,7 +29,7 @@ use socket2::Type;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 
@@ -51,6 +54,10 @@ pub(crate) use upstream::{
     exchange_frame, first_response, parse_datagram, proxy_datagram_exchange,
 };
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
+
+/// Whether the last applied `dns` section used `/etc/hosts`, which stays in force once a reload
+/// disables that section.
+static SYSTEM_HOSTS: AtomicBool = AtomicBool::new(false);
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Relayed queries end with their exchange, which has the margin to report its failure.
@@ -295,8 +302,12 @@ impl RawDnsConfig {
     }
 
     pub fn use_system_hosts(&self) -> bool {
-        self.enable
-            && self.use_system_hosts
+        let wanted = if self.enable {
+            self.use_system_hosts
+        } else {
+            SYSTEM_HOSTS.load(Ordering::Relaxed)
+        };
+        wanted
             && !std::env::var("DISABLE_SYSTEM_HOSTS").is_ok_and(|value| {
                 matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
             })
@@ -700,19 +711,35 @@ struct CacheKey {
     class: DNSClass,
 }
 
-pub(crate) struct QueryCache(Arc<Mutex<LruCache<CacheKey, Cached>>>);
+/// Cached answers of one resolver, and the exchanges its callers currently share.
+pub(crate) struct QueryCache(Arc<Mutex<Queries>>);
+
+struct Queries {
+    answers: LruCache<CacheKey, Cached>,
+    flights: HashMap<CacheKey, Flight>,
+}
+
+type Outcome = Option<Result<Message, (io::ErrorKind, String)>>;
+
+struct Flight {
+    outcome: watch::Receiver<Outcome>,
+    shared: bool,
+}
 
 impl QueryCache {
     pub(crate) fn new(capacity: NonZeroUsize) -> Self {
-        Self(Arc::new(Mutex::new(LruCache::new(capacity))))
+        Self(Arc::new(Mutex::new(Queries {
+            answers: LruCache::new(capacity),
+            flights: HashMap::new(),
+        })))
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.0.lock().unwrap().answers.clear();
     }
 
-    /// Answers from the cache or exchanges the request. A failed exchange is retried once in
-    /// the background, like mihomo's resolver, and a successful retry fills the cache.
+    /// Answers from the cache or exchanges the request. Callers asking the same question share
+    /// one exchange, and an expired answer is returned while the exchange runs in the background.
     pub(crate) async fn query<Exchange>(
         &self,
         request: &Message,
@@ -727,24 +754,15 @@ impl QueryCache {
             kind: question.query_type,
             class: question.query_class,
         };
-        let cacheable = !(key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge."));
-
-        let cached = cacheable
-            .then(|| {
-                self.0.lock().unwrap().get_mut(&key).map(|entry| {
-                    let elapsed = entry.stored.elapsed();
-                    let expired = elapsed >= entry.lifetime;
-                    let refresh = (expired && !entry.refreshing).then_some(entry.stored);
-                    entry.refreshing |= expired;
-                    (entry.response(elapsed), refresh, (entry.lifetime, elapsed))
-                })
-            })
-            .flatten();
-        if let Some((response, refresh, remaining)) = cached {
+        let cached = self.0.lock().unwrap().answers.get(&key).map(|entry| {
+            let elapsed = entry.stored.elapsed();
+            (entry.response(elapsed), entry.lifetime, elapsed)
+        });
+        if let Some((response, lifetime, elapsed)) = cached {
             crate::logging::log(LogLevel::Debug, || {
                 let expire = chrono::Local::now()
-                    + chrono::TimeDelta::from_std(remaining.0).unwrap_or_default()
-                    - chrono::TimeDelta::from_std(remaining.1).unwrap_or_default();
+                    + chrono::TimeDelta::from_std(lifetime).unwrap_or_default()
+                    - chrono::TimeDelta::from_std(elapsed).unwrap_or_default();
                 format!(
                     "[DNS] cache hit {} --> {}, expire at {}",
                     trace::domain(request),
@@ -752,78 +770,100 @@ impl QueryCache {
                     expire.format("%Y-%m-%d %H:%M:%S")
                 )
             });
-            if let Some(stored) = refresh {
-                self.background(
-                    cacheable.then_some((key, Some(stored))),
-                    exchange(request.clone()),
-                    exchange(request.clone()),
-                );
+            if elapsed >= lifetime {
+                self.join(key, request, exchange);
             }
             return Ok(response);
         }
 
-        let response = match exchange(request.clone()).await {
-            Ok(response) => response,
-            Err(error) => {
-                self.background(
-                    cacheable.then_some((key, None)),
-                    std::future::ready(Err(ip_not_found())),
-                    exchange(request.clone()),
-                );
-                return Err(error);
+        let mut flight = self.join(key, request, exchange);
+        let outcome = flight.wait_for(Option::is_some).await;
+        match outcome.ok().and_then(|outcome| outcome.clone()) {
+            Some(Ok(response)) => Ok(response),
+            Some(Err((kind, message))) => Err(io::Error::new(kind, message)),
+            None => Err(ip_not_found()),
+        }
+    }
+
+    /// Joins the running exchange of a question or starts one, which finishes even without its
+    /// caller. Like mihomo's resolver, a failure nobody else waited for is retried once.
+    fn join<Exchange>(
+        &self,
+        key: CacheKey,
+        request: &Message,
+        exchange: impl Fn(Message) -> Exchange,
+    ) -> watch::Receiver<Outcome>
+    where
+        Exchange: Future<Output = io::Result<Message>> + Send + 'static,
+    {
+        let mut queries = self.0.lock().unwrap();
+        // A closed channel is left by an exchange that panicked.
+        if let Some(flight) = queries.flights.get_mut(&key)
+            && flight.outcome.has_changed().is_ok()
+        {
+            flight.shared = true;
+            return flight.outcome.clone();
+        }
+        let (mut sender, outcome) = queries.start(&key);
+        drop(queries);
+        let queries = Arc::clone(&self.0);
+        let mut attempt = exchange(request.clone());
+        let mut retry = Some(exchange(request.clone()));
+        let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
+        tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
+            loop {
+                let result = attempt.await;
+                let next = {
+                    let mut queries = queries.lock().unwrap();
+                    if let Ok(response) = &result {
+                        queries.store(&key, response);
+                    }
+                    let shared = queries
+                        .flights
+                        .remove(&key)
+                        .is_some_and(|flight| flight.shared);
+                    retry
+                        .take()
+                        .filter(|_| result.is_err() && !shared)
+                        .map(|retry| (retry, queries.start(&key).0))
+                };
+                sender.send_replace(Some(
+                    result.map_err(|error| (error.kind(), error.to_string())),
+                ));
+                let Some((retry, retry_sender)) = next else {
+                    return;
+                };
+                (attempt, sender) = (retry, retry_sender);
             }
-        };
-        if !cacheable {
+        }));
+        outcome
+    }
+}
+
+impl Queries {
+    fn start(&mut self, key: &CacheKey) -> (watch::Sender<Outcome>, watch::Receiver<Outcome>) {
+        let (sender, outcome) = watch::channel(None);
+        self.flights.insert(
+            key.clone(),
+            Flight {
+                outcome: outcome.clone(),
+                shared: false,
+            },
+        );
+        (sender, outcome)
+    }
+
+    fn store(&mut self, key: &CacheKey, response: &Message) {
+        if key.kind == RecordType::TXT && key.name.starts_with("_acme-challenge.") {
             crate::logging::log(LogLevel::Debug, || {
                 format!(
                     "[DNS] dns cache ignored because of acme challenge for: {}",
                     key.name
                 )
             });
-        } else if let Some(entry) = Cached::new(&response) {
-            self.0.lock().unwrap().put(key, entry);
+        } else if let Some(entry) = Cached::new(response) {
+            self.answers.put(key.clone(), entry);
         }
-        Ok(response)
-    }
-
-    /// Runs `first`, then `retry` if it fails, and stores a successful answer. With a stored
-    /// instant, only the expired entry that started the refresh is replaced.
-    fn background(
-        &self,
-        target: Option<(CacheKey, Option<Instant>)>,
-        first: impl Future<Output = io::Result<Message>> + Send + 'static,
-        retry: impl Future<Output = io::Result<Message>> + Send + 'static,
-    ) {
-        let entries = Arc::clone(&self.0);
-        let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
-        tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
-            let mut response = timeout(DNS_TIMEOUT, first).await.ok().and_then(Result::ok);
-            if response.is_none() {
-                response = timeout(DNS_TIMEOUT, retry).await.ok().and_then(Result::ok);
-            }
-            let Some((key, stored)) = target else {
-                return;
-            };
-            let updated = response.as_ref().and_then(Cached::new);
-            let mut entries = entries.lock().unwrap();
-            match stored {
-                Some(stored) => {
-                    if let Some(entry) = entries.get_mut(&key)
-                        && entry.stored == stored
-                    {
-                        match updated {
-                            Some(updated) => *entry = updated,
-                            None => entry.refreshing = false,
-                        }
-                    }
-                }
-                None => {
-                    if let Some(updated) = updated {
-                        entries.put(key, updated);
-                    }
-                }
-            }
-        }));
     }
 }
 
@@ -831,7 +871,6 @@ struct Cached {
     response: Message,
     stored: Instant,
     lifetime: Duration,
-    refreshing: bool,
 }
 
 impl Cached {
@@ -846,7 +885,6 @@ impl Cached {
                 response,
                 stored: Instant::now(),
                 lifetime: Duration::from_secs(u64::from(ttl)),
-                refreshing: false,
             }
         })
     }
@@ -905,6 +943,7 @@ impl Resolver {
     pub fn new(config: &Arc<Config>, warn: bool) -> Option<Arc<Self>> {
         let dns = config.dns.as_ref()?;
         dns.upstreams.log_clients();
+        SYSTEM_HOSTS.store(config.hosts.uses_system(), Ordering::Relaxed);
         Some(Arc::new_cyclic(|weak| {
             dns.upstreams.bind_resolver(weak.clone());
             Self {
@@ -1347,7 +1386,7 @@ pub(crate) async fn resolve_ech(
     let request = lookup_query(name, RecordType::HTTPS);
     let response = match (config.dns.as_ref(), resolver) {
         (Some(_), Some(resolver)) => resolver.forward(&request, Lookup::Proxy).await,
-        _ => upstream::system_query(&request).await,
+        _ => system_query(request).await,
     }?;
     response
         .answers
@@ -1495,24 +1534,29 @@ pub(crate) async fn lookup_addresses_for<Fut: Future<Output = io::Result<Message
     }
 }
 
+/// Answers of the resolver mihomo falls back to without a `dns` section, which outlive reloads.
+static SYSTEM_ANSWERS: LazyLock<QueryCache> =
+    LazyLock::new(|| QueryCache::new(NonZeroUsize::new(4096).unwrap()));
+
+async fn system_query(request: Message) -> io::Result<Message> {
+    SYSTEM_ANSWERS
+        .query(&request, |request| async move {
+            upstream::system_query(&request).await
+        })
+        .await
+}
+
+pub(crate) fn clear_system_cache() {
+    SYSTEM_ANSWERS.clear();
+}
+
+/// Queries the servers of `/etc/resolv.conf` directly, so neither search domains nor
+/// `/etc/hosts` apply.
 pub(crate) async fn lookup_system(host: &str, ipv6: bool) -> io::Result<Vec<IpAddr>> {
-    static HOSTS: std::sync::LazyLock<Hosts> =
-        std::sync::LazyLock::new(|| Hosts::parse(HashMap::new(), true).unwrap());
-    if let Some(addresses) = HOSTS.addresses(host) {
-        let addresses = addresses
-            .into_iter()
-            .filter(|address| ipv6 || address.is_ipv4())
-            .collect::<Vec<_>>();
-        return if addresses.is_empty() {
-            Err(ip_not_found())
-        } else {
-            Ok(addresses)
-        };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![Ipv4Addr::LOCALHOST.into()]);
     }
-    lookup_addresses(host, ipv6, |request| async move {
-        upstream::system_query(&request).await
-    })
-    .await
+    lookup_addresses_with(host, ipv6, Duration::from_millis(100), system_query).await
 }
 
 pub(crate) fn is_unicast(ip: IpAddr) -> bool {

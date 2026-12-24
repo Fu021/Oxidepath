@@ -1,9 +1,17 @@
-use std::{convert::Infallible, io, num::NonZeroUsize, sync::Arc};
+use std::{
+    convert::Infallible,
+    io,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
-    body::{Bytes, Incoming},
+    body::{Bytes, Frame, Incoming, SizeHint},
     client::conn::http1::{self, SendRequest},
     ext::ReasonPhrase,
     header::{self, HeaderName, HeaderValue},
@@ -35,6 +43,8 @@ use head::Gate;
 
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const MAX_IDLE_ORIGINS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+/// How long mihomo's HTTP client keeps a connection to an origin without requests.
+const ORIGIN_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HEADERS: usize = 128;
 const MAX_HEADER_SIZE: usize = 32 * 1024;
 
@@ -44,7 +54,58 @@ type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 struct Upstream {
     sender: SendRequest<Incoming>,
     cancelled: watch::Receiver<bool>,
+    idle: Arc<watch::Sender<bool>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// A response body whose connection becomes idle once it has been relayed.
+struct Relayed {
+    body: Incoming,
+    idle: Arc<watch::Sender<bool>>,
+}
+
+impl hyper::body::Body for Relayed {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        self.idle.send_replace(true);
+    }
+}
+
+async fn idle_too_long(mut idle: watch::Receiver<bool>) {
+    loop {
+        let waiting = *idle.borrow_and_update();
+        let changed = idle.changed();
+        let changed = if waiting {
+            match timeout(ORIGIN_IDLE_TIMEOUT, changed).await {
+                Ok(changed) => changed,
+                Err(_) => return,
+            }
+        } else {
+            changed.await
+        };
+        if changed.is_err() {
+            return;
+        }
+    }
 }
 
 impl Drop for Upstream {
@@ -287,15 +348,18 @@ impl Proxy {
             .await
             .map_err(io::Error::other)?;
         let watch = cancelled.clone();
+        let (idle, expiry) = watch::channel(false);
         let task = tokio::spawn(async move {
             tokio::select! {
                 _ = connection.with_upgrades() => {}
+                () = idle_too_long(expiry) => {}
                 _ = cancelled.changed() => {}
             }
         });
         Ok(Upstream {
             sender,
             cancelled: watch,
+            idle: Arc::new(idle),
             task,
         })
     }
@@ -368,6 +432,7 @@ impl Proxy {
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?,
         };
+        upstream.idle.send_replace(false);
         upstream
             .sender
             .ready()
@@ -387,16 +452,17 @@ impl Proxy {
             let origin = upgrade::on(&mut response);
             upgrade_relay(client, origin, upstream);
             strip_proxy_headers(response.headers_mut());
-        } else {
-            state.origins.put(key, upstream);
-            strip_hop_headers(response.headers_mut());
-            if upgrade {
-                response
-                    .headers_mut()
-                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
-            }
+            return Ok(response.map(BodyExt::boxed_unsync));
         }
-        Ok(response.map(BodyExt::boxed_unsync))
+        let idle = Arc::clone(&upstream.idle);
+        state.origins.put(key, upstream);
+        strip_hop_headers(response.headers_mut());
+        if upgrade {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        Ok(response.map(|body| Relayed { body, idle }.boxed_unsync()))
     }
 }
 

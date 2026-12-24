@@ -51,12 +51,16 @@ def drain(connection, size):
 def state(connection, wait=1.5):
     """连接在一段时间内的表现：收到的数据、结束，或仍然保持。"""
     connection.settimeout(wait)
+    data = b""
     try:
-        data = connection.recv(4096)
+        while received := connection.recv(4096):
+            data += received
+            # 同一段数据可能分几次到达，停顿后才算收完。
+            connection.settimeout(0.2)
     except TimeoutError:
-        return "open"
+        return data.decode("latin-1") or "open"
     except ConnectionError:
-        return "closed"
+        pass
     finally:
         connection.settimeout(TIMEOUT)
     return data.decode("latin-1") if data else "closed"

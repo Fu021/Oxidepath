@@ -146,27 +146,14 @@ pub(crate) fn keep_alive(socket: SockRef<'_>) {
 }
 
 pub(crate) async fn lookup(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<SocketAddr>> {
-    let addresses: Vec<SocketAddr> = if let Ok(address) = host.parse::<std::net::IpAddr>() {
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(address.to_canonical(), port)]);
-    } else if uses_socket_options() {
-        crate::dns::lookup_system(host, ipv6)
-            .await?
-            .into_iter()
-            .map(|address| SocketAddr::new(address, port))
-            .collect()
-    } else {
-        // mihomo reports a failed lookup as a missing address, which ends dial retries.
-        tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| crate::dns::ip_not_found())?
-            .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
-            .filter(|address| ipv6 || address.is_ipv4())
-            .collect()
-    };
-    if addresses.is_empty() {
-        return Err(crate::dns::ip_not_found());
     }
-    Ok(addresses)
+    Ok(crate::dns::lookup_system(host, ipv6)
+        .await?
+        .into_iter()
+        .map(|address| SocketAddr::new(address, port))
+        .collect())
 }
 
 pub(crate) async fn connect(

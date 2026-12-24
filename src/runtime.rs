@@ -623,6 +623,7 @@ impl Runtime {
         if let (Some(resolver), Some(dns)) = (&snapshot.resolver, &snapshot.config.dns) {
             resolver.clear_cache(dns);
         }
+        crate::dns::clear_system_cache();
     }
 
     pub async fn reload(

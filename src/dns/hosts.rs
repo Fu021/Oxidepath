@@ -229,6 +229,10 @@ impl Hosts {
         self.root.search(&lower.split('.').collect::<Vec<_>>())
     }
 
+    pub(super) fn uses_system(&self) -> bool {
+        self.system.is_some()
+    }
+
     pub fn find_system(&self, host: &str) -> Option<HostValue> {
         self.system.as_ref()?.find(host.trim_end_matches('.'))
     }

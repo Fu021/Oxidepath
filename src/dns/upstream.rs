@@ -2,7 +2,7 @@ use std::{
     error::Error,
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
@@ -238,18 +238,11 @@ impl Server {
 
     fn go_address(&self) -> String {
         match &self.endpoint {
-            // mihomo 每次读取系统 DNS 列表，读不到时退回默认引导地址。
             Endpoint::System => {
-                let servers = std::fs::read_to_string("/etc/resolv.conf")
+                let servers = system_servers()
                     .unwrap_or_default()
-                    .lines()
-                    .filter_map(|line| {
-                        let mut fields = line.split_whitespace();
-                        (fields.next()? == "nameserver")
-                            .then(|| fields.next()?.parse::<IpAddr>().ok())
-                            .flatten()
-                    })
-                    .map(|ip| format!("udp://{}", SocketAddr::new(ip, 53)))
+                    .into_iter()
+                    .map(|address| format!("udp://{address}"))
                     .collect::<Vec<_>>();
                 format!("system({})", servers.join(","))
             }
@@ -304,7 +297,11 @@ impl Server {
                 ))
                 .await?
             }
-            Endpoint::System => system_exchange(req, bootstrap.listen).await?,
+            Endpoint::System => {
+                let mut servers = system_servers()?;
+                servers.retain(|address| Some(*address) != bootstrap.listen);
+                exchange_plainly(servers, req).await?
+            }
             Endpoint::Dhcp(server) => {
                 let addresses = server.servers().await?;
                 // 与 mihomo 相同，以网卡名作为出站名：存在同名出站时走该出站，否则绑定网卡。
@@ -653,31 +650,58 @@ impl Upstreams {
     }
 }
 
+/// Queries the system servers, or mihomo's default ones when none are configured.
 pub(super) async fn system_query(request: &Message) -> io::Result<Message> {
-    system_exchange(request, None).await
+    let mut servers = system_servers().unwrap_or_default();
+    if servers.is_empty() {
+        servers.extend(
+            [[114, 114, 114, 114], [8, 8, 8, 8]].map(|address| SocketAddr::from((address, 53))),
+        );
+    }
+    exchange_plainly(servers, request).await
 }
 
-async fn system_exchange(request: &Message, listen: Option<SocketAddr>) -> io::Result<Message> {
-    let config = tokio::fs::read_to_string("/etc/resolv.conf").await?;
-    let servers = config
+async fn exchange_plainly(servers: Vec<SocketAddr>, request: &Message) -> io::Result<Message> {
+    let servers = servers
+        .into_iter()
+        .map(|address| NumericServer {
+            address,
+            transport: Transport::Udp,
+        })
+        .collect::<Vec<_>>();
+    first_response(&servers, request, |server, packet, request| async move {
+        server.exchange_direct(&packet, &request).await
+    })
+    .await
+}
+
+fn system_servers() -> io::Result<Vec<SocketAddr>> {
+    Ok(std::fs::read_to_string("/etc/resolv.conf")?
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             if fields.next()? != "nameserver" {
                 return None;
             }
-            let ip = fields.next()?.parse::<IpAddr>().ok()?;
-            Some(NumericServer {
-                address: SocketAddr::new(ip, 53),
-                transport: Transport::Udp,
-            })
+            parse_zoned(fields.next()?)
         })
-        .filter(|server| Some(server.address) != listen)
-        .collect::<Vec<_>>();
-    first_response(&servers, request, |server, packet, request| async move {
-        server.exchange_direct(&packet, &request).await
-    })
-    .await
+        .collect())
+}
+
+/// Link-local servers carry their interface, as in `fe80::1%eth0`.
+fn parse_zoned(address: &str) -> Option<SocketAddr> {
+    let Some((ip, _)) = address.split_once('%') else {
+        return Some(SocketAddr::new(address.parse().ok()?, 53));
+    };
+    let ip = ip.parse::<Ipv6Addr>().ok()?;
+    // The host part is numeric, so the C library only looks up the interface. Without that
+    // interface the server stays listed and fails to connect, as in mihomo.
+    let resolved = (address, 53).to_socket_addrs().ok();
+    Some(
+        resolved
+            .and_then(|mut addresses| addresses.next())
+            .unwrap_or(SocketAddr::new(ip.into(), 53)),
+    )
 }
 
 #[derive(Debug)]

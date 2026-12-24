@@ -817,7 +817,7 @@ impl Config {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
         }
-        if matches!(lookup, Lookup::Proxy)
+        if (matches!(lookup, Lookup::Proxy) || resolver.is_none())
             && let Some(addresses) = self.hosts.addresses(host)
         {
             return Ok(addresses

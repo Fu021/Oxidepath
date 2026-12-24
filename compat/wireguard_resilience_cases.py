@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import json
+import math
 import queue
 import select
 import socket
@@ -230,16 +231,21 @@ def initial_fail_probe(binary, fixture, running_service, socks_address, multiple
         socks_udp_bridge([relay_sock], [first, second], socks_address) as (endpoints, _),
         udp_socket(timeout=2) as check,
     ):
-        socks = ControlledSocks(relay_sock, reject_until=time.monotonic() + 2.0)
+        socks = ControlledSocks(relay_sock, reject_until=math.inf)
         try:
             proxy, = available_ports(1, udp=True)
             node = make_node(endpoints, multiple=multiple)
             dialer = {'name': 'Relay', 'type': 'socks5', 'server': LOOPBACK, 'port': socks.port, 'udp': True}
             cfg = {'mixed-port': proxy, 'proxies': [node, dialer], 'rules': ['MATCH,Amnezia']}
             with running_service(binary, json.dumps(cfg), proxy):
+                destination = socks_address(IPV6, echo6) if multiple else socks_address(IPV4, echo4)
+                # 固定版开始监听时可能还没进入运行状态，此时到达的数据报会被丢弃。
+                with udp_socket(timeout=.2) as opener:
+                    for _ in range(25):
+                        if probe_udp(opener, proxy, destination, b'first-dial') == 'ok' or socks.reject_count:
+                            break
                 started = time.monotonic()
                 socks.reject_until = started + 1.5
-                destination = socks_address(IPV6, echo6) if multiple else socks_address(IPV4, echo4)
                 early = probe_udp(check, proxy, destination, b'during-fail')
                 time.sleep(max(0.0, (started + 1.8) - time.monotonic()))
                 recovered_tcp = False
