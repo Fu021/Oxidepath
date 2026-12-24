@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hickory_proto::{
     op::{Message, ResponseCode},
     rr::{DNSClass, RecordType},
@@ -846,7 +846,7 @@ where
     let packet: Arc<[u8]> = super::payload::encode_query(&request)
         .map_err(io::Error::other)?
         .into();
-    // 在同一任务中推进：首次轮询时各服务器的查询都已发出，不会因为先到的应答而漏掉其中几个。
+    // 在同一任务中推进，首次轮询时发出查询。
     let mut exchanges = servers
         .iter()
         .map(|server| {
@@ -863,6 +863,8 @@ where
                 ResponseCode::Refused => io::Error::other("server failure: REFUSED"),
                 _ => {
                     response.signature = None;
+                    // 本机的应答可能在首次轮询时就已到达，其余服务器的查询仍要发出。
+                    while let Some(Some(_)) = exchanges.next().now_or_never() {}
                     return Ok(response);
                 }
             },

@@ -512,6 +512,8 @@ DNS 查询合并用例（`compat/dns_sharing_cases.py`）经 UDP 与 TCP 监听�
 
 沉默客户端用例（`compat/silent_client_cases.py`）比较入站等待客户端多久，共 208 项。连接后不发数据或只发出 ClientHello 的开头时，18 类监听器都一直等待，ShadowTLS、ResTLS 与 JLS 的伪装站点也不会提前收到或看到断开。TLS 之后的 HTTP/1.1 请求头不限时，两个请求之间空闲 30 秒才断开，下一个请求的前四个字节到达后不再计时；协商出 HTTP/2 的连接在 10 秒内没有收齐前言时断开，前言收齐后才判断内容，此后 2 秒内没有 SETTINGS 也断开。HTTP 代理的保持连接空闲 32 秒后仍可继续发请求。向 HTTP 代理发送 HTTP/2 前言时双方都回 400，固定版状态行的版本沿用请求写成 `HTTP/2.0`，Oxidepath 为 `HTTP/1.1`，用例只比较状态。失联的对端由 TCP keep-alive 清理。
 
+请求截断用例（`compat/truncated_request_cases.py`）让客户端在 HTTP/1.1 首部的 11 个位置结束发送，覆盖 VMess、Trojan、VLESS 的 WebSocket 入站、XHTTP 和 TrustTunnel，分别作为连接上的第一个和第二个请求（TrustTunnel 只测第一个），共 121 项。首部没有发完时应答 `400` 并关闭连接，第二个请求不足四个字节时直接关闭。另检查全部断开后进程不再占用 CPU。
+
 连接空闲用例（`compat/http2_idle_cases.py`）比较 HTTP/2 与 HTTP/3 连接空闲后的关闭，共 22 项。VLESS、VMess 和 Trojan 的 gRPC 入站、XHTTP 入站、TrustTunnel 入站和 h2mux 会话在没有流满 30 秒后发出 GOAWAY，1 秒后关闭，PING 不延长期限，仍有流时不关闭。TrustTunnel 的 HTTP/3 入站同样为 30 秒。客户端方面，TrustTunnel 出站在最后一条流结束 30 秒后关闭连接，h2mux 与 DoH 每 30 秒没有读到数据时发 PING，h2mux 在 15 秒内没有应答时断开，gRPC 出站不主动关闭。关闭前不发送 GOAWAY。`--long` 另测 XHTTP 复用连接的 300 秒期限和 45 秒 PING 间隔，约 5 分钟，不随默认用例运行。MASQUE 的 HTTP/2 PING 与 DoH 的 300 秒空闲期限按源码对齐，未做黑盒观测。
 
 背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，另有 VMess 帧计数回绕，共 82 项。

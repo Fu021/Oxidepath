@@ -489,11 +489,12 @@ async fn read(
             .take(room)
             .read_until(b'\n', &mut raw)
             .await?;
-        if raw.last() != Some(&b'\n') {
+        // 在行间断开时 `raw` 仍以换行结尾，只能靠 `count` 判断。
+        if count == 0 || raw.last() != Some(&b'\n') {
             if raw.len() >= MAX_HEADER {
                 return Ok(Err(Some(TOO_LARGE)));
             }
-            return Ok(Err((count > 0 || start > 0).then_some(BAD_REQUEST)));
+            return Ok(Err((!raw.is_empty()).then_some(BAD_REQUEST)));
         }
         let mut end = raw.len() - 1;
         if end > start && raw[end - 1] == b'\r' {
