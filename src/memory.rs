@@ -23,6 +23,10 @@ const _: () =
     assert!(MAPPED_BLOCK > crate::tunnel::buffer::LARGE + crate::tunnel::buffer::HEADROOM);
 /// The number of closed connections that is worth a pass over the heap.
 const BURST: usize = 32;
+/// Traffic that leaves enough holes in the heap for a pass once it quiets down, and the traffic
+/// within one check that still counts as quiet.
+const BULK: u64 = 64 << 20;
+const QUIET: u64 = 1 << 20;
 /// How long closed connections may keep state.
 const LINGER: Duration = Duration::from_secs(20);
 
@@ -41,8 +45,23 @@ fn burst_over(peak: usize, active: usize) -> bool {
     peak >= active + BURST && active <= peak / 2
 }
 
+/// Notices when a bulk transfer went quiet.
+#[derive(Default)]
+struct Traffic {
+    released: u64,
+    last: u64,
+}
+
+impl Traffic {
+    fn bulk_over(&mut self, total: u64) -> bool {
+        let quiet = total - std::mem::replace(&mut self.last, total) <= QUIET;
+        quiet && total - self.released >= BULK
+    }
+}
+
 pub(crate) async fn watch(manager: Arc<Manager>) {
     let mut peak = 0;
+    let mut traffic = Traffic::default();
     // Some state lingers, such as sockets of the TUN stack that are still closing, so each
     // release is followed by a second one.
     let mut second_pass = None;
@@ -52,10 +71,12 @@ pub(crate) async fn watch(manager: Arc<Manager>) {
             .is_ok();
         let active = manager.active();
         peak = peak.max(active);
+        let transferred = manager.transferred();
+        let bulk_over = traffic.bulk_over(transferred);
         if asked {
             time::sleep(SETTLE).await;
             second_pass = Some(Instant::now() + LINGER);
-        } else if burst_over(peak, active) {
+        } else if bulk_over || burst_over(peak, active) {
             second_pass = Some(Instant::now() + LINGER);
         } else if second_pass.is_some_and(|due| due <= Instant::now()) {
             second_pass = None;
@@ -63,6 +84,7 @@ pub(crate) async fn watch(manager: Arc<Manager>) {
             continue;
         }
         peak = active;
+        traffic.released = transferred;
         let _ = tokio::task::spawn_blocking(trim).await;
     }
 }
@@ -99,7 +121,20 @@ fn trim() {}
 
 #[cfg(test)]
 mod tests {
-    use super::burst_over;
+    use super::{BULK, QUIET, Traffic, burst_over};
+
+    #[test]
+    fn releases_once_a_bulk_transfer_goes_quiet() {
+        let mut traffic = Traffic::default();
+        assert!(!traffic.bulk_over(BULK / 2));
+        assert!(!traffic.bulk_over(BULK / 2));
+        assert!(!traffic.bulk_over(BULK * 2));
+        assert!(traffic.bulk_over(BULK * 2 + QUIET));
+        traffic.released = traffic.last;
+        assert!(!traffic.bulk_over(BULK * 2 + QUIET));
+        assert!(!traffic.bulk_over(BULK * 3 + QUIET));
+        assert!(traffic.bulk_over(BULK * 3 + QUIET));
+    }
 
     #[test]
     fn releases_only_after_a_burst_of_connections() {

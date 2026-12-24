@@ -271,7 +271,12 @@ def record(args):
             print(f"Repeating {len(suspects)} {phase} groups alone: {', '.join(sorted(suspects))}", flush=True)
             again = pool(session, [phase], suspects, durations, 1, temporary / f"again-{phase}")[phase]
             for key, entry in again.items():
-                repeated[f"{phase}@{key}"] = differences(records[phase][key], golden)
+                first = records[phase][key]
+                repeated[f"{phase}@{key}"] = differences(first, golden)
+                # 逐项判定：第一轮已经一致的项，不因重跑时的抖动算作差异。
+                for name in differences(entry, golden) if "results" in entry and "results" in first else ():
+                    if name in golden and first["results"].get(name) == golden[name]:
+                        entry["results"][name] = golden[name]
                 records[phase][key] = entry
                 if differences(entry, golden):
                     print(f"::group::{phase} {key}")

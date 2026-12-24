@@ -435,6 +435,11 @@ impl Manager {
     }
 
     /// The number of tracked connections.
+    /// Bytes relayed in both directions since startup.
+    pub(crate) fn transferred(&self) -> u64 {
+        self.upload.load(Ordering::Relaxed) + self.download.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn active(&self) -> usize {
         self.connections.lock().unwrap().len()
     }
