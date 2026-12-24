@@ -43,6 +43,8 @@ use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, tls, 
 const APP_NAME: &str = "oxidepath";
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
+/// HTTP/2 连接在最后一条流结束后保留多久。
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// mihomo's `DefaultHealthCheckTimeout`: both the idle interval and the probe deadline.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(7);
 
@@ -443,9 +445,11 @@ impl TrustTunnel {
 
 async fn handshake_h2(stream: impl ProxyIo + 'static, remote: IpAddr) -> io::Result<Connection> {
     let (sender, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
-    let driver = tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let upkeep = go_http2::Upkeep {
+        close: Some(SESSION_TIMEOUT),
+        ..Default::default()
+    };
+    let driver = tokio::spawn(go_http2::drive(connection, upkeep));
     Ok(Connection {
         link: Link::H2(sender),
         active: Arc::new(AtomicUsize::new(0)),

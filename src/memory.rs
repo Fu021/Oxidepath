@@ -78,6 +78,12 @@ pub(crate) fn configure() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_BLOCK as libc::c_int);
     }
+    // Where transparent huge pages are always on, the kernel grows sparse heaps to whole 2 MiB pages.
+    #[cfg(target_os = "linux")]
+    // SAFETY: this only sets a process attribute; the arguments the kernel requires to be zero are.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

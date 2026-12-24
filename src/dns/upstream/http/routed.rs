@@ -11,16 +11,20 @@ use hyper::{
     client::conn::{http1, http2},
     header::{ACCEPT, HOST},
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex as AsyncMutex,
     task::JoinHandle,
+    time::{Instant, sleep_until},
 };
 use tokio_util::either::Either;
 use url::{Position, Url};
 
-use super::{Dialer, MAX_REDIRECTS, UpstreamOptions, check_size, check_status, redirect_target};
+use super::{
+    Dialer, IDLE_TIMEOUT, MAX_REDIRECTS, PING_INTERVAL, PING_TIMEOUT, UpstreamOptions, check_size,
+    check_status, redirect_target,
+};
 use crate::{
     outbound::{TlsClient, https_dns_client},
     tunnel::{Target, go_http2, shaped_tls},
@@ -43,6 +47,7 @@ pub(super) struct Client {
 struct H2Session {
     sender: http2::SendRequest<Empty<Bytes>>,
     driver: JoinHandle<()>,
+    last_used: Arc<Mutex<Instant>>,
 }
 
 impl Drop for H2Session {
@@ -155,13 +160,36 @@ impl Client {
             .await?;
         let stream = TokioIo::new(stream);
         if is_h2 {
-            let (sender, connection) = go_http2::handshake(stream)
+            let (sender, connection) = go_http2::client()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(PING_INTERVAL)
+                .keep_alive_timeout(PING_TIMEOUT)
+                .keep_alive_while_idle(true)
+                .handshake(TokioIo::new(go_http2::Opening::new(stream.into_inner())))
                 .await
                 .map_err(io::Error::other)?;
+            let last_used = Arc::new(Mutex::new(Instant::now()));
+            let used = Arc::clone(&last_used);
+            let idle = async move {
+                loop {
+                    let due = *used.lock().unwrap() + IDLE_TIMEOUT;
+                    if due <= Instant::now() {
+                        return;
+                    }
+                    sleep_until(due).await;
+                }
+            };
             let driver = tokio::spawn(async move {
-                let _ = connection.await;
+                tokio::select! {
+                    _ = connection => {}
+                    () = idle => {}
+                }
             });
-            let session = Arc::new(H2Session { sender, driver });
+            let session = Arc::new(H2Session {
+                sender,
+                driver,
+                last_used,
+            });
             *self.h2.lock().await = Some(Arc::clone(&session));
             match send_h2(session.sender.clone(), url).await {
                 Ok(outcome) => Ok(outcome),
@@ -255,6 +283,7 @@ impl Client {
         let mut guard = self.h2.lock().await;
         if let Some(session) = &*guard {
             if !session.sender.is_closed() && !session.driver.is_finished() {
+                *session.last_used.lock().unwrap() = Instant::now();
                 return Some(Arc::clone(session));
             }
             guard.take();

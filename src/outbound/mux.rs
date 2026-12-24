@@ -328,9 +328,11 @@ impl Mux {
                     go_http2::connect_with_frame(stream, go_http2::MUX_FRAME)
                         .await
                         .map_err(io::Error::other)?;
-                let reader = tokio::spawn(async move {
-                    let _ = connection.await;
-                });
+                let upkeep = go_http2::Upkeep {
+                    ping: Some(std::time::Duration::from_secs(30)),
+                    ..Default::default()
+                };
+                let reader = tokio::spawn(go_http2::drive(connection, upkeep));
                 Transport::H2(H2Client { sender, reader })
             }
             Protocol::Smux => {

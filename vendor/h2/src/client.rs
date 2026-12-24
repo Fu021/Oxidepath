@@ -1445,6 +1445,18 @@ where
         self.inner.take_user_pings().map(PingPong::new)
     }
 
+    /// Checks if there are any streams
+    pub fn has_streams(&self) -> bool {
+        self.inner.has_streams()
+    }
+
+    /// Returns a mutable reference to the underlying transport.
+    ///
+    /// Closing it ends the connection without sending GOAWAY.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
+
     /// Returns the maximum number of concurrent streams that may be initiated
     /// by this client.
     ///

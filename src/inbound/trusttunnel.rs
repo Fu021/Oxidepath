@@ -154,6 +154,8 @@ impl Server {
                 .await
                 .map_err(io::Error::other)?;
         let mut requests = JoinSet::new();
+        let idle = tokio::time::sleep(IDLE_TIMEOUT);
+        tokio::pin!(idle);
         loop {
             tokio::select! {
                 next = http3.accept() => {
@@ -168,7 +170,15 @@ impl Server {
                         let _ = serve_h3_request(request, stream, &context).await;
                     });
                 }
-                Some(_) = requests.join_next(), if !requests.is_empty() => {}
+                Some(_) = requests.join_next(), if !requests.is_empty() => {
+                    if requests.is_empty() {
+                        idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                    }
+                }
+                () = &mut idle, if requests.is_empty() => {
+                    connection.close(h3::error::Code::H3_NO_ERROR.value().try_into().unwrap(), b"idle timeout");
+                    return Ok(());
+                }
             }
         }
     }

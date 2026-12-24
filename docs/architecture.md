@@ -91,7 +91,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新。发布到 crates.io 前需改用包含这些行为的可发布依赖。
 
-`tunnel/go_http1.rs` 按 Go `net/http` 校验 HTTP/1.x 请求，并给出 `ServeMux` 的路由与应答原文，WebSocket、gRPC 和 XHTTP 入站共用。`tunnel/go_http2.rs` 给出 HTTP/2 连接的参数，并把每个 HEADERS 和 DATA 帧单独写出，经 TLS 时与 Go 一样一帧起一条记录。`tunnel/buffer.rs` 的转发缓冲按目的端各层登记的首部和填充长度缩小每次读入的长度，与 mihomo 预留缓冲头尾空间的结果相同，因此持续传输时每帧、每条记录的长度也相同。
+`tunnel/go_http1.rs` 按 Go `net/http` 校验 HTTP/1.x 请求，并给出 `ServeMux` 的路由与应答原文，WebSocket、gRPC 和 XHTTP 入站共用。`tunnel/go_http2.rs` 给出 HTTP/2 连接的参数，并把每个 HEADERS 和 DATA 帧单独写出，经 TLS 时与 Go 一样一帧起一条记录。服务端连接由其中的 `Server` 计时，空闲 30 秒后关闭；客户端由 `drive` 按各协议的 `Upkeep` 发 PING 或关闭。`tunnel/buffer.rs` 的转发缓冲按目的端各层登记的首部和填充长度缩小每次读入的长度，与 mihomo 预留缓冲头尾空间的结果相同，因此持续传输时每帧、每条记录的长度也相同。
 
 ## 内存占用
 
@@ -100,7 +100,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 - **规则数据**：`dns/domain_set.rs` 把域名集合存成连续的名称区和开放寻址表。`rules/provider/classical.rs` 把相邻的同类规则合并成集合，规则文件逐条编译，不保留原文。MRS 保持压缩的位图形式查询。`go_regexp::Set` 把一组正则编译成一个自动机。GeoSite、GeoIP 和 MMDB 文件用 `mmap` 读取，只有实际访问的页占用内存。
 - **连接**：`inbound::Transfer` 只持有转发需要的数据，握手和拨号用过的内存以及旧配置快照在转发开始前释放，出站节点由 `statistics::Guard` 保留到连接结束。`tunnel/buffer.rs` 为每个工作线程保留少量缓冲，转发方向只在有数据时借用，空闲连接不占用读写缓冲。
 - **异步任务**：各协议的拨号、DNS 查询和 UDP 关联分别装箱，避免每次操作都按状态最大的协议分配内存，Clippy 的 `large_futures` 检查限制单个任务不超过 16 KiB。UDP 会话主循环经 `ReplySink` 回包，只编译一份，不随入站传输类型增多而变大。
-- **分配器**：`memory.rs` 在启动时限制 glibc 的分配区数量并固定 `mmap` 阈值，减少重载后的碎片。启动、重载、规则集与地理数据库更新，以及一批连接关闭后，用 `malloc_trim` 把空闲内存还给系统。
+- **分配器**：`memory.rs` 在启动时限制 glibc 的分配区数量并固定 `mmap` 阈值，减少重载后的碎片。启动、重载、规则集与地理数据库更新，以及一批连接关闭后，用 `malloc_trim` 把空闲内存还给系统。进程同时停用透明大页：系统设为 `always` 时，内核会把零散的小块内存补成 2 MiB 大页，空闲时的私有内存会从约 7 MiB 涨到 25 MiB。
 
 ## QUIC 接收窗口
 

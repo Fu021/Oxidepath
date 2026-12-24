@@ -494,6 +494,8 @@ QUIC 主动探测用例（`compat/quic_probe_cases.py`）以自行构造的 Init
 
 HTTP/2 开头用例（`compat/h2_preface_cases.py`）比较 HTTP/2 连接开头的字节，共 20 项。客户端覆盖 VMess、VLESS 和 Trojan 的 HTTP/2 与 gRPC 传输、XHTTP、h2mux、TrustTunnel、MASQUE 和 DoH，前三个帧的类型、SETTINGS 的顺序与取值、连接窗口增量均与固定版相同。服务端覆盖 gRPC、XHTTP、h2mux、TrustTunnel 和控制器，取值相同，但 SETTINGS 的参数顺序由 HTTP/2 库决定，与固定版不同。规则下载不发送 ALPN，使用 HTTP/1.1。REALITY 认证失败后不发送数据，直接断开。
 
+连接空闲用例（`compat/http2_idle_cases.py`）比较 HTTP/2 与 HTTP/3 连接空闲后的关闭，共 22 项。VLESS、VMess 和 Trojan 的 gRPC 入站、XHTTP 入站、TrustTunnel 入站和 h2mux 会话在没有流满 30 秒后发出 GOAWAY，1 秒后关闭，PING 不延长期限，仍有流时不关闭。TrustTunnel 的 HTTP/3 入站同样为 30 秒。客户端方面，TrustTunnel 出站在最后一条流结束 30 秒后关闭连接，h2mux 与 DoH 每 30 秒没有读到数据时发 PING，h2mux 在 15 秒内没有应答时断开，gRPC 出站不主动关闭。关闭前不发送 GOAWAY。`--long` 另测 XHTTP 复用连接的 300 秒期限和 45 秒 PING 间隔，约 5 分钟，不随默认用例运行。MASQUE 的 HTTP/2 PING 与 DoH 的 300 秒空闲期限按源码对齐，未做黑盒观测。
+
 背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 20 种协议组合的上传和下载，另有 VMess 帧计数回绕，共 82 项。
 
 REALITY 线路用例（`compat/reality_wire_cases.py`）由固定版客户端经记录代理连接被测入站，伪装站点由脚本扮演并指定 ServerHello 的套件、曲线、随机数与后续加密记录的长度。用例比较入站回给客户端的 ServerHello 是否沿用站点的随机数和扩展顺序，EncryptedExtensions、证书、签名、Finished 与会话票据的记录是否补齐到站点对应记录的长度，以及站点回 TLS 1.2、告警、明文或提前断开时的转发与关闭行为。

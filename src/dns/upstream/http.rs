@@ -2,6 +2,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -383,6 +384,10 @@ impl HttpServer {
         let mut builder = go_http2::reqwest(Client::builder())
             .no_proxy()
             .timeout(DNS_TIMEOUT)
+            .pool_idle_timeout(IDLE_TIMEOUT)
+            .http2_keep_alive_interval(PING_INTERVAL)
+            .http2_keep_alive_timeout(PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
         #[cfg(target_os = "linux")]
         if let Some(interface) = interface {
@@ -409,6 +414,11 @@ impl HttpServer {
 }
 
 const MAX_REDIRECTS: usize = 10;
+/// 空闲连接保留多久。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// 多久没有收到数据就以 PING 确认连接。
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn redirect_target(
     status: StatusCode,

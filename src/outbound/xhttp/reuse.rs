@@ -24,6 +24,9 @@ pub(super) struct Options {
     h_keep_alive_period: i64,
 }
 
+/// 没有请求的 HTTP/2 连接保留多久。HTTP/3 由 QUIC 自身的期限决定，HTTP/1.1 由上传池决定。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 struct Limits {
     concurrency: usize,
     connections: usize,
@@ -49,6 +52,9 @@ struct State {
     reuse_limit: usize,
     requests_left: Option<usize>,
     expires: Option<Instant>,
+    last_used: Instant,
+    /// 是否已有任务等待空闲到期，每个连接至多一个。
+    watched: bool,
 }
 
 pub(super) enum Link {
@@ -160,6 +166,8 @@ impl Pool {
                                 Instant::now().checked_add(Duration::from_secs(seconds as u64))
                             })
                             .flatten(),
+                        last_used: Instant::now(),
+                        watched: false,
                     }),
                     link: OnceCell::new(),
                 });
@@ -256,8 +264,49 @@ impl Drop for Lease {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.usage = state.usage.saturating_sub(1);
-        if state.usage == 0 && !self.entry.usable_idle(&state) {
+        state.last_used = Instant::now();
+        if state.usage > 0 {
+            return;
+        }
+        if !self.entry.usable_idle(&state) {
             entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+        } else if !state.watched
+            && matches!(self.entry.link.get(), Some(Link::H2(..)))
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            state.watched = true;
+            runtime.spawn(close_idle(
+                Weak::clone(&self.pool),
+                Arc::downgrade(&self.entry),
+            ));
+        }
+    }
+}
+
+/// 连接空闲到期后移出连接池，最后一个引用释放时随即关闭。
+async fn close_idle(pool: Weak<Pool>, entry: Weak<Entry>) {
+    let mut due = Instant::now() + IDLE_TIMEOUT;
+    loop {
+        tokio::time::sleep_until(due.into()).await;
+        let (Some(pool), Some(entry)) = (pool.upgrade(), entry.upgrade()) else {
+            return;
+        };
+        let mut entries = pool
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut state = entry
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        due = state.last_used + IDLE_TIMEOUT;
+        if state.usage > 0 {
+            state.watched = false;
+            return;
+        }
+        if due <= Instant::now() {
+            entries.retain(|other| !Arc::ptr_eq(other, &entry));
+            return;
         }
     }
 }

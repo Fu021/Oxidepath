@@ -3,10 +3,11 @@
 //! 库默认的 64 KiB 流窗口在高延迟线路上会限制单流速度，SETTINGS 也构成可识别的特征，因此所有 HTTP/2 连接都从这里取参数。
 
 use std::{
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use axum::{
@@ -16,7 +17,10 @@ use axum::{
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    time::{Instant, Sleep, sleep, timeout},
+};
 
 use super::{buffer, go_http1};
 
@@ -64,6 +68,124 @@ pub(crate) async fn connect_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
         .await
 }
 
+/// 客户端连接在空闲时的处理，由各协议的 `http.Transport` 决定。
+#[derive(Default)]
+pub(crate) struct Upkeep {
+    /// 多久没有读到数据就发出 PING，对端 15 秒内不应答时断开。
+    pub(crate) ping: Option<Duration>,
+    /// 没有流的连接保留多久。
+    pub(crate) close: Option<Duration>,
+}
+
+/// 驱动客户端连接，直到断开或空闲到期。
+pub(crate) async fn drive<Io: AsyncRead + AsyncWrite + Unpin>(
+    mut connection: h2::client::Connection<Opening<Io>, Bytes>,
+    upkeep: Upkeep,
+) {
+    /// Go 等待 TLS 关闭完成的时间。
+    const CLOSE: Duration = Duration::from_millis(250);
+    let mut idle = upkeep.close.map(Idle::new);
+    let mut health = upkeep
+        .ping
+        .and_then(|interval| Some(Health::new(connection.ping_pong()?, interval)));
+    let expired = poll_fn(|context| {
+        if Pin::new(&mut connection).poll(context).is_ready() {
+            return Poll::Ready(false);
+        }
+        if let Some(idle) = &mut idle
+            && idle.poll(connection.has_streams(), context).is_ready()
+        {
+            return Poll::Ready(true);
+        }
+        if let Some(health) = &mut health {
+            let last_read = connection.get_mut().last_read;
+            ready!(health.poll_lost(last_read, context));
+            return Poll::Ready(true);
+        }
+        Poll::Pending
+    })
+    .await;
+    if expired {
+        let _ = timeout(CLOSE, connection.get_mut().shutdown()).await;
+    }
+}
+
+/// 从最后一条流结束起计时，PING 与 SETTINGS 不影响。
+struct Idle {
+    limit: Duration,
+    timer: Pin<Box<Sleep>>,
+    busy: bool,
+}
+
+impl Idle {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            timer: Box::pin(sleep(limit)),
+            busy: false,
+        }
+    }
+
+    fn poll(&mut self, streams: bool, context: &mut Context<'_>) -> Poll<()> {
+        if streams {
+            self.busy = true;
+            return Poll::Pending;
+        }
+        if std::mem::take(&mut self.busy) {
+            self.timer.as_mut().reset(Instant::now() + self.limit);
+        }
+        self.timer.as_mut().poll(context)
+    }
+}
+
+/// 读空闲时以 PING 确认对端仍在。
+struct Health {
+    handle: h2::PingPong,
+    interval: Duration,
+    timer: Pin<Box<Sleep>>,
+    waiting: bool,
+}
+
+impl Health {
+    fn new(handle: h2::PingPong, interval: Duration) -> Self {
+        Self {
+            handle,
+            interval,
+            timer: Box::pin(sleep(interval)),
+            waiting: false,
+        }
+    }
+
+    fn poll_lost(&mut self, last_read: Instant, context: &mut Context<'_>) -> Poll<()> {
+        const TIMEOUT: Duration = Duration::from_secs(15);
+        loop {
+            if self.waiting
+                && let Poll::Ready(answer) = self.handle.poll_pong(context)
+            {
+                if answer.is_err() {
+                    return Poll::Ready(());
+                }
+                self.waiting = false;
+                self.timer.as_mut().reset(last_read + self.interval);
+            }
+            ready!(self.timer.as_mut().poll(context));
+            if self.waiting {
+                return Poll::Ready(());
+            }
+            let due = last_read + self.interval;
+            if due > Instant::now() {
+                self.timer.as_mut().reset(due);
+                continue;
+            }
+            if self.handle.send_ping(h2::Ping::opaque()).is_err() {
+                return Poll::Ready(());
+            }
+            self.waiting = true;
+            self.timer.as_mut().reset(Instant::now() + TIMEOUT);
+        }
+    }
+}
+
 pub(crate) type HyperClient<Io, B> = (
     hyper::client::conn::http2::SendRequest<B>,
     hyper::client::conn::http2::Connection<TokioIo<Opening<Io>>, B, TokioExecutor>,
@@ -101,7 +223,36 @@ pub(crate) fn reqwest(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder
         .http2_max_header_list_size(CLIENT_HEADERS)
 }
 
-pub(crate) type Server<Io> = h2::server::Connection<Frames<Io>, Bytes>;
+/// 服务端连接。与 Go 相同，没有流满 30 秒后发出 GOAWAY，再过 1 秒关闭。
+pub(crate) struct Server<Io> {
+    connection: h2::server::Connection<Frames<Io>, Bytes>,
+    idle: Option<Idle>,
+}
+
+type Accepted = (Request<h2::RecvStream>, h2::server::SendResponse<Bytes>);
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> Server<Io> {
+    /// 等待下一个请求，可以随时取消。
+    pub(crate) async fn accept(&mut self) -> Option<Result<Accepted, h2::Error>> {
+        poll_fn(|context| {
+            loop {
+                if let Poll::Ready(accepted) = self.connection.poll_accept(context) {
+                    if let Some(idle) = &mut self.idle {
+                        idle.busy = true;
+                    }
+                    return Poll::Ready(accepted);
+                }
+                let Some(idle) = &mut self.idle else {
+                    return Poll::Pending;
+                };
+                ready!(idle.poll(self.connection.has_streams(), context));
+                self.idle = None;
+                self.connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+            }
+        })
+        .await
+    }
+}
 
 pub(crate) async fn accept<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
@@ -113,15 +264,22 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     frame: u32,
 ) -> Result<Server<Io>, h2::Error> {
-    h2::server::Builder::new()
+    const IDLE: Duration = Duration::from_secs(30);
+    let mut stream = Frames::new(stream);
+    stream.linger = true;
+    let connection = h2::server::Builder::new()
         .header_table_size(HEADER_TABLE)
         .max_concurrent_streams(SERVER_STREAMS)
         .initial_window_size(SERVER_WINDOW)
         .initial_connection_window_size(SERVER_WINDOW)
         .max_frame_size(frame)
         .max_header_list_size(SERVER_HEADERS)
-        .handshake(Frames::new(stream))
-        .await
+        .handshake(stream)
+        .await?;
+    Ok(Server {
+        connection,
+        idle: Some(Idle::new(IDLE)),
+    })
 }
 
 pub(crate) fn server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
@@ -257,6 +415,11 @@ pub(crate) struct Frames<Io> {
     left: usize,
     pending: Vec<u8>,
     sent: usize,
+    /// 发出 GOAWAY 后是否等待片刻再关闭，让对端来得及读完。
+    linger: bool,
+    /// Go 的客户端正常关闭时不发 GOAWAY，直接结束连接。
+    client: bool,
+    closing: Option<Pin<Box<Sleep>>>,
 }
 
 /// 一次写出的上限，为 TLS 记录长度的整数倍，长帧分几次写出时记录仍与一次写出相同。
@@ -269,13 +432,17 @@ impl<Io> Frames<Io> {
             left: 0,
             pending: Vec::new(),
             sent: 0,
+            linger: false,
+            client: false,
+            closing: None,
         }
     }
 
-    /// 从 `input` 中收下接下来应当一次写出的内容，返回其长度。
+    /// 从 `input` 中收下接下来应当一次写出的内容，返回用掉的长度。
     fn collect(&mut self, input: &[io::IoSlice<'_>]) -> usize {
         const DATA: u8 = 0;
         const HEADERS: u8 = 1;
+        const GOAWAY: u8 = 7;
         const CONTINUATION: u8 = 9;
         let mut source = Source { input, offset: 0 };
         let total = source.remaining();
@@ -285,6 +452,14 @@ impl<Io> Frames<Io> {
             return self.pending.len();
         }
         while let Some(header) = source.peek() {
+            if self.client && header[3] == GOAWAY {
+                let start = self.pending.len();
+                source.copy(FRAME_HEADER + 8, &mut self.pending);
+                if self.pending[start..].ends_with(&[0; 4]) {
+                    self.pending.truncate(start);
+                }
+                continue;
+            }
             let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
             let frame = FRAME_HEADER + length;
             let alone = matches!(header[3], DATA | HEADERS);
@@ -301,10 +476,10 @@ impl<Io> Frames<Io> {
                 break;
             }
         }
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && source.remaining() == total {
             source.copy(total.min(MAX_WRITE), &mut self.pending);
         }
-        self.pending.len()
+        total - source.remaining()
     }
 }
 
@@ -381,7 +556,13 @@ impl<Io: AsyncRead + Unpin> AsyncRead for Frames<Io> {
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(context, output)
+        let before = output.filled().len();
+        let result = ready!(Pin::new(&mut self.inner).poll_read(context, output));
+        if result.is_err() || output.filled().len() == before {
+            // 对端已经离开，不必再等。
+            self.linger = false;
+        }
+        Poll::Ready(result)
     }
 }
 
@@ -418,7 +599,14 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for Frames<Io> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        const LINGER: Duration = Duration::from_secs(1);
         ready!(self.poll_drain(context))?;
+        if self.linger {
+            ready!(Pin::new(&mut self.inner).poll_flush(context))?;
+            let timer = self.closing.get_or_insert_with(|| Box::pin(sleep(LINGER)));
+            ready!(timer.as_mut().poll(context));
+            self.linger = false;
+        }
         Pin::new(&mut self.inner).poll_shutdown(context)
     }
 }
@@ -431,6 +619,7 @@ pub(crate) struct Opening<Io> {
     held: Vec<u8>,
     sent: usize,
     state: State,
+    last_read: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -442,11 +631,14 @@ enum State {
 
 impl<Io> Opening<Io> {
     pub(crate) fn new(inner: Io) -> Self {
+        let mut inner = Frames::new(inner);
+        inner.client = true;
         Self {
-            inner: Frames::new(inner),
+            inner,
             held: Vec::new(),
             sent: 0,
             state: State::Holding,
+            last_read: Instant::now(),
         }
     }
 }
@@ -508,7 +700,9 @@ impl<Io: AsyncRead + Unpin> AsyncRead for Opening<Io> {
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(context, output)
+        let result = ready!(Pin::new(&mut self.inner).poll_read(context, output));
+        self.last_read = Instant::now();
+        Poll::Ready(result)
     }
 }
 

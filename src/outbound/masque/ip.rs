@@ -146,9 +146,11 @@ impl Client {
         let name = ServerName::try_from(proxy.server_name.clone()).map_err(invalid)?;
         let stream = tls.connect(name, socket).await?;
         let (sender, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let upkeep = go_http2::Upkeep {
+            ping: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+        let driver = tokio::spawn(go_http2::drive(connection, upkeep));
         let driver = AbortOnDrop(driver);
         let host = self
             .uri
