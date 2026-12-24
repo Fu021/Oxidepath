@@ -3,9 +3,15 @@
 //! WebSocket、gRPC 与 XHTTP 入站在线路上就是一个 HTTP 服务。状态行、头部的大小写与顺序、正文和
 //! 连接是否保持都能被主动探测者看到，因此都从这里取值。
 
-use std::{io, time::SystemTime};
+use std::{
+    io,
+    time::{Duration, SystemTime},
+};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
 
 /// Go 默认 1 MiB 的头部上限，另加 4 KiB 余量。
 const MAX_HEADER: usize = (1 << 20) + 4096;
@@ -337,11 +343,21 @@ async fn skip(stream: &mut (impl AsyncBufRead + Unpin), length: u64) -> io::Resu
 }
 
 /// 读取一个请求。不合规的请求按 Go 的文本应答并关闭连接，此时返回 `None`；对端没有发送任何数据
-/// 就结束时同样返回 `None`。
+/// 就结束时同样返回 `None`。`idle` 限制等待请求开头的时间，开头到达后不再限时。
 pub(crate) async fn receive(
     stream: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
+    idle: Option<Duration>,
 ) -> io::Result<Option<Request>> {
-    let refusal = match read(stream).await? {
+    let mut raw = Vec::new();
+    if let Some(idle) = idle {
+        // Go 要看到四个字节才认为下一个请求已经开始。
+        const START: u64 = 4;
+        let start = timeout(idle, (&mut *stream).take(START).read_to_end(&mut raw)).await??;
+        if start < START as usize {
+            return Ok(None);
+        }
+    }
+    let refusal = match read(stream, raw).await? {
         Ok(request) if request.expectation_unknown() => {
             let answer = Answer::empty(417, vec![("Connection", "close".to_owned())]);
             request.answer(stream, &answer).await?;
@@ -374,15 +390,16 @@ impl Request {
     }
 }
 
+/// `raw` 是已经读到的开头。
 async fn read(
     stream: &mut (impl AsyncBufRead + Unpin),
+    mut raw: Vec<u8>,
 ) -> io::Result<Result<Request, Option<Refusal>>> {
     const TOO_LARGE: Refusal = Refusal("431 Request Header Fields Too Large");
-    let mut raw = Vec::new();
     let mut lines = Vec::new();
+    let mut start = 0;
     loop {
-        let start = raw.len();
-        let room = (MAX_HEADER - start) as u64;
+        let room = (MAX_HEADER - raw.len()) as u64;
         let count = (&mut *stream)
             .take(room)
             .read_until(b'\n', &mut raw)
@@ -406,6 +423,7 @@ async fn read(
             break;
         }
         lines.push(start..end);
+        start = raw.len();
     }
     let parsed = parse(&raw, &lines);
     Ok(parsed
@@ -640,7 +658,7 @@ mod tests {
     fn refuses_like_go() {
         let refusal = |request: &[u8]| {
             let mut stream = io::Cursor::new(request.to_vec());
-            let read = futures_util::FutureExt::now_or_never(read(&mut stream));
+            let read = futures_util::FutureExt::now_or_never(read(&mut stream, Vec::new()));
             match read.unwrap().unwrap() {
                 Ok(_) => "accepted",
                 Err(None) => "ended",

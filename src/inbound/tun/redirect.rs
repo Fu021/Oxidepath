@@ -147,8 +147,10 @@ async fn serve_tcp(
         let resolved = super::resolve_listener(&snapshot, listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
-            run(async move { tcp::serve_redirected(stream, resolved, &snapshot, &manager).await })
-                .await
+            run(Box::pin(async move {
+                tcp::serve_redirected(stream, resolved, &snapshot, &manager).await
+            }))
+            .await
         });
     }
 }

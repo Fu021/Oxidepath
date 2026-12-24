@@ -12,7 +12,6 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy, sink, split},
     sync::mpsc,
-    time::timeout,
 };
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
@@ -23,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Listener, Peer,
+    Listener, Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
 };
@@ -36,8 +35,7 @@ pub(super) async fn serve(
     manager: &Arc<Manager>,
     identity: (&'static str, &str),
 ) -> io::Result<()> {
-    let mut session =
-        timeout(HANDSHAKE_TIMEOUT, Session::open(transport, require_padding)).await??;
+    let mut session = Session::open(transport, require_padding).await?;
     let mut streams = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -130,12 +128,12 @@ async fn relay_stream(
     manager: &Arc<Manager>,
     identity: (&'static str, &str),
 ) -> io::Result<()> {
-    let (flags, target) = timeout(HANDSHAKE_TIMEOUT, async {
+    let (flags, target) = async {
         let flags = stream.read_u16().await?;
         let family = stream.read_u8().await?;
         Ok::<_, io::Error>((flags, read_socks_target(&mut stream, family).await?))
-    })
-    .await??;
+    }
+    .await?;
     let stream = ResponseStream {
         stream,
         started: false,
@@ -145,7 +143,7 @@ async fn relay_stream(
             Listener::Named(listener) => listener.mux.brutal,
             _ => None,
         };
-        return timeout(HANDSHAKE_TIMEOUT, mux::brutal::respond(stream, rates)).await?;
+        return mux::brutal::respond(stream, rates).await;
     }
     if flags & 1 == 0 {
         return peer

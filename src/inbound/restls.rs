@@ -1,9 +1,9 @@
 use std::{io, sync::Arc};
 
 use serde::Deserialize;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::net::TcpStream;
 
-use super::{HANDSHAKE_TIMEOUT, jls::relay, tunnel::parse_target};
+use super::{jls::relay, tunnel::parse_target};
 use crate::{
     runtime::Snapshot,
     tunnel::{
@@ -69,12 +69,7 @@ impl Server {
         let config = self.config.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let dest = self.dest.clone().ok_or(io::ErrorKind::InvalidInput)?;
         let target = inner::connect(snapshot, &self.proxy, dest).await?;
-        match timeout(
-            HANDSHAKE_TIMEOUT,
-            restls::accept(socket, Box::new(target), config),
-        )
-        .await??
-        {
+        match restls::accept(socket, Box::new(target), config).await? {
             Handshake::Authenticated(pipe) => Ok(Some(Box::new(pipe))),
             Handshake::Relay(mut socket, mut target) => {
                 if self.rate == 0 {

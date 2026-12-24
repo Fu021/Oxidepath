@@ -27,7 +27,7 @@ use crate::{
     tunnel::{Target, buffer, opening::Quiet, statistics::Manager},
 };
 
-use super::{DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, Peer, RelayStream, run};
+use super::{DIAL_TIMEOUT, Peer, RelayStream, run};
 
 mod head;
 
@@ -246,7 +246,7 @@ impl Proxy {
                 let (stream, unread) = parts.io.into_inner().into_parts();
                 let mut pending = parts.read_buf.to_vec();
                 pending.extend_from_slice(&unread);
-                let _ = run(async move {
+                let _ = run(Box::pin(async move {
                     peer.relay(
                         stream,
                         target,
@@ -256,7 +256,7 @@ impl Proxy {
                         pending,
                     )
                     .await
-                })
+                }))
                 .await;
             }
         });
@@ -438,7 +438,7 @@ pub(super) async fn serve<Stream: RelayStream>(
     snapshot: Arc<Snapshot>,
     manager: Arc<Manager>,
 ) -> io::Result<()> {
-    let prefix = timeout(HANDSHAKE_TIMEOUT, first_head(&mut client)).await??;
+    let prefix = first_head(&mut client).await?;
     let proxy = Proxy {
         peer,
         snapshot,
@@ -451,7 +451,7 @@ pub(super) async fn serve<Stream: RelayStream>(
     };
     server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .header_read_timeout(None)
         .half_close(true)
         .title_case_headers(true)
         .max_headers(MAX_HEADERS)

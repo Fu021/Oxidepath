@@ -36,13 +36,14 @@ pub(crate) async fn connect(
         user: "",
         sniff_host: "",
     };
-    let mut route = route_target(
+    // Boxed like in `Peer::open_with_host`, so that callers stay small while they relay.
+    let mut route = Box::pin(route_target(
         target,
         source,
         &snapshot.config,
         resolver.map(|resolver| resolver.as_ref()),
         Network::Tcp,
-    )
+    ))
     .await?
     .filter(|route| !matches!(route.selection.policy, Policy::Reject | Policy::RejectDrop))
     .ok_or(io::ErrorKind::PermissionDenied)?;

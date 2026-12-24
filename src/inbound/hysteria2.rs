@@ -19,7 +19,7 @@ use std::{
 
 use hyper::{Request, Response, body::Bytes};
 use quinn::Connection;
-use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{sync::mpsc, task::JoinSet};
 
 use crate::{
     runtime::Snapshot,
@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls, uot};
+use super::{Peer, relay_opened, socks5_udp, tls, uot};
 use masquerade::{Masquerade, RequestStream};
 
 const INBOUND_TYPE: &str = "Hysteria2";
@@ -235,7 +235,7 @@ async fn forward_tcp(
     manager: &Arc<Manager>,
     user: &str,
 ) -> io::Result<()> {
-    let target = timeout(HANDSHAKE_TIMEOUT, server::read_tcp(&mut stream)).await??;
+    let target = server::read_tcp(&mut stream).await?;
     if crate::tunnel::uot::Version::for_host(&target.host).is_some()
         || peer.mux_padding(&target).is_some()
     {

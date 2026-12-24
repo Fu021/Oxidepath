@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer,
+    Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tls,
     tunnel::parse_target,
@@ -108,12 +108,12 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut stream = timeout(HANDSHAKE_TIMEOUT, self.tls.accept(connection)).await??;
+        let mut stream = Box::new(self.tls.accept(connection).await?);
         let mut prefix = Vec::with_capacity(PREFACE.len());
         while prefix.len() < PREFACE.len() && PREFACE.starts_with(&prefix) {
             let mut byte = [0; PREFACE.len()];
             let wanted = PREFACE.len() - prefix.len();
-            let read = timeout(IDLE_TIMEOUT, stream.read(&mut byte[..wanted])).await??;
+            let read = stream.read(&mut byte[..wanted]).await?;
             if read == 0 {
                 return Ok(());
             }
@@ -458,11 +458,20 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut stream: BufReader<S>,
     context: &Context,
 ) -> io::Result<()> {
+    let mut first = true;
     loop {
-        if timeout(IDLE_TIMEOUT, stream.fill_buf()).await??.is_empty() {
+        // Only the wait between two requests is limited.
+        let waiting = stream.fill_buf();
+        let start = if first {
+            waiting.await?
+        } else {
+            timeout(IDLE_TIMEOUT, waiting).await??
+        };
+        if start.is_empty() {
             return Ok(());
         }
-        let head = timeout(HANDSHAKE_TIMEOUT, read_header(&mut stream, HEADER_LIMIT)).await??;
+        first = false;
+        let head = read_header(&mut stream, HEADER_LIMIT).await?;
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
         if !request

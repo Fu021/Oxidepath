@@ -13,7 +13,6 @@ use axum::body::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf},
     net::TcpStream,
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
@@ -30,7 +29,7 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, reality, tls, v2ray_mux, vless_udp, websocket};
+use super::{Peer, reality, tls, v2ray_mux, vless_udp, websocket};
 
 pub(super) struct Server {
     users: Arc<HashMap<[u8; 16], User>>,
@@ -168,7 +167,7 @@ impl Server {
             && self.websocket_path.is_empty()
             && self.xhttp.is_none();
         if let Some(reality) = &self.reality {
-            let Some(mut stream) = reality.accept(stream, snapshot).await? else {
+            let Some(mut stream) = Box::pin(reality.accept(stream, snapshot)).await? else {
                 return Ok(());
             };
             if vision {
@@ -180,24 +179,19 @@ impl Server {
                 .await;
         }
         if vision && let Some(tls) = &self.tls {
-            let stream = timeout(
-                HANDSHAKE_TIMEOUT,
-                tls.accept(vision::RecordStream::new(stream)),
-            )
-            .await??;
+            let stream = tls.accept(vision::RecordStream::new(stream)).await?;
             return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
         }
         let mut negotiated = false;
         let stream = match &self.tls {
             Some(tls) => {
-                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                let stream = tls.accept(stream).await?;
                 negotiated = tls::is_http2(&stream);
                 Either::Right(Box::new(stream))
             }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, negotiated, peer, snapshot, manager)
-            .await
+        Box::pin(self.serve_transport(stream, negotiated, peer, snapshot, manager)).await
     }
 
     /// `negotiated` 表示外层 TLS 已协商出 HTTP/2。
@@ -210,22 +204,25 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         if let Some(xhttp) = &self.xhttp {
-            return xhttp
-                .serve(stream, negotiated, &self.users, peer, snapshot, manager)
+            return Box::pin(xhttp.serve(stream, negotiated, &self.users, peer, snapshot, manager))
                 .await;
         }
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             let http2 = negotiated || {
-                let (read, http2) =
-                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                let (read, http2) = go_http2::preface(&mut stream).await?;
                 prefix = read.into();
                 http2
             };
             if http2 {
-                return self
-                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
-                    .await;
+                return Box::pin(self.serve_grpc(
+                    Replay { prefix, stream },
+                    path,
+                    peer,
+                    snapshot,
+                    manager,
+                ))
+                .await;
             }
             if self.websocket_path.is_empty() {
                 return Ok(());
@@ -242,7 +239,7 @@ impl Server {
             };
             (Either::Right(transport), early_data)
         };
-        serve_request(
+        Box::pin(serve_request(
             stream,
             early_data,
             self.decryption.as_ref(),
@@ -250,7 +247,7 @@ impl Server {
             peer,
             snapshot,
             manager,
-        )
+        ))
         .await
     }
 
@@ -263,7 +260,7 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, &self.users)).await??;
+        let header = read_request(&mut stream, &self.users).await?;
         let stream = if header.vision {
             Either::Right(Box::new(vision::Stream::server(stream, header.uuid)))
         } else {
@@ -295,9 +292,7 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
-            .await?
-            .map_err(io::Error::other)?;
+        let mut connection = go_http2::accept(stream).await.map_err(io::Error::other)?;
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
@@ -350,8 +345,8 @@ async fn serve_request(
             prefix: early_data,
             stream,
         };
-        let mut encrypted = timeout(HANDSHAKE_TIMEOUT, decryption.handshake(stream)).await??;
-        let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut encrypted, users)).await??;
+        let mut encrypted = decryption.handshake(stream).await?;
+        let header = read_request(&mut encrypted, users).await?;
         if header.vision {
             let stream = BufReader::new(vision::Stream::server_encrypted(encrypted, header.uuid));
             return relay_request(
@@ -388,7 +383,7 @@ async fn serve_request(
         merged: Vec::new(),
         merged_sent: 0,
     });
-    let header = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, users)).await??;
+    let header = read_request(&mut stream, users).await?;
     if header.vision {
         return Err(invalid("VLESS Vision requires a raw TLS connection"));
     }

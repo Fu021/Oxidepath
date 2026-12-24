@@ -3,7 +3,6 @@ use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, split},
     net::TcpStream,
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
@@ -13,7 +12,7 @@ use crate::{
     tunnel::{anytls, buffer, statistics::Manager, uot::Version},
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, tcp::read_socks_target, tls, uot, write_prefix};
+use super::{Peer, tcp::read_socks_target, tls, uot, write_prefix};
 
 pub(super) struct Server {
     tls: Option<TlsAcceptor>,
@@ -47,11 +46,10 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let connection = match &self.tls {
-            Some(tls) => Either::Left(timeout(HANDSHAKE_TIMEOUT, tls.accept(connection)).await??),
+            Some(tls) => Either::Left(Box::new(tls.accept(connection).await?)),
             None => Either::Right(connection),
         };
-        self.serve_transport(connection, peer, snapshot, manager)
-            .await
+        Box::pin(self.serve_transport(connection, peer, snapshot, manager)).await
     }
 
     pub(super) async fn serve_transport(
@@ -62,11 +60,7 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let mut connection = BufReader::with_capacity(16 * 1024, connection);
-        let user = timeout(
-            HANDSHAKE_TIMEOUT,
-            self.session.authenticate(&mut connection),
-        )
-        .await??;
+        let user = self.session.authenticate(&mut connection).await?;
         self.session
             .serve(connection, |mut stream| {
                 let peer = peer.clone();

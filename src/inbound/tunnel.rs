@@ -172,7 +172,7 @@ pub(crate) async fn serve_tcp(
                 listener: Listener::Tunnel(Arc::clone(&tunnel)),
             };
             let debug = snapshot.config.log_level() == LogLevel::Debug;
-            let result = run(async move {
+            let result = run(Box::pin(async move {
                 peer.relay(
                     BufReader::new(stream),
                     tunnel.target.clone(),
@@ -182,7 +182,7 @@ pub(crate) async fn serve_tcp(
                     Vec::new(),
                 )
                 .await
-            })
+            }))
             .await;
             if let Err(error) = result
                 && debug

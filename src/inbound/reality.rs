@@ -46,7 +46,7 @@ use crate::{
     },
 };
 
-use super::HANDSHAKE_TIMEOUT;
+use super::DIAL_TIMEOUT;
 
 pub(super) type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
 
@@ -152,7 +152,7 @@ impl Server {
             .clone()
             .ok_or_else(|| invalid("invalid REALITY destination"))?;
         let mut cover = timeout(
-            HANDSHAKE_TIMEOUT,
+            DIAL_TIMEOUT,
             inner::connect(snapshot, &self.proxy, destination),
         )
         .await??;
@@ -172,7 +172,7 @@ impl Server {
             .await?;
             return Ok(None);
         };
-        let reply = timeout(HANDSHAKE_TIMEOUT, handshake::read_cover(&mut cover)).await??;
+        let reply = handshake::read_cover(&mut cover).await?;
         let (hello, records, missing) = match reply {
             handshake::Cover::Handshake {
                 hello,
@@ -211,9 +211,8 @@ impl Server {
             prefix: greeting.wire,
             stream,
         });
-        let handshake = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
         select! {
-            result = handshake => result?.map(Some),
+            result = acceptor.accept(stream) => result.map(Some),
             // A cover which gives up ends the handshake, as it would for its own clients.
             error = cover_closed(cover, missing) => Err(error),
         }

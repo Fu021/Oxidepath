@@ -16,11 +16,11 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::AsyncReadExt,
     sync::{Mutex as AsyncMutex, mpsc},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{HANDSHAKE_TIMEOUT, Manager, Peer, Replay, Snapshot, serve_request, vmess};
+use super::{Manager, Peer, Replay, Snapshot, serve_request, vmess};
 use crate::tunnel::{
     ProxyIo, go_http2,
     mekya::{self, Options},
@@ -72,7 +72,7 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let mut first = [0; 4];
-        timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await??;
+        stream.read_exact(&mut first).await?;
         let io = TokioIo::new(Replay {
             prefix: Bytes::copy_from_slice(&first),
             stream,

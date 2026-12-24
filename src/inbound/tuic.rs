@@ -14,7 +14,6 @@ use quinn::{Connection, RecvStream, SendStream};
 use tokio::{
     sync::mpsc,
     task::{AbortHandle, JoinSet},
-    time::timeout,
 };
 
 use crate::{
@@ -31,7 +30,7 @@ use crate::{
     },
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, relay_opened, socks5_udp, tls, uot};
+use super::{Peer, relay_opened, socks5_udp, tls, uot};
 
 const INBOUND_TYPE: &str = "Tuic";
 
@@ -117,7 +116,7 @@ async fn forward_tcp(
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
-    let target = timeout(HANDSHAKE_TIMEOUT, session.request(&mut receive)).await??;
+    let target = session.request(&mut receive).await?;
     let identity = (INBOUND_TYPE, &session.user[..]);
     if Version::for_host(&target.host).is_some() || peer.mux_padding(&target).is_some() {
         session.respond(&mut send, true).await?;

@@ -5,10 +5,10 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until},
 };
 
-use super::{HANDSHAKE_TIMEOUT, tunnel::parse_target};
+use super::tunnel::parse_target;
 use crate::{
     runtime::Snapshot,
     tunnel::{
@@ -154,17 +154,12 @@ impl Server {
     ) -> io::Result<Option<(BoxedProxyStream, String)>> {
         let mut tls = rustls::ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
         let mut prefix = Vec::new();
-        if !timeout(
-            HANDSHAKE_TIMEOUT,
-            client_hello(&mut socket, &mut tls, &mut prefix),
-        )
-        .await??
-        {
+        if !client_hello(&mut socket, &mut tls, &mut prefix).await? {
             self.fallback(socket, prefix, snapshot).await?;
             return Ok(None);
         }
         drop(prefix);
-        let stream = timeout(HANDSHAKE_TIMEOUT, Stream::handshake(socket, tls.into())).await??;
+        let stream = Stream::handshake(socket, tls.into()).await?;
         let JlsState::AuthSuccess(user) = &stream.get_ref().1.jls_authed else {
             return Err(io::ErrorKind::PermissionDenied.into());
         };

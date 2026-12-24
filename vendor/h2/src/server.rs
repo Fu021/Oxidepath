@@ -329,6 +329,7 @@ struct Flush<T, B> {
 struct ReadPreface<T, B> {
     codec: Option<Codec<T, B>>,
     pos: usize,
+    matches: bool,
 }
 
 #[derive(Debug)]
@@ -1442,6 +1443,7 @@ impl<T, B: Buf> ReadPreface<T, B> {
         ReadPreface {
             codec: Some(codec),
             pos: 0,
+            matches: true,
         }
     }
 
@@ -1473,14 +1475,16 @@ where
                 ))));
             }
 
-            if &PREFACE[self.pos..self.pos + n] != buf.filled() {
-                proto_err!(conn: "read_preface: invalid preface");
-                // TODO: Should this just write the GO_AWAY frame directly?
-                return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR).into()));
-            }
-
+            // Like Go, judge the preface only once all of it has arrived.
+            self.matches &= &PREFACE[self.pos..self.pos + n] == buf.filled();
             self.pos += n;
             rem -= n; // TODO test
+        }
+
+        if !self.matches {
+            proto_err!(conn: "read_preface: invalid preface");
+            // TODO: Should this just write the GO_AWAY frame directly?
+            return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR).into()));
         }
 
         Poll::Ready(Ok(self.codec.take().unwrap()))

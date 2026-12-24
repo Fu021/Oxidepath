@@ -1256,7 +1256,7 @@ async fn serve_tcp(mut listener: TcpListener, context: ServeContext) -> io::Resu
         tasks.spawn(async move {
             let _permit = permit;
             let inbound = peer(source, resolved);
-            let _ = run(async move {
+            let _ = run(Box::pin(async move {
                 inbound
                     .relay(
                         BufReader::new(stream),
@@ -1267,7 +1267,7 @@ async fn serve_tcp(mut listener: TcpListener, context: ServeContext) -> io::Resu
                         Vec::new(),
                     )
                     .await
-            })
+            }))
             .await;
         });
     }

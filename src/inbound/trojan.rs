@@ -5,7 +5,6 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split},
     net::TcpStream,
     sync::mpsc,
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
@@ -17,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer, RelayStream,
+    Peer, RelayStream,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
     tls, websocket,
@@ -80,7 +79,7 @@ impl Server {
     ) -> io::Result<()> {
         if self.websocket_path.is_empty() && self.grpc_path.is_none() {
             return if let Some(tls) = &self.tls {
-                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                let stream = Box::new(tls.accept(stream).await?);
                 Box::pin(self.forward_raw(stream, peer, snapshot, manager)).await
             } else {
                 Box::pin(self.forward_raw(stream, peer, snapshot, manager)).await
@@ -89,14 +88,13 @@ impl Server {
         let mut negotiated = false;
         let stream = match &self.tls {
             Some(tls) => {
-                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                let stream = tls.accept(stream).await?;
                 negotiated = tls::is_http2(&stream);
                 Either::Right(Box::new(stream))
             }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, negotiated, peer, snapshot, manager)
-            .await
+        Box::pin(self.serve_transport(stream, negotiated, peer, snapshot, manager)).await
     }
 
     /// `negotiated` 表示外层 TLS 已协商出 HTTP/2。
@@ -110,7 +108,14 @@ impl Server {
     ) -> io::Result<()> {
         if self.websocket_path.is_empty() && self.grpc_path.is_none() {
             return if let Some(cipher) = &self.ss_cipher {
-                forward_transport(cipher.stream(stream), &self.users, peer, snapshot, manager).await
+                Box::pin(forward_transport(
+                    cipher.stream(stream),
+                    &self.users,
+                    peer,
+                    snapshot,
+                    manager,
+                ))
+                .await
             } else {
                 forward_transport(stream, &self.users, peer, snapshot, manager).await
             };
@@ -118,15 +123,19 @@ impl Server {
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             let http2 = negotiated || {
-                let (read, http2) =
-                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                let (read, http2) = go_http2::preface(&mut stream).await?;
                 prefix = read.into();
                 http2
             };
             if http2 {
-                return self
-                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
-                    .await;
+                return Box::pin(self.serve_grpc(
+                    Replay { prefix, stream },
+                    path,
+                    peer,
+                    snapshot,
+                    manager,
+                ))
+                .await;
             }
             if self.websocket_path.is_empty() {
                 return Ok(());
@@ -142,16 +151,23 @@ impl Server {
             stream: transport,
         };
         if let Some(cipher) = &self.ss_cipher {
-            forward_transport(
+            Box::pin(forward_transport(
                 cipher.stream(transport),
                 &self.users,
                 peer,
                 snapshot,
                 manager,
-            )
+            ))
             .await
         } else {
-            forward_transport(transport, &self.users, peer, snapshot, manager).await
+            Box::pin(forward_transport(
+                transport,
+                &self.users,
+                peer,
+                snapshot,
+                manager,
+            ))
+            .await
         }
     }
 
@@ -163,9 +179,7 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
-            .await?
-            .map_err(io::Error::other)?;
+        let mut connection = go_http2::accept(stream).await.map_err(io::Error::other)?;
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
@@ -207,8 +221,14 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         if let Some(cipher) = &self.ss_cipher {
-            return forward_transport(cipher.stream(stream), &self.users, peer, snapshot, manager)
-                .await;
+            return Box::pin(forward_transport(
+                cipher.stream(stream),
+                &self.users,
+                peer,
+                snapshot,
+                manager,
+            ))
+            .await;
         }
         let mut client = BufReader::new(stream);
         let (user, command, target) = read_request(&mut client, &self.users).await?;
@@ -250,23 +270,20 @@ async fn read_request<'a>(
     client: &mut BufReader<impl AsyncRead + Unpin>,
     users: &'a HashMap<[u8; 56], String>,
 ) -> io::Result<(&'a str, u8, Target)> {
-    timeout(HANDSHAKE_TIMEOUT, async {
-        let mut key = [0; 56];
-        client.read_exact(&mut key).await?;
-        let user = users.get(&key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "unknown Trojan user")
-        })?;
-        client.read_u16().await?;
-        let command = client.read_u8().await?;
-        if !matches!(command, 1 | 3) {
-            return Err(invalid("unsupported Trojan command"));
-        }
-        let address_type = client.read_u8().await?;
-        let target = read_socks_target(client, address_type).await?;
-        client.read_u16().await?;
-        Ok((user.as_str(), command, target))
-    })
-    .await?
+    let mut key = [0; 56];
+    client.read_exact(&mut key).await?;
+    let user = users
+        .get(&key)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown Trojan user"))?;
+    client.read_u16().await?;
+    let command = client.read_u8().await?;
+    if !matches!(command, 1 | 3) {
+        return Err(invalid("unsupported Trojan command"));
+    }
+    let address_type = client.read_u8().await?;
+    let target = read_socks_target(client, address_type).await?;
+    client.read_u16().await?;
+    Ok((user.as_str(), command, target))
 }
 
 async fn relay_udp(

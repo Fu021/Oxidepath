@@ -29,10 +29,11 @@ use tokio_rustls::TlsAcceptor;
 use self::sessions::Sessions;
 use crate::go_regexp::Regex;
 
-use super::{HANDSHAKE_TIMEOUT, tls};
+use super::tls;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
 const SESSION_TTL: Duration = Duration::from_secs(60);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_NAME_PATTERN: &str = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 

@@ -26,7 +26,6 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf},
     net::UdpSocket,
     sync::mpsc,
-    time::timeout,
 };
 use tokio_util::{bytes::Bytes, either::Either, sync::CancellationToken};
 
@@ -42,7 +41,7 @@ use crate::{
 };
 
 use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer,
+    Binding, Listener, Peer,
     named::Server as NamedServer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
@@ -253,46 +252,44 @@ impl Server {
         match &self.mode {
             CipherMode::Legacy(cipher) => {
                 let mut client = BufReader::new(cipher.stream(transport));
-                let target = timeout(HANDSHAKE_TIMEOUT, async {
-                    let address_type = client.read_u8().await?;
-                    read_socks_target(&mut client, address_type).await
-                })
-                .await??;
-                dispatch_stream(client, target, peer, snapshot, manager, outer_user).await
+                let address_type = client.read_u8().await?;
+                let target = read_socks_target(&mut client, address_type).await?;
+                Box::pin(dispatch_stream(
+                    client, target, peer, snapshot, manager, outer_user,
+                ))
+                .await
             }
             CipherMode::LegacyMulti { salt_len, users } => {
                 let mut transport = transport;
-                let (matched_name, matched_cipher, opening_key, payload_len) =
-                    timeout(HANDSHAKE_TIMEOUT, async {
-                        let mut salt = vec![0u8; *salt_len];
-                        transport.read_exact(&mut salt).await?;
-                        let mut length_record = [0u8; LENGTH_RECORD];
-                        transport.read_exact(&mut length_record).await?;
-                        for (name, cipher) in users.iter() {
-                            if let Some((key, len)) = cipher.try_open_header(&salt, &length_record)
-                            {
-                                return Ok::<_, io::Error>((
-                                    name.clone(),
-                                    cipher.clone(),
-                                    key,
-                                    len,
-                                ));
-                            }
+                let (matched_name, matched_cipher, opening_key, payload_len) = async {
+                    let mut salt = vec![0u8; *salt_len];
+                    transport.read_exact(&mut salt).await?;
+                    let mut length_record = [0u8; LENGTH_RECORD];
+                    transport.read_exact(&mut length_record).await?;
+                    for (name, cipher) in users.iter() {
+                        if let Some((key, len)) = cipher.try_open_header(&salt, &length_record) {
+                            return Ok::<_, io::Error>((name.clone(), cipher.clone(), key, len));
                         }
-                        Err(crypto_error())
-                    })
-                    .await??;
+                    }
+                    Err(crypto_error())
+                }
+                .await?;
                 let mut client = BufReader::new(matched_cipher.stream_after_header(
                     transport,
                     opening_key,
                     payload_len,
                 ));
-                let target = timeout(HANDSHAKE_TIMEOUT, async {
-                    let address_type = client.read_u8().await?;
-                    read_socks_target(&mut client, address_type).await
-                })
-                .await??;
-                dispatch_stream(client, target, peer, snapshot, manager, matched_name).await
+                let address_type = client.read_u8().await?;
+                let target = read_socks_target(&mut client, address_type).await?;
+                Box::pin(dispatch_stream(
+                    client,
+                    target,
+                    peer,
+                    snapshot,
+                    manager,
+                    matched_name,
+                ))
+                .await
             }
             CipherMode::Aead2022 {
                 method,
@@ -310,7 +307,7 @@ impl Server {
                     user_manager.clone(),
                 );
                 let mut client = BufReader::new(crypto);
-                let target = timeout(HANDSHAKE_TIMEOUT, async {
+                let target = async {
                     let address_type = client.read_u8().await?;
                     let target = read_socks_target(&mut client, address_type).await?;
                     let padding = usize::from(client.read_u16().await?);
@@ -325,8 +322,8 @@ impl Server {
                         client.read_exact(&mut discard).await?;
                     }
                     Ok::<_, io::Error>(target)
-                })
-                .await??;
+                }
+                .await?;
                 let user = client
                     .get_ref()
                     .user_key()

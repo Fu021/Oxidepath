@@ -2,7 +2,7 @@ use std::{io, net::SocketAddr, sync::Arc};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::{io::AsyncWriteExt, sync::mpsc, time::timeout};
+use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer,
+    Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
 };
 
@@ -101,7 +101,7 @@ impl Server {
             None => Box::new(connection),
         };
         let mut session = Session::new(connection, self.psk.clone(), &self.version);
-        let mut command = timeout(HANDSHAKE_TIMEOUT, session.command()).await??;
+        let mut command = session.command().await?;
         loop {
             match command {
                 Command::Ping => return session.pong().await,

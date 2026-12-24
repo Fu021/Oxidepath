@@ -31,7 +31,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader, join},
     sync::mpsc,
-    time::{sleep, timeout},
+    time::sleep,
 };
 use tokio_util::{
     io::StreamReader,
@@ -61,7 +61,7 @@ use crate::inbound::{
     websocket::{self, Accepted},
 };
 
-use super::{HANDSHAKE_TIMEOUT, Peer, User, serve_request};
+use super::{Peer, User, serve_request};
 use upload::{Input, Session, Sessions};
 
 #[derive(Default, Deserialize)]
@@ -165,7 +165,7 @@ impl Server {
         if negotiated {
             return application.serve_http2(stream).await;
         }
-        let (prefix, http2) = timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+        let (prefix, http2) = go_http2::preface(&mut stream).await?;
         let stream = Replay {
             prefix: prefix.into(),
             stream,
@@ -224,9 +224,7 @@ impl Application {
         self,
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     ) -> io::Result<()> {
-        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
-            .await?
-            .map_err(io::Error::other)?;
+        let mut connection = go_http2::accept(stream).await.map_err(io::Error::other)?;
         while let Some(accepted) = connection.accept().await {
             let (request, sender) = accepted.map_err(io::Error::other)?;
             let application = self.clone();

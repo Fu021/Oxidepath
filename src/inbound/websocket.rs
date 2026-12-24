@@ -1,10 +1,7 @@
 use std::io;
 
 use axum::body::Bytes;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    time::timeout,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
 use tokio_util::either::Either;
 
@@ -13,7 +10,7 @@ use crate::tunnel::{
     websocket::Websocket,
 };
 
-use super::{HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
+use super::IDLE_TIMEOUT;
 
 /// 没有密钥的升级请求随后直接传输数据，不分帧。
 type Upgraded<Stream> = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
@@ -41,9 +38,9 @@ pub(super) async fn accept_or<Stream: AsyncRead + AsyncWrite + Unpin>(
     path: Option<&str>,
     other: impl Fn(&Request) -> bool,
 ) -> io::Result<Option<Accepted<Stream>>> {
-    let mut patience = HANDSHAKE_TIMEOUT;
+    let mut idle = None;
     let request = loop {
-        let Some(request) = timeout(patience, go_http1::receive(&mut stream)).await?? else {
+        let Some(request) = go_http1::receive(&mut stream, idle).await? else {
             return Ok(None);
         };
         if other(&request) {
@@ -57,7 +54,7 @@ pub(super) async fn accept_or<Stream: AsyncRead + AsyncWrite + Unpin>(
         if !request.answer(&mut stream, &answer).await? {
             return Ok(None);
         }
-        patience = IDLE_TIMEOUT;
+        idle = Some(IDLE_TIMEOUT);
     };
     let key = request.header("sec-websocket-key");
     let raw = key.is_empty();

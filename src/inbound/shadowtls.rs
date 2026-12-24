@@ -4,10 +4,9 @@ use std::{collections::HashMap, io};
 use tokio::{
     io::{AsyncWriteExt, copy_bidirectional},
     net::TcpStream,
-    time::timeout,
 };
 
-use super::{HANDSHAKE_TIMEOUT, tunnel::parse_target};
+use super::tunnel::parse_target;
 use crate::{
     config::LogLevel,
     runtime::Snapshot,
@@ -90,11 +89,11 @@ impl Options {
         if self.version == 1 {
             let (proxy, dest) = self.destination(None, false)?;
             let mut origin = inner::connect(snapshot, proxy, dest).await?;
-            timeout(HANDSHAKE_TIMEOUT, server::v1(&mut socket, &mut origin)).await??;
+            server::v1(&mut socket, &mut origin).await?;
             debug("[ShadowTLS] handshake finished");
             return Ok(Some((Box::new(socket), String::new())));
         }
-        let hello = timeout(HANDSHAKE_TIMEOUT, server::read_frame(&mut socket)).await??;
+        let hello = server::read_frame(&mut socket).await?;
         let host = sniffer::tls_host(&hello);
         let user = if self.version == 3 {
             if host.is_none() {
@@ -123,11 +122,8 @@ impl Options {
         origin.write_all(&hello).await?;
         origin.flush().await?;
         if self.version == 2 {
-            if let Some(first) = timeout(
-                HANDSHAKE_TIMEOUT,
-                server::v2(&mut socket, &mut origin, self.password.as_bytes()),
-            )
-            .await??
+            if let Some(first) =
+                server::v2(&mut socket, &mut origin, self.password.as_bytes()).await?
             {
                 debug("[ShadowTLS] handshake finished");
                 return Ok(Some((
@@ -137,7 +133,7 @@ impl Options {
             }
             crate::logging::print(LogLevel::Warning, "[ShadowTLS] fallback connection");
         } else if let Some(user) = user {
-            let reply = timeout(HANDSHAKE_TIMEOUT, server::read_frame(&mut origin)).await??;
+            let reply = server::read_frame(&mut origin).await?;
             socket.write_all(&reply).await?;
             let random = (reply[0] == 22 && reply.get(5) == Some(&2))
                 .then(|| reply.get(11..43))
@@ -157,11 +153,8 @@ impl Options {
                             hex(random)
                         )
                     });
-                    let stream = timeout(
-                        HANDSHAKE_TIMEOUT,
-                        server::v3(socket, &mut origin, user.password.as_bytes(), random),
-                    )
-                    .await??;
+                    let stream =
+                        server::v3(socket, &mut origin, user.password.as_bytes(), random).await?;
                     debug("[ShadowTLS] handshake relay finished");
                     return Ok(Some((Box::new(stream), user.name.clone())));
                 }

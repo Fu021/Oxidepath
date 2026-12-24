@@ -2,7 +2,10 @@
 //! configuration or a burst of connections, so the process would stay at its peak size.
 
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,6 +36,24 @@ const LINGER: Duration = Duration::from_secs(20);
 fn requested() -> &'static Notify {
     static REQUESTED: OnceLock<Notify> = OnceLock::new();
     REQUESTED.get_or_init(Notify::new)
+}
+
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts an accepted connection, which costs memory before it has a target to relay to.
+pub(crate) struct Client(());
+
+impl Client {
+    pub(crate) fn new() -> Self {
+        CLIENTS.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Schedules a release after large structures were dropped.
@@ -69,7 +90,7 @@ pub(crate) async fn watch(manager: Arc<Manager>) {
         let asked = time::timeout(CHECK_INTERVAL, requested().notified())
             .await
             .is_ok();
-        let active = manager.active();
+        let active = manager.active().max(CLIENTS.load(Ordering::Relaxed));
         peak = peak.max(active);
         let transferred = manager.transferred();
         let bulk_over = traffic.bulk_over(transferred);

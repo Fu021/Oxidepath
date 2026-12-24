@@ -7,7 +7,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    time::timeout,
 };
 
 use crate::{
@@ -17,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer, Protocol, RelayStream, Transfer,
-    access::Credentials, finished, http, named::Server, run, transparent,
+    Binding, Listener, Peer, Protocol, RelayStream, Transfer, access::Credentials, finished, http,
+    named::Server, run, transparent,
 };
 
 pub(super) type Socket = tokio_util::either::Either<TcpStream, crate::tunnel::BoxedProxyStream>;
@@ -88,6 +87,8 @@ async fn serve_wrapped(
     }
 }
 
+/// Holds a request until the relay takes over. Go reads with buffers of the same size.
+const BUFFER: usize = 4096;
 const MAX_SOCKS4_FIELD: u64 = 256;
 
 enum Request {
@@ -289,7 +290,7 @@ async fn handle(
     local: SocketAddr,
 ) -> io::Result<Transfer> {
     if protocol == Protocol::Redir {
-        return serve_redirected(stream, listener, &snapshot, &manager).await;
+        return Box::pin(serve_redirected(stream, listener, &snapshot, &manager)).await;
     }
     stream.set_nodelay(true)?;
     let peer = Peer {
@@ -304,16 +305,15 @@ async fn handle(
     };
     if protocol == Protocol::Tproxy {
         let target = transparent::target(stream.local_addr()?);
-        return peer
-            .relay(
-                BufReader::new(stream),
-                target,
-                &snapshot,
-                &manager,
-                ("TProxy", ""),
-                Vec::new(),
-            )
-            .await;
+        return Box::pin(peer.relay(
+            BufReader::with_capacity(BUFFER, stream),
+            target,
+            &snapshot,
+            &manager,
+            ("TProxy", ""),
+            Vec::new(),
+        ))
+        .await;
     }
     if let Listener::Named(listener) = &peer.listener {
         if let Some(reality) = &listener.reality {
@@ -333,7 +333,8 @@ async fn handle(
                 .await?;
                 return Ok(finished());
             }
-            return serve(BufReader::new(stream), peer, snapshot, manager, protocol).await;
+            let client = BufReader::with_capacity(BUFFER, Box::new(stream));
+            return Box::pin(serve(client, peer, snapshot, manager, protocol)).await;
         }
         if let Some(server) = &listener.server {
             if let Some(jls) = &listener.jls {
@@ -375,11 +376,12 @@ async fn handle(
             return Ok(finished());
         }
         if let Some(tls) = &listener.tls {
-            let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
-            return serve(BufReader::new(stream), peer, snapshot, manager, protocol).await;
+            let client = BufReader::with_capacity(BUFFER, Box::new(tls.accept(stream).await?));
+            return Box::pin(serve(client, peer, snapshot, manager, protocol)).await;
         }
     }
-    serve(BufReader::new(stream), peer, snapshot, manager, protocol).await
+    let client = BufReader::with_capacity(BUFFER, stream);
+    Box::pin(serve(client, peer, snapshot, manager, protocol)).await
 }
 
 pub(super) async fn serve_redirected(
@@ -415,11 +417,12 @@ async fn serve(
     protocol: Protocol,
 ) -> io::Result<Transfer> {
     if protocol == Protocol::HttpConnect {
-        http::serve(client, peer, snapshot, manager).await?;
+        Box::pin(http::serve(client, peer, snapshot, manager)).await?;
         return Ok(finished());
     }
-    let first = *timeout(HANDSHAKE_TIMEOUT, client.fill_buf())
-        .await??
+    let first = *client
+        .fill_buf()
+        .await?
         .first()
         .ok_or(io::ErrorKind::UnexpectedEof)?;
     let credentials = peer
@@ -427,20 +430,15 @@ async fn serve(
         .credentials(&snapshot.config.inbound, peer.source.ip());
     let (request, user, inbound_type) = match first {
         4 => {
-            let (request, user) =
-                timeout(HANDSHAKE_TIMEOUT, socks4_connect(&mut client, credentials)).await??;
+            let (request, user) = socks4_connect(&mut client, credentials).await?;
             (request, user, "Socks4")
         }
         5 => {
-            let (request, user) = timeout(
-                HANDSHAKE_TIMEOUT,
-                socks5_connect(&mut client, credentials, peer.inbound),
-            )
-            .await??;
+            let (request, user) = socks5_connect(&mut client, credentials, peer.inbound).await?;
             (request, user, "Socks5")
         }
         _ if protocol == Protocol::Mixed => {
-            http::serve(client, peer, snapshot, manager).await?;
+            Box::pin(http::serve(client, peer, snapshot, manager)).await?;
             return Ok(finished());
         }
         _ => return Err(invalid_request("unsupported SOCKS version")),
@@ -489,7 +487,9 @@ pub async fn listen(
         }
         let manager = Arc::clone(&manager);
         let protocol = binding.protocol;
+        let client = crate::memory::Client::new();
         tokio::spawn(async move {
+            let _client = client;
             let debug = snapshot.config.log_level() == LogLevel::Debug;
             let socket = match &inbound {
                 Listener::Named(listener) if listener.mux.brutal.is_some() => {
@@ -497,7 +497,9 @@ pub async fn listen(
                 }
                 _ => None,
             };
-            let connection = run(handle(stream, snapshot, manager, protocol, inbound, local));
+            let connection = run(Box::pin(handle(
+                stream, snapshot, manager, protocol, inbound, local,
+            )));
             let result = if let Some(socket) = socket {
                 crate::outbound::mux::brutal::INBOUND
                     .scope(socket, connection)

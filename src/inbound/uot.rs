@@ -7,7 +7,6 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     sync::mpsc,
-    time::timeout,
 };
 
 use crate::{
@@ -16,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT, Peer,
+    Peer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tcp::read_socks_target,
 };
@@ -123,13 +122,13 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin + Send>(
 ) -> io::Result<()> {
     let (mut reader, writer) = split(client);
     let (is_connect, connect_target) = if is_v2 {
-        timeout(HANDSHAKE_TIMEOUT, async {
+        async {
             let is_connect = reader.read_u8().await? != 0;
             let address_type = reader.read_u8().await?;
             let target = read_socks_target(&mut reader, address_type).await?;
             Ok::<_, io::Error>((is_connect, Some(target)))
-        })
-        .await??
+        }
+        .await?
     } else {
         (false, None)
     };

@@ -89,7 +89,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
 
-`vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新。发布到 crates.io 前需改用包含这些行为的可发布依赖。
+`vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新；服务端收齐连接前言后才判断内容。发布到 crates.io 前需改用包含这些行为的可发布依赖。
 
 `tunnel/go_http1.rs` 按 Go `net/http` 校验 HTTP/1.x 请求，并给出 `ServeMux` 的路由与应答原文，WebSocket、gRPC 和 XHTTP 入站共用。`tunnel/go_http2.rs` 给出 HTTP/2 连接的参数，并把每个 HEADERS 和 DATA 帧单独写出，经 TLS 时与 Go 一样一帧起一条记录。服务端连接由其中的 `Server` 计时，空闲 30 秒后关闭；客户端由 `drive` 按各协议的 `Upkeep` 发 PING 或关闭。`tunnel/buffer.rs` 的转发缓冲按目的端各层登记的首部和填充长度缩小每次读入的长度，与 mihomo 预留缓冲头尾空间的结果相同，因此持续传输时每帧、每条记录的长度也相同。
 

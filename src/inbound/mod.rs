@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -69,9 +70,10 @@ use self::{
     tunnel::Tunnel,
 };
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP 类入站的连接在两个请求之间最多空闲多久。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 只限制向外拨号。与 mihomo 一样，客户端发送握手和请求的时间不设期限，否则探测者能从断开的
+/// 时刻认出代理；失联的对端由 TCP keep-alive 清理。
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -597,8 +599,10 @@ fn finished() -> Transfer {
 }
 
 /// Accepts a connection through `setup`, frees it, then relays.
-async fn run(setup: impl Future<Output = io::Result<Transfer>>) -> io::Result<()> {
-    let transfer = Box::pin(setup).await?;
+/// The boxed setup is dropped before the transfer starts. Boxing it here instead would reserve its
+/// size a second time in the task of the connection.
+async fn run(setup: Pin<Box<impl Future<Output = io::Result<Transfer>>>>) -> io::Result<()> {
+    let transfer = setup.await?;
     transfer.await
 }
 
@@ -622,9 +626,10 @@ impl RelayStream for TcpStream {
     }
 }
 
-impl RelayStream for TlsStream<TcpStream> {}
+// TLS state is large and moves through several futures, each of which would reserve its size.
+impl RelayStream for Box<TlsStream<TcpStream>> {}
 
-impl RelayStream for reality::SecureStream {}
+impl RelayStream for Box<reality::SecureStream> {}
 
 fn relay<Stream: RelayStream>(client: Replay<Stream>, origin: Metered<TcpTunnel>) -> Transfer {
     let mut cancelled = origin.guard.cancelled.clone();

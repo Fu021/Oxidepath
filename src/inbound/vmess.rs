@@ -9,7 +9,6 @@ use tokio::{
     net::UdpSocket,
     sync::mpsc,
     task::JoinSet,
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::{either::Either, sync::CancellationToken};
@@ -27,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    Binding, HANDSHAKE_TIMEOUT, Listener, Peer,
+    Binding, Listener, Peer,
     named::Server as NamedServer,
     socks5_udp::{DatagramReply, Packet, run_session},
     tls, v2ray_mux, websocket,
@@ -106,14 +105,13 @@ impl Server {
         let mut negotiated = false;
         let stream = match &self.tls {
             Some(tls) => {
-                let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
+                let stream = tls.accept(stream).await?;
                 negotiated = tls::is_http2(&stream);
                 Either::Right(Box::new(stream))
             }
             None => Either::Left(stream),
         };
-        self.serve_transport(stream, negotiated, peer, snapshot, manager)
-            .await
+        Box::pin(self.serve_transport(stream, negotiated, peer, snapshot, manager)).await
     }
 
     async fn serve_mirror(
@@ -146,15 +144,19 @@ impl Server {
         let mut prefix = Bytes::new();
         if let Some(path) = &self.grpc_path {
             let http2 = negotiated || {
-                let (read, http2) =
-                    timeout(HANDSHAKE_TIMEOUT, go_http2::preface(&mut stream)).await??;
+                let (read, http2) = go_http2::preface(&mut stream).await?;
                 prefix = read.into();
                 http2
             };
             if http2 {
-                return self
-                    .serve_grpc(Replay { prefix, stream }, path, peer, snapshot, manager)
-                    .await;
+                return Box::pin(self.serve_grpc(
+                    Replay { prefix, stream },
+                    path,
+                    peer,
+                    snapshot,
+                    manager,
+                ))
+                .await;
             }
             if self.websocket_path.is_empty() {
                 return Ok(());
@@ -162,7 +164,7 @@ impl Server {
         }
         let stream = Replay { prefix, stream };
         if self.websocket_path.is_empty() {
-            return serve_request(stream, &self.vmess, peer, snapshot, manager).await;
+            return Box::pin(serve_request(stream, &self.vmess, peer, snapshot, manager)).await;
         }
         let Some((transport, early_data)) =
             websocket::accept(BufReader::new(stream), &self.websocket_path).await?
@@ -173,7 +175,14 @@ impl Server {
             prefix: early_data,
             stream: transport,
         };
-        serve_request(transport, &self.vmess, peer, snapshot, manager).await
+        Box::pin(serve_request(
+            transport,
+            &self.vmess,
+            peer,
+            snapshot,
+            manager,
+        ))
+        .await
     }
 
     async fn serve_grpc(
@@ -184,9 +193,7 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let mut connection = timeout(HANDSHAKE_TIMEOUT, go_http2::accept(stream))
-            .await?
-            .map_err(io::Error::other)?;
+        let mut connection = go_http2::accept(stream).await.map_err(io::Error::other)?;
         while let Some(accepted) = connection.accept().await {
             let (request, response) = accepted.map_err(io::Error::other)?;
             let path = Arc::clone(path);
@@ -222,7 +229,7 @@ async fn serve_request(
     snapshot: &Arc<Snapshot>,
     manager: &Arc<Manager>,
 ) -> io::Result<()> {
-    let (user, request, client) = timeout(HANDSHAKE_TIMEOUT, server.accept(stream)).await??;
+    let (user, request, client) = server.accept(stream).await?;
     match request {
         Request::Connect(target) => {
             if let Listener::Named(named) = &peer.listener

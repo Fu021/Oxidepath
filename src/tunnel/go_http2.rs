@@ -267,6 +267,7 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
     const IDLE: Duration = Duration::from_secs(30);
     let mut stream = Frames::new(stream);
     stream.linger = true;
+    stream.greeting = Some(Greeting::new());
     let connection = h2::server::Builder::new()
         .header_table_size(HEADER_TABLE)
         .max_concurrent_streams(SERVER_STREAMS)
@@ -420,6 +421,34 @@ pub(crate) struct Frames<Io> {
     /// Go 的客户端正常关闭时不发 GOAWAY，直接结束连接。
     client: bool,
     closing: Option<Pin<Box<Sleep>>>,
+    /// 服务端尚未收到客户端的 SETTINGS。
+    greeting: Option<Greeting>,
+}
+
+/// Go 的服务端在 10 秒内没有收齐连接前言，或此后 2 秒内没有收到 SETTINGS 时直接断开。
+struct Greeting {
+    received: usize,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl Greeting {
+    fn new() -> Self {
+        Self {
+            received: 0,
+            deadline: Box::pin(sleep(Duration::from_secs(10))),
+        }
+    }
+
+    /// 记下新收到的长度，返回是否已经收到 SETTINGS。前言之后的第一帧只能是 SETTINGS。
+    fn advance(&mut self, count: usize) -> bool {
+        let before = self.received;
+        self.received += count;
+        if before < PREFACE.len() && self.received >= PREFACE.len() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            self.deadline.as_mut().reset(deadline);
+        }
+        self.received >= PREFACE.len() + FRAME_HEADER
+    }
 }
 
 /// 一次写出的上限，为 TLS 记录长度的整数倍，长帧分几次写出时记录仍与一次写出相同。
@@ -435,6 +464,7 @@ impl<Io> Frames<Io> {
             linger: false,
             client: false,
             closing: None,
+            greeting: None,
         }
     }
 
@@ -557,10 +587,23 @@ impl<Io: AsyncRead + Unpin> AsyncRead for Frames<Io> {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = output.filled().len();
-        let result = ready!(Pin::new(&mut self.inner).poll_read(context, output));
-        if result.is_err() || output.filled().len() == before {
+        let Poll::Ready(result) = Pin::new(&mut self.inner).poll_read(context, output) else {
+            if let Some(greeting) = &mut self.greeting {
+                ready!(greeting.deadline.as_mut().poll(context));
+                self.linger = false;
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            return Poll::Pending;
+        };
+        let count = output.filled().len() - before;
+        if result.is_err() || count == 0 {
             // 对端已经离开，不必再等。
             self.linger = false;
+        }
+        if let Some(greeting) = &mut self.greeting
+            && greeting.advance(count)
+        {
+            self.greeting = None;
         }
         Poll::Ready(result)
     }
