@@ -1,6 +1,6 @@
 # Oxidepath
 
-An experimental Rust proxy core targeting mihomo configuration compatibility.
+An experimental proxy core written in Rust. It reads mihomo configuration files and uses about half the memory.
 
 This crate points to the releases on [GitHub](https://github.com/Fu021/Oxidepath). It does not contain the sources, because crates.io does not accept some of the dependencies, so plain `cargo install oxidepath` stops with these instructions.
 

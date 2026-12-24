@@ -11,33 +11,83 @@
   简体中文 · <a href="README.en.md">English</a>
 </p>
 
-Oxidepath 是一个用 Rust 编写的开源代理内核。目前以 mihomo `v1.19.35` 为基准进行复刻。
+Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo 的配置文件，占用的内存约为 mihomo 的一半，吞吐与它相当。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.6">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
+  <a href="docs/benchmark.md">性能基准</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
-## 当前兼容进度
+> [!NOTE]
+> 目前是 Alpha 预览版，只提供 Linux x86-64 和 ARM64 程序。换用前请先用自己的配置试运行，并保留原来的内核。
 
-| 类别 | 开发版的主要覆盖 |
+## 为什么用它
+
+- **沿用现有配置。** 节点、代理组、规则、DNS、订阅和控制器接口都按 mihomo 的格式工作，现有的控制面板可以直接连接。
+- **省内存。** 适合小内存 VPS、软路由和长期常驻的设备，大量连接断开后内存会归还给系统。
+- **行为有据可查。** 以 mihomo `v1.19.35` 官方程序的实际行为为基准，用一万多个黑盒场景逐项对照，范围包括线路上的握手细节、连接收尾和伪装回退。
+- **独立运行。** 单个可执行文件，运行时不依赖 Go 或 mihomo。
+
+## 内存与性能
+
+内存（MiB）：
+
+| 场景 | mihomo | meow-rs | Oxidepath |
+| --- | ---: | ---: | ---: |
+| 最简配置，空闲 | 37.2 | **15.1** | 15.7 |
+| 完整配置，空闲 | 74.0 | 52.5 | **28.9** |
+| 完整配置，1,000 条连接下载后 | 96.1 | 176.8 | **36.0** |
+| 完整配置，连接全部断开后 | 96.6 | 36.9 | **30.6** |
+
+单流下载吞吐（Gbit/s）：
+
+| 协议 | mihomo | meow-rs | Oxidepath |
+| --- | ---: | ---: | ---: |
+| Shadowsocks 2022 | **5.41** | 4.95 | 5.07 |
+| Trojan | 4.27 | 3.64 | **4.99** |
+| AnyTLS | 3.81 | 3.89 | **4.68** |
+| VLESS Vision | 4.10 | 3.95 | **4.63** |
+| VMess | **3.36** | 2.78 | 2.97 |
+| Hysteria2 | 1.60 | 1.49 | **1.87** |
+
+加粗为每行最优值。以上在同一台 4 核 ARM64 主机上回环实测，内存为 `v0.1.0-alpha.7`，吞吐为 `v0.1.0-alpha.5`，对照 mihomo `v1.19.35` 和 meow-rs `v0.33.1`。12 种协议收发共 48 项，平均吞吐约为 mihomo 的 106%。Hysteria2 发送数据慢约 21%～27%，VMess 部分方向慢约 10%～17%，UDP 高包率时丢包也略多。测试方法和原始数据见[性能基准](docs/benchmark.md)。
+
+## 支持范围
+
+| 类别 | 已支持 |
 | --- | --- |
-| **出站协议** | AnyTLS、Shadowsocks（mihomo 的全部加密方法，以及 KcpTun 和 `gost-plugin`）、ShadowsocksR（TCP / UDP）、GOST Relay（TCP / UDP，支持 WebSocket 承载及 HTTP 和 SOCKS5 前置代理）、OpenVPN（TUN，TCP / UDP，服务端换钥与令牌更新）、MASQUE（HTTP/3 L4 和 HTTP/2、HTTP/3 CONNECT-IP）、ShadowQUIC（TCP / UDP、QUIC v1 / v2 版本协商与 0-RTT 重连、Brutal 带宽协商）、Hysteria v1、Hysteria2、TUIC v4/v5（含 QUIC 连接池与 `reduce-rtt` 0-RTT）、WireGuard（含双栈 UDP 源端口复用、AmneziaWG 旧版和 v3 转发）、EasyTier（IPv4 TCP / UDP、覆盖网络主机名与 `easytier://` DNS）、ZeroTier（自研节点，TCP / UDP、控制器下发的 DNS 与托管路由校验）、Tailscale（自研节点，经 DERP 中继的 TCP / UDP、MagicDNS 与 `tailscale://` DNS、子网路由与出口节点）、Snell、Trojan、TrustTunnel（HTTP/2 与 HTTP/3）、SSH、Sudoku（TCP 多路复用、sing-mux、WS / WSS、HTTP 流式与轮询）、Mieru（TCP / UDP，含 SOCKS5 拨号链）、VMess、VLESS、SOCKS5、HTTP CONNECT。部分协议支持 Reality、Vision、VLESS 加密、XHTTP、gRPC、WebSocket、ECH 或 ShadowTLS。Shadowsocks、Snell、AnyTLS、Trojan、VMess 和 VLESS 支持 TCP JLS 和 ResTLS。VMess 支持 Mekya（HTTP/1.1、HTTP/2）和 mKCP，后者可通过支持 UDP 的 SOCKS5 节点拨号。TCP、mKCP、WebSocket 和 gRPC 均可使用 VMess TLSMirror。支持内置 HTTP/1.1 与 HTTP/2 请求，以及 TCP、mKCP 和 WebSocket 连接登记。HTTP CONNECT、SOCKS5、Shadowsocks、Trojan、AnyTLS、Snell、TrustTunnel、VMess 和 VLESS 支持 `dialer-proxy` 串联。Hysteria2、TUIC 和 TrustTunnel HTTP/3 可通过支持 UDP 的 SOCKS5 节点拨号，Hysteria2 出站也支持 Realm 信令接入。`smux` 支持 h2mux、smux v1 和 yamux，可协商 TCP Brutal 带宽。顶层 `ntp` 可按 NTP 服务器校正 VMess、Shadowsocks 2022 和 TLS 证书检查等使用的时间。 |
-| **入站协议** | HTTP 正向代理与 CONNECT、SOCKS4/4a、SOCKS5 TCP/UDP、AnyTLS（TLS / UoT）、Shadowsocks（AEAD / 流加密 / AEAD-2022 / UoT / simple-obfs / KcpTun）、Trojan、VLESS、VMess、Snell v1–v6、Hysteria2（含 sing-mux 和 UoT）、TUIC v4/v5、ShadowQUIC（TCP / UDP、JLS 回退选路、QUIC v1 / v2 早期数据、连接统计、Brutal 带宽协商）、TrustTunnel（HTTP/2、HTTP/1.1 与 HTTP/3）、Sudoku（TCP 多路复用 / sing-mux / UoT / WS / HTTP 流式与轮询）、Mieru（TCP / UDP）、TCP/UDP 端口转发、Linux IPv4/IPv6 透明代理（含 `redir-port` 上的 TPROXY UDP 和自动 `iptables` 规则），以及支持 IPv4/IPv6 自动路由和重定向、规则集标记、接口和 UID 筛选、出口接口探测和 DNS 劫持的 Linux TUN。Shadowsocks、Snell、AnyTLS、Trojan、VMess 和 VLESS 监听器支持 JLS 认证和回退选路，也支持 ShadowTLS v1–v3 和 ResTLS。VMess 监听器支持 Mekya（HTTP/1.1、HTTP/2）、mKCP 和 TLSMirror（TCP、mKCP、WebSocket 和 gRPC），可处理连接登记请求。部分命名监听器支持 TLS、客户端证书认证和 ECH（`ech-key`），VLESS 与 VMess 入站支持原生 Mux，VLESS 还支持 Vision、VLESS 加密、gRPC 和 HTTP/1.1、HTTP/2 上的 XHTTP。VLESS、Trojan、VMess、HTTP、SOCKS 和混合监听器可使用 Reality。Hysteria2 可在同一条 QUIC 连接提供 HTTP/3 站点和代理转发，并支持 Realm 入站注册和独立信令监听器。Shadowsocks、VMess 和 TUIC 也可用 mihomo 旧式的顶层 `ss-config`、`vmess-config` 和 `tuic-server` 启用。 |
-| **路由与代理组** | 域名、CIDR、IP 后缀、端口、传输协议、入站类型与用户名、TPROXY UDP 的 DSCP、GeoSite、GeoIP、ASN、Linux 进程与 UID 和规则集匹配，地理数据库可自动下载和定时更新。支持子规则、逻辑条件、`rematch` 重选以及 `select`、`url-test`、`fallback`、`load-balance`。 |
-| **DNS** | UDP/TCP 监听，UDP/TCP/DoT/DoH/DoQ 上游，域名分流、回退过滤、hosts、支持过期记录后台刷新的 TTL 缓存、内存/持久化 fake-IP 和 `redir-host`。 |
-| **订阅和规则集** | 内联、本地文件和 HTTP(S) YAML 节点订阅，支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）的明文与 Base64 链接、刷新和基础健康检查。规则集支持 YAML、文本和 MRS v1。主配置和文件或 HTTP(S) 订阅可使用 age 加密（X25519 及 ML-KEM-768 混合身份）。支持 `SAFE_PATHS` / `SKIP_SAFE_PATH_CHECK` 安全路径检查、跨重启 ETag 持久化，HTTP(S) 下载支持重定向与自定义 User-Agent。 |
-| **控制器** | REST/WebSocket、Unix 套接字、HTTPS 和双向 TLS、控制器 DoH、外部 UI 下载和更新、启动参数覆盖控制器地址和认证密钥、浏览器 CORS 配置、运行配置和认证用户名、动态调整默认入站端口与局域网访问控制、按名称重载监听器、代理组切换、测速、连接和规则统计、Linux 内存与转发日志订阅、DNS 查询、缓存刷新，以及配置热重载。重载等待订阅时仍可通过 PATCH 调整运行设置。 |
+| **常用协议**（出站和入站） | Shadowsocks、VMess、VLESS、Trojan、AnyTLS、Hysteria2、TUIC、Snell、SOCKS5、HTTP |
+| **更多协议**（出站和入站） | TrustTunnel、ShadowQUIC、Sudoku、Mieru |
+| **仅出站** | ShadowsocksR、Hysteria v1、WireGuard（含 AmneziaWG）、OpenVPN、MASQUE、SSH、GOST Relay、EasyTier、ZeroTier、Tailscale |
+| **传输与伪装** | TLS、REALITY、Vision、ECH、WebSocket、gRPC、XHTTP、ShadowTLS、ResTLS、JLS、多路复用，具体组合因协议而异 |
+| **系统接入** | Linux TUN、透明代理（REDIRECT、TPROXY）、端口转发 |
+| **路由** | 域名、IP、GeoSite、GeoIP、ASN、进程、规则集、逻辑与子规则，以及手动选择、自动测速、故障转移和负载均衡代理组 |
+| **DNS** | UDP、TCP、DoT、DoH、DoQ 上游，按域名分流，fake-IP 和 redir-host |
+| **订阅与管理** | 节点订阅、YAML、文本和 MRS 规则集、REST 与 WebSocket 控制器、外部面板、配置热重载 |
 
-TUN 的实网长测、透明代理的更多平台及边界，以及部分协议模式和订阅格式仍待补齐。各协议已验证的传输组合和剩余差异见[兼容性矩阵](compat/README.md)。
+目前的主要限制：
+
+- Tailscale 只经 DERP 中继转发，尚不能直连。
+- TUN 和透明代理只支持 Linux，部分边界情况仍在补齐。
+- 部分协议的少见选项和传输组合尚未覆盖。
+
+各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.6) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件。按[预览包说明](packaging/linux/README.md)校验、解压并安装，再用[配置示例](docs/usage.md#本机运行)启动本机 HTTP 或 SOCKS 代理。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
 
-开发版可用 `oxidepath -t --f=config.yaml` 检查配置。`oxidepath convert-ruleset` 可在文本、YAML 规则集与 MRS 之间转换，`oxidepath generate` 可生成 UUID、Shadowsocks 2022 密码以及 REALITY、WireGuard、ECH、VLESS 加密和 Sudoku 密钥，`oxidepath age` 可生成 age 密钥并加解密文件，`-post-up` 和 `-post-down` 可在启动后和退出前执行命令。
+已有 mihomo 配置时，先检查能否加载，再启动：
+
+```sh
+oxidepath -t -f config.yaml
+oxidepath -f config.yaml
+```
+
+还没有配置时，可从[配置示例](docs/usage.md#本机运行)开始。规则集转换、密钥生成和配置加密等子命令见[使用指南](docs/usage.md#命令行解析启动脚本和密钥生成)。
 
 ## 开发和贡献
 

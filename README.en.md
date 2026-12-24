@@ -11,33 +11,83 @@
   <a href="README.md">简体中文</a> · English
 </p>
 
-Oxidepath is an open-source proxy core written in Rust. It reimplements mihomo using `v1.19.35` as the reference.
+Oxidepath is an open-source proxy core written in Rust. It reads mihomo configuration files as they are, uses about half the memory, and delivers comparable throughput.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.6">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
+  <a href="docs/benchmark.md">Benchmarks</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-## Compatibility
+> [!NOTE]
+> This is an alpha preview with binaries for Linux on x86-64 and ARM64 only. Try it with your own configuration before switching, and keep your current core at hand.
 
-| Area | Development version highlights |
+## Why Oxidepath
+
+- **Keep your configuration.** Proxies, proxy groups, rules, DNS, subscriptions, and the controller API follow mihomo's formats, so existing dashboards can connect to it.
+- **Use less memory.** It suits small VPSes, home routers, and always-on devices, and returns memory to the system after large numbers of connections close.
+- **Tested against the real thing.** The official mihomo `v1.19.35` binary is the reference. More than ten thousand black-box scenarios compare the two, including handshake details on the wire, connection shutdown, and camouflage fallback.
+- **Run it on its own.** It is a single executable that needs neither Go nor mihomo at runtime.
+
+## Memory and Performance
+
+Memory (MiB):
+
+| Scenario | mihomo | meow-rs | Oxidepath |
+| --- | ---: | ---: | ---: |
+| Minimal configuration, idle | 37.2 | **15.1** | 15.7 |
+| Full configuration, idle | 74.0 | 52.5 | **28.9** |
+| Full configuration, after 1,000 connections download | 96.1 | 176.8 | **36.0** |
+| Full configuration, after all connections close | 96.6 | 36.9 | **30.6** |
+
+Single-stream download throughput (Gbit/s):
+
+| Protocol | mihomo | meow-rs | Oxidepath |
+| --- | ---: | ---: | ---: |
+| Shadowsocks 2022 | **5.41** | 4.95 | 5.07 |
+| Trojan | 4.27 | 3.64 | **4.99** |
+| AnyTLS | 3.81 | 3.89 | **4.68** |
+| VLESS Vision | 4.10 | 3.95 | **4.63** |
+| VMess | **3.36** | 2.78 | 2.97 |
+| Hysteria2 | 1.60 | 1.49 | **1.87** |
+
+The best value in each row is in bold. These are loopback measurements on one 4-core ARM64 host, taken with `v0.1.0-alpha.7` for memory and `v0.1.0-alpha.5` for throughput, compared with mihomo `v1.19.35` and meow-rs `v0.33.1`. Across 48 tests covering 12 protocols in both directions, throughput averages about 106% of mihomo's. Hysteria2 is about 21–27% slower when sending, VMess is about 10–17% slower in some directions, and UDP loses slightly more packets at high packet rates. See the [benchmarks](docs/benchmark.md) for methods and raw data.
+
+## What Works
+
+| Area | Supported |
 | --- | --- |
-| **Outbound protocols** | AnyTLS, Shadowsocks (all mihomo ciphers, plus KcpTun and `gost-plugin`), ShadowsocksR (TCP / UDP), GOST Relay (TCP / UDP, over WebSocket or via HTTP and SOCKS5 proxies), OpenVPN (TUN over TCP or UDP, server-initiated rekeying and token refresh), MASQUE (HTTP/3 L4 and CONNECT-IP over HTTP/2 or HTTP/3), ShadowQUIC (TCP / UDP, QUIC v1 / v2 negotiation and 0-RTT resumption, Brutal bandwidth negotiation), Hysteria v1, Hysteria2, TUIC v4/v5 (with QUIC connection pooling and `reduce-rtt` 0-RTT), WireGuard (dual-stack UDP source port reuse, legacy and v3 AmneziaWG forwarding), EasyTier (IPv4 TCP / UDP, overlay hostnames, and `easytier://` DNS), ZeroTier (a native node with TCP / UDP, controller-pushed DNS, and managed-route checks), Tailscale (a native node with TCP / UDP over DERP relays, MagicDNS and `tailscale://` DNS, subnet routes, and exit nodes), Snell, Trojan, TrustTunnel (HTTP/2 and HTTP/3), SSH, Sudoku (TCP multiplexing, sing-mux, WS / WSS, HTTP streaming and polling), Mieru (TCP / UDP with SOCKS5 chaining), VMess, VLESS, SOCKS5, and HTTP CONNECT. Selected protocols support Reality, Vision, VLESS encryption, XHTTP, gRPC, WebSocket, ECH, or ShadowTLS. Shadowsocks, Snell, AnyTLS, Trojan, VMess, and VLESS support JLS and ResTLS over TCP. VMess supports Mekya over HTTP/1.1 or HTTP/2 and mKCP over UDP. mKCP can dial through a UDP-enabled SOCKS5 proxy. VMess TLSMirror works with TCP, mKCP, WebSocket, and gRPC. It supports built-in HTTP/1.1 and HTTP/2 requests and connection enrolment over TCP, mKCP, and WebSocket. HTTP CONNECT, SOCKS5, Shadowsocks, Trojan, AnyTLS, Snell, TrustTunnel, VMess, and VLESS support `dialer-proxy` chaining. Hysteria2, TUIC, and TrustTunnel over HTTP/3 can dial through a UDP-enabled SOCKS5 node. Hysteria2 outbound also supports Realm signaling. The `smux` option supports h2mux, smux v1, yamux, and TCP Brutal bandwidth negotiation. The top-level `ntp` section corrects the clock used by VMess, Shadowsocks 2022, TLS certificate checks, and similar time-sensitive features against an NTP server. |
-| **Inbound protocols** | HTTP forwarding and CONNECT, SOCKS4/4a, SOCKS5 TCP/UDP, AnyTLS (TLS / UoT), Shadowsocks (AEAD / stream ciphers / AEAD-2022 / UoT / simple-obfs / KcpTun), Trojan, VLESS, VMess, Snell v1–v6, Hysteria2 (including sing-mux and UoT), TUIC v4/v5, ShadowQUIC (TCP / UDP, JLS fallback routing, QUIC v1 / v2 early data, connection statistics, Brutal bandwidth negotiation), TrustTunnel (HTTP/2, HTTP/1.1, and HTTP/3), Sudoku (multiplexed TCP, sing-mux, UoT, WS, HTTP streaming and polling), Mieru (TCP / UDP), TCP/UDP port forwarding, Linux IPv4/IPv6 transparent proxying including TPROXY UDP on `redir-port` and automatic `iptables` rules, and Linux TUN with automatic IPv4/IPv6 routing and redirection, rule-set-based packet marking, interface and UID filters, outbound interface detection, and DNS hijacking. Shadowsocks, Snell, AnyTLS, Trojan, VMess, and VLESS listeners support JLS authentication and fallback routing as well as ShadowTLS v1–v3 and ResTLS. VMess listeners support Mekya over HTTP/1.1 or HTTP/2 and mKCP over UDP. They can use TLSMirror with TCP, mKCP, WebSocket, and gRPC and handle connection enrolment requests. Selected named listeners support TLS, client certificate authentication, and ECH (`ech-key`). VLESS and VMess inbound support native Mux. VLESS also supports Vision, VLESS encryption, gRPC, and XHTTP over HTTP/1.1 or HTTP/2. VLESS, Trojan, VMess, HTTP, SOCKS, and mixed listeners can use Reality. Hysteria2 can serve an HTTP/3 site and relay traffic over the same QUIC connection. Hysteria2 supports Realm inbound registration and a dedicated signaling listener. Shadowsocks, VMess, and TUIC can also be enabled with mihomo's legacy top-level `ss-config`, `vmess-config`, and `tuic-server`. |
-| **Routing and proxy groups** | Domain, CIDR, IP suffix, port, transport protocol, inbound type and username, TPROXY UDP DSCP, GeoSite, GeoIP, ASN, Linux process and UID, and rule-set matching, with automatic geodata downloads and scheduled updates. Supports sub-rules, logical conditions, and `rematch`. Proxy groups include `select`, `url-test`, `fallback`, and `load-balance`. |
-| **DNS** | UDP/TCP listeners, UDP/TCP/DoT/DoH/DoQ upstreams, domain-based routing, fallback filtering, hosts, a TTL cache with background refresh of expired records, in-memory/persistent fake IPs, and `redir-host`. |
-| **Subscriptions and rule sets** | Inline, local-file, and HTTP(S) YAML proxy subscriptions, with plain-text and Base64 links for SOCKS, HTTP(S), Shadowsocks, ShadowsocksR, AnyTLS, Trojan, Hysteria v1, Hysteria2, VLESS, VMess, TUIC v4/v5, and Mieru (`mierus://`), refreshes, and basic health checks. Rule sets support YAML, text, and MRS v1. The main configuration and file or HTTP(S) subscriptions can be age-encrypted (X25519 and ML-KEM-768 hybrid identities). Supports `SAFE_PATHS` / `SKIP_SAFE_PATH_CHECK` path validation, persistent ETags across restarts, HTTP redirects, and custom HTTP(S) User-Agent headers. |
-| **Controller** | REST/WebSocket, Unix sockets, HTTPS and mutual TLS, controller DoH, external UI downloads and updates, startup overrides for controller addresses and the API secret, browser CORS settings, active configuration and authentication usernames, live updates to default inbound ports and LAN access rules, named listener reloads, proxy group switching, latency tests, connection and rule statistics, Linux memory and forwarding log streams, DNS queries, cache flushes, and config reloads. PATCH requests can update settings while a reload waits for subscriptions. |
+| **Common protocols** (outbound and inbound) | Shadowsocks, VMess, VLESS, Trojan, AnyTLS, Hysteria2, TUIC, Snell, SOCKS5, HTTP |
+| **More protocols** (outbound and inbound) | TrustTunnel, ShadowQUIC, Sudoku, Mieru |
+| **Outbound only** | ShadowsocksR, Hysteria v1, WireGuard (including AmneziaWG), OpenVPN, MASQUE, SSH, GOST Relay, EasyTier, ZeroTier, Tailscale |
+| **Transports and camouflage** | TLS, REALITY, Vision, ECH, WebSocket, gRPC, XHTTP, ShadowTLS, ResTLS, JLS, and multiplexing. Available combinations depend on the protocol |
+| **System integration** | Linux TUN, transparent proxying (REDIRECT and TPROXY), port forwarding |
+| **Routing** | Domain, IP, GeoSite, GeoIP, ASN, process, rule-set, logical, and sub-rules, with manual, latency-tested, failover, and load-balancing proxy groups |
+| **DNS** | UDP, TCP, DoT, DoH, and DoQ upstreams, domain-based routing, fake-IP, and redir-host |
+| **Subscriptions and control** | Proxy subscriptions, YAML, text, and MRS rule sets, a REST and WebSocket controller, external dashboards, and live config reloads |
 
-Long-running TUN tests on live networks, additional transparent proxy platforms and edge cases, and some protocol modes and subscription formats remain open. See the [compatibility matrix](compat/README.md) for tested transport combinations and remaining differences.
+Main limitations today:
+
+- Tailscale traffic goes through DERP relays. Direct connections are not available yet.
+- TUN and transparent proxying work on Linux only, and some edge cases remain open.
+- Some less common protocol options and transport combinations are not covered yet.
+
+The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.
 
 ## Install and Try
 
-Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.6). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it, then use the [sample configuration](docs/usage.md#本机运行) to start a local HTTP or SOCKS proxy.
+Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
 
-With the development build, run `oxidepath -t --f=config.yaml` to validate your configuration. `oxidepath convert-ruleset` converts text and YAML rule sets to and from MRS. `oxidepath generate` creates UUIDs, Shadowsocks 2022 passwords, and REALITY, WireGuard, ECH, VLESS encryption, and Sudoku keys. `oxidepath age` generates age keys and encrypts or decrypts files. `-post-up` and `-post-down` run commands after startup and before exit.
+If you already have a mihomo configuration, check that it loads, then start:
+
+```sh
+oxidepath -t -f config.yaml
+oxidepath -f config.yaml
+```
+
+Otherwise, begin with the [sample configuration](docs/usage.md#本机运行). The [usage guide](docs/usage.md#命令行解析启动脚本和密钥生成) also covers the subcommands for converting rule sets, generating keys, and encrypting configurations.
 
 ## Development and Contributions
 
