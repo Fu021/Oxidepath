@@ -46,14 +46,14 @@ Single-stream download throughput (Gbit/s):
 
 | Protocol | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| Shadowsocks 2022 | **5.41** | 4.95 | 5.07 |
-| Trojan | 4.27 | 3.64 | **4.99** |
-| AnyTLS | 3.81 | 3.89 | **4.68** |
-| VLESS Vision | 4.10 | 3.95 | **4.63** |
-| VMess | **3.36** | 2.78 | 2.97 |
-| Hysteria2 | 1.60 | 1.49 | **1.87** |
+| Shadowsocks 2022 | **5.31** | 4.27 | 4.76 |
+| Trojan | 4.22 | 3.77 | **4.67** |
+| AnyTLS | 3.75 | 3.71 | **4.39** |
+| VLESS Vision | 4.03 | 3.95 | **4.38** |
+| VMess | **3.35** | 2.60 | 2.97 |
+| Hysteria2 | 1.59 | 1.56 | **1.84** |
 
-The best value in each row is in bold. These are loopback measurements on one 4-core ARM64 host, taken with `v0.1.0-alpha.7` for memory and `v0.1.0-alpha.5` for throughput, compared with mihomo `v1.19.35` and meow-rs `v0.33.1`. Across 48 tests covering 12 protocols in both directions, throughput averages about 106% of mihomo's. Hysteria2 is about 21–27% slower when sending, VMess is about 10–17% slower in some directions, and UDP loses slightly more packets at high packet rates. See the [benchmarks](docs/benchmark.md) for methods and raw data.
+The best value in each row is in bold. These are loopback measurements of `v0.1.0-alpha.7` on one 4-core ARM64 host, compared with mihomo `v1.19.35` and meow-rs `v0.33.1`. Across 48 tests covering 12 protocols in both directions, throughput averages about 107% of mihomo's. Hysteria2 is about 20–24% slower when sending, VMess is about 11% slower when decrypting, and UDP loses slightly more packets at high packet rates. See the [benchmarks](docs/benchmark.md) for methods and raw data.
 
 ## What Works
 

@@ -707,9 +707,7 @@ impl Inner {
             // we won't give the data to the user, and so they can't
             // release the capacity. We do it automatically.
             if let Err(Error::Reset(..)) = res {
-                actions
-                    .recv
-                    .release_connection_capacity(sz as WindowSize, &mut None);
+                actions.recv.release_discarded(sz as WindowSize);
             }
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
         })

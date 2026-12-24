@@ -6,6 +6,7 @@ use crate::proto;
 use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::io;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -20,6 +21,10 @@ pub(super) struct Recv {
 
     /// Amount of connection window capacity currently used by outstanding streams.
     in_flight_data: WindowSize,
+
+    /// Increments owed for discarded DATA frames. Go returns the window for each frame, so
+    /// frames that arrive together must not share one WINDOW_UPDATE.
+    discarded: VecDeque<WindowSize>,
 
     /// The lowest stream ID that is still idle
     next_stream_id: Result<StreamId, StreamIdOverflow>,
@@ -105,6 +110,7 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             flow,
             in_flight_data: 0 as WindowSize,
+            discarded: VecDeque::new(),
             next_stream_id: Ok(next_stream_id.into()),
             pending_window_updates: store::Queue::new(),
             last_processed_id: StreamId::ZERO,
@@ -502,6 +508,14 @@ impl Recv {
         }
     }
 
+    /// Releases the connection capacity of a DATA frame that no user will ever see.
+    pub fn release_discarded(&mut self, capacity: WindowSize) {
+        self.release_connection_capacity(capacity, &mut None);
+        let due = self.discarded.iter().sum();
+        self.discarded
+            .extend(self.flow.unclaimed_capacity_beyond(due));
+    }
+
     /// Releases capacity back to the connection & stream
     pub fn release_capacity(
         &mut self,
@@ -860,7 +874,7 @@ impl Recv {
         // This call doesn't send a WINDOW_UPDATE immediately, just marks
         // the capacity as available to be reclaimed. When the available
         // capacity meets a threshold, a WINDOW_UPDATE is then sent.
-        self.release_connection_capacity(sz, &mut None);
+        self.release_discarded(sz);
         Ok(())
     }
 
@@ -1202,7 +1216,12 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        while let Some(incr) = self
+            .discarded
+            .front()
+            .copied()
+            .or_else(|| self.flow.unclaimed_capacity())
+        {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1218,6 +1237,7 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
+            self.discarded.pop_front();
         }
 
         Ok(BufferStatus::Complete)

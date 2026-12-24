@@ -72,15 +72,21 @@ impl FlowControl {
     ///
     /// This represents pending outbound WINDOW_UPDATE frames.
     pub fn unclaimed_capacity(&self) -> Option<WindowSize> {
-        let available = self.available;
+        self.unclaimed_capacity_beyond(0)
+    }
 
-        if self.window_size >= available {
+    /// The same, once increments worth `due` have been sent.
+    pub fn unclaimed_capacity_beyond(&self, due: WindowSize) -> Option<WindowSize> {
+        let available = self.available;
+        let window_size = Window(self.window_size.0 + due as i32);
+
+        if window_size >= available {
             return None;
         }
 
-        let unclaimed = available.0 - self.window_size.0;
+        let unclaimed = available.0 - window_size.0;
 
-        if unclaimed < REFRESH && unclaimed < self.window_size.0 {
+        if unclaimed < REFRESH && unclaimed < window_size.0 {
             None
         } else {
             Some(unclaimed as WindowSize)
