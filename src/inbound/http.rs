@@ -243,9 +243,12 @@ impl Proxy {
             if let Ok(client) = upgraded.await
                 && let Ok(parts) = client.downcast::<Client<Stream>>()
             {
-                let (stream, unread) = parts.io.into_inner().into_parts();
-                let mut pending = parts.read_buf.to_vec();
+                let upgrade::Parts { io, read_buf, .. } = parts;
+                let (stream, unread) = io.into_inner().into_parts();
+                let mut pending = read_buf.to_vec();
                 pending.extend_from_slice(&unread);
+                // Its 8 KiB would otherwise stay allocated while the connection relays.
+                drop(read_buf);
                 let _ = run(Box::pin(async move {
                     peer.relay(
                         stream,
