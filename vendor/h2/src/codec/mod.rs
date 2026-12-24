@@ -100,6 +100,16 @@ impl<T, B> Codec<T, B> {
         self.inner.set_header_table_size(val)
     }
 
+    /// Applies the rules of a server to the frames that follow the preface.
+    pub fn expect_client(&mut self) {
+        self.inner.expect_client();
+    }
+
+    /// The stream the last connection error is about.
+    pub fn failed_stream(&self) -> crate::frame::StreamId {
+        self.inner.failed_stream()
+    }
+
     /// Set the max header list size that can be received.
     pub fn set_max_recv_header_list_size(&mut self, val: usize) {
         self.inner.set_max_header_list_size(val);

@@ -373,10 +373,13 @@ impl Dialer {
                 negotiated_upload(self.upload, response.headers().get("hysteria-cc-rx")),
             ))
         };
-        let (udp, upload) = tokio::select! {
-            result = authorize => result?,
-            error = driver.wait_idle() => return Err(io::Error::other(error)),
+        let authorized = tokio::select! {
+            result = authorize => result,
+            error = driver.wait_idle() => Err(io::Error::other(error)),
         };
+        // 先于 `h3` 关闭，免得它附上自己的原因文字。
+        let (udp, upload) =
+            authorized.inspect_err(|_| connection.close(quinn::VarInt::from_u32(0), b""))?;
         bandwidth.finish_authentication(upload);
         let receivers = Arc::<Receivers>::default();
         let driver = {

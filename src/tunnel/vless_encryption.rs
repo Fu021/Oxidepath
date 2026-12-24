@@ -18,6 +18,8 @@ use ml_kem::{
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+use super::buffer;
+
 const X25519_KEY_LEN: usize = 32;
 const MLKEM768_SEED_LEN: usize = 64;
 const MLKEM768_EK_LEN: usize = 1184;
@@ -1247,7 +1249,9 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<Io> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_flush_write_buf(cx))?;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 

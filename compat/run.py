@@ -593,6 +593,19 @@ def running_service(binary, contents, ready_port, files=None, environment=None, 
         yield service_directory
 
 
+def settle(process):
+    """等固定版的线程都停下来。它先监听端口，稍后才进入运行状态，其间到达的请求会被丢弃。"""
+    tasks, quiet = Path(f"/proc/{process.pid}/task"), 0
+    deadline = time.monotonic() + 1
+    while quiet < 3 and tasks.exists() and time.monotonic() < deadline:
+        time.sleep(0.005)
+        try:
+            states = [(task / "stat").read_text().rpartition(")")[2].split()[0] for task in tasks.iterdir()]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        quiet = 0 if "R" in states else quiet + 1
+
+
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
@@ -634,6 +647,8 @@ def running_process(
                 else:
                     logs.seek(0)
                     raise RuntimeError(f"{binary} did not start:\n{logs.read()}")
+                if Path(binary).name.startswith("mihomo"):
+                    settle(process)
                 try:
                     yield directory, process
                 except Exception as error:

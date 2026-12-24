@@ -90,6 +90,19 @@ pub enum Frame<T = Bytes> {
 }
 
 impl<T> Frame<T> {
+    /// The stream the frame is on, zero if it concerns the connection.
+    pub fn stream_id(&self) -> StreamId {
+        match self {
+            Frame::Data(frame) => frame.stream_id(),
+            Frame::Headers(frame) => frame.stream_id(),
+            Frame::Priority(frame) => frame.stream_id(),
+            Frame::PushPromise(frame) => frame.stream_id(),
+            Frame::WindowUpdate(frame) => frame.stream_id(),
+            Frame::Reset(frame) => frame.stream_id(),
+            Frame::Settings(_) | Frame::Ping(_) | Frame::GoAway(_) => StreamId::ZERO,
+        }
+    }
+
     pub fn map<F, U>(self, f: F) -> Frame<U>
     where
         F: FnOnce(T) -> U,
@@ -157,11 +170,15 @@ pub enum Error {
     /// stream identifier other than zero.
     InvalidStreamId,
 
-    /// A request or response is malformed.
-    MalformedMessage,
+    /// The initial window size exceeds the maximum.
+    InvalidWindowSize,
 
-    /// The decoded header list was too large to continue processing.
-    HeaderListWayTooLarge,
+    /// The frame ends before its fixed fields.
+    Truncated,
+
+    /// A header block fragment that Go refuses to look at: too long for what is left of the
+    /// header list, or following a malformed field.
+    UnwantedFragment,
 
     /// An invalid stream dependency ID was provided
     ///
@@ -171,4 +188,18 @@ pub enum Error {
 
     /// Failed to perform HPACK decoding
     Hpack(hpack::DecoderError),
+}
+
+impl Error {
+    /// The code Go reports for a frame it cannot read.
+    pub(crate) fn reason(&self) -> Reason {
+        match self {
+            Error::BadFrameSize | Error::InvalidPayloadLength | Error::InvalidPayloadAckSettings => {
+                Reason::FRAME_SIZE_ERROR
+            }
+            Error::InvalidWindowSize => Reason::FLOW_CONTROL_ERROR,
+            Error::Hpack(_) => Reason::COMPRESSION_ERROR,
+            _ => Reason::PROTOCOL_ERROR,
+        }
+    }
 }

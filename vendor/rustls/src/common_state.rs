@@ -685,7 +685,7 @@ impl CommonState {
         }
 
         // Go gives up on any `close_notify`.
-        if self.go.is_some() && alert.description == AlertDescription::CloseNotify {
+        if alert.description == AlertDescription::CloseNotify {
             return Err(Error::AlertReceived(alert.description));
         }
 
@@ -732,7 +732,7 @@ impl CommonState {
     ) -> Error {
         debug_assert!(!self.sent_fatal_alert);
         let mut m = Message::build_alert(AlertLevel::Fatal, desc);
-        if self.go.is_some() && self.negotiated_version.is_none() {
+        if self.negotiated_version.is_none() {
             m.version = ProtocolVersion::TLSv1_0;
         }
         self.send_msg(m, self.record_layer.is_encrypting());

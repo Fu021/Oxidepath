@@ -4,7 +4,7 @@
 也构成可被识别的特征。逐个协议记录固定版与候选程序发出的内容并直接比较：
 
 - 客户端按发送顺序比较前三个帧的类型、SETTINGS 的顺序和取值、连接窗口增量。
-- 服务端比较 SETTINGS 取值和连接窗口增量。两者的参数顺序由各自的 HTTP/2 库决定，不作比较。
+- 服务端比较 SETTINGS 的顺序和取值、连接窗口增量。
 - REALITY 认证失败而对端证书有效时，固定版的源码会另起协程访问首页，但外层拨号随即关闭连接，
   实际没有数据发出。用例确认握手后直接断开。
 - 规则下载不协商 HTTP/2，比较协商结果和请求行。
@@ -221,7 +221,7 @@ def server_preface(port, prefix=b""):
     received = frames(data)
     first = next((payload for kind, flags, _, payload in received if kind == SETTINGS and not flags & 1), None)
     return {
-        "settings": None if first is None else sorted(settings(first)),
+        "settings": None if first is None else settings(first),
         "window": connection_window(received),
     }
 

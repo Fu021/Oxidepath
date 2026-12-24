@@ -1,7 +1,9 @@
 //! 只为嗅探取出 `:authority` 与 `host` 的 HPACK 解码器（RFC 7541）。头部块可以分段送入，
 //! 已完整到达的字段立即可用，不必等整个头部块。
 
-use std::{collections::VecDeque, sync::LazyLock};
+use std::collections::VecDeque;
+
+use crate::tunnel::huffman;
 
 const TABLE_SIZE: usize = 4096;
 const STATIC_NAMES: [&str; 61] = [
@@ -216,61 +218,9 @@ fn string<'a>(input: &mut &'a [u8]) -> Result<(bool, &'a [u8]), Stop> {
 }
 
 fn decode((huffman, value): (bool, &[u8])) -> Result<Vec<u8>, Stop> {
-    if !huffman {
-        return Ok(value.to_vec());
+    if huffman {
+        huffman::decode(value).ok_or(Stop::Invalid)
+    } else {
+        Ok(value.to_vec())
     }
-    let codes = &*CODES;
-    let mut output = Vec::with_capacity(value.len() * 8 / 5);
-    let (mut code, mut length) = (0u32, 0usize);
-    for bit in value
-        .iter()
-        .flat_map(|byte| (0..8).rev().map(move |shift| byte >> shift & 1))
-    {
-        code = code << 1 | u32::from(bit);
-        length += 1;
-        let Some(&(first, ref symbols)) = codes.get(length) else {
-            return Err(Stop::Invalid);
-        };
-        if let Some(&symbol) = code
-            .checked_sub(first)
-            .and_then(|index| symbols.get(index as usize))
-        {
-            output.push(symbol);
-            (code, length) = (0, 0);
-        }
-    }
-    // 末尾只能用不足一字节的全 1 填充。
-    if length > 7 || code != (1 << length) - 1 {
-        return Err(Stop::Invalid);
-    }
-    Ok(output)
 }
-
-/// 每个码长的首个编码与按值排列的符号。HPACK 的编码是规范霍夫曼码，由码长即可推出。
-static CODES: LazyLock<Vec<(u32, Vec<u8>)>> = LazyLock::new(|| {
-    let mut first = 0;
-    (0..=30)
-        .map(|length| {
-            let symbols: Vec<u8> = (0..=u8::MAX)
-                .filter(|&symbol| usize::from(HUFFMAN_LENGTHS[usize::from(symbol)]) == length)
-                .collect();
-            let start = first;
-            first = (first + symbols.len() as u32) << 1;
-            (start, symbols)
-        })
-        .collect()
-});
-
-/// RFC 7541 附录 B 中各字节的霍夫曼码长。
-pub(crate) const HUFFMAN_LENGTHS: [u8; 256] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
-    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
-    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
-    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
-    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
-    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
-    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
-    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
-    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
-];

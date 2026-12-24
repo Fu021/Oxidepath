@@ -47,12 +47,7 @@ use crate::{
     },
     runtime::Snapshot,
     tunnel::{
-        buffer,
-        go_http1::{self, Answer},
-        go_http2, grpc,
-        replay::Replay,
-        statistics::Manager,
-        vless_encryption,
+        buffer, go_http1, go_http2, grpc, replay::Replay, statistics::Manager, vless_encryption,
     },
 };
 
@@ -255,18 +250,8 @@ impl Application {
             let path = path.into_owned();
             return self.fallback(request, &path);
         };
-        let host = request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|value| value.to_str().ok())
-            })
-            .unwrap_or_default();
-        if !self.server.host.is_empty() && self.server.host != without_port(host).to_lowercase() {
+        let host = go_http2::host(&request);
+        if !self.server.host.is_empty() && self.server.host != without_port(&host).to_lowercase() {
             return not_found(Response::new(Body::empty()));
         }
         let mut response = Response::new(Body::empty());
@@ -573,24 +558,6 @@ fn arrange(response: Response<Body>, http2: bool, head: bool, close: bool) -> Re
 }
 
 /// 把 Go `ServeMux` 的应答转成 hyper 的应答。
-fn answered(answer: Answer) -> Response<Body> {
-    let mut response = Response::new(Body::from(answer.body));
-    *response.status_mut() = StatusCode::from_u16(answer.status).unwrap_or_default();
-    let headers = response.headers_mut();
-    for (name, value) in answer.headers {
-        if let (Ok(name), Ok(value)) = (
-            header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(&value),
-        ) {
-            headers.insert(name, value);
-        }
-    }
-    if let Some(length) = answer.length {
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    }
-    response
-}
-
 fn has_token(headers: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
     headers
         .get_all(name)

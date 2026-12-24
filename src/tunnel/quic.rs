@@ -6,7 +6,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use quinn::{
@@ -16,7 +16,7 @@ use quinn::{
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::egress;
+use crate::{egress, tunnel::buffer};
 
 /// Bytes of received datagrams that a connection keeps until they are read.
 const DATAGRAM_BUFFER: usize = 1_250_000;
@@ -195,6 +195,8 @@ impl<Writer: AsyncWrite + Unpin> AsyncWrite for Stream<Writer> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(context)
+        ready!(Pin::new(&mut self.send).poll_shutdown(context))?;
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }

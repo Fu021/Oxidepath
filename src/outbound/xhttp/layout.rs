@@ -7,7 +7,7 @@ use rand::{Rng, rngs::ThreadRng};
 use serde::Deserialize;
 use url::form_urlencoded::Serializer;
 
-use crate::tunnel::{sniffer::hpack::HUFFMAN_LENGTHS, statistics::make_id};
+use crate::tunnel::{huffman, statistics::make_id};
 
 use super::{RangeOption, escape_path, invalid};
 
@@ -415,5 +415,5 @@ fn token_padding(rng: &mut ThreadRng, length: usize) -> String {
 }
 
 fn huffman_bits(byte: u8) -> usize {
-    usize::from(HUFFMAN_LENGTHS[usize::from(byte)])
+    usize::from(huffman::LENGTHS[usize::from(byte)])
 }

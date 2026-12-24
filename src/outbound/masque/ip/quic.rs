@@ -26,7 +26,7 @@ pub(super) struct Carrier {
 impl Drop for Carrier {
     fn drop(&mut self) {
         self.driver.abort();
-        self.connection.close(0u32.into(), b"CONNECT-IP closed");
+        self.connection.close(0u32.into(), b"");
     }
 }
 
@@ -120,7 +120,7 @@ async fn drain_control(connection: Connection, mut control: RecvStream) {
     tokio::select! {
         () = incoming => {}
         _ = tokio::io::copy(&mut control, &mut sink) => {
-            connection.close(0x104u32.into(), b"HTTP/3 control stream closed");
+            connection.close(0x104u32.into(), b"");
         }
     }
 }

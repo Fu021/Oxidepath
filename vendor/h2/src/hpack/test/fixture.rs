@@ -103,9 +103,7 @@ fn test_story(story: Value) {
                 .expect
                 .iter()
                 .map(|(name, value)| {
-                    Header::new(name.clone().into(), value.clone().into())
-                        .unwrap()
-                        .into()
+                    Header::new(name.clone().into(), value.clone().into()).into()
                 })
                 .collect();
 
@@ -139,6 +137,7 @@ fn key_str(e: &Header) -> &str {
         Header::Path(..) => ":path",
         Header::Protocol(..) => ":protocol",
         Header::Status(..) => ":status",
+        Header::Invalid { ref name, .. } => std::str::from_utf8(name).unwrap(),
     }
 }
 
@@ -151,6 +150,7 @@ fn value_str(e: &Header) -> &str {
         Header::Path(ref v) => v,
         Header::Protocol(ref v) => v.as_str(),
         Header::Status(ref v) => v.as_str(),
+        Header::Invalid { ref value, .. } => std::str::from_utf8(value).unwrap(),
     }
 }
 

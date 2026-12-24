@@ -17,8 +17,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        reach_server, shadowaead, statistics::make_id,
+        BoxedProxyStream, ProxyIo, Target, buffer, check_dialer_cycle, dial_endpoint_with,
+        dial_via_proxy, reach_server, shadowaead, statistics::make_id,
     },
 };
 
@@ -108,7 +108,7 @@ type TrojanBase<Io> = Either<
 >;
 pub(crate) type TrojanTransport<Io = TcpStream> = Either<
     Either<Box<websocket::Transport<Stream<Io>>>, Box<crate::tunnel::grpc::Stream>>,
-    Box<shadowaead::Stream<TrojanBase<Io>>>,
+    Box<buffer::Whole<shadowaead::Stream<TrojanBase<Io>>>>,
 >;
 type TrojanStream<Io = TcpStream> = Either<Stream<Io>, TrojanTransport<Io>>;
 type AssociatedStream = Either<TrojanStream, BoxedProxyStream>;
@@ -319,9 +319,9 @@ impl Trojan {
         header: &[u8],
     ) -> io::Result<TrojanStream> {
         if let Some(cipher) = &self.ss_cipher {
-            let mut wrapped = cipher.stream(Either::Right(Either::Right(Either::Right(Box::new(
-                stream,
-            )))));
+            let mut wrapped = buffer::Whole(cipher.stream(Either::Right(Either::Right(
+                Either::Right(Box::new(stream)),
+            ))));
             wrapped.write_all(header).await?;
             wrapped.flush().await?;
             return Ok(Either::Right(Either::Right(Box::new(wrapped))));
@@ -349,7 +349,7 @@ impl Trojan {
                 }
                 Transport::Grpc(_) => unreachable!(),
             };
-            let mut wrapped = cipher.stream(base);
+            let mut wrapped = buffer::Whole(cipher.stream(base));
             wrapped.write_all(header).await?;
             wrapped.flush().await?;
             return Ok(Either::Right(Either::Right(Box::new(wrapped))));

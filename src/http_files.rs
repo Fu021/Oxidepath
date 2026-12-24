@@ -507,7 +507,11 @@ fn text(status: StatusCode, value: &'static str, head: bool) -> Response<Body> {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if !head {
+    if head {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(value.len()));
+    } else {
         *response.body_mut() = Full::new(Bytes::from_static(value.as_bytes()))
             .map_err(|error| match error {})
             .boxed_unsync();

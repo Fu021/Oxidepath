@@ -2,18 +2,19 @@ use std::io;
 
 use axum::body::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_util::either::Either;
 
 use crate::tunnel::{
     go_http1::{self, Answer, Request, Route},
-    websocket::Websocket,
+    prefixed::Prefixed,
+    websocket::{Role, Websocket},
 };
 
 use super::IDLE_TIMEOUT;
 
 /// 没有密钥的升级请求随后直接传输数据，不分帧。
-type Upgraded<Stream> = Either<BufReader<Stream>, Websocket<BufReader<Stream>>>;
+type Upgraded<Stream> = Either<Prefixed<Stream>, Websocket<Stream>>;
 
 pub(super) enum Accepted<Stream> {
     Upgraded(Box<Upgraded<Stream>>, Bytes),
@@ -73,9 +74,9 @@ pub(super) async fn accept_or<Stream: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     let stream = if raw {
-        Either::Left(stream)
+        Either::Left(stream.into())
     } else {
-        Either::Right(Websocket::new(stream, Role::Server).await)
+        Either::Right(Websocket::from_buffered(stream, Role::Server))
     };
     Ok(Some(Accepted::Upgraded(Box::new(stream), early_data)))
 }

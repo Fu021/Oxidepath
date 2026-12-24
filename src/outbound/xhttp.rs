@@ -6,6 +6,7 @@ mod reuse;
 
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     future::Future,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -29,6 +30,7 @@ use rand::Rng;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
+    sync::oneshot,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -37,7 +39,9 @@ use tokio_util::either::Either;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, go_http2, quic},
+    tunnel::{
+        BoxedProxyStream, Target, buffer, dial_endpoint_with, dial_via_proxy, go_http2, quic,
+    },
 };
 
 use super::{Dialing, datagram::quic_socket, reality, tls, v2ray_http::escape_path};
@@ -549,11 +553,19 @@ impl Client {
             ),
         };
         let (writer, input) = duplex(BUFFER_SIZE);
+        let (input, drained) = Input::new(input);
+        let (released, release) = oneshot::channel();
         let (response, upload) = match self.mode {
             Mode::StreamOne => {
-                let request = self
-                    .requests
-                    .make("", RequestKind::Stream(stream_body(input)))?;
+                let body = if self.requests.http1 {
+                    stream_body(input)
+                } else {
+                    stream_body(Held {
+                        input: Some(input),
+                        release,
+                    })
+                };
+                let request = self.requests.make("", RequestKind::Stream(body))?;
                 (send(&mut download, request, false).await?, None)
             }
             mode => {
@@ -606,8 +618,10 @@ impl Client {
             response: Some(response),
             body: None,
             pending: Bytes::new(),
+            drained,
             upload,
             _download_lease: download_lease,
+            _released: released,
         }))
     }
 }
@@ -803,7 +817,7 @@ struct Chunks(Bytes);
 
 impl hyper::body::Body for Chunks {
     type Data = Bytes;
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -889,13 +903,83 @@ async fn discard(mut body: Incoming) -> io::Result<()> {
     Ok(())
 }
 
+/// 上传方读完全部数据并发出后完成。此前丢弃流会中止上传。
+struct Drained(Option<oneshot::Receiver<Infallible>>);
+
+impl Drained {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        if let Some(pending) = &mut self.0 {
+            let _ = ready!(Pin::new(pending).poll(context));
+            self.0 = None;
+        }
+        Poll::Ready(())
+    }
+}
+
+/// 上传方读取的一端，读完后随上传任务或请求正文一起丢弃。
+struct Input<Reader> {
+    reader: Reader,
+    _drained: oneshot::Sender<Infallible>,
+}
+
+impl<Reader> Input<Reader> {
+    fn new(reader: Reader) -> (Self, Drained) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Self {
+                reader,
+                _drained: sender,
+            },
+            Drained(Some(receiver)),
+        )
+    }
+}
+
+impl<Reader: AsyncRead + Unpin> AsyncRead for Input<Reader> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(context, output)
+    }
+}
+
+/// HTTP/2 stream-one 的上行。Go 关闭连接时只重置流，因此读完后等 [`Stream`] 丢弃才结束正文。
+struct Held<Reader> {
+    input: Option<Input<Reader>>,
+    release: oneshot::Receiver<Infallible>,
+}
+
+impl<Reader: AsyncRead + Unpin> AsyncRead for Held<Reader> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(input) = &mut self.input {
+            let before = output.filled().len();
+            ready!(Pin::new(input).poll_read(context, output))?;
+            if output.filled().len() != before {
+                return Poll::Ready(Ok(()));
+            }
+            self.input = None;
+        }
+        let _ = ready!(Pin::new(&mut self.release).poll(context));
+        Poll::Ready(Ok(()))
+    }
+}
+
 pub(super) struct Stream {
     writer: DuplexStream,
     response: Option<Response>,
     body: Option<Incoming>,
     pending: Bytes,
+    drained: Drained,
     upload: Option<JoinHandle<io::Result<()>>>,
     _download_lease: Option<reuse::Lease>,
+    /// 见 [`Held`]。
+    _released: oneshot::Sender<Infallible>,
 }
 
 impl Drop for Stream {
@@ -960,7 +1044,11 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().writer).poll_shutdown(context)
+        let stream = self.get_mut();
+        ready!(Pin::new(&mut stream.writer).poll_shutdown(context))?;
+        ready!(stream.drained.poll(context));
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 

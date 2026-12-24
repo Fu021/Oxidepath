@@ -38,6 +38,8 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 先于 `h3` 关闭，免得它附上自己的原因文字。
+        self.connection.close(0u32.into(), b"");
         self.driver.abort();
     }
 }

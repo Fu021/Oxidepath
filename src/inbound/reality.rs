@@ -39,7 +39,7 @@ use crate::{
     inbound::tunnel::parse_target,
     runtime::Snapshot,
     tunnel::{
-        Target, inner,
+        Target, buffer, inner,
         reality::{authentication_key, short_id},
         replay::Replay,
         vision::RecordStream,
@@ -48,7 +48,8 @@ use crate::{
 
 use super::DIAL_TIMEOUT;
 
-pub(super) type SecureStream = TlsStream<RecordStream<Replay<TcpStream>>>;
+/// mihomo 对 REALITY 入站以整条关闭代替半关闭。
+pub(super) type SecureStream = buffer::Whole<TlsStream<RecordStream<Replay<TcpStream>>>>;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -212,7 +213,7 @@ impl Server {
             stream,
         });
         select! {
-            result = acceptor.accept(stream) => result.map(Some),
+            result = acceptor.accept(stream) => Ok(Some(buffer::Whole(result?))),
             // A cover which gives up ends the handshake, as it would for its own clients.
             error = cover_closed(cover, missing) => Err(error),
         }

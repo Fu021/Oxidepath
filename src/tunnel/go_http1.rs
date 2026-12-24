@@ -8,6 +8,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use axum::{
+    body,
+    http::{Response, StatusCode, header},
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -36,7 +40,8 @@ pub(crate) struct Request {
     modern: bool,
     headers: Vec<(String, Vec<u8>)>,
     pub body: Body,
-    close: bool,
+    /// 应答后关闭连接。
+    pub close: bool,
     keep_alive: bool,
     awaits_continue: bool,
 }
@@ -57,6 +62,19 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
+    /// Go 对 `OPTIONS *` 的统一应答。
+    pub(crate) fn options() -> Self {
+        Self::empty(200, Vec::new())
+    }
+
+    /// 处理函数只写了状态码。Go 不为 `HEAD` 补长度。
+    pub(crate) fn status(status: u16, method: &str) -> Self {
+        Self {
+            length: (method != "HEAD").then_some(0),
+            ..Self::empty(status, Vec::new())
+        }
+    }
+
     pub(crate) fn text(status: u16, message: &str) -> Self {
         Self {
             status,
@@ -107,6 +125,24 @@ impl Answer {
         }
     }
 
+    pub(crate) fn into_response(self) -> Response<body::Body> {
+        let mut response = Response::new(self.body.into());
+        *response.status_mut() = StatusCode::from_u16(self.status).unwrap_or_default();
+        let headers = response.headers_mut();
+        for (name, value) in self.headers {
+            if let (Ok(name), Ok(value)) = (
+                header::HeaderName::from_bytes(name.as_bytes()),
+                header::HeaderValue::from_str(&value),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        if let Some(length) = self.length {
+            headers.insert(header::CONTENT_LENGTH, length.into());
+        }
+        response
+    }
+
     pub(crate) fn without_body(mut self, method: &str) -> Self {
         if method == "HEAD" {
             self.body.clear();
@@ -133,6 +169,10 @@ pub(crate) fn route(pattern: Option<&str>, method: &str, path: &str, query: Opti
     let Some(pattern) = pattern else {
         return Route::Answered(Answer::not_found().without_body(method));
     };
+    if path == "*" {
+        let close = vec![("Connection", "close".to_owned())];
+        return Route::Answered(Answer::empty(400, close));
+    }
     let exact = |path: &str| !pattern.is_empty() && decoded(path) == pattern;
     let matches = |path: &str| {
         exact(path)
@@ -195,19 +235,64 @@ impl Request {
             .map_or(&[], |(_, value)| value)
     }
 
+    /// 相当于 Go 的 `Request.Host`。
+    pub(crate) fn host(&self) -> String {
+        let absolute = self.target.split_once("://").map(|(_, rest)| rest);
+        match absolute {
+            Some(rest) if !self.target.starts_with('/') => {
+                rest[..rest.find(['/', '?']).unwrap_or(rest.len())].to_owned()
+            }
+            None if self.method == "CONNECT" && !self.target.starts_with('/') => {
+                self.target.clone()
+            }
+            _ => String::from_utf8_lossy(self.header("host")).into_owned(),
+        }
+    }
+
+    /// 写出长度未知的应答的头部，返回正文是否分块。
+    pub(crate) async fn stream_head(
+        &self,
+        stream: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
+        status: u16,
+    ) -> io::Result<bool> {
+        if self.body != Body::Length(0) {
+            discard(stream, self.body).await?;
+        }
+        let framing = match (self.modern, self.close) {
+            (true, true) => "Connection: close\r\nTransfer-Encoding: chunked\r\n",
+            (true, false) => "Transfer-Encoding: chunked\r\n",
+            (false, _) => "",
+        };
+        let head = format!(
+            "{} {status} {}\r\nDate: {}\r\n{framing}\r\n",
+            self.protocol(),
+            reason(status),
+            date(),
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
+        Ok(self.modern)
+    }
+
     pub(crate) fn decoded_path(&self) -> String {
         decoded(&self.path)
     }
 
+    /// Go 对 `OPTIONS *` 的统一应答。
+    pub(crate) fn server_wide(&self) -> Option<Answer> {
+        let length = vec![("Content-Length", "0".to_owned())];
+        (self.target == "*" && self.method == "OPTIONS").then(|| Answer {
+            length: None,
+            ..Answer::empty(200, length)
+        })
+    }
+
     pub(crate) fn route(&self, pattern: Option<&str>) -> Route {
-        if self.target == "*" && (pattern.is_some() || self.method == "OPTIONS") {
-            let answer = if self.method == "OPTIONS" {
-                let length = vec![("Content-Length", "0".to_owned())];
-                Answer {
-                    length: None,
-                    ..Answer::empty(200, length)
-                }
-            } else if self.modern {
+        if let Some(answer) = self.server_wide() {
+            return Route::Answered(answer);
+        }
+        if self.target == "*" && pattern.is_some() {
+            let answer = if self.modern {
                 Answer::empty(400, vec![("Connection", "close".to_owned())])
             } else {
                 Answer::empty(400, Vec::new())

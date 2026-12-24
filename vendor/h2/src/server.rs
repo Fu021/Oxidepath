@@ -117,6 +117,7 @@
 
 use crate::codec::{Codec, UserError};
 use crate::frame::{self, Pseudo, PushPromiseHeaderError, Reason, Settings, StreamId};
+use crate::hpack::BytesStr;
 use crate::proto::{self, Config, Error, Prioritized};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
@@ -388,6 +389,7 @@ where
 
         // Create the codec.
         let mut codec = Codec::new(io);
+        codec.expect_client();
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -1553,6 +1555,10 @@ where
                     if let Some(sz) = self.builder.initial_target_connection_window_size {
                         c.set_target_window_size(sz);
                     }
+                    // Go enlarges the connection window before it looks at the first frame.
+                    if let Poll::Ready(Err(error)) = c.connection.poll_opening(cx) {
+                        return Poll::Ready(Err(proto::Error::from(error).into()));
+                    }
 
                     return Poll::Ready(Ok(c));
                 }
@@ -1683,6 +1689,15 @@ impl proto::Peer for Peer {
 
         b = b.version(Version::HTTP_2);
 
+        // Like Go, take an empty pseudo header for a missing one.
+        let present = |value: Option<BytesStr>| value.filter(|value| !value.as_ref().is_empty());
+        let authority = present(pseudo.authority);
+        let scheme = present(pseudo.scheme);
+        let path = present(pseudo.path);
+        let protocol = pseudo
+            .protocol
+            .filter(|protocol| !protocol.as_ref().is_empty());
+
         let is_connect;
         if let Some(method) = pseudo.method {
             is_connect = method == Method::CONNECT;
@@ -1691,14 +1706,12 @@ impl proto::Peer for Peer {
             malformed!("malformed headers: missing method");
         }
 
-        let has_protocol = pseudo.protocol.is_some();
-        if has_protocol {
-            if is_connect {
-                // Assert that we have the right type.
-                b = b.extension::<crate::ext::Protocol>(pseudo.protocol.unwrap());
-            } else {
+        let is_extended = protocol.is_some();
+        if let Some(protocol) = protocol {
+            if !is_connect {
                 malformed!("malformed headers: :protocol on non-CONNECT request");
             }
+            b = b.extension::<crate::ext::Protocol>(protocol);
         }
 
         if pseudo.status.is_some() {
@@ -1708,59 +1721,44 @@ impl proto::Peer for Peer {
         // Convert the URI
         let mut parts = uri::Parts::default();
 
-        // A request translated from HTTP/1 must not include the :authority
-        // header
-        if let Some(authority) = pseudo.authority {
-            let maybe_authority = uri::Authority::from_maybe_shared(authority.clone().into_inner());
-            parts.authority = Some(maybe_authority.or_else(|why| {
-                malformed!(
-                    "malformed headers: malformed authority ({:?}): {}",
-                    authority,
-                    why,
-                )
-            })?);
+        if is_connect && !is_extended {
+            if scheme.is_some() || path.is_some() || authority.is_none() {
+                malformed!("malformed headers: CONNECT needs :authority and nothing else");
+            }
+        } else {
+            parts.scheme = Some(match scheme.as_ref().map(BytesStr::as_ref) {
+                Some(b"http") => uri::Scheme::HTTP,
+                Some(b"https") => uri::Scheme::HTTPS,
+                _ => malformed!("malformed headers: missing or unsupported scheme"),
+            });
+            let host = match &authority {
+                Some(authority) => Some(authority.as_ref()),
+                None => fields
+                    .get(http::header::HOST)
+                    .map(|host| host.as_bytes()),
+            };
+            if host.map_or(false, |host| host.contains(&b'@')) {
+                malformed!("malformed headers: user information in :authority");
+            }
+            let target = path.and_then(|path| crate::ext::request_target(path.as_ref()));
+            parts.path_and_query = Some(match target {
+                Some(target) => target,
+                None => malformed!("malformed headers: missing or malformed path"),
+            });
         }
 
-        // A :scheme is required, except CONNECT.
-        if let Some(scheme) = pseudo.scheme {
-            if is_connect && !has_protocol {
-                malformed!("malformed headers: :scheme in CONNECT");
+        if let Some(authority) = authority {
+            match uri::Authority::from_maybe_shared(authority.clone().into_inner()) {
+                Ok(authority) => parts.authority = Some(authority),
+                Err(_) => {
+                    let authority = String::from_utf8_lossy(authority.as_ref()).into_owned();
+                    b = b.extension(crate::ext::RawAuthority(authority));
+                }
             }
-            let maybe_scheme = scheme.parse();
-            let scheme = maybe_scheme.or_else(|why| {
-                malformed!(
-                    "malformed headers: malformed scheme ({:?}): {}",
-                    scheme,
-                    why,
-                )
-            })?;
-
-            // It's not possible to build an `Uri` from a scheme and path. So,
-            // after validating is was a valid scheme, we just have to drop it
-            // if there isn't an :authority.
-            if parts.authority.is_some() {
-                parts.scheme = Some(scheme);
-            }
-        } else if !is_connect || has_protocol {
-            malformed!("malformed headers: missing scheme");
         }
-
-        if let Some(path) = pseudo.path {
-            if is_connect && !has_protocol {
-                malformed!("malformed headers: :path in CONNECT");
-            }
-
-            // This cannot be empty
-            if path.is_empty() {
-                malformed!("malformed headers: missing path");
-            }
-
-            let maybe_path = uri::PathAndQuery::from_maybe_shared(path.clone().into_inner());
-            parts.path_and_query = Some(maybe_path.or_else(|why| {
-                malformed!("malformed headers: malformed path ({:?}): {}", path, why,)
-            })?);
-        } else if is_connect && has_protocol {
-            malformed!("malformed headers: missing path in extended CONNECT");
+        if parts.authority.is_none() {
+            // It's not possible to build an `Uri` from a scheme and path.
+            parts.scheme = None;
         }
 
         b = b.uri(parts);

@@ -1,9 +1,11 @@
 use std::{
     future::poll_fn,
     io::{self, Read, Write},
+    mem::ManuallyDrop,
     pin::Pin,
+    ptr,
     sync::{Arc, Mutex},
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker, ready},
 };
 
 use rustls_shaped::{
@@ -270,6 +272,8 @@ pub(crate) struct Stream<Io = TcpStream, T = ClientConnection> {
     tls: T,
     records: RecordSizes,
     shutdown: bool,
+    /// 直接丢弃时要做的事。
+    farewell: Option<fn(&mut Self)>,
 }
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
@@ -290,6 +294,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
             tls,
             records: RecordSizes::default(),
             shutdown: false,
+            farewell: Some(Self::say_farewell),
         };
         poll_fn(|context| {
             while stream.tls.handshaking() {
@@ -305,8 +310,27 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
         Ok(stream)
     }
 
+    /// Go 的 `Conn.Close` 在关闭连接前发送 `close_notify`，这里只在能立即写出时照做。
+    fn say_farewell(&mut self) {
+        if self.tls.handshaking() {
+            return;
+        }
+        self.tls.close();
+        let context = &mut Context::from_waker(Waker::noop());
+        if matches!(self.flush_tls(context), Poll::Ready(Ok(()))) {
+            let _ = Pin::new(&mut self.socket).poll_flush(context);
+        }
+    }
+
     pub(crate) fn into_inner(self) -> (Io, T) {
-        (self.socket, self.tls)
+        let stream = ManuallyDrop::new(self);
+        // SAFETY: `stream` 不再使用也不会析构，其余字段不持有资源。
+        unsafe { (ptr::read(&stream.socket), ptr::read(&stream.tls)) }
+    }
+
+    /// 丢弃时不发送 `close_notify`，用于在同一连接上改为直接传输的协议。
+    pub(crate) fn drop_silently(&mut self) {
+        self.farewell = None;
     }
 
     pub(crate) fn get_ref(&self) -> (&Io, &T) {
@@ -440,7 +464,16 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> AsyncWrite for Stream<Io, T
             self.shutdown = true;
         }
         ready!(self.flush_tls(context))?;
-        Pin::new(&mut self.socket).poll_shutdown(context)
+        // 与 Go 的 `CloseWrite` 相同，只发送 `close_notify`，连接在丢弃时才结束。
+        Pin::new(&mut self.socket).poll_flush(context)
+    }
+}
+
+impl<Io, T> Drop for Stream<Io, T> {
+    fn drop(&mut self) {
+        if let Some(farewell) = self.farewell {
+            farewell(self);
+        }
     }
 }
 

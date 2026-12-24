@@ -128,6 +128,14 @@ impl Recv {
         self.last_processed_id
     }
 
+    pub fn raise_last_processed_id(&mut self, id: StreamId) {
+        self.last_processed_id = self.last_processed_id.max(id);
+    }
+
+    pub fn has_connection_window(&self, len: usize) -> bool {
+        self.flow.window_size() as usize >= len
+    }
+
     /// Update state reflecting a new, remotely opened stream
     ///
     /// Returns the stream state if successful. `None` if refused
@@ -146,6 +154,9 @@ impl Recv {
         }
 
         self.next_stream_id = id.next_id();
+        if counts.peer().is_server() {
+            self.raise_last_processed_id(id);
+        }
 
         if !counts.can_inc_num_recv_streams() {
             return Ok(None);
@@ -180,7 +191,19 @@ impl Recv {
             }
         }
 
-        {
+        let is_server = counts.peer().is_server();
+        if is_server {
+            // Go ignores the length of a request that ends right away. Otherwise it only looks at
+            // the first field, and takes an invalid one for zero.
+            if let Some(length) = frame
+                .fields()
+                .get(http::header::CONTENT_LENGTH)
+                .filter(|_| !frame.is_end_stream())
+            {
+                stream.content_length =
+                    super::stream::ContentLength::Remaining(crate::ext::content_length(length));
+            }
+        } else {
             use super::stream::ContentLength;
             use http::header;
 
@@ -223,7 +246,8 @@ impl Recv {
             }
         }
 
-        if frame.is_over_size() {
+        let is_over_size = frame.is_over_size();
+        if is_over_size && !is_server {
             // A frame is over size if the decoded header block was bigger than
             // SETTINGS_MAX_HEADER_LIST_SIZE.
             //
@@ -232,7 +256,7 @@ impl Recv {
             // > Large) status code [RFC6585]. A client can discard responses
             // > that it cannot process.
             //
-            // So, if peer is a server, we'll send a 431. In either case,
+            // A server marks the request and lets the application send a 431. For a client
             // an error is recorded, which will send a REFUSED_STREAM,
             // since we don't want any of the data frames either.
             tracing::debug!(
@@ -260,9 +284,16 @@ impl Recv {
         }
 
         if !pseudo.is_informational() {
-            let message = counts
+            let mut message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
+            if let peer::PollMessage::Server(request) = &mut message {
+                if is_over_size {
+                    request
+                        .extensions_mut()
+                        .insert(crate::ext::HeaderListTooLong);
+                }
+            }
 
             // Push the frame onto the stream's recv buffer
             stream
@@ -423,11 +454,16 @@ impl Recv {
         &mut self,
         frame: frame::Headers,
         stream: &mut store::Ptr,
+        counts: &Counts,
     ) -> Result<(), Error> {
         // Transition the state
         stream.state.recv_close()?;
 
-        if stream.ensure_content_length_zero().is_err() {
+        let is_short = stream.ensure_content_length_zero().is_err();
+        if is_short && counts.peer().is_server() {
+            // Like Go, only fail the reader.
+            stream.is_truncated = true;
+        } else if is_short {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
@@ -657,7 +693,7 @@ impl Recv {
     }
 
     pub fn is_end_stream(&self, stream: &store::Ptr) -> bool {
-        if !stream.state.is_recv_end_stream() {
+        if !stream.state.is_recv_end_stream() || stream.is_truncated {
             return false;
         }
 
@@ -668,6 +704,7 @@ impl Recv {
         &mut self,
         frame: frame::Data,
         stream: &mut store::Ptr,
+        is_server: bool,
     ) -> Result<DataFrameAccounting, Error> {
         // could include padding
         let sz = frame.flow_controlled_len();
@@ -732,7 +769,10 @@ impl Recv {
         }
 
         if frame.is_end_stream() {
-            if stream.ensure_content_length_zero().is_err() {
+            let is_short = stream.ensure_content_length_zero().is_err();
+            if is_short && is_server {
+                stream.is_truncated = true;
+            } else if is_short {
                 proto_err!(stream:
                     "recv_data: content-length underflow; stream={:?}; len={:?}",
                     stream.id,
@@ -1250,6 +1290,10 @@ impl Recv {
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
         match stream.pending_recv.pop_front(&mut self.buffer) {
             Some(Event::Data(data)) => Poll::Ready(Some(Ok(data))),
+            Some(event) if stream.is_truncated => {
+                stream.pending_recv.push_front(&mut self.buffer, event);
+                Poll::Ready(Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())))
+            }
             Some(event) => {
                 // Frame is trailer
                 stream.pending_recv.push_front(&mut self.buffer, event);
@@ -1297,6 +1341,8 @@ impl Recv {
             // Request to get notified once more frames arrive
             stream.recv_task = Some(cx.waker().clone());
             Poll::Pending
+        } else if stream.is_truncated {
+            Poll::Ready(Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())))
         } else {
             // No more frames will be received
             Poll::Ready(None)

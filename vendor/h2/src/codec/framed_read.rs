@@ -1,4 +1,4 @@
-use crate::frame::{self, Frame, Kind, Reason};
+use crate::frame::{self, Frame, Kind, Reason, StreamId};
 use crate::frame::{
     DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, MAX_MAX_FRAME_SIZE,
 };
@@ -44,6 +44,14 @@ struct FrameDecoder {
     fields_hint: usize,
 
     partial: Option<Partial>,
+
+    server: bool,
+
+    /// Whether the client has yet to send its SETTINGS, which have to come first.
+    expects_settings: bool,
+
+    /// The stream a connection error is about.
+    failed_stream: StreamId,
 }
 
 /// Partially loaded headers frame
@@ -102,6 +110,17 @@ impl<T> FramedRead<T> {
             .set_max_header_list_size(val, self.max_frame_size());
     }
 
+    /// Applies the rules of a server to the frames that follow the preface.
+    pub fn expect_client(&mut self) {
+        self.decoder.server = true;
+        self.decoder.expects_settings = true;
+    }
+
+    /// The stream the last connection error is about.
+    pub fn failed_stream(&self) -> StreamId {
+        self.decoder.failed_stream
+    }
+
     /// Update the header table size setting.
     #[inline]
     pub fn set_header_table_size(&mut self, val: usize) {
@@ -110,8 +129,10 @@ impl<T> FramedRead<T> {
 }
 
 fn calc_max_continuation_frames(header_max: usize, frame_max: usize) -> usize {
-    // At least this many frames needed to use max header list size
-    let min_frames_for_list = (header_max / frame_max).max(1);
+    // A peer need not use longer frames than the default. Up to twice the header list size may
+    // arrive.
+    let frame_max = frame_max.min(DEFAULT_MAX_FRAME_SIZE as usize);
+    let min_frames_for_list = (header_max.saturating_mul(2) / frame_max).max(1);
     // Some padding for imperfectly packed frames
     // 25% without floats
     let padding = min_frames_for_list >> 2;
@@ -130,7 +151,22 @@ impl FrameDecoder {
             ),
             fields_hint: 0,
             partial: None,
+            server: false,
+            expects_settings: false,
+            failed_stream: StreamId::ZERO,
         }
+    }
+
+    /// Fails the connection because of a frame on `stream`, which counts as processed.
+    fn fail(&mut self, stream: StreamId, reason: Reason) -> Error {
+        self.failed_stream = stream;
+        Error::library_go_away(reason)
+    }
+
+    /// Converts an error about the header block of `stream`.
+    fn fail_block(&mut self, stream: StreamId, error: frame::Error) -> Error {
+        proto_err!(conn: "failed to read header block; err={:?}", error);
+        self.fail(stream, error.reason())
     }
 
     fn update_fields_hint(&mut self, len: usize) {
@@ -146,6 +182,7 @@ impl FrameDecoder {
 
     fn set_max_header_list_size(&mut self, val: usize, max_frame_size: usize) {
         self.max_header_list_size = val;
+        self.hpack.set_max_string(val);
         // Update max CONTINUATION frames too, since its based on this
         self.max_continuation_frames = calc_max_continuation_frames(val, max_frame_size);
     }
@@ -186,43 +223,20 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             $bytes.advance(frame::HEADER_LEN);
 
             // Parse the header frame w/o parsing the payload
-            let (mut frame, mut payload) = match frame::$frame::load($head, $bytes, decoder.fields_hint) {
-                Ok(res) => res,
-                Err(frame::Error::InvalidDependencyId) => {
-                    proto_err!(stream: "invalid HEADERS dependency ID");
-                    // A stream cannot depend on itself. An endpoint MUST
-                    // treat this as a stream error (Section 5.4.2) of type
-                    // `PROTOCOL_ERROR`.
-                    return Err(Error::library_reset($head.stream_id(), Reason::PROTOCOL_ERROR));
-                },
-                Err(e) => {
-                    proto_err!(conn: "failed to load frame; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-                }
-            };
-
+            let (mut frame, mut payload) =
+                frame::$frame::load($head, $bytes, decoder.fields_hint)
+                    .map_err(|error| load_error($head, error))?;
+            let id = $head.stream_id();
             let is_end_headers = frame.is_end_headers();
+            let max_header_list_size = decoder.max_header_list_size;
 
             // Load the HPACK encoded headers
-            match frame.load_hpack(&mut payload, decoder.max_header_list_size, &mut decoder.hpack) {
-                Ok(_) => {},
+            frame
+                .check_fragment(payload.len(), max_header_list_size)
+                .map_err(|error| decoder.fail_block(id, error))?;
+            match frame.load_hpack(&mut payload, max_header_list_size, &mut decoder.hpack) {
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {},
-                Err(frame::Error::MalformedMessage) => {
-                    let id = $head.stream_id();
-                    proto_err!(stream: "malformed header block; stream={:?}", id);
-                    return Err(Error::library_reset(id, Reason::PROTOCOL_ERROR));
-                },
-                Err(frame::Error::HeaderListWayTooLarge) => {
-                    proto_err!(conn: "decoded header list size over abuse limit");
-                    return Err(Error::library_go_away_data(
-                        Reason::ENHANCE_YOUR_CALM,
-                        "header_list_way_too_large",
-                    ));
-                },
-                Err(e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-                }
+                result => result.map_err(|error| decoder.fail_block(id, error))?,
             }
 
             if is_end_headers {
@@ -243,83 +257,50 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
     let frame = match kind {
         Kind::Settings => {
-            let res = frame::Settings::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load SETTINGS frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::Settings::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::Ping => {
-            let res = frame::Ping::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load PING frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::Ping::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::WindowUpdate => {
-            let res = frame::WindowUpdate::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load WINDOW_UPDATE frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::WindowUpdate::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::Data => {
             bytes.advance(frame::HEADER_LEN);
-            let res = frame::Data::load(head, bytes.freeze());
-
-            // TODO: Should this always be connection level? Probably not...
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load DATA frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::Data::load(head, bytes.freeze())
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::Headers => header_block!(Headers, head, bytes),
         Kind::Reset => {
-            let res = frame::Reset::load(head, &bytes[frame::HEADER_LEN..]);
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load RESET frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::Reset::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::GoAway => {
-            let res = frame::GoAway::load(head, &bytes[frame::HEADER_LEN..]);
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load GO_AWAY frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::GoAway::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
+        }
+        Kind::PushPromise if decoder.server => {
+            bytes.advance(frame::HEADER_LEN);
+            frame::PushPromise::load(head, bytes, 0).map_err(|error| load_error(head, error))?;
+            return Err(decoder.fail(head.stream_id(), Reason::PROTOCOL_ERROR));
         }
         Kind::PushPromise => header_block!(PushPromise, head, bytes),
         Kind::Priority => {
             if head.stream_id() == 0 {
-                // Invalid stream identifier
-                proto_err!(conn: "invalid stream ID 0");
-                return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                return Err(load_error(head, frame::Error::InvalidStreamId));
             }
-
-            match frame::Priority::load(head, &bytes[frame::HEADER_LEN..]) {
-                Ok(frame) => frame.into(),
-                Err(frame::Error::InvalidDependencyId) => {
-                    // A stream cannot depend on itself. An endpoint MUST
-                    // treat this as a stream error (Section 5.4.2) of type
-                    // `PROTOCOL_ERROR`.
-                    let id = head.stream_id();
-                    proto_err!(stream: "PRIORITY invalid dependency ID; stream={:?}", id);
-                    return Err(Error::library_reset(id, Reason::PROTOCOL_ERROR));
-                }
-                Err(e) => {
-                    proto_err!(conn: "failed to load PRIORITY frame; err={:?};", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-                }
-            }
+            frame::Priority::load(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|error| load_error(head, error))?
+                .into()
         }
         Kind::Continuation => {
             let is_end_headers = (head.flag() & 0x4) == 0x4;
@@ -357,55 +338,27 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 }
             }
 
+            let id = head.stream_id();
+            let max_header_list_size = decoder.max_header_list_size;
+            partial
+                .frame
+                .check_fragment(bytes.len() - frame::HEADER_LEN, max_header_list_size)
+                .map_err(|error| decoder.fail_block(id, error))?;
+
             // Extend the buf
             if partial.buf.is_empty() {
                 partial.buf = bytes.split_off(frame::HEADER_LEN);
             } else {
-                if partial.frame.is_over_size() {
-                    // If there was left over bytes previously, they may be
-                    // needed to continue decoding, even though we will
-                    // be ignoring this frame. This is done to keep the HPACK
-                    // decoder state up-to-date.
-                    //
-                    // Still, we need to be careful, because if a malicious
-                    // attacker were to try to send a gigantic string, such
-                    // that it fits over multiple header blocks, we could
-                    // grow memory uncontrollably again, and that'd be a shame.
-                    //
-                    // Instead, we use a simple heuristic to determine if
-                    // we should continue to ignore decoding, or to tell
-                    // the attacker to go away.
-                    if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
-                        proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
-                        return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
-                    }
-                }
                 partial.buf.extend_from_slice(&bytes[frame::HEADER_LEN..]);
             }
 
             match partial.frame.load_hpack(
                 &mut partial.buf,
-                decoder.max_header_list_size,
+                max_header_list_size,
                 &mut decoder.hpack,
             ) {
-                Ok(_) => {}
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {}
-                Err(frame::Error::MalformedMessage) => {
-                    let id = head.stream_id();
-                    proto_err!(stream: "malformed CONTINUATION frame; stream={:?}", id);
-                    return Err(Error::library_reset(id, Reason::PROTOCOL_ERROR));
-                }
-                Err(frame::Error::HeaderListWayTooLarge) => {
-                    proto_err!(conn: "decoded CONTINUATION header list size over abuse limit");
-                    return Err(Error::library_go_away_data(
-                        Reason::ENHANCE_YOUR_CALM,
-                        "header_list_way_too_large",
-                    ));
-                }
-                Err(e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-                }
+                result => result.map_err(|error| decoder.fail_block(id, error))?,
             }
 
             if is_end_headers {
@@ -416,13 +369,40 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             }
         }
         Kind::Unknown => {
+            if decoder.expects_settings {
+                return Err(decoder.fail(head.stream_id(), Reason::PROTOCOL_ERROR));
+            }
             // Unknown frames are ignored
             return Ok(None);
         }
     };
 
+    if decoder.server {
+        match frame {
+            Frame::Settings(ref settings) if !settings.is_excessive() => {
+                decoder.expects_settings = false;
+            }
+            Frame::Settings(_) => return Err(decoder.fail(StreamId::ZERO, Reason::PROTOCOL_ERROR)),
+            _ if decoder.expects_settings => {
+                return Err(decoder.fail(head.stream_id(), Reason::PROTOCOL_ERROR));
+            }
+            _ => {}
+        }
+    }
+
     if let Frame::Headers(ref headers) = frame {
         decoder.update_fields_hint(headers.fields().keys_len());
+        if headers.is_malformed() {
+            proto_err!(stream: "malformed header block; stream={:?}", head.stream_id());
+            return Err(Error::library_reset(head.stream_id(), Reason::PROTOCOL_ERROR));
+        }
+    }
+
+    if let Frame::PushPromise(ref promise) = frame {
+        if promise.is_malformed() {
+            proto_err!(stream: "malformed header block; promised={:?}", promise.promised_id());
+            return Err(Error::library_reset(promise.promised_id(), Reason::PROTOCOL_ERROR));
+        }
     }
 
     Ok(Some(frame))
@@ -454,6 +434,25 @@ where
     }
 }
 
+/// Converts an error about the layout of a frame the way Go does.
+fn load_error(head: frame::Head, error: frame::Error) -> Error {
+    let stream = head.stream_id();
+    let about_stream = match (head.kind(), &error) {
+        (Kind::WindowUpdate, frame::Error::InvalidWindowUpdateValue) => !stream.is_zero(),
+        (Kind::Headers, frame::Error::TooMuchPadding) => true,
+        (_, frame::Error::InvalidDependencyId) => true,
+        // Go's framer runs out of input here and just closes the connection.
+        (_, frame::Error::Truncated) => return io::Error::from(io::ErrorKind::UnexpectedEof).into(),
+        _ => false,
+    };
+    proto_err!(conn: "failed to load frame; kind={:?}; err={:?}", head.kind(), error);
+    if about_stream {
+        Error::library_reset(stream, error.reason())
+    } else {
+        Error::library_go_away(error.reason())
+    }
+}
+
 fn map_err(err: io::Error) -> Error {
     if let io::ErrorKind::InvalidData = err.kind() {
         if let Some(custom) = err.get_ref() {
@@ -475,10 +474,10 @@ impl Continuable {
         }
     }
 
-    fn is_over_size(&self) -> bool {
+    fn check_fragment(&self, length: usize, max_header_list_size: usize) -> Result<(), frame::Error> {
         match *self {
-            Continuable::Headers(ref h) => h.is_over_size(),
-            Continuable::PushPromise(ref p) => p.is_over_size(),
+            Continuable::Headers(ref h) => h.check_fragment(length, max_header_list_size),
+            Continuable::PushPromise(ref p) => p.check_fragment(length, max_header_list_size),
         }
     }
 

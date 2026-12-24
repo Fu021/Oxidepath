@@ -27,8 +27,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, ProxyIo, Target, check_dialer_cycle, dial_endpoint_with, dial_via_proxy,
-        go_http2, quic,
+        BoxedProxyStream, ProxyIo, Target, buffer, check_dialer_cycle, dial_endpoint_with,
+        dial_via_proxy, go_http2, quic,
         statistics::make_id,
         trusttunnel::{CHECK_HOST, UDP_HEADER, UDP_HOST, decode_address, encode_address},
     },
@@ -592,8 +592,8 @@ impl AsyncWrite for TunnelStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.get_mut().inner {
-            Inner::H2(stream) => {
-                stream.reset();
+            Inner::H2(_) => {
+                buffer::close_whole();
                 Poll::Ready(Ok(()))
             }
             Inner::H3(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),

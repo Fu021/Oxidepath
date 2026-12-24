@@ -120,6 +120,9 @@ pub(super) struct Stream {
 
     /// Validate content-length headers
     pub content_length: ContentLength,
+
+    /// Whether the peer finished before sending all of the content it declared.
+    pub is_truncated: bool,
 }
 
 /// State related to validating a stream's content-length
@@ -201,6 +204,7 @@ impl Stream {
             push_task: None,
             pending_push_promises: store::Queue::new(),
             content_length: ContentLength::Omitted,
+            is_truncated: false,
         }
     }
 
@@ -220,6 +224,11 @@ impl Stream {
     /// a local reset.
     pub fn is_pending_reset_expiration(&self) -> bool {
         self.reset_at.is_some()
+    }
+
+    /// Whether the stream is closed and its last frame has been sent.
+    pub fn is_over(&self) -> bool {
+        self.state.is_closed() && !self.state.is_scheduled_reset() && self.pending_send.is_empty()
     }
 
     /// Returns true if frames for this stream are ready to be sent over the wire

@@ -88,6 +88,9 @@ struct Inner {
 
     /// The number of stream refs to this shared state.
     refs: usize,
+
+    /// Whether a response asked to close the connection once all streams are done.
+    is_closing: bool,
 }
 
 #[derive(Debug)]
@@ -163,6 +166,14 @@ where
                 send_buffer: self.send_buffer.clone(),
             }
         })
+    }
+
+    /// Counts `id` as processed because the connection fails while handling its frame.
+    pub fn fail_connection(&mut self, id: StreamId) {
+        let mut me = self.inner.lock().unwrap();
+        if me.counts.peer().is_server() {
+            me.actions.recv.raise_last_processed_id(id);
+        }
     }
 
     /// Count a refused stream toward the local error reset limit.
@@ -417,6 +428,10 @@ impl<B> DynStreams<'_, B> {
         me.recv_go_away(self.send_buffer, frame)
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.inner.lock().unwrap().is_closing
+    }
+
     pub fn last_processed_id(&self) -> StreamId {
         self.inner.lock().unwrap().actions.recv.last_processed_id()
     }
@@ -437,11 +452,12 @@ impl<B> DynStreams<'_, B> {
         me.recv_eof(self.send_buffer, clear_pending_accept)
     }
 
+    /// Resets a stream, unless it has no state and the connection has to send the frame itself.
     pub fn send_reset(
         &mut self,
         id: StreamId,
         reason: Reason,
-    ) -> Result<(), crate::proto::error::GoAway> {
+    ) -> Result<bool, crate::proto::error::GoAway> {
         let mut me = self.inner.lock().unwrap();
         me.send_reset(self.send_buffer, id, reason)
     }
@@ -464,6 +480,7 @@ impl Inner {
             },
             store: Store::new(),
             refs: 1,
+            is_closing: false,
         }))
     }
 
@@ -532,6 +549,17 @@ impl Inner {
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
 
+        if peer.is_server() {
+            if stream.is_over() {
+                // Go forgets a stream once its last frame is out and takes this for a new one.
+                proto_err!(conn: "recv_headers: stream {:?} is closed", id);
+                return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+            }
+            if stream.state.is_recv_end_stream() && !stream.state.is_reset() {
+                return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
+            }
+        }
+
         if stream.state.is_local_error() {
             // Locally reset streams must ignore frames "for some time".
             // This is because the remote may have sent trailers before
@@ -549,36 +577,17 @@ impl Inner {
                 stream.state
             );
 
-            let res = if stream.state.is_recv_headers() {
+            let res = if peer.is_server()
+                && stream.state.is_recv_headers()
+                && frame.depends_on_itself()
+            {
+                proto_err!(stream: "recv_headers: stream {:?} depends on itself", stream.id);
+                Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR))
+            } else if stream.state.is_recv_headers() {
                 match actions.recv.recv_headers(frame, stream, counts) {
                     Ok(()) => Ok(()),
                     Err(RecvHeaderBlockError::Oversize) => {
-                        if peer.is_server() {
-                            let mut resp = frame::Headers::new(
-                                stream.id,
-                                frame::Pseudo::response(
-                                    ::http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                                ),
-                                HeaderMap::new(),
-                            );
-                            resp.set_end_stream();
-                            let mut send_buffer = send_buffer.inner.lock().unwrap();
-                            let sent = actions.send.send_headers(
-                                resp, &mut send_buffer, stream, counts, &mut actions.task);
-                            debug_assert!(sent.is_ok(), "oversize response should not fail");
-
-                            actions.send.schedule_implicit_reset(
-                                stream,
-                                Reason::PROTOCOL_ERROR,
-                                counts,
-                                &mut actions.task);
-
-                            actions.recv.enqueue_reset_expiration(stream, counts);
-
-                            Ok(())
-                        } else {
-                            Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR))
-                        }
+                        Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR))
                     },
                     Err(RecvHeaderBlockError::State(err)) => Err(err),
                 }
@@ -590,7 +599,12 @@ impl Inner {
                     return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
                 }
 
-                actions.recv.recv_trailers(frame, stream)
+                if peer.is_server() && *frame.pseudo() != frame::Pseudo::default() {
+                    proto_err!(stream: "recv_headers: pseudo header in trailers; stream={:?}", stream.id);
+                    return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+                }
+
+                actions.recv.recv_trailers(frame, stream, counts)
             };
 
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
@@ -606,6 +620,15 @@ impl Inner {
         frame: frame::Data,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
+
+        if peer.is_server()
+            && !self.actions.recv.has_connection_window(frame.flow_controlled_len())
+            && (id > self.actions.recv.max_stream_id()
+                || self.actions.may_have_forgotten_stream(peer, id))
+        {
+            proto_err!(stream: "recv_data: connection window exceeded; stream={:?}", id);
+            return Err(Error::library_reset(id, Reason::FLOW_CONTROL_ERROR));
+        }
 
         let stream = match self.store.find_mut(&id) {
             Some(stream) => stream,
@@ -648,13 +671,23 @@ impl Inner {
 
         let actions = &mut self.actions;
 
+        if peer.is_server()
+            && (stream.is_over()
+                || stream.state.is_recv_end_stream() && !stream.state.is_reset())
+        {
+            actions
+                .recv
+                .ignore_data(frame.flow_controlled_len() as WindowSize)?;
+            return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
+        }
+
         self.counts.transition(stream, |counts, stream| {
             let sz = frame.flow_controlled_len();
             let is_end_stream = frame.is_end_stream();
             let payload_len = frame.payload().len();
             let res = actions
                 .recv
-                .recv_data(frame, stream)
+                .recv_data(frame, stream, peer.is_server())
                 .and_then(|accounting| {
                     // Final DATA frames and empty frames using the stream's allowance
                     // are exempt from the connection-wide accounting.
@@ -741,6 +774,10 @@ impl Inner {
         frame: frame::WindowUpdate,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
+
+        if self.counts.peer().is_server() && id > self.actions.recv.max_stream_id() {
+            return Ok(());
+        }
 
         let mut send_buffer = send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
@@ -1037,9 +1074,11 @@ impl Inner {
         send_buffer: &SendBuffer<B>,
         id: StreamId,
         reason: Reason,
-    ) -> Result<(), crate::proto::error::GoAway> {
+    ) -> Result<bool, crate::proto::error::GoAway> {
+        let is_server = self.counts.peer().is_server();
         let key = match self.store.find_entry(id) {
             Entry::Occupied(e) => e.key(),
+            Entry::Vacant(_) if is_server => return Ok(false),
             Entry::Vacant(e) => {
                 // Resetting a stream we don't know about? That could be OK...
                 //
@@ -1070,15 +1109,20 @@ impl Inner {
         };
 
         let stream = self.store.resolve(key);
+        if is_server && stream.is_over() {
+            return Ok(false);
+        }
         let mut send_buffer = send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
-        self.actions.send_reset(
-            stream,
-            reason,
-            Initiator::Library,
-            &mut self.counts,
-            send_buffer,
-        )
+        self.actions
+            .send_reset(
+                stream,
+                reason,
+                Initiator::Library,
+                &mut self.counts,
+                send_buffer,
+            )
+            .map(|()| true)
     }
 }
 
@@ -1312,6 +1356,23 @@ impl<B> StreamRef<B> {
         response.extensions_mut().clear();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
+
+        // Go turns the header into a GOAWAY.
+        if let Some(value) = response.headers().get(http::header::CONNECTION) {
+            me.is_closing |= value == "close";
+            // `HeaderMap::remove` would change the order of the other fields.
+            let mut fields = std::mem::take(response.headers_mut());
+            let mut name = None;
+            for (next, value) in fields.drain() {
+                name = next.or(name);
+                match &name {
+                    Some(name) if name != http::header::CONNECTION => {
+                        response.headers_mut().append(name, value);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         let stream = me.store.resolve(self.opaque.key);
         let actions = &mut me.actions;

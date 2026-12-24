@@ -1,19 +1,12 @@
 //! Coordination server client: `/key`, the ts2021 Noise upgrade and HTTP/2 requests on it.
-use std::{
-    io,
-    net::IpAddr,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     time::timeout,
 };
 
@@ -27,7 +20,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     outbound::Dialing,
-    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy},
+    tunnel::{BoxedProxyStream, Target, dial_endpoint_with, dial_via_proxy, prefixed::Prefixed},
 };
 
 const UPGRADE: &str = "tailscale-control-protocol";
@@ -217,58 +210,6 @@ pub(super) async fn server_key(dial: &Dial, url: &ControlUrl) -> io::Result<Mach
     }
 }
 
-/// A stream with already-buffered bytes replayed first.
-pub(super) struct Prefixed<T> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: T,
-}
-
-impl<T> Prefixed<T> {
-    pub(super) fn new(prefix: Vec<u8>, inner: T) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for Prefixed<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.offset < this.prefix.len() {
-            let take = buf.remaining().min(this.prefix.len() - this.offset);
-            buf.put_slice(&this.prefix[this.offset..this.offset + take]);
-            this.offset += take;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
 type NoiseStream = Prefixed<noise::Conn<BufReader<BoxedProxyStream>>>;
 
 /// An HTTP/2 client multiplexed over one Noise connection.
@@ -351,7 +292,7 @@ async fn upgrade(
         }
         let mut payload = vec![0u8; length];
         conn.read_exact(&mut payload).await?;
-        Ok(Prefixed::new(Vec::new(), conn))
+        Ok(Prefixed::new(Bytes::new(), conn))
     } else {
         Ok(Prefixed::new(header.to_vec(), conn))
     }

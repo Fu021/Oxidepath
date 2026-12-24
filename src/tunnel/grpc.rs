@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use axum::http::{Method, Request, Response, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use futures_util::Stream as StreamSource;
 use h2::{RecvStream, SendStream, client::ResponseFuture, server::SendResponse};
 use hyper::body::{Buf, Bytes};
@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::{
     buffer,
     go_http1::{self, Answer, Route},
+    go_http2,
 };
 
 pub(crate) const CONTENT_TYPE: &str = "application/grpc";
@@ -34,7 +35,7 @@ pub(crate) fn service_path(service: &str) -> String {
 /// 接受 gRPC 请求。其他请求按 Go 的 `ServeMux` 应答，此时返回 `None`。
 pub(crate) fn accept(
     request: Request<RecvStream>,
-    mut response: SendResponse<Bytes>,
+    response: SendResponse<Bytes>,
     path: &str,
     websocket_path: &str,
 ) -> io::Result<Option<Stream>> {
@@ -50,29 +51,8 @@ pub(crate) fn accept(
         // HTTP/2 不能升级为 WebSocket。
         Route::Matched => Answer::text(400, "Bad Request"),
     };
-    let body = Bytes::from(answer.body.clone());
-    let mut send = response
-        .send_response(http2_head(&answer)?, body.is_empty())
-        .map_err(io::Error::other)?;
-    if !body.is_empty() {
-        send.send_data(body, true).map_err(io::Error::other)?;
-    }
+    go_http2::answer(&answer, response)?;
     Ok(None)
-}
-
-/// 应答头，字段顺序与 Go 的 HTTP/2 服务端相同。
-fn http2_head(answer: &Answer) -> io::Result<Response<()>> {
-    let mut response = Response::builder().status(answer.status);
-    for (name, value) in &answer.headers {
-        response = response.header(*name, value);
-    }
-    if let Some(length) = answer.length {
-        response = response.header(header::CONTENT_LENGTH, length);
-    }
-    response
-        .header(header::DATE, go_http1::date())
-        .body(())
-        .map_err(io::Error::other)
 }
 
 pub(crate) fn matches_request(request: &Request<impl Sized>) -> bool {
@@ -133,7 +113,7 @@ impl Stream {
                 length: end.then_some(0),
             };
             let send = response
-                .send_response(http2_head(&head)?, end)
+                .send_response(go_http2::answer_head(&head)?, end)
                 .map_err(io::Error::other)?;
             self.outgoing = Outgoing::Open(send);
         }
@@ -335,10 +315,8 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.send_closed {
-            ready!(self.poll_send(context))?;
-            self.finish()?;
-        }
+        ready!(self.poll_send(context))?;
+        buffer::close_whole();
         Poll::Ready(Ok(()))
     }
 }

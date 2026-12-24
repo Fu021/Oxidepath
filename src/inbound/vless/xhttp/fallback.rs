@@ -6,18 +6,17 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use hyper_util::rt::TokioIo;
-use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::{
     inbound::websocket,
     tunnel::{
         go_http1::{self, Route},
         grpc,
-        websocket::Websocket,
+        websocket::{Role, Websocket},
     },
 };
 
-use super::{Application, answered, plain_error};
+use super::{Application, plain_error};
 
 impl Application {
     pub(super) fn fallback(self, mut request: Request<Body>, path: &str) -> Response<Body> {
@@ -51,7 +50,7 @@ impl Application {
             uri.path(),
             uri.query(),
         ) {
-            return answered(answer);
+            return answer.into_response();
         }
         // mihomo v1.19.35 rejects requests without a WebSocket upgrade before checking for HTTP/2.
         let upgrade = request
@@ -101,7 +100,7 @@ impl Application {
                 if raw {
                     self.relay(transport, early_data).await;
                 } else {
-                    let transport = Websocket::new(transport, Role::Server).await;
+                    let transport = Websocket::new(transport, Role::Server);
                     self.relay(transport, early_data).await;
                 }
             }

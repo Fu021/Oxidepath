@@ -5,7 +5,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_rustls::rustls::{ClientConfig, version::TLS13};
 
-use crate::tunnel::Target;
+use crate::tunnel::{Target, buffer};
 
 use super::{
     BUFFER_SIZE, Client, Dialer, Mode, RequestBody, RequestKind, Requests, http1_upload, invalid,
@@ -101,7 +101,7 @@ impl H3Endpoint {
             match dialer.quic(address, &tls, &self.servername).await {
                 Ok((endpoint, connection)) => {
                     let (mut driver, sender) =
-                        h3::client::new(h3_quinn::Connection::new(connection))
+                        h3::client::new(h3_quinn::Connection::new(connection.clone()))
                             .await
                             .map_err(io::Error::other)?;
                     let driver = tokio::spawn(async move {
@@ -109,6 +109,7 @@ impl H3Endpoint {
                     });
                     let session = Session {
                         sender,
+                        connection,
                         driver,
                         _endpoint: endpoint,
                     };
@@ -123,12 +124,15 @@ impl H3Endpoint {
 
 pub(super) struct Session {
     sender: Sender,
+    connection: quinn::Connection,
     driver: JoinHandle<()>,
     _endpoint: quinn::Endpoint,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 先于 `h3` 关闭，免得它附上自己的原因文字。
+        self.connection.close(0u32.into(), b"");
         self.driver.abort();
     }
 }
@@ -178,6 +182,7 @@ fn quic_config(tls: ClientConfig, keep_alive: i64) -> io::Result<quinn::ClientCo
 
 pub(in crate::outbound) struct Stream {
     inner: DuplexStream,
+    drained: super::Drained,
     tasks: JoinSet<io::Result<()>>,
     _sessions: [Option<Arc<Session>>; 2],
     _leases: [Option<reuse::Lease>; 2],
@@ -196,6 +201,7 @@ impl Stream {
         let mut tasks = JoinSet::new();
         let (inner, bridge) = duplex(BUFFER_SIZE);
         let (input, output) = tokio::io::split(bridge);
+        let (input, drained) = super::Input::new(input);
         let requests = &client.requests;
         match client.mode {
             Mode::StreamOne => match upload {
@@ -269,6 +275,7 @@ impl Stream {
         }
         Ok(Self {
             inner,
+            drained,
             tasks,
             _sessions: sessions,
             _leases: [None, None],
@@ -284,7 +291,7 @@ async fn run_upload(
     upload: Link,
     mode: Mode,
     requests: Arc<Requests>,
-    input: tokio::io::ReadHalf<DuplexStream>,
+    input: impl AsyncRead + Send + Unpin + 'static,
     session: String,
     max_post_bytes: RangeInclusive<usize>,
     post_interval_ms: RangeInclusive<usize>,
@@ -375,7 +382,7 @@ async fn start(sender: &mut Sender, request: Request<RequestBody>) -> io::Result
 
 async fn send_stream(
     mut sender: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-    mut input: tokio::io::ReadHalf<DuplexStream>,
+    mut input: impl AsyncRead + Send + Unpin + 'static,
 ) -> io::Result<()> {
     let mut buffer = vec![0; BUFFER_SIZE];
     loop {
@@ -432,7 +439,7 @@ async fn discard_stream(mut receive: Receive, require_ok: bool) -> io::Result<()
 async fn packet_upload(
     mut sender: Sender,
     requests: Arc<Requests>,
-    mut input: tokio::io::ReadHalf<DuplexStream>,
+    mut input: impl AsyncRead + Send + Unpin + 'static,
     session: String,
     limit: usize,
     interval: RangeInclusive<usize>,
@@ -519,6 +526,10 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+        let stream = self.get_mut();
+        ready!(Pin::new(&mut stream.inner).poll_shutdown(context))?;
+        ready!(stream.drained.poll(context));
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }

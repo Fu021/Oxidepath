@@ -45,8 +45,8 @@ where
     /// Pending GOAWAY frames to write.
     go_away: GoAway,
 
-    /// A refused stream to reset before receiving another frame.
-    pending_refusal: Option<StreamId>,
+    /// A stream without state to reset before receiving another frame.
+    pending_reset: Option<(StreamId, Reason)>,
 
     /// Ping/pong handler
     ping_pong: PingPong,
@@ -74,6 +74,8 @@ struct DynConnection<'a, B: Buf = Bytes> {
     error: &'a mut Option<frame::GoAway>,
 
     ping_pong: &'a mut PingPong,
+
+    pending_reset: &'a mut Option<(StreamId, Reason)>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +173,7 @@ where
                 state: State::Open,
                 error: None,
                 go_away: GoAway::new(),
-                pending_refusal: None,
+                pending_reset: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
                 streams,
@@ -238,14 +240,14 @@ where
             .inner
             .settings
             .poll_send(cx, &mut self.codec, &mut self.inner.streams))?;
-        if let Some(id) = self.inner.pending_refusal {
+        if let Some((id, reason)) = self.inner.pending_reset {
             // Keep the refusal pending if making room requires socket progress.
             ready!(self.codec.poll_ready(cx))?;
             self.inner.streams.count_pending_refusal()?;
             self.codec
-                .buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
+                .buffer(frame::Reset::new(id, reason).into())
                 .expect("invalid RST_STREAM frame");
-            self.inner.pending_refusal = None;
+            self.inner.pending_reset = None;
         }
 
         Poll::Ready(Ok(()))
@@ -399,6 +401,14 @@ where
         // second (and thus, the clock wouldn't have changed enough to matter).
         self.clear_expired_reset_streams();
 
+        {
+            let mut connection = self.inner.as_dyn();
+            if connection.streams.is_closing() && !connection.go_away.is_going_away() {
+                let last_processed_id = connection.streams.last_processed_id();
+                connection.go_away(last_processed_id, Reason::NO_ERROR);
+            }
+        }
+
         loop {
             // First, ensure that the `Connection` is able to receive a frame
             //
@@ -424,11 +434,22 @@ where
             }
             ready!(self.poll_ready(cx))?;
 
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
+            let frame = match ready!(Pin::new(&mut self.codec).poll_next(cx)) {
+                Some(Ok(frame)) => Some(frame),
+                Some(Err(error)) => {
+                    self.inner
+                        .streams
+                        .fail_connection(self.codec.failed_stream());
+                    return Poll::Ready(Err(error));
+                }
+                None => None,
+            };
+            let id = frame.as_ref().map_or(StreamId::ZERO, Frame::stream_id);
+            let received = self.inner.as_dyn().recv_frame(frame);
+            if matches!(received, Err(Error::GoAway(..))) {
+                self.inner.streams.fail_connection(id);
+            }
+            match received? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,
@@ -437,8 +458,14 @@ where
                     )?;
                 }
                 ReceivedFrame::Refused(id) => {
-                    debug_assert!(self.inner.pending_refusal.is_none());
-                    self.inner.pending_refusal = Some(id);
+                    debug_assert!(self.inner.pending_reset.is_none());
+                    // Go only blames the peer once it has acknowledged the limit.
+                    let reason = if P::r#dyn().is_server() && self.inner.settings.is_synced() {
+                        Reason::PROTOCOL_ERROR
+                    } else {
+                        Reason::REFUSED_STREAM
+                    };
+                    self.inner.pending_reset = Some((id, reason));
                 }
                 ReceivedFrame::Continue => (),
                 ReceivedFrame::Done => {
@@ -465,6 +492,7 @@ where
             streams,
             error,
             ping_pong,
+            pending_reset,
             ..
         } = self;
         let streams = streams.as_dyn();
@@ -474,6 +502,7 @@ where
             streams,
             error,
             ping_pong,
+            pending_reset,
         }
     }
 }
@@ -536,7 +565,8 @@ where
                 debug_assert_eq!(initiator, Initiator::Library);
                 tracing::trace!(?id, ?reason, ?initiator, "stream error");
                 match self.streams.send_reset(id, reason) {
-                    Ok(()) => (),
+                    Ok(true) => (),
+                    Ok(false) => *self.pending_reset = Some((id, reason)),
                     Err(crate::proto::error::GoAway { debug_data, reason }) => {
                         self.handle_go_away(reason, debug_data, Initiator::Library);
                     }
@@ -594,6 +624,11 @@ where
 
         // Reset all active streams
         self.streams.handle_error(e);
+        if self.streams.is_server() && self.go_away.is_going_away() {
+            // Go sends a single GOAWAY, whatever happens after it.
+            *self.state = State::Closing(reason, initiator);
+            return;
+        }
         self.go_away_now_data(reason, debug_data);
     }
 
@@ -634,6 +669,11 @@ where
                 // transition to GoAway.
                 self.streams.recv_go_away(&frame)?;
                 *self.error = Some(frame);
+                // Go's server answers with its own GOAWAY at once.
+                if self.streams.is_server() && !self.go_away.is_going_away() {
+                    let last_processed_id = self.streams.last_processed_id();
+                    self.go_away(last_processed_id, Reason::NO_ERROR);
+                }
             }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");

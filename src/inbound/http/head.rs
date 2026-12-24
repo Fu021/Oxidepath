@@ -19,6 +19,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// when reading but refuses to send, so mihomo answers such requests with `502`.
 pub(super) const UNSENDABLE: &str = "x-oxidepath-unsendable-header";
 
+/// Added when Go would ask the origin to close the connection after the response.
+pub(super) const CLOSING: &str = "x-oxidepath-closing-request";
+
 pub(super) enum Head {
     Incomplete,
     Invalid,
@@ -145,7 +148,11 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
     let mut head = Vec::with_capacity(consumed + 64);
     head.extend_from_slice(method);
     head.push(b' ');
-    head.extend_from_slice(target);
+    if connect {
+        head.extend_from_slice(target);
+    } else {
+        write_target(target, &mut head);
+    }
     head.extend_from_slice(if at_least_11 {
         b" HTTP/1.1\r\n"
     } else {
@@ -158,6 +165,15 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
     let keep_alive = named("proxy-connection")
         .next()
         .is_some_and(|field| trim(&field.value).eq_ignore_ascii_case(b"keep-alive"));
+    let connection_has = |token: &[u8]| {
+        named("connection").any(|field| {
+            field
+                .value
+                .split(|&byte| byte == b',')
+                .any(|value| trim(value).eq_ignore_ascii_case(token))
+        })
+    };
+    let closing = connection_has(b"close") || version == (1, 0) && !connection_has(b"keep-alive");
     for field in &fields {
         let name = field.name.as_slice();
         if keep_alive && name.eq_ignore_ascii_case(b"connection") {
@@ -179,7 +195,9 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
             unsendable = true;
             continue;
         }
-        if name.eq_ignore_ascii_case(UNSENDABLE.as_bytes())
+        if [UNSENDABLE, CLOSING]
+            .iter()
+            .any(|own| name.eq_ignore_ascii_case(own.as_bytes()))
             || name.eq_ignore_ascii_case(b"transfer-encoding") && !at_least_11
         {
             continue;
@@ -198,6 +216,14 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
     // hyper reads HTTP/1.0 persistence only from `Connection`.
     if keep_alive && !at_least_11 {
         head.extend_from_slice(b"Connection: keep-alive\r\n");
+    }
+    if !connect && !upgrade {
+        if closing {
+            head.extend_from_slice(CLOSING.as_bytes());
+            head.extend_from_slice(b": 1\r\n");
+        }
+        // hyper relays trailers only to clients that announce them, unlike Go.
+        head.extend_from_slice(b"TE: trailers\r\n");
     }
     if unsendable {
         head.extend_from_slice(UNSENDABLE.as_bytes());
@@ -301,6 +327,60 @@ fn request_target(target: &[u8], connect: bool) -> Option<Target> {
         rest
     };
     percent_valid(path).then_some(Target::Sendable)
+}
+
+/// Writes a valid target the way Go sends it. Go leaves the query alone, but hyper takes no
+/// `"`, `<`, `>` or broken UTF-8 there, so these are escaped.
+fn write_target(target: &[u8], output: &mut Vec<u8>) {
+    let query = target
+        .iter()
+        .position(|&byte| byte == b'?')
+        .unwrap_or(target.len());
+    let (location, query) = target.split_at(query);
+    let path = match split_scheme(location) {
+        Some((scheme, rest)) if !scheme.is_empty() && rest.starts_with(b"//") => {
+            let start = location.len() - rest.len() + 2;
+            location[start..]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(location.len(), |end| start + end)
+        }
+        _ => 0,
+    };
+    output.extend_from_slice(&location[..path]);
+    write_path(&location[path..], output);
+    let broken = std::str::from_utf8(query).is_err();
+    for &byte in query {
+        if matches!(byte, b'"' | b'<' | b'>') || broken && byte >= 0x80 {
+            write_escaped(byte, output);
+        } else {
+            output.push(byte);
+        }
+    }
+}
+
+/// Go's `URL.EscapedPath`: a path with only acceptable bytes stays as written, any other is
+/// decoded and escaped again.
+fn write_path(path: &[u8], output: &mut Vec<u8>) {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&byte);
+    if path
+        .iter()
+        .all(|&byte| plain(byte) || b"!'()*[]%".contains(&byte))
+    {
+        output.extend_from_slice(path);
+        return;
+    }
+    for byte in percent_encoding::percent_decode(path) {
+        if plain(byte) {
+            output.push(byte);
+        } else {
+            write_escaped(byte, output);
+        }
+    }
+}
+
+fn write_escaped(byte: u8, output: &mut Vec<u8>) {
+    output.extend_from_slice(percent_encoding::percent_encode_byte(byte).as_bytes());
 }
 
 /// Splits a URI scheme like Go's `getScheme`; a target without one has an empty scheme.
@@ -652,7 +732,8 @@ mod tests {
         assert_eq!(framing, Framing::Length(0));
         assert_eq!(
             head,
-            format!("GET http://a/ HTTP/1.1\r\nY: b c\r\n{UNSENDABLE}: 1\r\n\r\n").as_bytes()
+            format!("GET http://a/ HTTP/1.1\r\nY: b c\r\nTE: trailers\r\n{UNSENDABLE}: 1\r\n\r\n")
+                .as_bytes()
         );
         let (head, framing) = ready(
             b"POST http://a/ HTTP/1.0\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\n",
@@ -660,7 +741,8 @@ mod tests {
         assert_eq!(framing, Framing::Length(3));
         assert_eq!(
             head,
-            b"POST http://a/ HTTP/1.0\r\nContent-Length: 3\r\n\r\n"
+            format!("POST http://a/ HTTP/1.0\r\nContent-Length: 3\r\n{CLOSING}: 1\r\nTE: trailers\r\n\r\n")
+                .as_bytes()
         );
         let (head, framing) = ready(
             b"POST http://a/ HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\nContent-Length: 3\r\n\r\n",
@@ -668,8 +750,24 @@ mod tests {
         assert_eq!(framing, Framing::Chunked);
         assert_eq!(
             head,
-            b"POST http://a/ HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\n\r\n"
+            b"POST http://a/ HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\nTE: trailers\r\n\r\n"
         );
         assert_eq!(ready(b"CONNECT a:1 HTTP/1.1\r\n\r\n").1, Framing::Through);
+    }
+
+    #[test]
+    fn targets_follow_go_escaping() {
+        for (target, sent) in [
+            ("http://a/b%2fc(d)[e]", "http://a/b%2fc(d)[e]"),
+            ("http://a/b%2fc(d)|e", "http://a/b/c%28d%29%7Ce"),
+            ("http://a/\u{e9}#f", "http://a/%C3%A9%23f"),
+            ("http://a?q=<\"|{}^`>#", "http://a?q=%3C%22|{}^`%3E#"),
+            ("/plain?\u{e9}", "/plain?\u{e9}"),
+            ("http://[::1]:80/x y", "http://[::1]:80/x%20y"),
+        ] {
+            let mut output = Vec::new();
+            write_target(target.as_bytes(), &mut output);
+            assert_eq!(String::from_utf8(output).unwrap(), sent);
+        }
     }
 }

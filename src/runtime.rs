@@ -209,6 +209,10 @@ pub async fn run(
     {
         logging::print(LogLevel::Error, &format!("post-down script error: {error}"));
     }
+    let snapshot = runtime.snapshot();
+    if let Some(resolver) = &snapshot.resolver {
+        resolver.save_fake_ip(snapshot.config.log_level() >= LogLevel::Warning);
+    }
     result
 }
 

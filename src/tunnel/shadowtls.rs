@@ -23,6 +23,8 @@ const RECORD_HEADER: usize = 5;
 const APPLICATION_DATA: u8 = 23;
 const MAX_PAYLOAD: usize = 16_384;
 const PROOF_LEN: usize = 8;
+const ALERT: u8 = 21;
+const ALERT_LEN: usize = 31;
 
 pub(crate) struct V2Handshake<Io = TcpStream> {
     framed: Framed<Io, HandshakeRecords>,
@@ -129,6 +131,11 @@ pub(crate) trait RecordCodec:
     Decoder<Item = Bytes, Error = io::Error> + for<'a> Encoder<&'a [u8], Error = io::Error> + Unpin
 {
     fn max_payload(&self) -> usize;
+
+    /// 读取因 `end` 结束时写给对端的告警。
+    fn alert(&self, _end: Option<&io::Error>) -> Option<[u8; ALERT_LEN]> {
+        None
+    }
 }
 
 impl<Codec: RecordCodec, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for RecordStream<Codec, Io> {
@@ -141,10 +148,19 @@ impl<Codec: RecordCodec, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for Recor
             return Poll::Ready(Ok(()));
         }
         while self.received.is_empty() {
-            let Some(record) = ready!(Pin::new(&mut self.framed).poll_next(context)) else {
-                return Poll::Ready(Ok(()));
+            let error = match ready!(Pin::new(&mut self.framed).poll_next(context)) {
+                Some(Ok(record)) => {
+                    self.received = record;
+                    continue;
+                }
+                Some(Err(error)) => Some(error),
+                None => None,
             };
-            self.received = record?;
+            if let Some(alert) = self.framed.codec().alert(error.as_ref()) {
+                self.framed.write_buffer_mut().extend_from_slice(&alert);
+                let _ = Pin::new(&mut self.framed).poll_flush(context);
+            }
+            return Poll::Ready(error.map_or(Ok(()), Err));
         }
         let length = output.remaining().min(self.received.len());
         output.put_slice(&self.received.split_to(length));
@@ -212,6 +228,22 @@ impl Decoder for Records {
             return Ok(Some(record));
         }
         Ok(None)
+    }
+
+    /// 结束在记录中途时，已经到达的内容照常交付。
+    fn decode_eof(&mut self, buffer: &mut BytesMut) -> io::Result<Option<Bytes>> {
+        if let Some(record) = self.decode(buffer)? {
+            return Ok(Some(record));
+        }
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        if buffer.len() < RECORD_HEADER || buffer[0] != APPLICATION_DATA || self.outer_tls.is_some()
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let payload = buffer.split().split_off(RECORD_HEADER).freeze();
+        Ok((!payload.is_empty()).then_some(payload))
     }
 }
 

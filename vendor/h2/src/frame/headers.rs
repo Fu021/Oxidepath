@@ -14,7 +14,6 @@ use std::ops::ControlFlow;
 
 type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
 
-const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
 
 /// Header frame
 ///
@@ -97,6 +96,9 @@ struct HeaderBlock {
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
+    /// Whether a field was not allowed.
+    is_malformed: bool,
+
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
     pseudo: Pseudo,
@@ -125,6 +127,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -142,6 +145,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -164,7 +168,7 @@ impl Headers {
         // Read the padding length
         if flags.is_padded() {
             if src.is_empty() {
-                return Err(Error::MalformedMessage);
+                return Err(Error::Truncated);
             }
             pad = src[0] as usize;
 
@@ -175,13 +179,9 @@ impl Headers {
         // Read the stream dependency
         let stream_dep = if flags.is_priority() {
             if src.len() < 5 {
-                return Err(Error::MalformedMessage);
+                return Err(Error::Truncated);
             }
             let stream_dep = StreamDependency::load(&src[..5])?;
-
-            if stream_dep.dependency_id() == head.stream_id() {
-                return Err(Error::InvalidDependencyId);
-            }
 
             // Drop the next 5 bytes
             src.advance(5);
@@ -207,6 +207,7 @@ impl Headers {
                 fields: HeaderMap::with_capacity(capacity),
                 field_size: 0,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -226,6 +227,23 @@ impl Headers {
 
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
+    }
+
+    /// A stream cannot depend on itself. This only concerns the stream, the header block has
+    /// to be decoded nevertheless.
+    pub fn depends_on_itself(&self) -> bool {
+        self.stream_dep
+            .as_ref()
+            .is_some_and(|dependency| dependency.dependency_id() == self.stream_id)
+    }
+
+    pub fn check_fragment(&self, length: usize, max_header_list_size: usize) -> Result<(), Error> {
+        self.header_block
+            .check_fragment(length, max_header_list_size)
+    }
+
+    pub fn is_malformed(&self) -> bool {
+        self.header_block.is_malformed
     }
 
     pub fn is_end_headers(&self) -> bool {
@@ -367,6 +385,7 @@ impl PushPromise {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo,
             },
             promised_id,
@@ -425,7 +444,7 @@ impl PushPromise {
         // Read the padding length
         if flags.is_padded() {
             if src.is_empty() {
-                return Err(Error::MalformedMessage);
+                return Err(Error::Truncated);
             }
 
             // TODO: Ensure payload is sized correctly
@@ -436,7 +455,7 @@ impl PushPromise {
         }
 
         if src.len() < 5 {
-            return Err(Error::MalformedMessage);
+            return Err(Error::Truncated);
         }
 
         let (promised_id, _) = StreamId::parse(&src[..4]);
@@ -458,6 +477,7 @@ impl PushPromise {
                 fields: HeaderMap::with_capacity(capacity),
                 field_size: 0,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -477,6 +497,15 @@ impl PushPromise {
 
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
+    }
+
+    pub fn check_fragment(&self, length: usize, max_header_list_size: usize) -> Result<(), Error> {
+        self.header_block
+            .check_fragment(length, max_header_list_size)
+    }
+
+    pub fn is_malformed(&self) -> bool {
+        self.header_block.is_malformed
     }
 
     pub fn promised_id(&self) -> StreamId {
@@ -867,24 +896,13 @@ impl HeaderBlock {
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
         let mut reg = !self.fields.is_empty();
-        let mut malformed = false;
-        let mut header_list_way_too_large = false;
         let mut headers_size = self.calculate_header_list_size();
-        let max_header_list_abuse_size =
-            max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER);
 
         macro_rules! check_size {
             () => {{
-                if headers_size > max_header_list_abuse_size {
-                    tracing::trace!("load_hpack; header list size over abuse max");
-                    header_list_way_too_large = true;
-                    ControlFlow::Break(())
-                } else {
-                    if headers_size >= max_header_list_size && !self.is_over_size {
-                        tracing::trace!("load_hpack; header list size over max");
-                        self.is_over_size = true;
-                    }
-                    ControlFlow::Continue(())
+                if headers_size > max_header_list_size && !self.is_over_size {
+                    tracing::trace!("load_hpack; header list size over max");
+                    self.is_over_size = true;
                 }
             }};
         }
@@ -893,17 +911,15 @@ impl HeaderBlock {
             ($field:ident, $val:expr) => {{
                 if reg {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
-                    malformed = true;
+                    self.is_malformed = true;
                 } else if self.pseudo.$field.is_some() {
                     tracing::trace!("load_hpack; header malformed -- repeated pseudo");
-                    malformed = true;
+                    self.is_malformed = true;
                 } else {
                     let __val = $val;
                     headers_size +=
                         decoded_header_size(stringify!($field).len() + 1, __val.as_str().len());
-                    if check_size!().is_break() {
-                        return ControlFlow::Break(());
-                    }
+                    check_size!();
                     if !self.is_over_size {
                         self.pseudo.$field = Some(__val);
                     }
@@ -917,44 +933,24 @@ impl HeaderBlock {
         // the headers. A malformed header frame is a stream level error, but
         // the hpack state is connection level. In order to maintain correct
         // state for other streams, the hpack decoding process must complete.
-        let res = decoder.decode(&mut cursor, |header| {
+        decoder.decode(&mut cursor, |header| {
             use crate::hpack::Header::*;
 
             match header {
                 Field { name, value } => {
-                    // Connection level header fields are not supported and must
-                    // result in a protocol error.
+                    // Connection level fields are left to the server, which answers such a
+                    // request instead of resetting the stream.
+                    reg = true;
 
-                    if name == header::CONNECTION
-                        || name == header::TRANSFER_ENCODING
-                        || name == header::UPGRADE
-                        || name == "keep-alive"
-                        || name == "proxy-connection"
-                    {
-                        tracing::trace!("load_hpack; connection level header");
-                        malformed = true;
-                    } else if name == header::TE && value != "trailers" {
-                        tracing::trace!(
-                            "load_hpack; TE header not set to trailers; val={:?}",
-                            value
-                        );
-                        malformed = true;
-                    } else {
-                        reg = true;
-
-                        let header_size = decoded_header_size(name.as_str().len(), value.len());
-                        headers_size += header_size;
-                        if check_size!().is_break() {
-                            return ControlFlow::Break(());
-                        }
-                        if !self.is_over_size {
-                            self.field_size += header_size;
-                            if self.fields.try_append(name, value).is_err() {
-                                // HeaderMap capacity exceeded — treat as over-size
-                                // so the stream is rejected downstream (RST_STREAM / 431)
-                                // instead of panicking on the 24,577th unique header.
-                                self.is_over_size = true;
-                            }
+                    let header_size = decoded_header_size(name.as_str().len(), value.len());
+                    headers_size += header_size;
+                    check_size!();
+                    if !self.is_over_size {
+                        self.field_size += header_size;
+                        if self.fields.try_append(name, value).is_err() {
+                            // HeaderMap capacity exceeded -- treat as over-size
+                            // instead of panicking on the 24,577th unique header.
+                            self.is_over_size = true;
                         }
                     }
                 }
@@ -964,30 +960,36 @@ impl HeaderBlock {
                 Path(v) => set_pseudo!(path, v),
                 Protocol(v) => set_pseudo!(protocol, v),
                 Status(v) => set_pseudo!(status, v),
+                // Go does not check the method. To a handler it is just an unknown one.
+                Invalid { name, value }
+                    if name == &b":method"[..]
+                        && !value.is_empty()
+                        && hpack::is_field_value(&value) =>
+                {
+                    set_pseudo!(method, unknown_method())
+                }
+                Invalid { .. } => self.is_malformed = true,
             }
 
             ControlFlow::Continue(())
-        });
-
-        match res {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::trace!("hpack decoding error; err={:?}", e);
-                return Err(e.into());
-            }
-        }
-
-        if header_list_way_too_large {
-            tracing::trace!("header list way too large; aborting connection");
-            return Err(Error::HeaderListWayTooLarge);
-        }
-
-        if malformed {
-            tracing::trace!("malformed message");
-            return Err(Error::MalformedMessage);
-        }
+        })?;
 
         Ok(())
+    }
+
+    /// Go does not look at a fragment that is far longer than what is left of the header list,
+    /// nor at one that follows a malformed field.
+    fn check_fragment(&self, length: usize, max_header_list_size: usize) -> Result<(), Error> {
+        let left = if self.is_over_size {
+            0
+        } else {
+            max_header_list_size.saturating_sub(self.calculate_header_list_size())
+        };
+        if self.is_malformed || length > left.saturating_mul(2) {
+            Err(Error::UnwantedFragment)
+        } else {
+            Ok(())
+        }
     }
 
     fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
@@ -1028,6 +1030,10 @@ impl HeaderBlock {
             + pseudo_size!(path)
             + self.field_size
     }
+}
+
+fn unknown_method() -> Method {
+    Method::from_bytes(b"UNKNOWN").expect("valid method")
 }
 
 fn calculate_headermap_size(map: &HeaderMap) -> usize {

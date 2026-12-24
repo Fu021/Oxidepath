@@ -1,4 +1,4 @@
-use super::{DecoderError, NeedMore};
+use super::DecoderError;
 use crate::ext::Protocol;
 
 use bytes::Bytes;
@@ -17,6 +17,12 @@ pub enum Header<T = HeaderName> {
     Path(BytesStr),
     Protocol(Protocol),
     Status(StatusCode),
+    /// A field that HTTP/2 does not allow. It still takes part in compression, so that one
+    /// malformed message does not affect the others.
+    Invalid {
+        name: Bytes,
+        value: Bytes,
+    },
 }
 
 /// The header field name
@@ -29,6 +35,7 @@ pub enum Name<'a> {
     Path,
     Protocol,
     Status,
+    Invalid(&'a Bytes),
 }
 
 #[doc(hidden)]
@@ -56,19 +63,22 @@ impl Header<Option<HeaderName>> {
             Path(v) => Path(v),
             Protocol(v) => Protocol(v),
             Status(v) => Status(v),
+            Invalid { name, value } => Invalid { name, value },
         })
     }
 }
 
 impl Header {
-    pub fn new(name: Bytes, value: Bytes) -> Result<Header, DecoderError> {
-        if name.is_empty() {
-            return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
-        }
-        if name[0] == b':' {
+    pub fn new(name: Bytes, value: Bytes) -> Header {
+        Header::parse(&name, &value).unwrap_or(Header::Invalid { name, value })
+    }
+
+    fn parse(name: &Bytes, value: &Bytes) -> Result<Header, DecoderError> {
+        let value = value.clone();
+        if name.first() == Some(&b':') {
             match &name[1..] {
                 b"authority" => {
-                    let value = BytesStr::try_from(value)?;
+                    let value = BytesStr::from_field(value)?;
                     Ok(Header::Authority(value))
                 }
                 b"method" => {
@@ -76,11 +86,11 @@ impl Header {
                     Ok(Header::Method(method))
                 }
                 b"scheme" => {
-                    let value = BytesStr::try_from(value)?;
+                    let value = BytesStr::from_field(value)?;
                     Ok(Header::Scheme(value))
                 }
                 b"path" => {
-                    let value = BytesStr::try_from(value)?;
+                    let value = BytesStr::from_field(value)?;
                     Ok(Header::Path(value))
                 }
                 b"protocol" => {
@@ -88,14 +98,15 @@ impl Header {
                     Ok(Header::Protocol(value))
                 }
                 b"status" => {
-                    let status = StatusCode::from_bytes(&value)?;
+                    let status = StatusCode::from_bytes(&value)
+                        .map_err(|_| DecoderError::InvalidPseudoheader)?;
                     Ok(Header::Status(status))
                 }
                 _ => Err(DecoderError::InvalidPseudoheader),
             }
         } else {
             // HTTP/2 requires lower case header names
-            let name = HeaderName::from_lowercase(&name)?;
+            let name = HeaderName::from_lowercase(name)?;
             let value = HeaderValue::from_bytes(&value)?;
 
             Ok(Header::Field { name, value })
@@ -114,6 +125,10 @@ impl Header {
             Header::Path(ref v) => 32 + 5 + v.len(),
             Header::Protocol(ref v) => 32 + 9 + v.as_str().len(),
             Header::Status(_) => 32 + 7 + 3,
+            Header::Invalid {
+                ref name,
+                ref value,
+            } => 32 + name.len() + value.len(),
         }
     }
 
@@ -127,6 +142,7 @@ impl Header {
             Header::Path(..) => Name::Path,
             Header::Protocol(..) => Name::Protocol,
             Header::Status(..) => Name::Status,
+            Header::Invalid { ref name, .. } => Name::Invalid(name),
         }
     }
 
@@ -139,6 +155,7 @@ impl Header {
             Header::Path(ref v) => v.as_ref(),
             Header::Protocol(ref v) => v.as_ref(),
             Header::Status(ref v) => v.as_str().as_ref(),
+            Header::Invalid { ref value, .. } => value.as_ref(),
         }
     }
 
@@ -175,6 +192,7 @@ impl Header {
                 Header::Status(ref b) => a == b,
                 _ => false,
             },
+            Header::Invalid { ref value, .. } => value == other.value_slice(),
         }
     }
 
@@ -201,29 +219,34 @@ impl From<Header> for Header<Option<HeaderName>> {
             Header::Path(v) => Header::Path(v),
             Header::Protocol(v) => Header::Protocol(v),
             Header::Status(v) => Header::Status(v),
+            Header::Invalid { name, value } => Header::Invalid { name, value },
         }
     }
 }
 
 impl<'a> Name<'a> {
-    pub fn into_entry(self, value: Bytes) -> Result<Header, DecoderError> {
-        match self {
-            Name::Field(name) => Ok(Header::Field {
-                name: name.clone(),
-                value: HeaderValue::from_bytes(&value)?,
-            }),
-            Name::Authority => Ok(Header::Authority(BytesStr::try_from(value)?)),
-            Name::Method => Ok(Header::Method(Method::from_bytes(&value)?)),
-            Name::Scheme => Ok(Header::Scheme(BytesStr::try_from(value)?)),
-            Name::Path => Ok(Header::Path(BytesStr::try_from(value)?)),
-            Name::Protocol => Ok(Header::Protocol(Protocol::try_from(value)?)),
-            Name::Status => {
-                match StatusCode::from_bytes(&value) {
-                    Ok(status) => Ok(Header::Status(status)),
-                    // TODO: better error handling
-                    Err(_) => Err(DecoderError::InvalidStatusCode),
-                }
+    pub fn into_entry(self, value: Bytes) -> Header {
+        if let Name::Field(name) = self {
+            if let Ok(value) = HeaderValue::from_bytes(&value) {
+                return Header::Field {
+                    name: name.clone(),
+                    value,
+                };
             }
+        }
+        Header::new(self.to_bytes(), value)
+    }
+
+    fn to_bytes(&self) -> Bytes {
+        match *self {
+            Name::Field(name) => Bytes::copy_from_slice(name.as_ref()),
+            Name::Invalid(name) => name.clone(),
+            Name::Authority => Bytes::from_static(b":authority"),
+            Name::Method => Bytes::from_static(b":method"),
+            Name::Scheme => Bytes::from_static(b":scheme"),
+            Name::Path => Bytes::from_static(b":path"),
+            Name::Protocol => Bytes::from_static(b":protocol"),
+            Name::Status => Bytes::from_static(b":status"),
         }
     }
 
@@ -236,6 +259,7 @@ impl<'a> Name<'a> {
             Name::Path => b":path",
             Name::Protocol => b":protocol",
             Name::Status => b":status",
+            Name::Invalid(name) => name.as_ref(),
         }
     }
 }
@@ -257,14 +281,34 @@ impl BytesStr {
         Ok(BytesStr(bytes))
     }
 
+    /// Accepts the bytes that Go's `httpguts.ValidHeaderFieldValue` accepts, which need not
+    /// be UTF-8.
+    fn from_field(bytes: Bytes) -> Result<Self, DecoderError> {
+        if is_field_value(&bytes) {
+            Ok(BytesStr(bytes))
+        } else {
+            Err(DecoderError::InvalidUtf8)
+        }
+    }
+
     pub(crate) fn as_str(&self) -> &str {
-        // Safety: check valid utf-8 in constructor
-        unsafe { std::str::from_utf8_unchecked(self.0.as_ref()) }
+        std::str::from_utf8(self.0.as_ref()).unwrap_or("\u{fffd}")
+    }
+
+    /// The length in bytes, also if this is not UTF-8.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 
     pub(crate) fn into_inner(self) -> Bytes {
         self.0
     }
+}
+
+pub(crate) fn is_field_value(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&byte| byte == b'\t' || byte >= b' ' && byte != 0x7f)
 }
 
 impl std::ops::Deref for BytesStr {

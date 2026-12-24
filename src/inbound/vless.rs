@@ -171,16 +171,16 @@ impl Server {
                 return Ok(());
             };
             if vision {
-                return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
+                return Box::pin(self.serve_vision(stream.0, true, peer, snapshot, manager)).await;
             }
-            stream.get_mut().0.allow_buffering();
-            let negotiated = tls::is_http2(&stream);
+            stream.0.get_mut().0.allow_buffering();
+            let negotiated = tls::is_http2(&stream.0);
             return Box::pin(self.serve_transport(stream, negotiated, peer, snapshot, manager))
                 .await;
         }
         if vision && let Some(tls) = &self.tls {
             let stream = tls.accept(vision::RecordStream::new(stream)).await?;
-            return Box::pin(self.serve_vision(stream, peer, snapshot, manager)).await;
+            return Box::pin(self.serve_vision(stream, false, peer, snapshot, manager)).await;
         }
         let mut negotiated = false;
         let stream = match &self.tls {
@@ -256,17 +256,26 @@ impl Server {
         mut stream: tokio_rustls::server::TlsStream<
             vision::RecordStream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
         >,
+        reality: bool,
         peer: &Peer,
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let header = read_request(&mut stream, &self.users).await?;
         let stream = if header.vision {
-            Either::Right(Box::new(vision::Stream::server(stream, header.uuid)))
+            Either::Right(Box::new(vision::Stream::server(
+                stream,
+                header.uuid,
+                reality,
+            )))
         } else {
             stream.get_mut().0.allow_buffering();
             Either::Left(Response {
-                stream,
+                stream: if reality {
+                    Either::Left(buffer::Whole(stream))
+                } else {
+                    Either::Right(stream)
+                },
                 early_data: Bytes::new(),
                 header_sent: false,
                 merged: Vec::new(),

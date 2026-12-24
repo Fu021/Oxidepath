@@ -3,15 +3,19 @@ use std::{
     io,
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
-    body::{Bytes, Frame, Incoming, SizeHint},
+    body::{Body as _, Bytes, Frame, Incoming, SizeHint},
     client::conn::http1::{self, SendRequest},
     ext::ReasonPhrase,
     header::{self, HeaderName, HeaderValue},
@@ -22,8 +26,9 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lru::LruCache;
+use percent_encoding::percent_decode_str;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf},
     sync::{Mutex, watch},
     time::timeout,
 };
@@ -50,12 +55,96 @@ const MAX_HEADER_SIZE: usize = 32 * 1024;
 
 type Client<Stream> = TokioIo<Gate<BufReader<Stream>>>;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+/// The client's request body, or none when a request without one is sent again.
+type Outgoing = http_body_util::Either<Incoming, Empty<Bytes>>;
 
 struct Upstream {
-    sender: SendRequest<Incoming>,
+    sender: SendRequest<Outgoing>,
     cancelled: watch::Receiver<bool>,
+    answered: Arc<AtomicBool>,
     idle: Arc<watch::Sender<bool>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl Upstream {
+    /// Sends one request. On failure, tells whether Go's client would send it again on another
+    /// connection, given whether it may be `repeatable`.
+    async fn send(
+        &mut self,
+        request: Request<Outgoing>,
+        repeatable: bool,
+    ) -> Result<Response<Incoming>, bool> {
+        self.idle.send_replace(false);
+        self.answered.store(false, Ordering::Relaxed);
+        self.sender.ready().await.map_err(|_| true)?;
+        self.sender
+            .try_send_request(request)
+            .await
+            .map_err(|error| {
+                error.message().is_some() || (repeatable && !self.answered.load(Ordering::Relaxed))
+            })
+    }
+}
+
+/// Whether Go's client considers sending the request twice harmless.
+fn is_repeatable(request: &Request<Incoming>) -> bool {
+    matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    ) || ["idempotency-key", "x-idempotency-key"]
+        .iter()
+        .any(|name| request.headers().contains_key(*name))
+}
+
+/// Notes whether the origin has sent anything.
+struct Watched<Stream> {
+    stream: Stream,
+    answered: Arc<AtomicBool>,
+}
+
+impl<Stream: AsyncRead + Unpin> AsyncRead for Watched<Stream> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(context, buffer);
+        if buffer.filled().len() > before {
+            self.answered.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl<Stream: AsyncWrite + Unpin> AsyncWrite for Watched<Stream> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, slices)
+    }
 }
 
 /// A response body whose connection becomes idle once it has been relayed.
@@ -221,6 +310,128 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     headers.remove(header::UPGRADE);
 }
 
+/// Orders headers like Go, which writes `leading` ones first and sorts the others by name.
+fn arrange(headers: &mut HeaderMap, leading: &[HeaderName]) {
+    let mut rest = std::mem::take(headers);
+    headers.reserve(rest.keys_len());
+    let mut names = rest
+        .keys()
+        .filter(|name| !leading.contains(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort_by(|left, right| go_name(left).cmp(go_name(right)));
+    for name in leading.iter().chain(&names) {
+        if let header::Entry::Occupied(values) = rest.entry(name) {
+            for value in values.remove_entry_mult().1 {
+                headers.append(name.clone(), value);
+            }
+        }
+    }
+}
+
+/// The bytes of a header name as Go capitalizes it.
+fn go_name(name: &HeaderName) -> impl Iterator<Item = u8> {
+    let mut start = true;
+    name.as_str().bytes().map(move |byte| {
+        let byte = if start {
+            byte.to_ascii_uppercase()
+        } else {
+            byte
+        };
+        start = byte == b'-';
+        byte
+    })
+}
+
+/// The credentials Go's client takes from a URL such as `http://user:password@host/`.
+fn basic_credentials(userinfo: &str) -> HeaderValue {
+    let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let mut credentials = percent_decode_str(user).collect::<Vec<_>>();
+    credentials.push(b':');
+    credentials.extend(percent_decode_str(password));
+    HeaderValue::try_from(format!("Basic {}", STANDARD.encode(credentials)))
+        .expect("Base64 is a valid header value")
+}
+
+/// Completes the headers of a forwarded request like Go's `Request.Write`.
+fn complete_request(request: &mut Request<Incoming>) {
+    let empty = request.body().is_end_stream();
+    let sized = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH
+    );
+    let headers = request.headers_mut();
+    let agent = headers
+        .get(header::USER_AGENT)
+        .cloned()
+        .unwrap_or(HeaderValue::from_static("Go-http-client/1.1"));
+    if agent.is_empty() {
+        headers.remove(header::USER_AGENT);
+    } else {
+        headers.insert(header::USER_AGENT, agent);
+    }
+    if empty {
+        headers.remove(header::CONTENT_LENGTH);
+        if sized {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+    } else if !headers.contains_key(header::CONTENT_LENGTH) {
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
+    arrange(
+        headers,
+        &[
+            header::HOST,
+            header::USER_AGENT,
+            header::CONTENT_LENGTH,
+            header::TRANSFER_ENCODING,
+            header::TRAILER,
+        ],
+    );
+}
+
+/// Completes the headers of a response like Go's `Response.Write`.
+fn complete_response(response: &mut Response<Body>) {
+    let bodiless = response.status().is_informational()
+        || matches!(
+            response.status(),
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        );
+    let empty = response.body().is_end_stream();
+    let headers = response.headers_mut();
+    if bodiless {
+        headers.remove(header::CONTENT_LENGTH);
+    } else if !empty && !headers.contains_key(header::CONTENT_LENGTH) {
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
+    let closing = header_has_token(headers, header::CONNECTION, "close");
+    // An empty body has its length written after everything else.
+    let zero = headers
+        .get(header::CONTENT_LENGTH)
+        .filter(|length| *length == "0")
+        .cloned();
+    if zero.is_some() {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    let mut leading = Vec::with_capacity(4);
+    leading.extend(closing.then_some(header::CONNECTION));
+    leading.extend([
+        header::CONTENT_LENGTH,
+        header::TRANSFER_ENCODING,
+        header::TRAILER,
+    ]);
+    arrange(headers, &leading);
+    if let Some(zero) = zero {
+        headers.insert(header::CONTENT_LENGTH, zero);
+    }
+}
+
 fn status(code: StatusCode) -> Response<Body> {
     let mut response = Response::new(
         Empty::<Bytes>::new()
@@ -254,6 +465,7 @@ impl Proxy {
             .headers()
             .get(PROXY_CONNECTION)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"keep-alive"));
+        let old_client = request.version() == Version::HTTP_10;
         let (authorization, user) = authenticate(request.headers(), self);
         let mut state = self.state.lock().await;
         if authorization.is_none() {
@@ -278,7 +490,12 @@ impl Proxy {
                 }
             }
         };
-        persistence(&mut response, keep);
+        // Without chunks, only the end of the connection ends an answer of unknown length.
+        let endless = (old_client || response.version() == Version::HTTP_10)
+            && !response.body().is_end_stream()
+            && !response.headers().contains_key(header::CONTENT_LENGTH);
+        persistence(&mut response, keep && !endless);
+        complete_response(&mut response);
         response
     }
 
@@ -344,7 +561,14 @@ impl Proxy {
             )),
             None => Either::Left(Quiet::new(stream)),
         };
-        let (sender, connection) = http1::handshake(TokioIo::new(io))
+        let answered = Arc::new(AtomicBool::new(false));
+        let io = Watched {
+            stream: io,
+            answered: Arc::clone(&answered),
+        };
+        let (sender, connection) = http1::Builder::new()
+            .title_case_headers(true)
+            .handshake(TokioIo::new(io))
             .await
             .map_err(io::Error::other)?;
         let watch = cancelled.clone();
@@ -359,6 +583,7 @@ impl Proxy {
         Ok(Upstream {
             sender,
             cancelled: watch,
+            answered,
             idle: Arc::new(idle),
             task,
         })
@@ -372,6 +597,7 @@ impl Proxy {
         if request.headers().contains_key(head::UNSENDABLE) {
             return Err(StatusCode::BAD_GATEWAY);
         }
+        let closing = request.headers_mut().remove(head::CLOSING).is_some();
         let upgrade = header_has_token(request.headers(), header::CONNECTION, "upgrade")
             && request.headers().contains_key(header::UPGRADE);
         let uri_authority = request
@@ -384,6 +610,13 @@ impl Proxy {
                     .and_then(|value| Authority::try_from(value.as_bytes()).ok())
             })
             .ok_or(StatusCode::BAD_REQUEST)?;
+        let (userinfo, uri_authority) = match uri_authority.as_str().rsplit_once('@') {
+            Some((userinfo, authority)) => (
+                Some(userinfo.to_owned()),
+                Authority::try_from(authority).map_err(|_| StatusCode::BAD_REQUEST)?,
+            ),
+            None => (None, uri_authority),
+        };
         let scheme = match request.uri().scheme() {
             Some(scheme) => scheme.clone(),
             None if upgrade => Scheme::HTTP,
@@ -422,41 +655,77 @@ impl Proxy {
             strip_hop_headers(request.headers_mut());
         }
         request.headers_mut().insert(header::HOST, host);
+        if !upgrade && let Some(userinfo) = userinfo {
+            request
+                .headers_mut()
+                .entry(header::AUTHORIZATION)
+                .or_insert_with(|| basic_credentials(&userinfo));
+        }
+        complete_request(&mut request);
+        if closing && !upgrade {
+            request
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         let client_upgrade = upgrade.then(|| upgrade::on(&mut request));
         let key = (scheme, authority);
+        let head = request.method() == Method::HEAD;
         let cached = state.origins.pop(&key);
-        let mut upstream = match cached.filter(|entry| !upgrade && !entry.sender.is_closed()) {
+        let cached = cached.filter(|entry| !upgrade && !entry.sender.is_closed());
+        // Only a connection the origin may have closed in the meantime warrants another attempt.
+        let spare = (cached.is_some() && request.body().is_end_stream()).then(|| {
+            let mut spare = Request::new(Outgoing::Right(Empty::new()));
+            *spare.method_mut() = request.method().clone();
+            *spare.uri_mut() = request.uri().clone();
+            *spare.headers_mut() = request.headers().clone();
+            spare
+        });
+        let repeatable = spare.is_some() && is_repeatable(&request);
+        let mut upstream = match cached {
             Some(entry) => entry,
             None => self
-                .dial(target, &state.user, secure)
+                .dial(target.clone(), &state.user, secure)
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?,
         };
-        upstream.idle.send_replace(false);
-        upstream
-            .sender
-            .ready()
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut response = upstream
-            .sender
-            .send_request(request)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let sent = upstream.send(request.map(Outgoing::Left), repeatable).await;
+        let mut response = match (sent, spare) {
+            (Ok(response), _) => response,
+            (Err(true), Some(spare)) => {
+                upstream = self
+                    .dial(target, &state.user, secure)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                upstream
+                    .send(spare, false)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+            }
+            (Err(_), _) => return Err(StatusCode::BAD_GATEWAY),
+        };
         if *upstream.cancelled.borrow() {
             return Err(StatusCode::BAD_GATEWAY);
         }
-        response.extensions_mut().remove::<ReasonPhrase>();
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let client = client_upgrade.ok_or(StatusCode::BAD_GATEWAY)?;
             let origin = upgrade::on(&mut response);
             upgrade_relay(client, origin, upstream);
             strip_proxy_headers(response.headers_mut());
+            arrange(response.headers_mut(), &[]);
             return Ok(response.map(BodyExt::boxed_unsync));
         }
         let idle = Arc::clone(&upstream.idle);
         state.origins.put(key, upstream);
+        // Without a body, only the origin's header tells that a longer answer would be chunked.
+        let chunked = head
+            .then(|| response.headers_mut().remove(header::TRANSFER_ENCODING))
+            .flatten();
         strip_hop_headers(response.headers_mut());
+        if let Some(chunked) = chunked {
+            response
+                .headers_mut()
+                .insert(header::TRANSFER_ENCODING, chunked);
+        }
         if upgrade {
             response
                 .headers_mut()

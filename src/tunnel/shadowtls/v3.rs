@@ -24,7 +24,10 @@ use tokio_util::{
     codec::{Decoder, Encoder, Framed},
 };
 
-use super::{APPLICATION_DATA, MAX_PAYLOAD, RECORD_HEADER, RecordCodec, RecordStream, take_record};
+use super::{
+    ALERT, ALERT_LEN, APPLICATION_DATA, MAX_PAYLOAD, RECORD_HEADER, RecordCodec, RecordStream,
+    take_record,
+};
 
 const SESSION_START: usize = 39;
 const AUTH_START: usize = SESSION_START + 28;
@@ -286,6 +289,23 @@ impl RecordCodec for Records {
     fn max_payload(&self) -> usize {
         MAX_PAYLOAD
     }
+
+    /// 对端先发来告警时不再回应，其余情况都以随机内容的告警结束，形似加密后的告警。
+    fn alert(&self, end: Option<&io::Error>) -> Option<[u8; ALERT_LEN]> {
+        if end.is_some_and(|error| error.kind() == io::ErrorKind::ConnectionAborted) {
+            return None;
+        }
+        let mut record = [0; ALERT_LEN];
+        rand::fill(&mut record[RECORD_HEADER..]).ok()?;
+        record[..RECORD_HEADER].copy_from_slice(&[
+            ALERT,
+            3,
+            3,
+            0,
+            (ALERT_LEN - RECORD_HEADER) as u8,
+        ]);
+        Some(record)
+    }
 }
 
 impl Decoder for Records {
@@ -294,6 +314,9 @@ impl Decoder for Records {
 
     fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<Bytes>> {
         while let Some(mut record) = take_record(buffer) {
+            if record[0] == ALERT {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
             if record.len() < RECORD_HEADER + AUTH_LENGTH || record[..3] != [23, 3, 3] {
                 return Err(invalid("invalid ShadowTLS v3 record"));
             }

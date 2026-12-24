@@ -273,6 +273,12 @@ def record(args):
             for key, entry in again.items():
                 first = records[phase][key]
                 repeated[f"{phase}@{key}"] = differences(first, golden)
+                if "error" in first:
+                    # 独立脚本不记录逐项结果，重跑通过后只能从首次的日志查原因。
+                    log = logs / f"{phase}@{key.replace('/', '_')}.log"
+                    print(f"::group::{phase} {key} at first")
+                    print(log.read_text(encoding="utf-8", errors="replace")[-4000:])
+                    print("::endgroup::", flush=True)
                 # 逐项判定：第一轮已经一致的项，不因重跑时的抖动算作差异。
                 for name in differences(entry, golden) if "results" in entry and "results" in first else ():
                     if name in golden and first["results"].get(name) == golden[name]:

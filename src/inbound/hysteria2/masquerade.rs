@@ -1,28 +1,34 @@
 use std::{io, path::PathBuf, time::Duration};
 
-use futures_util::stream;
+use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
-    body::{Buf, Bytes, Frame, Incoming},
+    body::{Body as _, Frame, Incoming},
     client::conn::http1,
     header::{self, HeaderMap, HeaderValue},
+    http::uri::Authority,
 };
 use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
-use tokio_util::{either::Either, task::AbortOnDropHandle};
+use tokio_util::{either::Either, io::ReaderStream, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
     http_files::{Body, empty, not_found, serve_file},
     outbound::https_dns_config,
     runtime::Snapshot,
-    tunnel::{Target, go_http2, inner},
+    tunnel::{
+        Target, go_http2,
+        http3::{self, Exchange, Head},
+        inner,
+    },
 };
 
-pub(super) type RequestStream = h3::server::RequestStream<super::streams::Stream, Bytes>;
+/// 未声明长度的正文短于此值时补上 `Content-Length`。
+const SMALL: u64 = 4096;
 
 pub(super) enum Masquerade {
     NotFound,
@@ -52,59 +58,63 @@ impl Masquerade {
         }
     }
 
-    pub(super) async fn respond(
-        &self,
-        stream: RequestStream,
-        request: Request<()>,
-        snapshot: &Snapshot,
-    ) -> io::Result<()> {
-        let (mut send, receive) = stream.split();
-        let head = request.method() == Method::HEAD;
-        let (response, _upstream) = match self {
-            Self::NotFound => (not_found(head), None),
+    pub(super) async fn respond(&self, exchange: Exchange, snapshot: &Snapshot) -> io::Result<()> {
+        let Exchange {
+            head,
+            body,
+            mut reply,
+        } = exchange;
+        let is_head = head.request.method() == Method::HEAD;
+        // 本地页面不读请求正文，由收尾时通知对端不必再发。
+        let (response, request_body, _upstream) = match self {
+            Self::NotFound => (not_found(is_head), Some(body), None),
             Self::Files(root) => (
-                serve_file(root, &request)
+                serve_file(root, &head.request)
                     .await
-                    .unwrap_or_else(|_| not_found(head)),
+                    .unwrap_or_else(|_| not_found(is_head)),
+                Some(body),
                 None,
             ),
-            Self::Reverse(reverse) => {
-                let body = StreamBody::new(stream::try_unfold(receive, |mut receive| async move {
-                    let data = receive.recv_data().await.map_err(io::Error::other)?;
-                    Ok(data.map(|mut data| {
-                        (Frame::data(data.copy_to_bytes(data.remaining())), receive)
-                    }))
-                }))
-                .boxed_unsync();
-                match reverse.forward(request.map(|()| body), snapshot).await {
-                    Ok((response, driver)) => (
-                        response.map(|body| body.map_err(io::Error::other).boxed_unsync()),
-                        Some(driver),
-                    ),
-                    Err(_) => (empty(StatusCode::BAD_GATEWAY), None),
-                }
-            }
+            Self::Reverse(reverse) => match Box::pin(reverse.forward(head, body, snapshot)).await {
+                Ok((response, driver)) => (
+                    response.map(|body| body.map_err(io::Error::other).boxed_unsync()),
+                    None,
+                    Some(driver),
+                ),
+                Err(_) => (empty(StatusCode::BAD_GATEWAY), None, None),
+            },
         };
-        let (parts, mut body) = response.into_parts();
-        send.send_response(Response::from_parts(parts, ()))
-            .await
-            .map_err(io::Error::other)?;
-        if !head {
-            while let Some(frame) = body.frame().await {
-                let frame = frame?;
-                match frame.into_data() {
-                    Ok(data) => send.send_data(data).await.map_err(io::Error::other)?,
-                    Err(frame) => {
-                        if let Ok(trailers) = frame.into_trailers() {
-                            send.send_trailers(trailers)
-                                .await
-                                .map_err(io::Error::other)?;
-                        }
+        let (mut parts, mut content) = response.into_parts();
+        // 与 quic-go 相同，未声明长度的短正文先攒齐再补上长度。
+        if let Some(size) = content.size_hint().exact().filter(|&size| size < SMALL) {
+            parts
+                .headers
+                .entry(header::CONTENT_LENGTH)
+                .or_insert(HeaderValue::from(size));
+        }
+        reply.head(Response::from_parts(parts, ())).await?;
+        while !is_head && let Some(frame) = content.frame().await {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    reply.abort();
+                    return Err(error);
+                }
+            };
+            match frame.into_data() {
+                Ok(data) => reply.data(data).await?,
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        reply.trailers(&trailers).await?;
                     }
                 }
             }
         }
-        send.finish().await.map_err(io::Error::other)
+        if let Some(mut body) = request_body {
+            body.stop(http3::NO_ERROR);
+        }
+        reply.finish();
+        Ok(())
     }
 }
 
@@ -139,14 +149,13 @@ impl Reverse {
 
     async fn forward(
         &self,
-        mut request: Request<Body>,
+        head: Head,
+        body: http3::Body,
         snapshot: &Snapshot,
     ) -> io::Result<(Response<Incoming>, AbortOnDropHandle<()>)> {
-        let authority = request
-            .uri()
-            .authority()
-            .cloned()
-            .ok_or(io::ErrorKind::InvalidInput)?;
+        let authority = Authority::try_from(head.host).map_err(io::Error::other)?;
+        let body = StreamBody::new(ReaderStream::new(body).map_ok(Frame::data)).boxed_unsync();
+        let mut request: Request<Body> = head.request.map(|()| body);
         let path = self.path(request.uri());
         let headers = request.headers_mut();
         remove_hop_headers(headers);

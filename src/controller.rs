@@ -948,9 +948,10 @@ async fn close_all(Extension(manager): Extension<Arc<Manager>>) -> StatusCode {
 }
 
 async fn flush_fake_ip(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
-    match runtime.flush_fake_ip() {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failure) => error(StatusCode::BAD_REQUEST, &failure.to_string()),
+    match tokio::task::spawn_blocking(move || runtime.flush_fake_ip()).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(failure)) => error(StatusCode::BAD_REQUEST, &failure.to_string()),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Fake-IP flush failed"),
     }
 }
 

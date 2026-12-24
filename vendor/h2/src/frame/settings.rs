@@ -14,6 +14,7 @@ pub struct Settings {
     max_frame_size: Option<u32>,
     max_header_list_size: Option<u32>,
     enable_connect_protocol: Option<u32>,
+    excessive: bool,
 }
 
 /// An enum that lists all valid settings that can be sent in a SETTINGS
@@ -54,7 +55,18 @@ pub const MAX_MAX_FRAME_SIZE: FrameSize = (1 << 24) - 1;
 
 // ===== impl Settings =====
 
+/// Go's server hangs up on more than 100 settings or a repeated one.
+fn is_excessive(payload: &[u8]) -> bool {
+    let count = payload.len() / 6;
+    let id = |index: usize| &payload[index * 6..index * 6 + 2];
+    count > 100 || (0..count).any(|index| (0..index).any(|other| id(index) == id(other)))
+}
+
 impl Settings {
+    pub(crate) fn is_excessive(&self) -> bool {
+        self.excessive
+    }
+
     pub fn ack() -> Settings {
         Settings {
             flags: SettingsFlags::ack(),
@@ -155,6 +167,7 @@ impl Settings {
 
         let mut settings = Settings::default();
         debug_assert!(!settings.flags.is_ack());
+        settings.excessive = is_excessive(payload);
 
         for raw in payload.chunks(6) {
             match Setting::load(raw) {
@@ -174,7 +187,7 @@ impl Settings {
                 }
                 Some(InitialWindowSize(val)) => {
                     if val as usize > MAX_INITIAL_WINDOW_SIZE {
-                        return Err(Error::InvalidSettingValue);
+                        return Err(Error::InvalidWindowSize);
                     } else {
                         settings.initial_window_size = Some(val);
                     }

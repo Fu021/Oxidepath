@@ -60,14 +60,14 @@ impl Ping {
         // frame is received with a stream identifier field value other than
         // 0x0, the recipient MUST respond with a connection error
         // (Section 5.4.1) of type PROTOCOL_ERROR.
-        if !head.stream_id().is_zero() {
-            return Err(Error::InvalidStreamId);
-        }
-
+        //
         // In addition to the frame header, PING frames MUST contain 8 octets of opaque
         // data in the payload.
         if bytes.len() != 8 {
             return Err(Error::BadFrameSize);
+        }
+        if !head.stream_id().is_zero() {
+            return Err(Error::InvalidStreamId);
         }
 
         let mut payload = [0; 8];

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router, serve::Listener};
+use axum::{Router, middleware, serve::Listener};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
@@ -243,8 +243,9 @@ async fn serve_connection(
     drain: CancellationToken,
 ) {
     let io = TokioIo::new(stream);
-    let service = TowerToHyperService::new(router);
     if use_http2 {
+        let router = router.layer(middleware::from_fn(go_http2::screen));
+        let service = TowerToHyperService::new(router);
         let connection = go_http2::server().serve_connection(io, service);
         tokio::pin!(connection);
         tokio::select! {
@@ -256,7 +257,7 @@ async fn serve_connection(
         }
     } else {
         let connection = http1::Builder::new()
-            .serve_connection(io, service)
+            .serve_connection(io, TowerToHyperService::new(router))
             .with_upgrades();
         tokio::pin!(connection);
         tokio::select! {

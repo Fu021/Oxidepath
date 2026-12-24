@@ -601,6 +601,11 @@ impl CommonState {
             return Ok(());
         }
 
+        // Go gives up on any `close_notify`.
+        if alert.description == AlertDescription::CloseNotify {
+            return Err(Error::AlertReceived(alert.description));
+        }
+
         // Warnings are nonfatal for TLS1.2, but outlawed in TLS1.3
         // (except, for no good reason, user_cancelled).
         let err = Error::AlertReceived(alert.description);
@@ -640,7 +645,11 @@ impl CommonState {
         err: impl Into<Error>,
     ) -> Error {
         debug_assert!(!self.sent_fatal_alert);
-        let m = Message::build_alert(AlertLevel::Fatal, desc);
+        let mut m = Message::build_alert(AlertLevel::Fatal, desc);
+        // Go uses the version of the record layer, which is unset before the negotiation.
+        if self.negotiated_version.is_none() {
+            m.version = ProtocolVersion::TLSv1_0;
+        }
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;
         err.into()

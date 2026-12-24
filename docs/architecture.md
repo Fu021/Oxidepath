@@ -35,7 +35,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
 | `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`vendor/quinn-proto-jls/` 的 `TransportConfig::shadowquic` 开关控制双向 Initial 填充、QUIC 固定位、突发发送、握手重传、往返时间采样和路径 MTU 探测间隔，默认关闭。开启时两端都不协商随机化固定位，避免有效短包进入回退路径。分包的 ClientHello 在认证完成前由 `connection/jls.rs` 按连接、来源 IP 和监听器限制缓存，成功后释放，认证失败时按原顺序回退。`tunnel/shadowquic/` 负责带宽协商和按连接切换拥塞控制器，和 Hysteria2 共用 `tunnel/brutal.rs` 的丢包补偿算法。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
-| `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`tunnel/hysteria2/server.rs` |
+| `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`inbound/hysteria2/masquerade.rs`、`tunnel/hysteria2/server.rs` |
+| quic-go 的 HTTP/3 服务端 | `tunnel/http3.rs` 逐流解析帧并写出应答，Hysteria2 与 TrustTunnel 入站共用，错误码和关闭原因与 quic-go 相同。`tunnel/http3/qpack.rs` 只使用静态表，`tunnel/http3/headers.rs` 按 Go 的规则检查请求首部。Huffman 编解码在 `tunnel/huffman.rs`，与 HPACK 共用 |
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `transport/mekya/` | `outbound/vmess/mekya.rs` 轮询、合并请求并读取响应。`inbound/vmess/mekya.rs` 按 HTTP 会话标识分流。两端共用 `tunnel/mekya.rs` 的包长编码及 `tunnel/mkcp/` 的可靠传输。 |
 | `transport/kcptun/` | `tunnel/kcptun/` 负责 KCP 会话、数据报加解密、纠删码、Snappy 压缩与 smux 子流。出站通过 `outbound/shadowsocks.rs` 选择 UDP 拨号路径，入站由 `inbound/shadowsocks.rs` 将子流交给 Shadowsocks 处理。 |
@@ -56,7 +57,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `adapter/outbound/singmux.go`、`listener/inbound/mux.go` | `outbound/mux.rs` 管理复用会话和出站子流，`inbound/mux.rs` 解析入站子流并分发 TCP 与 UDP。两端共用 `outbound/mux/` 的填充和 smux v1 传输适配，等待读取时驱动底层缓冲区刷新。`outbound/mux/brutal.rs` 处理带宽交换子流和 TCP 套接字选项，协商参数与 QUIC 拥塞控制相互独立。 |
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs` 共用 `tunnel/sudoku/`。进程内复用与密钥无关的唯一题面，各表按密钥排列并按配置生成线缆字节。`tunnel/sudoku/mux.rs` 负责 KIP 复用帧和每条流的读写状态，出站维护共享会话，入站逐流分派目标。`tunnel/sudoku/websocket.rs` 将同一套握手消息放入 HTTP 升级请求与响应，升级后使用通用 WebSocket 字节流。`tunnel/sudoku/split/` 处理 HTTP 会话令牌、串行上传与分块下行。监听器按会话维护序号和下行读端，出站为每次请求沿用节点的拨号链 |
 | `adapter/outbound/mieru.go`、`listener/mieru/`、mieru 协议库 | `outbound/mieru.rs`、`inbound/mieru.rs`，共用 `tunnel/mieru/`（流量模式、密钥与元数据、TCP 流和 UDP 可靠传输底层），入站在底层 TCP 读写处记录活动并回收空闲连接，出站 UDP 可复用 `outbound/socks5.rs` 的关联与逐跳计量 |
-| `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
+| `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs` 与 `tunnel/http3.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
 | `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs`；`tproxy_iptables.go` 的自动规则对应 `iptables.rs`，按相同顺序调用 `ip`、`sysctl` 和 `iptables` |
 | `listener/sing_tun/` | `inbound/tun.rs` |
 | `listener/tunnel/`、`listener/config/tunnel.go` | `inbound/tunnel.rs` |
@@ -89,7 +90,11 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `vendor/tokio_smux/` 来自 `tokio_smux 0.2.0`，crate 的 SHA-256 为 `0a5826746b94900340cfda9e18a29a75986992df653d5941b5e359ca3b667117`。仓库通过 Cargo 路径补丁构建并保留上游许可证。唯一改动是保活定时器在会话建立一个间隔后才首次发送 NOP，与 Go smux 一致，避免 NOP 先于首个 SYN 发出。发布到 crates.io 前需改用包含该行为的可发布依赖。
 
-`vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新；服务端收齐连接前言后才判断内容。发布到 crates.io 前需改用包含这些行为的可发布依赖。
+`vendor/tokio-rustls/` 来自 `tokio-rustls 0.26.6`，上游提交为 `8aebb7c9556ea8024c1b974b84a4a6f2e306889a`，crate 的 SHA-256 为 `c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带测试。改动都为与 Go 的 `tls.Conn` 一致：握手完成的连接在丢弃前发送 `close_notify`，只在能立即写出时照做；`poll_shutdown` 只发送 `close_notify`，不结束底层连接的写方向；`drop_silently` 供 Vision 转入直传后关闭前一行为。`tunnel/shaped_tls.rs` 的流按同样规则收尾。
+
+三份 rustls（`vendor/rustls/`、`vendor/rustls-jls/`、`vendor/shaped-rustls/`）共用一组记录层改动：`conn.rs` 的 `check_record_like_go` 按 Go 的顺序检查记录首部并选择告警，协商版本前的告警使用 0x0301；握手密钥生效后不再接受明文告警；TCP 在两条记录之间结束时视为正常的流结束。`vendor/rustls-jls/` 的服务端不做首部检查，由 JLS 的回退处理。
+
+`vendor/h2/` 来自 `h2 0.4.21`，上游提交为 `ea0a5d529280a74f133f9b2ab7ca689f2e378820`，crate 的 SHA-256 为 `b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和基准。改动都为与 Go 的 HTTP/2 线路形态一致：首部编码把放得下的字段全部加入动态表，请求的伪头部按 `:authority`、`:method`、`:path`、`:scheme` 排列，客户端握手时随 SETTINGS 立即发出连接窗口更新，霍夫曼编码仅在更短时使用，收到对端的 `HEADER_TABLE_SIZE` 后总是发出一次表长更新；服务端 SETTINGS 按 Go 的顺序排列；接收窗口累计释放 4 KiB 后更新；服务端收齐连接前言后才判断内容，收到 GOAWAY 后立即回发 GOAWAY；服务端对帧、HPACK 和请求首部的校验范围，以及出错时重置流还是关闭连接、所用的错误码与末流编号，均按 Go 处理，`ext.rs` 向上层提供 Go 会自行应答的请求标记和请求路径解析。发布到 crates.io 前需改用包含这些行为的可发布依赖。
 
 `tunnel/go_http1.rs` 按 Go `net/http` 校验 HTTP/1.x 请求，并给出 `ServeMux` 的路由与应答原文，WebSocket、gRPC 和 XHTTP 入站共用。`tunnel/go_http2.rs` 给出 HTTP/2 连接的参数，并把每个 HEADERS 和 DATA 帧单独写出，经 TLS 时与 Go 一样一帧起一条记录。服务端连接由其中的 `Server` 计时，空闲 30 秒后关闭；客户端由 `drive` 按各协议的 `Upkeep` 发 PING 或关闭。`tunnel/buffer.rs` 的转发缓冲按目的端各层登记的首部和填充长度缩小每次读入的长度，与 mihomo 预留缓冲头尾空间的结果相同，因此持续传输时每帧、每条记录的长度也相同。
 

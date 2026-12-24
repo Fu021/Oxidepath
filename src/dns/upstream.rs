@@ -8,13 +8,13 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use hickory_proto::{
     op::{Message, ResponseCode},
     rr::{DNSClass, RecordType},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
 
@@ -320,10 +320,10 @@ impl Server {
                         }
                         .exchange(&dialer, pkt, req)
                     })
-                    .collect::<futures_util::stream::FuturesUnordered<_>>();
+                    .collect::<FuturesUnordered<_>>();
                 let mut last_error = io::Error::from(io::ErrorKind::NotFound);
                 loop {
-                    match futures_util::StreamExt::next(&mut exchanges).await {
+                    match exchanges.next().await {
                         Some(Ok(response))
                             if !matches!(
                                 response.metadata.response_code,
@@ -839,23 +839,26 @@ pub(crate) async fn first_response<Endpoint, Exchange>(
 ) -> io::Result<Message>
 where
     Endpoint: Clone,
-    Exchange: Future<Output = io::Result<Message>> + Send + 'static,
+    Exchange: Future<Output = io::Result<Message>> + Send,
 {
     let mut request = request.clone();
     request.metadata.id = rand::random();
     let packet: Arc<[u8]> = super::payload::encode_query(&request)
         .map_err(io::Error::other)?
         .into();
-    let mut exchanges = JoinSet::new();
-    for server in servers {
-        let response = exchange(server.clone(), Arc::clone(&packet), request.clone());
-        exchanges.spawn(timeout(DNS_TIMEOUT, response));
-    }
+    // 在同一任务中推进：首次轮询时各服务器的查询都已发出，不会因为先到的应答而漏掉其中几个。
+    let mut exchanges = servers
+        .iter()
+        .map(|server| {
+            let response = exchange(server.clone(), Arc::clone(&packet), request.clone());
+            timeout(DNS_TIMEOUT, response)
+        })
+        .collect::<FuturesUnordered<_>>();
     let mut first = None;
     let mut timed_out = false;
-    while let Some(result) = exchanges.join_next().await {
+    while let Some(result) = exchanges.next().await {
         let error = match result {
-            Ok(Ok(Ok(mut response))) => match response.metadata.response_code {
+            Ok(Ok(mut response)) => match response.metadata.response_code {
                 ResponseCode::ServFail => io::Error::other("server failure: SERVFAIL"),
                 ResponseCode::Refused => io::Error::other("server failure: REFUSED"),
                 _ => {
@@ -863,9 +866,8 @@ where
                     return Ok(response);
                 }
             },
-            Ok(Ok(Err(error))) => error,
-            Ok(Err(_)) => deadline_exceeded(),
-            Err(error) => error.into(),
+            Ok(Err(error)) => error,
+            Err(_) => deadline_exceeded(),
         };
         timed_out |= error.kind() == io::ErrorKind::TimedOut;
         first.get_or_insert(error);

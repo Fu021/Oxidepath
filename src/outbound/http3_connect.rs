@@ -5,7 +5,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use tokio::{
@@ -13,8 +13,11 @@ use tokio::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf,
         WriteHalf, duplex,
     },
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
 };
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::tunnel::buffer;
 
 const STREAM_CONTROL: u8 = 0x00;
 const FRAME_DATA: u64 = 0x00;
@@ -161,8 +164,7 @@ async fn upload(mut send: quinn::SendStream, mut input: ReadHalf<DuplexStream>) 
             .await
             .map_err(io::Error::other)?;
     }
-    // mihomo closes the whole tunnel when the client half-closes, so the request is reset.
-    send.reset(0u32.into()).map_err(io::Error::other)
+    send.finish().map_err(io::Error::other)
 }
 
 async fn download(
@@ -225,8 +227,9 @@ async fn download(
 
 pub(super) struct Tunnel {
     inner: DuplexStream,
-    tasks: JoinSet<io::Result<()>>,
-    closed: bool,
+    /// 上传任务先发出全部数据并结束请求，之后才能丢弃隧道。
+    upload: Option<AbortOnDropHandle<io::Result<()>>>,
+    download: Option<AbortOnDropHandle<io::Result<()>>>,
     _session: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -239,13 +242,12 @@ impl Tunnel {
     ) -> Self {
         let (inner, bridge) = duplex(BRIDGE_BUFFER);
         let (input, output) = tokio::io::split(bridge);
-        let mut tasks = JoinSet::new();
-        tasks.spawn(upload(send, input));
-        tasks.spawn(download(receive, output, established));
+        let upload = tokio::spawn(upload(send, input));
+        let download = tokio::spawn(download(receive, output, established));
         Self {
             inner,
-            tasks,
-            closed: false,
+            upload: Some(AbortOnDropHandle::new(upload)),
+            download: Some(AbortOnDropHandle::new(download)),
             _session: session,
         }
     }
@@ -257,13 +259,21 @@ impl AsyncRead for Tunnel {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.closed {
-            return Poll::Ready(Ok(()));
+        let Self {
+            inner,
+            upload,
+            download,
+            ..
+        } = &mut *self;
+        for task in [upload, download] {
+            if let Some(handle) = task
+                && let Poll::Ready(result) = Pin::new(handle).poll(cx)
+            {
+                *task = None;
+                result.map_err(io::Error::other)??;
+            }
         }
-        while let Poll::Ready(Some(result)) = self.tasks.poll_join_next(cx) {
-            result.map_err(io::Error::other)??;
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buffer)
+        Pin::new(inner).poll_read(cx, buffer)
     }
 }
 
@@ -281,8 +291,14 @@ impl AsyncWrite for Tunnel {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.closed = true;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        ready!(Pin::new(&mut self.inner).poll_shutdown(cx))?;
+        if let Some(upload) = &mut self.upload {
+            let result = ready!(Pin::new(upload).poll(cx));
+            self.upload = None;
+            result.map_err(io::Error::other)??;
+        }
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 

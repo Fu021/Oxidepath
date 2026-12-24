@@ -1,20 +1,13 @@
-use std::{
-    collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration,
-    time::SystemTime,
-};
+use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
-use axum::http::{HeaderMap, Method, StatusCode, header};
-use hyper::body::{Buf, Bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use hyper::body::Bytes;
 use quinn::{Connection, Endpoint, TokioRuntime, crypto::rustls::QuicServerConfig};
 use tokio::{
-    io::{
-        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, duplex,
-        split,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, duplex, split},
     net::TcpStream,
     sync::mpsc,
     task::JoinSet,
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -22,8 +15,10 @@ use crate::{
     outbound::v2ray_h2,
     runtime::Snapshot,
     tunnel::{
-        Target, go_http2,
-        http::read_header,
+        Target, buffer,
+        go_http1::{self, Answer},
+        go_http2,
+        http3::{self, Exchange, Head, Reader},
         replay::Replay,
         statistics::Manager,
         trusttunnel::{
@@ -41,11 +36,9 @@ use super::{
 };
 
 const INBOUND_TYPE: &str = "TrustTunnel";
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Go's `http.Server` keeps idle HTTP/1.1 connections for the listener's session timeout.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(74);
-const HEADER_LIMIT: u64 = 1 << 20;
 const BRIDGE_BUFFER: usize = 64 * 1024;
 /// quinn reserves state for every stream the peer may open, so this cannot mirror
 pub(super) struct Server {
@@ -109,16 +102,7 @@ impl Server {
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
         let mut stream = Box::new(self.tls.accept(connection).await?);
-        let mut prefix = Vec::with_capacity(PREFACE.len());
-        while prefix.len() < PREFACE.len() && PREFACE.starts_with(&prefix) {
-            let mut byte = [0; PREFACE.len()];
-            let wanted = PREFACE.len() - prefix.len();
-            let read = stream.read(&mut byte[..wanted]).await?;
-            if read == 0 {
-                return Ok(());
-            }
-            prefix.extend_from_slice(&byte[..read]);
-        }
+        let (prefix, http2) = go_http2::preface(&mut stream).await?;
         let stream = Replay {
             prefix: Bytes::from(prefix),
             stream,
@@ -129,7 +113,7 @@ impl Server {
             snapshot: Arc::clone(snapshot),
             manager: Arc::clone(manager),
         };
-        if stream.prefix == PREFACE {
+        if http2 {
             Box::pin(serve_h2(stream, context)).await
         } else {
             Box::pin(serve_http1(BufReader::new(stream), &context)).await
@@ -149,25 +133,22 @@ impl Server {
             snapshot: Arc::clone(snapshot),
             manager: Arc::clone(manager),
         };
-        let mut http3: h3::server::Connection<h3_quinn::Connection, Bytes> =
-            h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .map_err(io::Error::other)?;
+        let http = Arc::new(http3::Connection::start(connection.clone()).await?);
+        let unidirectional = http.unidirectional();
+        tokio::pin!(unidirectional);
         let mut requests = JoinSet::new();
         let idle = tokio::time::sleep(IDLE_TIMEOUT);
         tokio::pin!(idle);
         loop {
             tokio::select! {
-                next = http3.accept() => {
-                    let Some(resolver) = next.map_err(io::Error::other)? else {
-                        return Ok(());
-                    };
+                stream = connection.accept_bi() => {
+                    let (send, receive) = stream?;
                     let context = context.clone();
+                    let http = Arc::clone(&http);
                     requests.spawn(async move {
-                        let Ok((request, stream)) = resolver.resolve_request().await else {
-                            return;
-                        };
-                        let _ = serve_h3_request(request, stream, &context).await;
+                        if let Some(exchange) = http.request(send, Reader::new(receive)).await {
+                            let _ = serve_h3_request(exchange, &context).await;
+                        }
                     });
                 }
                 Some(_) = requests.join_next(), if !requests.is_empty() => {
@@ -176,9 +157,10 @@ impl Server {
                     }
                 }
                 () = &mut idle, if requests.is_empty() => {
-                    connection.close(h3::error::Code::H3_NO_ERROR.value().try_into().unwrap(), b"idle timeout");
+                    connection.close(http3::NO_ERROR.into(), b"idle timeout");
                     return Ok(());
                 }
+                () = &mut unidirectional => {}
             }
         }
     }
@@ -202,15 +184,14 @@ enum Route {
 
 impl Context {
     /// Authentication precedes the method check, so an anonymous GET sees 407 rather than 405.
-    fn route(&self, method: &Method, headers: &HeaderMap, host: &str) -> Route {
-        let user = headers
-            .get(header::PROXY_AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
+    fn route(&self, method: &str, authorization: &[u8], host: &str) -> Route {
+        let user = std::str::from_utf8(authorization)
+            .ok()
             .and_then(|value| self.verify(value));
         let Some(user) = user else {
             return Route::Reject(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         };
-        if method != Method::CONNECT {
+        if method != "CONNECT" {
             return Route::Reject(StatusCode::METHOD_NOT_ALLOWED);
         }
         match host {
@@ -327,34 +308,34 @@ async fn serve_h2(
         tokio::select! {
             next = connection.accept() => {
                 let Some(next) = next else { return Ok(()) };
-                let (request, mut respond) = next.map_err(io::Error::other)?;
+                let (request, respond) = next.map_err(io::Error::other)?;
                 let context = context.clone();
                 requests.spawn(async move {
-                    let host = request
-                        .uri()
-                        .authority()
-                        .map(|authority| authority.as_str().to_owned())
-                        .or_else(|| header_text(request.headers(), header::HOST))
-                        .unwrap_or_default();
-                    let route = context.route(request.method(), request.headers(), &host);
+                    let host = go_http2::host(&request);
+                    let mut respond = Respond {
+                        inner: respond,
+                        // Go 不为没有正文的 HEAD 应答写长度。
+                        counted: request.method() != Method::HEAD,
+                    };
+                    let route = context.route(request.method().as_str(), authorization(request.headers()), &host);
                     let receive = request.into_body();
                     let _ = match route {
-                        Route::Reject(status) => respond_h2(&mut respond, status, true).map(drop),
+                        Route::Reject(status) => respond.head(status, true).map(drop),
                         Route::Icmp => {
-                            respond_h2(&mut respond, StatusCode::NOT_IMPLEMENTED, true).map(drop)
+                            respond.head(StatusCode::NOT_IMPLEMENTED, true).map(drop)
                         }
-                        Route::Check => respond_h2(&mut respond, StatusCode::OK, true).map(drop),
-                        Route::Udp(user) => match respond_h2(&mut respond, StatusCode::OK, false) {
+                        Route::Check => respond.head(StatusCode::OK, true).map(drop),
+                        Route::Udp(user) => match respond.head(StatusCode::OK, false) {
                             Ok(send) => {
-                                let stream = v2ray_h2::Stream::from_streams(receive, send);
+                                let stream = buffer::Whole(v2ray_h2::Stream::serve(receive, send));
                                 context.udp(stream, &user).await
                             }
                             Err(error) => Err(error),
                         },
                         Route::Tcp(user, target) => {
-                            match respond_h2(&mut respond, StatusCode::OK, false) {
+                            match respond.head(StatusCode::OK, false) {
                                 Ok(send) => {
-                                    let stream = v2ray_h2::Stream::from_streams(receive, send);
+                                    let stream = buffer::Whole(v2ray_h2::Stream::serve(receive, send));
                                     context.tunnel(stream, &user, target).await
                                 }
                                 Err(error) => Err(error),
@@ -368,88 +349,40 @@ async fn serve_h2(
     }
 }
 
-fn respond_h2(
-    respond: &mut h2::server::SendResponse<Bytes>,
-    status: StatusCode,
-    end: bool,
-) -> io::Result<h2::SendStream<Bytes>> {
-    respond
-        .send_response(go_http2::head(status, end), end)
-        .map_err(io::Error::other)
+struct Respond {
+    inner: h2::server::SendResponse<Bytes>,
+    counted: bool,
 }
 
-type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+impl Respond {
+    fn head(&mut self, status: StatusCode, end: bool) -> io::Result<h2::SendStream<Bytes>> {
+        self.inner
+            .send_response(go_http2::head(status, end && self.counted), end)
+            .map_err(io::Error::other)
+    }
+}
 
-async fn serve_h3_request(
-    request: axum::http::Request<()>,
-    mut stream: H3Stream,
-    context: &Context,
-) -> io::Result<()> {
-    let host = request
-        .uri()
-        .authority()
-        .map(|authority| authority.as_str().to_owned())
-        .or_else(|| header_text(request.headers(), header::HOST))
-        .unwrap_or_default();
-    let route = context.route(request.method(), request.headers(), &host);
+async fn serve_h3_request(mut exchange: Exchange, context: &Context) -> io::Result<()> {
+    let Head { request, host, .. } = &exchange.head;
+    let route = context.route(
+        request.method().as_str(),
+        authorization(request.headers()),
+        host,
+    );
     let status = match &route {
-        Route::Reject(status) => *status,
+        Route::Reject(status) => {
+            return exchange.finish_empty(go_http2::head(*status, false)).await;
+        }
         Route::Icmp => StatusCode::NOT_IMPLEMENTED,
         Route::Check | Route::Udp(_) | Route::Tcp(..) => StatusCode::OK,
     };
-    stream
-        .send_response(go_http2::head(status, false))
-        .await
-        .map_err(io::Error::other)?;
-    let (user, target, udp) = match route {
-        Route::Udp(user) => (user, None, true),
-        Route::Tcp(user, target) => (user, target, false),
-        Route::Reject(_) | Route::Icmp | Route::Check => {
-            return stream.finish().await.map_err(io::Error::other);
-        }
-    };
-    let (local, remote) = duplex(BRIDGE_BUFFER);
-    let (mut remote_read, mut remote_write) = split(remote);
-    let (mut send, mut receive) = stream.split();
-    let download = tokio::spawn(async move {
-        while let Ok(Some(mut data)) = receive.recv_data().await {
-            while data.has_remaining() {
-                let chunk = data.chunk();
-                let size = chunk.len();
-                if remote_write.write_all(chunk).await.is_err() {
-                    return;
-                }
-                data.advance(size);
-            }
-        }
-        let _ = remote_write.shutdown().await;
-    });
-    let upload = tokio::spawn(async move {
-        let mut buffer = vec![0; BRIDGE_BUFFER];
-        loop {
-            match remote_read.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if send
-                        .send_data(Bytes::copy_from_slice(&buffer[..read]))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-        let _ = send.finish().await;
-    });
-    let result = if udp {
-        context.udp(local, &user).await
-    } else {
-        context.tunnel(local, &user, target).await
-    };
-    let _ = upload.await;
-    download.abort();
-    result
+    exchange.reply.head(go_http2::head(status, false)).await?;
+    let mut stream = Box::new(http3::Tunnel::new(exchange));
+    match route {
+        Route::Udp(user) => context.udp(stream, &user).await,
+        Route::Tcp(user, target) => context.tunnel(stream, &user, target).await,
+        Route::Reject(_) | Route::Icmp | Route::Check => stream.shutdown().await,
+    }
 }
 
 /// Go's HTTP/1.1 server hands CONNECT handlers an empty request body, so the
@@ -458,74 +391,33 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut stream: BufReader<S>,
     context: &Context,
 ) -> io::Result<()> {
-    let mut first = true;
-    loop {
-        // Only the wait between two requests is limited.
-        let waiting = stream.fill_buf();
-        let start = if first {
-            waiting.await?
-        } else {
-            timeout(IDLE_TIMEOUT, waiting).await??
-        };
-        if start.is_empty() {
+    let mut idle = None;
+    while let Some(request) = go_http1::receive(&mut stream, idle).await? {
+        // 只限制两个请求之间的等待。
+        idle = Some(IDLE_TIMEOUT);
+        if let Some(answer) = request.server_wide() {
+            if request.answer(&mut stream, &answer).await? {
+                continue;
+            }
             return Ok(());
         }
-        first = false;
-        let head = read_header(&mut stream, HEADER_LIMIT).await?;
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut request = httparse::Request::new(&mut headers);
-        if !request
-            .parse(&head)
-            .map_err(io::Error::other)?
-            .is_complete()
-        {
-            return Err(invalid("incomplete HTTP/1.1 request"));
-        }
-        let method = Method::from_bytes(request.method.unwrap_or_default().as_bytes())
-            .map_err(io::Error::other)?;
-        let path = request.path.unwrap_or_default();
-        let mut map = HeaderMap::new();
-        for field in request.headers.iter() {
-            if let (Ok(name), Ok(value)) = (
-                header::HeaderName::from_bytes(field.name.as_bytes()),
-                header::HeaderValue::from_bytes(field.value),
-            ) {
-                map.append(name, value);
-            }
-        }
-        let host = if method == Method::CONNECT && !path.starts_with('/') {
-            path.to_owned()
-        } else {
-            header_text(&map, header::HOST).unwrap_or_default()
-        };
-        let body = header_text(&map, header::CONTENT_LENGTH)
-            .and_then(|length| length.parse::<u64>().ok())
-            .unwrap_or_default();
-        let route = context.route(&method, &map, &host);
-        if body > 0 {
-            tokio::io::copy(&mut (&mut stream).take(body), &mut tokio::io::sink()).await?;
-        }
-        let (status, chunked) = match &route {
-            Route::Reject(status) => (*status, false),
-            Route::Icmp => (StatusCode::NOT_IMPLEMENTED, true),
-            Route::Check | Route::Udp(_) | Route::Tcp(..) => (StatusCode::OK, true),
-        };
-        let mut response = format!(
-            "HTTP/1.1 {} {}\r\nDate: {}\r\n",
-            status.as_u16(),
-            status.canonical_reason().unwrap_or_default(),
-            httpdate::fmt_http_date(SystemTime::now()),
+        let route = context.route(
+            &request.method,
+            request.header("proxy-authorization"),
+            &request.host(),
         );
-        response.push_str(if chunked {
-            "Transfer-Encoding: chunked\r\n\r\n"
-        } else {
-            "Content-Length: 0\r\n\r\n"
-        });
-        stream.get_mut().write_all(response.as_bytes()).await?;
-        if !chunked {
-            stream.get_mut().flush().await?;
-            continue;
-        }
+        let status = match &route {
+            Route::Reject(status) => {
+                let answer = Answer::status(status.as_u16(), &request.method);
+                if request.answer(&mut stream, &answer).await? {
+                    continue;
+                }
+                return Ok(());
+            }
+            Route::Icmp => StatusCode::NOT_IMPLEMENTED,
+            Route::Check | Route::Udp(_) | Route::Tcp(..) => StatusCode::OK,
+        };
+        let chunked = request.stream_head(&mut stream, status.as_u16()).await?;
         match route {
             Route::Udp(user) => {
                 let (local, remote) = duplex(BRIDGE_BUFFER);
@@ -533,7 +425,7 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 remote_write.shutdown().await?;
                 let (_, written) = tokio::join!(
                     context.udp(local, &user),
-                    write_chunks(remote_read, stream.get_mut())
+                    write_chunks(remote_read, stream.get_mut(), chunked)
                 );
                 written?;
             }
@@ -554,20 +446,29 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         )
                         .await;
                 };
-                let (_, written) =
-                    tokio::join!(forward, write_chunks(remote_read, stream.get_mut()));
+                let (_, written) = tokio::join!(
+                    forward,
+                    write_chunks(remote_read, stream.get_mut(), chunked)
+                );
                 written?;
             }
             _ => {}
         }
-        stream.get_mut().write_all(b"0\r\n\r\n").await?;
-        stream.get_mut().flush().await?;
+        if chunked {
+            stream.get_mut().write_all(b"0\r\n\r\n").await?;
+            stream.get_mut().flush().await?;
+        }
+        if !chunked || request.close {
+            return stream.shutdown().await;
+        }
     }
+    Ok(())
 }
 
 async fn write_chunks(
     mut reader: impl AsyncRead + Unpin,
     writer: &mut (impl AsyncWrite + Unpin),
+    chunked: bool,
 ) -> io::Result<()> {
     let mut buffer = vec![0; BRIDGE_BUFFER];
     loop {
@@ -575,18 +476,21 @@ async fn write_chunks(
         if read == 0 {
             return Ok(());
         }
-        writer.write_all(format!("{read:x}\r\n").as_bytes()).await?;
+        if chunked {
+            writer.write_all(format!("{read:x}\r\n").as_bytes()).await?;
+        }
         writer.write_all(&buffer[..read]).await?;
-        writer.write_all(b"\r\n").await?;
+        if chunked {
+            writer.write_all(b"\r\n").await?;
+        }
         writer.flush().await?;
     }
 }
 
-fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+fn authorization(headers: &HeaderMap) -> &[u8] {
     headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+        .get(header::PROXY_AUTHORIZATION)
+        .map_or(&[], HeaderValue::as_bytes)
 }
 
 fn invalid(message: &'static str) -> io::Error {

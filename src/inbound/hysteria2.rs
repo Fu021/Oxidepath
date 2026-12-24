@@ -1,6 +1,5 @@
 mod masquerade;
 pub(super) mod realm;
-mod streams;
 
 use std::{
     collections::{
@@ -11,20 +10,20 @@ use std::{
     io,
     net::SocketAddr,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
-use hyper::{Request, Response, body::Bytes};
-use quinn::Connection;
-use tokio::{sync::mpsc, task::JoinSet};
+use quinn::{Connection, SendStream};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
     runtime::Snapshot,
     tunnel::{
         Target, bbr,
+        http3::{self, Raw, Reader},
         hysteria2::{Obfuscation, ReceiveWindows, server},
         statistics::Manager,
         udp_fragments::Reassembly,
@@ -32,12 +31,12 @@ use crate::{
 };
 
 use super::{Peer, relay_opened, socks5_udp, tls, uot};
-use masquerade::{Masquerade, RequestStream};
+use masquerade::Masquerade;
 
 const INBOUND_TYPE: &str = "Hysteria2";
 
 pub(super) struct Server {
-    pub(super) wire: server::Server,
+    pub(super) wire: Arc<server::Server>,
     pub(super) revision: u64,
     pub(super) realm: Option<Arc<crate::outbound::hysteria2::realm::Client>>,
     pub(super) enabled: bool,
@@ -117,7 +116,7 @@ impl Server {
             crate::outbound::hysteria2::realm::Client::listener(options.realm_opts, directory);
         let enabled = realm.is_ok();
         Ok(Self {
-            wire,
+            wire: Arc::new(wire),
             revision,
             realm: realm.ok().flatten().map(Arc::new),
             enabled,
@@ -131,105 +130,105 @@ impl Server {
         snapshot: &Arc<Snapshot>,
         manager: &Arc<Manager>,
     ) -> io::Result<()> {
-        let (tcp_send, mut tcp) = mpsc::channel(1024);
-        let authenticated = Arc::new(AtomicBool::new(false));
-        let backend =
-            streams::Incoming::new(connection.clone(), tcp_send, Arc::clone(&authenticated));
-        let mut http3 = Http3::new(backend).await.map_err(io::Error::other)?;
-        let mut pages = JoinSet::new();
-        let user = loop {
-            let (request, stream) = next_page(&mut http3, &mut pages).await?;
-            if let Some((user, response)) = self.wire.authenticate(connection, &request) {
-                authenticated.store(true, Ordering::Release);
-                respond_auth(stream, response).await?;
-                break user;
-            }
-            self.page(&mut pages, stream, request, snapshot);
-        };
-        let http = async {
+        let session = Arc::new(Session {
+            http: http3::Connection::start(connection.clone()).await?,
+            connection: connection.clone(),
+            wire: Arc::clone(&self.wire),
+            masquerade: Arc::clone(&self.masquerade),
+            peer: peer.clone(),
+            snapshot: Arc::clone(snapshot),
+            manager: Arc::clone(manager),
+            user: OnceLock::new(),
+            datagrams: Notify::new(),
+        });
+        let mut streams = JoinSet::new();
+        let accept = async {
             loop {
-                let (request, stream) = next_page(&mut http3, &mut pages).await?;
-                if let Some(response) = self.wire.repeat_auth(&request) {
-                    respond_auth(stream, response).await?;
-                } else {
-                    self.page(&mut pages, stream, request, snapshot);
+                tokio::select! {
+                    stream = connection.accept_bi() => {
+                        let (send, receive) = stream?;
+                        let session = Arc::clone(&session);
+                        streams.spawn(async move {
+                            let _ = session.stream(send, Reader::new(receive)).await;
+                        });
+                    }
+                    Some(_) = streams.join_next(), if !streams.is_empty() => {}
                 }
             }
         };
         tokio::select! {
-            result = http => result,
-            result = serve_tcp(&mut tcp, peer, snapshot, manager, &user) => result,
-            result = serve_udp(&self.wire, connection, peer, snapshot, manager, &user) => result,
+            result = accept => result,
+            result = session.udp() => result,
+            () = session.http.unidirectional() => Ok(()),
         }
-    }
-
-    fn page(
-        &self,
-        pages: &mut JoinSet<()>,
-        stream: RequestStream,
-        request: Request<()>,
-        snapshot: &Arc<Snapshot>,
-    ) {
-        let snapshot = Arc::clone(snapshot);
-        let masquerade = Arc::clone(&self.masquerade);
-        pages.spawn(async move {
-            let _ = Box::pin(masquerade.respond(stream, request, &snapshot)).await;
-        });
     }
 }
 
-type Http3 = h3::server::Connection<streams::Incoming, Bytes>;
+/// 一条连接。请求与转发各自占用一条流，互不等待。
+struct Session {
+    http: http3::Connection,
+    connection: Connection,
+    wire: Arc<server::Server>,
+    masquerade: Arc<Masquerade>,
+    peer: Peer,
+    snapshot: Arc<Snapshot>,
+    manager: Arc<Manager>,
+    /// 认证通过的用户。
+    user: OnceLock<Arc<str>>,
+    datagrams: Notify,
+}
 
-async fn next_page(
-    http3: &mut Http3,
-    pages: &mut JoinSet<()>,
-) -> io::Result<(Request<()>, RequestStream)> {
-    loop {
-        tokio::select! {
-            next = http3.accept() => {
-                let next = next.map_err(io::Error::other)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-                return next.resolve_request().await.map_err(io::Error::other);
+impl Session {
+    async fn stream(&self, send: SendStream, mut reader: Reader) -> io::Result<()> {
+        let kind = reader.peek_varint().await;
+        if kind == Some(server::TCP_REQUEST)
+            && let Some(user) = self.user.get()
+        {
+            // 应答随首段数据一起发出。
+            let stream = Raw::new(send, reader, server::accepted);
+            return forward_tcp(stream, &self.peer, &self.snapshot, &self.manager, user).await;
+        }
+        Box::pin(self.page(send, reader)).await
+    }
+
+    async fn page(&self, send: SendStream, reader: Reader) -> io::Result<()> {
+        let Some(exchange) = self.http.request(send, reader).await else {
+            return Ok(());
+        };
+        if server::is_auth(&exchange.head) {
+            if self.user.get().is_some() {
+                return exchange.finish_empty(self.wire.repeat_auth()).await;
             }
-            Some(_) = pages.join_next(), if !pages.is_empty() => {}
+            let request = &exchange.head.request;
+            if let Some((user, response)) = self.wire.authenticate(&self.connection, request) {
+                let _ = self.user.set(user);
+                if let Some(response) = response {
+                    let result = exchange.finish_empty(response).await;
+                    self.datagrams.notify_one();
+                    return result;
+                }
+            }
         }
+        self.masquerade.respond(exchange, &self.snapshot).await
     }
-}
 
-async fn respond_auth(mut stream: RequestStream, response: Response<()>) -> io::Result<()> {
-    stream
-        .send_response(response)
+    async fn udp(&self) -> io::Result<()> {
+        self.datagrams.notified().await;
+        let user = self.user.get().ok_or(io::ErrorKind::PermissionDenied)?;
+        serve_udp(
+            &self.wire,
+            &self.connection,
+            &self.peer,
+            &self.snapshot,
+            &self.manager,
+            user,
+        )
         .await
-        .map_err(io::Error::other)?;
-    stream.finish().await.map_err(io::Error::other)
-}
-
-async fn serve_tcp(
-    incoming: &mut mpsc::Receiver<streams::Stream>,
-    peer: &Peer,
-    snapshot: &Arc<Snapshot>,
-    manager: &Arc<Manager>,
-    user: &Arc<str>,
-) -> io::Result<()> {
-    let mut streams = JoinSet::new();
-    loop {
-        tokio::select! {
-            request = incoming.recv() => {
-                let stream = request.ok_or(io::ErrorKind::UnexpectedEof)?;
-                let peer = peer.clone();
-                let snapshot = snapshot.clone();
-                let manager = manager.clone();
-                let user = user.clone();
-                streams.spawn(async move {
-                    let _ = forward_tcp(stream, &peer, &snapshot, &manager, &user).await;
-                });
-            }
-            Some(_) = streams.join_next(), if !streams.is_empty() => {}
-        }
     }
 }
 
 async fn forward_tcp(
-    mut stream: streams::Stream,
+    mut stream: Raw,
     peer: &Peer,
     snapshot: &Snapshot,
     manager: &Arc<Manager>,
@@ -239,8 +238,6 @@ async fn forward_tcp(
     if crate::tunnel::uot::Version::for_host(&target.host).is_some()
         || peer.mux_padding(&target).is_some()
     {
-        // These streams carry their own destinations after the QUIC response.
-        server::respond(&mut stream, None).await?;
         return uot::dispatch(
             stream,
             target,
@@ -251,7 +248,6 @@ async fn forward_tcp(
         )
         .await;
     }
-    // Keep the QUIC send half available until routing and the origin dial complete.
     let mut prefix = Vec::new();
     let origin = peer
         .sniff_and_open(
@@ -262,12 +258,7 @@ async fn forward_tcp(
             (INBOUND_TYPE, user),
             &mut prefix,
         )
-        .await;
-    if let Err(error) = &origin {
-        server::respond(&mut stream, Some(&error.to_string())).await?;
-    }
-    let origin = origin?;
-    server::respond(&mut stream, None).await?;
+        .await?;
     relay_opened(&mut stream, origin, &prefix).await
 }
 

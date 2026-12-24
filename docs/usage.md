@@ -2045,7 +2045,7 @@ dns:
   nameserver: ['udp://192.0.2.53:53']
 ```
 
-将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist`、`whitelist` 或 `rule` 模式的域名过滤。配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。
+将示例地址换成实际 DNS 服务器的 IP。监听端口接受 UDP 和 TCP，普通上游使用带 `udp://` 或 `tcp://` 的 IP 地址。省略 `dns.listen` 时，上游仍可用于代理路由和拨号解析。设置 `enhanced-mode: fake-ip` 后，可使用 IPv4 和可选 IPv6 虚假地址、TCP/UDP 路由反查，以及 `blacklist`、`whitelist` 或 `rule` 模式的域名过滤。配合 `profile.store-fake-ip: true` 可将 IPv4/IPv6 映射及分配位置分别持久化到配置目录中的 `oxidepath-fakeip.json` 和 `oxidepath-fakeip6.json`，重启后可直接反查原有地址并在网段变更时按地址族自动清空。新映射在后台写入文件，不阻塞解析。短时间内的多次变化合并写入，间隔从 1 秒到 30 秒，随文件大小增加。正常退出时写完全部映射，被强制结束时可能丢失最近一次间隔内的映射。
 
 Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `SO_MARK`。重载时，监听地址相同则保留已有套接字的标记。
 

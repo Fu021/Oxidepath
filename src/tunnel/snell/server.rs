@@ -9,6 +9,8 @@ use futures_util::{Sink, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::{bytes::Bytes, either::Either};
 
+use crate::tunnel::buffer;
+
 use super::{BoxedProxyStream, PACKET_LIMIT, Stream, Target, Version, invalid};
 
 const TUNNEL: u8 = 0;
@@ -163,11 +165,10 @@ impl AsyncWrite for Tcp<'_> {
             Pin::new(&mut *transport),
             context
         ))?;
-        if this.reuse {
-            Poll::Ready(Ok(()))
-        } else {
-            Pin::new(transport.get_mut()).poll_shutdown(context)
+        if !this.reuse {
+            buffer::close_whole();
         }
+        Poll::Ready(Ok(()))
     }
 }
 

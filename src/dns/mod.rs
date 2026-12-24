@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     error::Error,
     fs,
@@ -402,20 +403,25 @@ fn parse_fake_range(value: &str, ipv4: bool) -> Result<Option<IpNet>, Box<dyn Er
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredFakePool {
+struct StoredFakePool<'a> {
     /// Absent after importing a mihomo cache that never saved its offset.
     #[serde(default)]
     offset: Option<IpAddr>,
     cycle: bool,
-    entries: HashMap<String, IpAddr>,
+    entries: Cow<'a, HashMap<String, IpAddr>>,
 }
 
 #[derive(Clone)]
 enum FakeStorage {
     Memory(LruCache<String, IpAddr>),
     Persistent {
-        path: PathBuf,
+        /// `None` once a reload hands the file to the next pool.
+        path: Option<PathBuf>,
         hosts: HashMap<String, IpAddr>,
+        /// Whether the file lacks a change.
+        changed: bool,
+        /// Whether a task is writing the file.
+        saving: bool,
     },
 }
 
@@ -479,8 +485,10 @@ impl FakePool {
         };
         let storage = match store {
             Some(path) => FakeStorage::Persistent {
-                path,
+                path: Some(path),
                 hosts: HashMap::new(),
+                changed: false,
+                saving: false,
             },
             None => FakeStorage::Memory(LruCache::new(NonZeroUsize::new(1000).unwrap())),
         };
@@ -498,7 +506,12 @@ impl FakePool {
     }
 
     fn restore(&mut self, warn: bool) {
-        let FakeStorage::Persistent { path, hosts } = &mut self.storage else {
+        let FakeStorage::Persistent {
+            path: Some(path),
+            hosts,
+            ..
+        } = &mut self.storage
+        else {
             return;
         };
         let file = match fs::File::open(&*path) {
@@ -541,7 +554,7 @@ impl FakePool {
         }
         self.offset = offset_number;
         self.cycle = stored.cycle;
-        for (host, ip) in stored.entries {
+        for (host, ip) in stored.entries.into_owned() {
             if !self.network.contains(&ip) {
                 continue;
             }
@@ -561,70 +574,114 @@ impl FakePool {
         }
     }
 
-    fn persist(&self, warn: bool) {
-        let FakeStorage::Persistent { path, hosts } = &self.storage else {
-            return;
+    fn mark_changed(&mut self) {
+        if let FakeStorage::Persistent { changed, .. } = &mut self.storage {
+            *changed = true;
+        }
+    }
+
+    /// Takes the contents of the file if it lacks a change.
+    fn take_changes(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        let offset = number_ip(self.network, self.offset);
+        let FakeStorage::Persistent {
+            path,
+            hosts,
+            changed,
+            ..
+        } = &mut self.storage
+        else {
+            return None;
         };
-        let stored = StoredFakePool {
-            offset: Some(number_ip(self.network, self.offset)),
+        if !std::mem::take(changed) {
+            return None;
+        }
+        let path = path.clone()?;
+        let mut contents = serde_json::to_vec(&StoredFakePool {
+            offset: Some(offset),
             cycle: self.cycle,
-            entries: hosts.clone(),
-        };
-        if let Err(error) = save_fake_pool(path, &stored)
-            && warn
-        {
-            crate::logging::print(
-                LogLevel::Warning,
-                &format!(
-                    "[CacheFile] write cache to {} failed: {error}",
-                    path.display()
-                ),
-            );
+            entries: Cow::Borrowed(hosts),
+        })
+        .unwrap();
+        contents.push(b'\n');
+        Some((path, contents))
+    }
+
+    /// Whether a task has to be started to write the file.
+    fn begin_saving(&mut self) -> bool {
+        match &mut self.storage {
+            FakeStorage::Persistent {
+                changed: true,
+                saving,
+                ..
+            } => !std::mem::replace(saving, true),
+            _ => false,
+        }
+    }
+
+    /// Returns whether there is nothing left to write.
+    fn end_saving(&mut self) -> bool {
+        match &mut self.storage {
+            FakeStorage::Persistent { changed: true, .. } => false,
+            FakeStorage::Persistent { saving, .. } => {
+                *saving = false;
+                true
+            }
+            FakeStorage::Memory(_) => true,
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let FakeStorage::Persistent { path, .. } = &self.storage {
+        if let FakeStorage::Persistent {
+            path: Some(path), ..
+        } = &self.storage
+        {
             remove_file(path)?;
         }
         self.storage.clear();
         self.reverse.clear();
         self.offset = self.first - 1;
         self.cycle = false;
+        if let FakeStorage::Persistent { changed, .. } = &mut self.storage {
+            *changed = false;
+        }
         Ok(())
     }
 
-    fn inherit(&mut self, previous: &FakePool, warn: bool) {
-        if self.first != previous.first || self.last != previous.last {
-            return;
-        }
-        match (&mut self.storage, &previous.storage) {
-            (FakeStorage::Memory(current), FakeStorage::Memory(old)) => {
+    fn inherit(&mut self, previous: &mut FakePool) {
+        let same = self.first == previous.first && self.last == previous.last;
+        match (&mut self.storage, &mut previous.storage) {
+            (FakeStorage::Memory(current), FakeStorage::Memory(old)) if same => {
                 *current = old.clone();
                 self.reverse.clone_from(&previous.reverse);
-                self.offset = previous.offset;
-                self.cycle = previous.cycle;
             }
-            (FakeStorage::Memory(_), FakeStorage::Persistent { .. }) => {
-                self.offset = previous.offset;
-                self.cycle = previous.cycle;
-            }
-            (FakeStorage::Persistent { .. }, FakeStorage::Memory(_)) => {
-                let changed = self.offset != previous.offset || self.cycle != previous.cycle;
-                self.offset = previous.offset;
-                self.cycle = previous.cycle;
-                if changed {
-                    self.persist(warn);
+            (
+                FakeStorage::Persistent { hosts, changed, .. },
+                FakeStorage::Persistent {
+                    hosts: old,
+                    changed: unsaved,
+                    path,
+                    ..
+                },
+            ) => {
+                *path = None;
+                if same {
+                    hosts.clone_from(old);
+                    self.reverse.clone_from(&previous.reverse);
+                    *changed = *unsaved;
                 }
             }
-            (FakeStorage::Persistent { .. }, FakeStorage::Persistent { .. }) => {
-                self.offset = previous.offset;
-                self.cycle = previous.cycle;
+            (FakeStorage::Persistent { changed, .. }, FakeStorage::Memory(_)) if same => {
+                *changed |= self.offset != previous.offset || self.cycle != previous.cycle;
             }
+            _ => {}
+        }
+        if same {
+            self.offset = previous.offset;
+            self.cycle = previous.cycle;
         }
     }
 
-    fn address(&mut self, name: &str, warn: bool) -> IpAddr {
+    fn address(&mut self, name: &str) -> IpAddr {
         let name = name.to_ascii_lowercase();
         if let Some(ip) = self.storage.get(&name) {
             return ip;
@@ -644,7 +701,7 @@ impl FakePool {
             self.reverse.remove(&old_ip);
         }
         self.reverse.insert(ip, name);
-        self.persist(warn);
+        self.mark_changed();
         ip
     }
 
@@ -688,18 +745,60 @@ fn read_failed(path: &Path, error: &dyn std::fmt::Display) {
     );
 }
 
-fn save_fake_pool(path: &Path, stored: &StoredFakePool) -> io::Result<()> {
+/// Held while a fake-IP file is written, so that an older copy never replaces a newer one.
+static FAKE_FILES: Mutex<()> = Mutex::new(());
+
+/// Writes the unsaved changes of a pool and returns the size of the file. The pool stays
+/// usable while the disk is busy.
+fn save_fake_pool(pool: &Mutex<FakePool>, warn: bool) -> usize {
+    let _files = FAKE_FILES.lock().unwrap();
+    let Some((path, contents)) = pool.lock().unwrap().take_changes() else {
+        return 0;
+    };
+    if let Err(error) = write_fake_pool(&path, &contents)
+        && warn
+    {
+        crate::logging::print(
+            LogLevel::Warning,
+            &format!(
+                "[CacheFile] write cache to {} failed: {error}",
+                path.display()
+            ),
+        );
+    }
+    contents.len()
+}
+
+fn write_fake_pool(path: &Path, contents: &[u8]) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     crate::files::create_dir_all(directory)?;
     let mut file = crate::files::temporary_for(path, crate::files::FILE_MODE)?;
-    serde_json::to_writer(file.as_file_mut(), stored)?;
-    file.write_all(b"\n")?;
+    file.write_all(contents)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// Writes a changed pool right away, then combines further changes. The file is rewritten as
+/// a whole, so a larger one waits longer.
+fn save_fake_pool_later(pool: &Arc<Mutex<FakePool>>, warn: bool) {
+    let pool = Arc::clone(pool);
+    tokio::spawn(async move {
+        loop {
+            let saved = Arc::clone(&pool);
+            let size = tokio::task::spawn_blocking(move || save_fake_pool(&saved, warn))
+                .await
+                .unwrap_or_default();
+            let wait = Duration::from_secs((1 + size as u64 / (64 * 1024)).min(30));
+            tokio::time::sleep(wait).await;
+            if pool.lock().unwrap().end_saving() {
+                return;
+            }
+        }
+    });
 }
 
 /// mihomo keys its message cache by `Question.String()`: the owner name as written, the
@@ -917,8 +1016,8 @@ pub struct Resolver {
     direct_cache: Option<QueryCache>,
     proxy_cache: Option<QueryCache>,
     mapping: Option<Mutex<LruCache<IpAddr, HostMapping>>>,
-    fake_ipv4: Option<Mutex<FakePool>>,
-    fake_ipv6: Option<Mutex<FakePool>>,
+    fake_ipv4: Option<Arc<Mutex<FakePool>>>,
+    fake_ipv6: Option<Arc<Mutex<FakePool>>>,
 }
 
 #[derive(Clone)]
@@ -968,7 +1067,7 @@ impl Resolver {
                         fake.ipv4
                             .map(|network| FakePool::new(network, fake.store_ipv4.clone(), warn))
                     })
-                    .map(Mutex::new),
+                    .map(|pool| Arc::new(Mutex::new(pool))),
                 fake_ipv6: dns
                     .fake_ip
                     .as_ref()
@@ -977,7 +1076,7 @@ impl Resolver {
                         fake.ipv6
                             .map(|network| FakePool::new(network, fake.store_ipv6.clone(), warn))
                     })
-                    .map(Mutex::new),
+                    .map(|pool| Arc::new(Mutex::new(pool))),
             }
         }))
     }
@@ -991,14 +1090,24 @@ impl Resolver {
             (&self.fake_ipv6, &previous.fake_ipv6),
         ] {
             if let (Some(current), Some(previous)) = (current, previous) {
-                let mut current = current.lock().unwrap();
-                let previous = previous.lock().unwrap();
-                current.inherit(&previous, warn);
+                let mut pool = current.lock().unwrap();
+                pool.inherit(&mut previous.lock().unwrap());
+                if pool.begin_saving() {
+                    save_fake_pool_later(current, warn);
+                }
             }
         }
     }
 
+    /// Writes the fake-IP changes that still wait for the disk.
+    pub fn save_fake_ip(&self, warn: bool) {
+        for pool in [&self.fake_ipv4, &self.fake_ipv6].into_iter().flatten() {
+            save_fake_pool(pool, warn);
+        }
+    }
+
     pub fn flush_fake_ip(&self) -> io::Result<()> {
+        let _files = FAKE_FILES.lock().unwrap();
         if let Some(pool) = &self.fake_ipv4 {
             pool.lock().unwrap().flush()?;
         }
@@ -1309,7 +1418,13 @@ impl Resolver {
                 let Some(pool) = pool else {
                     return empty_response(request, ResponseCode::NoError);
                 };
-                let address = pool.lock().unwrap().address(host, warn);
+                let (address, save) = {
+                    let mut pool = pool.lock().unwrap();
+                    (pool.address(host), pool.begin_saving())
+                };
+                if save {
+                    save_fake_pool_later(pool, warn);
+                }
                 let data = match address {
                     IpAddr::V4(address) => RData::A(A(address)),
                     IpAddr::V6(address) => RData::AAAA(AAAA(address)),
@@ -2016,24 +2131,48 @@ mod tests {
         let mut first_ip = None;
         for index in 0..1050 {
             let host = format!("host-{index}.test");
-            let address = pool.address(&host, false);
+            let address = pool.address(&host);
             if index == 0 {
                 first_ip = Some(address);
             }
         }
-        assert_eq!(pool.address("host-0.test", false), first_ip.unwrap());
+        assert_eq!(pool.address("host-0.test"), first_ip.unwrap());
         assert_eq!(
             pool.reverse.get(&first_ip.unwrap()).map(String::as_str),
             Some("host-0.test")
         );
+        assert!(pool.begin_saving());
+        assert!(!pool.begin_saving());
+        assert!(!pool.end_saving());
+        let pool = Mutex::new(pool);
+        assert!(save_fake_pool(&pool, false) > 0);
+        assert_eq!(save_fake_pool(&pool, false), 0);
+        assert!(pool.lock().unwrap().end_saving());
 
         let mut restored = FakePool::new(network, Some(path.clone()), false);
-        assert_eq!(restored.address("host-0.test", false), first_ip.unwrap());
+        assert_eq!(restored.address("host-0.test"), first_ip.unwrap());
         assert_eq!(restored.reverse.len(), 1050);
 
         restored.flush().unwrap();
         assert!(!path.exists());
-        assert_eq!(restored.address("fresh.test", false), first_ip.unwrap());
+        assert_eq!(restored.address("fresh.test"), first_ip.unwrap());
+    }
+
+    #[test]
+    fn reloaded_fake_pool_takes_over_unsaved_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oxidepath-fakeip.json");
+        let network: IpNet = "198.18.0.0/16".parse().unwrap();
+        let open = || FakePool::new(network, Some(path.clone()), false);
+
+        let mut previous = open();
+        let address = previous.address("unsaved.test");
+        let mut current = open();
+        current.inherit(&mut previous);
+        assert!(previous.take_changes().is_none());
+        assert_eq!(current.address("unsaved.test"), address);
+        save_fake_pool(&Mutex::new(current), false);
+        assert_eq!(open().address("unsaved.test"), address);
     }
 
     #[test]
@@ -2046,7 +2185,7 @@ mod tests {
         let mut pool = FakePool::new(network, Some(path.clone()), false);
         assert!(!path.exists());
         assert_eq!(
-            pool.address("reset.test", false),
+            pool.address("reset.test"),
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))
         );
     }

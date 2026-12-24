@@ -11,7 +11,7 @@ use std::{
     io,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -25,7 +25,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{Target, sudoku};
+use super::{Target, buffer, sudoku};
 
 pub(crate) const CONNECT: u8 = 1;
 pub(crate) const ASSOCIATE_DATAGRAM: u8 = 3;
@@ -103,7 +103,6 @@ pub(crate) fn configure_datagrams(
 pub(crate) struct ClientStream {
     send: SendStream,
     receive: RecvStream,
-    read_closed: bool,
     _session: Arc<dyn Send + Sync>,
 }
 
@@ -116,7 +115,6 @@ impl ClientStream {
         Self {
             send,
             receive,
-            read_closed: false,
             _session: session,
         }
     }
@@ -128,9 +126,6 @@ impl AsyncRead for ClientStream {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.read_closed {
-            return Poll::Ready(Ok(()));
-        }
         Pin::new(&mut self.receive).poll_read(context, buffer)
     }
 }
@@ -149,10 +144,9 @@ impl AsyncWrite for ClientStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // mihomo closes both sides of a ShadowQUIC stream on a local write EOF.
-        self.read_closed = true;
-        let _ = self.receive.stop(0u32.into());
-        Pin::new(&mut self.send).poll_shutdown(context)
+        ready!(Pin::new(&mut self.send).poll_shutdown(context))?;
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -218,8 +212,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.driver.abort();
-        self.connection
-            .close(0u32.into(), b"ShadowQUIC session closed");
+        self.connection.close(0u32.into(), b"client closed");
     }
 }
 

@@ -9,9 +9,12 @@ use h2::{RecvStream, SendStream, client};
 use hyper::body::{Buf, Bytes};
 use rand::seq::IndexedRandom;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::oneshot,
+};
 
-use crate::tunnel::{ProxyIo, go_http2};
+use crate::tunnel::{ProxyIo, buffer, go_http2};
 
 use super::v2ray_http::escape_path;
 
@@ -50,10 +53,16 @@ impl Client {
         Ok(Self { uris })
     }
 
-    pub async fn connect(&self, stream: impl ProxyIo + 'static) -> io::Result<Stream> {
-        let (client, connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
+    pub async fn connect(&self, stream: impl ProxyIo + 'static) -> io::Result<Dedicated> {
+        let (client, mut connection) = go_http2::connect(stream).await.map_err(io::Error::other)?;
+        let (close, closed) = oneshot::channel::<Stream>();
         tokio::spawn(async move {
-            let _ = connection.await;
+            // 先写出已排队的数据，再断开连接。断开时流仍然存在，因此不会发出 RST_STREAM。
+            tokio::select! {
+                biased;
+                _ = &mut connection => {}
+                _stream = closed => drop(connection),
+            }
         });
         let uri = self.uris.choose(&mut rand::rng()).unwrap().clone();
         let request = Request::builder()
@@ -69,7 +78,59 @@ impl Client {
             .send_request(request, false)
             .map_err(io::Error::other)?;
         let receive = response.await.map_err(io::Error::other)?.into_body();
-        Ok(Stream::from_streams(receive, send))
+        Ok(Dedicated {
+            stream: Some(Stream::from_streams(receive, send)),
+            close: Some(close),
+        })
+    }
+}
+
+/// 独占一条连接的流，结束时直接断开连接，与 mihomo 的 `h2Conn.Close` 相同。
+pub(crate) struct Dedicated {
+    stream: Option<Stream>,
+    close: Option<oneshot::Sender<Stream>>,
+}
+
+impl Dedicated {
+    fn stream(self: Pin<&mut Self>) -> Pin<&mut Stream> {
+        Pin::new(self.get_mut().stream.as_mut().unwrap())
+    }
+}
+
+impl Drop for Dedicated {
+    fn drop(&mut self) {
+        if let Some((close, stream)) = self.close.take().zip(self.stream.take()) {
+            let _ = close.send(stream);
+        }
+    }
+}
+
+impl AsyncRead for Dedicated {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream().poll_read(context, output)
+    }
+}
+
+impl AsyncWrite for Dedicated {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream().poll_write(context, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -78,7 +139,7 @@ pub(crate) struct Stream {
     send: SendStream<Bytes>,
     pending: Bytes,
     send_closed: bool,
-    reset: bool,
+    server: bool,
 }
 
 enum Receive {
@@ -95,13 +156,11 @@ impl Stream {
         Self::new(Receive::Waiting(response), send)
     }
 
-    /// Abandons both directions, as mihomo does for HTTP/2 tunnels without half-close support.
-    pub(crate) fn reset(&mut self) {
-        if !self.send_closed {
-            self.send_closed = true;
-            self.send.send_reset(h2::Reason::CANCEL);
-        }
-        self.reset = true;
+    /// 服务端的流。Go 的处理函数返回后总会正常结束应答，因此丢弃时补发结束标志。
+    pub(crate) fn serve(receive: RecvStream, send: SendStream<Bytes>) -> Self {
+        let mut stream = Self::from_streams(receive, send);
+        stream.server = true;
+        stream
     }
 
     fn new(receive: Receive, send: SendStream<Bytes>) -> Self {
@@ -110,7 +169,15 @@ impl Stream {
             send,
             pending: Bytes::new(),
             send_closed: false,
-            reset: false,
+            server: false,
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.server && !self.send_closed {
+            let _ = self.send.send_data(Bytes::new(), true);
         }
     }
 }
@@ -122,7 +189,7 @@ impl AsyncRead for Stream {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
-        if output.remaining() == 0 || stream.reset {
+        if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         if let Receive::Waiting(response) = &mut stream.receive {

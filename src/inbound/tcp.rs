@@ -320,7 +320,7 @@ async fn handle(
             let Some(mut stream) = Box::pin(reality.accept(stream, &snapshot)).await? else {
                 return Ok(finished());
             };
-            stream.get_mut().0.allow_buffering();
+            stream.0.get_mut().0.allow_buffering();
             if let Some(server) = &listener.server {
                 Box::pin(serve_wrapped(
                     server,

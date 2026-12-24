@@ -12,17 +12,18 @@ use tokio::{
     io::{AsyncWriteExt, BufReader},
     time::Instant,
 };
-use tokio_tungstenite::tungstenite::{
-    handshake::{client::generate_key, derive_accept_key},
-    protocol::Role,
-};
+use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
 
 use super::{
     Client, Server, Stream,
     http_mask::{self, Early, Rejection, contains, header},
     invalid_data, unix_now,
 };
-use crate::tunnel::{BoxedProxyStream, http::read_header, websocket::Websocket};
+use crate::tunnel::{
+    BoxedProxyStream, buffer,
+    http::read_header,
+    websocket::{Role, Websocket},
+};
 
 fn token(seed: &str, when: u64) -> [u8; 24] {
     let key = digest(
@@ -93,7 +94,7 @@ pub(crate) async fn connect(
         return Err(invalid_data("Sudoku WebSocket upgrade failed"));
     }
     let reply = header(response.headers, "X-Sudoku-Early");
-    let ws: BoxedProxyStream = Box::new(Websocket::new(reader, Role::Client).await);
+    let ws: BoxedProxyStream = Box::new(Websocket::from_buffered(reader, Role::Client).strict());
     if reply.is_empty() {
         return client.handshake(ws).await;
     }
@@ -119,8 +120,9 @@ impl Upgrade {
         buffered: Vec<u8>,
         deadline: Instant,
     ) -> io::Result<Stream<BoxedProxyStream>> {
-        let ws: BoxedProxyStream =
-            Box::new(Websocket::with_prefix(socket, Role::Server, buffered).await);
+        let ws: BoxedProxyStream = Box::new(buffer::Whole(
+            Websocket::with_prefix(socket, Role::Server, buffered.into()).strict(),
+        ));
         if let Some(stream) = self.early {
             return Ok(stream.attach(ws));
         }
@@ -223,7 +225,7 @@ mod tests {
         let (socket, _other) = tokio::io::duplex(32);
         // Complete binary frame already consumed by an HTTP header read.
         let prefix = vec![0x82, 0x82, 0x01, 0x02, 0x03, 0x04, b'o' ^ 1, b'k' ^ 2];
-        let mut ws = Websocket::with_prefix(socket, Role::Server, prefix).await;
+        let mut ws = Websocket::with_prefix(socket, Role::Server, prefix.into());
         let mut data = [0; 2];
         tokio::time::timeout(std::time::Duration::from_secs(2), ws.read_exact(&mut data))
             .await

@@ -13,6 +13,8 @@ use tokio::{
 };
 use tokio_util::bytes::{Buf, BytesMut};
 
+use crate::tunnel::buffer;
+
 const MAX_HTTP_HEADER: usize = 65536;
 const TLS_CHUNK: usize = 1 << 14;
 
@@ -265,7 +267,12 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Socket<Io> {
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
         ready!(stream.flush_pending(context))?;
-        Pin::new(&mut stream.socket).poll_shutdown(context)
+        if matches!(stream.mode, Mode::None) {
+            return Pin::new(&mut stream.socket).poll_shutdown(context);
+        }
+        ready!(Pin::new(&mut stream.socket).poll_flush(context))?;
+        buffer::close_whole();
+        Poll::Ready(Ok(()))
     }
 }
 

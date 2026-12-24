@@ -21,6 +21,10 @@ pub struct StreamDependency {
 }
 
 impl Priority {
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
     pub fn load(head: Head, payload: &[u8]) -> Result<Self, Error> {
         let dependency = StreamDependency::load(payload)?;
 

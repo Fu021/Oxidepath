@@ -12,7 +12,8 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{HeaderValue, Request, Response, StatusCode, header},
+    http::{HeaderValue, Method, Request, Response, StatusCode, header},
+    middleware::Next,
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
@@ -22,7 +23,10 @@ use tokio::{
     time::{Instant, Sleep, sleep, timeout},
 };
 
-use super::{buffer, go_http1};
+use super::{
+    buffer,
+    go_http1::{self, Answer},
+};
 
 const CLIENT_STREAM_WINDOW: u32 = 4 << 20;
 /// Go 在初始的 65535 之外再追加 1 GiB。
@@ -232,7 +236,7 @@ pub(crate) struct Server<Io> {
 type Accepted = (Request<h2::RecvStream>, h2::server::SendResponse<Bytes>);
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Server<Io> {
-    /// 等待下一个请求，可以随时取消。
+    /// 等待下一个请求，可以随时取消。Go 不交给处理函数的请求在这里应答。
     pub(crate) async fn accept(&mut self) -> Option<Result<Accepted, h2::Error>> {
         poll_fn(|context| {
             loop {
@@ -240,7 +244,14 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Server<Io> {
                     if let Some(idle) = &mut self.idle {
                         idle.busy = true;
                     }
-                    return Poll::Ready(accepted);
+                    let Some(Ok((request, sender))) = accepted else {
+                        return Poll::Ready(accepted);
+                    };
+                    let Some(answer) = refusal(&request) else {
+                        return Poll::Ready(Some(Ok((request, sender))));
+                    };
+                    let _ = self::answer(&answer.without_body(request.method().as_str()), sender);
+                    continue;
                 }
                 let Some(idle) = &mut self.idle else {
                     return Poll::Pending;
@@ -275,6 +286,9 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
         .initial_connection_window_size(SERVER_WINDOW)
         .max_frame_size(frame)
         .max_header_list_size(SERVER_HEADERS)
+        // Go 立即忘记已结束的流，对迟到的 DATA 以 STREAM_CLOSED 重置，且不限次数。
+        .max_concurrent_reset_streams(0)
+        .max_local_error_reset_streams(None)
         .handshake(stream)
         .await?;
     Ok(Server {
@@ -293,6 +307,99 @@ pub(crate) fn server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
         .max_frame_size(SERVER_FRAME)
         .max_header_list_size(SERVER_HEADERS);
     builder
+}
+
+/// Go 的 HTTP/2 服务端自行应答的请求。
+pub(crate) fn refusal(request: &Request<impl Sized>) -> Option<Answer> {
+    if request
+        .extensions()
+        .get::<h2::ext::HeaderListTooLong>()
+        .is_some()
+    {
+        let body = "<h1>HTTP Error 431</h1><p>Request Header Field(s) Too Large</p>".to_owned();
+        return Some(Answer {
+            status: 431,
+            headers: vec![("Content-Type", "text/html; charset=utf-8".to_owned())],
+            length: Some(body.len()),
+            body,
+        });
+    }
+    let headers = request.headers();
+    for name in [
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Transfer-Encoding",
+        "Upgrade",
+    ] {
+        if headers.contains_key(name) {
+            let message = format!("request header \"{name}\" is not valid in HTTP/2");
+            return Some(Answer::text(400, &message));
+        }
+    }
+    let mut encodings = headers.get_all(header::TE).iter();
+    if let Some(first) = encodings.next()
+        && (encodings.next().is_some() || !matches!(first.as_bytes(), b"" | b"trailers"))
+    {
+        let message = "request header \"TE\" may only be \"trailers\" in HTTP/2";
+        return Some(Answer::text(400, message));
+    }
+    (request.method() == Method::OPTIONS && request.uri().path() == "*").then(Answer::options)
+}
+
+/// 在由 hyper 处理的服务端前应答 [`refusal`] 选出的请求。
+pub(crate) async fn screen(request: Request<Body>, next: Next) -> Response<Body> {
+    match refusal(&request) {
+        Some(answer) => answer
+            .without_body(request.method().as_str())
+            .into_response(),
+        None => next.run(request).await,
+    }
+}
+
+/// 发出内容已知的应答。
+pub(crate) fn answer(
+    answer: &Answer,
+    mut sender: h2::server::SendResponse<Bytes>,
+) -> io::Result<()> {
+    let body = Bytes::from(answer.body.clone());
+    let mut stream = sender
+        .send_response(answer_head(answer)?, body.is_empty())
+        .map_err(io::Error::other)?;
+    if !body.is_empty() {
+        stream.send_data(body, true).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// 应答头，字段顺序与 Go 的 HTTP/2 服务端相同。
+pub(crate) fn answer_head(answer: &Answer) -> io::Result<Response<()>> {
+    let mut response = Response::builder().status(answer.status);
+    for (name, value) in &answer.headers {
+        response = response.header(*name, value);
+    }
+    if let Some(length) = answer.length {
+        response = response.header(header::CONTENT_LENGTH, length);
+    }
+    response
+        .header(header::DATE, go_http1::date())
+        .body(())
+        .map_err(io::Error::other)
+}
+
+/// 请求的目标主机，相当于 Go 的 `Request.Host`。
+pub(crate) fn host(request: &Request<impl Sized>) -> String {
+    let extensions = request.extensions();
+    if let Some(authority) = request.uri().authority() {
+        authority.as_str().to_owned()
+    } else if let Some(authority) = extensions.get::<h2::ext::RawAuthority>() {
+        authority.0.clone()
+    } else {
+        let host = request.headers().get(header::HOST);
+        host.map_or_else(String::new, |host| {
+            String::from_utf8_lossy(host.as_bytes()).into_owned()
+        })
+    }
 }
 
 /// HTTP/2 请求的正文。

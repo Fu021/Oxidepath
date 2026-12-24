@@ -4,7 +4,7 @@ use crate::frame;
 use bytes::{Buf, Bytes, BytesMut};
 use http::header;
 use http::method::{self, Method};
-use http::status::{self, StatusCode};
+use http::status::StatusCode;
 
 use std::cmp;
 use std::collections::VecDeque;
@@ -20,6 +20,8 @@ pub struct Decoder {
     last_max_update: usize,
     table: Table,
     buffer: BytesMut,
+    /// Longer strings are refused before they have arrived.
+    max_string: usize,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -31,10 +33,10 @@ pub enum DecoderError {
     InvalidTableIndex,
     InvalidHuffmanCode,
     InvalidUtf8,
-    InvalidStatusCode,
     InvalidPseudoheader,
     InvalidMaxDynamicSize,
     IntegerOverflow,
+    StringTooLong,
     NeedMore(NeedMore),
 }
 
@@ -159,6 +161,7 @@ impl Decoder {
             last_max_update: size,
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
+            max_string: usize::MAX,
         }
     }
 
@@ -171,6 +174,10 @@ impl Decoder {
         };
 
         self.max_size_update = Some(size);
+    }
+
+    pub fn set_max_string(&mut self, length: usize) {
+        self.max_string = length;
     }
 
     /// Decodes the headers found in the given buffer.
@@ -245,7 +252,8 @@ impl Decoder {
                 }
                 SizeUpdate => {
                     tracing::trace!(rem = src.remaining(), kind = %"SizeUpdate");
-                    if !can_resize {
+                    // Go only refuses a late update once the table holds something.
+                    if !can_resize && self.table.size() > 0 {
                         return Err(DecoderError::InvalidMaxDynamicSize);
                     }
 
@@ -301,12 +309,12 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Header::new(name, value)
+            Ok(Header::new(name, value))
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            e.name().into_entry(value)
+            Ok(e.name().into_entry(value))
         }
     }
 
@@ -326,6 +334,9 @@ impl Decoder {
         // Decode the string length using 7 bit prefix
         let len = decode_int(buf, 7)?;
 
+        if len > self.max_string {
+            return Err(DecoderError::StringTooLong);
+        }
         if len > buf.remaining() {
             tracing::trace!(len, remaining = buf.remaining(), "decode_string underflow",);
             return Err(DecoderError::NeedMore(NeedMore::StringUnderflow));
@@ -606,13 +617,6 @@ impl From<header::InvalidHeaderName> for DecoderError {
 
 impl From<method::InvalidMethod> for DecoderError {
     fn from(_: method::InvalidMethod) -> DecoderError {
-        // TODO: Better error
-        DecoderError::InvalidUtf8
-    }
-}
-
-impl From<status::InvalidStatusCode> for DecoderError {
-    fn from(_: status::InvalidStatusCode) -> DecoderError {
         // TODO: Better error
         DecoderError::InvalidUtf8
     }

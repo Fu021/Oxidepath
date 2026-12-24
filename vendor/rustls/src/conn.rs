@@ -585,7 +585,10 @@ impl<Data> ConnectionCommon<Data> {
             received_plaintext: &mut common.received_plaintext,
             // Are we done? i.e., have we processed all received messages, and received a
             // close_notify to indicate that no new messages will arrive?
-            has_received_close_notify: common.has_received_close_notify,
+            //
+            // Like Go, a TCP EOF between two records ends the stream as well.
+            has_received_close_notify: common.has_received_close_notify
+                || common.has_seen_eof && self.deframer_buffer.filled().is_empty(),
             has_seen_eof: common.has_seen_eof,
         }
     }
@@ -1004,18 +1007,10 @@ impl<Data> ConnectionCore<Data> {
         buffer: &'b mut [u8],
         buffer_progress: &mut BufferProgress,
     ) -> Result<Option<InboundPlainMessage<'b>>, Error> {
-        let version_is_tls13 = matches!(
-            self.common_state.negotiated_version,
-            Some(ProtocolVersion::TLSv1_3)
-        );
-
         let locator = Locator::new(buffer);
 
         loop {
-            if self.common_state.go.is_some()
-                && self.common_state.negotiated_version.is_none()
-                && !self.check_first_record_like_go(&mut buffer[buffer_progress.processed()..])?
-            {
+            if !self.check_record_like_go(&mut buffer[buffer_progress.processed()..])? {
                 return Ok(None);
             }
 
@@ -1031,22 +1026,7 @@ impl<Data> ConnectionCore<Data> {
                 let allowed_plaintext = match message.typ {
                     // CCS messages are always plaintext.
                     ContentType::ChangeCipherSpec => true,
-                    // Alerts are allowed to be plaintext if-and-only-if:
-                    // * The negotiated protocol version is TLS 1.3. - In TLS 1.2 it is unambiguous when
-                    //   keying changes based on the CCS message. Only TLS 1.3 requires these heuristics.
-                    // * We have not yet decrypted any messages from the peer - if we have we don't
-                    //   expect any plaintext.
-                    // * The payload size is indicative of a plaintext alert message.
-                    ContentType::Alert
-                        if version_is_tls13
-                            && !self
-                                .common_state
-                                .record_layer
-                                .has_decrypted()
-                            && message.payload.len() <= 2 =>
-                    {
-                        true
-                    }
+                    // Unlike upstream and like Go, alerts are not exempt.
                     // In other circumstances, we expect all messages to be encrypted.
                     _ => false,
                 };
@@ -1131,12 +1111,9 @@ impl<Data> ConnectionCore<Data> {
             self.hs_deframer
                 .input_message(message, &locator, buffer_progress.processed());
             if let Err(error) = self.hs_deframer.coalesce(buffer) {
-                return Err(match self.common_state.go {
-                    Some(_) => self
-                        .common_state
-                        .send_fatal_alert(AlertDescription::InternalError, error),
-                    None => error.into(),
-                });
+                return Err(self
+                    .common_state
+                    .send_fatal_alert(AlertDescription::InternalError, error));
             }
 
             self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
@@ -1152,16 +1129,17 @@ impl<Data> ConnectionCore<Data> {
         }
     }
 
-    /// Go's checks of a record received before the version is negotiated.
+    /// Go's checks of a record header, which decide the alert that answers a malformed record.
     ///
     /// Returns `false` if more data is needed.
-    fn check_first_record_like_go(&mut self, record: &mut [u8]) -> Result<bool, Error> {
-        const MAX_CIPHERTEXT: u16 = 16384 + 2048;
+    fn check_record_like_go(&mut self, record: &mut [u8]) -> Result<bool, Error> {
+        const MAX_PLAINTEXT: u16 = 16384;
         const ALERT: u8 = 21;
         const HANDSHAKE: u8 = 22;
 
+        let version = self.common_state.negotiated_version;
         let [typ, major, minor, high, low, ..] = *record else {
-            return Ok(false);
+            return Ok(version.is_some());
         };
         let length = u16::from_be_bytes([high, low]);
         let mut fail = |alert, error: InvalidMessage| {
@@ -1169,6 +1147,25 @@ impl<Data> ConnectionCore<Data> {
                 .common_state
                 .send_fatal_alert(alert, error))
         };
+        if let Some(version) = version {
+            let (expected, overhead) = match version {
+                ProtocolVersion::TLSv1_3 => (ProtocolVersion::TLSv1_2, 256),
+                version => (version, 2048),
+            };
+            if u16::from_be_bytes([major, minor]) != u16::from(expected) {
+                return fail(
+                    AlertDescription::ProtocolVersion,
+                    InvalidMessage::UnknownProtocolVersion,
+                );
+            }
+            if length > MAX_PLAINTEXT + overhead {
+                return fail(
+                    AlertDescription::RecordOverflow,
+                    InvalidMessage::MessageTooLarge,
+                );
+            }
+            return Ok(true);
+        }
         if typ == 0x80 {
             return fail(
                 AlertDescription::ProtocolVersion,
@@ -1182,7 +1179,7 @@ impl<Data> ConnectionCore<Data> {
         if major >= 0x10 {
             return Err(InvalidMessage::UnknownProtocolVersion.into());
         }
-        if length > MAX_CIPHERTEXT {
+        if length > MAX_PLAINTEXT + 2048 {
             return fail(
                 AlertDescription::RecordOverflow,
                 InvalidMessage::MessageTooLarge,

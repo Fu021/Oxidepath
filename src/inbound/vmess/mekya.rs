@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes, to_bytes},
-    http::{Request, Response, StatusCode},
+    http::{Request, Response, StatusCode, Version},
 };
 use futures_util::stream;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
@@ -133,6 +133,13 @@ impl Handler {
     }
 
     async fn request(self, request: Request<Incoming>) -> Response<Body> {
+        if request.version() == Version::HTTP_2
+            && let Some(answer) = go_http2::refusal(&request)
+        {
+            return answer
+                .without_body(request.method().as_str())
+                .into_response();
+        }
         let raw = request
             .headers()
             .get("x-session-id")

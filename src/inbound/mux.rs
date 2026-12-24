@@ -106,7 +106,7 @@ impl Session {
                 let send = response
                     .send_response(go_http2::head(StatusCode::OK, false), false)
                     .map_err(io::Error::other)?;
-                Some(Box::new(H2Stream::from_streams(request.into_body(), send)))
+                Some(Box::new(H2Stream::serve(request.into_body(), send)))
             }
             Self::Yamux(session) => poll_fn(|context| session.poll_next_inbound(context))
                 .await

@@ -12,7 +12,7 @@ use tokio_util::either::Either;
 use crate::{
     outbound::{UDP_FRAME_LIMIT, encode_socks_address, trojan_password_key},
     runtime::Snapshot,
-    tunnel::{Target, go_http2, grpc, replay::Replay, shadowaead, statistics::Manager},
+    tunnel::{Target, buffer, go_http2, grpc, replay::Replay, shadowaead, statistics::Manager},
 };
 
 use super::{
@@ -109,7 +109,7 @@ impl Server {
         if self.websocket_path.is_empty() && self.grpc_path.is_none() {
             return if let Some(cipher) = &self.ss_cipher {
                 Box::pin(forward_transport(
-                    cipher.stream(stream),
+                    buffer::Whole(cipher.stream(stream)),
                     &self.users,
                     peer,
                     snapshot,
@@ -152,7 +152,7 @@ impl Server {
         };
         if let Some(cipher) = &self.ss_cipher {
             Box::pin(forward_transport(
-                cipher.stream(transport),
+                buffer::Whole(cipher.stream(transport)),
                 &self.users,
                 peer,
                 snapshot,
@@ -196,8 +196,14 @@ impl Server {
                         return Ok(());
                     };
                     if let Some(cipher) = ss_cipher {
-                        forward_transport(cipher.stream(stream), &users, &peer, &snapshot, &manager)
-                            .await
+                        forward_transport(
+                            buffer::Whole(cipher.stream(stream)),
+                            &users,
+                            &peer,
+                            &snapshot,
+                            &manager,
+                        )
+                        .await
                     } else {
                         forward_transport(stream, &users, &peer, &snapshot, &manager).await
                     }
@@ -222,7 +228,7 @@ impl Server {
     ) -> io::Result<()> {
         if let Some(cipher) = &self.ss_cipher {
             return Box::pin(forward_transport(
-                cipher.stream(stream),
+                buffer::Whole(cipher.stream(stream)),
                 &self.users,
                 peer,
                 snapshot,

@@ -180,25 +180,20 @@ impl Dialer {
             quic::wrapped_endpoint(endpoint, brutal::Socket::wrap(socket, bandwidth.clone()))?;
         let (endpoint, connection) =
             quic::connect_endpoint(endpoint, &config, address, server_name).await?;
-        let (mut send, mut receive) = connection.open_bi().await.map_err(io::Error::other)?;
-        let mut hello = vec![3];
-        hello.extend_from_slice(&self.upload.to_be_bytes());
-        hello.extend_from_slice(&self.download.to_be_bytes());
-        encode_bytes(&mut hello, auth)?;
-        send.write_all(&hello).await?;
-        let ok = receive.read_u8().await? == 1;
-        let _peer_upload = receive.read_u64().await?;
-        let peer_download = receive.read_u64().await?;
-        let message = read_bytes(&mut receive).await?;
-        if !ok {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Hysteria authentication failed: {}",
-                    String::from_utf8_lossy(&message)
-                ),
-            ));
-        }
+        let peer_download = match self.authenticate(&connection, auth).await {
+            Ok(Ok(rate)) => rate,
+            Ok(Err(message)) => {
+                connection.close(2u32.into(), b"auth error");
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Hysteria authentication failed: {message}"),
+                ));
+            }
+            Err(error) => {
+                connection.close(1u32.into(), b"protocol error");
+                return Err(error);
+            }
+        };
         bandwidth.finish_authentication(peer_download);
         let receivers = Arc::<Receivers>::default();
         let driver = {
@@ -217,6 +212,29 @@ impl Dialer {
             driver,
             receivers,
             fast_open: self.fast_open,
+        })
+    }
+
+    /// 返回对端声明的接收速率，或拒绝认证时给出的说明。
+    async fn authenticate(
+        &self,
+        connection: &Connection,
+        auth: &[u8],
+    ) -> io::Result<Result<u64, String>> {
+        let (mut send, mut receive) = connection.open_bi().await.map_err(io::Error::other)?;
+        let mut hello = vec![3];
+        hello.extend_from_slice(&self.upload.to_be_bytes());
+        hello.extend_from_slice(&self.download.to_be_bytes());
+        encode_bytes(&mut hello, auth)?;
+        send.write_all(&hello).await?;
+        let accepted = receive.read_u8().await? == 1;
+        let _peer_upload = receive.read_u64().await?;
+        let peer_download = receive.read_u64().await?;
+        let message = read_bytes(&mut receive).await?;
+        Ok(if accepted {
+            Ok(peer_download)
+        } else {
+            Err(String::from_utf8_lossy(&message).into_owned())
         })
     }
 }

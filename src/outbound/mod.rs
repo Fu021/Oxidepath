@@ -59,7 +59,7 @@ use std::{
     io::{self, Write},
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use serde::Deserialize;
@@ -78,7 +78,7 @@ type V2rayTransport<Io = TcpStream> = Either<
     >,
 >;
 type V2rayHttpTransport<Io> =
-    Either<Box<v2ray_http::Stream<tls::Stream<Io>>>, Box<v2ray_h2::Stream>>;
+    Either<Box<v2ray_http::Stream<tls::Stream<Io>>>, Box<v2ray_h2::Dedicated>>;
 
 pub(crate) use anytls::AnyTlsAssociation;
 use anytls::{AnyTls, AnyTlsOptions};
@@ -638,6 +638,8 @@ pub(crate) struct Outbounds {
     groups: Vec<Group>,
     group_indices: HashMap<String, usize>,
     selected: RwLock<HashMap<String, String>>,
+    /// Orders writes of the selection file, so that a slow disk does not hold `selected`.
+    saving: Mutex<()>,
     builtin_health: [HealthHistory; 6],
     // DIRECT 与 COMPATIBLE 各自独立检测回环，与命名直连节点互不共享。
     builtin_loopback: [Option<Arc<loopback::Detector>>; 2],
@@ -768,6 +770,7 @@ impl Outbounds {
             groups: Vec::with_capacity(groups.len() + 1),
             group_indices: HashMap::with_capacity(groups.len() + 1),
             selected: RwLock::default(),
+            saving: Mutex::default(),
             builtin_health: Default::default(),
             builtin_loopback: [loopback::Detector::new(), loopback::Detector::new()],
             selection_file: store_selected.then(|| directory.join("oxidepath-selected.json")),
@@ -1328,22 +1331,30 @@ impl Outbounds {
         {
             return Err(SelectError::UnknownMember);
         }
-        let mut current = self.selected.write().unwrap();
-        current.insert(name.to_owned(), member.to_owned());
-        if group.options.kind() == GroupType::UrlTest {
-            group.reset_fastest();
-        }
+        let _saving = self.saving.lock().unwrap();
+        let current = {
+            let mut current = self.selected.write().unwrap();
+            current.insert(name.to_owned(), member.to_owned());
+            if group.options.kind() == GroupType::UrlTest {
+                group.reset_fastest();
+            }
+            current.clone()
+        };
         self.persist_selection(&current, warn);
         Ok(())
     }
 
     pub fn clear_selection(&self, group: &Group, warn: bool) {
-        let mut current = self.selected.write().unwrap();
-        let removed = current.remove(&group.options.name).is_some();
-        if group.options.kind() == GroupType::UrlTest {
-            group.reset_fastest();
-        }
-        if removed {
+        let _saving = self.saving.lock().unwrap();
+        let current = {
+            let mut current = self.selected.write().unwrap();
+            let removed = current.remove(&group.options.name).is_some();
+            if group.options.kind() == GroupType::UrlTest {
+                group.reset_fastest();
+            }
+            removed.then(|| current.clone())
+        };
+        if let Some(current) = current {
             self.persist_selection(&current, warn);
         }
     }

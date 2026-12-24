@@ -7,9 +7,13 @@ use std::{
     io, mem,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::sleep,
+};
 use tokio_util::{bytes::BufMut, io::poll_read_buf};
 
 pub(crate) const SMALL: usize = 8 * 1024;
@@ -24,6 +28,60 @@ thread_local! {
 
 thread_local! {
     static RESERVED: Cell<usize> = const { Cell::new(0) };
+    static CLOSED_WHOLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 出站整条关闭时可能重置流，对端收到重置后会丢弃尚未读取的数据，因此先留出这段时间。
+const DELIVERY: Duration = Duration::from_millis(20);
+
+/// 不支持半关闭的流在 `poll_shutdown` 写完数据后调用，转发层随即结束两个方向并丢弃两端。
+///
+/// mihomo 转发时对这些流以 `Close` 代替 `CloseWrite`。
+pub(crate) fn close_whole() {
+    CLOSED_WHOLE.set(true);
+}
+
+/// 为只能整条关闭的流包装可以半关闭的实现。
+pub(crate) struct Whole<Stream>(pub(crate) Stream);
+
+impl<Stream: AsyncRead + Unpin> AsyncRead for Whole<Stream> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(context, output)
+    }
+}
+
+impl<Stream: AsyncWrite + Unpin> AsyncWrite for Whole<Stream> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(context, input)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.0).poll_flush(context))?;
+        close_whole();
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// 结束写方向，返回目的端是否需要整条关闭。
+fn poll_end(
+    context: &mut Context<'_>,
+    destination: Pin<&mut impl AsyncWrite>,
+) -> Poll<io::Result<bool>> {
+    CLOSED_WHOLE.set(false);
+    ready!(destination.poll_shutdown(context))?;
+    Poll::Ready(Ok(CLOSED_WHOLE.take()))
 }
 
 /// 分帧层在写入时登记自己要占用的长度。
@@ -103,6 +161,7 @@ struct Direction {
     need_flush: bool,
     read_done: bool,
     closed: bool,
+    closed_whole: bool,
 }
 
 impl Direction {
@@ -115,6 +174,7 @@ impl Direction {
             need_flush: false,
             read_done: false,
             closed: false,
+            closed_whole: false,
         }
     }
 
@@ -194,7 +254,7 @@ impl Direction {
                     ready!(destination.as_mut().poll_flush(context))?;
                     self.need_flush = false;
                 }
-                ready!(destination.as_mut().poll_shutdown(context))?;
+                self.closed_whole = ready!(poll_end(context, destination.as_mut()))?;
                 self.closed = true;
             }
         }
@@ -235,14 +295,21 @@ pub(crate) async fn relay_sized(
     let mut download = Direction::new(download);
     poll_fn(|context| {
         let uploaded = upload.poll_copy(context, client, origin)?;
+        if upload.closed_whole {
+            return Poll::Ready(io::Result::Ok(()));
+        }
         let downloaded = download.poll_copy(context, origin, client)?;
-        if uploaded.is_ready() && downloaded.is_ready() {
+        if download.closed_whole || (uploaded.is_ready() && downloaded.is_ready()) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }
     })
-    .await
+    .await?;
+    if upload.closed_whole {
+        sleep(DELIVERY).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -254,7 +321,35 @@ mod tests {
         time::timeout,
     };
 
-    use super::{LARGE, SMALL, relay, take};
+    use super::{LARGE, SMALL, Whole, relay, take};
+
+    #[tokio::test]
+    async fn closes_both_directions_when_one_side_cannot_half_close() -> io::Result<()> {
+        for whole_origin in [true, false] {
+            let (mut client, proxied) = duplex(64);
+            let (outgoing, mut origin) = duplex(64);
+            let relayed = tokio::spawn(async move {
+                if whole_origin {
+                    relay(&mut { proxied }, &mut Whole(outgoing)).await
+                } else {
+                    relay(&mut Whole(proxied), &mut { outgoing }).await
+                }
+            });
+            let (ending, other) = if whole_origin {
+                (&mut client, &mut origin)
+            } else {
+                (&mut origin, &mut client)
+            };
+            ending.write_all(b"last").await?;
+            ending.shutdown().await?;
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(1), other.read_to_end(&mut received)).await??;
+            assert_eq!(received, b"last");
+            relayed.await??;
+            assert_eq!(ending.read(&mut [0; 1]).await?, 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reuses_buffers_of_the_same_class() {

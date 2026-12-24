@@ -118,6 +118,20 @@ enum OuterStream<Io> {
     Encrypted(Box<EncryptedStream<Io>>),
 }
 
+impl<Io: AsyncRead + AsyncWrite + Unpin> OuterStream<Io> {
+    /// 任一方向转入直传后，mihomo 关闭连接时不再发送 `close_notify`。
+    fn drop_silently(&mut self) {
+        match self {
+            Self::ClientTls(tls) => match tls.as_mut() {
+                Either::Left(tls) => tls.drop_silently(),
+                Either::Right(tls) => tls.drop_silently(),
+            },
+            Self::ServerTls(tls) => tls.drop_silently(),
+            Self::Encrypted(_) => {}
+        }
+    }
+}
+
 impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for OuterStream<Io> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -181,6 +195,7 @@ pub(crate) struct Stream<Io = TcpStream> {
     /// 一次写入中已经过滤、尚待切块发出的长度。
     reshaping: usize,
     switch_after_flush: bool,
+    close_whole: bool,
 }
 
 impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
@@ -189,8 +204,15 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         Self::with_role(OuterStream::ClientTls(Box::new(tls)), uuid, Some(request))
     }
 
-    pub(crate) fn server(tls: ServerTlsStream<RecordStream<Io>>, uuid: [u8; 16]) -> Self {
-        Self::with_role(OuterStream::ServerTls(Box::new(tls)), uuid, None)
+    /// `close_whole` 表示外层不支持半关闭，转入直传后不再受其限制。
+    pub(crate) fn server(
+        tls: ServerTlsStream<RecordStream<Io>>,
+        uuid: [u8; 16],
+        close_whole: bool,
+    ) -> Self {
+        let mut stream = Self::with_role(OuterStream::ServerTls(Box::new(tls)), uuid, None);
+        stream.close_whole = close_whole;
+        stream
     }
 
     pub(crate) fn client_encrypted(
@@ -228,6 +250,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             written: 0,
             reshaping: 0,
             switch_after_flush: false,
+            close_whole: false,
         }
     }
 
@@ -386,8 +409,10 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         self.first_frame = false;
         self.read_mode = mode;
         self.drain_tls = mode == Mode::Direct;
-        if mode == Mode::Tls {
-            self.allow_tls_buffering();
+        match mode {
+            Mode::Tls => self.allow_tls_buffering(),
+            Mode::Direct => self.tls.drop_silently(),
+            Mode::Padded => {}
         }
         Ok(None)
     }
@@ -408,6 +433,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             ready!(Pin::new(&mut self.tls).poll_flush(context))?;
             self.switch_after_flush = false;
             self.write_mode = Mode::Direct;
+            self.tls.drop_silently();
         }
         Poll::Ready(Ok(()))
     }
@@ -576,8 +602,12 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<Io> {
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.as_mut().poll_flush(context))?;
         let stream = self.get_mut();
-        if stream.write_mode == Mode::Direct {
+        // mihomo 只要有一个方向转入直传，就直接结束底层连接的写方向。
+        if stream.write_mode == Mode::Direct || stream.read_mode == Mode::Direct {
             stream.poll_shutdown_direct(context)
+        } else if stream.close_whole {
+            buffer::close_whole();
+            Poll::Ready(Ok(()))
         } else {
             Pin::new(&mut stream.tls).poll_shutdown(context)
         }

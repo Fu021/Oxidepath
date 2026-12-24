@@ -26,6 +26,8 @@ use super::{
     vless::{decode_packet_address, encode_packet_address},
 };
 
+/// 固定版关闭会话时使用的应用错误码。
+const PROTOCOL_ERROR: u32 = 0xffff_fff0;
 const VERSION_V4: u8 = 4;
 const VERSION_V5: u8 = 5;
 const AUTHENTICATE: u8 = 0;
@@ -380,7 +382,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.connection.close(0u32.into(), b"");
+        self.connection
+            .close(PROTOCOL_ERROR.into(), b"tuic: client closed");
     }
 }
 

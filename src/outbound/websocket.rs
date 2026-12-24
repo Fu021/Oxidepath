@@ -8,16 +8,18 @@ use std::{
 };
 
 use crate::go_url;
-use crate::tunnel::{ProxyIo, http::read_header, websocket::Websocket};
+use crate::tunnel::{
+    ProxyIo,
+    http::read_header,
+    prefixed::Prefixed,
+    websocket::{Role, Websocket},
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio_tungstenite::tungstenite::{
-    handshake::{client::generate_key, derive_accept_key},
-    protocol::Role,
-};
+use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
 use tokio_util::either::Either;
 
 use super::{disguise, tls::Stream};
@@ -52,7 +54,7 @@ struct EarlyData {
     header: Option<HeaderName>,
 }
 
-pub(super) type Transport<Io = Stream> = Either<BufReader<Io>, Websocket<BufReader<Io>>>;
+pub(super) type Transport<Io = Stream> = Either<Prefixed<Io>, Websocket<Io>>;
 
 impl Client {
     /// `disguise` reproduces mihomo's plain VLESS behavior: without a `Host` header, each
@@ -240,9 +242,9 @@ impl Client {
         check_response(&header, key.as_deref())?;
 
         let mut transport = if self.raw_upgrade {
-            Either::Left(stream)
+            Either::Left(stream.into())
         } else {
-            let mut socket = Websocket::new(stream, Role::Client).await;
+            let mut socket = Websocket::from_buffered(stream, Role::Client);
             if self.early_data.is_none() || !initial.is_empty() {
                 // 首帧是协议的请求头。
                 socket.split_next_frame();
