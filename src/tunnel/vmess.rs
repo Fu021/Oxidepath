@@ -707,6 +707,7 @@ impl Decoder for Codec {
         }
         let (size, padding) = self.frame.unwrap();
         if input.len() < size {
+            input.reserve(buffer::LARGE - input.len());
             return Ok(None);
         }
         let mut data = input.split_to(size);
@@ -854,15 +855,32 @@ impl<Transport: AsyncRead + Unpin> AsyncRead for Stream<Transport> {
             return Poll::Ready(Ok(()));
         }
         while stream.data.is_empty() {
-            match ready!(Pin::new(&mut stream.framed).poll_next(context)) {
-                Some(Ok(data)) => stream.data = data,
-                Some(Err(error)) => return Poll::Ready(Err(error)),
-                None => return Poll::Ready(Ok(())),
+            // 默认的 8 KiB 装不下一个分块。
+            let buffer = stream.framed.read_buffer_mut();
+            if buffer.is_empty() {
+                buffer.reserve(buffer::LARGE);
+            }
+            match Pin::new(&mut stream.framed).poll_next(context) {
+                Poll::Ready(Some(Ok(data))) => stream.data = data,
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    // 空闲连接不留缓冲。
+                    let buffer = stream.framed.read_buffer_mut();
+                    if buffer.is_empty() {
+                        *buffer = BytesMut::new();
+                    }
+                    return Poll::Pending;
+                }
             }
         }
         let count = stream.data.len().min(output.remaining());
         output.put_slice(&stream.data[..count]);
         stream.data.advance(count);
+        if stream.data.is_empty() {
+            // 不再引用读缓冲，腾出的空间才能重复使用。
+            stream.data = Bytes::new();
+        }
         Poll::Ready(Ok(()))
     }
 }

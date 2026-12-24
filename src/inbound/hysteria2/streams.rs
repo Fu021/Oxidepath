@@ -171,6 +171,8 @@ async fn classify(mut stream: RawStream) -> Classified {
 pub(super) struct Stream {
     send: h3_quinn::SendStream<Bytes>,
     receive: Buffered,
+    /// 与已读出的数据同时遇到的错误，留给下一次读取。
+    error: Option<io::Error>,
 }
 
 impl Stream {
@@ -182,6 +184,7 @@ impl Stream {
                 inner: receive,
                 prefix: VecDeque::new(),
             },
+            error: None,
         }
     }
 }
@@ -272,12 +275,31 @@ impl AsyncRead for Stream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let data = ready!(self.poll_data(cx)).map_err(io::Error::other)?;
-        if let Some(mut data) = data {
-            let count = data.remaining().min(buf.remaining());
-            buf.put_slice(&data.split_to(count));
-            if !data.is_empty() {
-                self.receive.prefix.push_front(data);
+        if let Some(error) = self.error.take() {
+            return Poll::Ready(Err(error));
+        }
+        // 每块只有一个 QUIC 包的内容，读满缓冲可免去下游逐包写出。
+        let empty = buf.filled().len();
+        while buf.remaining() > 0 {
+            match self.poll_data(cx) {
+                Poll::Ready(Ok(Some(mut data))) => {
+                    let count = data.remaining().min(buf.remaining());
+                    buf.put_slice(&data.split_to(count));
+                    if !data.is_empty() {
+                        self.receive.prefix.push_front(data);
+                    }
+                }
+                Poll::Ready(Ok(None)) => break,
+                Poll::Ready(Err(error)) => {
+                    let error = io::Error::other(error);
+                    if buf.filled().len() == empty {
+                        return Poll::Ready(Err(error));
+                    }
+                    self.error = Some(error);
+                    break;
+                }
+                Poll::Pending if buf.filled().len() == empty => return Poll::Pending,
+                Poll::Pending => break,
             }
         }
         Poll::Ready(Ok(()))

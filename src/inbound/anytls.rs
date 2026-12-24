@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, split},
     net::TcpStream,
     time::timeout,
 };
@@ -10,7 +10,7 @@ use tokio_util::either::Either;
 
 use crate::{
     runtime::Snapshot,
-    tunnel::{anytls, statistics::Manager, uot::Version},
+    tunnel::{anytls, buffer, statistics::Manager, uot::Version},
 };
 
 use super::{HANDSHAKE_TIMEOUT, Peer, tcp::read_socks_target, tls, uot, write_prefix};
@@ -119,13 +119,7 @@ async fn relay_stream(
     let (mut download, mut request) = split(origin);
     tokio::select! {
         biased;
-        result = copy(&mut upload, &mut request) => {
-            result?;
-            request.shutdown().await
-        }
-        result = copy(&mut download, &mut reply) => {
-            result?;
-            reply.shutdown().await
-        }
+        result = buffer::relay_half(&mut upload, &mut request) => result,
+        result = buffer::relay_half(&mut download, &mut reply) => result,
     }
 }

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
-    future::{Future, poll_fn},
+    future::Future,
     io,
     pin::pin,
     sync::{
@@ -22,8 +22,8 @@ use tokio::{
 
 use super::{
     ALERT, CONTROL_TIMEOUT, FIN, HEADER_LEN, HEART_REQUEST, HEART_RESPONSE, PUSH, SERVER_SETTINGS,
-    SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE, buffer, frame_header,
-    padding::Scheme, setting, settings_version,
+    SETTINGS, STREAM_BUFFER_LEN, SYN, SYN_ACK, UPDATE_PADDING, WASTE, append_frame, buffer,
+    padding::Scheme, read_push, setting, settings_version,
 };
 
 struct Frame {
@@ -38,7 +38,8 @@ struct Connection {
     finish: oneshot::Sender<()>,
 }
 
-type Outgoing = mpsc::Sender<Frame>;
+/// 编码好的帧。
+type Outgoing = mpsc::Sender<Vec<u8>>;
 
 pub(crate) struct Server {
     users: HashMap<[u8; 32], Arc<str>>,
@@ -137,7 +138,11 @@ impl Server {
                     }
                 }
             };
-            let Frame { command, id, data } = frame;
+            let Frame {
+                command,
+                id,
+                mut data,
+            } = frame;
             match command {
                 SETTINGS if !data.is_empty() => {
                     if setting(&data, b"padding-md5") != Some(self.checksum.as_bytes()) {
@@ -202,6 +207,7 @@ impl Server {
                     if let Some(stream) = streams.get_mut(&id) {
                         let _ = stream.writer.write_all(&data).await;
                     }
+                    buffer::put(&mut data);
                 }
                 FIN | SYN_ACK if command == FIN || !data.is_empty() => {
                     if let Some(stream) = streams.remove(&id) {
@@ -222,18 +228,9 @@ impl Server {
 
     async fn write(
         mut writer: impl AsyncWrite + Unpin,
-        mut queued: mpsc::Receiver<Frame>,
+        mut queued: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        while let Some(Frame {
-            command,
-            id,
-            mut data,
-        }) = queued.recv().await
-        {
-            let mut record = buffer::take(HEADER_LEN + data.len());
-            record.extend_from_slice(&frame_header(command, id, data.len()));
-            record.extend_from_slice(&data);
-            buffer::put(&mut data);
+        while let Some(mut record) = queued.recv().await {
             writer.write_all(&record).await?;
             writer.flush().await?;
             buffer::put(&mut record);
@@ -272,8 +269,21 @@ async fn receive(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> {
     } else {
         0
     };
-    let mut data = vec![0; usize::from(length)];
-    reader.read_exact(&mut data).await?;
+    let length = usize::from(length);
+    if length == 0 {
+        return Ok(Frame {
+            command,
+            id,
+            data: Vec::new(),
+        });
+    }
+    let mut data = buffer::take(length);
+    let mut body = reader.take(length as u64);
+    while data.len() < length {
+        if body.read_buf(&mut data).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
     Ok(Frame { command, id, data })
 }
 
@@ -283,20 +293,22 @@ async fn send_replies(
     id: u32,
 ) -> io::Result<()> {
     loop {
-        let mut data = Vec::new();
-        let length =
-            poll_fn(|context| buffer::poll_fill(context, &mut reader, &mut data, buffer::LARGE))
-                .await?;
+        let (length, record) = read_push(&mut reader, id).await?;
         if length == 0 {
             return queue(outgoing, FIN, id, Vec::new()).await;
         }
-        queue(outgoing, PUSH, id, data).await?;
+        outgoing
+            .send(record)
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
     }
 }
 
 async fn queue(outgoing: &Outgoing, command: u8, id: u32, data: Vec<u8>) -> io::Result<()> {
+    let mut record = Vec::with_capacity(HEADER_LEN + data.len());
+    append_frame(&mut record, command, id, &data);
     outgoing
-        .send(Frame { command, id, data })
+        .send(record)
         .await
         .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }

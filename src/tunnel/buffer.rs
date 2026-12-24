@@ -208,6 +208,15 @@ impl Drop for Direction {
     }
 }
 
+/// Copies one direction until `source` ends, then shuts `destination` down.
+pub(crate) async fn relay_half(
+    source: &mut (impl AsyncRead + Unpin),
+    destination: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    let mut direction = Direction::new(LARGE);
+    poll_fn(|context| direction.poll_copy(context, source, destination)).await
+}
+
 /// `tokio::io::copy_bidirectional` without buffers held by idle connections, which allows for
 /// larger ones.
 pub(crate) async fn relay(
