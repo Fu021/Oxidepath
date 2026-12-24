@@ -996,7 +996,11 @@ impl NumericServer {
     ) -> io::Result<Message> {
         let socket = egress::udp(self.address, interface).await?;
         socket.connect(self.address).await?;
-        socket.send(packet).await?;
+        // 新套接字要经过一次事件循环才会被 tokio 视为可写。直接发送，使首次轮询就发出查询。
+        match socket2::SockRef::from(&socket).send(packet) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => socket.send(packet).await?,
+            result => result?,
+        };
         let mut buffer = vec![0; MAX_DNS_PACKET];
         loop {
             let size = match socket.recv(&mut buffer).await {
