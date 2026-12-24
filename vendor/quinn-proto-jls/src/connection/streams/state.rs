@@ -8,13 +8,15 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
+use super::window::AutoWindow;
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
     coding::BufMutExt,
+    config::ReceiveWindowLimits,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
     transport_parameters::TransportParameters,
@@ -115,6 +117,9 @@ pub struct StreamsState {
     pub(super) max_data: u64,
     /// The initial receive window
     receive_window: u64,
+    auto_window_limits: Option<ReceiveWindowLimits>,
+    auto_connection_window: Option<AutoWindow>,
+    read_credits: u64,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -179,6 +184,9 @@ impl StreamsState {
             connection_blocked: Vec::new(),
             max_data: 0,
             receive_window: receive_window.into(),
+            auto_window_limits: None,
+            auto_connection_window: None,
+            read_credits: 0,
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -193,6 +201,14 @@ impl StreamsState {
             streams_blocked: [false, false],
             data_blocked_limit: None,
         }
+    }
+
+    pub(crate) fn enable_auto_windows(&mut self, limits: ReceiveWindowLimits) {
+        self.auto_connection_window = Some(AutoWindow::new(
+            self.receive_window,
+            limits.connection.into(),
+        ));
+        self.auto_window_limits = Some(limits);
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -280,6 +296,19 @@ impl StreamsState {
 
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+        if let Some(limits) = self.auto_window_limits
+            && new_bytes != 0
+            && !rs.stopped
+            && rs.auto_window.is_none()
+        {
+            let now = (limits.now)();
+            let mut window = AutoWindow::new(self.stream_receive_window, limits.stream.into());
+            window.start(now);
+            rs.auto_window = Some(window);
+            if let Some(window) = &mut self.auto_connection_window {
+                window.start(now);
+            }
+        }
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
@@ -428,8 +457,11 @@ impl StreamsState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::connection) fn write_control_frames(
         &mut self,
+        now: Instant,
+        rtt: Duration,
         buf: &mut Vec<u8>,
         pending: &mut Retransmits,
         retransmits: &mut ThinRetransmits,
@@ -480,6 +512,14 @@ impl StreamsState {
         if pending.max_data && buf.len() + 9 < max_size {
             pending.max_data = false;
 
+            if let Some(size) = self
+                .auto_connection_window
+                .as_mut()
+                .and_then(|window| window.update(self.read_credits, now, rtt))
+            {
+                self.resize_receive_window(size);
+            }
+
             // `local_max_data` can grow bigger than `VarInt`.
             // For transmission inside QUIC frames we need to clamp it to the
             // maximum allowed `VarInt` size.
@@ -516,10 +556,22 @@ impl StreamsState {
             if !rs.can_send_flow_control() {
                 continue;
             }
-            retransmits.get_or_create().max_stream_data.insert(id);
-
+            let stream_size = rs
+                .auto_window
+                .as_mut()
+                .and_then(|window| window.update(rs.assembler.bytes_read(), now, rtt));
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
+
+            if let Some(size) = stream_size
+                && let Some(window) = &mut self.auto_connection_window
+                && let Some(connection_size) =
+                    window.ensure_minimum(size.saturating_add(size / 2), self.read_credits, now)
+            {
+                self.resize_receive_window(connection_size);
+                pending.max_data = true;
+            }
+            retransmits.get_or_create().max_stream_data.insert(id);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
             buf.write(frame::FrameType::MAX_STREAM_DATA);
@@ -929,6 +981,15 @@ impl StreamsState {
     /// expanded or shrunk: true if expanded, false if shrunk.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
         let receive_window = receive_window.into();
+        if let Some(limits) = self.auto_window_limits {
+            self.auto_connection_window =
+                Some(AutoWindow::new(receive_window, limits.connection.into()));
+            self.read_credits = 0;
+        }
+        self.resize_receive_window(receive_window)
+    }
+
+    fn resize_receive_window(&mut self, receive_window: u64) -> bool {
         let mut expanded = false;
         if receive_window > self.receive_window {
             self.local_max_data = self
@@ -995,6 +1056,9 @@ impl StreamsState {
     /// suppress sending further updates until the window increases significantly
     /// again.
     pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
+        if self.auto_connection_window.is_some() {
+            self.read_credits = self.read_credits.saturating_add(credits);
+        }
         if credits > self.receive_window_shrink_debt {
             let net_credits = credits - self.receive_window_shrink_debt;
             self.local_max_data = self.local_max_data.saturating_add(net_credits);
@@ -1013,7 +1077,12 @@ impl StreamsState {
         // the decision, to accommodate for connection using bigger windows requiring
         // less updates.
         let diff = self.local_max_data - self.sent_max_data.into_inner();
-        ShouldTransmit(diff >= (self.receive_window / 8))
+        let divisor = if self.auto_connection_window.is_some() {
+            4
+        } else {
+            8
+        };
+        ShouldTransmit(diff >= (self.receive_window / divisor))
     }
 
     /// Update counters for removal of a stream

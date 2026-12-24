@@ -131,14 +131,23 @@ impl Server {
         let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = TransportConfig::default();
+        let (stream_window, max_stream_window) =
+            window(options.recv_window_conn, shadowquic::STREAM_WINDOW)?;
+        let (connection_window, max_connection_window) =
+            window(options.recv_window, shadowquic::CONNECTION_WINDOW)?;
         transport
             .shadowquic(true)
             .initial_rtt(Duration::from_millis(100))
             .initial_mtu(1280)
             .max_concurrent_bidi_streams(1024u32.into())
             .max_concurrent_uni_streams(1024u32.into())
-            .stream_receive_window(window(options.recv_window_conn, 15 * 1024 * 1024 / 10)?)
-            .receive_window(window(options.recv_window, 64 * 1024 * 1024 / 10)?)
+            .stream_receive_window(stream_window)
+            .receive_window(connection_window)
+            .receive_window_limits(
+                max_stream_window,
+                max_connection_window,
+                std::time::Instant::now,
+            )
             .max_idle_timeout(Some(
                 Duration::from_millis(if options.max_idle_time == 0 {
                     30_000
@@ -235,11 +244,13 @@ impl Server {
     }
 }
 
-fn window(value: u64, default: u32) -> io::Result<VarInt> {
+/// 初始窗口与自动增长的上限。只有未配置时才从默认值的十分之一开始增长。
+fn window(value: u64, default: u32) -> io::Result<(VarInt, VarInt)> {
     if value == 0 {
-        return Ok(default.into());
+        return Ok(((default / 10).into(), default.into()));
     }
-    VarInt::from_u64(value).map_err(io::Error::other)
+    let value = VarInt::from_u64(value).map_err(io::Error::other)?;
+    Ok((value, value))
 }
 
 async fn serve(

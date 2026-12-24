@@ -14,6 +14,8 @@ mod recv;
 use recv::Recv;
 pub use recv::{Chunks, ReadError, ReadableError};
 
+mod window;
+
 mod send;
 pub use send::{FinishError, WriteError, Written};
 use send::{Send, SendState};

@@ -31,6 +31,9 @@ pub(crate) const CONNECT: u8 = 1;
 pub(crate) const ASSOCIATE_DATAGRAM: u8 = 3;
 pub(crate) const ASSOCIATE_STREAM: u8 = 4;
 pub(crate) const EXTENSION: u8 = 0xff;
+/// 流与连接接收窗口的默认上限，起始值为其十分之一。
+pub(crate) const STREAM_WINDOW: u32 = 15 * 1024 * 1024;
+pub(crate) const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 const DEFAULT_DATAGRAM_FRAME_SIZE: u32 = 1400;
 const PENDING_PER_CONTEXT: usize = 32;
 const MAX_PENDING_CONTEXTS: usize = 1024;

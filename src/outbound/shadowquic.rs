@@ -155,14 +155,23 @@ impl ShadowQuic {
         let crypto = QuicClientConfig::try_from(tls).map_err(invalid)?;
         let streams = limit(options.max_open_streams, 1024)?;
         let mut transport = TransportConfig::default();
+        let (stream_window, max_stream_window) =
+            receive_window(options.recv_window_conn, shadowquic::STREAM_WINDOW)?;
+        let (connection_window, max_connection_window) =
+            receive_window(options.recv_window, shadowquic::CONNECTION_WINDOW)?;
         transport
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(streams)
             .shadowquic(true)
             .initial_rtt(Duration::from_millis(100))
             .initial_mtu(1280)
-            .stream_receive_window(limit(options.recv_window_conn, 15 * 1024 * 1024 / 10)?)
-            .receive_window(limit(options.recv_window, 64 * 1024 * 1024 / 10)?)
+            .stream_receive_window(stream_window)
+            .receive_window(connection_window)
+            .receive_window_limits(
+                max_stream_window,
+                max_connection_window,
+                std::time::Instant::now,
+            )
             .keep_alive_interval(
                 (options.keep_alive_interval > 0)
                     .then(|| Duration::from_millis(options.keep_alive_interval as u64)),
@@ -314,6 +323,17 @@ fn limit(value: i64, default: u32) -> io::Result<VarInt> {
     }
     let value = u64::try_from(value).map_err(invalid)?;
     VarInt::from_u64(value).map_err(invalid)
+}
+
+/// 初始窗口与自动增长的上限。只有未配置时才从默认值的十分之一开始增长。
+fn receive_window(value: i64, default: u32) -> io::Result<(VarInt, VarInt)> {
+    let maximum = limit(value, default)?;
+    let initial = if value == 0 {
+        (default / 10).into()
+    } else {
+        maximum
+    };
+    Ok((initial, maximum))
 }
 
 pub(crate) fn versions(input: &[String]) -> io::Result<Vec<u32>> {

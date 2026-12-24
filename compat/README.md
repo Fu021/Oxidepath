@@ -600,7 +600,7 @@ Hysteria2 接收窗口用例通过独立 QUIC 夹具读取握手中的连接与�
 
 Hysteria2 拥塞窗口用例在 HTTP/3 认证后暂时阻断上游确认包，比较 TCP 上传首批数据的字节范围及恢复后的完整回显。覆盖默认 32 包、显式 4 包、十六进制文本和上游要求 `auto` 时的较大窗口，也在三档 BBR 配置及未知档位下重复验证。`bbr-profile` 的配置差分覆盖空值、未知文本、数值及不受支持的类型。
 
-`quic_loss_cases.py` 让 Hysteria2、TUIC 和 ShadowQUIC 的上传与下载经过有时延的 UDP 中继，中继按用例隔一个丢一个数据报，或随机丢包并乱序。两端使用同一个程序，比较数据是否完整，以及发出的数据是否少于正文的 2.4 倍。瓶颈带宽中途收窄的情形由 `tunnel/bbr/tests.rs` 按虚拟时间模拟。
+`quic_loss_cases.py` 让 Hysteria2、TUIC 和 ShadowQUIC 的上传与下载经过有时延的 UDP 中继，中继按用例隔一个丢一个数据报，或随机丢包并乱序。两端使用同一个程序，比较数据是否完整，以及发出的数据是否少于正文的 2.4 倍。另有 300 毫秒往返时延、不丢包的 TUIC 与 ShadowQUIC 传输，比较接收窗口能否从 1.5 MiB 增长到一个往返内送出 3 MiB 以上。瓶颈带宽中途收窄的情形由 `tunnel/bbr/tests.rs` 按虚拟时间模拟。
 
 `transport_answer_cases.py` 逐字节比较 WebSocket、gRPC 和 XHTTP 入站对普通 HTTP 请求与主动探测的应答。`record_length_cases.py` 比较持续传输时 TLS 记录的长度，覆盖 VLESS、VMess、Trojan、HTTP、AnyTLS 和 TrustTunnel 的两个方向。
 

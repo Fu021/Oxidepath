@@ -28,6 +28,7 @@ use crate::{
 mod transport;
 #[cfg(feature = "qlog")]
 pub use transport::QlogConfig;
+pub(crate) use transport::ReceiveWindowLimits;
 pub use transport::{AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, TransportConfig};
 
 type JlsForward = dyn Fn(SocketAddr, &[u8], crypto::JlsDatagram) -> bool + Send + Sync;

@@ -30,6 +30,7 @@ pub struct TransportConfig {
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
+    pub(crate) receive_window_limits: Option<ReceiveWindowLimits>,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
 
@@ -59,6 +60,13 @@ pub struct TransportConfig {
     pub(crate) enable_segmentation_offload: bool,
 
     pub(crate) qlog_sink: QlogSink,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReceiveWindowLimits {
+    pub(crate) stream: VarInt,
+    pub(crate) connection: VarInt,
+    pub(crate) now: fn() -> crate::Instant,
 }
 
 impl TransportConfig {
@@ -127,6 +135,24 @@ impl TransportConfig {
     /// stream while another is blocked.
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
+        self
+    }
+
+    /// Enable automatic growth of receive windows up to the supplied limits.
+    ///
+    /// The initial windows are still advertised at connection establishment.
+    /// `now` must use the same clock as the connection's timestamps.
+    pub fn receive_window_limits(
+        &mut self,
+        stream: VarInt,
+        connection: VarInt,
+        now: fn() -> crate::Instant,
+    ) -> &mut Self {
+        self.receive_window_limits = Some(ReceiveWindowLimits {
+            stream,
+            connection,
+            now,
+        });
         self
     }
 
@@ -399,6 +425,7 @@ impl Default for TransportConfig {
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: RWND.into(),
+            receive_window_limits: None,
             send_window: 10_000_000,
             send_fairness: true,
 
@@ -451,6 +478,7 @@ impl fmt::Debug for TransportConfig {
             max_idle_timeout,
             stream_receive_window,
             receive_window,
+            receive_window_limits,
             send_window,
             send_fairness,
             packet_threshold,
@@ -483,6 +511,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
+            .field("receive_window_limits", receive_window_limits)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)

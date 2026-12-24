@@ -5,6 +5,7 @@ use thiserror::Error;
 use tracing::debug;
 
 use super::state::get_or_insert_recv;
+use super::window::AutoWindow;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
@@ -18,6 +19,7 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    pub(super) auto_window: Option<AutoWindow>,
 }
 
 impl Recv {
@@ -28,6 +30,7 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
+            auto_window: None,
         })
     }
 
@@ -38,6 +41,7 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
+        self.auto_window = None;
     }
 
     /// Process a STREAM frame
@@ -119,7 +123,12 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+        let stream_receive_window = self
+            .auto_window
+            .as_ref()
+            .map_or(stream_receive_window, AutoWindow::size);
+        let max_stream_data =
+            (self.assembler.bytes_read() + stream_receive_window).min(VarInt::MAX.into_inner());
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -129,7 +138,8 @@ impl Recv {
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let divisor = if self.auto_window.is_some() { 4 } else { 8 };
+        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / divisor);
         (max_stream_data, ShouldTransmit(transmit))
     }
 

@@ -373,6 +373,9 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        if let Some(limits) = this.config.receive_window_limits {
+            this.streams.enable_auto_windows(limits);
+        }
         if path_validated {
             this.on_path_validated();
         }
@@ -3692,6 +3695,8 @@ impl Connection {
 
         if space_id == SpaceId::Data {
             self.streams.write_control_frames(
+                now,
+                self.path.rtt.get(),
                 buf,
                 &mut space.pending,
                 &mut sent.retransmits,

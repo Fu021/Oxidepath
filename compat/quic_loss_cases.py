@@ -5,11 +5,14 @@
 
 - `gaps` 用 Brutal 固定速率发送，开头的数据报隔一个丢一个，接收端在重传到达前累积两千个左右的缺口。
 - `jitter` 使用 BBR，数据报随机丢弃千分之五，并在 4 毫秒内乱序。
+- `window` 只有 300 毫秒往返时延。流接收窗口从 1.5 MiB 起步，要自动增长才能在一个往返内送出 3 MiB。
 
-只记录结论：数据是否完整，以及发出的数据是否少于正文的 2.4 倍。用时随机器变化，不作比较。
+只记录结论：数据是否完整、发出的数据是否少于正文的 2.4 倍，以及 `window` 中一个往返内的发送量是否超过 3 MiB。
+用时随机器变化，不作比较。
 """
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 from heapq import heappop, heappush
@@ -47,6 +50,7 @@ class Line:
         self.port = self.incoming.getsockname()[1]
         self.random = random.Random(7)
         self.large = self.bytes = 0
+        self.flight, self.burst = deque(), [0, 0]
         self.armed = False
         self.stopped = Event()
         self.worker = Thread(target=self.run, daemon=True)
@@ -64,6 +68,11 @@ class Line:
             return now + delay
         self.large += 1
         self.bytes += size
+        self.flight.append((now, size))
+        self.burst[0] += size
+        while self.flight[0][0] < now - 2 * delay:
+            self.burst[0] -= self.flight.popleft()[1]
+        self.burst[1] = max(self.burst)
         if self.large <= self.shape.get("alternate", 0) and self.large % 2:
             return None
         if self.random.random() < self.shape.get("loss", 0):
@@ -201,7 +210,10 @@ def transfer(proxy, port, line, size, upload):
                 complete = receive(client, size) == digest(size)
         except OSError:
             complete = False
-        return {"complete": complete, "within-budget": line.bytes < 2.4 * size}
+        result = {"complete": complete, "within-budget": line.bytes < 2.4 * size}
+        if line.shape.get("window"):
+            result["window-grew"] = line.burst[1] > 3 * MEGABYTE
+        return result
 
 
 def nodes(certificate, key):
@@ -227,9 +239,11 @@ def nodes(certificate, key):
 MEGABYTE = 1 << 20
 GAPS = ({"delay": 0.1, "alternate": 4000}, 8 * MEGABYTE)
 JITTER = ({"delay": 0.035, "jitter": 0.004, "loss": 0.005}, 8 * MEGABYTE)
+WINDOW = ({"delay": 0.15, "window": True}, 40 * MEGABYTE)
 CASES = {
     "gaps": (("hysteria2-brutal",), GAPS),
     "jitter": (("hysteria2", "tuic", "shadowquic"), JITTER),
+    "window": (("tuic", "shadowquic"), WINDOW),
 }
 
 
@@ -271,7 +285,7 @@ def observe(binary, only=None, timing=False):
                         results[label] = transfer(proxy, port, line, size, upload)
                         if timing:
                             print(label, results[label], f"{time.monotonic() - started:.1f}s",
-                                  f"{line.bytes / size:.2f}x", file=sys.stderr)
+                                  f"{line.bytes / size:.2f}x", f"{line.burst[1] / MEGABYTE:.1f} MiB/rtt", file=sys.stderr)
                     line.close()
     return results
 
