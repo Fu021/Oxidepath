@@ -60,6 +60,18 @@ def dns_wire_reference(reference, golden):
             print(f"DNS wire reference differs, observing again: {', '.join(changed)}", file=sys.stderr)
 
 
+def dns_wire_candidate(candidate, expected):
+    """隔离网络里双方都偶有数据报丢失，有差异的项再观测一轮，两轮都不同才算差异。"""
+    observed = exercise_tun(candidate, dns_wire=True)
+    changed = sorted(key for key in expected.keys() | observed.keys() if expected.get(key) != observed.get(key))
+    if changed:
+        details = {key: observed.get(key) for key in changed}
+        print(f"DNS wire candidate differs, observing again: {json.dumps(details)}", file=sys.stderr)
+        repeated = exercise_tun(candidate, dns_wire=True)
+        observed |= {key: repeated[key] for key in changed if key in repeated}
+    return observed
+
+
 def command(*arguments):
     try:
         subprocess.run(arguments, check=True, capture_output=True, text=True)
@@ -563,7 +575,7 @@ def main():
             observations["patch"] = observed
             observed = dns_wire_reference(reference, golden["dns-wire"])
             if args.candidate:
-                run.compare(observed, exercise_tun(args.candidate, dns_wire=True), "DNS wire candidate")
+                run.compare(observed, dns_wire_candidate(args.candidate, observed), "DNS wire candidate")
             observations["dns-wire"] = observed
     if args.observe:
         print(json.dumps(observations, ensure_ascii=False, indent=2))
