@@ -504,6 +504,16 @@ TCP/TLS 监听器可为用户设置 `flow: xtls-rprx-vision`。该用户也可�
 
 VLESS 监听器可用 `reality-config` 接收 Reality。填入 `private-key`、`short-id` 列表、`server-names` 与 TLS 1.3 覆盖站点的 `dest`（主机和端口），客户端配置对应的公钥和 Short ID。认证通过的连接支持 TCP、Vision、gRPC 与 XHTTP。普通 TLS 和认证失败的连接转发到 `dest`，可用 `proxy` 指定覆盖站点的出站。可用 `max-time-difference` 限制客户端时间差，单位为微秒，默认零表示省略此限制。Reality 与静态 TLS 证书分别配置。
 
+转发到 `dest` 的连接可以限速，避免端口被扫描到后当作覆盖站点的加速入口。`limit-fallback-upload` 限制客户端发往站点的方向，`limit-fallback-download` 限制站点发回的方向，两项都填在 `reality-config` 中：
+
+```yaml
+reality-config:
+  limit-fallback-download:
+    after-bytes: 1048576          # 前 1 MiB 不限速
+    bytes-per-sec: 102400         # 之后每秒 100 KiB，为 0 时不限速
+    burst-bytes-per-sec: 204800   # 空闲后可一次放行的字节数，小于 bytes-per-sec 时按后者
+```
+
 Trojan、VMess、HTTP、SOCKS 和混合监听器也可用同样的 `reality-config`。Trojan 和 VMess 认证通过后支持 TCP 与 gRPC 上的 TCP 和 UDP。HTTP、SOCKS 和混合监听器在 Reality 内层按原协议处理请求。普通 TLS 和认证失败的连接同样转发到 `dest`。Reality 不能与 `certificate`、`client-auth-type`、`client-auth-cert`、ShadowTLS、ResTLS 或 JLS 同时配置。与 mihomo 相同，冲突配置和无效私钥能通过 `-t` 检查，但监听器不会启动。
 
 未配置服务端证书时，Trojan、VMess 和 VLESS 监听器若设置了客户端证书认证，同样能通过 `-t` 但不会启动。HTTP、SOCKS 和混合监听器则忽略这些设置，按明文监听。

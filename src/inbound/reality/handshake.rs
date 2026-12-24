@@ -1,69 +1,111 @@
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    select,
+};
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 
 const MAX_PLAINTEXT_RECORD: usize = 16 * 1024;
 const MAX_HANDSHAKE_SIZE: usize = 64 * 1024;
 const CHANGE_CIPHER_SPEC: u8 = 20;
+const CLIENT_HELLO: u8 = 1;
 const HANDSHAKE_RECORD: u8 = 22;
 const APPLICATION_DATA: u8 = 23;
 const X25519: u16 = 0x001d;
 const X25519_MLKEM768: u16 = 0x11ec;
 
+/// What arrived before either a whole ClientHello or a reason to stop waiting for one.
 pub(super) struct Greeting {
     pub(super) wire: Bytes,
     pub(super) handshake: Option<Vec<u8>>,
+    /// Sent by a site which did not wait for the ClientHello.
+    pub(super) received: Bytes,
 }
 
+/// Mirrors the client to the site while reading the ClientHello. Only the site decides how long
+/// an unfinished one may take, so a probe sees the timeouts of the site.
 pub(super) async fn read_greeting(
-    stream: &mut (impl AsyncRead + Unpin),
-    message_type: u8,
+    client: &mut (impl AsyncRead + Unpin),
+    site: &mut (impl AsyncRead + AsyncWrite + Unpin),
 ) -> io::Result<Greeting> {
-    let mut wire = Vec::new();
-    let mut handshake = Vec::new();
-    let mut expected = None;
-    while handshake.len() < MAX_HANDSHAKE_SIZE {
-        let mut header = [0; 5];
-        stream.read_exact(&mut header).await?;
-        wire.extend_from_slice(&header);
-        let length = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if header[0] != HANDSHAKE_RECORD
-            || header[1] != 3
-            || length == 0
-            || length > MAX_PLAINTEXT_RECORD
-        {
-            break;
-        }
-        let offset = wire.len();
-        wire.resize(offset + length, 0);
-        stream.read_exact(&mut wire[offset..]).await?;
-        handshake.extend_from_slice(&wire[offset..]);
-        if handshake.len() >= 4 && expected.is_none() {
-            if handshake[0] != message_type {
-                break;
+    let mut wire = BytesMut::new();
+    let mut received = BytesMut::new();
+    let mut hello = Hello::default();
+    let handshake = loop {
+        wire.reserve(2048);
+        let start = wire.len();
+        let size = select! {
+            size = client.read_buf(&mut wire) => size?,
+            size = site.read_buf(&mut received) => {
+                if size? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                break None;
             }
-            let length =
-                u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize + 4;
-            if length > MAX_HANDSHAKE_SIZE {
-                break;
-            }
-            expected = Some(length);
+        };
+        if size == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if let Some(length) = expected
-            && handshake.len() >= length
-        {
-            handshake.truncate(length);
-            return Ok(Greeting {
-                wire: Bytes::from(wire),
-                handshake: Some(handshake),
-            });
+        site.write_all(&wire[start..]).await?;
+        site.flush().await?;
+        match hello.advance(&wire) {
+            Progress::Partial => {}
+            Progress::Invalid => break None,
+            Progress::Complete => break Some(hello.message),
         }
-    }
+    };
     Ok(Greeting {
-        wire: Bytes::from(wire),
-        handshake: None,
+        wire: wire.freeze(),
+        handshake,
+        received: received.freeze(),
     })
+}
+
+enum Progress {
+    Partial,
+    Invalid,
+    Complete,
+}
+
+/// A ClientHello collected from one or more records.
+#[derive(Default)]
+struct Hello {
+    /// The part of the wire which is already in the message.
+    parsed: usize,
+    message: Vec<u8>,
+}
+
+impl Hello {
+    fn advance(&mut self, wire: &[u8]) -> Progress {
+        while let Some((header, body)) = wire[self.parsed..].split_first_chunk::<5>() {
+            let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            if header[0] != HANDSHAKE_RECORD
+                || header[1] != 3
+                || length == 0
+                || length > MAX_PLAINTEXT_RECORD
+            {
+                return Progress::Invalid;
+            }
+            let Some(body) = body.get(..length) else {
+                break;
+            };
+            self.message.extend_from_slice(body);
+            self.parsed += header.len() + length;
+            let Some(&[kind, high, middle, low]) = self.message.first_chunk::<4>() else {
+                continue;
+            };
+            let length = u32::from_be_bytes([0, high, middle, low]) as usize + 4;
+            if kind != CLIENT_HELLO || length > MAX_HANDSHAKE_SIZE {
+                return Progress::Invalid;
+            }
+            if self.message.len() >= length {
+                self.message.truncate(length);
+                return Progress::Complete;
+            }
+        }
+        Progress::Partial
+    }
 }
 
 pub(super) struct Client<'a> {

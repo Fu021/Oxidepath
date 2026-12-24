@@ -1,3 +1,4 @@
+mod fallback;
 mod handshake;
 
 use std::{
@@ -16,11 +17,10 @@ use aws_lc_rs::{
 };
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt},
     net::TcpStream,
     select,
     time::timeout,
-    try_join,
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -59,6 +59,8 @@ pub(in crate::inbound) struct Options {
     server_names: Vec<String>,
     max_time_difference: i64,
     proxy: String,
+    limit_fallback_upload: fallback::Limit,
+    limit_fallback_download: fallback::Limit,
 }
 
 impl Options {
@@ -76,6 +78,8 @@ pub(super) struct Server {
     max_time_difference: i64,
     signing_key: Arc<dyn SigningKey>,
     public_key: [u8; 32],
+    upload: fallback::Limit,
+    download: fallback::Limit,
 }
 
 impl Server {
@@ -133,6 +137,8 @@ impl Server {
             max_time_difference: options.max_time_difference,
             signing_key,
             public_key,
+            upload: options.limit_fallback_upload,
+            download: options.limit_fallback_download,
         }))
     }
 
@@ -145,24 +151,25 @@ impl Server {
             .destination
             .clone()
             .ok_or_else(|| invalid("invalid REALITY destination"))?;
-        let (greeting, mut cover) = timeout(HANDSHAKE_TIMEOUT, async {
-            try_join!(
-                handshake::read_greeting(&mut stream, 1),
-                inner::connect(snapshot, &self.proxy, destination),
-            )
-        })
+        let mut cover = timeout(
+            HANDSHAKE_TIMEOUT,
+            inner::connect(snapshot, &self.proxy, destination),
+        )
         .await??;
         // The cover sees the original ClientHello whether authentication succeeds or fails.
-        timeout(HANDSHAKE_TIMEOUT, async {
-            cover.write_all(&greeting.wire).await?;
-            cover.flush().await
-        })
-        .await??;
+        let greeting = handshake::read_greeting(&mut stream, &mut cover).await?;
         let Some(key) = greeting
             .handshake
             .and_then(|hello| self.authenticate(hello))
         else {
-            copy_bidirectional(&mut stream, &mut cover).await?;
+            fallback::relay(
+                stream,
+                cover,
+                &greeting.received,
+                self.upload,
+                self.download,
+            )
+            .await?;
             return Ok(None);
         };
         let reply = timeout(HANDSHAKE_TIMEOUT, handshake::read_cover(&mut cover)).await??;
@@ -172,12 +179,8 @@ impl Server {
                 records,
                 missing,
             } => (hello, records, missing),
-            handshake::Cover::Other(prefix) => {
-                let mut cover = Replay {
-                    prefix,
-                    stream: cover,
-                };
-                copy_bidirectional(&mut stream, &mut cover).await?;
+            handshake::Cover::Other(received) => {
+                fallback::relay(stream, cover, &received, self.upload, self.download).await?;
                 return Ok(None);
             }
         };
