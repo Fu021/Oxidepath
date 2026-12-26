@@ -36,6 +36,7 @@ TITLES = {
     "rules-domain": "域名规则集匹配与回显",
     "rules-cidr": "CIDR 规则集匹配与回显",
     "dns": "DNS 混合查询",
+    "dns-burst": "DNS 同名并发查询",
     "dns-cached": "DNS 缓存命中",
     "dns-fake-ip": "DNS fake-IP 查询",
 }
@@ -276,6 +277,9 @@ def draw(directory, filename, batch, font):
     elif workload in {"rules-domain", "rules-cidr"}:
         panels = SHORT
         title += f" · {first['parameters']['rule_count']:,} 条"
+    elif workload == "dns-burst":
+        panels = (*DNS[:-1], ("整批完成 P99", "burst_p99_ms", "毫秒", 1, False))
+        title += f" · 每批 {first['parameters']['dns_workers']} 次"
     elif workload in {"dns", "dns-cached", "dns-fake-ip"}:
         panels = DNS
         title += f" · {first['parameters']['dns_workers']} 并发"

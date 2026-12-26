@@ -10,6 +10,67 @@ from unittest.mock import patch
 import bench_memory as bench
 
 
+class UdpRouteTests(unittest.TestCase):
+    def test_default_uses_direct_without_hop_checks(self):
+        with bench.udp_route(None, None) as (route, hops):
+            self.assertEqual(route, {"rules": ["MATCH,DIRECT"]})
+            self.assertFalse(hops)
+
+    def test_each_hop_tracks_only_udp_to_the_expected_port(self):
+        def entry(network, port):
+            return {"metadata": {"network": network, "destinationPort": port}}
+
+        rows = {
+            1: {"connections": [entry("tcp", 80), entry("udp", 80), entry("udp", "80"), entry("udp", 443)]},
+            2: {"connections": [entry("udp", "443"), entry("udp", "443"), entry("tcp", 443)]},
+        }
+        hops = {"last": (1, None), "first": (2, 443)}
+        with patch.object(bench, "snapshot", side_effect=rows.get):
+            self.assertEqual(bench.udp_hop_counts(hops, 80, 2), {"last": 2, "first": 2})
+            rows[2] = {"connections": None}
+            with self.assertRaisesRegex(RuntimeError, "first has 0 UDP sessions"):
+                bench.udp_hop_counts(hops, 80, 2)
+            with self.assertRaisesRegex(RuntimeError, "last has 1 UDP sessions"):
+                bench.udp_hop_counts(hops, 443, 2)
+
+
+class UdpCloseTests(unittest.TestCase):
+    def test_single_echo_precedes_sample_and_does_not_shift_later_samples(self):
+        for mode in (None, "quiet", "echo"):
+            now = 100
+            calls = []
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            def probe(port):
+                calls.append((now, port))
+                advance(0.25)
+
+            with (
+                self.subTest(mode=mode),
+                patch.object(bench.time, "monotonic", lambda: now),
+                patch.object(bench.time, "sleep", advance),
+                patch.object(bench, "additional_echo", probe),
+            ):
+                records = bench.observe_udp_close(1234, lambda: {"count": len(calls)}, mode)
+                self.assertEqual(calls, [(166, 1234)] if mode == "echo" else [])
+                self.assertEqual(records["closed-70"]["elapsed_seconds"], 70)
+                if mode:
+                    self.assertEqual(records["closed-65"]["count"], 0)
+                    self.assertEqual(records["closed-66"]["count"], int(mode == "echo"))
+                    self.assertEqual(records["closed-66"]["elapsed_seconds"], 66.25 if mode == "echo" else 66)
+                    self.assertEqual(records["closed-91"]["elapsed_seconds"], 91)
+                else:
+                    self.assertEqual(list(records), ["closed-10", "closed-70"])
+
+    def test_an_extra_echo_must_succeed(self):
+        with patch.object(bench.time, "sleep"), patch.object(bench, "additional_echo", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                bench.observe_udp_close(1234, dict, "echo")
+
+
 class TransferTests(unittest.TestCase):
     def handshake(self, listener, address):
         peer, _ = listener.accept()

@@ -31,7 +31,7 @@ sys.path.insert(0, str(COMPAT_DIR))
 import bench_classic
 import bench_hysteria2
 import bench_vless
-from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, dns_load
+from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, burst_load, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
 from run import LOOPBACK, TIMEOUT, http_connect, install_reference, running_process, socks_address, socks_request
@@ -66,6 +66,7 @@ TCP_STREAM_WORKLOADS = (*TCP_DOWNLOADS, *TCP_UPLOADS)
 UDP_WORKLOADS = ("udp", "anytls-udp", "hysteria2-udp", "classic-udp")
 DNS_SETTINGS = {
     "dns": "  enhanced-mode: normal\n",
+    "dns-burst": "  enhanced-mode: normal\n",
     "dns-cached": "  enhanced-mode: normal\n",
     "dns-fake-ip": "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter: []\n",
 }
@@ -755,18 +756,22 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 result["load"] = measure(process, lambda: echo(seconds), upstream)
         elif scenario in DNS_SETTINGS:
             port = proxy or target
-            fake_ip = scenario == "dns-fake-ip"
-            cache_only = scenario == "dns-cached"
-            warmup, _ = dns_load(port, args.warmup, args.dns_workers, "warmup", fake_ip, cache_only=cache_only)
+
+            def query(seconds, phase):
+                if scenario == "dns-burst":
+                    return burst_load(port, seconds, args.dns_workers, phase)
+                return dns_load(port, seconds, args.dns_workers, phase, scenario == "dns-fake-ip",
+                                cache_only=scenario == "dns-cached")
+
+            warmup, _ = query(args.warmup, "warmup")
             if not warmup["completed"]:
                 raise RuntimeError(f"DNS warm-up received no valid replies: {warmup}")
 
             def dns_measurement():
                 before = server.queries
-                load, samples = dns_load(
-                    port, args.seconds, args.dns_workers, "sample", fake_ip, cache_only=cache_only,
-                )
-                return load | {"rtt_ms": percentiles(samples), "upstream_queries": server.queries - before}
+                load, samples = query(args.seconds, "sample")
+                timing = "burst_ms" if scenario == "dns-burst" else "rtt_ms"
+                return load | {timing: percentiles(samples), "upstream_queries": server.queries - before}
 
             result["load"] = measure(process, dns_measurement)
         elif scenario in TCP_TRANSFERS:
@@ -875,6 +880,9 @@ def summarize(runs):
                     metrics[f"echo_{phase}_third_reply_ms"] = control["connect_ms"] + sum(control["samples_ms"][:3])
         elif run["workload"] in DNS_SETTINGS:
             metrics |= {name: load[name] for name in ("errors", "timeouts", "upstream_queries")}
+            if run["workload"] == "dns-burst":
+                metrics["upstream_per_burst"] = load["upstream_queries"] / load["bursts"]
+                metrics.update({f"burst_{name}_ms": value for name, value in load["burst_ms"].items()})
         elif "failed_connections" in load:
             metrics["failed_connections"] = load["failed_connections"]
         if "reuse" in load:
@@ -1144,7 +1152,7 @@ def main():
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS
-                         if name != "dns-cached" or name in (args.scenario or ()))
+                         if name not in ("dns-cached", "dns-burst") or name in (args.scenario or ()))
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in RULE_WORKLOADS if args.scenario and name in args.scenario)
         scenarios.append(("tcp-active", "tcp-active", None, TcpServer, HeldTcpOrigin))

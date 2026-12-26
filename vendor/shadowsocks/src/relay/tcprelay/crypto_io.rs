@@ -267,6 +267,14 @@ impl EncryptedWriter {
         }
     }
 
+    /// Release completed large records when the relay flushes between bursts.
+    pub fn release_idle_buffer(&mut self) {
+        #[cfg(feature = "aead-cipher-2022")]
+        if let Self::Aead2022(writer) = self {
+            writer.release_idle_buffer();
+        }
+    }
+
     /// Attempt to write encrypted data to `stream`
     #[inline]
     pub fn poll_write_encrypted<S>(
@@ -580,12 +588,14 @@ where
     /// Polls `flush` on the underlying stream
     #[inline]
     pub fn poll_flush(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
+        self.enc.release_idle_buffer();
         Pin::new(&mut self.stream).poll_flush(cx).map_err(Into::into)
     }
 
     /// Polls `shutdown` on the underlying stream
     #[inline]
     pub fn poll_shutdown(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
+        self.enc.release_idle_buffer();
         Pin::new(&mut self.stream).poll_shutdown(cx).map_err(Into::into)
     }
 }

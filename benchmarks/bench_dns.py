@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import socket
 import socketserver
 import struct
@@ -38,20 +39,55 @@ def dns_exchange(client, name, identifier, fake_ip):
     question = wire_name(name) + QUESTION_TYPE
     packet = struct.pack("!6H", identifier, 0x0100, 1, 0, 0, 0) + question
     client.send(packet)
-    response = client.recv(512)
+    check_reply(client.recv(512), name, question, identifier, fake_ip)
+
+
+def check_reply(response, name, question, identifier, fake_ip):
     if len(response) < 12:
         raise ValueError("truncated DNS response")
     received_id, flags, questions, answers, _, _ = struct.unpack_from("!6H", response)
     if (received_id != identifier or flags & 0x820F != 0x8000 or questions != 1
-            or answers != 1 or response[12:len(packet)] != question):
+            or answers != 1 or response[12:12 + len(question)] != question):
         raise ValueError("unexpected DNS response")
-    answer_name, offset = read_name(response, len(packet))
+    answer_name, offset = read_name(response, 12 + len(question))
     kind, record_class, _, length = struct.unpack_from("!HHIH", response, offset)
     answer = response[offset + 10:offset + 10 + length]
     expected = answer.startswith(FAKE_IP_PREFIX) if fake_ip else answer == ANSWER
     if (answer_name != name or (kind, record_class, length, len(answer)) != (1, 1, 4, 4)
             or not expected):
         raise ValueError("unexpected DNS answer")
+
+
+def dns_burst(clients, name, first_id):
+    """每个端口发送相同的问题，校验每份应答是否带回了各自的请求编号。"""
+    question = wire_name(name) + QUESTION_TYPE
+    start = time.monotonic()
+    for index, client in enumerate(clients):
+        identifier = (first_id + index) & 0xFFFF
+        client.send(struct.pack("!6H", identifier, 0x0100, 1, 0, 0, 0) + question)
+    for index, client in enumerate(clients):
+        check_reply(client.recv(512), name, question, (first_id + index) & 0xFFFF, False)
+    return (time.monotonic() - start) * 1e3
+
+
+def burst_load(port, seconds, workers, phase):
+    """同名并发查询。上一批全部完成才换域名，超时或错误让本次测量失效。"""
+    samples = []
+    with ExitStack() as stack:
+        clients = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(workers)]
+        for client in clients:
+            client.settimeout(QUERY_TIMEOUT)
+            client.connect((LOOPBACK, port))
+        start = time.monotonic()
+        while not samples or time.monotonic() - start < seconds:
+            name = f"{phase}-{len(samples)}.benchmark.test."
+            samples.append(dns_burst(clients, name, len(samples) * workers))
+        duration = time.monotonic() - start
+    count = len(samples) * workers
+    return {
+        "seconds": duration, "bursts": len(samples), "attempted": count, "completed": count,
+        "queries_per_second": count / duration, "errors": 0, "timeouts": 0,
+    }, samples
 
 
 def dns_load(port, seconds, workers, phase, fake_ip, *, cache_only=False):

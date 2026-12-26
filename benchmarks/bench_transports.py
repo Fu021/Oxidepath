@@ -4,11 +4,13 @@
 被测程序依次担任服务端和客户端，另一端总是固定版 mihomo，默认各传 1 GiB。每行输出一条 JSON：
 `gbit` 为吞吐，`cpu` 为被测进程用掉的 CPU 秒数，`idle` 与 `peak` 为传输前和传输中的 RSS（MiB）。
 `started_at` 是传输开始时的 Unix 时间，`seconds` 是实际传输时间，不含回落等待。
-指定 --settle-seconds 后另测传输结束后的 RSS。
+指定 --settle-seconds 后另测传输结束后的 RSS。sha256 是该行被测程序的摘要。
+rss_kib 来自同一份进程状态，executable 仅在传输计时之外读取主程序的可执行映射。
 程序不支持某个角色时输出带 `error` 的一行。
 """
 
 import argparse
+import hashlib
 from functools import partial
 import itertools
 import json
@@ -23,6 +25,7 @@ import tempfile
 import threading
 import time
 
+from bench_idle_rss import executable_pages
 import quic_delay
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compat"))
@@ -70,16 +73,25 @@ class Usage:
                     continue
                 if int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1]) == os.getpid():
                     self.process = entry
+                    self.binary = binary
                     return
             except OSError:
                 continue
         raise RuntimeError(f"{binary} is not running")
 
-    def rss(self):
+    def memory(self):
+        sample = {}
         for line in (self.process / "status").read_text().splitlines():
-            if line.startswith("VmRSS"):
-                return int(line.split()[1]) / 1024
-        return 0
+            key, _, value = line.partition(":")
+            if key in ("VmRSS", "RssAnon", "RssFile", "RssShmem"):
+                sample[key] = int(value.split()[0])
+        if "VmRSS" not in sample:
+            raise ProcessLookupError("RSS of the measured child is no longer available")
+        return sample
+
+    def executable(self):
+        with (self.process / "smaps").open(errors="replace") as smaps:
+            return executable_pages(smaps, self.binary)
 
     def cpu(self):
         fields = (self.process / "stat").read_text().rsplit(")", 1)[1].split()
@@ -93,13 +105,16 @@ def measure(transfer, binary, row, settle_seconds, *, total=TOTAL, link=None):
         if link:
             packets, drops = quic_delay.counters()
         usage, stop = Usage(binary), threading.Event()
-        idle = peak = usage.rss()
+        executable = {"idle": usage.executable()}
+        idle = peak = usage.memory()
 
         def sample():
             nonlocal peak
             while not stop.wait(0.05):
                 try:
-                    peak = max(peak, usage.rss())
+                    sample = usage.memory()
+                    if sample["VmRSS"] > peak["VmRSS"]:
+                        peak = sample
                 except OSError:
                     return  # 进程中途退出，主线程取 CPU 时间时会报告失败。
 
@@ -117,14 +132,18 @@ def measure(transfer, binary, row, settle_seconds, *, total=TOTAL, link=None):
             stop.set()
             sampler.join()
         cpu = usage.cpu() - cpu
+        memory = {"idle": idle, "peak": peak}
         result = {
             "ok": outcome, "gbit": round(total * 8 / 1e9 / elapsed, 4 if link else 2), "cpu": round(cpu, 2),
-            "idle": round(idle, 1), "peak": round(peak, 1),
             "started_at": round(wall_time, 3), "seconds": round(elapsed, 6),
         }
         if settle_seconds:
             time.sleep(settle_seconds)
-            result.update(settle_seconds=settle_seconds, settled=round(usage.rss(), 1))
+            memory["settled"] = usage.memory()
+            executable["settled"] = usage.executable()
+            result["settle_seconds"] = settle_seconds
+        result.update({key: round(sample["VmRSS"] / 1024, 1) for key, sample in memory.items()})
+        result.update(rss_kib=memory, executable=executable)
         if link:
             final_packets, final_drops = quic_delay.counters()
             result.update(packets=final_packets - packets, drops=final_drops - drops)
@@ -218,17 +237,59 @@ def workload_of(row):
     return mib, rtt
 
 
-def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), delay=0):
-    """按协议、方向和角色输出各程序的中位数。"""
+def check_memory_details(row):
+    """有分项的新版样本须与总量相符，原来只记录 MiB 的样本仍可复算。"""
+    if "rss_kib" not in row and "executable" not in row:
+        return
+    rss, mappings = row.get("rss_kib"), row.get("executable")
+    phases = {"idle", "settled"} if "settled" in row else {"idle"}
+    if (not isinstance(rss, dict) or set(rss) != phases | {"peak"}
+            or not isinstance(mappings, dict) or set(mappings) != phases):
+        raise ValueError("incomplete RSS or executable samples")
+    parts = ("RssAnon", "RssFile", "RssShmem")
+    for phase, sample in rss.items():
+        if not isinstance(sample, dict) or any(
+            type(sample.get(k)) is not int or sample[k] < 0 for k in ("VmRSS", *parts)
+        ):
+            raise ValueError(f"invalid RSS components at {phase}")
+        if (sum(sample[k] for k in parts) != sample["VmRSS"]
+                or round(sample["VmRSS"] / 1024, 1) != row.get(phase)):
+            raise ValueError(f"inconsistent RSS at {phase}")
+    if rss["peak"]["VmRSS"] < rss["idle"]["VmRSS"]:
+        raise ValueError("peak RSS below idle RSS")
+    for phase, info in mappings.items():
+        if not isinstance(info, dict) or type(info.get("aligned_2m")) is not bool:
+            raise ValueError(f"invalid executable mapping at {phase}")
+        code = info.get("code_kib")
+        if not isinstance(code, dict) or type(code.get("Rss")) is not int or code["Rss"] <= 0:
+            raise ValueError(f"invalid executable RSS at {phase}")
+        if info["aligned_2m"] != mappings["idle"]["aligned_2m"]:
+            raise ValueError("executable alignment changed during transfer")
+
+
+def read_groups(paths):
+    """读取原始结果。旧数据可以没有摘要，每个程序名对应的文件必须一致。"""
     groups = {}
+    digests = {}
     seen = set()
     workload = None
     for path in paths:
         for number, line in enumerate(Path(path).read_text().splitlines(), 1):
             row = json.loads(line) if line.startswith("{") else {}
+            if "prog" in row:
+                name = row["prog"]
+                digest = row.get("sha256")
+                if "sha256" in row and (not isinstance(digest, str) or len(digest) != 64
+                                        or any(c not in "0123456789abcdef" for c in digest)):
+                    raise SystemExit(f"{path}:{number}: invalid sha256 for {name}")
+                if digests.setdefault(name, digest) != digest:
+                    raise SystemExit(f"{path}:{number}: inconsistent sha256 for {name}")
             if row.get("ok") == "ok":
                 try:
                     current = workload_of(row)
+                    check_memory_details(row)
+                    if "round" in row and (type(row["round"]) is not int or row["round"] < 1):
+                        raise ValueError("expected a positive integer round")
                 except ValueError as error:
                     raise SystemExit(f"{path}:{number}: {error}") from error
                 if workload is not None and workload != current:
@@ -241,6 +302,12 @@ def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), dela
                         raise SystemExit(f"{path}:{number}: duplicate sample {sample}")
                     seen.add(sample)
                 groups.setdefault(key, {}).setdefault(row["prog"], []).append(row)
+    return groups, workload, digests
+
+
+def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), delay=0):
+    """按协议、方向和角色输出各程序的中位数。"""
+    groups, workload, _ = read_groups(paths)
     if require:
         names = dict.fromkeys(require)
         if baseline:
@@ -270,6 +337,14 @@ def schedule(programs, start, rounds):
     for number in range(start, start + rounds):
         offset = (number - 1) % len(programs)
         yield number, programs[offset:] + programs[:offset]
+
+
+def program_digests(programs):
+    digests = {}
+    for name, binary in programs:
+        with binary.open("rb") as file:
+            digests[name] = hashlib.file_digest(file, "sha256").hexdigest()
+    return digests
 
 
 def main():
@@ -333,13 +408,14 @@ def main():
         # 换一个路径，便于把被测的 mihomo 与对端区分开。
         tested = shutil.copy(reference, Path(directory) / "tested")
         programs = [("mihomo", Path(tested)), *extra.items()]
+        digests = program_digests(programs)
         for number, order in schedule(programs, args.start_round, args.rounds):
             for protocol in protocols:
                 for name, binary in order:
                     for role, server, client in (
                         ("server", binary, reference), ("client", reference, binary),
                     ):
-                        row = {"prog": name, "role": role, "proto": protocol, "round": number}
+                        row = {"prog": name, "role": role, "proto": protocol, "round": number, "sha256": digests[name]}
                         if args.mib != 1024 or link:
                             row["mib"] = args.mib
                         if link:

@@ -431,10 +431,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Aead2022ServerStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.enc.release_idle_buffer();
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.enc.release_idle_buffer();
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -896,26 +898,220 @@ mod tests {
     use super::{CipherKind, EncryptedWriter, StreamType};
 
     #[tokio::test]
+    async fn buffered_2022_read_preserves_chunk_boundaries_and_truncated_eof() {
+        use super::{DecryptedReader, ServerType};
+        use tokio::io::ReadBuf;
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let key = [1; 16];
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &[2; 16]);
+        let mut wire = Vec::new();
+        let chunks = [
+            vec![1; 4096],
+            vec![2; 7],
+            vec![3; 63],
+            vec![4; 65535],
+            vec![5; 123],
+        ];
+        for data in &chunks {
+            let written = poll_fn(|cx| writer.poll_write_encrypted(cx, &mut wire, data))
+                .await
+                .unwrap();
+            assert_eq!(written, data.len());
+        }
+        // 一次底层读取也能拿到下一帧的长度，最后一个分块少一个字节。
+        wire.pop();
+        let mut source = &wire[..];
+        let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let context = super::Context::new_shared(ServerType::Server);
+        let mut buffer = [0; 1024];
+        for (index, data) in chunks[..4].iter().enumerate() {
+            let mut pos = 0;
+            while pos < data.len() {
+                let mut output = ReadBuf::new(&mut buffer);
+                poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut output))
+                    .await
+                    .unwrap();
+                let bytes = output.filled();
+                assert!(!bytes.is_empty());
+                assert_eq!(bytes, &data[pos..pos + bytes.len()]);
+                pos += bytes.len();
+                let DecryptedReader::Aead2022(inner) = &reader else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    inner.current_data_chunk_remaining(),
+                    (index as u64 + 1, data.len() - pos)
+                );
+            }
+        }
+        let mut output = ReadBuf::new(&mut buffer);
+        let error =
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut output))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            std::io::Error::from(error).kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(output.filled().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_2022_records_resume_across_idle_reads() {
+        use super::{DecryptedReader, ServerType};
+        use tokio::io::{AsyncWriteExt, ReadBuf};
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        for (extra, truncated) in [0, 1, 9, 17, 18, 19, 1024]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
+            let key = [1; 16];
+            let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &[2; 16]);
+            let mut wire = Vec::new();
+            let one = vec![7; 32 * 1024];
+            let two = vec![8; 16 * 1024];
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut wire, &one))
+                .await
+                .unwrap();
+            writer.release_idle_buffer();
+            let first_end = wire.len();
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut wire, &two))
+                .await
+                .unwrap();
+            let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+            let context = super::Context::new_shared(ServerType::Server);
+            let (mut sink, mut source) = duplex(wire.len());
+            sink.write_all(&wire[..first_end + extra]).await.unwrap();
+            let mut bytes = vec![0; one.len()];
+            let mut out = ReadBuf::new(&mut bytes);
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut out))
+                .await
+                .unwrap();
+            assert_eq!(out.filled(), one);
+            out.clear();
+            assert!(
+                reader
+                    .poll_read_decrypted(
+                        &mut Context::from_waker(Waker::noop()),
+                        &context,
+                        &mut source,
+                        &mut out
+                    )
+                    .is_pending()
+            );
+            assert!(out.filled().is_empty());
+            // 只在记录边界上允许正常 EOF。预读的半个长度记录也不能静默丢弃。
+            if truncated {
+                sink.shutdown().await.unwrap();
+                let end =
+                    poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut out))
+                        .await;
+                if extra == 0 {
+                    end.unwrap();
+                } else {
+                    assert_eq!(
+                        std::io::Error::from(end.unwrap_err()).kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                    );
+                }
+                assert!(out.filled().is_empty());
+                continue;
+            }
+            sink.write_all(&wire[first_end + extra..]).await.unwrap();
+            sink.shutdown().await.unwrap();
+            // 上一次 Pending 后外层可以换成更小、地址不同的缓冲。
+            let mut next = vec![0; two.len()];
+            let mut out = ReadBuf::new(&mut next);
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut out))
+                .await
+                .unwrap();
+            assert_eq!(out.filled(), two);
+            out.clear();
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut out))
+                .await
+                .unwrap();
+            assert!(out.filled().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_2022_read_appends_only_complete_authenticated_payloads() {
+        use super::{DecryptedReader, ServerType};
+        use std::mem::MaybeUninit;
+        use tokio::io::ReadBuf;
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        for (extra, invalid) in [0, 1, 8, 16, 17, 18, 32]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
+            let key = [1; 16];
+            let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &[2; 16]);
+            let mut wire = Vec::new();
+            let chunks = [vec![4; 32734], vec![5; 12345], vec![6; 16384]];
+            for chunk in &chunks {
+                poll_fn(|cx| writer.poll_write_encrypted(cx, &mut wire, chunk))
+                    .await
+                    .unwrap();
+            }
+            if invalid {
+                *wire.last_mut().unwrap() ^= 1;
+            }
+            let mut source = &wire[..];
+            let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+            let context = super::Context::new_shared(ServerType::Server);
+            let prefix = b"already filled";
+            for (i, chunk) in chunks.iter().enumerate() {
+                let mut space =
+                    vec![MaybeUninit::uninit(); prefix.len() + chunk.len() + 16 + extra];
+                let mut out = ReadBuf::uninit(&mut space);
+                out.put_slice(prefix);
+                let result =
+                    poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut source, &mut out))
+                        .await;
+                if invalid && i + 1 == chunks.len() {
+                    // 验证失败时调用者已持有的前缀不变，填充长度也不前进。
+                    assert!(result.is_err());
+                    assert_eq!(out.filled(), prefix);
+                    break;
+                }
+                result.unwrap();
+                assert_eq!(&out.filled()[..prefix.len()], prefix);
+                assert_eq!(&out.filled()[prefix.len()..], chunk);
+                let DecryptedReader::Aead2022(inner) = &reader else {
+                    unreachable!()
+                };
+                assert_eq!(inner.current_data_chunk_remaining(), (i as u64 + 1, 0));
+            }
+            assert!(source.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn blocked_2022_write_reports_only_what_it_encrypted() {
         let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
         let mut writer = EncryptedWriter::new(StreamType::Client, method, &[1; 16], &[2; 16]);
         let (mut near, mut far) = duplex(64);
         let mut write = |context: &mut Context<'_>, payload: &[u8]| {
-            writer
+            let result = writer
                 .poll_write_encrypted(context, &mut near, payload)
-                .map(|result| result.unwrap())
+                .map(|result| result.unwrap());
+            writer.release_idle_buffer();
+            result
         };
-        let payload = [3; 900];
-        assert!(write(&mut Context::from_waker(Waker::noop()), &payload[..300]).is_pending());
+        let payload = [3; 9000];
+        assert!(write(&mut Context::from_waker(Waker::noop()), &payload[..3000]).is_pending());
         tokio::spawn(async move {
             let mut sink = [0; 256];
             while far.read(&mut sink).await.unwrap() != 0 {}
         });
         // 转发层在等待期间读入更多数据，以更长的缓冲重试。
-        assert_eq!(poll_fn(|context| write(context, &payload)).await, 300);
+        assert_eq!(poll_fn(|context| write(context, &payload)).await, 3000);
         assert_eq!(
-            poll_fn(|context| write(context, &payload[300..])).await,
-            600
+            poll_fn(|context| write(context, &payload[3000..])).await,
+            6000
         );
     }
 }

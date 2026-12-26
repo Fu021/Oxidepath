@@ -181,6 +181,8 @@ alpha.4 同批性能数据为 8 轮中位数：
 
 为检查波动来源，将同一个优化构建按打包脚本的方式用 `install` 复制，再交替启动编译产物和安装副本。两者的 SHA-256 相同。[各启动 128 次](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/idle-files.jsonl)，就绪 0.2 秒后读取 `/proc/<pid>/smaps`。两者各有 3 次可执行映射与文件偏移按 2 MiB 对齐。这 3 次里，编译产物的主程序可执行段有 37,760 KiB 驻留，进程 RSS 为 40.2 MiB。安装副本的可执行段有 12,224 KiB 驻留，进程 RSS 为 15.3 MiB。安装副本全部 128 次都在 15.2～15.3 MiB 之间。该现象限于这台主机上的文件和映射条件，单次读数无法代表长期占用。
 
+另在同机用 [alpha.9 的 ARM64 正式包](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9) 解压出的程序[启动 128 次](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/alpha9-package-idle.jsonl)。就绪 0.2 秒后 RSS 为 15.6～15.7 MiB，其中 3 次按 2 MiB 对齐，RSS 均为 15.7 MiB。该测试只检查正式包的空闲内存，不计入四方对照。
+
 ```sh
 python3 benchmarks/bench_idle_rss.py alpha8=/path/to/alpha.8/oxidepath \
     candidate=target/release/oxidepath --meow /path/to/meow --rounds 10 > idle.jsonl
@@ -208,15 +210,38 @@ alpha.9 的[客户端](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/mem
 
 10 组中 alpha.9 的采样峰值都低于 mihomo。Shadowsocks 2022 在客户端的差距最小，保持连接时仅低 3.2 MiB。作服务端时，停止收发后仍占用 68.4 MiB，断开连接后降至 23.9 MiB。
 
+### HTTP 正向代理的长连接
+
+[`bench_http_forward.py`](../benchmarks/bench_http_forward.py) 测量非 CONNECT 的 HTTP/1.1 转发。每条连接先发 GET 并校验路径，再发 64 KiB POST，最后四个字节包含连接编号。所有连接都写完前缀后等待 0.5 秒，记录此时源站还在接收正文的请求数。补齐编号后核对每份完整回显，再在同一客户端连接上发一次 GET。报告同时记录源站累计连接数，便于区分上游复用和重新拨号。
+
+默认保持 500 条客户端连接，负载期间每隔约 20 毫秒采样一次，完成后保持 2 秒，再断开并等待 10 秒。每轮将第一个程序移到末尾。三个阶段的请求必须都成功，响应状态、长度、内容和源站请求总数都要吻合。如果首轮 GET 全部返回正确内容并明确带有 `Connection: close`，记录为不支持复用，不计入长连接结果。若只有部分连接要求关闭，或在第二次请求后提前关闭，则本次测量失败。
+
+加 `--single-post` 可在相同的 500 条新连接上只发 POST，省去前后两次 GET，并将 `Proxy-Connection` 设为 `close`。同样在最后四个字节到达前采样，并完整校验回显。这一组用于比较无法复用普通 HTTP 连接的程序。两种模式的负载和结果分别汇总。
+
+```sh
+python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 \
+    --meow /path/to/meow --baseline /path/to/alpha.9/oxidepath \
+    --candidate target/release/oxidepath > memory-http.json
+python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
+    --meow /path/to/meow --baseline /path/to/alpha.9/oxidepath \
+    --candidate target/release/oxidepath > memory-post.json
+```
+
 ### UDP 会话与高包率回显
 
 `bench_memory.py --suite udp` 使用混合端口和 DIRECT。启动 2 秒后测空闲，建立 500 个独立的 SOCKS5 UDP 关联，记录尚未发送数据时的内存。之后依次经每个关联收发一个 1,200 字节数据报，重复 16 遍，每遍采样一次。回显端检查会话编号和轮次，确认 500 个来源始终独立且不变。客户端核对完整的 SOCKS5 头部和负载。收发完成 1 秒后记录内存，关闭客户端及其控制连接，10 秒和 70 秒后再取样。每次同时记录文件描述符数，用来区分控制连接和等待空闲超时的 UDP 会话。
+
+要区分 UDP 会话自然过期与新包到达后触发的清理，可用同一配置分别加 `--udp-after-close quiet` 和 `--udp-after-close echo` 各测一次。两组都在客户端关闭后持续采样到第 91 秒。前者保持安静，后者在第 66 秒新建一个关联，发出并核对一次回显后关闭该关联，再记录当时的 RSS 和文件描述符数。各时点的 `elapsed_seconds` 为相对原有客户端关闭完毕的实际时间，包含回显与采样耗时。
+
+在 `--suite udp` 上增加 `--udp-socks5-via direct` 时，所有请求经一个固定版 SOCKS5 出站。把 `direct` 换成 `ss` 或 `socks5`，可在它之前再经过另一进程上的 Shadowsocks 或 SOCKS5。最后一跳始终连接同一个回显端。基准从各跳的控制器分别核对目标端口与 500 个 UDP 会话，只统计被测客户端的内存。
 
 `bench.py` 单独测一个关联的连续回显。每轮预热 1 秒、发包 4 秒，使用独立的回显进程。发包端错过的时隙计入 `missed_schedule`，丢包率以实际发送成功的包数为分母。四个代理进程依次运行，只有同轮实发率均达到目标的 95%，最高和最低实发率之差不超过目标的 2% 时，才将这轮纳入比较。另测的无代理回环只用于检查发包能力。
 
 ```sh
 python3 benchmarks/bench_memory.py --suite udp --meow /path/to/meow \
     alpha8=/path/to/alpha.8/oxidepath candidate=target/release/oxidepath > memory-udp.json
+python3 benchmarks/bench_memory.py --suite udp --udp-socks5-via ss --meow /path/to/meow \
+    candidate=target/release/oxidepath > memory-udp-ss.json
 python3 benchmarks/bench.py --scenario udp --udp-origin-process --rounds 4 \
     --udp-rate 10000 --udp-rate 30000 --meow /path/to/meow \
     --baseline /path/to/alpha.8/oxidepath --candidate target/release/oxidepath > udp.json
@@ -252,6 +277,17 @@ python3 benchmarks/bench.py --scenario udp --udp-origin-process --rounds 4 \
 | 30,000 | meow-rs | 2/4 | 29,431 | 0.605% | 6.175 | 1.20 |
 | 30,000 | alpha.8 | 2/4 | 29,374 | 1.633% | 4.730 | 0.96 |
 | 30,000 | alpha.9 | 2/4 | 29,673 | 1.117% | 3.425 | 0.95 |
+
+### 同名并发 DNS 查询
+
+`bench.py` 的 `dns-burst` 负载按批次发起查询。每批从 `--dns-workers` 个独立的 UDP 端口依次发出相同的 A 查询，再分别收取响应，核对每份响应的请求编号、问题和地址。整批结束后改用一个新的域名。预热与计时使用不同的域名。该负载需显式选择，默认测试组合不变。
+
+```sh
+python3 -B benchmarks/bench.py --scenario dns-burst --dns-workers 16 --rounds 4 \
+    --meow /path/to/meow --baseline /path/to/previous --candidate target/release/oxidepath
+```
+
+`burst_p99_ms` 是每批从第一次发送到最后一份响应通过检验的总时间的 P99。超时或收到不匹配的应答会使本次测量失败。`upstream_per_burst` 是实测上游查询次数除以完整批数。直接请求回环上游时，该值等于每批请求数。一次上游响应能满足整批查询时，该值为 1。仅凭这个比值无法区分响应前共用请求与响应后命中缓存。并发到达与上游响应的相对次序由独立的[共享查询用例](../compat/dns_sharing_cases.py)控制和检验。
 
 ### 控制器 DNS 查询内存
 
@@ -329,6 +365,8 @@ python3 benchmarks/bench_transports.py meow=<meow 路径> main=<基线路径> ca
 python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-to mihomo
 ```
 
+从 alpha.10 的最终候选开始，传输记录还保存每行被测程序的 SHA-256。`rss_kib` 分别列出传输前、传输期间采样峰值与等待回落后同一时点的 `VmRSS`、`RssAnon`、`RssFile` 和 `RssShmem`。峰值选取总 RSS 最高的那一次，保留该次各分量的原值。`executable` 只在传输计时之外读取主程序代码段的常驻量和 2 MiB 对齐情况，便于区分匿名内存增长与文件驻留页变化。未指定回落等待时，两项均不含 `settled`。复算时核对每次采样的三项之和、由 KiB 换算的 MiB、峰值与空闲值的关系，以及同一进程前后的代码段对齐情况。旧版只有 MiB 的记录仍可用于原有对照。
+
 每轮把第一个被测程序移到队尾。脚本只统计本次启动的子进程，同一台机器可以保留使用相同二进制的长测服务。复测部分协议可加 `--protocols vmess,vmess-ws`。用 `--protocols tuic-cubic,tuic-bbr,tuic-new_reno,hysteria2` 可对照三种拥塞控制下的 TUIC 和默认 Hysteria2。TUIC 的两端都显式指定同一种控制器，原来的 `tuic` 保持默认配置。使用 `--settle-seconds 3` 时，每次传输结束并关闭连接后等待 3 秒，再记录该进程的 RSS（`settled`）。每个角色依次测试下载和上传，两个方向共用一个进程。
 
 长测中断后，保留已完整测完的协议，删除中断协议在该轮的残缺记录。若第三轮从 TUIC 起要补测两个协议，在相同程序列表和参数下加 `--start-round 3 --rounds 1 --protocols tuic,ss2022-aes-128`，结果写入新文件。用 `--summarize transports.jsonl resumed.jsonl --relative-to mihomo` 一起统计。带轮号的成功样本若重复，脚本会指出对应文件和行号。
@@ -342,10 +380,25 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
     --require-complete main,candidate --rounds 3 --settle-seconds 3
 ```
 
+当前脚本在测量开始前计算程序本体的 `sha256`，写入该程序的每条结果。续测时应使用相同文件。汇总时同一列若出现两种程序摘要，或只有部分记录包含摘要，会给出文件名和行号。没有摘要的历史数据仍能单独汇总。
+
+新版本的四方测试完成后，用 [readme_tables.py](../benchmarks/readme_tables.py) 从结果目录复算两个 README 里的 5 行内存和 6 行客户端下载吞吐。加 `--check` 可核对数值和加粗位置。脚本还会输出 48 项吞吐相对 mihomo 的几何平均比值和达到其 90% 的项数。它核对 `memory.json`、两组各 5 次的 `idle.jsonl` 与 `idle-repeat.jsonl`、三轮 `transports.jsonl` 中的程序摘要。只读取结果文件，不会改写文档。
+
+```sh
+python3 benchmarks/readme_tables.py 结果目录 --check
+```
+
 需要确认分块和缓冲调整对系统调用的影响时，在 Linux 上另跑 [`bench_transport_syscalls.py`](../benchmarks/bench_transport_syscalls.py)。它通过 `strace -D -f -c` 汇总本次启动的被测代理所有线程上的读写与等待，不记录报文内容。默认测 VMess 和 Shadowsocks 2022 的客户端接收、服务端接收，每个方向传输 128 MiB，轮换两次。用 `--point tuic:client:upload` 选择单项，可重复传入。结果含启动、预热与退出，按每项的 `calls - errors` 统计成功调用。跟踪会影响调度，吞吐、CPU 与内存数据仍从独立的正常传输取得。
 
 ```sh
 python3 benchmarks/bench_transport_syscalls.py main=<基线路径> candidate=<候选路径> > calls.jsonl
+```
+
+用 `--udp-passes` 可单独跟踪 SOCKS5 UDP 直连。每组新起一个进程，在同一个 UDP 关联上逐个发送 1,200 字节报文，核对源站和客户端的报文、回包头及源端口。下例同一轮中分别发 8 个和 1,024 个，用两次的成功调用数之差除以 1,016，可以估算每增加一个回显所需的系统调用次数。只比较这项差值，避免把启动时的固定调用算到每个包上。
+
+```sh
+python3 benchmarks/bench_transport_syscalls.py --udp-passes 8 --udp-passes 1024 \
+    main=<基线路径> candidate=<候选路径> > udp-calls.jsonl
 ```
 
 #### 给 QUIC 链路增加固定时延
@@ -364,6 +417,8 @@ python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mih
 脚本只在新建的网络命名空间里设置队列。该空间只有回环接口，测试客户端和服务端使用 IPv4 UDP，本地 TCP 两段不加时延。正式传输前做三次往返探测，取中位数写入 `measured_rtt_ms`。实测比设定值低超过 1 毫秒或高超过 3 毫秒时停止。每个方向记录队列计数的增量 `packets` 和 `drops`，包含控制报文与可选的回落等待期。计数器读取时间不计入吞吐。汇总拒绝没有 UDP 流量、队列丢包、时延检查不通过或负载规格不同的记录。
 
 该实验只增加固定时延，没有模拟带宽上限、移动网络抖动或随机丢包。`--udp-rtt-ms 0` 仍会经过队列。未指定此参数时沿用普通回环，未指定 `--mib` 时每个方向传 1 GiB。汇总时从数据文件读取这两个参数，各组分别复算。
+
+[alpha.9 在四核 ARM64 上的四组对照](../benchmarks/results/2026-12-26-linux-aarch64-quic-delay/)均为单向 64 MiB、三轮中位数。对客户端上传和服务端下载分别取与 mihomo 的吞吐比值，再算几何平均，得到 Hysteria2 发送方向的相对吞吐。普通回环为 96.5%，经过 0、50、150 毫秒队列时分别为 105.1%、85.9%、91.2%。主表的普通回环采用 1 GiB，该比值为 83.7%。队列和传输大小都会影响测量，比较两版时要保持一致。
 
 #### 传输结果
 

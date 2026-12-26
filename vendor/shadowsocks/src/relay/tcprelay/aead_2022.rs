@@ -44,6 +44,7 @@
 //! +--------------+---------------+--------------+------------+
 //! ```
 use std::{
+    cell::Cell,
     io::{self, Cursor, ErrorKind, Read},
     marker::Unpin,
     pin::Pin,
@@ -118,7 +119,7 @@ enum DecryptReadState {
     ReadHeader { key: Bytes },
     ReadLength,
     ReadData { length: usize },
-    BufferedData { pos: usize },
+    BufferedData { pos: usize, length: usize },
 }
 
 /// Reader wrapper that will decrypt data automatically
@@ -212,7 +213,6 @@ impl DecryptedReader {
                         Some(length) => {
                             self.buffer.clear();
                             self.state = DecryptReadState::ReadData { length };
-                            self.buffer.reserve(length + self.method.tag_len());
                             self.has_handshaked = true;
                         }
                     }
@@ -222,20 +222,21 @@ impl DecryptedReader {
                         return Ok(()).into();
                     }
                     Some(length) => {
-                        self.buffer.clear();
                         self.state = DecryptReadState::ReadData { length };
-                        self.buffer.reserve(length + self.method.tag_len());
                     }
                 },
                 DecryptReadState::ReadData { length } => {
-                    ready!(self.poll_read_data(cx, stream, length))?;
-
-                    self.state = DecryptReadState::BufferedData { pos: 0 };
+                    let delivered = ready!(self.poll_read_data(cx, stream, length, buf))?;
                     self.data_chunk_count = self.data_chunk_count.wrapping_add(1);
+                    if delivered {
+                        self.state = DecryptReadState::ReadLength;
+                        return Ok(()).into();
+                    }
+                    self.state = DecryptReadState::BufferedData { pos: 0, length };
                 }
-                DecryptReadState::BufferedData { ref mut pos } => {
-                    if *pos < self.buffer.len() {
-                        let buffered = &self.buffer[*pos..];
+                DecryptReadState::BufferedData { ref mut pos, length } => {
+                    if *pos < length {
+                        let buffered = &self.buffer[*pos..length];
 
                         let consumed = usize::min(buffered.len(), buf.remaining());
                         buf.put_slice(&buffered[..consumed]);
@@ -245,9 +246,13 @@ impl DecryptedReader {
                         return Ok(()).into();
                     }
 
-                    self.buffer.clear();
+                    // Keep at most the next length record. Moving this short prefix
+                    // to the front leaves the allocation in place for the next payload.
+                    let consumed = length + self.method.tag_len();
+                    let remaining = self.buffer.len() - consumed;
+                    self.buffer.copy_within(consumed.., 0);
+                    self.buffer.truncate(remaining);
                     self.state = DecryptReadState::ReadLength;
-                    self.buffer.reserve(2 + self.method.tag_len());
                 }
             }
         }
@@ -407,7 +412,7 @@ impl DecryptedReader {
     {
         let length_len = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, length_len))?;
+        let n = ready!(self.poll_read_record(cx, stream, length_len, 0))?;
         if n == 0 {
             return Ok(None).into();
         }
@@ -416,17 +421,59 @@ impl DecryptedReader {
 
         let m = &mut self.buffer[..length_len];
         let length = Self::decrypt_length(cipher, m)?;
+        self.buffer.clear();
 
         Ok(Some(length)).into()
     }
 
-    fn poll_read_data<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<ProtocolResult<()>>
+    /// Returns true when a whole payload was read into the caller's buffer.
+    fn poll_read_data<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        size: usize,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<ProtocolResult<bool>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
         let data_len = size + self.method.tag_len();
+        let next_length = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, data_len))?;
+        // Most relay reads have room for the entire record. Authenticate in place,
+        // exposing only the plaintext, and save any prefix of the following length.
+        if size > SMALL_RECORD && self.buffer.is_empty() && out.remaining() >= data_len {
+            let mut record = out.take(data_len + next_length);
+            match Pin::new(&mut *stream).poll_read(cx, &mut record) {
+                Poll::Pending => {
+                    release_empty(&mut self.buffer);
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => result?,
+            }
+            let filled = record.filled_mut();
+            if filled.is_empty() {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
+            }
+            if filled.len() >= data_len {
+                let (data, prefix) = filled.split_at_mut(data_len);
+                if !self.cipher.as_mut().expect("cipher is None").decrypt_packet(data) {
+                    return Err(ProtocolError::DecryptDataError).into();
+                }
+                self.buffer.extend_from_slice(prefix);
+                // SAFETY: take() borrows the unfilled suffix of out. filled_mut()
+                // covered at least data_len initialized bytes, of which size are data.
+                unsafe { out.assume_init(size) };
+                out.advance(size);
+                return Ok(true).into();
+            }
+            // A short read can be followed by Pending. Own the partial record
+            // before returning to the buffered path, even if the caller changes out.
+            reserve_record(&mut self.buffer, data_len + next_length);
+            self.buffer.extend_from_slice(filled);
+        }
+
+        let n = ready!(self.poll_read_record(cx, stream, data_len, next_length))?;
         if n == 0 {
             return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
         }
@@ -438,31 +485,42 @@ impl DecryptedReader {
             return Err(ProtocolError::DecryptDataError).into();
         }
 
-        // Remote TAG
-        self.buffer.truncate(size);
-
-        Ok(()).into()
+        Ok(false).into()
     }
 
-    fn poll_read_exact<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<io::Result<usize>>
+    fn poll_read_record<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        size: usize,
+        ahead: usize,
+    ) -> Poll<io::Result<usize>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
         assert!(size != 0);
 
+        // A payload may arrive with part or all of the next length record.
+        // Never wait for the extra bytes or read past that record.
+        let limit = size + ahead;
+        reserve_record(&mut self.buffer, limit);
         while self.buffer.len() < size {
-            let remaining = size - self.buffer.len();
-            let buffer = &mut self.buffer.chunk_mut()[..remaining];
-
-            let mut read_buf =
-                ReadBuf::uninit(unsafe { slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut _, remaining) });
-            ready!(Pin::new(&mut *stream).poll_read(cx, &mut read_buf))?;
+            let remaining = limit - self.buffer.len();
+            let mut read_buf = ReadBuf::uninit(&mut self.buffer.spare_capacity_mut()[..remaining]);
+            match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+                Poll::Pending => {
+                    release_empty(&mut self.buffer);
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => result?,
+            }
 
             let n = read_buf.filled().len();
             if n == 0 {
                 if !self.buffer.is_empty() {
                     return Err(ErrorKind::UnexpectedEof.into()).into();
                 } else {
+                    release_empty(&mut self.buffer);
                     return Ok(0).into();
                 }
             }
@@ -492,7 +550,7 @@ impl DecryptedReader {
     /// Returning (DataChunkCount, RemainingBytes)
     pub fn current_data_chunk_remaining(&self) -> (u64, usize) {
         match self.state {
-            DecryptReadState::BufferedData { pos } => (self.data_chunk_count, self.buffer.len() - pos),
+            DecryptReadState::BufferedData { pos, length } => (self.data_chunk_count, length - pos),
             _ => (self.data_chunk_count, 0),
         }
     }
@@ -526,7 +584,42 @@ pub struct EncryptedWriter {
     request_salt: Option<Bytes>,
 }
 
+// Share one empty allocation between completed bursts on a worker. Never
+// put partial records in the slot, and bound it independently of connections.
+const SMALL_RECORD: usize = 1024;
+const MAX_SPARE: usize = MAX_PACKET_SIZE + 2 + 2 * 16;
+thread_local! {
+    static SPARE: Cell<Option<BytesMut>> = const { Cell::new(None) };
+}
+
+fn reserve_record(buffer: &mut BytesMut, size: usize) {
+    if buffer.capacity() >= size {
+        return;
+    }
+    if buffer.is_empty()
+        && (size > SMALL_RECORD || buffer.capacity() == 0)
+        && let Ok(Some(spare)) = SPARE.try_with(Cell::take)
+        && spare.capacity() > buffer.capacity()
+    {
+        *buffer = spare;
+    }
+    buffer.reserve(size - buffer.len());
+}
+
+fn release_empty(buffer: &mut BytesMut) {
+    if buffer.is_empty() && buffer.capacity() > SMALL_RECORD {
+        let empty = std::mem::take(buffer);
+        if empty.capacity() <= MAX_SPARE {
+            let _ = SPARE.try_with(|slot| slot.set(Some(empty)));
+        }
+    }
+}
+
 impl EncryptedWriter {
+    pub(super) fn release_idle_buffer(&mut self) {
+        release_empty(&mut self.buffer);
+    }
+
     /// Creates a new EncryptedWriter
     pub fn new(stream_ty: StreamType, method: CipherKind, key: &[u8], nonce: &[u8]) -> Self {
         const EMPTY_IDENTITY: [Bytes; 0] = [];
@@ -690,7 +783,8 @@ impl EncryptedWriter {
                 EncryptWriteState::AssemblePacket => {
                     // Step 1. Append Length
                     let length_size = 2 + self.cipher.tag_len();
-                    self.buffer.reserve(length_size);
+                    let data_size = buf.len() + self.cipher.tag_len();
+                    reserve_record(&mut self.buffer, length_size + data_size);
 
                     let mbuf = &mut self.buffer.chunk_mut()[..length_size];
                     let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
@@ -700,9 +794,6 @@ impl EncryptedWriter {
                     unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
 
                     // Step 2. Append data
-                    let data_size = buf.len() + self.cipher.tag_len();
-                    self.buffer.reserve(data_size);
-
                     let mbuf = &mut self.buffer.chunk_mut()[..data_size];
                     let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
 
