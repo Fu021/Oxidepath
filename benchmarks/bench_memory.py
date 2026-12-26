@@ -2,7 +2,8 @@
 """用同一份配置比较固定版 mihomo、meow-rs 与各 Oxidepath 构建的常驻内存。
 
 规则场景使用固定随机种子生成的规则集与节点，记录空闲、1,000 条连接、下载、断开以及连续重载后的 RSS 和匿名内存。
-连接场景经每种协议保持 500 条空闲连接，各方都跳过证书校验，按匿名内存的增量计算每条连接的开销。只在 Linux 上运行，读取 `smaps_rollup`。
+连接场景经每种协议保持 500 条空闲连接，各方都跳过证书校验，按匿名内存的增量计算每条连接的开销。
+单独指定 UDP 场景时，跟踪 500 个 SOCKS5 UDP 会话从建立、收发到过期的内存。只在 Linux 上运行，读取 `smaps_rollup`。
 """
 
 import argparse
@@ -28,13 +29,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 
 from anytls_cases import server_credentials  # noqa: E402
 from backpressure_cases import transfer_protocols  # noqa: E402
+from bench import udp_client  # noqa: E402
 from reload_cases import available_ports  # noqa: E402
 from run import install_reference, running_process, socks_request  # noqa: E402
+from udp_cases import udp_socket  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
 UUID = "6b0c2b7e-0f7a-4a5d-9a53-3a1f1d0c0001"
 CONNECTIONS = 1000
 TUNNELS = 500
+UDP_PASSES = 16
+UDP_PAYLOAD = 1200
 DOWNLOAD = 2_000_000
 BLOCK = b"x" * 65536
 DEFAULT_PROTOCOLS = ("direct", "anytls", "trojan", "vless", "hysteria2")
@@ -333,6 +338,58 @@ def measure_connections(proxy, port, pid, count, burst_bytes, attempts=1):
     }
 
 
+def udp_pass(clients, origin, step):
+    """每次只有一个报文在途，核对回包的完整头部和载荷，记录源站看到的每个会话。"""
+    sources = []
+    padding = b"x" * (UDP_PAYLOAD - 8)
+    for index, (client, header) in enumerate(clients):
+        body = struct.pack("!II", index, step) + padding
+        datagram = header + body
+        client.send(datagram)
+        data, peer = origin.recvfrom(65535)
+        if data != body:
+            raise RuntimeError("different UDP payload at origin")
+        origin.sendto(data, peer)
+        if client.recv(65535) != datagram:
+            raise RuntimeError("different UDP source or payload at client")
+        sources.append(peer)
+    if len(set(sources)) != len(clients):
+        raise RuntimeError("UDP sessions shared a source at origin")
+    return sources
+
+
+def measure_udp(binary, extra):
+    proxy, = available_ports(1, udp=True)
+    config = {"mixed-port": proxy, "rules": ["MATCH,DIRECT"], "log-level": "silent"} | extra
+    with running_process(binary, json.dumps(config), proxy) as (_, process):
+        def sample():
+            return memory(process.pid) | {"fds": len(list(Path(f"/proc/{process.pid}/fd").iterdir()))}
+
+        time.sleep(2)
+        row = {"idle": sample(), "sessions": TUNNELS, "payload_bytes": UDP_PAYLOAD, "active": []}
+        with udp_socket(timeout=3) as origin, ExitStack() as stack:
+            target = origin.getsockname()[1]
+            clients = [stack.enter_context(udp_client(proxy, target)) for _ in range(TUNNELS)]
+            for client, _ in clients:
+                client.settimeout(3)
+            row["associated"] = sample()
+            first = None
+            for step in range(UDP_PASSES):
+                sources = udp_pass(clients, origin, step)
+                if first is None:
+                    first = sources
+                elif sources != first:
+                    raise RuntimeError("UDP session changed source during transfer")
+                row["active"].append(sample())
+            time.sleep(1)
+            row["held"] = sample()
+        closed = time.monotonic()
+        for seconds in (10, 70):
+            time.sleep(max(0, closed + seconds - time.monotonic()))
+            row[f"closed-{seconds}"] = sample()
+        return row
+
+
 def describe(binary):
     version = subprocess.run([binary, "-v"], capture_output=True, text=True, timeout=10).stdout.splitlines()
     return {"version": version[0] if version else "", "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
@@ -343,14 +400,15 @@ def main():
     parser.add_argument("binaries", nargs="+", metavar="NAME=PATH", help="release builds to compare")
     parser.add_argument("--meow", type=Path, required=True, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
-    parser.add_argument("--suite", choices=("scenarios", "connections"), help="run one half only")
+    parser.add_argument("--suite", choices=("scenarios", "connections", "udp"),
+                        help="select one suite (default: scenarios and connections)")
     parser.add_argument("--protocol", nargs="+", choices=sorted(set(DEFAULT_PROTOCOLS) | transfer_protocols("", "").keys()))
     parser.add_argument("--burst-bytes", type=int, default=0, help="Download then upload this many bytes on each established tunnel.")
     parser.add_argument("--reference-archive", type=Path)
     args = parser.parse_args()
     if not 0 <= args.burst_bytes <= 0xffffffff:
         parser.error("--burst-bytes must fit an unsigned 32-bit length")
-    if args.suite == "scenarios" and (args.protocol or args.burst_bytes):
+    if args.suite in ("scenarios", "udp") and (args.protocol or args.burst_bytes):
         parser.error("--protocol and --burst-bytes require connection measurements")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
@@ -380,7 +438,16 @@ def main():
                     record.append({"scenario": scenario_name, "binary": name, "error": repr(error)})
             return None
 
-        for scenario, (config, files) in scenarios(args.geosite).items() if args.suite != "connections" else ():
+        if args.suite == "udp":
+            scenario_name = "udp"
+            report["udp"] = {}
+            for name, binary in binaries.items():
+                row = attempt(measure_udp, binary, EXTRA.get(name, {}))
+                if row is not None:
+                    report["udp"][name] = row
+                    print(name, "peak", max(point["rss_mib"] for point in row["active"]),
+                          "after 70s", row["closed-70"]["rss_mib"], "MiB", file=sys.stderr, flush=True)
+        for scenario, (config, files) in scenarios(args.geosite).items() if args.suite in (None, "scenarios") else ():
             scenario_name = scenario
             for name, binary in binaries.items():
                 samples = attempt(measure_scenario, binary, config, files, scenario in ("minimal", "all"), EXTRA.get(name, {}))
@@ -388,7 +455,7 @@ def main():
                     continue
                 report["scenarios"].setdefault(scenario, {})[name] = samples
                 print(scenario, name, {stage: sample["rss_mib"] for stage, sample in samples.items()}, file=sys.stderr, flush=True)
-        for protocol in (args.protocol or DEFAULT_PROTOCOLS) if args.suite != "scenarios" else ():
+        for protocol in (args.protocol or DEFAULT_PROTOCOLS) if args.suite in (None, "connections") else ():
             scenario_name = protocol
             for name, binary in binaries.items():
                 result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}), args.burst_bytes)

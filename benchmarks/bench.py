@@ -134,6 +134,28 @@ class UdpEchoServer(socketserver.UDPServer):
     max_packet_size = 65_507
 
 
+def udp_cpu_sets(available):
+    """为发包和回显各留一个 CPU，代理使用当前允许的其余 CPU。"""
+    cpus = sorted(available)
+    if len(cpus) < 4:
+        raise ValueError("--udp-isolate requires at least four available CPUs")
+    return {"proxy": cpus[:-2], "origin": [cpus[-2]], "client": [cpus[-1]]}
+
+
+@contextmanager
+def use_cpus(cpus):
+    """只约束当前线程。子进程在启动时继承该集合，退出上下文即恢复启动线程。"""
+    if cpus is None:
+        yield
+        return
+    previous = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, cpus)
+        yield
+    finally:
+        os.sched_setaffinity(0, previous)
+
+
 @contextmanager
 def origin(server_type, handler, tls=None, *, separate_process=False):
     host = "::1" if server_type.address_family == socket.AF_INET6 else LOOPBACK
@@ -656,7 +678,9 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             config += "max-connections: 0\n"
         service = running_process(binary, config, proxy)
 
-    with service as (service_directory, process):
+    with ExitStack() as services:
+        with use_cpus(args.udp_cpus.get("proxy")):
+            service_directory, process = services.enter_context(service)
         result = {}
         if process:
             def idle():
@@ -721,12 +745,14 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
             }
         elif udp_rate is not None:
             with udp_client(proxy, target) as (client, header):
-                warmup = udp_echo(client, header, args.warmup, udp_rate, args.udp_payload)
+                def echo(duration):
+                    with use_cpus(args.udp_cpus.get("client")):
+                        return udp_echo(client, header, duration, udp_rate, args.udp_payload)
+
+                warmup = echo(args.warmup)
                 if not warmup["received_bytes"]:
                     raise RuntimeError(f"UDP warm-up received no payload: {warmup}")
-                result["load"] = measure(process, lambda: udp_echo(
-                    client, header, seconds, udp_rate, args.udp_payload,
-                ), upstream)
+                result["load"] = measure(process, lambda: echo(seconds), upstream)
         elif scenario in DNS_SETTINGS:
             port = proxy or target
             fake_ip = scenario == "dns-fake-ip"
@@ -969,6 +995,8 @@ def main():
                         help="application payload bytes per request, excluding SOCKS5 headers")
     parser.add_argument("--udp-origin-process", action="store_true",
                         help="run the UDP echo server in its own process")
+    parser.add_argument("--udp-isolate", action="store_true",
+                        help="reserve distinct CPUs for the sender and the echo process in direct UDP tests")
     parser.add_argument("--anytls-seconds", type=float, default=4)
     parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
@@ -995,6 +1023,14 @@ def main():
         parser.error("--debug-client-logs requires an AnyTLS, Reality or VMess AEAD workload")
     if args.udp_origin_process and not set(args.scenario or ()).intersection(UDP_WORKLOADS):
         parser.error("--udp-origin-process requires an explicit UDP workload")
+    args.udp_cpus = {}
+    if args.udp_isolate:
+        if args.suite != "direct" or args.scenario != ["udp"] or not args.udp_origin_process:
+            parser.error("--udp-isolate requires --suite direct --scenario udp --udp-origin-process")
+        try:
+            args.udp_cpus = udp_cpu_sets(os.sched_getaffinity(0))
+        except ValueError as error:
+            parser.error(str(error))
     if args.anytls_echo_probe_delay_ms is not None and (
         args.anytls_echo_probe_delay_ms < 0 or args.suite != "anytls"
         or not args.scenario or not set(args.scenario) <= {"anytls-tcp", "anytls-upload"}
@@ -1088,6 +1124,7 @@ def main():
                 "anytls_post_load_direct": args.anytls_post_load_direct,
                 "anytls_post_load_native": args.anytls_post_load_native,
                 "udp_origin_process": args.udp_origin_process,
+                "udp_cpu_sets": args.udp_cpus,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
                 "proxy_run_orders": orders if relay_sizes or args.meow else None,
@@ -1195,10 +1232,11 @@ def main():
                             origin(IPv6TcpServer, TcpOrigin, separate_process=True)
                         )
                         echo_target = echo_server.server_address[1]
-                    server = workload_services.enter_context(origin(
-                        server_type, handler, server_tls,
-                        separate_process=args.udp_origin_process and workload in UDP_WORKLOADS,
-                    ))
+                    with use_cpus(args.udp_cpus.get("origin")):
+                        server = workload_services.enter_context(origin(
+                            server_type, handler, server_tls,
+                            separate_process=args.udp_origin_process and workload in UDP_WORKLOADS,
+                        ))
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):

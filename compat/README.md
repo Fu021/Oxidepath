@@ -358,7 +358,7 @@ ASN 差分覆盖 IPv4/IPv6 目标和 IPv4 来源、按需解析与 `no-resolve`�
 
 `REJECT-DROP` 用例与 `REJECT` 对照，记录 SOCKS5 和 HTTP CONNECT 的握手应答、发送数据后连接是否保持、源站是否被连接、`/connections` 中的链和规则，以及 SOCKS5 UDP 丢弃、代理组成员与切换、`/proxies` 中的类型字段和配置校验。
 
-UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客户端队列最多保存 128 个报文。负载下的资源限制、IPv4 与 IPv6 混用时的源端口行为，以及 60 秒过期阈值仍待差分测试。
+SOCKS5 UDP 和 UDP 端口转发共用客户端会话。每个监听套接字最多建立 1,024 个并存的会话，每个会话的接收队列容量为 128 个数据报。`compat/udp_dual_stack_cases.py` 验证了同一客户端经 DIRECT 依次发往 IPv4、IPv6 和原 IPv4 目标时沿用同一源端口。下文的会话期限和会话共用用例还覆盖了 60 秒空闲过期及跨端口转发。负载达到资源上限时的行为仍待差分测试。
 
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化与 fake-IP 持久化使用 Oxidepath 自己的 JSON 文件。固定版每分配一个 fake-IP 就提交一次数据库，Oxidepath 在后台合并写入，被强制结束时可能丢失最近的映射。`POST /cache/fakeip/flush` 清空 fake-IP 映射并重置分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析及引导解析缓存。配置补丁接口会拒绝尚未支持的字段。
 
