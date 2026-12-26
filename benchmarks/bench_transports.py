@@ -9,7 +9,9 @@
 """
 
 import argparse
+import itertools
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -117,6 +119,39 @@ def measure(transfer, binary, row, settle_seconds):
     return measured
 
 
+def settling_time(rows):
+    waits = {r.get("settle_seconds") if "settled" in r else None for r in rows}
+    return waits.pop() if len(waits) == 1 else None
+
+
+def check_coverage(groups, names, protocols, rounds, delay):
+    """两边漏测相同的方向或轮次时，单独比较成功记录仍会给出满覆盖。"""
+    fields = ("gbit", "cpu", "idle", "peak")
+    if delay:
+        fields += ("settled",)
+    rounds = list(rounds)
+    expected = set(itertools.product(protocols, ("client", "server"), ("upload", "download")))
+    outside = groups.keys() - expected
+    if outside:
+        raise SystemExit(f"unexpected measurements: {sorted(outside)}")
+    for key in sorted(expected):
+        for name in names:
+            rows = groups.get(key, {}).get(name, [])
+            actual = sorted(row.get("round", 0) for row in rows)
+            label = f"{name} {' '.join(key)}"
+            if actual != rounds:
+                raise SystemExit(f"{label}: expected rounds {rounds}, got {actual}")
+            if delay and settling_time(rows) != delay:
+                raise SystemExit(f"{label}: expected settled RSS after {delay:g}s")
+            for row in rows:
+                for field in fields:
+                    value = row.get(field)
+                    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                        raise SystemExit(f"{label} round {row['round']}: invalid {field}={value}")
+                if row["idle"] > row["peak"]:
+                    raise SystemExit(f"{label} round {row['round']}: peak RSS below idle RSS")
+
+
 def compare(groups, baseline):
     """只对两方成功轮次相同的组合求比值，每个协议、角色、方向权重相等。"""
     names = dict.fromkeys(name for programs in groups.values() for name in programs)
@@ -126,23 +161,34 @@ def compare(groups, baseline):
     for name in names:
         if name == baseline:
             continue
-        speeds, peaks = [], []
+        speeds, peaks, cpus, settled = [], [], [], []
+        waits = set()
         for programs in groups.values():
             if name not in programs or baseline not in programs:
                 continue
             left, right = programs[name], programs[baseline]
             if sorted(row.get("round", 0) for row in left) != sorted(row.get("round", 0) for row in right):
                 continue
-            for field, values in (("gbit", speeds), ("peak", peaks)):
-                values.append(statistics.median(r[field] for r in left) / statistics.median(r[field] for r in right))
+            delay = settling_time(left + right)
+            waits.add(delay)
+            for field, values in (("gbit", speeds), ("peak", peaks), ("cpu", cpus), ("settled", settled)):
+                if field == "settled" and not delay:
+                    continue
+                num, den = (statistics.median(r[field] for r in rows) for rows in (left, right))
+                if field != "cpu" or (num > 0 and den > 0):
+                    values.append(num / den)
         text = f"{name}/{baseline} pairs={len(speeds)}/{total}"
         if speeds:
             text += (f" speed={statistics.geometric_mean(speeds):.2%} peak={statistics.geometric_mean(peaks):.2%}"
                      f" speed>=90%={sum(value >= 0.9 for value in speeds)}")
+            if len(cpus) == len(speeds):
+                text += f" cpu={statistics.geometric_mean(cpus):.2%}"
+            if len(waits) == 1 and len(settled) == len(speeds):
+                text += f" settled@{waits.pop():g}s={statistics.geometric_mean(settled):.2%}"
         print(text)
 
 
-def summarize(paths, baseline=None):
+def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), delay=0):
     """按协议、方向和角色输出各程序的中位数。"""
     groups = {}
     seen = set()
@@ -157,9 +203,14 @@ def summarize(paths, baseline=None):
                         raise SystemExit(f"{path}:{number}: duplicate sample {sample}")
                     seen.add(sample)
                 groups.setdefault(key, {}).setdefault(row["prog"], []).append(row)
+    if require:
+        names = dict.fromkeys(require)
+        if baseline:
+            names[baseline] = None
+        check_coverage(groups, names, protocols, rounds, delay)
     for key, programs in groups.items():
         fields = [("gbit", 2), ("cpu", 2), ("peak", 0)]
-        if all("settled" in row for rows in programs.values() for row in rows):
+        if settling_time(row for rows in programs.values() for row in rows):
             fields.append(("settled", 1))
         cells = [
             f"{name} " + "/".join(
@@ -190,11 +241,13 @@ def main():
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--summarize", nargs="+", metavar="FILE", help="Print medians of earlier outputs.")
     parser.add_argument("--relative-to", metavar="NAME", help="Compare medians with this program in --summarize.")
+    parser.add_argument("--require-complete", metavar="NAMES",
+                        help="In --summarize, require all rounds and directions for these comma-separated programs.")
     args = parser.parse_args()
-    if args.summarize:
+    if args.summarize and args.require_complete is None:
         return summarize(args.summarize, args.relative_to)
-    if args.relative_to:
-        parser.error("--relative-to requires --summarize")
+    if not args.summarize and (args.relative_to or args.require_complete is not None):
+        parser.error("--relative-to and --require-complete require --summarize")
     if args.rounds < 1 or args.start_round < 1 or not 0 <= args.settle_seconds < float("inf"):
         parser.error("expected positive rounds and a non-negative, finite settling time")
     protocols = args.protocols.split(",")
@@ -203,6 +256,12 @@ def main():
         parser.error(f"unknown protocols: {sorted(unsupported)}")
     if len(protocols) != len(set(protocols)):
         parser.error("each protocol must appear only once")
+    if args.summarize:
+        names = args.require_complete.split(",")
+        if not all(names):
+            parser.error("--require-complete expects comma-separated names")
+        return summarize(args.summarize, args.relative_to, require=names, protocols=protocols,
+                         rounds=range(args.start_round, args.start_round + args.rounds), delay=args.settle_seconds)
     extra = {}
     for program in args.programs:
         name, _, path = program.partition("=")

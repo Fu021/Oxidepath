@@ -123,6 +123,12 @@ def ready_counters(controller):
     ))
 
 
+def counted_echo(state, before, size):
+    # The echo can already be in the download counters while the last
+    # upload is still being charged to the inner connections.
+    return all(state[key] - before[key] >= size for key in ("uploadTotal", "downloadTotal"))
+
+
 def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address):
     results = {}
     with udp_socket(timeout=2) as relay, socks_upstream(udp_relay=relay) as upstream, stream_origin() as ready:
@@ -199,7 +205,7 @@ def observe_udp_tracking(controller, relay_port, before):
         ]
 
     body = wait_snapshot(controller, lambda state: (
-        inner_udp(state) and state["downloadTotal"] - before["downloadTotal"] >= len(b"firstagain")
+        inner_udp(state) and counted_echo(state, before, len(b"firstagain"))
     ))
     (entry,) = inner_udp(body)
     fields = entry["metadata"] | {
@@ -258,7 +264,7 @@ def exercise_dialer_proxy_metadata(binary, running_service):
                     ]
 
                 body = wait_snapshot(controller, lambda state: (
-                    len(connections(state)) == 3 and state["downloadTotal"] - before["downloadTotal"] >= len(b"metadata")
+                    len(connections(state)) == 3 and counted_echo(state, before, len(b"metadata"))
                 ))
                 entries = sorted(connections(body), key=lambda entry: entry["metadata"]["host"])
                 metadata = []

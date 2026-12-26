@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from anytls_shadowtls_cases import handshake_origin  # noqa: E402
 from controller_cases import LOOPBACK, request  # noqa: E402
-from websocket_frame_cases import Watched, enter, entrance, receive_until  # noqa: E402
+from websocket_frame_cases import Watched, connect_inbound, enter, entrance, receive_until  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "shadowtls_close_expected.json"
 SETTLE = 1
@@ -44,7 +44,7 @@ class Wire:
     def __init__(self, server, port, framed):
         self.framed = framed
         self.client, _ = server.accept()
-        self.server = socket.create_connection((LOOPBACK, port), 10)
+        self.server = connect_inbound(port)
         self.data = {"client": b"", "server": b""}
         self.ends = {"client": "open", "server": "open"}
         for name, source, sink in (

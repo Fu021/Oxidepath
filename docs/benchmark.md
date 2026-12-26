@@ -193,7 +193,14 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
 
 长测中断后，保留已完整测完的协议，删除中断协议在该轮的残缺记录。若第三轮从 TUIC 起要补测两个协议，在相同程序列表和参数下加 `--start-round 3 --rounds 1 --protocols tuic,ss2022-aes-128`，结果写入新文件。用 `--summarize transports.jsonl resumed.jsonl --relative-to mihomo` 一起统计。带轮号的成功样本若重复，脚本会指出对应文件和行号。
 
-`--summarize` 依次输出吞吐（Gbit/s）、CPU 时间（秒）、传输期间的采样峰值 RSS（MiB）。同组记录都有 `settled` 时，最后再列等待后的 RSS（MiB）。加上 `--relative-to mihomo` 可复算总表。先按协议、客户端或服务端、上传或下载取各自中位数，再对两方中位数的比值求几何平均。`pairs` 表示成功轮次一致的组合数与对照组的有效组合总数。旧记录没有轮号，按成功次数相同配对。以下各表最右列是每种协议在各轮、各方向和角色下所有有效峰值样本的中位数。
+`--summarize` 依次输出吞吐（Gbit/s）、CPU 时间（秒）、传输期间的采样峰值 RSS（MiB）。同组记录都有 `settled` 且等待时间一致时，最后再列等待后的 RSS（MiB）。加上 `--relative-to mihomo` 可复算总表。先按协议、客户端或服务端、上传或下载取各自中位数，再对两方中位数的比值求几何平均。`pairs` 表示成功轮次一致的组合数与对照组的有效组合总数。旧记录没有轮号，按成功次数相同配对。汇总行中的 `cpu` 是每 GiB 的 CPU 时间比。所有配对都用相同时间等待回落时，`settled@3s` 等字段给出对应的 RSS 比值。以下各表最右列是每种协议在各轮、各方向和角色下所有有效峰值样本的中位数。
+
+两边漏掉同一轮或同一方向时，`pairs` 仍可能显示全部配对成功。发布前用 `--require-complete` 指定必须测全的程序，对照程序自动加入检查。提供与实测相同的 `--protocols`、`--start-round`、`--rounds` 和 `--settle-seconds`。以下命令要求默认的 12 种协议各有客户端和服务端双向数据、完整三轮和 3 秒回落值。未列出的 meow-rs 仍参与统计，允许一部分协议不支持。
+
+```sh
+python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-to mihomo \
+    --require-complete main,candidate --rounds 3 --settle-seconds 3
+```
 
 需要确认分块和缓冲调整对系统调用的影响时，在 Linux 上另跑 [`bench_transport_syscalls.py`](../benchmarks/bench_transport_syscalls.py)。它通过 `strace -D -f -c` 汇总本次启动的被测代理所有线程上的读写与等待，不记录报文内容。默认测 VMess 和 Shadowsocks 2022 的客户端接收、服务端接收，每个方向传输 128 MiB，轮换两次。用 `--point tuic:client:upload` 选择单项，可重复传入。结果含启动、预热与退出，按每项的 `calls - errors` 统计成功调用。跟踪会影响调度，吞吐、CPU 与内存数据仍从独立的正常传输取得。
 

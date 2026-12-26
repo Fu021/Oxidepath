@@ -1,10 +1,19 @@
-"""确认差分重跑不会补出从未观测到的值。"""
+"""确认差分重跑保留原始观测和错误信息。"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from behavior import differences, merge_repeat
+from behavior import differences, failure_log, merge_repeat
 
 
 class RepeatTests(unittest.TestCase):
+    def test_script_errors_keep_the_original_assertion_and_the_outer_traceback(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "script.log"
+            path.write_text("assertion\n" + "x" * 40 + "\ntraceback", encoding="utf-8")
+            self.assertEqual(failure_log(path, 60), path.read_text(encoding="utf-8"))
+            self.assertEqual(failure_log(path, 20), "assertion\n\n... 40 characters omitted ...\n\ntraceback")
+
     def test_both_observations_survive_a_successful_repeat(self):
         golden = {"a": 1, "b": None}
         first = {"results": {"a": 2, "b": None}}

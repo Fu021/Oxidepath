@@ -52,13 +52,13 @@ class SummaryTests(unittest.TestCase):
             finally:
                 child.communicate("\n", timeout=5)
 
-    def summarize(self, rows, baseline="reference"):
+    def summarize(self, rows, baseline="reference", **checks):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "samples.jsonl"
             path.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output):
-                summarize([path], baseline)
+                summarize([path], baseline, **checks)
             return output.getvalue()
 
     def row(self, name, iteration, speed, direction="upload", **fields):
@@ -95,6 +95,45 @@ class SummaryTests(unittest.TestCase):
     def test_missing_baseline(self):
         with self.assertRaisesRegex(SystemExit, "no measurements"):
             self.summarize([self.row("candidate", 1, 1)])
+
+    def full_round(self):
+        return [
+            self.row(name, 3, 4, direction, role=role, idle=1, cpu=cpu, settled=rss, settle_seconds=3)
+            for name, cpu, rss in (("reference", 2, 8), ("candidate", 1, 6))
+            for role in ("server", "client") for direction in ("upload", "download")
+        ]
+
+    def checked(self, rows):
+        return self.summarize(rows, require=["candidate"], protocols=["vmess"], rounds=range(3, 4), delay=3)
+
+    def test_require_complete_detects_same_gap_on_both_sides(self):
+        rows = self.full_round()
+        self.assertIn("cpu=50.00% settled@3s=75.00%", self.checked(rows))
+        partial = [r for r in rows if not (r["dir"] == "upload" and r["role"] == "client")]
+        self.assertIn("pairs=3/3", self.summarize(partial))
+        with self.assertRaisesRegex(SystemExit, "client upload: expected rounds"):
+            self.checked(partial)
+        rows[0]["ok"] = "closed"
+        with self.assertRaisesRegex(SystemExit, "reference vmess server upload"):
+            self.checked(rows)
+
+    def test_settled_requires_same_wait(self):
+        rows = self.full_round()
+        rows[0]["settle_seconds"] = 10
+        self.assertNotIn("settled@", self.summarize(rows))
+        with self.assertRaisesRegex(SystemExit, "expected settled RSS"):
+            self.checked(rows)
+
+    def test_invalid_release_metrics(self):
+        for fields, message in (
+            ({"peak": 0.5}, "below idle"), ({"cpu": float("nan")}, "invalid cpu"),
+            ({"gbit": 0}, "invalid gbit"), ({"round": 4}, "expected rounds"),
+            ({"proto": "other"}, "unexpected measurements"),
+        ):
+            rows = self.full_round()
+            rows[0].update(fields)
+            with self.subTest(**fields), self.assertRaisesRegex(SystemExit, message):
+                self.checked(rows)
 
     def test_resumed_order_and_duplicate_rows(self):
         programs = ["reference", "baseline", "candidate"]

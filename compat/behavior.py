@@ -165,6 +165,15 @@ def execute(key, phase, run):
     return entry
 
 
+def failure_log(path, limit):
+    """独立脚本先报告断言，清理代理时还会输出连接日志和外层异常。"""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n... {len(text) - 2 * half} characters omitted ...\n{text[-half:]}"
+
+
 def work(session, phases, wanted, durations, claims, output):
     """反复遍历用例组，用独占创建的文件认领，认领到才执行。"""
     records = {}
@@ -290,14 +299,14 @@ def record(args):
                     # 独立脚本不记录逐项结果，重跑通过后只能从首次的日志查原因。
                     log = logs / f"{phase}@{key.replace('/', '_')}.log"
                     print(f"::group::{phase} {key} at first")
-                    print(log.read_text(encoding="utf-8", errors="replace")[-4000:])
+                    print(failure_log(log, 8000))
                     print("::endgroup::", flush=True)
                 merge_repeat(first, entry, golden)
                 records[phase][key] = entry
                 if differences(entry, golden):
                     print(f"::group::{phase} {key}")
                     log = temporary / f"again-{phase}" / f"{phase}@{key.replace('/', '_')}.log"
-                    print(log.read_text(encoding="utf-8", errors="replace")[-20000:])
+                    print(failure_log(log, 40000))
                     print("::endgroup::", flush=True)
     seconds = round(time.monotonic() - started)
     args.output.write_text(json.dumps({

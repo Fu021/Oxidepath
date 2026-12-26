@@ -93,7 +93,8 @@ def dual_stack_tagged_origins():
 
 
 def single_connect(proxy_port, host, port):
-    with socket.create_connection((LOOPBACK, proxy_port), timeout=2) as sock:
+    # 独占源端口，避免并行的回环测试碰到代理已有的出站连接。
+    with socket.create_connection((LOOPBACK, proxy_port), timeout=2, source_address=(LOOPBACK, 0)) as sock:
         sock.settimeout(2)
         sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
         head = b""
