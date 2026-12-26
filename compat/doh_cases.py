@@ -27,6 +27,16 @@ class DnsHttpUpstream(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def handle_one_request(self):
+        # 转发器退出会中断空闲连接，已经开始处理请求的异常仍需报告。
+        self.raw_requestline = None
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline is not None:
+                raise
+            self.close_connection = True
+
     def do_GET(self):
         url = urlsplit(self.path)
         encoded = parse_qs(url.query)["dns"][0]
@@ -153,6 +163,17 @@ def exercise_doh(binary, running_service, check_config):
     return results
 
 
+@contextmanager
+def tls_upstream(protocol, fixture, certificate, key):
+    """每个用例独占后端。旧进程退出后，转发器仍可能送达上一条请求的重试。"""
+    if protocol == "h1":
+        with http_upstream(certificate, key) as server:
+            yield server, server.server_address[1]
+    else:
+        with http_upstream() as server, h2_upstream(fixture, server, certificate, key) as port:
+            yield server, port
+
+
 def exercise_doh_tls(binary, fixture, running_service, echo_origin, wait_for_forwarding):
     results = {}
     with tempfile.TemporaryDirectory() as temporary, dns_upstream() as bootstrap:
@@ -165,44 +186,39 @@ def exercise_doh_tls(binary, fixture, running_service, echo_origin, wait_for_for
             directory, authority, "doh-tls",
             "subjectAltName=DNS:dial.test\nextendedKeyUsage=serverAuth\n",
         )
-        with (
-            http_upstream() as backend,
-            http_upstream(certificate, key) as h1,
-            h2_upstream(fixture, backend, certificate, key) as h2_port,
-            echo_origin() as ready,
-        ):
-            for label, server, port, host, path, fragment, trust in (
-                ("h2", backend, h2_port, "dial.test", "/dns-query", "", authority),
-                ("h2-status", backend, h2_port, "dial.test", "/status-error", "", authority),
-                ("h2-body", backend, h2_port, "dial.test", "/invalid-body", "", authority),
-                ("h2-name-cert-verify", backend, h2_port, LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
-                ("h2-skip-cert-verify", backend, h2_port, LOOPBACK, "/dns-query", "#DIRECT&skip-cert-verify=%74rue", untrusted),
-                ("h2-name-precedence", backend, h2_port, LOOPBACK, "/dns-query", "#skip-cert-verify=true&name-cert-verify=other.test", authority),
-                ("h1-name-cert-verify", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
-                ("h1-skip-cert-verify", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#skip-cert-verify=true", untrusted),
-                ("h1-skip-cert-verify-false", h1, h1.server_address[1], LOOPBACK, "/dns-query", "#skip-cert-verify=false", untrusted),
+        with echo_origin() as ready:
+            for label, protocol, host, path, fragment, trust in (
+                ("h2", "h2", "dial.test", "/dns-query", "", authority),
+                ("h2-status", "h2", "dial.test", "/status-error", "", authority),
+                ("h2-body", "h2", "dial.test", "/invalid-body", "", authority),
+                ("h2-name-cert-verify", "h2", LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
+                ("h2-skip-cert-verify", "h2", LOOPBACK, "/dns-query", "#DIRECT&skip-cert-verify=%74rue", untrusted),
+                ("h2-name-precedence", "h2", LOOPBACK, "/dns-query", "#skip-cert-verify=true&name-cert-verify=other.test", authority),
+                ("h1-name-cert-verify", "h1", LOOPBACK, "/dns-query", "#name-cert-verify=dial.test", authority),
+                ("h1-skip-cert-verify", "h1", LOOPBACK, "/dns-query", "#skip-cert-verify=true", untrusted),
+                ("h1-skip-cert-verify-false", "h1", LOOPBACK, "/dns-query", "#skip-cert-verify=false", untrusted),
             ):
-                start = len(server.requests)
-                bootstrap_key = ("udp", f"{host}.", 1)
-                before = bootstrap.queries[bootstrap_key]
-                with dns_config(server, True, transport="https") as (config, listen):
-                    (proxy_port,) = available_ports(1)
-                    numeric = f"https://{LOOPBACK}:{server.server_address[1]}"
-                    config = config.replace(numeric, f"https://{host}:{port}{path}?discard=1{fragment}")
-                    config += f"  default-nameserver: ['udp://{LOOPBACK}:{bootstrap.server_address[1]}']\n"
-                    config = f"mixed-port: {proxy_port}\n{config}rules: ['MATCH,DIRECT']\n"
-                    with running_service(
-                        binary, config, proxy_port, environment={"SSL_CERT_FILE": str(trust[0])},
-                    ):
-                        wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
-                        response = dns_query(listen, "forward.test.", "A", "tcp")
-                requests = server.requests[start:]
-                results[f"doh-tls-{label}"] = {
-                    "response": response,
-                    "requests": [request for index, request in enumerate(requests)
-                                 if request not in requests[:index]],
-                    "bootstrap-used": bootstrap.queries[bootstrap_key] > before,
-                }
+                with tls_upstream(protocol, fixture, certificate, key) as (server, port):
+                    bootstrap_key = ("udp", f"{host}.", 1)
+                    before = bootstrap.queries[bootstrap_key]
+                    with dns_config(server, True, transport="https") as (config, listen):
+                        (proxy_port,) = available_ports(1)
+                        numeric = f"https://{LOOPBACK}:{server.server_address[1]}"
+                        config = config.replace(numeric, f"https://{host}:{port}{path}?discard=1{fragment}")
+                        config += f"  default-nameserver: ['udp://{LOOPBACK}:{bootstrap.server_address[1]}']\n"
+                        config = f"mixed-port: {proxy_port}\n{config}rules: ['MATCH,DIRECT']\n"
+                        with running_service(
+                            binary, config, proxy_port, environment={"SSL_CERT_FILE": str(trust[0])},
+                        ):
+                            wait_for_forwarding(proxy_port, "1.1", LOOPBACK, ready.server_address[1])
+                            response = dns_query(listen, "forward.test.", "A", "tcp")
+                    requests = server.requests[:]
+                    results[f"doh-tls-{label}"] = {
+                        "response": response,
+                        "requests": [request for index, request in enumerate(requests)
+                                     if request not in requests[:index]],
+                        "bootstrap-used": bootstrap.queries[bootstrap_key] > before,
+                    }
     return results
 
 
@@ -210,9 +226,7 @@ def exercise_doh_h3(binary, fixture, running_service, echo_origin, wait_for_forw
     results = {}
     with (
         tempfile.TemporaryDirectory() as temporary,
-        tempfile.NamedTemporaryFile() as capture,
         dns_upstream() as bootstrap,
-        http_upstream() as backend,
         echo_origin() as ready,
     ):
         directory = Path(temporary)
@@ -224,24 +238,26 @@ def exercise_doh_h3(binary, fixture, running_service, echo_origin, wait_for_forw
             directory, authority, "doh-h3",
             "subjectAltName=DNS:dial.test\nextendedKeyUsage=serverAuth\n",
         )
-        with forwarder(fixture, backend.server_address[1], certificate, key, capture=capture) as port:
-            for label, host, path, options, trust in (
-                ("named-reuse", "dial.test", "/dns-query", "", authority),
-                ("name-cert-verify", LOOPBACK, "/dns-query", "&name-cert-verify=dial.test", authority),
-                ("skip-cert-verify", LOOPBACK, "/dns-query", "&DIRECT&skip-cert-verify=true", untrusted),
-                ("name-precedence", LOOPBACK, "/dns-query", "&skip-cert-verify=true&name-cert-verify=other.test", authority),
-                ("untrusted", "dial.test", "/dns-query", "", untrusted),
-                ("status", "dial.test", "/status-error", "", authority),
-                ("invalid-body", "dial.test", "/invalid-body", "", authority),
-                ("numeric-bootstrap", "dial.test", "/dns-query", "", authority),
+        for label, host, path, options, trust in (
+            ("named-reuse", "dial.test", "/dns-query", "", authority),
+            ("name-cert-verify", LOOPBACK, "/dns-query", "&name-cert-verify=dial.test", authority),
+            ("skip-cert-verify", LOOPBACK, "/dns-query", "&DIRECT&skip-cert-verify=true", untrusted),
+            ("name-precedence", LOOPBACK, "/dns-query", "&skip-cert-verify=true&name-cert-verify=other.test", authority),
+            ("untrusted", "dial.test", "/dns-query", "", untrusted),
+            ("status", "dial.test", "/status-error", "", authority),
+            ("invalid-body", "dial.test", "/invalid-body", "", authority),
+            ("numeric-bootstrap", "dial.test", "/dns-query", "", authority),
+        ):
+            with (
+                tempfile.NamedTemporaryFile() as capture,
+                http_upstream() as backend,
+                forwarder(fixture, backend.server_address[1], certificate, key, capture=capture) as port,
             ):
-                start = len(backend.requests)
                 bootstrap_url = f"udp://{LOOPBACK}:{bootstrap.server_address[1]}"
                 upstream_url = f"https://{host}:{port}{path}?discard=1#h3=true{options}"
                 if label == "numeric-bootstrap":
                     bootstrap_url = f"https://{LOOPBACK}:{port}/bootstrap#h3=true&name-cert-verify=dial.test"
                 kinds = ("A", "AAAA") if label == "named-reuse" else ("A",)
-                before = Path(capture.name).read_text(encoding="utf-8").count("xhttp-h3-accept")
                 with dns_config(backend, True, transport="https") as (config, listen):
                     (proxy_port,) = available_ports(1)
                     config = config.replace(f"https://{LOOPBACK}:{backend.server_address[1]}", upstream_url)
@@ -255,7 +271,7 @@ def exercise_doh_h3(binary, fixture, running_service, echo_origin, wait_for_forw
                             dns_query(listen, "forward.test.", kind, "tcp", identifier=0x1357 + index)
                             for index, kind in enumerate(kinds)
                         ]
-                requests = backend.requests[start:]
+                requests = backend.requests[:]
                 unique_requests = [request for index, request in enumerate(requests)
                                    if request not in requests[:index]]
                 result = {
@@ -263,8 +279,7 @@ def exercise_doh_h3(binary, fixture, running_service, echo_origin, wait_for_forw
                     "requests": sorted(unique_requests, key=lambda request: request["path"]),
                 }
                 if label == "named-reuse":
-                    after = Path(capture.name).read_text(encoding="utf-8").count("xhttp-h3-accept")
-                    result["connections"] = after - before
+                    result["connections"] = Path(capture.name).read_text(encoding="utf-8").count("xhttp-h3-accept")
                     result["queries"] = len(requests)
                 results[f"doh-h3-{label}"] = result
     return results

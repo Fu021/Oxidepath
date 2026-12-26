@@ -106,7 +106,20 @@ def single_connect(proxy_port, host, port):
         if not head.startswith(b"HTTP/1.1 200"):
             return "http-err"
         sock.sendall(b"ping")
-        return sock.recv(16).decode("ascii", errors="replace")
+        return sock.recv(2, socket.MSG_WAITALL).decode("ascii", errors="replace")
+
+
+def wait_for_direct(proxy_port, target_port):
+    """先确认端到端转发可用，数字地址不会提前填充待测域名的缓存。"""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            if single_connect(proxy_port, LOOPBACK, target_port) == "v4":
+                return
+        except OSError:
+            pass
+        time.sleep(0.02)
+    raise RuntimeError("IPv4 origin not reachable through the proxy")
 
 
 def exercise_dns_ipv6_timeout(binary, running_service, check_config):
@@ -146,6 +159,7 @@ def exercise_dns_ipv6_timeout(binary, running_service, check_config):
                 "rules": ["MATCH,Prefer6"],
             }
             with running_service(binary, json.dumps(cfg), mixed):
+                wait_for_direct(mixed, target_port)
                 first = single_connect(mixed, "slow6.test", target_port)
                 time.sleep(0.40)
                 second = single_connect(mixed, "slow6.test", target_port)

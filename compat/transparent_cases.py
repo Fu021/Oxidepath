@@ -176,6 +176,10 @@ def run_cases(binary):
         value["inbound-port"] = names.get(value["inbound-port"], value["inbound-port"])
         return value
 
+    # 同一个隔离网络内多次切换 REDIRECT，旧的连接跟踪记录可能还在。
+    # 每次探测使用独立源端口，避免新连接重用映射或被改写端口。
+    source_ports = count(19000)
+
     def tracked(client, *, include_dscp=False):
         source_ip, source_port = client.getsockname()[:2]
         network = "udp" if client.type == socket.SOCK_DGRAM else "tcp"
@@ -186,9 +190,13 @@ def run_cases(binary):
                 network, source_ip, str(source_port),
             )
 
-        state = wait_snapshot(controller, lambda snapshot: any(
-            matches(entry) for entry in snapshot["connections"] or []
-        ))
+        try:
+            state = wait_snapshot(controller, lambda snapshot: any(
+                matches(entry) for entry in snapshot["connections"] or []
+            ))
+        except AssertionError as error:
+            error.add_note(f"Expected {network} source {source_ip}:{source_port}")
+            raise
         entry = next(entry for entry in state["connections"] if matches(entry))
         metadata = label_ports(describe(entry))
         if include_dscp:
@@ -197,7 +205,7 @@ def run_cases(binary):
 
     def tcp(client_address, host, port, origin=None):
         with socket.socket(address_family(client_address)) as client:
-            client.bind((client_address, 0))
+            client.bind((client_address, next(source_ports)))
             client.settimeout(TIMEOUT)
             try:
                 client.connect((host, port))
@@ -228,7 +236,7 @@ def run_cases(binary):
                     outcome["closed"] = error.__class__.__name__
             return outcome
 
-    def udp(client_address, host, port, origin, payload=b"udp transparent", *, traffic_class=None, source_port=0):
+    def udp(client_address, host, port, origin, payload=b"udp transparent", *, traffic_class=None):
         with socket.socket(address_family(client_address), socket.SOCK_DGRAM) as client:
             if traffic_class is not None:
                 level, option = (
@@ -236,7 +244,7 @@ def run_cases(binary):
                     else (socket.IPPROTO_IP, socket.IP_TOS)
                 )
                 client.setsockopt(level, option, traffic_class)
-            client.bind((client_address, source_port))
+            client.bind((client_address, next(source_ports)))
             client.settimeout(1)
             client.sendto(payload, (host, port))
             try:
@@ -265,7 +273,7 @@ def run_cases(binary):
     def udp_multiple(client_address, fake, port, origin):
         address = origin.getsockname()[0]
         with udp_origin(0, address) as second, socket.socket(address_family(address), socket.SOCK_DGRAM) as client:
-            client.bind((client_address, 0))
+            client.bind((client_address, next(source_ports)))
             client.settimeout(TIMEOUT)
             second_port = second.getsockname()[1]
             attempts = [
@@ -429,12 +437,10 @@ def run_cases(binary):
         udp_origin(0) as datagrams,
         udp_origin(0, ORIGIN6) as datagrams6,
     ):
-        dscp_source_ports = count(19000)
-
         def dscp_probe(label, client, host, origin, value):
             outcome = udp(
                 client, host, origin.getsockname()[1], origin,
-                traffic_class=value, source_port=next(dscp_source_ports),
+                traffic_class=value,
             )
             results[f"transparent-dscp-{label}"] = {
                 "forwarded": outcome["forwarded"],
@@ -467,7 +473,7 @@ def run_cases(binary):
 
     def reaches(client_address, origin):
         with socket.socket(address_family(client_address)) as client:
-            client.bind((client_address, 0))
+            client.bind((client_address, next(source_ports)))
             client.settimeout(TIMEOUT)
             try:
                 client.connect(origin.getsockname()[:2])
