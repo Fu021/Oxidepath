@@ -78,6 +78,8 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 两种角色下，每条连接先下载 1,000 字节，500 条全部建立后等 3 秒，按此时的匿名内存增量计算每条连接的开销。指定 `--burst-bytes` 后，按每批 100 条连接各下载一次指定字节数，再用相同负载上传。上传需要源站确认收齐，避免只测到本地写入缓冲区。记录下载和上传完成时（`downloaded`、`uploaded`）、各保持 3 秒后（`download_settled`、`settled`）和全部断开 28 秒后（`disconnected`）的内存。
 
+服务端基准在建连或最初 1,000 字节下载失败时允许单条连接最多尝试 5 次。成功建立整组后，`connection_retries` 给出重试次数，新版脚本的 `retry_details` 另列连接序号、失败的尝试序号和异常。客户端基准失败时整组重测一次，首次失败记入 `retried`。重试没有增加用于计算单条连接开销的分母。
+
 1,000 条连接的下载和 500 条连接的追加传输都在开始时、传输期间每约 50 毫秒及每批完成时采样。`download_peak` 和 `upload_peak` 分别保存两个方向上 RSS 最大的样本，每个采样点的 `peak_rss_mib` 是该进程从启动到采样时的历史峰值。传输不完整的轮次不计为有效结果。配置和连接测量报告里的 `geosite_sha256` 可用于核对加载的规则库。
 
 各方使用同一份配置，只有一处例外：meow-rs 的入站默认只接受 256 条并发连接，因此单独传入 `max-connections: 0`。meow-rs 会忽略 Trojan 节点的 `client-fingerprint`，TUN 的 `gvisor` 一档实际运行它自己的 lwIP 栈。
@@ -226,6 +228,25 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
 ```sh
 python3 benchmarks/bench_transport_syscalls.py main=<基线路径> candidate=<候选路径> > calls.jsonl
 ```
+
+#### 给 QUIC 链路增加固定时延
+
+在支持非特权用户命名空间、网络命名空间和 netem 的 Linux 上，可以用 `--udp-rtt-ms` 比较 Hysteria2 和 TUIC。需要 `unshare`、`ip`、`tc` 和已经下载的固定版压缩包。下例给两个方向各加 25 毫秒，每个方向传 64 MiB。
+
+```sh
+python3 benchmarks/bench_transports.py --protocols hysteria2,tuic-bbr,tuic-cubic \
+    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.35.gz \
+    --udp-rtt-ms 50 --mib 64 --rounds 3 --settle-seconds 3 \
+    meow=/path/to/meow main=/path/to/previous candidate=target/release/oxidepath > rtt50.jsonl
+python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mihomo \
+    --protocols hysteria2,tuic-bbr,tuic-cubic --require-complete main,candidate --rounds 3 --settle-seconds 3
+```
+
+脚本只在新建的网络命名空间里设置队列。该空间只有回环接口，测试客户端和服务端使用 IPv4 UDP，本地 TCP 两段不加时延。正式传输前做三次往返探测，取中位数写入 `measured_rtt_ms`。实测比设定值低超过 1 毫秒或高超过 3 毫秒时停止。每个方向记录队列计数的增量 `packets` 和 `drops`，包含控制报文与可选的回落等待期。计数器读取时间不计入吞吐。汇总拒绝没有 UDP 流量、队列丢包、时延检查不通过或负载规格不同的记录。
+
+该实验只增加固定时延，没有模拟带宽上限、移动网络抖动或随机丢包。`--udp-rtt-ms 0` 仍会经过队列。未指定此参数时沿用普通回环，未指定 `--mib` 时每个方向传 1 GiB。汇总时从数据文件读取这两个参数，各组分别复算。
+
+#### 传输结果
 
 2026-12-24 在 4 核 ARM64 主机上的三轮中位数如下，单位 Gbit/s，每格依次为 mihomo / meow-rs / alpha.4 / alpha.5。[原始数据](../benchmarks/results/2026-12-24-linux-aarch64-alpha5/)
 

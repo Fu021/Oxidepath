@@ -1,9 +1,11 @@
 """内存基准必须完整读取握手和双向负载，不能将断流当成一次有效采样。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import os
 import socket
 import unittest
+from unittest.mock import patch
 
 import bench_memory as bench
 
@@ -51,6 +53,29 @@ class TransferTests(unittest.TestCase):
                 peer.shutdown(socket.SHUT_WR)
                 with self.assertRaises(ConnectionError):
                     bench.transfer_all([client], 32, os.getpid(), transfer)
+
+    def test_record_retries_without_changing_connection_count(self):
+        outcomes = [nullcontext(), TimeoutError("first"), ConnectionError("second"), nullcontext()]
+        with (
+            patch.object(bench, "warm_up"), patch.object(bench.time, "sleep"),
+            patch.object(bench, "connect", side_effect=outcomes),
+            patch.object(bench, "memory", side_effect=[{"anonymous_mib": v} for v in (2, 4, 3)]),
+        ):
+            row = bench.measure_connections(0, 0, 0, 2, 0, attempts=3)
+        self.assertEqual(row["kib_per_connection"], 1024)
+        self.assertEqual(row["connection_retries"], 2)
+        self.assertEqual(row["retry_details"], [
+            {"connection": 2, "attempt": 1, "error": "TimeoutError('first')"},
+            {"connection": 2, "attempt": 2, "error": "ConnectionError('second')"},
+        ])
+
+    def test_failed_setup_identifies_the_incomplete_connection(self):
+        with (
+            patch.object(bench, "warm_up"), patch.object(bench.time, "sleep"), patch.object(bench, "memory"),
+            patch.object(bench, "connect", side_effect=[nullcontext(), TimeoutError(), TimeoutError()]),
+        ):
+            with self.assertRaisesRegex(ConnectionError, "connection 2/3 attempt 2: TimeoutError"):
+                bench.measure_connections(0, 0, 0, 3, 0, attempts=2)
 
 
 if __name__ == "__main__":

@@ -102,8 +102,7 @@ def main():
             parser.error(f"expected unique NAME=PATH, got {program!r}")
         extra[name] = Path(binary).resolve(strict=True)
 
-    bench.TOTAL = args.mib * 2**20
-    cases.send_in_pieces, cases.receive_slowly = bench.send, bench.receive
+    bench.configure_payload(args.mib)
     cases.DEADLINE = 180
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

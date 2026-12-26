@@ -9,9 +9,36 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from bench_transports import Usage, measure, schedule, summarize
+from bench_transports import BLOCK, Usage, measure, receive, schedule, send, summarize
 from bench_transport_syscalls import counts, point
+import quic_delay
+
+
+class DelayTests(unittest.TestCase):
+    def test_multiple_payload_sizes(self):
+        sock = Mock()
+        send(sock, total=2 * len(BLOCK))
+        self.assertEqual(sock.sendall.call_count, 2)
+        sock.recv_into.side_effect = (7, 3, 4, 0, 11)
+        self.assertEqual(receive(sock, total=10), "ok")
+        self.assertEqual(receive(sock, total=10), "closed at 4")
+        self.assertIn("expected 10", receive(sock, total=10))
+
+    def test_only_count_measured_queue_traffic(self):
+        binary = Path(sys.executable).resolve()
+        with subprocess.Popen([binary, "-B", "-c", "input()"], stdin=subprocess.PIPE, text=True) as child:
+            try:
+                output = io.StringIO()
+                link = quic_delay.Delay(50, 50.1)
+                with patch("quic_delay.counters", side_effect=[(16, 2), (86, 3)]), redirect_stdout(output):
+                    measured = measure(lambda *_: "ok", binary, {}, 0, link=link)
+                    self.assertEqual(measured(0, 0, "upload"), "ok")
+                row = json.loads(output.getvalue())
+                self.assertEqual((row["packets"], row["drops"]), (70, 1))
+            finally:
+                child.communicate("\n", timeout=5)
 
 
 class CallTests(unittest.TestCase):
@@ -82,6 +109,22 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("candidate/reference pairs=1/1 speed=200.00% peak=100.00% speed>=90%=1", text)
         self.assertIn("partial/reference pairs=0/1", text)
         self.assertIn("shifted/reference pairs=0/1", text)
+
+    def test_require_isolated_and_verified_udp_delay(self):
+        row = self.row("reference", 1, 0.4, proto="hysteria2", udp_rtt_ms=50, measured_rtt_ms=50.2,
+                       mib=64, packets=60000, drops=0)
+        self.assertIn("payload=64MiB udp_rtt_ms=50", self.summarize([row]))
+        for change in ({"drops": 1}, {"packets": 0}, {"measured_rtt_ms": 0}, {"measured_rtt_ms": float("nan")},
+                       {"proto": "vmess"}, {"udp_rtt_ms": None}, {"mib": -1}):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.summarize([row | change])
+
+    def test_do_not_combine_different_workloads(self):
+        plain = self.row("reference", 1, 1, proto="tuic")
+        shaped = dict(udp_rtt_ms=0, measured_rtt_ms=0.1, packets=100, drops=0)
+        for change in ({"mib": 64}, shaped, shaped | {"udp_rtt_ms": 25, "measured_rtt_ms": 25.2}):
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "cannot mix"):
+                self.summarize([plain, plain | change | {"round": 2}])
 
     def test_equal_weight_for_directions(self):
         rows = [self.row(name, r, speed) for r in (1, 2, 3) for name, speed in (("reference", 1), ("candidate", 2))]

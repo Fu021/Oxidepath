@@ -297,20 +297,20 @@ def measure_connections(proxy, port, pid, count, burst_bytes, attempts=1):
     warm_up(proxy, port)
     time.sleep(1)
     before = memory(pid)
-    retries = 0
+    retries = []
     burst = {}
     with ExitStack() as connections:
         clients = []
-        for _ in range(count):
-            for attempt in range(attempts):
+        for number in range(1, count + 1):
+            for attempt in range(1, attempts + 1):
                 try:
                     client = connect(proxy, port, initial_download=1000)
                     clients.append(connections.enter_context(client))
                     break
-                except (AssertionError, OSError):
-                    if attempt + 1 == attempts:
-                        raise
-                    retries += 1
+                except (AssertionError, OSError) as error:
+                    if attempt == attempts:
+                        raise ConnectionError(f"connection {number}/{count} attempt {attempt}: {error!r}") from error
+                    retries.append({"connection": number, "attempt": attempt, "error": repr(error)[:300]})
         time.sleep(3)
         during = memory(pid)
         if burst_bytes:
@@ -328,7 +328,8 @@ def measure_connections(proxy, port, pid, count, burst_bytes, attempts=1):
     growth = during["anonymous_mib"] - before["anonymous_mib"]
     return {
         "before": before, "connected": during, **burst, "disconnected": after,
-        "kib_per_connection": round(growth * 1024 / count, 1), "connection_retries": retries,
+        "kib_per_connection": round(growth * 1024 / count, 1), "connection_retries": len(retries),
+        "retry_details": retries,
     }
 
 

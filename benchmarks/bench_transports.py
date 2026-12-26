@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """各加密协议的单流吞吐、CPU 与内存。
 
-被测程序依次担任服务端和客户端，另一端总是固定版 mihomo，各传 1 GiB。每行输出一条 JSON：
+被测程序依次担任服务端和客户端，另一端总是固定版 mihomo，默认各传 1 GiB。每行输出一条 JSON：
 `gbit` 为吞吐，`cpu` 为被测进程用掉的 CPU 秒数，`idle` 与 `peak` 为传输前和传输中的 RSS（MiB）。
 `started_at` 是传输开始时的 Unix 时间，`seconds` 是实际传输时间，不含回落等待。
 指定 --settle-seconds 后另测传输结束后的 RSS。
@@ -9,6 +9,7 @@
 """
 
 import argparse
+from functools import partial
 import itertools
 import json
 import math
@@ -21,6 +22,8 @@ import sys
 import tempfile
 import threading
 import time
+
+import quic_delay
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compat"))
 import backpressure_cases as cases  # noqa: E402
@@ -35,19 +38,26 @@ DEFAULT = (
 )
 
 
-def send(connection):
-    for _ in range(TOTAL // len(BLOCK)):
+def send(connection, *, total=TOTAL):
+    for _ in range(total // len(BLOCK)):
         connection.sendall(BLOCK)
 
 
-def receive(connection):
+def receive(connection, *, total=TOTAL):
     received, buffer = 0, bytearray(1 << 18)
-    while received < TOTAL:
+    while received < total:
         count = connection.recv_into(buffer)
         if not count:
             return f"closed at {received}"
         received += count
-    return "ok"
+    return "ok" if received == total else f"received {received}, expected {total}"
+
+
+def configure_payload(mib):
+    total = mib << 20
+    cases.send_in_pieces = partial(send, total=total)
+    cases.receive_slowly = partial(receive, total=total)
+    return total
 
 
 class Usage:
@@ -76,10 +86,12 @@ class Usage:
         return (int(fields[11]) + int(fields[12])) / TICKS
 
 
-def measure(transfer, binary, row, settle_seconds):
+def measure(transfer, binary, row, settle_seconds, *, total=TOTAL, link=None):
     def measured(proxy, origin, direction):
         if direction == "echo":
             return cases.SENT
+        if link:
+            packets, drops = quic_delay.counters()
         usage, stop = Usage(binary), threading.Event()
         idle = peak = usage.rss()
 
@@ -106,13 +118,16 @@ def measure(transfer, binary, row, settle_seconds):
             sampler.join()
         cpu = usage.cpu() - cpu
         result = {
-            "ok": outcome, "gbit": round(TOTAL * 8 / 1e9 / elapsed, 2), "cpu": round(cpu, 2),
+            "ok": outcome, "gbit": round(total * 8 / 1e9 / elapsed, 4 if link else 2), "cpu": round(cpu, 2),
             "idle": round(idle, 1), "peak": round(peak, 1),
             "started_at": round(wall_time, 3), "seconds": round(elapsed, 6),
         }
         if settle_seconds:
             time.sleep(settle_seconds)
             result.update(settle_seconds=settle_seconds, settled=round(usage.rss(), 1))
+        if link:
+            final_packets, final_drops = quic_delay.counters()
+            result.update(packets=final_packets - packets, drops=final_drops - drops)
         print(json.dumps(row | {"dir": direction} | result), flush=True)
         return outcome
 
@@ -188,14 +203,37 @@ def compare(groups, baseline):
         print(text)
 
 
+def workload_of(row):
+    """旧版数据都使用 1 GiB 原生回环。额外的队列丢包会改变实测条件。"""
+    mib, rtt = row.get("mib", 1024), row.get("udp_rtt_ms")
+    if type(mib) is not int or mib < 1:
+        raise ValueError("invalid payload size")
+    if "udp_rtt_ms" in row:
+        quic_delay.check_rtt(rtt, row.get("measured_rtt_ms"))
+        if (row.get("proto") not in quic_delay.PROTOCOLS or type(row.get("packets")) is not int
+                or row["packets"] < 1 or row.get("drops") != 0):
+            raise ValueError("missing UDP traffic or netem drops")
+    elif "measured_rtt_ms" in row or "drops" in row:
+        raise ValueError("missing configured UDP RTT")
+    return mib, rtt
+
+
 def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), delay=0):
     """按协议、方向和角色输出各程序的中位数。"""
     groups = {}
     seen = set()
+    workload = None
     for path in paths:
         for number, line in enumerate(Path(path).read_text().splitlines(), 1):
             row = json.loads(line) if line.startswith("{") else {}
             if row.get("ok") == "ok":
+                try:
+                    current = workload_of(row)
+                except ValueError as error:
+                    raise SystemExit(f"{path}:{number}: {error}") from error
+                if workload is not None and workload != current:
+                    raise SystemExit(f"{path}:{number}: cannot mix payload sizes or network delays")
+                workload = current
                 key = row["proto"], row["role"], row["dir"]
                 if "round" in row:
                     sample = (*key, row["prog"], row["round"])
@@ -208,8 +246,11 @@ def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), dela
         if baseline:
             names[baseline] = None
         check_coverage(groups, names, protocols, rounds, delay)
+    if workload is not None and workload != (1024, None):
+        network = "loopback" if workload[1] is None else f"udp_rtt_ms={workload[1]}"
+        print(f"payload={workload[0]}MiB {network}")
     for key, programs in groups.items():
-        fields = [("gbit", 2), ("cpu", 2), ("peak", 0)]
+        fields = [("gbit", 3 if workload[1] is not None else 2), ("cpu", 2), ("peak", 0)]
         if settling_time(row for rows in programs.values() for row in rows):
             fields.append(("settled", 1))
         cells = [
@@ -237,6 +278,8 @@ def main():
     parser.add_argument("--protocols", default=DEFAULT)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--start-round", type=int, default=1, help="Resume rotation at this round number.")
+    parser.add_argument("--mib", type=int, help="Transfer size per direction in MiB (default: 1024).")
+    parser.add_argument("--udp-rtt-ms", type=int, help="Add this RTT to QUIC only, in an isolated Linux namespace.")
     parser.add_argument("--settle-seconds", type=float, default=0, help="Wait before sampling post-transfer RSS.")
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--summarize", nargs="+", metavar="FILE", help="Print medians of earlier outputs.")
@@ -244,12 +287,16 @@ def main():
     parser.add_argument("--require-complete", metavar="NAMES",
                         help="In --summarize, require all rounds and directions for these comma-separated programs.")
     args = parser.parse_args()
+    if args.summarize and (args.udp_rtt_ms is not None or args.mib is not None):
+        parser.error("--summarize reads the payload size and UDP delay from the measurement file")
+    if args.mib is None:
+        args.mib = 1024
     if args.summarize and args.require_complete is None:
         return summarize(args.summarize, args.relative_to)
     if not args.summarize and (args.relative_to or args.require_complete is not None):
         parser.error("--relative-to and --require-complete require --summarize")
-    if args.rounds < 1 or args.start_round < 1 or not 0 <= args.settle_seconds < float("inf"):
-        parser.error("expected positive rounds and a non-negative, finite settling time")
+    if args.rounds < 1 or args.start_round < 1 or args.mib < 1 or not 0 <= args.settle_seconds < float("inf"):
+        parser.error("expected positive rounds and MiB and a non-negative, finite settling time")
     protocols = args.protocols.split(",")
     unsupported = set(protocols).difference(cases.transfer_protocols("", ""))
     if unsupported:
@@ -271,8 +318,15 @@ def main():
             parser.error(f"duplicate program name: {name}")
         extra[name] = Path(path).resolve()
 
+    link = None
+    if args.udp_rtt_ms is not None:
+        if not 0 <= args.udp_rtt_ms <= 500 or set(protocols) - quic_delay.PROTOCOLS:
+            parser.error("--udp-rtt-ms expects 0..500 ms and only hysteria2 or tuic protocols")
+        if not args.reference_archive or not args.reference_archive.is_file():
+            parser.error("an offline --reference-archive is required for --udp-rtt-ms")
+        link = quic_delay.Delay.setup(args.udp_rtt_ms)
     transfer = cases.transfer
-    cases.send_in_pieces, cases.receive_slowly = send, receive
+    total = configure_payload(args.mib)
     cases.DEADLINE = 120
     with tempfile.TemporaryDirectory() as directory:
         reference = install_reference(args.reference_archive, Path(directory))
@@ -286,7 +340,11 @@ def main():
                         ("server", binary, reference), ("client", reference, binary),
                     ):
                         row = {"prog": name, "role": role, "proto": protocol, "round": number}
-                        cases.transfer = measure(transfer, binary, row, args.settle_seconds)
+                        if args.mib != 1024 or link:
+                            row["mib"] = args.mib
+                        if link:
+                            row.update(udp_rtt_ms=link.requested, measured_rtt_ms=link.measured)
+                        cases.transfer = measure(transfer, binary, row, args.settle_seconds, total=total, link=link)
                         try:
                             cases.observe(server, client, [protocol])
                         except Exception as error:  # noqa: BLE001 - 记下后继续测其余组合
