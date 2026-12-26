@@ -65,7 +65,7 @@ The best value in each row is in bold. These are loopback measurements of `v0.1.
 | **Transports and camouflage** | TLS, REALITY, Vision, ECH, WebSocket, gRPC, XHTTP, ShadowTLS, ResTLS, JLS, and multiplexing. Available combinations depend on the protocol |
 | **System integration** | Linux TUN, transparent proxying (REDIRECT and TPROXY), port forwarding |
 | **Routing** | Domain, IP, GeoSite, GeoIP, ASN, process, rule-set, logical, and sub-rules, with manual, latency-tested, failover, and load-balancing proxy groups |
-| **DNS** | UDP, TCP, DoT, DoH, and DoQ upstreams, domain-based routing, fake-IP, and redir-host |
+| **DNS** | UDP, TCP, DoT, DoH, and DoQ upstreams, domain-based routing, fake-IP, redir-host, and upstream queries through the controller |
 | **Subscriptions and control** | Proxy subscriptions, YAML, text, and MRS rule sets, a REST and WebSocket controller, external dashboards, and live config reloads |
 
 Main limitations today:

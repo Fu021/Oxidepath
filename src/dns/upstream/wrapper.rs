@@ -46,8 +46,9 @@ impl UpstreamWrapper {
                 _ if value == "true" => {
                     if let Some(code) = key
                         .strip_prefix("disable-qtype-")
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|s| s.parse::<u16>().ok())
-                        && is_valid_qtype(code)
+                        && crate::dns::qtype::filterable(code)
                     {
                         wrapper.disable_types.insert(code);
                     }
@@ -137,6 +138,10 @@ impl UpstreamWrapper {
         if self.disable_types.is_empty() {
             return;
         }
+        // hickory 将 OPT 从附加记录中单独取出。
+        if self.disable_types.contains(&u16::from(RecordType::OPT)) {
+            response.edns = None;
+        }
         response.answers.retain(|record| {
             !self
                 .disable_types
@@ -153,10 +158,6 @@ impl UpstreamWrapper {
                 .contains(&u16::from(record.record_type()))
         });
     }
-}
-
-fn is_valid_qtype(code: u16) -> bool {
-    code != 0 && !matches!(RecordType::from(code), RecordType::Unknown(_))
 }
 
 #[cfg(test)]

@@ -65,7 +65,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 | **传输与伪装** | TLS、REALITY、Vision、ECH、WebSocket、gRPC、XHTTP、ShadowTLS、ResTLS、JLS、多路复用，具体组合因协议而异 |
 | **系统接入** | Linux TUN、透明代理（REDIRECT、TPROXY）、端口转发 |
 | **路由** | 域名、IP、GeoSite、GeoIP、ASN、进程、规则集、逻辑与子规则，以及手动选择、自动测速、故障转移和负载均衡代理组 |
-| **DNS** | UDP、TCP、DoT、DoH、DoQ 上游，按域名分流，fake-IP 和 redir-host |
+| **DNS** | UDP、TCP、DoT、DoH、DoQ 上游，按域名分流，fake-IP 和 redir-host，通过控制器查询上游记录 |
 | **订阅与管理** | 节点订阅、YAML、文本和 MRS 规则集、REST 与 WebSocket 控制器、外部面板、配置热重载 |
 
 目前的主要限制：

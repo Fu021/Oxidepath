@@ -358,6 +358,10 @@ UDP 中继目前每个监听端口最多维护 1024 个客户端映射，每客�
 
 `GET /dns/query` 差分覆盖默认 A、AAAA、CNAME、NXDOMAIN、非法类型、DNS 关闭和 Bearer 认证。该接口返回上游答复，可在配置 hosts 和 fake-IP 模式时查询上游记录。
 
+运行 `python3 compat/run.py --controller-dns-only --candidate target/debug/oxidepath` 可单独复验控制器 DNS 查询，无需额外编译协议夹具。`compat/controller_dns_cases.py` 在同一个回环上游逐一查询 87 个类型名，记录应答中的类型编号，再将这些编号全部配置为 `disable-qtype`。其中 79 种得到空的 NOERROR，其余 8 种仍收到上游的 NXDOMAIN。另测参数重复、百分号转义、分号、根域、UTF-8、十进制转义和名称长度。混合应答覆盖多段 TXT、HINFO、HTTPS、SVCB、MX、SPF、URI、AVC、SOA、DS、DNSKEY、SSHFP、TLSA、DNAME、EUI48 和 EUI64 的记录文本。还检查 RRSIG、NSEC、NSEC3、NSEC3PARAM、ZONEMD、CDS、CDNSKEY、KEY、TA 和 DLV 的文本转换，不验证签名。
+
+旧式记录用例检查邮件、指针、定位、用户和组编号等 29 条记录的文本，含两个未知类型。只测独立编码的域名，未覆盖旧式记录指向报文其他部分的压缩指针。OPT 用例检查 DO 标志、NSID、ECS、Cookie、Padding、扩展错误、本地选项和类型过滤。固定版按普通记录头长度截取 OPT 文本，可能保留 `ON:` 前缀。其他较少使用的记录和 EDNS 选项尚未逐项验证。调试日志另核对类型 0、23 和 65535 对应的 `None`、`NSAP-PTR`、`Reserved`。
+
 AnyTLS 用例连接固定版服务端验证 TCP、UoT v2、错误密码和错误证书名称。独立 TLS 夹具记录流 ID、认证填充长度和方案校验和，验证复用、禁用复用、心跳及跨会话使用新下发的填充方案。
 
 运行 `python3 compat/run.py --anytls-options-only --candidate target/debug/oxidepath` 可复验 82 项配置检查和 8 项回环用例。配置检查区分字段缺失、空值、数字、字符串和列表。回环服务核对密码摘要、元数据、ALPN、流号及回显，控制器核对 UDP 标记。正负越界端口按低 16 位连接，带小数的数值先向零取整。端口使用十六进制字符串时也能转发。空服务器地址通过配置检查，实际转发失败。

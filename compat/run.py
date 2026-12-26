@@ -74,7 +74,7 @@ from easytier_cases import exercise_easytier, exercise_easytier_config
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
 from controller_cases import (
-    controller_proxy, exercise_controller, exercise_controller_runtime_settings,
+    controller_proxy, exercise_controller, exercise_controller_dns, exercise_controller_runtime_settings,
     exercise_lan_configs, request as controller_request,
 )
 from controller_unix_cases import exercise_controller_unix
@@ -1501,6 +1501,8 @@ def main():
     parser.add_argument("--wireguard-fixture", type=Path)
     parser.add_argument("--observe", action="store_true", help="Print the reference observations.")
     protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--controller-dns-only", dest="subset", action="store_const", const="controller-dns",
+                          help="Run DNS controller queries against a loopback upstream.")
     protocol.add_argument("--dial-retry-only", dest="subset", action="store_const", const="dial-retry",
                           help="Run TCP and UDP proxy handshake retry and recovery cases.")
     protocol.add_argument("--smux-only", dest="subset", action="store_const", const="smux",
@@ -1625,6 +1627,8 @@ def main():
                     return exercise_jls(binary, reference, running_service, check_config, socks_address) | steady(
                         exercise_jls_wire, binary, running_service,
                     )
+                if args.subset == "controller-dns":
+                    return exercise_controller_dns(binary, running_proxy)
                 if args.subset == "dial-retry":
                     return exercise_dial_retry(binary, running_service, socks_address)
                 if args.subset == "smux":

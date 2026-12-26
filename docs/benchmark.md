@@ -63,7 +63,7 @@ done
 
 ### 内存占用
 
-内存与性能基准都以固定版 mihomo 和[锁定版 meow-rs](../benchmarks/meow-lock.json) 为对照，两个内存脚本强制要求 `--meow`。先从 meow-rs 的 GitHub Release 下载锁定版归档，按锁文件核对 SHA-256 后解压，再与各 Oxidepath 正式构建一起运行：
+内存与性能基准都以固定版 mihomo 和[锁定版 meow-rs](../benchmarks/meow-lock.json) 为对照，内存脚本要求 `--meow`。先从 meow-rs 的 GitHub Release 下载锁定版归档，按锁文件核对 SHA-256 后解压，再与各 Oxidepath 正式构建一起运行：
 
 ```sh
 python3 benchmarks/bench_memory.py --meow <meow 路径> --geosite <geosite.dat 路径> \
@@ -144,6 +144,25 @@ alpha.4 同批性能数据为 8 轮中位数：
 | UDP 每秒 3 万包，丢包（%） | 0.99 | 0.77 | 18.8 | 1.71 |
 
 落后 mihomo 的项目为 AnyTLS 下载（吞吐低 4%，CPU/GiB 高 12%）和 UDP 每秒 3 万包的丢包。256 条活跃连接的往返延迟比 mihomo 低约 51%，但比 alpha.3 高约 17%。
+
+### 控制器 DNS 查询内存
+
+2026-12-26 在同一台 ARM64 主机上，四个进程依次使用相同配置，轮换顺序运行三轮。每轮重新启动进程，空闲 2 秒后取样。8 个客户端各发 512 次 `GET /dns/query`，交替查询带 8 条应答的同一条 `ANY` 和不同域名的 `A`。负载期间每隔约 20 毫秒读取 `smaps_rollup`，关闭客户端 10 秒后再次取样。表中是各阶段 RSS 的三轮中位数，单位 MiB。[原始结果与二进制校验和](../benchmarks/results/2026-12-26-linux-aarch64-controller-dns.json)
+
+| 阶段 | mihomo v1.19.35 | meow-rs v0.33.1 | alpha.7 正式包 | 开发版 |
+| --- | ---: | ---: | ---: | ---: |
+| 空闲 | 36.6 | 15.4 | 16.9 | 16.6 |
+| 查询期间采样峰值 | 48.2 | 19.4 | 21.7 | 21.7 |
+| 停止查询 10 秒后 | 48.2 | 19.4 | 21.8 | 21.8 |
+
+上游记录的 TTL 为 90 或 120 秒，停止查询后取样时尚未到期。每轮 4,096 次查询中，回环上游收到来自 mihomo 和两个 oxidepath 构建的请求各 2,049 次，来自 meow-rs 的请求 4,096 次。四方使用不带过滤参数的上游地址，meow-rs 会把 `#disable-qtype-99=true` 解释成代理名。开发版沿用 alpha.7 的版本号，原始结果中 `baseline` 为正式包，`candidate` 为本次修改后的优化构建。
+
+```sh
+cargo +1.95.0 build --release --locked --bin oxidepath
+python3 benchmarks/bench_controller_dns.py --meow /path/to/meow \
+    --baseline /path/to/alpha.7/oxidepath --candidate target/release/oxidepath \
+    > controller-dns.json
+```
 
 ### 加密协议单流吞吐
 

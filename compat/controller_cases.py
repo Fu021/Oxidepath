@@ -70,9 +70,10 @@ def config_fields(port, proxy_port):
 
 
 def exercise_controller_dns(binary, running_proxy):
+    from controller_dns_cases import exercise_controller_dns_records
     from dns_cases import dns_upstream
 
-    results = {}
+    results = exercise_controller_dns_records(binary, running_proxy)
     with controller_proxy(binary, ["MATCH,DIRECT"], running_proxy) as (_, controller):
         results["controller-dns-disabled"] = request(controller, "/dns/query?name=forward.test")
     with dns_upstream() as upstream:

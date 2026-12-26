@@ -6,11 +6,16 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use hickory_proto::rr::{Name, RecordType};
-use serde_json::json;
+use hickory_proto::rr::RecordType;
+use serde_json::{Value, json};
 
 use super::error;
-use crate::runtime::Runtime;
+use crate::{dns::qtype, go_url, runtime::Runtime};
+
+mod dnssec;
+mod edns;
+mod name;
+mod record;
 
 pub(super) async fn query(
     Extension(runtime): Extension<Arc<Runtime>>,
@@ -20,33 +25,30 @@ pub(super) async fn query(
     let Some(resolver) = &snapshot.resolver else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "DNS section is disabled");
     };
-    let params = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes());
-    let kind = params
-        .clone()
-        .find(|(key, _)| key == "type")
-        .map(|(_, value)| value);
-    let kind = match kind.as_deref().unwrap_or_default() {
+    let params = go_url::parse_query(request.uri().query().unwrap_or_default());
+    let get = |key| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    let kind = match get("type") {
         "" => RecordType::A,
-        "*" | "ANAME" => return error(StatusCode::BAD_REQUEST, "invalid query type"),
-        value => match value.parse() {
-            Ok(kind) => kind,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid query type"),
+        value => match qtype::parse(value) {
+            Some(kind) => kind,
+            None => return error(StatusCode::BAD_REQUEST, "invalid query type"),
         },
     };
-    let name = params
-        .filter(|(key, _)| key == "name")
-        .map(|(_, value)| value)
-        .next()
-        .unwrap_or_default();
-    let name = if name.is_empty() {
-        Name::root()
-    } else {
-        match Name::from_ascii(name.as_ref()) {
-            Ok(name) => name,
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid DNS name"),
+    let query_name = match name::parse(get("name")) {
+        Ok(name) => name,
+        Err(reason) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("all DNS requests failed, first error: dns: {reason}"),
+            );
         }
     };
-    let response = match resolver.query(name, kind).await {
+    let response = match resolver.query(query_name, kind).await {
         Ok(response) => response,
         Err(failure) => {
             return error(StatusCode::INTERNAL_SERVER_ERROR, &failure.to_string());
@@ -55,7 +57,7 @@ pub(super) async fn query(
     let metadata = response.metadata;
     let questions = response.queries.iter().map(|query| {
         json!({
-            "Name": query.name.to_ascii(),
+            "Name": name::display(&query.name),
             "Qtype": u16::from(query.query_type),
             "Qclass": u16::from(query.query_class),
         })
@@ -75,17 +77,27 @@ pub(super) async fn query(
         ("Additional", response.additionals),
     ] {
         if !records.is_empty() {
-            body[section] = json!(
+            body[section] = Value::Array(
                 records
                     .iter()
-                    .map(|record| json!({
-                        "name": record.name.to_ascii(),
-                        "type": u16::from(record.record_type()),
-                        "TTL": record.ttl,
-                        "data": record.data.to_string(),
-                    }))
-                    .collect::<Vec<_>>()
+                    .map(|record| {
+                        json!({
+                            "name": name::display(&record.name),
+                            "type": u16::from(record.record_type()),
+                            "TTL": record.ttl,
+                            "data": record::data(&record.data),
+                        })
+                    })
+                    .collect(),
             );
+        }
+    }
+    if let Some(edns) = response.edns {
+        let opt = edns::additional(&edns);
+        if let Some(records) = body["Additional"].as_array_mut() {
+            records.push(opt);
+        } else {
+            body["Additional"] = Value::Array(vec![opt]);
         }
     }
     Json(body).into_response()

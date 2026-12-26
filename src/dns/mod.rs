@@ -39,6 +39,7 @@ pub(crate) mod domain_set;
 mod fake_ip_filter;
 pub(crate) mod hosts;
 mod payload;
+pub(crate) mod qtype;
 mod trace;
 mod upstream;
 
