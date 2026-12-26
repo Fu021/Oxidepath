@@ -96,11 +96,17 @@ def nodes(count):
     return result
 
 
+def node_group():
+    proxies = nodes(300)
+    group = {"name": "g", "type": "select", "proxies": [node["name"] for node in proxies]}
+    return {"proxies": proxies, "proxy-groups": [group]}
+
+
 def scenarios(geosite):
     files = rule_files()
     providers = {name: {"type": "file", "behavior": name, "path": f"./{name}.yaml"} for name in ("domain", "ipcidr", "classical")}
     rules = ["RULE-SET,domain,DIRECT", "RULE-SET,ipcidr,DIRECT,no-resolve", "RULE-SET,classical,DIRECT"]
-    group = {"proxies": nodes(300), "proxy-groups": [{"name": "g", "type": "select", "proxies": [f"n{index}" for index in range(300)]}]}
+    group = node_group()
     result = {
         "minimal": ({}, {}),
         "nodes": (group | {"rules": ["MATCH,g"]}, {}),
@@ -141,7 +147,7 @@ def serve(connection):
 
 
 @contextmanager
-def origin():
+def origin(handler=serve):
     listener = socket.create_server((LOOPBACK, 0), backlog=2048)
 
     def accept():
@@ -150,7 +156,7 @@ def origin():
                 connection, _ = listener.accept()
             except OSError:
                 return
-            Thread(target=serve, args=(connection,), daemon=True).start()
+            Thread(target=handler, args=(connection,), daemon=True).start()
 
     thread = Thread(target=accept, daemon=True)
     with listener:
@@ -287,15 +293,20 @@ def tunnel_options(protocol, credentials):
     return server, client
 
 
-def measure_tunnels(binary, reference, protocol, credentials, extra, burst_bytes=0):
-    server, server_mixed, proxy = available_ports(3)
+def tunnel_config(protocol, credentials, extra, relay_host):
+    server, server_mixed, proxy = available_ports(3, dualstack=relay_host == "::1")
     inbound, outbound = tunnel_options(protocol, credentials)
-    listener = {"name": "server", "listen": LOOPBACK, "port": server} | inbound
-    node = {"name": "node", "server": LOOPBACK, "port": server} | outbound
+    listener = {"name": "server", "listen": relay_host, "port": server} | inbound
+    node = {"name": "node", "server": relay_host, "port": server} | outbound
     if protocol == "direct":
         node = {"name": "node", "type": "direct"}
     service = {"mixed-port": server_mixed, "listeners": [] if protocol == "direct" else [listener], "rules": ["MATCH,DIRECT"]}
     config = extra | {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,node"]}
+    return service, config, server_mixed, proxy
+
+
+def measure_tunnels(binary, reference, protocol, credentials, extra, burst_bytes=0, relay_host=LOOPBACK):
+    service, config, server_mixed, proxy = tunnel_config(protocol, credentials, extra, relay_host)
     with origin() as target, running_process(reference, json.dumps(service), server_mixed), running_process(
         binary, json.dumps(config), proxy
     ) as (_, process):
@@ -482,12 +493,14 @@ def main():
                         help="sample up to 91s after closing UDP clients, optionally send one echo at 66s")
     parser.add_argument("--protocol", nargs="+", choices=sorted(set(DEFAULT_PROTOCOLS) | transfer_protocols("", "").keys()))
     parser.add_argument("--burst-bytes", type=int, default=0, help="Download then upload this many bytes on each established tunnel.")
+    parser.add_argument("--relay-host", choices=(LOOPBACK, "::1"), default=LOOPBACK,
+                        help="Loopback address between the two proxies. SOCKS and the origin stay on IPv4.")
     parser.add_argument("--reference-archive", type=Path)
     args = parser.parse_args()
     if not 0 <= args.burst_bytes <= 0xffffffff:
         parser.error("--burst-bytes must fit an unsigned 32-bit length")
-    if args.suite in ("scenarios", "udp") and (args.protocol or args.burst_bytes):
-        parser.error("--protocol and --burst-bytes require connection measurements")
+    if args.suite in ("scenarios", "udp") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
+        parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
     if args.udp_socks5_via and args.suite != "udp":
         parser.error("--udp-socks5-via requires --suite udp")
     if args.udp_after_close and args.suite != "udp":
@@ -510,6 +523,8 @@ def main():
             "failures": [],
         }
         failures = report["failures"]
+        if args.suite in (None, "connections"):
+            report["relay_host"] = args.relay_host
 
         def attempt(measure, *arguments):
             """偶发断连时重测一次。两次的错误都写入报告。"""
@@ -544,7 +559,8 @@ def main():
         for protocol in (args.protocol or DEFAULT_PROTOCOLS) if args.suite in (None, "connections") else ():
             scenario_name = protocol
             for name, binary in binaries.items():
-                result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}), args.burst_bytes)
+                result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}),
+                                 args.burst_bytes, args.relay_host)
                 if result is None:
                     continue
                 report["connections"].setdefault(protocol, {})[name] = result

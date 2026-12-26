@@ -14,7 +14,7 @@
 Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo 的配置文件，占用的内存约为 mihomo 的一半，吞吐与它相当。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.10">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
   <a href="docs/benchmark.md">性能基准</a> ·
@@ -37,26 +37,26 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 | 场景 | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| 最简配置，空闲 | 37.5 | **15.1** | 16.2 |
-| 完整配置，空闲 | 75.7 | 53.9 | **29.2** |
-| 完整配置，1,000 条连接下载期间的采样峰值 | 97.5 | 175.0 | **36.5** |
-| 完整配置，1,000 条连接下载后 | 97.5 | 175.1 | **36.5** |
-| 完整配置，连接全部断开后 | 97.8 | 37.4 | **31.3** |
+| 最简配置，空闲 | 37.3 | **15.1** | 16.1 |
+| 完整配置，空闲 | 80.3 | 55.0 | **29.5** |
+| 完整配置，1,000 条连接下载期间的采样峰值 | 99.2 | 179.8 | **36.8** |
+| 完整配置，1,000 条连接下载后 | 99.2 | 179.8 | **36.8** |
+| 完整配置，连接全部断开后 | 99.8 | 40.5 | **31.6** |
 
 单流下载吞吐（Gbit/s）：
 
 | 协议 | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| Shadowsocks 2022 | **5.67** | 3.99 | 5.24 |
-| Trojan | 4.25 | 3.73 | **4.83** |
-| AnyTLS | 3.72 | 3.89 | **4.32** |
-| VLESS Vision | 3.99 | 4.38 | **4.79** |
-| VMess | 3.20 | 2.55 | **4.28** |
-| Hysteria2 | 1.62 | 1.51 | **1.96** |
+| Shadowsocks 2022 | **5.71** | 4.19 | 5.15 |
+| Trojan | 4.27 | 3.47 | **4.80** |
+| AnyTLS | 3.74 | 3.79 | **3.86** |
+| VLESS Vision | 4.05 | **4.59** | 4.45 |
+| VMess | 3.19 | 2.49 | **4.33** |
+| Hysteria2 | 1.62 | 1.52 | **1.93** |
 
-加粗为每行最优值。在同一台四核 ARM64 主机上，使用 alpha.9 发布前的优化构建、mihomo `v1.19.35` 和 meow-rs `v0.33.1` 做回环对照。最简配置取 10 次启动的中位数，完整配置下的峰值取 1,000 条连接下载期间的最高采样值。
+加粗为每行最优值。在同一台四核 ARM64 主机上，使用 alpha.10 发布前的优化构建、mihomo `v1.19.35` 和 meow-rs `v0.33.1` 做回环对照。最简配置取 10 次启动的中位数，完整配置下的峰值取 1,000 条连接下载期间的最高采样值。
 
-12 种协议共 48 项，相对 mihomo 的吞吐比值几何平均为 **111%**，46 项达到其 90% 以上。Hysteria2 发送仍慢约 16%。测试方法和原始数据见[性能基准](docs/benchmark.md)。
+12 种协议共 48 项，相对 mihomo 的吞吐比值几何平均为 **110%**，47 项达到其 90% 以上。Hysteria2 发送方向平均慢约 10%。测试方法和原始数据见[性能基准](docs/benchmark.md)。
 
 ## 支持范围
 
@@ -81,7 +81,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.10) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
 
 已有 mihomo 配置时，先检查能否加载，再启动：
 

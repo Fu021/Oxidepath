@@ -47,6 +47,15 @@ class ReadmeTableTests(unittest.TestCase):
                     check_lines("\n".join(wrong), rows)
         self.assertEqual(table_row("n", [1.11, 1.12, 2.7], min, 1), "| n | **1.1** | **1.1** | 2.7 |")
 
+    def test_node_configuration_is_not_minimal(self):
+        path = "idle-repeat.jsonl"
+        header, *samples = map(json.loads, (self.root / path).read_text().splitlines())
+        self.write(path, [header | {"scenario": "minimal"}, *samples])
+        calculate(self.root)
+        self.write(path, [header | {"scenario": "nodes"}, *samples])
+        with self.assertRaisesRegex(ValueError, "minimal configuration"):
+            calculate(self.root)
+
     def test_wrong_binary_or_missing_measurements(self):
         for row in self.rows:
             if row["prog"] == "candidate":

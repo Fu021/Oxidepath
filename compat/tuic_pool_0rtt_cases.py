@@ -1,3 +1,4 @@
+from collections import deque
 import json
 from pathlib import Path
 import select
@@ -21,7 +22,8 @@ class UdpQuicTap:
     """Forwards UDP datagrams between clients and a QUIC server while counting distinct
     client source ports (QUIC connections)."""
 
-    def __init__(self, upstream_port):
+    def __init__(self, upstream_port, *, rtt_ms=0):
+        self._delay = rtt_ms / 2000
         self.upstream = (LOOPBACK, upstream_port)
         self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.front.bind((LOOPBACK, 0))
@@ -51,10 +53,23 @@ class UdpQuicTap:
             return len(self.client_ports)
 
     def _run(self):
+        # 两个方向的延迟相同，按收包顺序送达。保留每个客户端各自的中继端口。
+        pending = deque()
+
+        def send(sock, data, addr):
+            try:
+                sock.sendto(data, addr)
+            except OSError:
+                pass
+
         while not self._stop.is_set():
             with self._lock:
                 sockets = [self.front, *self._backends.keys()]
-            readable, _, _ = select.select(sockets, [], [], 0.05)
+            while pending and pending[0][0] <= time.monotonic():
+                _, sock, data, addr = pending.popleft()
+                send(sock, data, addr)
+            wait = max(0, pending[0][0] - time.monotonic()) if pending else 0.05
+            readable, _, _ = select.select(sockets, [], [], min(0.05, wait))
             for sock in readable:
                 try:
                     data, addr = sock.recvfrom(65535)
@@ -70,18 +85,17 @@ class UdpQuicTap:
                             backend.setblocking(False)
                             self._clients[addr] = backend
                             self._backends[backend] = addr
-                    try:
-                        backend.sendto(data, self.upstream)
-                    except OSError:
-                        pass
+                    target, peer = backend, self.upstream
                 else:
                     with self._lock:
                         client = self._backends.get(sock)
-                    if client is not None:
-                        try:
-                            self.front.sendto(data, client)
-                        except OSError:
-                            pass
+                    if client is None:
+                        continue
+                    target, peer = self.front, client
+                if self._delay:
+                    pending.append((time.monotonic() + self._delay, target, data, peer))
+                else:
+                    send(target, data, peer)
 
 
 def open_connect_tunnel(proxy_port, host, port, payload):

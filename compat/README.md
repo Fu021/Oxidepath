@@ -41,6 +41,15 @@ QUIC 出站使用 ECH 时，内层 ClientHello 的填充长度按 ECH 标准的�
 
 服务端正常退出时，Oxidepath 给 QUIC 入站留出最多 250 毫秒发送关闭通知。`python3 compat/quic_shutdown_cases.py --observe-reference` 保留客户端、UDP 发送端口及中继地址，分别用 `SIGTERM`、`SIGINT` 和 `POST /restart` 重启固定版服务端。Hysteria2、TUIC v4 和 v5、TrustTunnel HTTP/3 与 ShadowQUIC 的旧流在 1 秒内均未结束，新流和原端口 UDP 的首次回显也分别在 2 秒内超时。改用 `--candidate target/debug/oxidepath` 后，脚本要求固定版客户端和 Oxidepath 客户端都能察觉旧连接结束，并在服务端重新就绪后首次 TCP 和 UDP 回显成功。这项改进单独检查，不写入固定版的预期结果。
 
+给上述命令加上 `--udp-rtt-ms 260` 时，本地中继在两个方向各延迟 130 毫秒。五组连接并行建立，服务端退出前在每个原 TCP 流和 UDP 端口上再次收发，排除上游空闲超时。也可用 `--previous` 指定换装前的二进制。在相同配置和端口上用信号停止旧进程，再启动候选服务端。此时客户端保留固定版或旧版，跳过只会执行原程序的 `/restart`。
+
+```sh
+python3 compat/quic_shutdown_cases.py --candidate target/release/oxidepath \
+    --previous /path/to/previous --udp-rtt-ms 260
+```
+
+[alpha.9 升到 alpha.10 的回环对照](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/quic-shutdown.json)分别加了 130、260 和 400 毫秒往返时延。两种客户端、两种信号、五种协议共 60 组都能结束旧流，并且重启后首次 TCP 和 UDP 回显都成功。仅模拟固定时延，不代表丢包或断网后的恢复时间。
+
 `python3 compat/shadowsocks_udp_mtu_cases.py --candidate target/debug/oxidepath` 在 Linux 临时网络命名空间中连接 MTU 为 9000 和 1500 的两段链路。Shadowsocks 和 Shadowsocks 2022 各测三种场景，直连和经 SOCKS5 前级时的路径 MTU 更新，以及直连封装后的 UDP 长度超限。脚本在同一条关联上暂缓三个小包的回显，等大包和后续请求处理完再释放，核对内容及源端口是否保持不变。单独观测固定版可用 `--observe`。
 
 控制器连接用例（`compat/connection_cases.py`）同时建立 64 条独立 UDP 会话。收到 `DELETE /connections` 的 204 后，源站立刻向所有旧端口回包。核对客户端没有收到这些数据、全局下载量不再增加、连接列表为空。
@@ -544,7 +553,7 @@ DNS 查询合并用例（`compat/dns_sharing_cases.py`）经 UDP 与 TCP 监听�
 
 连接空闲用例（`compat/http2_idle_cases.py`）比较 HTTP/2 与 HTTP/3 连接空闲后的关闭，共 22 项。VLESS、VMess 和 Trojan 的 gRPC 入站、XHTTP 入站、TrustTunnel 入站和 h2mux 会话在没有流满 30 秒后发出 GOAWAY，1 秒后关闭，PING 不延长期限，仍有流时不关闭。TrustTunnel 的 HTTP/3 入站同样为 30 秒。客户端方面，TrustTunnel 出站在最后一条流结束 30 秒后关闭连接，h2mux 与 DoH 每 30 秒没有读到数据时发 PING，h2mux 在 15 秒内没有应答时断开，gRPC 出站不主动关闭。关闭前不发送 GOAWAY。`--long` 另测 XHTTP 复用连接的 300 秒期限和 45 秒 PING 间隔，约 5 分钟，不随默认用例运行。MASQUE 的 HTTP/2 PING 与 DoH 的 300 秒空闲期限按源码对齐，未做黑盒观测。
 
-背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 23 种协议组合的上传和下载，含 TUIC 默认设置和双端指定 CUBIC、BBR、NewReno，另有 VMess 帧计数回绕，共 94 项。
+背压完整性用例（`compat/backpressure_cases.py`）让接收端停顿后分批读取，使隧道两侧的套接字反复写满，再核对 24 MiB 内容的长度和摘要。被测程序分别作为客户端和服务端，另一端为固定版，覆盖 25 种协议组合的上传和下载，含 TUIC 默认设置和双端指定 CUBIC、BBR、NewReno，以及 VLESS XHTTP 在 HTTP/2 下的默认设置、`stream-up` 和 `stream-one`。另有 VMess 帧计数回绕，共 102 项。
 
 REALITY 线路用例（`compat/reality_wire_cases.py`）由固定版客户端经记录代理连接被测入站，伪装站点由脚本扮演并指定 ServerHello 的套件、曲线、随机数与后续加密记录的长度。用例比较入站回给客户端的 ServerHello 是否沿用站点的随机数和扩展顺序，EncryptedExtensions、证书、签名、Finished 与会话票据的记录是否补齐到站点对应记录的长度，以及站点回 TLS 1.2、告警、明文或提前断开时的转发与关闭行为。
 

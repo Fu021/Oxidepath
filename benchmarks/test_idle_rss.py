@@ -2,12 +2,23 @@
 
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
-from bench_idle_rss import executable_pages
+from bench_idle_rss import configuration, executable_pages
+from bench_memory import scenarios
 
 
 class MappingTests(unittest.TestCase):
     binary = Path("/test directory/oxidepath")
+
+    @patch("bench_memory.rule_files", return_value={})
+    def test_same_configurations_as_memory_suite(self, _files):
+        suite = scenarios(None)
+        for scenario in ("minimal", "nodes"):
+            self.assertEqual((configuration(scenario), {}), suite[scenario])
+        group = configuration("nodes")
+        self.assertEqual(len(group["proxies"]), 300)
+        self.assertEqual(group["proxy-groups"][0]["proxies"], [n["name"] for n in group["proxies"]])
 
     def test_sums_only_executable_mappings_and_accounts_for_file_offset(self):
         lines = f"""00400000-00401000 r--p 00000000 00:05 10 {self.binary}

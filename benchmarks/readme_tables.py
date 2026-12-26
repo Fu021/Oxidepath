@@ -33,6 +33,8 @@ def rss(sample):
 
 def idle(path, binaries, machine):
     header, *rows = (json.loads(line) for line in path.read_text().splitlines())
+    if header.get("scenario", "minimal") != "minimal":
+        raise ValueError(f"{path}: expected the minimal configuration")
     if header["machine"] != machine or header["binaries"] != binaries:
         raise ValueError(f"{path}: measurements are from different builds or architectures")
     samples = {}

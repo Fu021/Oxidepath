@@ -85,8 +85,14 @@ def protocols(certificate, key):
 
 
 def transfer_protocols(certificate, key):
-    """背压和吞吐测试额外比较同一条 TUIC 线路的拥塞控制设置。"""
+    """背压和吞吐测试额外比较同一线路下的 TUIC 拥塞控制或 XHTTP 收发模式。"""
     result = protocols(certificate, key)
+    inbound, outbound = result["vless-xhttp"]
+    for mode in ("stream-up", "stream-one"):
+        result[f"vless-xhttp-{mode}"] = (
+            inbound | {"xhttp-config": inbound["xhttp-config"] | {"mode": mode}},
+            outbound | {"xhttp-opts": outbound["xhttp-opts"] | {"mode": mode}},
+        )
     for controller in ("cubic", "bbr", "new_reno"):
         result[f"tuic-{controller}"] = tuple(
             options | {"congestion-controller": controller} for options in result["tuic"]

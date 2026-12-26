@@ -58,10 +58,10 @@ def protocols():
     }
 
 
-def listener(kind, port, tls, options, credentials):
+def listener(kind, port, tls, options, credentials, host=LOOPBACK):
     _, certificate, private_key = credentials
     names = {"ss": "shadowsocks", "socks5": "socks"}
-    result = {"name": "server", "type": names.get(kind, kind), "listen": LOOPBACK, "port": port} | options
+    result = {"name": "server", "type": names.get(kind, kind), "listen": host, "port": port} | options
     if tls:
         result |= {"certificate": certificate.read_text(), "private-key": private_key.read_text()}
     return result
@@ -72,17 +72,22 @@ def growth(before, during, after, count):
     return {"before": before, "connected": during, "disconnected": after, "kib_per_connection": round(kib, 1)}
 
 
-def measure_relays(binary, reference, protocol, credentials, extra, burst_bytes=0):
+def relay_config(protocol, credentials, extra, relay_host):
     kind, tls, options, client_options = protocols()[protocol]
-    server, ready, proxy = available_ports(3)
+    server, ready, proxy = available_ports(3, dualstack=relay_host == "::1")
     service = extra | {
-        "mixed-port": ready, "listeners": [listener(kind, server, tls, options, credentials)], "rules": ["MATCH,DIRECT"],
+        "mixed-port": ready, "listeners": [listener(kind, server, tls, options, credentials, relay_host)], "rules": ["MATCH,DIRECT"],
     }
     node = {
-        "name": "node", "type": kind, "server": LOOPBACK, "port": server,
+        "name": "node", "type": kind, "server": relay_host, "port": server,
         "sni": "anytls.test", "servername": "anytls.test", "skip-cert-verify": True,
     } | client_options
     config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,node"]}
+    return service, config, ready, proxy
+
+
+def measure_relays(binary, reference, protocol, credentials, extra, burst_bytes=0, relay_host=LOOPBACK):
+    service, config, ready, proxy = relay_config(protocol, credentials, extra, relay_host)
     with origin() as target, running_process(binary, json.dumps(service), ready) as (_, process), running_process(
         reference, json.dumps(config), proxy
     ):
@@ -117,6 +122,8 @@ def main():
     parser.add_argument("--protocol", nargs="+", choices=protocols(), help="run these protocols only")
     parser.add_argument("--burst-bytes", type=int, default=0,
                         help="Download then upload this many bytes on each established tunnel.")
+    parser.add_argument("--relay-host", choices=(LOOPBACK, "::1"), default=LOOPBACK,
+                        help="Loopback address between the two proxies. SOCKS, silent and origin connections stay on IPv4.")
     parser.add_argument("--reference-archive", type=Path)
     args = parser.parse_args()
     if not 0 <= args.burst_bytes <= 0xffffffff:
@@ -132,6 +139,7 @@ def main():
         report = {
             "machine": platform.machine(),
             "binaries": {name: describe(path) for name, path in binaries.items()},
+            "relay_host": args.relay_host,
             "relays": {},
             "silent": {},
             "failures": [],
@@ -140,7 +148,8 @@ def main():
             for name, binary in binaries.items():
                 extra = EXTRA.get(name, {})
                 measurements = {
-                    "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra, args.burst_bytes),
+                    "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra,
+                                                     args.burst_bytes, args.relay_host),
                 }
                 if protocol not in ("hysteria2", "tuic"):
                     measurements["silent"] = lambda: measure_silent(binary, protocol, credentials, extra)

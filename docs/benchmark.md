@@ -4,7 +4,7 @@
 
 ## 当前重点
 
-**alpha.9 四核 ARM64 回环实测。** 与 alpha.8 同机比较，48 项的吞吐比值几何平均提高 3.7%，每 GiB 的 CPU 时间降低 3.7%，采样峰值 RSS 增加 1.3%。VMess 的提升集中在接收方向。完整配置下，1,000 条连接下载期间的峰值为 36.5 MiB，断开 28 秒后为 31.3 MiB。[四方原始数据与复算方法](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/)
+**alpha.10 四核 ARM64 回环实测。** 与 alpha.9 同机比较，48 项的吞吐比值几何平均增加 0.6%，每 GiB 的 CPU 时间降低 0.1%，采样峰值 RSS 增加 1.8%。完整配置下，1,000 条连接下载期间的峰值为 36.8 MiB，断开 28 秒后为 31.6 MiB。[四方原始数据与复算方法](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/)
 
 双架构数值依次为 x86-64、ARM64。优先观察吞吐、单位流量 CPU、RSS 和尾延迟，包体积只记录。
 
@@ -81,6 +81,15 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 两种角色下，每条连接先下载 1,000 字节，500 条全部建立后等 3 秒，按此时的匿名内存增量计算每条连接的开销。指定 `--burst-bytes` 后，按每批 100 条连接各下载一次指定字节数，再用相同负载上传。上传需要源站确认收齐，避免只测到本地写入缓冲区。记录下载和上传完成时（`downloaded`、`uploaded`）、各保持 3 秒后（`download_settled`、`settled`）和全部断开 28 秒后（`disconnected`）的内存。
 
 服务端基准在建连或最初 1,000 字节下载失败时允许单条连接最多尝试 5 次。成功建立整组后，`connection_retries` 给出重试次数，新版脚本的 `retry_details` 另列连接序号、失败的尝试序号和异常。客户端基准失败时整组重测一次，首次失败记入 `retried`。重试没有增加用于计算单条连接开销的分母。
+
+两个代理和回环源站在同一台机器时，不同目的端口的 TCP 连接可能共用同一个本地地址和端口。若到达代理服务端的来源恰好与它正在使用的直连出站地址相同，回环检测会拒绝新连接。`bench_memory.py --suite connections` 与 `bench_memory_inbound.py` 默认沿用 IPv4 回环。两者都可以加 `--relay-host ::1` 做对照，只让代理间的隧道走 IPv6，保持 SOCKS5 客户端、源站与沉默连接使用 IPv4。直连场景没有中间隧道。报告的 `relay_host` 给出选用的地址。
+
+[`check_tunnel_retries.py`](../benchmarks/check_tunnel_retries.py) 复用这两套配置，轮换客户端和服务端，另一端始终为固定版。它依次尝试打开指定数量的连接，每条先下载 1,000 字节，失败不重试，最后让所有成功的连接再下载 32 字节。发生失败时只检查这次尝试新增的服务端日志，记录是否拒绝回环、拒绝日志中的来源是否与尝试开始时源站的活跃对端相同，以及源站新接收的连接数。默认一组有 26 次失败就停止新增连接，仍检查已连通的连接。该检查用于归因，不参与吞吐和内存汇总。
+
+```sh
+python3 -B benchmarks/check_tunnel_retries.py candidate=target/release/oxidepath \
+  --protocol vmess --count 1000 --rounds 4
+```
 
 1,000 条连接的下载和 500 条连接的追加传输都在开始时、传输期间每约 50 毫秒及每批完成时采样。`download_peak` 和 `upload_peak` 分别保存两个方向上 RSS 最大的样本，每个采样点的 `peak_rss_mib` 是该进程从启动到采样时的历史峰值。传输不完整的轮次不计为有效结果。配置和连接测量报告里的 `geosite_sha256` 可用于核对加载的规则库。
 
@@ -168,6 +177,19 @@ alpha.4 同批性能数据为 8 轮中位数：
 | 完整配置，连接全部断开后 | 97.8 | 37.4 | 31.2 | 31.3 |
 | 完整配置，重载 10 次 | 93.3 | 84.2 | 38.4 | 39.6 |
 
+#### alpha.10 的完整配置与重载
+
+2026-12-26 在同一台四核 ARM64 主机上，用相同配置对照固定版 mihomo、锁定版 meow-rs、alpha.9 和 alpha.10 发布前的优化构建。单位为 MiB。最简配置取十次启动后第 8 秒的中位数，其他行来自同一轮完整配置测试。每条连接下载 2,000,000 字节，全部下载完成后保留连接，再统一断开。最后一次断开 28 秒后读回落值。[原始数据](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/)
+
+| 场景 | mihomo | meow-rs | alpha.9 | alpha.10 |
+| --- | ---: | ---: | ---: | ---: |
+| 最简配置，空闲 | 37.3 | 15.1 | 15.5 | 16.1 |
+| 完整配置，空闲 | 80.3 | 55.0 | 29.0 | 29.5 |
+| 完整配置，1,000 条连接下载期间的采样峰值 | 99.2 | 179.8 | 36.3 | 36.8 |
+| 完整配置，1,000 条连接下载后 | 99.2 | 179.8 | 36.3 | 36.8 |
+| 完整配置，连接全部断开后 | 99.8 | 40.5 | 31.3 | 31.6 |
+| 完整配置，重载 10 次 | 91.5 | 84.5 | 38.6 | 38.3 |
+
 ### 最简配置的启动内存
 
 记录进程 RSS 时，匿名内存和可执行文件的驻留页都算在内。[alpha.9 的首次测量](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/memory.json)中，最简配置下候选程序空闲时的 RSS 达到 40.1 MiB，其中匿名内存只有 1.7 MiB。四个程序以相同配置重新启动，轮换次序，[第一组五轮](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/idle.jsonl)和[第二组五轮](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/idle-repeat.jsonl)共 10 轮。下表取每次混合端口就绪 8 秒后的读数，单位 MiB。
@@ -190,6 +212,19 @@ install -Dm 0755 target/release/oxidepath tmp/installed/oxidepath
 python3 benchmarks/bench_idle_rss.py candidate=target/release/oxidepath \
     installed=tmp/installed/oxidepath --rounds 128 --wait 0.2 > idle-files.jsonl
 ```
+
+再加上 `--scenario nodes` 可只加载与内存测试相同的 300 个节点和一个手动选择组。两种配置分开保存，`readme_tables.py` 会拒绝把节点配置混入最简配置。判断 RSS 波动时同时看匿名内存、代码段的驻留页数和 `FilePmdMapped`，不能只按映射的起点是否对齐来判断是否使用了大页。
+
+```sh
+python3 benchmarks/bench_idle_rss.py alpha9=/path/to/alpha.9/oxidepath \
+    candidate=target/release/oxidepath --scenario nodes --meow /path/to/meow \
+    --rounds 8 > idle-nodes-all.jsonl
+python3 benchmarks/bench_idle_rss.py alpha9=/path/to/alpha.9/oxidepath \
+    candidate=target/release/oxidepath --scenario nodes --rounds 128 --wait 0.25 \
+    > idle-nodes-pair.jsonl
+```
+
+alpha.10 的 300 节点场景首次记录到 29.3 MiB 空闲 RSS，其中匿名内存为 2.8 MiB。四方各复测 8 次，监听就绪 8 秒后 RSS 中位数依次为 mihomo 42.3、meow-rs 18.4、alpha.9 20.8、alpha.10 21.3 MiB。另做两轮各 128 次短启动，每轮都在同一个候选程序上测到 4 次 29.4 MiB，主要变化在可执行段的驻留页。按打包脚本复制的同一程序 128 次均为 21.3～21.4 MiB。[各轮原始记录和映射明细](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/#300-个节点的启动内存)
 
 ### 500 条连接双向传输后的内存
 
@@ -431,6 +466,22 @@ python3 benchmarks/bench_transport_syscalls.py --udp-passes 8 --udp-passes 1024 
     main=<基线路径> candidate=<候选路径> > udp-calls.jsonl
 ```
 
+#### 分开测量 XHTTP 的上传模式
+
+`vless-xhttp` 保留 HTTP/2 下的默认选项。固定版和 Oxidepath 都使用 `packet-up`。每次 POST 默认最多发送 1,000,000 字节，相邻请求至少间隔 30 毫秒。该设置即使不计其他开销，也会把持续上传的速率限制在约 0.27 Gbit/s。比较时要区分发送间隔和程序本身的处理开销。
+
+`vless-xhttp-stream-up` 和 `vless-xhttp-stream-one` 在两端明确使用同一种流式模式。上行与下行分别使用两个请求，或共用一个请求。其余选项与默认证书、路径、HTTP/2 设置相同。先用慢读和随机长度写入检查上传、下载各 24 MiB 的完整性，再独立计时。详细用法见[使用指南](usage.md)。
+
+```sh
+python3 compat/backpressure_cases.py --candidate target/release/oxidepath \
+    --only vless-xhttp vless-xhttp-stream-up vless-xhttp-stream-one
+python3 benchmarks/bench_transports.py --protocols vless-xhttp-stream-up,vless-xhttp-stream-one \
+    --rounds 3 --settle-seconds 3 meow=/path/to/meow baseline=/path/to/previous \
+    candidate=target/release/oxidepath > xhttp-stream.jsonl
+```
+
+流式模式的结果单独列出，不加入默认的 48 项汇总。
+
 #### 给 QUIC 链路增加固定时延
 
 在支持非特权用户命名空间、网络命名空间和 netem 的 Linux 上，可以用 `--udp-rtt-ms` 比较 Hysteria2 和 TUIC。需要 `unshare`、`ip`、`tc` 和已经下载的固定版压缩包。下例给两个方向各加 25 毫秒，每个方向传 64 MiB。
@@ -514,6 +565,31 @@ VMess 客户端下载从 alpha.8 的 3.00 提高到 4.28 Gbit/s，服务端接�
 Hysteria2 客户端上传和服务端下载比 alpha.8 快 6.1% 和 4.7%，仍比 mihomo 慢约 16%。这两个方向消耗的 CPU 时间比 mihomo 少 12%～14%。回环的吞吐差距不能直接用来推断跨地区线路上的表现。
 
 TUIC 和 Trojan WebSocket 服务端各有一轮在下载前的 RSS 已超过 42 MiB，保留了原样本。三轮下载峰值的中位数分别为 26.9、22.7 MiB。传输测试没有记录映射明细，无法判断这两次空闲内存偏高的原因。
+
+##### alpha.10
+
+2026-12-26 在同一台四核 ARM64 主机上复测。每格依次为 mihomo / meow-rs / alpha.9 / alpha.10。每次单向传输 1 GiB，取三轮吞吐中位数（Gbit/s）。峰值 RSS 一列取同一协议下所有有效峰值样本的中位数。锁定版 meow-rs 在这组配置下完成 26 项，其余项留空。[原始记录和复算命令](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/)
+
+| 协议 | 客户端下载 | 客户端上传 | 服务端下载 | 服务端上传 | 峰值 RSS（MiB） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| VLESS Vision | 4.05 / 4.59 / 4.35 / 4.45 | 3.68 / 3.82 / 3.39 / 3.58 | 3.96 / 4.15 / 3.99 / 3.84 | 3.54 / 4.39 / 4.28 / 4.37 | 44 / 16 / 22 / 23 |
+| VLESS gRPC | 1.70 / 2.23 / 1.81 / 1.80 | 2.21 / 2.33 / 2.74 / 2.58 | 1.73 / — / 2.76 / 2.87 | 2.20 / — / 2.47 / 2.51 | 47 / 40 / 26 / 25 |
+| VLESS XHTTP | 1.62 / 2.03 / 1.73 / 1.71 | 0.24 / 2.24 / 0.24 / 0.24 | 1.60 / — / 2.57 / 2.83 | 0.24 / — / 0.24 / 0.24 | 50 / 30 / 27 / 27 |
+| VMess | 3.19 / 2.49 / 3.88 / 4.33 | 3.29 / 3.34 / 3.36 / 3.31 | 3.41 / — / 3.32 / 3.31 | 3.37 / — / 4.30 / 4.36 | 45 / 15 / 20 / 21 |
+| VMess WebSocket | 3.18 / 2.62 / 4.00 / 4.06 | 2.83 / 1.68 / 2.82 / 2.81 | 3.24 / — / 3.09 / 3.12 | 2.78 / — / 3.91 / 3.80 | 46 / 16 / 21 / 21 |
+| Trojan | 4.27 / 3.47 / 4.43 / 4.80 | 4.22 / 4.16 / 4.18 / 4.17 | 4.19 / — / 4.30 / 4.19 | 4.22 / — / 4.44 / 4.61 | 43 / 15 / 22 / 22 |
+| Trojan WebSocket | 3.54 / 4.27 / 4.85 / 4.81 | 3.75 / 2.86 / 3.89 / 3.83 | 3.52 / — / 3.55 / 3.51 | 3.70 / — / 4.70 / 3.91 | 44 / 17 / 22 / 23 |
+| AnyTLS | 3.74 / 3.79 / 4.51 / 3.86 | 3.81 / 4.08 / 3.81 / 3.83 | 3.77 / 4.27 / 4.02 / 3.98 | 3.63 / 4.58 / 3.63 / 3.83 | 43 / 18 / 24 / 24 |
+| TrustTunnel | 1.66 / — / 1.73 / 1.69 | 2.19 / — / 2.48 / 2.30 | 1.64 / — / 2.84 / 2.82 | 2.26 / — / 2.45 / 2.48 | 46 / — / 25 / 25 |
+| Hysteria2 | 1.62 / 1.52 / 1.95 / 1.93 | 1.51 / 0.39 / 1.27 / 1.34 | 1.61 / — / 1.47 / 1.46 | 1.58 / — / 1.87 / 1.94 | 51 / 36 / 34 / 33 |
+| TUIC | 1.63 / — / 1.97 / 1.83 | 1.60 / — / 1.75 / 1.75 | 1.66 / — / 1.70 / 1.74 | 1.65 / — / 1.88 / 1.88 | 52 / — / 25 / 26 |
+| Shadowsocks 2022 | 5.71 / 4.19 / 4.71 / 5.15 | 5.74 / 5.06 / 5.51 / 5.32 | 5.70 / 4.39 / 4.35 / 5.52 | 5.09 / 4.64 / 5.07 / 5.34 | 42 / 15 / 20 / 20 |
+
+alpha.10 的吞吐、单位流量 CPU 时间、峰值 RSS 和关闭连接 3 秒后的 RSS 相对 mihomo 的比值几何平均依次为 110.00%、87.07%、52.35% 和 51.41%。48 项中有 47 项的吞吐达到 mihomo 的 90% 以上。
+
+VMess 的 IPv4 内存测试中，alpha.9 和候选客户端各重测了一组，候选服务端累计重试 78 次。另测发现，当两段回环连接复用同一本地端口时，固定版服务端会拒绝新连接。原测未同时保存服务端日志，不能逐次归因。只让代理之间走 IPv6 回环后，候选程序两种角色都一次完成 500 条连接，客户端和服务端的峰值分别为 24.5 和 43.0 MiB，与原测都相差 0.1 MiB。主表保留原测。详见[重试对照](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/#vmess-连接重试与回环对照)。
+
+三轮主测中，Trojan WebSocket 服务端接收、AnyTLS 客户端下载比 alpha.9 慢 16.8%、14.4%，Shadowsocks 2022 服务端下载快 26.9%。这三项在轮换顺序再测四轮后分别快 8.1%、0.1% 和 1.9%。[补测的 12 项](../benchmarks/results/2026-12-26-linux-aarch64-alpha10/#吞吐波动与系统调用)合计与 alpha.9 相差不到 1%，单项涨跌没有在复测中稳定重现。
 
 ### AnyTLS 下载转发实验
 
