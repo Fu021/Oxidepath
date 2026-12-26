@@ -10,6 +10,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 - `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux TUN 将接口读入的 IP 包交给 Rust 用户态栈。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。`inbound/tun/route.rs` 管理策略路由，`inbound/tun/redirect.rs` 管理 nftables 自动重定向及规则集更新并复用 REDIRECT TCP 入站，`egress.rs` 为出站、DNS 和下载套接字提供出口选择和标记模式下的绕过标记。
 - `tunnel/` 统一目标归一化、路由和连接统计。`rules/` 匹配规则并管理规则集，`dns/` 管理解析、缓存和 fake-IP 映射，`outbound/` 处理出站协议、代理组和节点订阅。
+- 配置或订阅中首次出现需要进程随机源的指定出站类型时，`outbound/mod.rs` 的 `prepare_random_source` 在 Tokio 阻塞线程池中调用一次 AWS-LC 的随机数接口。调用只为提前完成库的首次初始化，监听器不会等待它返回。实际拨号仍向库请求新的随机数，并自行处理失败。
 - 代理订阅、规则集和地理数据库共享下载实现。启动、刷新和重载按对应快照使用出站、规则与 DNS。完整重载与订阅刷新互斥。`runtime.rs` 在初始化订阅前发布新快照并释放监听器锁，允许 PATCH 更新刚发布的配置。新旧快照共享加载状态，以便对新建 TCP 转发和存量 UDP 会话执行相同的暂停策略。
 - 行为差分放在 `compat/`，共用的回环服务夹具放在 `examples/`，基准脚本和逐轮原始结果分别放在 `benchmarks/` 和 `benchmarks/results/`。测试范围和入口见[兼容性矩阵](../compat/README.md)。
 
@@ -73,6 +74,12 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `component/updater/update_core.go` | `controller/upgrade.rs` 查询 Oxidepath 发布、校验并替换可执行文件，下载经 `rules/provider/remote.rs` 走规则并只信任 `outbound/tls.rs` 内嵌的 Mozilla 根证书 |
 | `ntp/`、`ntp/ntp/` | `ntp.rs` 保存时钟偏差并运行同步任务，经 `dns::proxy_datagram_exchange` 走拨号代理。协议时间戳与 rustls 证书检查通过 `ntp::unix_seconds` 和 `ntp::time_provider` 读取校正后的时间 |
 | `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/mod.rs` 解析出站选择，`group.rs`、`load_balance.rs` 实现组策略，`provider.rs` 管理订阅成员和附加测速地址，`health.rs` 限制后台检查的总并发并记录各地址的状态。每轮使用同一批成员，逐项生成任务，刷新后的下一轮使用新成员 |
+
+## UDP 拨号链
+
+`outbound/packet.rs` 为 SOCKS5 的 UDP 前置代理和 DNS 上游提供相同的节点收发接口。调用方负责协议特有的回包校验。`outbound/socks5.rs` 在建立控制连接后按协商出的中继地址选择拨号路径。连续的 SOCKS5 前置代理按层封装地址头，最靠近本机的一跳可以使用直连套接字，也可以使用其他节点的 UDP 关联。
+
+`inbound/socks5_udp.rs` 持有应用会话、控制连接和各跳的统计记录。经过普通路由的 UDP 请求仍检查节点和代理组的 UDP 开关。显式指定的 SOCKS5 出站拨号链按前置节点的实际协议能力建立关联。需要直接操作套接字的其他协议仍走单独的建链入口。
 
 ## WireGuard 设备启动与会话确认
 

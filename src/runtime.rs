@@ -261,6 +261,7 @@ impl Snapshot {
         loading: Arc<AtomicBool>,
         runtime: Weak<Runtime>,
     ) -> Self {
+        config.outbounds.prepare_random_source();
         config.dns_runtime = runtime;
         config.configure_egress();
         log_applied(&config);

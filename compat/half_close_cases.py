@@ -21,7 +21,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from anytls_shadowtls_cases import handshake_origin  # noqa: E402
-from backpressure_cases import LOOPBACK, PASSWORD, UUID, protocols  # noqa: E402
+from backpressure_cases import LOOPBACK  # noqa: E402
+from transport_fixtures import PASSWORD, UUID, protocols  # noqa: E402
 from reality_cases import keypair  # noqa: E402
 from websocket_frame_cases import Watched, enter, entrance, receive_until  # noqa: E402
 

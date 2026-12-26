@@ -5,7 +5,7 @@ import socket
 import socketserver
 from urllib.parse import urlencode
 
-from connection_cases import wait_snapshot
+from connection_cases import udp_chain, wait_snapshot
 from controller_cases import LOOPBACK, SECRET, request
 from group_cases import select, selector
 from hysteria2_cases import rejects
@@ -160,7 +160,6 @@ def exercise_pairs(results, binary, running_service, socks_address):
         origin6 = stack.enter_context(stream_origin("::1"))
         udp6 = stack.enter_context(udp_socket("::1", timeout=3))
         ready = stack.enter_context(stream_origin())
-        sender = stack.enter_context(udp_socket(timeout=3))
         proxy, controller = available_ports(2)
         proxies = [
             node(label, servers[label][1], cipher=cipher, obfs=obfs, protocol=protocol,
@@ -187,6 +186,7 @@ def exercise_pairs(results, binary, running_service, socks_address):
             results["ssr-view"] = {
                 field: view.get(field) for field in ("name", "type", "udp", "uot", "xudp", "tfo", "mptcp")
             }
+            routes = {}
             for label, *_ in WORKING:
                 greeting = GreetingOrigin.greeting
                 origin, key = origins[label], f"ssr-{label}-"
@@ -195,6 +195,8 @@ def exercise_pairs(results, binary, running_service, socks_address):
                     stream_probe(proxy, TARGET, origin, b"ssr-domain", greeting=greeting),
                     stream_probe(proxy, LOOPBACK, origin, b"~ssr-half-close", half_close=True, greeting=greeting),
                 ]
+                # 每个节点使用独立的源端口，避免复用第一个节点的 UDP 会话。
+                sender = stack.enter_context(udp_socket(timeout=3))
                 udp_origin = udp_origins[label]
                 address = socks_address(*udp_origin.getsockname())
                 try:
@@ -206,8 +208,11 @@ def exercise_pairs(results, binary, running_service, socks_address):
                     }
                 except (TimeoutError, AssertionError):
                     results[key + "udp"] = False
+                routes[label] = udp_chain(controller, sender)
                 results[key + "wire"] = summary(*servers[label])
+            results["ssr-udp-routes"] = routes
             results["ssr-tcp-ipv6"] = stream_probe(proxy, "::1", origin6, b"ssr-ipv6")
+            sender = stack.enter_context(udp_socket(timeout=3))
             address6 = socks_address(*udp6.getsockname()[:2])
             try:
                 results["ssr-udp-ipv6"] = bool(round_trip(sender, proxy, udp6, address6, address6, b"ipv6"))
@@ -271,7 +276,7 @@ def exercise_ssr_links(binary, running_service, socks_address):
                    users=USERS, hosts={TARGET: LOOPBACK}) as (server, upstream),
         stream_origin(handler=GreetingOrigin) as origin,
         stream_origin() as ready,
-        udp_socket(timeout=3) as sender,
+        ExitStack() as sessions,
         udp_socket(timeout=3) as target,
     ):
         proxy, controller = available_ports(2)
@@ -298,7 +303,9 @@ def exercise_ssr_links(binary, running_service, socks_address):
                 results[prefix + provider + "-tcp"] = stream_probe(
                     proxy, TARGET, origin, b"ssr-link", greeting=GreetingOrigin.greeting,
                 )
+                sender = sessions.enter_context(udp_socket(timeout=3))
                 results[prefix + provider + "-udp"] = bool(round_trip(sender, proxy, target, address, address))
+                results[prefix + provider + "-udp-chain"] = udp_chain(controller, sender)
             observed = summary(server, upstream)
             results[prefix + "params"] = {
                 "hosts": observed["http"]["hosts"], "headers": observed["http"]["headers"],

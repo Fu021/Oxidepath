@@ -20,15 +20,16 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Network, Target, dial_server, dial_via_proxy,
+        BoxedProxyStream, Network, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         go_error::read_full,
         inner, reach_server, select_dialer,
         statistics::{Guard, make_id},
+        uot, with_dialer_path,
     },
 };
 
 use super::{
-    Dialing, Entry, Policy, encode_socks_address,
+    Dialing, Entry, PacketTransport, Policy, encode_socks_address,
     tls::{self, Stream},
 };
 
@@ -78,8 +79,8 @@ pub(crate) struct Socks5 {
     tls: Option<tls::Client>,
 }
 
-pub(crate) struct Socks5Association {
-    pub datagrams: Socks5Datagrams,
+pub(crate) struct Socks5Association<D = Socks5Datagrams> {
+    pub datagrams: D,
     pub control: Socks5Controls,
 }
 
@@ -88,7 +89,12 @@ pub(crate) struct Socks5Datagrams {
     /// The relay of an unconnected socket, which accepts datagrams from any source like mihomo's
     /// SOCKS5 packet connection.
     relay: Option<SocketAddr>,
-    relay_headers: Vec<u8>,
+    headers: RelayHeaders,
+}
+
+#[derive(Default)]
+struct RelayHeaders {
+    prefix: Vec<u8>,
     outer_header_len: usize,
     accounting: Vec<RelayAccounting>,
 }
@@ -103,53 +109,37 @@ impl Socks5Datagrams {
         &self.socket
     }
 
-    fn frame<'a>(&self, packet: &'a [u8]) -> Cow<'a, [u8]> {
-        if self.relay_headers.is_empty() {
-            return Cow::Borrowed(packet);
-        }
-        let mut frame = Vec::with_capacity(self.relay_headers.len() + packet.len());
-        frame.extend_from_slice(&self.relay_headers);
-        frame.extend_from_slice(packet);
-        Cow::Owned(frame)
-    }
-
-    fn uploaded(&self, size: usize) {
-        for relay in &self.accounting {
-            relay.guard.uploaded(size.saturating_sub(relay.header_size));
-        }
-    }
-
     pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        let frame = self.frame(packet);
+        let frame = self.headers.frame(packet);
         let size = match self.relay {
             Some(relay) => self.socket.send_to(&frame, relay).await?,
             None => self.socket.send(&frame).await?,
         };
-        self.uploaded(size);
+        self.headers.uploaded(size, 0);
         Ok(size)
     }
 
     pub(crate) fn try_send(&self, packet: &[u8]) -> io::Result<usize> {
-        let frame = self.frame(packet);
+        let frame = self.headers.frame(packet);
         let size = match self.relay {
             Some(relay) => self.socket.try_send_to(&frame, relay)?,
             None => self.socket.try_send(&frame)?,
         };
-        self.uploaded(size);
+        self.headers.uploaded(size, 0);
         Ok(size)
     }
 
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.relay_headers.is_empty() {
+        if self.headers.prefix.is_empty() {
             return self.socket.recv(buffer).await;
         }
         loop {
             let size = self.socket.recv(buffer).await?;
-            if buffer[..size].starts_with(&self.relay_headers) {
-                for relay in &self.accounting {
+            if buffer[..size].starts_with(&self.headers.prefix) {
+                for relay in &self.headers.accounting {
                     relay.guard.downloaded(size - relay.header_size);
                 }
-                let prefix = self.relay_headers.len();
+                let prefix = self.headers.prefix.len();
                 buffer.copy_within(prefix..size, 0);
                 return Ok(size - prefix);
             }
@@ -159,34 +149,110 @@ impl Socks5Datagrams {
     /// Receives a datagram while requiring outer chained relay headers to match
     /// and stripping the innermost SOCKS5 header regardless of its source address.
     pub async fn recv_any_source(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.relay_headers.is_empty() {
-            return self.socket.recv(buffer).await;
-        }
-        let outer = &self.relay_headers[..self.outer_header_len];
         loop {
             let size = self.socket.recv(buffer).await?;
-            if !buffer[..size].starts_with(outer) {
-                continue;
+            if let Some(data) = self.headers.strip_relay(&buffer[..size]) {
+                let len = data.len();
+                if len != size {
+                    buffer.copy_within(size - len..size, 0);
+                }
+                return Ok(len);
             }
-            let inner = &buffer[self.outer_header_len..size];
-            let Some((_, payload)) = inner
-                .strip_prefix(&[0, 0, 0])
-                .and_then(crate::outbound::shadowsocks::decode_datagram)
-            else {
-                continue;
+        }
+    }
+}
+
+impl RelayHeaders {
+    fn frame<'a>(&self, packet: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.prefix.is_empty() {
+            return Cow::Borrowed(packet);
+        }
+        let mut frame = Vec::with_capacity(self.prefix.len() + packet.len());
+        frame.extend_from_slice(&self.prefix);
+        frame.extend_from_slice(packet);
+        Cow::Owned(frame)
+    }
+
+    fn uploaded(&self, size: usize, extra: usize) {
+        for relay in &self.accounting {
+            let bytes = if relay.header_size == 0 {
+                size + extra
+            } else {
+                size.saturating_sub(relay.header_size)
             };
-            let payload_len = payload.len();
-            let start = size - payload_len;
-            for relay in &self.accounting {
-                let bytes = if relay.header_size <= self.outer_header_len {
-                    size - relay.header_size
-                } else {
-                    payload_len
-                };
-                relay.guard.downloaded(bytes);
+            relay.guard.uploaded(bytes);
+        }
+    }
+
+    // 最内层 SOCKS5 中继可以换源，外层仍须逐字节匹配协商出的地址。
+    fn strip_relay<'a>(&self, packet: &'a [u8]) -> Option<&'a [u8]> {
+        let size = packet.len();
+        let payload = if self.prefix.is_empty() {
+            packet
+        } else {
+            let inner = packet.strip_prefix(&self.prefix[..self.outer_header_len])?;
+            crate::outbound::shadowsocks::decode_datagram(inner.strip_prefix(&[0, 0, 0])?)?.1
+        };
+        for relay in &self.accounting {
+            let bytes = if relay.header_size <= self.outer_header_len {
+                size - relay.header_size
+            } else {
+                payload.len()
+            };
+            relay.guard.downloaded(bytes);
+        }
+        Some(payload)
+    }
+}
+
+pub(crate) type Socks5Outbound = Socks5Association<Socks5Relay>;
+
+// 只有 SOCKS5 出站需要通用报文代理。底层 QUIC、WireGuard 等仍使用裸套接字接口。
+pub(crate) enum Socks5Relay {
+    Socket(Socks5Datagrams),
+    Proxy(ProxiedRelay),
+}
+
+pub(crate) struct ProxiedRelay {
+    proxy: PacketTransport,
+    relay: SocketAddr,
+    headers: RelayHeaders,
+    upload_overhead: usize,
+}
+
+impl From<Socks5Association> for Socks5Outbound {
+    fn from(association: Socks5Association) -> Self {
+        Self {
+            datagrams: Socks5Relay::Socket(association.datagrams),
+            control: association.control,
+        }
+    }
+}
+
+impl Socks5Relay {
+    pub(crate) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Socket(socket) => socket.send(packet).await.map(|_| ()),
+            Self::Proxy(path) => {
+                let frame = path.headers.frame(packet);
+                Box::pin(path.proxy.send(path.relay, &frame)).await?;
+                path.headers.uploaded(frame.len(), path.upload_overhead);
+                Ok(())
             }
-            buffer.copy_within(start..size, 0);
-            return Ok(payload_len);
+        }
+    }
+
+    pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Socket(socket) => socket.recv_any_source(buffer).await,
+            Self::Proxy(path) => loop {
+                let (_, frame) = Box::pin(path.proxy.receive()).await?;
+                if let Some(data) = path.headers.strip_relay(&frame) {
+                    let size = data.len().min(buffer.len());
+                    buffer[..size].copy_from_slice(&data[..size]);
+                    return Ok(size);
+                }
+            },
         }
     }
 }
@@ -333,11 +399,55 @@ impl Socks5 {
             datagrams: Socks5Datagrams {
                 socket,
                 relay: Some(relay),
-                relay_headers: Vec::new(),
-                outer_header_len: 0,
-                accounting: Vec::new(),
+                headers: RelayHeaders::default(),
             },
             control: Socks5Controls::Direct(control),
+        })
+    }
+
+    pub(crate) async fn associate_outbound(
+        &self,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Socks5Outbound> {
+        if matches!(self.dialer_proxy.as_str(), "" | "DIRECT" | "COMPATIBLE") {
+            return self.associate(config, resolver).await.map(Into::into);
+        }
+        let (control, relay) = self.chained_control(config, resolver).await?;
+        let path = plan_chain(
+            config,
+            resolver,
+            relay,
+            &self.dialer_proxy,
+            Some((&self.id, control)),
+            true,
+        )
+        .await?;
+        let Endpoint::Proxy(entry) = path.endpoint else {
+            return path.open_socket().await.map(Into::into);
+        };
+        let adapter = entry.udp_adapter();
+        check_dialer_cycle(&self.id)?;
+        let proxy = with_dialer_path(
+            &self.id,
+            Box::pin(PacketTransport::open(config, resolver, adapter, path.relay)),
+        )
+        .await?;
+        // 固定版的 UoT v1 把地址、端口和长度也计入这一级上传，v2 只计载荷。
+        let upload_overhead = match adapter {
+            Entry::Shadowsocks(node) if matches!(node.uot, Some(uot::Version::V1)) => {
+                if path.relay.is_ipv4() { 9 } else { 21 }
+            }
+            _ => 0,
+        };
+        Ok(Socks5Association {
+            datagrams: Socks5Relay::Proxy(ProxiedRelay {
+                proxy,
+                relay: path.relay,
+                headers: path.headers,
+                upload_overhead,
+            }),
+            control: path.control,
         })
     }
 
@@ -512,13 +622,54 @@ impl Socks5 {
     }
 }
 
+enum Endpoint {
+    Socket(Option<Arc<Entry>>),
+    Proxy(Arc<Entry>),
+}
+
+struct Chain {
+    endpoint: Endpoint,
+    relay: SocketAddr,
+    headers: RelayHeaders,
+    control: Socks5Controls,
+}
+
+impl Chain {
+    async fn open_socket(self) -> io::Result<Socks5Association> {
+        let Endpoint::Socket(node) = self.endpoint else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        open_datagrams(
+            self.relay,
+            self.headers,
+            self.control,
+            node.as_deref().and_then(Entry::dialing),
+        )
+        .await
+    }
+}
+
 pub(super) async fn chained_datagrams(
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+    relay: SocketAddr,
+    dialer_name: &str,
+    initial: Option<(&str, BoxedProxyStream)>,
+) -> io::Result<Socks5Association> {
+    plan_chain(config, resolver, relay, dialer_name, initial, false)
+        .await?
+        .open_socket()
+        .await
+}
+
+async fn plan_chain(
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
     mut relay: SocketAddr,
     dialer_name: &str,
     initial: Option<(&str, BoxedProxyStream)>,
-) -> io::Result<Socks5Association> {
+    outbound: bool,
+) -> io::Result<Chain> {
     let mut controls = Vec::new();
     let mut visited = HashSet::new();
     if let Some((id, control)) = initial {
@@ -527,7 +678,8 @@ pub(super) async fn chained_datagrams(
     }
     let mut relays = Vec::new();
     let mut dialer = dialer_name.to_owned();
-    let mut socket_node = None;
+    let mut endpoint = Endpoint::Socket(None);
+    let mut accounting = Vec::new();
     loop {
         if dialer.is_empty() {
             break;
@@ -537,19 +689,40 @@ pub(super) async fn chained_datagrams(
             port: relay.port(),
         };
         let selected = select_dialer(config, &dialer, &target, Network::Udp)?;
-        if selected.udp && selected.policy.is_direct() {
+        if (outbound || selected.udp) && selected.policy.is_direct() {
             if let Policy::Proxy(entry) = selected.policy {
-                socket_node = Some(entry);
+                endpoint = Endpoint::Socket(Some(entry));
             }
             break;
         }
         let Policy::Proxy(entry) = &selected.policy else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        let Entry::Socks5(proxy) = entry.as_ref() else {
-            return Err(io::ErrorKind::Unsupported.into());
+        let adapter = if outbound {
+            entry.udp_adapter()
+        } else {
+            entry.as_ref()
         };
-        if !selected.udp || !proxy.udp {
+        let Entry::Socks5(proxy) = adapter else {
+            if !outbound {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let remote = adapter
+                .server()
+                .ok_or(io::ErrorKind::Unsupported)?
+                .host
+                .clone();
+            endpoint = Endpoint::Proxy(Arc::clone(entry));
+            if let Some(guard) = inner::register(config, selected, &target, remote, "udp") {
+                accounting.push(RelayAccounting {
+                    header_size: 0,
+                    guard,
+                });
+            }
+            break;
+        };
+        // 显式 SOCKS5 拨号代理不受普通应用 UDP 路由开关限制。
+        if !outbound && (!selected.udp || !proxy.udp) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         if !visited.insert(proxy.id.clone()) {
@@ -563,7 +736,7 @@ pub(super) async fn chained_datagrams(
         relay = next_relay;
         dialer.clone_from(&proxy.dialer_proxy);
         if dialer.is_empty() {
-            socket_node = Some(Arc::clone(entry));
+            endpoint = Endpoint::Socket(Some(Arc::clone(entry)));
         }
         let remote = proxy.server.host.clone();
         relays.push((target, selected, remote));
@@ -571,7 +744,6 @@ pub(super) async fn chained_datagrams(
 
     let mut headers = Vec::new();
     let mut outer_header_len = 0;
-    let mut accounting = Vec::new();
     // The proxy closest to the socket reads the outermost SOCKS5 header.
     for (target, selection, remote) in relays.into_iter().rev() {
         outer_header_len = headers.len();
@@ -588,18 +760,19 @@ pub(super) async fn chained_datagrams(
         .iter()
         .map(|relay| relay.guard.cancelled.clone())
         .collect();
-    open_datagrams(
+    Ok(Chain {
+        endpoint,
         relay,
-        headers,
-        outer_header_len,
-        accounting,
-        Socks5Controls::Chained {
+        headers: RelayHeaders {
+            prefix: headers,
+            outer_header_len,
+            accounting,
+        },
+        control: Socks5Controls::Chained {
             controls,
             cancelled,
         },
-        socket_node.as_deref().and_then(Entry::dialing),
-    )
-    .await
+    })
 }
 
 pub(super) async fn direct_datagrams(
@@ -608,9 +781,7 @@ pub(super) async fn direct_datagrams(
 ) -> io::Result<Socks5Association> {
     open_datagrams(
         remote,
-        Vec::new(),
-        0,
-        Vec::new(),
+        RelayHeaders::default(),
         Socks5Controls::Chained {
             controls: Vec::new(),
             cancelled: Vec::new(),
@@ -622,9 +793,7 @@ pub(super) async fn direct_datagrams(
 
 async fn open_datagrams(
     relay: SocketAddr,
-    relay_headers: Vec<u8>,
-    outer_header_len: usize,
-    accounting: Vec<RelayAccounting>,
+    headers: RelayHeaders,
     control: Socks5Controls,
     dialing: Option<&Dialing>,
 ) -> io::Result<Socks5Association> {
@@ -635,9 +804,7 @@ async fn open_datagrams(
         datagrams: Socks5Datagrams {
             socket,
             relay: None,
-            relay_headers,
-            outer_header_len,
-            accounting,
+            headers,
         },
         control,
     })
@@ -673,15 +840,17 @@ mod tests {
         let wrong_outer = header("127.0.0.1", 4001);
         let original_inner = header("127.0.0.1", 5000);
         let roamed_inner = header("127.0.0.1", 5001);
-        let mut relay_headers = outer.clone();
-        let outer_header_len = relay_headers.len();
-        relay_headers.extend_from_slice(&original_inner);
+        let mut prefix = outer.clone();
+        let outer_header_len = prefix.len();
+        prefix.extend_from_slice(&original_inner);
         let datagrams = Socks5Datagrams {
             socket: client,
             relay: None,
-            relay_headers,
-            outer_header_len,
-            accounting: Vec::new(),
+            headers: RelayHeaders {
+                prefix,
+                outer_header_len,
+                accounting: Vec::new(),
+            },
         };
         let target = datagrams.socket().local_addr().unwrap();
         let mut bad = wrong_outer;

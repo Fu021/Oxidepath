@@ -1,6 +1,6 @@
 """同一客户端地址发往不同 UDP 入站时的会话共用，与固定版对比。
 
-固定版的 UDP NAT 表只按客户端地址区分。同一个客户端套接字先后发往两个端口转发，或在混合端口
+固定版的 UDP NAT 表只按客户端地址区分。另测两个命名混合入站的出站选择。同一个客户端套接字先后发往两个端口转发，或在混合端口
 的 SOCKS5 UDP 与端口转发之间交替发送时，后到的数据报沿用首个会话的出站和连接记录，目标仍按
 各自的数据报确定，回包从最近一次收包的端口按该入站的格式发出。用例记录每个数据报的回包端口与
 内容、首个会话选中拒绝时后续数据报是否丢弃，以及控制器中 UDP 连接的数量和入站端口。
@@ -74,6 +74,38 @@ def udp_connections(controller, names):
     return sorted(found, key=json.dumps)
 
 
+def mixed_ports(binary, x, y):
+    """两条可用的命名混合入站。回包端口能变化，仍需通过控制器确认使用了哪条出站。"""
+    one, two, controller = available_ports(3, udp=True)
+    names = {x: "x", y: "y", one: "mixed-one", two: "mixed-two"}
+    config = {
+        "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
+        "proxies": [{"name": name, "type": "direct"} for name in ("first", "second")],
+        "listeners": [
+            {"name": names[port], "type": "mixed", "listen": LOOPBACK, "port": port, "udp": True, "proxy": node}
+            for port, node in ((one, "first"), (two, "second"))
+        ],
+        "rules": ["MATCH,REJECT"],
+    }
+    results = {}
+    with running_service(binary, json.dumps(config), controller):
+        wait_for_controller(controller)
+        time.sleep(0.3)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as same, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            same.bind((LOOPBACK, 0))
+            other.bind((LOOPBACK, 0))
+            results["mixed-same-source"] = [
+                exchange(same, one, b"one", names, x),
+                exchange(same, two, b"two", names, x),
+                exchange(same, two, b"three", names, y),
+            ]
+            results["mixed-same-connections"] = udp_connections(controller, names)
+            results["mixed-other-source"] = exchange(other, two, b"four", names, y)
+            results["mixed-other-connections"] = udp_connections(controller, names)
+    return results
+
+
 def exercise(binary):
     x, y = tagged_echo(b"X"), tagged_echo(b"Y")
     try:
@@ -131,6 +163,7 @@ def exercise(binary):
                     exchange(one, direct, b"one", names),
                     exchange(other, rejected, b"two", names),
                 ]
+        results.update(mixed_ports(binary, x.getsockname()[1], y.getsockname()[1]))
         return results
     finally:
         x.close()

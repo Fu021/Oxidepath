@@ -735,7 +735,10 @@ impl ProxyProvider {
     pub async fn initialize(&self, snapshot: &Snapshot) -> io::Result<()> {
         let _refresh = self.refresh.lock().await;
         let store = match &self.source {
-            Source::Inline => return Ok(()),
+            Source::Inline => {
+                super::prepare_random_source(&self.state.read().unwrap().entries);
+                return Ok(());
+            }
             Source::File(store) | Source::Http { cache: store, .. } => store,
         };
         match store.read_bytes().await.and_then(|(version, contents)| {
@@ -871,6 +874,7 @@ impl ProxyProvider {
         contents: &[u8],
     ) {
         use aws_lc_rs::digest::{SHA256, digest};
+        super::prepare_random_source(&entries);
         let hash: [u8; 32] = digest(&SHA256, contents).as_ref().try_into().unwrap();
         let mut state = self.state.write().unwrap();
         if state.hash != Some(hash) {

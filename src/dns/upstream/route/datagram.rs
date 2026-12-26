@@ -9,14 +9,8 @@ use crate::{
     dns::Resolver,
     dns::upstream::{MAX_DNS_PACKET, parse_datagram},
     egress,
-    outbound::{
-        AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
-        LocalKind, MieruAssociation, MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation,
-        Socks5Association, SsrAssociation, SudokuAssociation, TrojanAssociation,
-        TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
-        WireGuardAssociation, encode_socks_address,
-    },
-    tunnel::{Target, hysteria, hysteria2, quic, snell},
+    outbound::{Entry, LocalKind, PacketTransport, Socks5Outbound, encode_socks_address},
+    tunnel::{Target, quic},
 };
 
 pub(in crate::dns::upstream) struct Datagram {
@@ -36,30 +30,12 @@ impl quic::Datagram for Datagram {
 
 enum Transport {
     Direct(UdpSocket),
-    AnyTls(Box<AnyTlsAssociation>),
-    Hysteria(Box<hysteria::Association>),
-    Hysteria2(Box<hysteria2::Association>),
-    Mux(Box<MuxAssociation>),
-    Shadowsocks(Box<ShadowsocksAssociation>),
-    Snell(Box<snell::Association>),
     Socks5(Box<Socks>),
-    Trojan(Box<TrojanAssociation>),
-    Mieru(Box<MieruAssociation>),
-    Sudoku(Box<SudokuAssociation>),
-    Ssr(Box<SsrAssociation>),
-    GostRelay(Box<GostRelayAssociation>),
-    Ip(Box<IpAssociation>),
-    ShadowQuic(Box<ShadowQuicAssociation>),
-    TrustTunnel(Box<TrustTunnelAssociation>),
-    Tuic(Box<TuicAssociation>),
-    Vless(Box<VlessAssociation>),
-    Vmess(Box<VmessAssociation>),
-    WireGuard(Box<WireGuardAssociation>),
-    EasyTier(Box<EasyTierAssociation>),
+    Proxy(PacketTransport),
 }
 
 struct Socks {
-    association: Socks5Association,
+    association: Socks5Outbound,
     header: Vec<u8>,
     buffer: Vec<u8>,
 }
@@ -87,42 +63,12 @@ impl Datagram {
         entry: &Entry,
         address: SocketAddr,
     ) -> io::Result<Self> {
-        let resolver = routed.map(Arc::as_ref);
         let transport = match entry.udp_adapter() {
             Entry::Local(node) if node.kind == LocalKind::Direct => {
                 Transport::Direct(egress::udp_with(address, node.dialing.socket_options()).await?)
             }
-            Entry::AnyTls(proxy) => Transport::AnyTls(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Hysteria(proxy) => {
-                Transport::Hysteria(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Hysteria2(proxy) => Transport::Hysteria2(Box::new(
-                Box::pin(hysteria2::retry_handshake(|| {
-                    proxy.associate(config, routed)
-                }))
-                .await?,
-            )),
-            Entry::Mux(proxy) => Transport::Mux(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Shadowsocks(proxy) => {
-                let association = if let Some(version) = proxy.uot {
-                    proxy
-                        .associate_uot(version, address, config, routed)
-                        .await?
-                } else {
-                    let relay = proxy.datagram_endpoint(config, resolver).await?;
-                    Box::pin(proxy.associate(relay, config, routed)).await?
-                };
-                Transport::Shadowsocks(Box::new(association))
-            }
-            Entry::Snell(proxy) => {
-                Transport::Snell(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
             Entry::Socks5(proxy) => {
-                let association = Box::pin(proxy.associate(config, routed)).await?;
+                let association = Box::pin(proxy.associate_outbound(config, routed)).await?;
                 let mut header = vec![0, 0, 0];
                 encode_socks_address(
                     &Target {
@@ -137,56 +83,8 @@ impl Datagram {
                     buffer: vec![0; MAX_DNS_PACKET],
                 }))
             }
-            Entry::Trojan(proxy) => Transport::Trojan(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Tuic(proxy) => Transport::Tuic(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Vless(proxy) => Transport::Vless(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Vmess(proxy) => Transport::Vmess(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::WireGuard(proxy) => {
-                Transport::WireGuard(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::EasyTier(proxy) => {
-                Transport::EasyTier(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Mieru(proxy) => {
-                Transport::Mieru(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::GostRelay(proxy) => Transport::GostRelay(Box::new(
-                Box::pin(proxy.associate(address, config, routed)).await?,
-            )),
-            Entry::Masque(proxy) => {
-                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::OpenVpn(proxy) => {
-                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::ZeroTier(proxy) => {
-                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Tailscale(proxy) => {
-                Transport::Ip(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::ShadowQuic(proxy) => {
-                Transport::ShadowQuic(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Ssr(proxy) => {
-                Transport::Ssr(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Sudoku(proxy) => {
-                Transport::Sudoku(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::TrustTunnel(proxy) => {
-                Transport::TrustTunnel(Box::new(Box::pin(proxy.associate(config, routed)).await?))
-            }
-            Entry::Http(_) | Entry::Ssh(_) | Entry::Rematch(_) | Entry::Local(_) => {
-                return Err(io::ErrorKind::Unsupported.into());
+            adapter => {
+                Transport::Proxy(PacketTransport::open(config, routed, adapter, address).await?)
             }
         };
         Ok(Self { address, transport })
@@ -196,26 +94,8 @@ impl Datagram {
         let address = self.address;
         match &mut self.transport {
             Transport::Direct(socket) => socket.send_to(packet, address).await.map(|_| ()),
-            Transport::AnyTls(proxy) => proxy.send(address, packet).await,
-            Transport::Hysteria(proxy) => proxy.send(address, packet).await,
-            Transport::Hysteria2(proxy) => proxy.send(address, packet).await,
-            Transport::Mux(proxy) => proxy.send(address, packet).await,
-            Transport::Shadowsocks(proxy) => proxy.send(address, packet).await,
-            Transport::Snell(proxy) => proxy.send(address, packet).await,
             Transport::Socks5(proxy) => proxy.send(packet).await,
-            Transport::Trojan(proxy) => proxy.send(address, packet).await,
-            Transport::Mieru(proxy) => proxy.send(address, packet).await,
-            Transport::Ssr(proxy) => proxy.send(address, packet).await,
-            Transport::GostRelay(proxy) => proxy.send(address, packet).await,
-            Transport::Ip(proxy) => proxy.send(address, packet).await,
-            Transport::ShadowQuic(proxy) => proxy.send(address, packet).await,
-            Transport::Sudoku(proxy) => proxy.send(address, packet).await,
-            Transport::TrustTunnel(proxy) => proxy.send(address, packet).await,
-            Transport::Tuic(proxy) => proxy.send(address, packet).await,
-            Transport::Vless(proxy) => proxy.send(address, packet).await,
-            Transport::Vmess(proxy) => proxy.send(address, packet).await,
-            Transport::WireGuard(proxy) => proxy.send(address, packet).await,
-            Transport::EasyTier(proxy) => proxy.send(address, packet).await,
+            Transport::Proxy(proxy) => proxy.send(address, packet).await,
         }
     }
 
@@ -228,26 +108,8 @@ impl Datagram {
                     data.truncate(size);
                     (source, data)
                 }
-                Transport::AnyTls(proxy) => proxy.receive().await?,
-                Transport::Hysteria(proxy) => proxy.receive().await?,
-                Transport::Hysteria2(proxy) => proxy.receive().await?,
-                Transport::Mux(proxy) => proxy.receive().await?,
-                Transport::Shadowsocks(proxy) => proxy.receive().await?,
-                Transport::Snell(proxy) => proxy.receive().await?,
                 Transport::Socks5(proxy) => return proxy.receive().await,
-                Transport::Trojan(proxy) => proxy.receive().await?,
-                Transport::Mieru(proxy) => proxy.receive().await?,
-                Transport::Ssr(proxy) => proxy.receive().await?,
-                Transport::GostRelay(proxy) => proxy.receive().await?,
-                Transport::Ip(proxy) => proxy.receive().await?,
-                Transport::ShadowQuic(proxy) => proxy.receive().await?,
-                Transport::Sudoku(proxy) => proxy.receive().await?,
-                Transport::TrustTunnel(proxy) => proxy.receive().await?,
-                Transport::Tuic(proxy) => proxy.receive().await?,
-                Transport::Vless(proxy) => proxy.receive().await?,
-                Transport::Vmess(proxy) => proxy.receive().await?,
-                Transport::WireGuard(proxy) => proxy.receive().await?,
-                Transport::EasyTier(proxy) => proxy.receive().await?,
+                Transport::Proxy(proxy) => proxy.receive().await?,
             };
             if source == self.address {
                 return Ok(data);

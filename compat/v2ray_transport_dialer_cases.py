@@ -84,7 +84,7 @@ def exercise_v2ray_transport_dialer(binary, reference, running_service, socks_ad
                                 "tcp-via-dialer": dialed == ("CONNECT", f"{server_name}:{edge_port}"),
                                 "dialer": request(controller, "/proxies/Last")["body"]["dialer-proxy"],
                             }
-                            # The single-stream H2 fixture cannot serve the extra stream mihomo opens for VLESS UDP.
+                            # VLESS H2 的 UDP 回包差异单独由 vless_h2_udp_cases.py 复验。
                             if (protocol, transport) != ("vless", "h2"):
                                 address = socks_address(*target.getsockname())
                                 peer = round_trip(sender, proxy, target, address, address)

@@ -802,7 +802,7 @@ impl Bootstrap {
                     let chain = chain.clone();
                     async move {
                         cache
-                            .query(&request, |request| {
+                            .query(&request, move |request| {
                                 let servers = Arc::clone(&servers);
                                 let bootstrap = Arc::clone(&bootstrap);
                                 let resolver = Arc::clone(&resolver);
@@ -847,10 +847,13 @@ where
         .map_err(io::Error::other)?
         .into();
     // 在同一任务中推进，首次轮询时发出查询。
+    // 最后一个上游直接接收原查询，单上游无需再复制问题和 EDNS 数据。
+    let requests = std::iter::repeat_n((packet, request), servers.len());
     let mut exchanges = servers
         .iter()
-        .map(|server| {
-            let response = exchange(server.clone(), Arc::clone(&packet), request.clone());
+        .zip(requests)
+        .map(|(server, (packet, request))| {
+            let response = exchange(server.clone(), packet, request);
             timeout(DNS_TIMEOUT, response)
         })
         .collect::<FuturesUnordered<_>>();

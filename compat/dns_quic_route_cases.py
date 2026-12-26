@@ -127,6 +127,36 @@ def observe_datagram(binary, running_service, trust, nodes, relay_log, plain, ro
             )
 
 
+def socks5_dialers(binary, reference, running_service, trust, nodes, relay_log, plain):
+    """区分首跳只转发了 TCP 控制连接、直接发送报文和两条路径都经首跳。"""
+    last, = available_ports(1, udp=True)
+    settings = {"socks-port": last, "rules": ["MATCH,DIRECT"]}
+    port = plain.server_address[1]
+    results = {}
+    with running_service(reference, json.dumps(settings), last) as proxy:
+        for via in (
+            "shadowsocks", "socks5", "ss-uot", "vmess", "vless", "hysteria2", "tuic", "trojan", "anytls", "snell",
+        ):
+            routed = nodes + [{
+                "name": "Last", "type": "socks5", "server": LOOPBACK,
+                "port": last, "udp": True, "dialer-proxy": via,
+            }]
+            for kind in (("udp", "tcp") if via in ("shadowsocks", "socks5") else ("udp",)):
+                start = relay_log.stat().st_size
+                observed = observe(
+                    binary, running_service, trust, routed, proxy / "proxy.log",
+                    f"{kind}://{LOOPBACK}:{port}#Last", "Last", ["MATCH,REJECT"], port,
+                )
+                with relay_log.open("rb") as log:
+                    log.seek(start)
+                    events = [line for line in log.read().decode().splitlines() if f":{last} match " in line]
+                results[f"dns-socks5-dialer-{kind}-{via}"] = observed | {
+                    "first_tcp": any("[TCP]" in line for line in events),
+                    "first_udp": any("[UDP]" in line for line in events),
+                }
+    return results
+
+
 def exercise_dns_quic_routes(binary, reference, doq_fixture, h3_fixture, running_service):
     results = {}
     with (
@@ -154,6 +184,8 @@ def exercise_dns_quic_routes(binary, reference, doq_fixture, h3_fixture, running
                 results[f"dns-datagram-{route}"] = observe_datagram(
                     binary, running_service, trust, nodes, relay_log, plain, route,
                 )
+
+            results.update(socks5_dialers(binary, reference, running_service, trust, nodes, relay_log, plain))
 
             def h3_connections():
                 return Path(capture.name).read_text().count("xhttp-h3-accept")

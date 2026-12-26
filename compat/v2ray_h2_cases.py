@@ -16,7 +16,7 @@ from vmess_cases import UUID
 
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-DATA, HEADERS, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 4, 6, 7, 8
+DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
 END_STREAM, END_HEADERS, PADDED = 1, 4, 8
 
 
@@ -61,53 +61,60 @@ class H2TransportRelay(StreamRequestHandler):
             self.send_frame(PING, flags=1, payload=payload)
 
     def handle(self):
+        self.streams = {}
         try:
             if self.read_exact(len(PREFACE)) != PREFACE:
                 return
             self.send_frame(SETTINGS)
-            while True:
-                kind, flags, stream, payload = self.receive_frame()
-                if kind == HEADERS and flags & END_HEADERS:
-                    break
-                self.control_frame(kind, flags, payload)
-            with socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT) as upstream:
-                self.send_frame(HEADERS, END_HEADERS, stream, b"\x88")
-                self.relay_stream(upstream, stream)
-        except (BrokenPipeError, ConnectionResetError, EOFError):
+            self.relay_streams()
+        except (ConnectionError, EOFError, TimeoutError):
             return
+        finally:
+            for upstream in self.streams.values():
+                upstream.close()
 
-    def relay_stream(self, upstream, identity):
+    def relay_streams(self):
+        # 每个 HTTP/2 流连接一个独立的回环入站，不能把第二个请求的帧交给第一条连接。
         while True:
             if self.server.tls is not None and self.connection.pending():
                 ready = (self.connection,)
             else:
-                ready = select.select((self.connection, upstream), [], [], TIMEOUT)[0]
+                ready = select.select((self.connection, *self.streams.values()), [], [], TIMEOUT)[0]
             if not ready:
                 return
-            for source in ready:
-                if source is upstream:
-                    data = upstream.recv(16_384)
-                    if not data:
-                        self.send_frame(DATA, END_STREAM, identity)
-                        return
-                    self.send_frame(DATA, 0, identity, data)
+            for stream, upstream in list(self.streams.items()):
+                if upstream not in ready:
                     continue
-                kind, flags, stream, payload = self.receive_frame()
-                if kind == GOAWAY:
-                    return
-                if kind != DATA or stream != identity:
-                    self.control_frame(kind, flags, payload)
-                    continue
+                data = upstream.recv(16_384)
+                if data:
+                    self.server.requests.put((self.client_address, stream, "download"))
+                    self.send_frame(DATA, 0, stream, data)
+                else:
+                    self.send_frame(DATA, END_STREAM, stream)
+                    self.streams.pop(stream).close()
+            if self.connection not in ready:
+                continue
+            kind, flags, stream, payload = self.receive_frame()
+            if kind == GOAWAY:
+                return
+            if kind == HEADERS and flags & END_HEADERS:
+                self.streams[stream] = socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT)
+                self.server.requests.put((self.client_address, stream, "open"))
+                self.send_frame(HEADERS, END_HEADERS, stream, b"\x88")
+            elif kind == RST_STREAM and stream in self.streams:
+                self.streams.pop(stream).close()
+            elif kind == DATA and stream in self.streams:
                 if payload:
-                    if flags & PADDED:
-                        upstream.sendall(payload[1:len(payload) - payload[0]])
-                    else:
-                        upstream.sendall(payload)
+                    data = payload[1:len(payload) - payload[0]] if flags & PADDED else payload
+                    self.server.requests.put((self.client_address, stream, "upload"))
+                    self.streams[stream].sendall(data)
                     credit = len(payload).to_bytes(4, "big")
                     self.send_frame(WINDOW_UPDATE, payload=credit)
-                    self.send_frame(WINDOW_UPDATE, stream=identity, payload=credit)
-                if flags & END_STREAM:
-                    upstream.shutdown(socket.SHUT_WR)
+                    self.send_frame(WINDOW_UPDATE, stream=stream, payload=credit)
+            else:
+                self.control_frame(kind, flags, payload)
+            if kind in (HEADERS, DATA) and flags & END_STREAM and stream in self.streams:
+                self.streams[stream].shutdown(socket.SHUT_WR)
 
 
 def exercise_v2ray_h2(client, reference, running_service, socks_address):

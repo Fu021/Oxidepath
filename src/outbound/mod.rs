@@ -22,6 +22,7 @@ mod masque;
 mod mieru;
 pub(crate) mod mux;
 mod openvpn;
+mod packet;
 mod provider;
 pub(crate) use provider::subscription_info_json;
 mod reality;
@@ -68,6 +69,7 @@ use tokio_util::either::Either;
 
 pub(crate) use dialing::Dialing;
 pub(crate) use local::LocalKind;
+pub(crate) use packet::PacketTransport;
 pub(crate) use websocket::split_next_frame;
 
 type V2rayTransport<Io = TcpStream> = Either<
@@ -107,7 +109,9 @@ use shadowsocks::{Shadowsocks, ShadowsocksOptions};
 pub(crate) use shadowsocks::{ShadowsocksAssociation, ShadowsocksStream};
 use snell::{Snell, SnellOptions};
 use socks5::Socks5Options;
-pub(crate) use socks5::{Socks5, Socks5Association, Socks5Controls, Socks5Datagrams};
+pub(crate) use socks5::{
+    Socks5, Socks5Association, Socks5Controls, Socks5Datagrams, Socks5Outbound, Socks5Relay,
+};
 use ssh::{Ssh, SshOptions};
 pub(crate) use ssr::Association as SsrAssociation;
 use ssr::{Ssr, SsrOptions};
@@ -755,7 +759,47 @@ pub(crate) enum SelectError {
     UnknownMember,
 }
 
+// 首次调用可能花几十毫秒初始化 AWS-LC 的进程级随机源。随节点装载在阻塞池里
+// 提前触发一次，监听不等它结束。实际连接仍走原有 API 并独立处理错误。
+fn prepare_random_source(entries: &[Arc<Entry>]) {
+    static START: std::sync::Once = std::sync::Once::new();
+    if START.is_completed()
+        || !entries.iter().any(|entry| {
+            matches!(
+                match entry.as_ref() {
+                    Entry::Mux(proxy) => proxy.inner.as_ref(),
+                    node => node,
+                },
+                Entry::AnyTls(_)
+                    | Entry::Hysteria(_)
+                    | Entry::Hysteria2(_)
+                    | Entry::Masque(_)
+                    | Entry::OpenVpn(_)
+                    | Entry::ShadowQuic(_)
+                    | Entry::Shadowsocks(_)
+                    | Entry::Snell(_)
+                    | Entry::Sudoku(_)
+                    | Entry::Trojan(_)
+                    | Entry::TrustTunnel(_)
+                    | Entry::Tuic(_)
+                    | Entry::Vmess(_)
+            )
+        })
+    {
+        return;
+    }
+    START.call_once(|| {
+        tokio::task::spawn_blocking(|| {
+            let _ = aws_lc_rs::rand::fill(&mut [0; 1]);
+        });
+    });
+}
+
 impl Outbounds {
+    pub(crate) fn prepare_random_source(&self) {
+        prepare_random_source(&self.entries);
+    }
+
     pub fn parse(
         options: Vec<RawOutbound>,
         groups: Vec<GroupOptions>,

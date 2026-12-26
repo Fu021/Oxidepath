@@ -37,6 +37,17 @@ def wait_snapshot(port, predicate):
     raise AssertionError(f"Connection snapshot didn't converge: {current}")
 
 
+def udp_chain(controller, sender):
+    port = str(sender.getsockname()[1])
+
+    def entries(state):
+        return [entry for entry in state["connections"] or [] if entry["metadata"]["network"] == "udp"
+                and str(entry["metadata"]["sourcePort"]) == port]
+
+    entry, = entries(wait_snapshot(controller, entries))
+    return entry["chains"]
+
+
 def wait_stream_closed(port, host):
     # A client can read EOF before the proxy finishes returning the stream's
     # transport to its pool. Keep the next reuse probe strictly sequential.

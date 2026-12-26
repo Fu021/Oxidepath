@@ -174,6 +174,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。与 mihomo 相同，只有请求带 `Proxy-Connection: keep-alive` 时才保持连接，`Connection` 头不影响这一判断。与 mihomo 相同，每个请求头都按 Go 的请求读取器检查：某一行无法解析，或出现重复的 `Host`、无法解析或互相矛盾的 `Content-Length`、`chunked` 以外的 `Transfer-Encoding`、无法解析的目标地址时，HTTP 和混合端口直接断开连接，不返回错误响应，保活连接上的后续请求也是如此。`authentication` 的每项按第一个冒号拆分用户名和密码，没有冒号的条目被忽略，同名用户以最后一项为准。`Proxy-Authorization` 只读取第一个头，`Basic` 前缀不区分大小写但必须后跟一个空格，凭据按标准 Base64 解码，要求填充。HTTP 认证失败返回 403 并记 `info` 级 `Auth failed from 来源地址`，成功时记 `debug` 级 `Auth success from 来源地址 -> 用户名`。SOCKS5 TCP 握手使用用户名和密码，用户名或密码为空时认证失败，所以密码为空的条目只能用于 HTTP 和 SOCKS4。开启认证后，无论客户端提供哪些方法，都要求用户名密码认证。只支持 CONNECT 和 UDP ASSOCIATE，BIND 或未知命令会直接断开连接，不返回错误应答。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。来源限制只作用于默认端口和未设 `users` 的命名 HTTP、SOCKS 与 mixed 监听器，透明代理（redir、tproxy）和端口转发不检查来源。
 
+普通 HTTP 转发会将 `Expect: 100-continue` 传给源站。代理不主动向客户端发送 `100 Continue`，也不转发源站的 `100` 或 `103`。客户端等待后可继续发送请求体。代理可同时转发请求体和应答体。若应答已经传完而请求体仍未传完，代理会关闭这条上游连接。客户端若要继续使用保活连接，仍需先按声明的长度或分块边界发完正文，未转发的部分会被丢弃。HTTP/1.0 客户端收到的应答会沿用源站的版本，HTTP/1.1 源站可能返回分块编码的正文。
+
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
 
 控制器的 `GET /configs` 返回当前认证用户名列表，不包含密码。没有有效用户名时返回 `null`。该接口的 `etag-support` 和 `global-ua` 反映当前配置，重载后随之更新。
@@ -244,7 +246,28 @@ rules:
   - MATCH,Last
 ```
 
-串联 SOCKS5 的 UDP ASSOCIATE 时，链上的 SOCKS5 节点均须开启 `udp: true`，拨号代理也需要允许 UDP。切换 `Pick` 后，新连接使用更新的选择。
+规则直接选中的 SOCKS5 出站需要设置 `udp: true` 才能转发 UDP。使用 `dialer-proxy` 时，前一跳既要能连接 SOCKS5 服务器的 TCP 端口，也要能向该服务器返回的 UDP 中继地址收发数据。上例的 HTTP CONNECT 只能提供 TCP 通道。若要使用 UDP，可以把前一跳换成支持 UDP 的节点，例如 Shadowsocks。切换 `Pick` 后，新连接使用更新的选择。
+
+```yaml
+proxies:
+  - name: First
+    type: ss
+    server: 192.0.2.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: "replace-with-your-password"
+    udp: true
+  - name: Last
+    type: socks5
+    server: 192.0.2.20
+    port: 1080
+    udp: true
+    dialer-proxy: First
+rules:
+  - MATCH,Last
+```
+
+固定版会直接使用显式拨号代理的 UDP 能力。前一跳为 Shadowsocks 或 SOCKS5 时，即使该节点设置 `udp: false`，或包裹它的选择组设置 `disable-udp: true`，也可能转发这条链的 UDP。需要禁止此类转发时，可在前一跳服务器按 `NETWORK,UDP,REJECT` 拒绝 UDP。
 
 Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
@@ -327,6 +350,8 @@ rules:
 ```
 
 支持 `http`、`socks` 和 `mixed`。`listen` 默认是 `0.0.0.0`，本机使用时可指定回环地址。可用 `proxy` 为监听器选定出站，或用 `IN-NAME` 在规则中匹配名称。`socks` 和 `mixed` 默认启用 UDP。
+
+对比多个 SOCKS5 或混合端口的 UDP 出站时，请为每条线路保留独立的客户端源端口。只切换入站端口、复用原来的 UDP 套接字，可能继续走第一条线路，即使回包从第二个端口发出。可用 `GET /connections` 核对实际出站和入站端口。
 
 在规则模式下，监听器的 `rule` 可指向顶层 `sub-rules` 中的规则表。名称缺失或未定义时使用顶层 `rules`。选中的规则表为空或没有匹配规则时走 `DIRECT`。
 
@@ -668,6 +693,8 @@ rules:
 将 `server` 和 `port` 换成上游代理地址。上游要求认证时，填写 `username` 和 `password`。`udp: true` 为该出站启用 SOCKS5 UDP ASSOCIATE。默认关闭 UDP，UDP 流量会跳过命中该出站的规则并继续匹配。
 
 如果 TCP 正常但 UDP 一直超时，请核对上游在 UDP ASSOCIATE 应答中返回的中继地址和端口。上游在 NAT 后时，即使公网入口的 TCP 和 UDP 端口都已正确映射，也可能向客户端返回无法直达的私网地址。oxidepath 和 mihomo 都会使用这个明确指定的地址。此时应让上游返回客户端可达的中继地址和端口，或让客户端通过可达的内网连接上游。
+
+如果已有一台前置代理能访问这个私网中继，也可以按[出站拨号链](#出站拨号链)的示例设置 `dialer-proxy`。前置代理需要能同时访问 SOCKS5 控制端口和中继端口。可以先用同一条链分别测试 TCP 和 UDP，再通过控制器的 `GET /connections` 核对两跳的连接记录。
 
 设置 `tls: true` 后，TCP 转发和 UDP ASSOCIATE 的控制连接使用 TLS。UDP 数据报使用 SOCKS5 封装发送到上游中继。上游回复的中继地址为 `0.0.0.0` 或 `::` 时改用代理服务器地址，服务器名同时有 IPv4 和 IPv6 地址时取 IPv4；回复域名地址时关联失败并重试。来自任何地址的回包都会被接受；回包的保留字段、分片号或地址类型不合法时，该 UDP 会话结束，下一个数据报重新建立关联。默认使用系统信任库并按 `server` 校验证书。`name-cert-verify` 可指定证书校验名称，`fingerprint` 可固定上游发送的证书的 SHA-256 指纹，支持带冒号和不带冒号的十六进制。`skip-cert-verify: true` 跳过默认的信任链与名称校验，显式配置的名称校验或证书指纹仍然生效。
 
@@ -1781,7 +1808,7 @@ WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.header
 
 HTTP 节点使用 `network: http`。`http-opts.method` 默认是 `GET`，`http-opts.path` 默认是 `/`。可提供路径列表，并在 `http-opts.headers` 中为每个请求头提供值列表。每次连接从各列表中随机选一项。
 
-VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为候选主机名列表，默认使用 `www.example.com`，`h2-opts.path` 默认是 `/`。启用 TLS 时，客户端使用 `h2` ALPN。
+VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为候选主机名列表，默认使用 `www.example.com`，`h2-opts.path` 默认是 `/`。启用 TLS 时，客户端使用 `h2` ALPN。VLESS 选用这种传输并打开 `udp: true` 时，可用 `packet-encoding: xudp` 或 `packet-encoding: packetaddr`，同一 UDP 会话的多个目标共用一条 HTTP/2 流。
 
 gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。
 

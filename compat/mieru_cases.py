@@ -8,7 +8,7 @@ import socketserver
 from threading import Event
 import time
 
-from connection_cases import wait_snapshot
+from connection_cases import udp_chain, wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
@@ -141,8 +141,6 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
         ready = stack.enter_context(stream_origin())
         udp_origins = {label: stack.enter_context(udp_socket(timeout=3)) for label, *_ in WORKING}
         udp6 = stack.enter_context(udp_socket("::1", timeout=3))
-        sender = stack.enter_context(udp_socket(timeout=3))
-        other = stack.enter_context(udp_socket(timeout=3))
         ports = available_ports(len(pairs) + 4)
         server_ready, server_controller, proxy, controller = ports[-4:]
         taps = {
@@ -187,6 +185,7 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
             results[prefix + "view"] = {
                 field: view.get(field) for field in ("name", "type", "udp", "uot", "xudp", "tfo", "mptcp")
             }
+            routes = {}
             for label, _, client_options, _ in WORKING:
                 origin = origins[label]
                 key = f"{prefix}{label}-"
@@ -195,6 +194,8 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                     stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD),
                     stream_probe(proxy, TARGET, origin, b"mieru-domain"),
                 ]
+                # 每个节点使用独立的源端口，避免复用第一个节点的 UDP 会话。
+                sender = stack.enter_context(udp_socket(timeout=3))
                 udp_origin = udp_origins[label]
                 address = socks_address(*udp_origin.getsockname())
                 peer = round_trip(sender, proxy, udp_origin, address, address)
@@ -205,15 +206,19 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                 # The server keys UDP sessions by the underlay's address, which multiplexed
                 # associations may share at random.
                 if client_options.get("multiplexing") == "MULTIPLEXING_OFF":
+                    other = stack.enter_context(udp_socket(timeout=3))
                     results[key + "udp"]["isolated"] = round_trip(other, proxy, udp_origin, address, address) != peer
+                routes[label] = udp_chain(controller, sender)
                 if label in taps:
                     results[key + "wire"] = wire(taps[label], client_options.get("username", USER))
+            results[prefix + "udp-routes"] = routes
             # Without multiplexing every proxied connection opens its own underlay.
             before = len(taps["no-wait"].connections)
             for index in range(3):
                 stream_probe(proxy, LOOPBACK, origins["no-wait"], b"separate-%d" % index)
             results[prefix + "no-wait-underlays"] = len(taps["no-wait"].connections) - before
             results[prefix + "tcp-ipv6"] = stream_probe(proxy, "::1", origin6, b"mieru-ipv6")
+            sender = stack.enter_context(udp_socket(timeout=3))
             address6 = socks_address(*udp6.getsockname()[:2])
             results[prefix + "udp-ipv6"] = bool(round_trip(sender, proxy, udp6, address6, address6, b"ipv6"))
             results[prefix + "reject-type-rule"] = rejects(proxy, BLOCKED, origins["tcp"])

@@ -49,9 +49,12 @@ class SocksUpstream(socketserver.StreamRequestHandler):
         if command == 3:
             relay = self.server.udp_relay
             assert relay is not None
-            relay_address = socket.inet_aton(self.server.relay_address)
+            if ":" in self.server.relay_address:
+                relay_address = b"\x04" + socket.inet_pton(socket.AF_INET6, self.server.relay_address)
+            else:
+                relay_address = b"\x01" + socket.inet_aton(self.server.relay_address)
             relay_port = struct.pack("!H", relay.getsockname()[1])
-            self.wfile.write(b"\x05\x00\x00\x01" + relay_address + relay_port)
+            self.wfile.write(b"\x05\x00\x00" + relay_address + relay_port)
             self.server.requests.put((methods.hex(), authenticated, address_type, host, port))
             self.server.associations.put(self.connection)
             self.connection.settimeout(None)

@@ -37,9 +37,11 @@ from provider_group_cases import exercise_provider_group_changes
 from provider_health_cases import exercise_provider_health_batch, exercise_provider_health_refresh
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
+from observations import same_value
 from datagram_socket_cases import exercise_datagram_socket_options
 from dial_families_cases import exercise_dial_families
 from dial_retry_cases import exercise_dial_retry
+from socks5_dialer_cases import exercise_socks5_dialer
 from dialer_proxy_cases import (
     exercise_dialer_provider, exercise_dialer_proxy, exercise_dialer_proxy_metadata,
     exercise_dialer_proxy_udp,
@@ -1223,6 +1225,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_dialer_proxy, binary, running_service, check_config))
     results.update(steady(exercise_dialer_proxy_metadata, binary, running_service))
     results.update(steady(exercise_dialer_proxy_udp, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_socks5_dialer, binary, reference, running_service, socks_address))
     results.update(steady(exercise_dialer_provider, binary, running_service))
     results.update(steady(exercise_dialer_proxy_shadowsocks, binary, reference, running_service, socks_address))
     results.update(steady(exercise_dialer_proxy_ss_plugins, binary, reference, running_service, socks_address))
@@ -1473,10 +1476,12 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
 
 
 def compare(expected, actual, label):
-    if expected != actual:
-        for name in sorted(expected.keys() | actual.keys()):
-            if expected.get(name) != actual.get(name):
-                print(f"{label} {name}\n  expected {expected.get(name)}\n  observed {actual.get(name)}")
+    failed = False
+    for name in sorted(expected.keys() | actual.keys()):
+        if name not in expected or name not in actual or not same_value(expected[name], actual[name]):
+            print(f"{label} {name}\n  expected {expected.get(name, '<missing>')}\n  observed {actual.get(name, '<missing>')}")
+            failed = True
+    if failed:
         raise SystemExit(1)
 
 

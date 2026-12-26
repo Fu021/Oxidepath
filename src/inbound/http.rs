@@ -56,13 +56,77 @@ const MAX_HEADER_SIZE: usize = 32 * 1024;
 type Client<Stream> = TokioIo<Gate<BufReader<Stream>>>;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 /// The client's request body, or none when a request without one is sent again.
-type Outgoing = http_body_util::Either<Incoming, Empty<Bytes>>;
+type Outgoing = http_body_util::Either<Upload, Empty<Bytes>>;
+
+#[derive(Clone, Copy)]
+enum OriginState {
+    Busy,
+    Idle,
+    Close,
+}
+
+struct Progress {
+    answered: AtomicBool,
+    sent: AtomicBool,
+    state: watch::Sender<OriginState>,
+}
+
+// 源站可能在客户端传完正文前就给出最终响应，此时不能再复用这条上游连接。
+struct Upload {
+    body: Option<Incoming>,
+    progress: Arc<Progress>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        // 源站提前应答后，关闭上游会释放仍在上传的 Incoming。直接丢弃会让
+        // hyper 同时断开客户端。在原来的消息边界内读完余下正文，下一次请求
+        // 仍交给同一条客户端连接处理，不将迟到的数据写到任何上游。
+        if !self.progress.sent.load(Ordering::Relaxed)
+            && self.progress.answered.load(Ordering::Relaxed)
+            && let Some(mut body) = self.body.take()
+        {
+            tokio::spawn(async move {
+                while let Ok(Some(Ok(_))) = timeout(super::IDLE_TIMEOUT, body.frame()).await {}
+            });
+        }
+    }
+}
+
+impl hyper::body::Body for Upload {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let body = self.body.as_mut().unwrap();
+        let frame = Pin::new(&mut *body).poll_frame(context);
+        let complete = match &frame {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(frame))) => frame.is_trailers() || body.is_end_stream(),
+            _ => false,
+        };
+        if complete {
+            self.progress.sent.store(true, Ordering::Relaxed);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().unwrap().is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.as_ref().unwrap().size_hint()
+    }
+}
 
 struct Upstream {
     sender: SendRequest<Outgoing>,
     cancelled: watch::Receiver<bool>,
-    answered: Arc<AtomicBool>,
-    idle: Arc<watch::Sender<bool>>,
+    progress: Arc<Progress>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -74,14 +138,18 @@ impl Upstream {
         request: Request<Outgoing>,
         repeatable: bool,
     ) -> Result<Response<Incoming>, bool> {
-        self.idle.send_replace(false);
-        self.answered.store(false, Ordering::Relaxed);
+        self.progress.state.send_replace(OriginState::Busy);
+        self.progress.answered.store(false, Ordering::Relaxed);
+        self.progress
+            .sent
+            .store(request.body().is_end_stream(), Ordering::Relaxed);
         self.sender.ready().await.map_err(|_| true)?;
         self.sender
             .try_send_request(request)
             .await
             .map_err(|error| {
-                error.message().is_some() || (repeatable && !self.answered.load(Ordering::Relaxed))
+                error.message().is_some()
+                    || (repeatable && !self.progress.answered.load(Ordering::Relaxed))
             })
     }
 }
@@ -99,7 +167,7 @@ fn is_repeatable(request: &Request<Incoming>) -> bool {
 /// Notes whether the origin has sent anything.
 struct Watched<Stream> {
     stream: Stream,
-    answered: Arc<AtomicBool>,
+    progress: Arc<Progress>,
 }
 
 impl<Stream: AsyncRead + Unpin> AsyncRead for Watched<Stream> {
@@ -111,7 +179,7 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for Watched<Stream> {
         let before = buffer.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(context, buffer);
         if buffer.filled().len() > before {
-            self.answered.store(true, Ordering::Relaxed);
+            self.progress.answered.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -150,7 +218,7 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Watched<Stream> {
 /// A response body whose connection becomes idle once it has been relayed.
 struct Relayed {
     body: Incoming,
-    idle: Arc<watch::Sender<bool>>,
+    progress: Arc<Progress>,
 }
 
 impl hyper::body::Body for Relayed {
@@ -175,21 +243,26 @@ impl hyper::body::Body for Relayed {
 
 impl Drop for Relayed {
     fn drop(&mut self) {
-        self.idle.send_replace(true);
+        // 传输可以重叠。响应体转发结束时才判断请求体是否已交给上游。
+        let state = if self.progress.sent.load(Ordering::Relaxed) {
+            OriginState::Idle
+        } else {
+            OriginState::Close
+        };
+        self.progress.state.send_replace(state);
     }
 }
 
-async fn idle_too_long(mut idle: watch::Receiver<bool>) {
+async fn wait_for_close(mut state: watch::Receiver<OriginState>) {
     loop {
-        let waiting = *idle.borrow_and_update();
-        let changed = idle.changed();
-        let changed = if waiting {
-            match timeout(ORIGIN_IDLE_TIMEOUT, changed).await {
+        let current = *state.borrow_and_update();
+        let changed = match current {
+            OriginState::Close => return,
+            OriginState::Busy => state.changed().await,
+            OriginState::Idle => match timeout(ORIGIN_IDLE_TIMEOUT, state.changed()).await {
                 Ok(changed) => changed,
                 Err(_) => return,
-            }
-        } else {
-            changed.await
+            },
         };
         if changed.is_err() {
             return;
@@ -354,7 +427,9 @@ fn basic_credentials(userinfo: &str) -> HeaderValue {
 }
 
 /// Completes the headers of a forwarded request like Go's `Request.Write`.
-fn complete_request(request: &mut Request<Incoming>) {
+fn complete_request(request: &mut Request<Incoming>, closing: bool) {
+    use header::{CONNECTION, CONTENT_LENGTH, HOST, TRAILER, TRANSFER_ENCODING, USER_AGENT};
+
     let empty = request.body().is_end_stream();
     let sized = matches!(
         *request.method(),
@@ -381,16 +456,25 @@ fn complete_request(request: &mut Request<Incoming>) {
             HeaderValue::from_static("chunked"),
         );
     }
-    arrange(
-        headers,
-        &[
-            header::HOST,
-            header::USER_AGENT,
-            header::CONTENT_LENGTH,
-            header::TRANSFER_ENCODING,
-            header::TRAILER,
-        ],
-    );
+    if closing {
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        arrange(
+            headers,
+            &[
+                HOST,
+                USER_AGENT,
+                CONNECTION,
+                CONTENT_LENGTH,
+                TRANSFER_ENCODING,
+                TRAILER,
+            ],
+        );
+    } else {
+        arrange(
+            headers,
+            &[HOST, USER_AGENT, CONTENT_LENGTH, TRANSFER_ENCODING, TRAILER],
+        );
+    }
 }
 
 /// Completes the headers of a response like Go's `Response.Write`.
@@ -561,10 +645,15 @@ impl Proxy {
             )),
             None => Either::Left(Quiet::new(stream)),
         };
-        let answered = Arc::new(AtomicBool::new(false));
+        let (state, expiry) = watch::channel(OriginState::Busy);
+        let progress = Arc::new(Progress {
+            answered: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
+            state,
+        });
         let io = Watched {
             stream: io,
-            answered: Arc::clone(&answered),
+            progress: Arc::clone(&progress),
         };
         let (sender, connection) = http1::Builder::new()
             .title_case_headers(true)
@@ -572,19 +661,17 @@ impl Proxy {
             .await
             .map_err(io::Error::other)?;
         let watch = cancelled.clone();
-        let (idle, expiry) = watch::channel(false);
         let task = tokio::spawn(async move {
             tokio::select! {
                 _ = connection.with_upgrades() => {}
-                () = idle_too_long(expiry) => {}
+                () = wait_for_close(expiry) => {}
                 _ = cancelled.changed() => {}
             }
         });
         Ok(Upstream {
             sender,
             cancelled: watch,
-            answered,
-            idle: Arc::new(idle),
+            progress,
             task,
         })
     }
@@ -597,7 +684,18 @@ impl Proxy {
         if request.headers().contains_key(head::UNSENDABLE) {
             return Err(StatusCode::BAD_GATEWAY);
         }
-        let closing = request.headers_mut().remove(head::CLOSING).is_some();
+        let headers = request.headers_mut();
+        let closing = headers.remove(head::CLOSING).is_some();
+        if !headers.contains_key(header::UPGRADE)
+            && let header::Entry::Occupied(mut values) = headers.entry(header::EXPECT)
+        {
+            for value in values.iter_mut() {
+                if let Some(original) = value.as_bytes().strip_prefix(b"!") {
+                    *value =
+                        HeaderValue::from_bytes(original).map_err(|_| StatusCode::BAD_GATEWAY)?;
+                }
+            }
+        }
         let upgrade = header_has_token(request.headers(), header::CONNECTION, "upgrade")
             && request.headers().contains_key(header::UPGRADE);
         let uri_authority = request
@@ -661,17 +759,16 @@ impl Proxy {
                 .entry(header::AUTHORIZATION)
                 .or_insert_with(|| basic_credentials(&userinfo));
         }
-        complete_request(&mut request);
-        if closing && !upgrade {
-            request
-                .headers_mut()
-                .insert(header::CONNECTION, HeaderValue::from_static("close"));
-        }
+        complete_request(&mut request, closing && !upgrade);
         let client_upgrade = upgrade.then(|| upgrade::on(&mut request));
         let key = (scheme, authority);
         let head = request.method() == Method::HEAD;
         let cached = state.origins.pop(&key);
-        let cached = cached.filter(|entry| !upgrade && !entry.sender.is_closed());
+        let cached = cached.filter(|entry| {
+            !upgrade
+                && !entry.sender.is_closed()
+                && !matches!(*entry.progress.state.borrow(), OriginState::Close)
+        });
         // Only a connection the origin may have closed in the meantime warrants another attempt.
         let spare = (cached.is_some() && request.body().is_end_stream()).then(|| {
             let mut spare = Request::new(Outgoing::Right(Empty::new()));
@@ -688,7 +785,13 @@ impl Proxy {
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?,
         };
-        let sent = upstream.send(request.map(Outgoing::Left), repeatable).await;
+        let request = request.map(|body| {
+            Outgoing::Left(Upload {
+                body: Some(body),
+                progress: Arc::clone(&upstream.progress),
+            })
+        });
+        let sent = upstream.send(request, repeatable).await;
         let mut response = match (sent, spare) {
             (Ok(response), _) => response,
             (Err(true), Some(spare)) => {
@@ -714,7 +817,7 @@ impl Proxy {
             arrange(response.headers_mut(), &[]);
             return Ok(response.map(BodyExt::boxed_unsync));
         }
-        let idle = Arc::clone(&upstream.idle);
+        let progress = Arc::clone(&upstream.progress);
         state.origins.put(key, upstream);
         // Without a body, only the origin's header tells that a longer answer would be chunked.
         let chunked = head
@@ -731,7 +834,7 @@ impl Proxy {
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        Ok(response.map(|body| Relayed { body, idle }.boxed_unsync()))
+        Ok(response.map(|body| Relayed { body, progress }.boxed_unsync()))
     }
 }
 

@@ -27,6 +27,8 @@ import traceback
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+from observations import same_value
+
 DURATIONS = ROOT / "durations.json"
 SCRIPT = "script:"
 INTEROP = "http-interop"
@@ -252,7 +254,8 @@ def pool(session, phases, wanted, durations, jobs, directory):
 def differences(entry, golden):
     if "error" in entry:
         return [entry["error"]]
-    return [name for name, value in entry["results"].items() if name not in golden or golden[name] != value]
+    return [name for name, value in entry["results"].items()
+            if name not in golden or not same_value(golden[name], value)]
 
 
 def merge_repeat(first, retry, golden):
@@ -263,7 +266,7 @@ def merge_repeat(first, retry, golden):
         return
     # 逐项判定。首次未返回某项与明确返回 null 是两种不同的结果。
     for name in differences(retry, golden):
-        if name in golden and name in first["results"] and first["results"][name] == golden[name]:
+        if name in golden and name in first["results"] and same_value(first["results"][name], golden[name]):
             retry.setdefault("retry_differences", {})[name] = retry["results"][name]
             retry["results"][name] = first["results"][name]
 
@@ -325,9 +328,16 @@ def compare(args):
     keys = recordings[0]["keys"]
     if any(recording["keys"] != keys for recording in recordings):
         failures.append("the shards were recorded from different case lists")
+    if len(set(keys)) != len(keys):
+        failures.append("duplicate groups in the case list")
     phases = sorted({phase for recording in recordings for phase in recording["records"]})
-    if args.require_reference and phases != ["candidate", "reference-1", "reference-2"]:
-        failures.append("the reference was not recorded")
+    required = ["candidate"]
+    if args.require_reference or any(phase.startswith("reference-") for phase in phases):
+        required.extend(["reference-1", "reference-2"])
+    for recording in recordings:
+        found = sorted(recording["records"])
+        if found != required:
+            failures.append(f"shard {recording['shard']} expected phases {required}, got {found}")
     for phase in phases:
         groups, observed = {}, {}
         for recording in recordings:
@@ -341,11 +351,12 @@ def compare(args):
                     observed[name] = value
         expected = [key for key in keys if phase == "candidate" or not (key == INTEROP or key.startswith(SCRIPT))]
         failures += [f"{phase} {key} was not recorded" for key in expected if key not in groups]
+        failures += [f"{phase} {key} was not planned" for key in sorted(groups.keys() - set(expected))]
         failures += [f"{phase} {key} failed: {entry['error']}" for key, entry in groups.items() if "error" in entry]
         for name in sorted(golden.keys() | observed.keys()):
             if name not in observed:
                 failures.append(f"{phase} {name} is missing")
-            elif name not in golden or golden[name] != observed[name]:
+            elif name not in golden or not same_value(golden[name], observed[name]):
                 failures.append(f"{phase} {name}\n  expected {golden.get(name)}\n  observed {observed[name]}")
         extra = sum(key.startswith(SCRIPT) for key in groups)
         print(f"{phase}: {len(observed)} scenarios in {len(groups)} groups, {extra} scripts")
@@ -360,7 +371,7 @@ def compare(args):
     if args.durations:
         totals = {
             key: entry["seconds"]
-            for recording in recordings for key, entry in recording["records"]["candidate"].items()
+            for recording in recordings for key, entry in recording["records"].get("candidate", {}).items()
         }
         args.durations.write_text(json.dumps(dict(sorted(totals.items())), indent=1) + "\n", encoding="utf-8")
     for failure in failures:

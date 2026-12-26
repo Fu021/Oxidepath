@@ -17,7 +17,7 @@ python3 compat/behavior.py record --candidate target/debug/oxidepath --output be
 python3 compat/behavior.py compare behavior.json
 ```
 
-`record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录，漏跑、重复、失败或与 `expected.json` 不同都会报错，改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
+`record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录。每个分片必须有候选记录，记录固定版时两个轮次都要齐全。漏跑、重复、多出计划之外的组、执行失败或与 `expected.json` 不同都会报错。JSON 对象的键序可以不同，列表顺序必须相同，布尔值与数字分开比较。改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
 [CI](../.github/workflows/ci.yml) 按分片记录两种架构上的行为，再由 [Compat](../.github/workflows/compat.yml) 比较。固定版、用例或夹具有改动时，CI 同时记录两轮固定版，核对通过后不再重复，直到这些文件再次变化。
 
@@ -63,7 +63,7 @@ QUIC 出站使用 ECH 时，内层 ClientHello 的填充长度按 ECH 标准的�
 | Hysteria、Hysteria2、TUIC 和 WireGuard 节点拨号 | Linux 节点级网卡和路由标记作用于外层 UDP 套接字，控制器对这些节点的 `tfo` 与 `mptcp` 始终显示 `false`。通过内置直连拨号时沿用全局路由标记。 | 跳端口、Realm、WireGuard 多节点刷新及其他平台 |
 | 流量域名探测 | `sniffer` 对 HTTP/1、HTTP/2 与 TLS TCP 流量提取域名，可为域名规则提供匹配依据或改写目标。覆盖默认与自定义端口、旧字段、源与目标地址和域名过滤、规则订阅、`PATCH /configs` 和 `sniffHost` 元数据，另覆盖 VMess、VLESS、Trojan 与 Shadowsocks 命名 TCP 入站。QUIC UDP 用例覆盖 Initial 数据报乱序、合并、目标改写与以原目标地址回包。TCP 探测按目标 IP 和端口统计连续失败，超过 5 次后跳过探测，成功后清零，未发数据计为失败，`force-domain` 不受影响，失败表只保留最近 128 个目标，失败计数的 10 分钟期限从最近一次失败重新计算、跳过探测不延长期限。未知嗅探器名称、域名与地址列表中的无效域名、CIDR（按 Go `netip.ParsePrefix` 报错）和规则集引用按固定版次序报告配置错误。`debug` 级日志覆盖 TCP 与 QUIC 的改写目标、域名被 `skip-domain` 跳过、全部探测失败以及客户端未发数据就关闭时的 `EOF`，源与目标按 Go 的地址写法显示。报文判定与读取错误文案另由独立用例逐项比较。 | Linux TUN 探测差分、DNS 映射的更多边界 |
 | 流量复用 | `smux` 支持 `h2mux`、`smux` v1 与 `yamux`。Shadowsocks 双向差分覆盖 TCP、带地址的 UDP、IPv6、空数据报、连接上限和流数限制、填充、`only-tcp`、半关闭和控制器字段。VMess、VLESS、Trojan、AnyTLS、TrustTunnel、Hysteria2、TUIC v5 和 ShadowQUIC 双向验证三种复用协议在启用和关闭填充时的 TCP 与 UDP。监听器要求填充时，AnyTLS 和 TrustTunnel 仍接受无填充连接，另外六种拒绝。Sudoku 双向覆盖三种复用协议、WebSocket 上的填充、HTTP 流式与轮询传输以及与 KIP 复用叠加。 TCP Brutal 覆盖速率协商、禁用和缺少内核模块时的错误响应，以及三种复用协议的 TCP 拒绝重试。 | 已加载 tcp-brutal 模块的限速与拥塞窗口、嵌套传输错误详情、UDP 协商重试、统计细节、其他底层协议以及高负载和重连边界 |
-| 出站拨号链 | HTTP CONNECT 和 SOCKS5 的多级 `dialer-proxy`，覆盖选择组切换、TLS SOCKS5、节点引用校验和控制器回显。Shadowsocks 的 TCP 与 UoT 覆盖传统 AEAD 和 AEAD-2022 的无插件及 HTTP/TLS simple-obfs，还覆盖 ShadowTLS v1–v3 和 `v2ray-plugin` 的 WebSocket mux、WSS、HTTP Upgrade Fast Open。SOCKS5 经 SOCKS5 串联的 UDP 覆盖回环 IPv4/IPv6、空数据报和拨号代理拒绝 UDP。Shadowsocks 经 SOCKS5 转发原生 UDP，覆盖传统 AEAD、AEAD-2022 AES-GCM 和 ChaCha8-Poly1305 的 IPv6 与空数据报。Trojan 的 TCP 与 UDP 覆盖 TLS、带 Chrome 指纹的 WSS 和 gRPC，并核对 gRPC 共用拨号连接。AnyTLS 覆盖普通 TLS 与 Chrome 指纹的 TCP/UoT，以及前一条流结束后的会话复用和 `disable-reuse`。Snell 覆盖 v2 与 HTTP 混淆 v4 的半关闭和 TCP 连接复用，以及 v4/v6 UDP。VMess 与 VLESS 覆盖明文 TCP、带 Chrome 指纹的 WSS 和 gRPC 的 TCP/UDP 转发，并核对 gRPC 共用拨号连接。HTTP 和 TLS HTTP/2 传输覆盖 TCP 与 VMess、VLESS HTTP 的 UDP。VLESS Vision 经 HTTP CONNECT 转发普通 TCP、可切换直传的内层 TLS 1.3 和 UDP。VLESS XHTTP 覆盖 HTTP/1.1 和 HTTP/2 经 CONNECT、HTTP/3 经 UDP SOCKS5、分离下载及带复用的连接。Hysteria2、TUIC 与 TrustTunnel HTTP/3 可经 SOCKS5 转发 QUIC 流量，覆盖 Hysteria2 的 Salamander 和 Gecko、TUIC v4 与 v5 的原生数据报、QUIC 单向流和 UoT。TCP 与 SOCKS5 UDP 的内部连接独立计数，关闭内层连接会结束对应会话。支持内联和文件订阅的节点级及订阅级拨号选项和覆写。 | Shadowsocks 其他 UDP 拨号代理与更多插件组合、VLESS HTTP/2 的 UDP 拨号差分、Hysteria2 跳端口和其他 UDP 拨号代理、其他协议经拨号代理建连、直接拨号链与其他统计边界 |
+| 出站拨号链 | HTTP CONNECT 和 SOCKS5 的多级 `dialer-proxy`，覆盖选择组切换、TLS SOCKS5、节点引用校验和控制器回显。Shadowsocks 的 TCP 与 UoT 覆盖传统 AEAD 和 AEAD-2022 的无插件及 HTTP/TLS simple-obfs，还覆盖 ShadowTLS v1–v3 和 `v2ray-plugin` 的 WebSocket mux、WSS、HTTP Upgrade Fast Open。SOCKS5 的 UDP 中继可经 SOCKS5、Shadowsocks、VMess、VLESS、Trojan、AnyTLS、Snell、Mieru、Hysteria2、TUIC 和 TrustTunnel 出站，覆盖多级拨号、空数据报、回环 IPv4/IPv6 和前一跳拒绝 UDP。Shadowsocks 经 SOCKS5 转发原生 UDP，覆盖传统 AEAD、AEAD-2022 AES-GCM 和 ChaCha8-Poly1305 的 IPv6 与空数据报。Trojan 的 TCP 与 UDP 覆盖 TLS、带 Chrome 指纹的 WSS 和 gRPC，并核对 gRPC 共用拨号连接。AnyTLS 覆盖普通 TLS 与 Chrome 指纹的 TCP/UoT，以及前一条流结束后的会话复用和 `disable-reuse`。Snell 覆盖 v2 与 HTTP 混淆 v4 的半关闭和 TCP 连接复用，以及 v4/v6 UDP。VMess 与 VLESS 覆盖明文 TCP、带 Chrome 指纹的 WSS 和 gRPC 的 TCP/UDP 转发，并核对 gRPC 共用拨号连接。HTTP 和 TLS HTTP/2 传输覆盖 TCP 和 UDP。VLESS 原生 HTTP/2 的 UDP 回包另行检查。VLESS Vision 经 HTTP CONNECT 转发普通 TCP、可切换直传的内层 TLS 1.3 和 UDP。VLESS XHTTP 覆盖 HTTP/1.1 和 HTTP/2 经 CONNECT、HTTP/3 经 UDP SOCKS5、分离下载及带复用的连接。Hysteria2、TUIC 与 TrustTunnel HTTP/3 可经 SOCKS5 转发 QUIC 流量，覆盖 Hysteria2 的 Salamander 和 Gecko、TUIC v4 与 v5 的原生数据报、QUIC 单向流和 UoT。TCP 与 SOCKS5 UDP 的内部连接独立计数，关闭内层连接会结束对应会话。支持内联和文件订阅的节点级及订阅级拨号选项和覆写。 | Shadowsocks 其他 UDP 拨号代理与更多插件组合、Hysteria2 跳端口和其他 UDP 拨号代理、其他协议经拨号代理建连、直接拨号链与其他统计边界 |
 | AnyTLS 出站 | 必填字段与空值、数字转换、端口回绕、设置帧长度边界、TLS 证书和密码认证、TCP IPv4/IPv6/域名、UoT v2 的 UDP 多目标和空载荷、会话复用与 `disable-reuse`、空闲检查周期、最小保留数与重载前后的复用、v2 心跳与开流确认超时、握手错误、拒绝反向开流、服务端下发填充方案、Chrome（含 `chrome120`、`chrome_psk_shuffle`、`chrome_pq`）、Firefox、Safari、iOS、Android、Edge、360、QQ、`random` 及 `randomized` 客户端指纹（及弃用 PSK 指纹配置检查）、ECH 内联或 DNS HTTPS 记录、Chrome 和 Firefox 指纹与 ECH 的转发、ShadowTLS v1–v3 的 TCP 和 UDP 转发、ShadowTLS v2/v3 与 Chrome 和 Firefox 指纹组合、v3 的握手重试线缆和连接结果、控制器列表 | 服务端选中 RSA 密钥交换或 AES-256-CBC-SHA384 套件、v3 握手重试的更多指纹和线缆细节、ECH 外层扩展排列和完整线缆差分、ECH 重试及更多握手和 DNS 边界、空闲回收与开流竞争、重载后旧连接实际释放时机 |
 | TrustTunnel 出站 | HTTP/2 与 HTTP/3 上的 `CONNECT`，Basic 认证与密码、证书名称错误时拒绝，TCP 域名、IPv4/IPv6，UDP 经 `_udp2` 流的 IPv4/IPv6、空数据报、同一会话与客户端隔离，半关闭时关闭整条隧道，`alpn`、`quic` 与 `udp` 配置校验，HTTP/2 经 HTTP CONNECT、HTTP/3 经支持 UDP 的 SOCKS5 拨号代理，以及控制器字段。记录夹具核对 HTTP/2 与 HTTP/3 请求的权威名、User-Agent、`accept-encoding` 与认证头，以及 `health-check` 空闲 7 秒后在同一连接发送的 `_check` | 帧切分细节、ICMP、连接池扩展时序、ECH 与浏览器指纹和拥塞控制选项 |
 | SSH 出站 | `type: ssh` 共用一条 SSH 连接、为每条 TCP 打开 `direct-tcpip` 通道，域名与 IPv4/IPv6 目标、半关闭和并行连接；随机 `SSH-2.0-OpenSSH_7.x`/`8.x` 客户端标识；内联与配置目录内文件私钥，Ed25519、PEM RSA、ECDSA、PKCS#8 RSA 与带口令私钥，未授权私钥和仅密码被拒时连接失败；`host-key` 匹配与不匹配、默认优先 RSA 主机密钥、`host-key-algorithms`；无效私钥、缺失私钥文件、口令错误和无效 `host-key` 时配置检查失败，未配置认证时通过；UDP 不支持时按规则回落，以及控制器字段；`dialer-proxy` 经选择组使用 HTTP CONNECT 或 SOCKS5，检查共享连接、控制器链路及流量计数，分别由本机和前置代理关闭传输后重新连接 | 密码认证成功（非 root 的 sshd 无法验证密码）、故障瞬间的在途请求与重连时序、键盘交互认证 |
@@ -143,6 +143,10 @@ IPv6 命名透明监听器的实测中，mihomo 仍接收 `lan-disallowed-ips` �
 订阅选路用例记录 HTTP CONNECT 目标和配置内 DNS 查询，验证按规则下载规则集、通过指定代理组下载 HTTPS 节点、`DIRECT` 覆写、重定向、ETag 及 gzip。代理组切换到 `REJECT` 后保留旧节点，未知代理或拒绝规则下源站不收到请求。热重载用例在订阅下载暂停时切换代理组，确认重载完成后仍采用最新选择。
 
 代理订阅和规则集的 User-Agent 差分覆盖 `global-ua` 的默认值、自定义值、空值、配置重载和逐订阅请求头覆盖，并在回环源站核对真实请求。
+
+DNS 拨号链用例（`compat/dns_quic_route_cases.py`）将上游经 SOCKS5 转发。UDP 查询覆盖十种首跳，另用 TCP 查询作对照。分别核对首跳是否收到 TCP 和 UDP、末跳是否转发给 DNS 服务及查询答案。
+
+SOCKS5 拨号链用例（`compat/socks5_dialer_cases.py`）让固定版运行首跳服务，最后一跳用回环 SOCKS5 服务记录协商与中继。38 项检查覆盖同一关联交替发送 IPv4、IPv6 空载荷与 IPv4、回复源端口变化、选择组和三层中继。控制器需要分别显示内层与全局计数，删除内层记录会结束整条 UDP 链。Shadowsocks 的 UoT v1 内层上传计入目标地址、端口和长度，v2 只计载荷。显式首跳为 Shadowsocks 或 SOCKS5 时，禁用该节点或选择组的 UDP 不会阻止拨号链使用它的 UDP 能力。前一跳按规则拒绝 UDP 时，只能建立控制连接。
 
 节点宽松性用例对 18 种出站类型分别检查空名称、空服务器、端口 0、超出范围、负数、字符串、空字符串和缺省端口的配置检查结果。与固定版一致，空名称和空服务器可以加载（Mieru 除外，Sudoku 要求服务器），端口按弱类型读取，范围到拨号时才检查；缺省或空字符串端口报错，Hysteria 与 Hysteria2 的端口可省略。空名称节点出现在控制器列表中，可被代理组引用并转发。空服务器在解析时失败。经记录请求的 HTTP CONNECT 拨号代理连接时，13 种出站对 0、65535、65536、70000 和 -1 端口的请求与固定版一致：超出范围或负数的端口按 0 端口发起 CONNECT，AnyTLS 按 16 位回绕（70000 为 4464，-1 为 65535），Mieru 与 Sudoku 在配置检查时拒绝 0 及超出范围的端口。不经拨号代理时，固定版对超出范围的端口报告无效端口，Oxidepath 向 0 端口拨号，两者都不建立连接。证书指纹无效（含浏览器名称）时，HTTP、SOCKS5 的 TLS、Hysteria、Hysteria2、TUIC 和 Restls 插件在配置检查时报错，Trojan、VLESS、VMess、AnyTLS、TrustTunnel、GOST Relay 及 Shadowsocks 的 v2ray-plugin、shadow-tls 插件照常加载，连接时与固定版一样在 TCP 连通后、发出 ClientHello 前断开；格式有效但不匹配的指纹照常握手，不走 TLS 的节点忽略该字段。另有 82 条分享链接逐条作为文件订阅加载，比较控制器给出的节点名称、类型及 UDP、UoT 等字段，覆盖无名称链接的空名称与 `-01` 序号、Trojan 恒报告 UoT 和旧式整段 Base64 Shadowsocks 链接只接受无填充的标准字母表。
 
@@ -296,7 +300,9 @@ VLESS Reality 出站用例连接固定版服务端，覆盖 TCP、Vision 和 gRP
 
 VMess 和 VLESS ECH 用例检查外层 ClientHello 的公开名称、加密扩展及各传输的 ALPN。TCP、WebSocket、HTTP Upgrade（含 Fast Open）、gRPC 和 VLESS Vision 与固定版服务端比较 TCP、UDP 转发及错误密钥拒绝。HTTP 和原生 HTTP/2 的 ECH 用例比较握手报文。用例还覆盖默认和自定义 DNS HTTPS 查询名称、明文节点配置及 Vision 内层 TLS 1.2 和 1.3 的直通行为。mihomo v1.19.35 在 WebSocket 同时启用 ECH 和客户端指纹时，外层 ClientHello 保留指纹自带的 `h2`、`http/1.1`，只在内层发送 `http/1.1`。Oxidepath 通过 `vendor/shaped-rustls/` 的外层 ALPN 补丁复现这一行为。线缆用例核对 Trojan、VMess 和 VLESS 的外层 ALPN，内层 `http/1.1` 由固定版服务端的 WebSocket 转发验证。
 
-临时 ECH 终结中继的端到端观测中，VMess 的 HTTP 和原生 HTTP/2 以及 VLESS 的 HTTP 均通过 TCP 和 UDP 转发。VLESS 原生 HTTP/2 的 TCP 也通过。UDP 在单流 HTTP/2 夹具上仍有差异。明文复测时，固定版为同一次 UDP 请求打开流 1 和流 3，夹具超时。Oxidepath 使用流 1 完成回显。多流上游的行为仍待验证。
+临时 ECH 终结中继的端到端观测中，VMess 的 HTTP 和原生 HTTP/2 以及 VLESS 的 HTTP 均通过 TCP 和 UDP 转发。VLESS 原生 HTTP/2 的 TCP 也通过。
+
+原生 HTTP/2 的 VLESS UDP 另用支持多流的回环中继验证。运行 `python3 compat/vless_h2_udp_cases.py --observe-reference`，每个流独立连接固定版 VLESS 入站。明文和 TLS 各测直连与经 HTTP CONNECT 拨号，分别启用 XUDP 或 packetaddr。固定版两轮共 16 组均为一个 UDP 关联打开两条流，只有一条流双向传输。源站收到首包并回复，客户端一秒内没有收到回包。运行 `python3 compat/vless_h2_udp_cases.py --candidate target/release/oxidepath`，要求每组在一条流内依次往返两个目标再回到第一个目标，校验数据、回包地址和会话复用。这项差异单独测试，不计入一致项。此次复测未启用 ECH。
 
 VMess 和 Trojan Reality 用例在 TCP 和 gRPC 上比较跨帧 TCP 载荷与 UDP 回包，覆盖 Chrome、Firefox 和 gRPC 上的混合密钥交换配置，并核对缺少 `client-fingerprint`、错误 Short ID 及畸形公钥的处理。
 
@@ -486,7 +492,9 @@ UDP 会话期限用例（`compat/udp_session_timeout_cases.py`）为每个用例
 
 启动日志用例（`compat/startup_log_cases.py`）在配置目录中启动被测进程，数秒后发送 `SIGTERM`（重载用例先改写配置再发 `SIGHUP`），比较输出中的级别与正文，端口与配置目录按名称归一化、耗时归一化，按排序后的行比较，因为固定版在多个 goroutine 中启动监听器；另外比较解析完成、首条 DNS 监听提示、`default` 兼容订阅初始化与退出提示的先后次序。覆盖配置解析的开始、`Geodata Loader mode`、`Geosite Matcher implementation` 与完成耗时，认证、嗅探、`tcp-concurrent` 与 `routing-mark`，DNS、控制器、顶层 HTTP/SOCKS/混合/redir/tproxy 端口、旧式 `ss-config`/`vmess-config`/`tuic-server`、顶层与命名端口转发及 17 类命名监听器的监听地址（多端口时逐个列出，Shadowsocks 与 TrustTunnel 在 TCP 之后再列 UDP，端口转发写成 `tcp://`、`udp://`），`default` 兼容订阅、各代理组自带的兼容订阅与各订阅的初始化，以及退出提示 `<名称> shutting down`。另覆盖代理组上已移除的 `routing-mark`、`interface-name` 与不允许的 `dialer-proxy` 提示，`tls.custom-certifactes` 中空条目与无效条目在启动和重载时的 `add error` 告警（`-t` 不输出），命名端口转发监听器的未知网络告警与无效目标的 `listen err`。失败场景覆盖各类端口被占用（HTTP 端口的错误按固定版记两次）、非 root 无法设置透明代理套接字（redir 端口的 UDP 失败先告警再记监听与错误）、缺少证书的 VLESS/Trojan/AnyTLS、证书或 ECH 密钥文件不存在、REALITY 私钥与 short-id 无效、Snell v6 模式与密钥、client-auth 缺少证书、未知 Shadowsocks 方法及 16 种 AEAD-2022 密钥与多用户设置，启动时配置解析失败的 `level=fatal` 日志与退出码 1，`warning` 级别只保留解析阶段与告警，SIGHUP 重载成功与解析失败。用例假定以非 root 用户运行。
 
-UDP 会话共用用例（`compat/udp_nat_shared_cases.py`）配置一个直连和一个拒绝的 UDP 端口转发，同一客户端套接字先后发往两个转发端口，或在混合端口的 SOCKS5 UDP 与转发端口之间交替发送，比较每个数据报的回包端口、格式与内容，以及控制器中的 UDP 连接。首个会话选中拒绝时会话随即结束，下一个数据报重新选路；不同客户端地址各自建会话。
+[Sudoku](sudoku_cases.py)、[Mieru](mieru_cases.py) 与 [ShadowsocksR](ssr_cases.py) 的回环对照按节点分配独立的 UDP 源端口，再从控制器核对实际转发链。单个节点内仍复用同一源端口验证会话保持。三组分别覆盖 6、7 和 29 种选项，另核对 ShadowsocksR 两种订阅格式的 UDP 路由。UDP 与 TCP 可能分到相同的目标端口号，按传输协议和地址族区分测试流量。
+
+UDP 会话共用用例（`compat/udp_nat_shared_cases.py`）配置一个直连和一个拒绝的 UDP 端口转发，同一客户端套接字先后发往两个转发端口，或在混合端口的 SOCKS5 UDP 与转发端口之间交替发送，比较每个数据报的回包端口、格式与内容，以及控制器中的 UDP 连接。首个会话选中拒绝时会话随即结束，下一个数据报重新选路；不同客户端地址各自建会话。两条命名混合入站分别指定不同的直连节点时，复用同一个本地 UDP 源端口会沿用先前的出站，回包仍从最近使用的入站发出。为每条线路分配不同的源端口后，控制器可观测到两条独立的连接记录。
 
 订阅变更用例（`compat/provider_group_cases.py`）逐次替换和重排成员，再移除并恢复手动固定的节点。每一步核对控制器和回环中继实际收到的请求。固定节点在 10 秒内回来时，`url-test` 继续使用它。若到期时仍缺席，新选择再缓存 10 秒，之后才切回已恢复的固定节点。固定版缓存期间可能继续拨已撤销的地址，差分在这一阶段只比较固定名称，Oxidepath 只拨当前订阅中的有效地址。
 
@@ -520,7 +528,11 @@ HTTP/2 开头用例（`compat/h2_preface_cases.py`）比较 HTTP/2 连接开头�
 
 DNS 查询合并用例（`compat/dns_sharing_cases.py`）经 UDP 与 TCP 监听并发发送相同、不同类型和不同大小写的查询，比较应答与上游收到的次数，共 13 项。覆盖等待期间加入、上游失败时只有无人共用的查询才重试一次、客户端提前断开后应答仍进入缓存，以及过期缓存只触发一次刷新。
 
-转发线路用例（`compat/http_forward_wire_cases.py`）逐字节比较 HTTP 代理发给源站的请求和发给客户端的应答，共 68 项。请求覆盖标头次序与大小写、缺少或重复的 `User-Agent`、逐跳标头、正文长度与分块、尾部标头、URL 中需要转义的字符与凭据、HTTP/1.0 客户端；应答覆盖自定义原因短语、非常见状态码、204 与 304、尾部标头、1xx 和 HTTP/1.0 源站；另有升级请求。其中 12 项只比较源站一侧：Oxidepath 对 HTTP/1.0 客户端以 HTTP/1.0 应答且不用分块编码，源站没有给出长度时改用分块编码并保持连接，拒绝升级时声明 `Connection: close`。另有两处已知差异：查询串中的 `"`、`<`、`>` 会转义后再发送（固定版原样发送），请求带 `Expect: 100-continue` 时 Oxidepath 立即让客户端发送正文（固定版不回复 `100`，由客户端自行等待超时）。
+转发线路用例（`compat/http_forward_wire_cases.py`）逐字节对比 HTTP 代理发给源站的请求和发给客户端的应答，共 108 项。请求覆盖标头次序与大小写、缺少或重复的 `User-Agent`、逐跳标头、正文长度与分块、尾部标头、URL 中的转义与凭据，以及 HTTP/1.0 和 HTTP/1.1 的保活切换。应答覆盖自定义原因短语、非常见状态码、204 与 304、尾部标头、1xx、HTTP/1.0 源站和升级请求。另将请求头与正文分开发送，观察源站保持沉默、发出 `100`、依次发出 `103` 和 `100`、提前返回 `200` 或 `417` 时的应答和上游连接状态。源站先回一部分正文时，再上传请求体并接收剩余的应答，检查两侧的字节与上游复用。
+
+其中 7 项只比较源站一侧。对于没有给出长度的 HTTP/1.1 源站应答，Oxidepath 改用分块编码并保持连接。拒绝升级时声明 `Connection: close`，状态行缺少原因短语时不重复状态码，HEAD 应答不带分块标头。查询串中的 `"`、`<`、`>` 会转义后再发送，固定版原样发送。
+
+另有 4 项保活检查只对 Oxidepath 执行。源站在请求体发完前返回完整的 417 应答并断开。客户端再补齐请求体，在同一连接继续发 GET。固定版在这种时序下可能直接断开或未能完整转发下一次请求。Oxidepath 按原先声明的长度或分块边界读完并丢弃余下正文，下一次请求使用新的上游连接。用例检查带 `Expect`、普通定长、已部分上传和分块上传四种情况。
 
 源站重发用例（`compat/http_origin_retry_cases.py`）让源站在复用的连接上收到请求后关闭、复位或只应答一部分，比较是否换一条连接重发，共 19 项。只有连接曾用过、请求没有正文、尚未收到任何应答，且方法为 GET、HEAD、OPTIONS、TRACE 或带有 `Idempotency-Key` 时才重发一次。
 

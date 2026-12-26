@@ -1,12 +1,30 @@
-"""确认差分重跑保留原始观测和错误信息。"""
+"""确认差分重跑保留原始观测，回放时检查 JSON 类型和每个分片的完整性。"""
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import behavior
 from behavior import differences, failure_log, merge_repeat
+from observations import same_value
 
 
 class RepeatTests(unittest.TestCase):
+    def test_boolean_is_not_a_number_even_in_nested_results(self):
+        golden = {"state": [{"enabled": True}, {"enabled": False}]}
+        first = {"results": {"state": [{"enabled": 1}, {"enabled": False}]}}
+        retry = {"results": {"state": [{"enabled": True}, {"enabled": 0}]}}
+        merge_repeat(first, retry, golden)
+        self.assertEqual(differences(retry, golden), ["state"])
+        self.assertIs(type(retry["first_differences"]["state"][0]["enabled"]), int)
+        self.assertIs(type(retry["results"]["state"][1]["enabled"]), int)
+        self.assertFalse(same_value(False, 0.0))
+        self.assertTrue(same_value({"a": True, "b": [1]}, {"b": [1.0], "a": True}))
+
     def test_script_errors_keep_the_original_assertion_and_the_outer_traceback(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "script.log"
@@ -50,6 +68,37 @@ class RepeatTests(unittest.TestCase):
         merge_repeat(retry, error, golden)
         self.assertEqual(differences(error, golden), ["timeout"])
         self.assertEqual(error["first_differences"], {"a": 2})
+
+
+class RecordingTests(unittest.TestCase):
+    def replay(self, phases, *, require_reference=False):
+        with TemporaryDirectory() as directory, patch.object(behavior, "ROOT", Path(directory)):
+            (behavior.ROOT / "expected.json").write_text('{"a":true}', encoding="utf-8")
+            path = behavior.ROOT / "recording.json"
+            data = {"shard": "1/1", "keys": ["one"], "seconds": 1, "repeated": {}, "records": phases}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            args = SimpleNamespace(recordings=[path], require_reference=require_reference,
+                                   durations=behavior.ROOT / "durations.json")
+            with redirect_stdout(io.StringIO()):
+                behavior.compare(args)
+
+    def test_recordings_need_candidate_and_optional_pair_of_references(self):
+        entries = {"one": {"seconds": 1, "results": {"a": True}}}
+        self.replay({"candidate": entries})
+        self.replay({"candidate": entries, "reference-1": entries, "reference-2": entries}, require_reference=True)
+        for phases in ({}, {"reference-1": entries, "reference-2": entries},
+                       {"candidate": entries, "reference-2": entries}):
+            with self.subTest(phases=phases), self.assertRaises(SystemExit):
+                self.replay(phases)
+        with self.assertRaises(SystemExit):
+            self.replay({"candidate": entries}, require_reference=True)
+
+    def test_final_comparison_also_checks_types_and_unplanned_groups(self):
+        with self.assertRaises(SystemExit):
+            self.replay({"candidate": {"one": {"seconds": 1, "results": {"a": 1}}}})
+        with self.assertRaises(SystemExit):
+            self.replay({"candidate": {"one": {"seconds": 1, "results": {"a": True}},
+                                       "extra": {"seconds": 1, "results": {}}}})
 
 
 if __name__ == "__main__":

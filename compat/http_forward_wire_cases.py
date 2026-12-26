@@ -3,7 +3,7 @@
 客户端和源站都是裸 TCP。每个用例发送一段原始请求，记录源站收到的字节，再由源站返回一段原始应答，记录
 客户端收到的字节，以及两侧连接是否保持。端口在比较前替换为占位符。
 
-`KEPT` 中的用例只比较源站一侧。Oxidepath 对 HTTP/1.0 客户端以 HTTP/1.0 应答且不用分块编码，源站没有给出长度时
+`KEPT` 中的用例只比较源站一侧。源站没有给出长度时，Oxidepath 对 HTTP/1.1 源站的应答
 改用分块编码并保持连接，拒绝升级时声明 `Connection: close`，状态行缺少原因短语时不重复状态码，HEAD 应答不带
 分块标头。
 """
@@ -19,7 +19,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from controller_cases import LOOPBACK, TIMEOUT  # noqa: E402
-from http_origin_idle_cases import CLIENT, OK, warm  # noqa: E402
+from http_origin_idle_cases import CLIENT, OK, receive, warm  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "http_forward_wire_expected.json"
 KEEP = "Proxy-Connection: keep-alive"
@@ -84,6 +84,23 @@ REQUESTS = {
     ),
     "client-closes": request(HOST, AGENT, "Connection: close", KEEP),
     "old-client-connection": request(HOST, AGENT, "Connection: keep-alive", KEEP, version="1.0"),
+    "old-post": request(HOST, AGENT, KEEP, "Content-Length: 3", method="POST", version="1.0", body=b"abc"),
+    "old-post-connection": request(HOST, AGENT, KEEP, "Connection: keep-alive", "Content-Length: 3",
+                                   method="POST", version="1.0", body=b"abc"),
+    "post-closes": request(HOST, AGENT, KEEP, "Connection: close", "Accept: */*", "Content-Length: 3",
+                           method="POST", body=b"abc"),
+    "expect": request(HOST, AGENT, KEEP, "Expect: 100-continue", "Content-Length: 3", method="POST", body=b"abc"),
+    "expect-case": request(HOST, AGENT, KEEP, "Expect: 100-Continue", "Content-Length: 3", method="POST", body=b"abc"),
+    "expect-other": request(HOST, AGENT, KEEP, "Expect: yes", "Content-Length: 3", method="POST", body=b"abc"),
+    "expect-opaque": request(HOST, AGENT, KEEP, "Expect: !100-continue", "Content-Length: 3", method="POST", body=b"abc"),
+    "expect-empty": request(HOST, AGENT, KEEP, "Expect:", "Content-Length: 3", method="POST", body=b"abc"),
+    "expect-custom": request(HOST, AGENT, KEEP, "X-Oxidepath-Forward-Expect: user", "Expect: yes"),
+    "expect-twice": request(HOST, KEEP, "Expect: 100-continue", "Expect: next", "Content-Length: 3",
+                            method="POST", body=b"abc"),
+    "expect-last": request(HOST, KEEP, "Expect: first", "Expect: 100-continue", "Content-Length: 3",
+                           method="POST", body=b"abc"),
+    "expect-hop": request(HOST, KEEP, "Connection: Expect", "Expect: 100-continue", "Content-Length: 3",
+                          method="POST", body=b"abc"),
     "options": request(HOST, AGENT, KEEP, method="OPTIONS", path=""),
     "custom-method": request(HOST, AGENT, KEEP, method="PROPFIND"),
     "range": request(HOST, AGENT, "Range: bytes=0-1", "If-None-Match: \"x\"", KEEP),
@@ -119,10 +136,8 @@ REPLIES = {
     "gzip": reply("Content-Encoding: gzip", "Vary: Accept-Encoding"),
 }
 KEPT = {
-    "reply-bare-status", "reply-chunked-to-old-client", "reply-empty-until-close", "reply-head-chunked",
-    "reply-head-without-length", "reply-old-origin-until-close", "reply-until-close",
-    "reply-until-close-to-old-client", "request-old-client", "request-old-client-connection",
-    "request-old-client-keep", "upgrade-refused",
+    "reply-bare-status", "reply-empty-until-close", "reply-head-chunked", "reply-head-without-length",
+    "reply-until-close", "reply-until-close-to-old-client", "upgrade-refused",
 }
 UPGRADE = request(HOST, AGENT, "Connection: Upgrade", "Upgrade: websocket", "sec-websocket-key: x", "accept: */*")
 SWITCH = b"HTTP/1.1 101 Changing\r\nupgrade: websocket\r\nconnection: Upgrade\r\nx-lower: 1\r\n\r\n"
@@ -133,12 +148,25 @@ def cases():
         yield f"request-{name}", (sent, OK, False)
     for name, answer in REPLIES.items():
         yield f"reply-{name}", (PLAIN, answer, "until-close" in name)
+    # 源站先发最终响应。客户端暂不补齐 POST 正文，观察上游是否及时断开。
+    for name, framing, start in (
+        ("expect", ("Expect: 100-continue", "Content-Length: 3"), b""),
+        ("length", ("Content-Length: 3",), b""),
+        ("partial", ("Content-Length: 3",), b"a"),
+        ("chunked", ("Transfer-Encoding: chunked",), b""),
+    ):
+        sent = request(HOST, AGENT, KEEP, *framing, method="POST", body=start)
+        for code in ("200 OK", "417 Expectation Failed"):
+            yield f"reply-early-final-{name}-{code[:3]}", (sent, reply(status=code), False)
     head = request(HOST, AGENT, KEEP, method="HEAD")
     yield "reply-head", (head, OK[:-2], False)
     yield "reply-head-without-length", (head, b"HTTP/1.1 200 OK\r\n\r\n", False)
     yield "reply-head-chunked", (head, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", False)
     old = REQUESTS["old-client-keep"]
     yield "reply-chunked-to-old-client", (old, REPLIES["chunked"], False)
+    yield "reply-chunked-to-old-without-keep-alive", (REQUESTS["old-client"], REPLIES["chunked"], False)
+    yield "reply-old-to-old-client", (old, REPLIES["old-origin"], False)
+    yield "reply-old-until-close-to-old-client", (old, REPLIES["old-origin-until-close"], True)
     yield "reply-until-close-to-old-client", (old, REPLIES["until-close"], True)
     yield "reply-chunked-without-keep-alive", (REQUESTS["no-keep-alive"], REPLIES["chunked"], False)
     yield "upgrade-accepted", (UPGRADE, SWITCH, False)
@@ -189,7 +217,130 @@ def measure(proxy, sent, answer, closes):
         }
 
 
-def exercise(binary):
+def reuse(proxy, first_version, second_version):
+    """分块应答结束后在同一个客户端连接上访问另一源站，验证两个方向的版本切换。"""
+    with socket.create_server((LOOPBACK, 0)) as first, socket.create_server((LOOPBACK, 0)) as second, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client:
+        def exchange(origin, query, response):
+            origin.settimeout(TIMEOUT)
+            host = f"{LOOPBACK}:{origin.getsockname()[1]}".encode()
+            client.sendall(query.replace(b"{host}", host))
+            peer, _ = origin.accept()
+            with peer:
+                peer.settimeout(TIMEOUT)
+                receive(peer, b"\r\n\r\n")
+                peer.sendall(response)
+            data, state = read(client, TIMEOUT)
+            return {"client": data.decode("latin-1"), "client-state": state}
+
+        result = [exchange(first, request(HOST, AGENT, KEEP, version=first_version), REPLIES["chunked"])]
+        if result[0]["client-state"] == "open":
+            result.append(exchange(second, request(HOST, AGENT, version=second_version), OK))
+        return result
+
+
+def wait_continue(proxy, version, scenario, provisional):
+    """请求头先到，正文稍后再发送。分别记录主动、源站临时和最终应答。"""
+    with socket.create_server((LOOPBACK, 0)) as origin, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client:
+        origin.settimeout(TIMEOUT)
+        host = f"{LOOPBACK}:{origin.getsockname()[1]}".encode()
+        query = request(HOST, AGENT, KEEP, "Expect: 100-continue", "Content-Length: 3",
+                        method="POST", version=version)
+        client.sendall(query.replace(b"{host}", host))
+        peer, _ = origin.accept()
+        with peer:
+            peer.settimeout(TIMEOUT)
+            head = receive(peer, b"\r\n\r\n")
+            unsolicited, _ = read(client, .2)
+            if provisional:
+                peer.sendall(provisional)
+            early, _ = read(client, TIMEOUT if scenario == "reject" else .2)
+            try:
+                client.sendall(b"abc")
+            except ConnectionError:
+                if scenario != "reject":
+                    raise
+            body, origin_state = read(peer, 1)
+            if scenario != "reject":
+                peer.sendall(OK)
+            final, _ = read(client, .3 if scenario == "reject" else TIMEOUT)
+            return {
+                "origin": head.replace(host, b"{host}").decode("latin-1"),
+                "before-reply": unsolicited.decode("latin-1"), "before-body": early.decode("latin-1"),
+                "body": body.decode("latin-1"), "final": final.decode("latin-1"),
+                "origin-closed-on-rejection": scenario == "reject" and origin_state != "open",
+            }
+
+
+def overlapping_bodies(proxy, framing, code):
+    """源站写完部分应答后再传请求正文，完整应答后尝试复用上游。"""
+    with socket.create_server((LOOPBACK, 0)) as origin, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client:
+        origin.settimeout(TIMEOUT)
+        host = f"{LOOPBACK}:{origin.getsockname()[1]}".encode()
+        chunked = framing == "chunked"
+        length = "Transfer-Encoding: chunked" if chunked else "Content-Length: 3"
+        fields = ("Expect: 100-continue",) if framing == "expect" else ()
+        query = request(HOST, AGENT, KEEP, *fields, length, method="POST")
+        client.sendall(query.replace(b"{host}", host))
+        peer, _ = origin.accept()
+        with peer:
+            peer.settimeout(TIMEOUT)
+            head = receive(peer, b"\r\n\r\n")
+            start, end = b"begin", b"z" * 32768 + b"end"
+            response = reply(status=code, body=start + end)
+            peer.sendall(response[:-len(end)])
+            early = receive(client, start)
+            client.sendall(CHUNKED if chunked else b"abc")
+            body = receive(peer, b"0\r\n\r\n" if chunked else b"abc")
+            peer.sendall(end)
+            final = receive(client, b"end")
+            client.sendall(PLAIN.replace(b"{host}", host))
+            try:
+                next_head = receive(peer, b"\r\n\r\n")
+            except (EOFError, ConnectionError, TimeoutError):
+                next_head = b""
+            else:
+                peer.sendall(OK)
+                receive(client, b"ok")
+            return {
+                "origin": head.replace(host, b"{host}").decode("latin-1"),
+                "early": early.decode("latin-1"), "sent": body.decode("latin-1"),
+                "complete": final == end,
+                "reused": next_head.replace(host, b"{host}").decode("latin-1"),
+            }
+
+
+def reuse_after_final(proxy, framing):
+    """响应已经结束，再补齐 POST 正文。保活连接上的 GET 必须完整抵达新上游。"""
+    with socket.create_server((LOOPBACK, 0)) as origin, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client:
+        origin.settimeout(TIMEOUT)
+        host = f"{LOOPBACK}:{origin.getsockname()[1]}".encode()
+        fields = ("Expect: 100-continue",) if framing == "expect" else ()
+        chunked = framing == "chunked"
+        length = "Transfer-Encoding: chunked" if chunked else "Content-Length: 3"
+        start = b"a" if framing == "partial" else b""
+        query = request(HOST, KEEP, *fields, length, method="POST", body=start)
+        client.sendall(query.replace(b"{host}", host))
+        with origin.accept()[0] as peer:
+            peer.settimeout(TIMEOUT)
+            receive(peer, b"\r\n\r\n" + start)
+            peer.sendall(reply(status="417 Expectation Failed", body=b"no"))
+            assert receive(client, b"no").startswith(b"HTTP/1.1 417 ")
+            assert peer.recv(1) == b""
+        rest = CHUNKED if chunked else b"abc"[len(start):]
+        follow = request(HOST, KEEP, path="/next").replace(b"{host}", host)
+        client.sendall(rest + follow)
+        with origin.accept()[0] as peer:
+            peer.settimeout(TIMEOUT)
+            assert receive(peer, b"\r\n\r\n").startswith(b"GET /next HTTP/1.1\r\n")
+            peer.sendall(OK)
+            assert receive(client, b"ok").startswith(b"HTTP/1.1 200 ")
+
+
+def exercise(binary, *, check_reuse=False):
     from reload_cases import available_ports
     from run import running_service
 
@@ -199,6 +350,27 @@ def exercise(binary):
     with running_service(binary, json.dumps(config), proxy), ThreadPoolExecutor(8) as pool:
         warm(proxy)
         observed = dict(zip(plans, pool.map(lambda plan: measure(proxy, *plan), plans.values())))
+        responses = {
+            "silent": b"",
+            "continue": b"HTTP/1.1 100 Continue\r\n\r\n",
+            "hints": b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n",
+            "reject": reply(status="417 Expectation Failed", body=b"no"),
+        }
+        overlap = {
+            f"overlap-{framing}-{code[:3]}": pool.submit(overlapping_bodies, proxy, framing, code)
+            for framing in ("expect", "length", "chunked") for code in ("200 OK", "417 Expectation Failed")
+        }
+        delayed = {
+            f"expect-{version}-{scenario}": pool.submit(wait_continue, proxy, version, scenario, response)
+            for version in ("1.0", "1.1") for scenario, response in responses.items()
+        }
+        observed.update((name, future.result()) for name, future in delayed.items())
+        observed.update((name, future.result()) for name, future in overlap.items())
+        for first, second in (("1.0", "1.1"), ("1.1", "1.0"), ("1.0", "1.0")):
+            observed[f"reuse-chunked-{first}-{second}"] = reuse(proxy, first, second)
+        if check_reuse:
+            for framing in ("length", "partial", "chunked", "expect"):
+                reuse_after_final(proxy, framing)
     return {name: {"origin": result["origin"]} if name in KEPT else result for name, result in observed.items()}
 
 
@@ -219,7 +391,7 @@ def main():
             EXPECTED.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.candidate is not None:
         expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
-        actual = exercise(args.candidate.resolve())
+        actual = exercise(args.candidate.resolve(), check_reuse=True)
         failures = [name for name in expected.keys() | actual.keys() if actual.get(name) != expected.get(name)]
         for name in sorted(failures):
             print(f"{name}:\n  expected {expected.get(name)}\n  observed {actual.get(name)}")

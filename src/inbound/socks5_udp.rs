@@ -24,7 +24,7 @@ use crate::{
     outbound::{
         AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
         MieruAssociation, MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation,
-        Socks5Association, Socks5Controls, Socks5Datagrams, SsrAssociation, SudokuAssociation,
+        Socks5Controls, Socks5Outbound, Socks5Relay, SsrAssociation, SudokuAssociation,
         TrojanAssociation, TrustTunnelAssociation, TuicAssociation, VlessAssociation,
         VmessAssociation, WireGuardAssociation,
     },
@@ -118,7 +118,7 @@ impl DatagramReply for SharedReply {
     }
 }
 
-fn parse(packet: &[u8]) -> Option<Packet> {
+fn parse(packet: &[u8]) -> Option<(Target, &[u8])> {
     if packet.get(..3)? != [0, 0, 0] {
         return None;
     }
@@ -148,10 +148,7 @@ fn parse(packet: &[u8]) -> Option<Packet> {
     };
     let port = u16::from_be_bytes(packet.get(offset..offset + 2)?.try_into().ok()?);
     offset += 2;
-    Some(Packet {
-        target: Target { host, port },
-        payload: packet[offset..].to_vec(),
-    })
+    Some((Target { host, port }, &packet[offset..]))
 }
 
 fn encode(packet: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
@@ -287,7 +284,8 @@ struct Shortcut {
 
 struct DirectPath {
     socket: Arc<UdpSocket>,
-    destinations: HashMap<String, IpAddr>,
+    /// 保存实际发往套接字的 IP（含双栈套接字上的 IPv4 映射地址），端口取自当前数据报。
+    socket_ips: HashMap<String, IpAddr>,
     uploads: Uploads,
     cancelled: watch::Receiver<bool>,
     loading: Arc<AtomicBool>,
@@ -296,7 +294,7 @@ struct DirectPath {
 
 impl Shortcut {
     /// 发出数据报并返回 `true`；需要由会话处理时返回 `false`。
-    fn send(&self, packet: &Packet) -> bool {
+    fn send(&self, target: &Target, payload: &[u8]) -> bool {
         if self.queued.load(Ordering::Acquire) != 0 {
             return false;
         }
@@ -304,17 +302,16 @@ impl Shortcut {
         let Some(path) = path.as_mut() else {
             return false;
         };
-        let Some(ip) = path.destinations.get(&packet.target.host) else {
+        let Some(ip) = path.socket_ips.get(&target.host) else {
             return false;
         };
         if path.loading.load(Ordering::Acquire) || *path.cancelled.borrow() {
             return false;
         }
-        let address = SocketAddr::new(*ip, packet.target.port);
-        let target = egress::dual_stack_target(&path.socket, address);
-        match path.socket.try_send_to(&packet.payload, target) {
+        let address = SocketAddr::new(*ip, target.port);
+        match path.socket.try_send_to(payload, address) {
             Ok(_) => {
-                path.uploads.add(packet.payload.len());
+                path.uploads.add(payload.len());
                 path.last_sent = Instant::now();
                 true
             }
@@ -416,33 +413,34 @@ pub(super) async fn listen_source(
                     relay.listener.recv_from(&mut buffer).await.map(|(size, peer)| (size, peer, None, 0))
                 }
             } => result?,
+            // 没有新会话时也要回收已结束的任务。收包优先，持续繁忙时在创建会话前另行清理。
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let packet = match &relay.source {
             Source::Binding(binding) if binding.protocol == Protocol::Tproxy => {
-                destination.map(|destination| Packet {
-                    target: transparent::target(destination),
-                    payload: buffer[..size].to_vec(),
-                })
+                destination.map(|destination| (transparent::target(destination), &buffer[..size]))
             }
             Source::Binding(_) => parse(&buffer[..size]),
-            Source::Tunnel(tunnel) => Some(Packet {
-                target: tunnel.target.clone(),
-                payload: buffer[..size].to_vec(),
-            }),
+            Source::Tunnel(tunnel) => Some((tunnel.target.clone(), &buffer[..size])),
         };
-        let Some(packet) = packet else {
+        let Some((target, payload)) = packet else {
             continue;
+        };
+        // 直连捷径可以直接发送接收缓冲区中的数据，只有交给会话任务时才需复制。
+        let owned = |target| Packet {
+            target,
+            payload: payload.to_vec(),
         };
         let mut session_map = relay.sessions.lock().await;
         if let Some(session) = session_map.get(&peer) {
             if let Some(reply) = &session.reply {
                 reply.update(&relay.listener, matches!(relay.source, Source::Binding(_)));
             }
-            if session.shortcut.send(&packet) {
+            if session.shortcut.send(&target, payload) {
                 continue;
             }
             session.shortcut.queued.fetch_add(1, Ordering::Relaxed);
-            match session.sender.try_send(packet) {
+            match session.sender.try_send(owned(target)) {
                 Ok(()) => continue,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     session.shortcut.queued.fetch_sub(1, Ordering::Relaxed);
@@ -454,7 +452,7 @@ pub(super) async fn listen_source(
                 }
             }
         } else {
-            relay.start_session(packet, peer, dscp, &mut session_map, &mut tasks);
+            relay.start_session(owned(target), peer, dscp, &mut session_map, &mut tasks);
         }
     }
 }
@@ -555,7 +553,7 @@ async fn association_closed(control: Option<&mut Socks5Controls>) {
     }
 }
 
-async fn receive_socks5(relay: Option<&Socks5Datagrams>, buffer: &mut [u8]) -> io::Result<usize> {
+async fn receive_socks5(relay: Option<&mut Socks5Relay>, buffer: &mut [u8]) -> io::Result<usize> {
     match relay {
         Some(relay) => relay.recv(buffer).await,
         None => future::pending().await,
@@ -615,7 +613,7 @@ async fn send_direct(
     address: SocketAddr,
     payload: &[u8],
     options: egress::SocketOptions<'_>,
-) -> io::Result<usize> {
+) -> io::Result<IpAddr> {
     let socket = match socket {
         Some(socket) => socket,
         None => {
@@ -625,9 +623,9 @@ async fn send_direct(
             socket.insert(Arc::new(opened))
         }
     };
-    socket
-        .send_to(payload, egress::dual_stack_target(socket, address))
-        .await
+    let target = egress::dual_stack_target(socket, address);
+    socket.send_to(payload, target).await?;
+    Ok(target.ip())
 }
 
 async fn send_reply(
@@ -737,7 +735,7 @@ async fn serve_session(
     let mut direct: Option<Arc<UdpSocket>> = None;
     let mut loopback = None;
     let mut direct_loopback = None;
-    let mut association: Option<Socks5Association> = None;
+    let mut association: Option<Socks5Outbound> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut framed = None;
@@ -761,7 +759,10 @@ async fn serve_session(
     let mut idle = std::pin::pin!(sleep_until(expires));
     loop {
         let (relay, control) = match &mut association {
-            Some(association) => (Some(&association.datagrams), Some(&mut association.control)),
+            Some(association) => (
+                Some(&mut association.datagrams),
+                Some(&mut association.control),
+            ),
             None => (None, None),
         };
         tokio::select! {
@@ -965,7 +966,7 @@ async fn serve_session(
                     && let Entry::Socks5(proxy) = entry.udp_adapter()
                 {
                     let open = retry_proxy_dial(|| {
-                        proxy.associate(config, snapshot.resolver.as_ref())
+                        proxy.associate_outbound(config, snapshot.resolver.as_ref())
                     });
                     let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
@@ -1080,9 +1081,18 @@ async fn serve_session(
                 }
                 // 固定版只记录 SOCKS5 中继的发送错误，会话保持，但空闲期限不刷新。
                 let mut sent = true;
-                if let Some(association) = &association {
+                let mut socket_ip = None;
+                if let Some(association) = &mut association {
                     encode(&mut encoded, address, &packet.payload);
-                    sent = association.datagrams.send(&encoded).await.is_ok();
+                    let pending = timeout_at(expires, association.datagrams.send(&encoded));
+                    sent = tokio::select! {
+                        _ = cancelled(&mut guard) => break,
+                        () = association.control.closed() => break,
+                        result = pending => match result {
+                            Ok(result) => result.is_ok(),
+                            Err(_) => break,
+                        },
+                    };
                 } else if let Some(association) = &mut trojan {
                     let sent = timeout_at(expires, association.send(address, &packet.payload));
                     let result = tokio::select! {
@@ -1155,12 +1165,13 @@ async fn serve_session(
                         .and_then(|(selection, ..)| selection.policy.direct_node())
                         .map(|node| node.dialing.socket_options())
                         .unwrap_or_default();
-                    if send_direct(
+                    let Ok(ip) = send_direct(
                         &mut direct, &mut direct_loopback, loopback.as_ref(),
                         address, &packet.payload, options,
-                    ).await.is_err() {
+                    ).await else {
                         continue;
-                    }
+                    };
+                    socket_ip = Some(ip);
                 }
                 if let Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules)) = route_info {
                     let remote = match &selection.policy {
@@ -1186,16 +1197,16 @@ async fn serve_session(
                         Destination::HostsLookup(host)
                     } else {
                         if direct_route
-                            && let (Some(shortcut), Some(socket), Some(guard)) = (&shortcut, &direct, &guard)
+                            && let (Some(shortcut), Some(socket), Some(guard), Some(ip)) = (&shortcut, &direct, &guard, socket_ip)
                         {
                             shortcut.0.path.lock().unwrap().get_or_insert_with(|| DirectPath {
                                 socket: Arc::clone(socket),
-                                destinations: HashMap::new(),
+                                socket_ips: HashMap::new(),
                                 uploads: guard.uploads(),
                                 cancelled: guard.cancelled.clone(),
                                 loading: snapshot.loading_state(),
                                 last_sent: Instant::now(),
-                            }).destinations.insert(key.clone(), address.ip());
+                            }).socket_ips.insert(key.clone(), ip);
                         }
                         Destination::Ip(address.ip())
                     };
@@ -1246,10 +1257,10 @@ async fn serve_session(
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {
                 let Ok(size) = result else { break };
-                let Some(packet) = parse(&proxy_buffer[..size]) else { break };
-                let Ok(ip) = packet.target.host.parse::<IpAddr>() else { break };
-                let source = SocketAddr::new(ip.to_canonical(), packet.target.port);
-                send_reply(reply.as_mut(), source, &packet.payload, &reverse, guard.as_ref(), &mut encoded).await;
+                let Some((target, payload)) = parse(&proxy_buffer[..size]) else { break };
+                let Ok(ip) = target.host.parse::<IpAddr>() else { break };
+                let source = SocketAddr::new(ip.to_canonical(), target.port);
+                send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_trojan(trojan.as_mut()) => {
@@ -1278,5 +1289,42 @@ async fn serve_session(
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socks5_datagram_borrows_exact_payload() {
+        for address in ["127.0.0.1:53", "[::1]:65535"] {
+            let address: SocketAddr = address.parse().unwrap();
+            let mut data = Vec::new();
+            encode(&mut data, address, b"\0\x80\xff");
+            let start = data.len() - 3;
+            for len in 0..start {
+                assert!(parse(&data[..len]).is_none());
+            }
+            let (target, empty) = parse(&data[..start]).unwrap();
+            assert!(empty.is_empty());
+            assert_eq!(target.host, address.ip().to_string());
+            assert_eq!(target.port, address.port());
+            let (_, payload) = parse(&data).unwrap();
+            assert_eq!(payload, b"\0\x80\xff");
+            assert_eq!(payload.as_ptr(), data[start..].as_ptr());
+        }
+    }
+
+    #[test]
+    fn socks5_datagram_preserves_domain_and_port() {
+        let data = b"\0\0\0\x03\x08a.X.test\x12\x34abc";
+        let (target, payload) = parse(data).unwrap();
+        assert_eq!(target.host, "a.X.test");
+        assert_eq!(target.port, 0x1234);
+        assert_eq!(payload, b"abc");
+        assert!(parse(b"\0\0\0\x03\x00\x12\x34").is_none());
+        assert!(parse(b"\0\0\0\x03\x03ab").is_none());
+        assert!(parse(b"\0\0\0\x03\x01\xff\x12\x34").is_none());
     }
 }

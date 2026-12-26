@@ -8,7 +8,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -844,7 +844,7 @@ impl QueryCache {
     pub(crate) async fn query<Exchange>(
         &self,
         request: &Message,
-        exchange: impl Fn(Message) -> Exchange,
+        exchange: impl Fn(Arc<Message>) -> Exchange + Send + 'static,
     ) -> io::Result<Message>
     where
         Exchange: Future<Output = io::Result<Message>> + Send + 'static,
@@ -855,29 +855,35 @@ impl QueryCache {
             kind: question.query_type,
             class: question.query_class,
         };
-        let cached = self.0.lock().unwrap().answers.get(&key).map(|entry| {
-            let elapsed = entry.stored.elapsed();
-            (entry.response(elapsed), entry.lifetime, elapsed)
-        });
-        if let Some((response, lifetime, elapsed)) = cached {
-            crate::logging::log(LogLevel::Debug, || {
-                let expire = chrono::Local::now()
-                    + chrono::TimeDelta::from_std(lifetime).unwrap_or_default()
-                    - chrono::TimeDelta::from_std(elapsed).unwrap_or_default();
-                format!(
-                    "[DNS] cache hit {} --> {}, expire at {}",
-                    trace::domain(request),
-                    trace::summary(&response),
-                    expire.format("%Y-%m-%d %H:%M:%S")
-                )
-            });
-            if elapsed >= lifetime {
-                self.join(key, request, exchange);
+        // A concurrent exchange can finish between checking the cache and
+        // joining its flight. Do both under one lock, then unlock before
+        // dispatching any work, logging or waiting for the response.
+        let mut flight = {
+            let mut queries = self.0.lock().unwrap();
+            if let Some(entry) = queries.answers.get(&key) {
+                let elapsed = entry.stored.elapsed();
+                let response = entry.response(elapsed);
+                let lifetime = entry.lifetime;
+                if elapsed >= lifetime {
+                    self.join(queries, key, request, exchange);
+                } else {
+                    drop(queries);
+                }
+                crate::logging::log(LogLevel::Debug, || {
+                    let expire = chrono::Local::now()
+                        + chrono::TimeDelta::from_std(lifetime).unwrap_or_default()
+                        - chrono::TimeDelta::from_std(elapsed).unwrap_or_default();
+                    format!(
+                        "[DNS] cache hit {} --> {}, expire at {}",
+                        trace::domain(request),
+                        trace::summary(&response),
+                        expire.format("%Y-%m-%d %H:%M:%S")
+                    )
+                });
+                return Ok(response);
             }
-            return Ok(response);
-        }
-
-        let mut flight = self.join(key, request, exchange);
+            self.join(queries, key, request, exchange)
+        };
         let outcome = flight.wait_for(Option::is_some).await;
         match outcome.ok().and_then(|outcome| outcome.clone()) {
             Some(Ok(response)) => Ok(response),
@@ -890,14 +896,14 @@ impl QueryCache {
     /// caller. Like mihomo's resolver, a failure nobody else waited for is retried once.
     fn join<Exchange>(
         &self,
+        mut queries: MutexGuard<'_, Queries>,
         key: CacheKey,
         request: &Message,
-        exchange: impl Fn(Message) -> Exchange,
+        exchange: impl Fn(Arc<Message>) -> Exchange + Send + 'static,
     ) -> watch::Receiver<Outcome>
     where
         Exchange: Future<Output = io::Result<Message>> + Send + 'static,
     {
-        let mut queries = self.0.lock().unwrap();
         // A closed channel is left by an exchange that panicked.
         if let Some(flight) = queries.flights.get_mut(&key)
             && flight.outcome.has_changed().is_ok()
@@ -908,12 +914,14 @@ impl QueryCache {
         let (mut sender, outcome) = queries.start(&key);
         drop(queries);
         let queries = Arc::clone(&self.0);
-        let mut attempt = exchange(request.clone());
-        let mut retry = Some(exchange(request.clone()));
+        // Keep one request for both attempts. Construct a second exchange only
+        // on an unshared failure, instead of holding it through every lookup.
+        let request = Arc::new(request.clone());
         let chain = PROXY_LOOKUPS.try_with(Clone::clone).unwrap_or_default();
         tokio::spawn(PROXY_LOOKUPS.scope(chain, async move {
+            let mut retried = false;
             loop {
-                let result = attempt.await;
+                let result = exchange(Arc::clone(&request)).await;
                 let next = {
                     let mut queries = queries.lock().unwrap();
                     if let Ok(response) = &result {
@@ -923,18 +931,16 @@ impl QueryCache {
                         .flights
                         .remove(&key)
                         .is_some_and(|flight| flight.shared);
-                    retry
-                        .take()
-                        .filter(|_| result.is_err() && !shared)
-                        .map(|retry| (retry, queries.start(&key).0))
+                    (result.is_err() && !shared && !retried).then(|| queries.start(&key).0)
                 };
                 sender.send_replace(Some(
                     result.map_err(|error| (error.kind(), error.to_string())),
                 ));
-                let Some((retry, retry_sender)) = next else {
+                let Some(next) = next else {
                     return;
                 };
-                (attempt, sender) = (retry, retry_sender);
+                retried = true;
+                sender = next;
             }
         }));
         outcome
@@ -2197,6 +2203,177 @@ mod tests {
             pool.address("reset.test"),
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))
         );
+    }
+
+    fn cache_fixture() -> (QueryCache, Message) {
+        (
+            QueryCache::new(NonZeroUsize::new(8).unwrap()),
+            lookup_query(Name::from_ascii("shared.test").unwrap(), RecordType::A),
+        )
+    }
+
+    fn answer(request: &Message) -> Message {
+        hosts_response(
+            request,
+            [Record::from_rdata(
+                request.queries[0].name.clone(),
+                60,
+                RData::A(Ipv4Addr::LOCALHOST.into()),
+            )],
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_queries_build_one_exchange_and_share_the_cached_answer() {
+        use std::sync::atomic::AtomicUsize;
+        let (cache, request) = cache_fixture();
+        let built = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&built);
+        let exchange = move |request: Arc<Message>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async move { Ok(answer(&request)) }
+        };
+        let (first, other) = tokio::join!(
+            cache.query(&request, exchange.clone()),
+            cache.query(&request, exchange.clone())
+        );
+        assert_eq!(first.unwrap().answers, other.unwrap().answers);
+        let cached = cache.query(&request, exchange).await.unwrap();
+        assert_eq!(cached.answers.len(), 1);
+        assert_eq!(built.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_failure_is_not_retried() {
+        use std::sync::atomic::AtomicUsize;
+        let (cache, request) = cache_fixture();
+        let built = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&built);
+        let exchange = move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Err(deadline_exceeded()) }
+        };
+        let (first, other) = tokio::join!(
+            cache.query(&request, exchange.clone()),
+            cache.query(&request, exchange)
+        );
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(other.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(built.load(Ordering::Relaxed), 1);
+        assert!(cache.0.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_failure_returns_immediately_and_retries_once_in_background() {
+        use std::sync::atomic::AtomicUsize;
+        let (cache, request) = cache_fixture();
+        let built = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&built);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::clone(&gate);
+        let exchange = move |request: Arc<Message>| {
+            let attempt = calls.fetch_add(1, Ordering::Relaxed);
+            let released = Arc::clone(&released);
+            async move {
+                if attempt == 0 {
+                    return Err(deadline_exceeded());
+                }
+                released.notified().await;
+                Ok(answer(&request))
+            }
+        };
+        let first = timeout(
+            Duration::from_secs(2),
+            cache.query(&request, exchange.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        gate.notify_one();
+        let next = cache.query(&request, exchange).await.unwrap();
+        assert_eq!(next.answers.len(), 1);
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_query_returns_immediately_while_one_refresh_runs() {
+        use std::sync::atomic::AtomicUsize;
+        let (cache, request) = cache_fixture();
+        let key = CacheKey {
+            name: request.queries[0].name.to_ascii(),
+            kind: RecordType::A,
+            class: DNSClass::IN,
+        };
+        let mut expired = Cached::new(&answer(&request)).unwrap();
+        expired.lifetime = Duration::ZERO;
+        cache.0.lock().unwrap().answers.put(key, expired);
+        let built = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&built);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::clone(&gate);
+        let exchange = move |request: Arc<Message>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let released = Arc::clone(&released);
+            async move {
+                released.notified().await;
+                Ok(answer(&request))
+            }
+        };
+        for _ in 0..3 {
+            let reply = cache
+                .query(&request, exchange.clone())
+                .now_or_never()
+                .expect("stale answer should not wait for the upstream")
+                .unwrap();
+            assert_eq!(reply.answers[0].ttl, 1);
+        }
+        let mut outcome = cache
+            .0
+            .lock()
+            .unwrap()
+            .flights
+            .values()
+            .next()
+            .unwrap()
+            .outcome
+            .clone();
+        gate.notify_one();
+        drop(
+            timeout(Duration::from_secs(2), outcome.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let fresh = cache.query(&request, exchange).await.unwrap();
+        assert!(fresh.answers[0].ttl > 1);
+        assert_eq!(built.load(Ordering::Relaxed), 1);
+    }
+    #[tokio::test]
+    async fn an_immediate_dns_answer_still_dispatches_the_query_to_every_server() {
+        let (_, request) = cache_fixture();
+        for count in [1, 3] {
+            let servers: Vec<_> = (0..count).collect();
+            let sent = Mutex::new(Vec::new());
+            let response = upstream::first_response(&servers, &request, |server, bytes, query| {
+                let sent = &sent;
+                async move {
+                    assert_eq!(&bytes[..], payload::encode_query(&query).unwrap());
+                    sent.lock().unwrap().push((server, query.metadata.id));
+                    Ok(answer(&query))
+                }
+            })
+            .await
+            .unwrap();
+            let mut sent = sent.into_inner().unwrap();
+            sent.sort_unstable();
+            assert_eq!(
+                sent,
+                servers
+                    .into_iter()
+                    .map(|server| (server, response.metadata.id))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]

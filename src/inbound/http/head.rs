@@ -153,7 +153,11 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
     } else {
         write_target(target, &mut head);
     }
-    head.extend_from_slice(if at_least_11 {
+    // 普通转发按源站版本写回应答。不能让 hyper 因为下游用了 HTTP/1.0
+    // 擅自降级分块应答并断开保活。请求体边界与上游 close 仍按原始版本判断。
+    let forwarding = !connect && !upgrade;
+    let as_http11 = at_least_11 || forwarding && version == (1, 0);
+    head.extend_from_slice(if as_http11 {
         b" HTTP/1.1\r\n"
     } else {
         b" HTTP/1.0\r\n"
@@ -210,14 +214,19 @@ pub(super) fn parse(input: &[u8], limit: usize) -> Head {
         }
         head.extend_from_slice(name);
         head.extend_from_slice(b": ");
+        // 普通转发时暂时给每个 Expect 值加前缀，避免 hyper 在读取正文时自行
+        // 回复 100。转发前只移除这一字节，保留重复值和客户端自定义字段。
+        if forwarding && name.eq_ignore_ascii_case(b"expect") {
+            head.push(b'!');
+        }
         head.extend_from_slice(&field.value);
         head.extend_from_slice(b"\r\n");
     }
     // hyper reads HTTP/1.0 persistence only from `Connection`.
-    if keep_alive && !at_least_11 {
+    if keep_alive && !as_http11 {
         head.extend_from_slice(b"Connection: keep-alive\r\n");
     }
-    if !connect && !upgrade {
+    if forwarding {
         if closing {
             head.extend_from_slice(CLOSING.as_bytes());
             head.extend_from_slice(b": 1\r\n");
@@ -741,7 +750,7 @@ mod tests {
         assert_eq!(framing, Framing::Length(3));
         assert_eq!(
             head,
-            format!("POST http://a/ HTTP/1.0\r\nContent-Length: 3\r\n{CLOSING}: 1\r\nTE: trailers\r\n\r\n")
+            format!("POST http://a/ HTTP/1.1\r\nContent-Length: 3\r\n{CLOSING}: 1\r\nTE: trailers\r\n\r\n")
                 .as_bytes()
         );
         let (head, framing) = ready(
@@ -753,6 +762,22 @@ mod tests {
             b"POST http://a/ HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\nTE: trailers\r\n\r\n"
         );
         assert_eq!(ready(b"CONNECT a:1 HTTP/1.1\r\n\r\n").1, Framing::Through);
+    }
+
+    #[test]
+    fn forward_expect_keeps_user_headers_and_framing() {
+        let (head, framing) = ready(
+            b"POST http://a/ HTTP/1.0\r\nContent-Length: 3\r\nExpect: 100-Continue\r\nX-Oxidepath-Forward-Expect: other\r\nExpect: another\r\n\r\n"
+        );
+        assert_eq!(framing, Framing::Length(3));
+        assert_eq!(
+            head,
+            format!("POST http://a/ HTTP/1.1\r\nContent-Length: 3\r\nExpect: !100-Continue\r\nX-Oxidepath-Forward-Expect: other\r\nExpect: !another\r\n{CLOSING}: 1\r\nTE: trailers\r\n\r\n").as_bytes()
+        );
+        let input = b"CONNECT a:443 HTTP/1.0\r\n\r\n";
+        let (head, framing) = ready(input);
+        assert_eq!(framing, Framing::Through);
+        assert_eq!(head, input);
     }
 
     #[test]

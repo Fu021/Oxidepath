@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from threading import Lock, Thread
 
-from connection_cases import wait_snapshot
+from connection_cases import udp_chain, wait_snapshot
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
@@ -222,8 +222,6 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
         ready = stack.enter_context(stream_origin())
         udp_origins = {label: stack.enter_context(udp_socket(timeout=3)) for label, *_ in WORKING}
         udp6 = stack.enter_context(udp_socket("::1", timeout=3))
-        sender = stack.enter_context(udp_socket(timeout=3))
-        other = stack.enter_context(udp_socket(timeout=3))
         ports = available_ports(len(pairs) + 4)
         server_ready, server_controller, proxy, controller = ports[-4:]
         taps = {label: stack.enter_context(tap(port)) for (label, *_), port in zip(pairs, ports)}
@@ -236,15 +234,19 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
             "hosts": {TARGET: LOOPBACK, BLOCKED: LOOPBACK},
             "rules": [f"AND,((IN-TYPE,SUDOKU),(DOMAIN,{BLOCKED})),REJECT", "MATCH,DIRECT"],
         }
-        udp_rules = [f"DST-PORT,{udp_origins[label].getsockname()[1]},{label}" for label, *_ in WORKING]
+        # IPv4、IPv6、TCP 和 UDP 回环服务可同时使用同一个端口号。
+        udp_rules = [
+            f"AND,((NETWORK,UDP),(DST-PORT,{udp_origins[label].getsockname()[1]})),{label}"
+            for label, *_ in WORKING
+        ]
         client = {
             "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
             "proxies": [
                 node(label, taps[label].server_address[1], **client_options) for label, client_options, _ in pairs
             ],
             "rules": [
-                f"DST-PORT,{ready},DIRECT", f"DST-PORT,{origin6},default",
-                f"DST-PORT,{udp6.getsockname()[1]},default", f"DOMAIN,{BLOCKED},default", *udp_rules,
+                "IP-CIDR6,::1/128,default,no-resolve", f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT",
+                f"DOMAIN,{BLOCKED},default", *udp_rules,
                 *(f"DST-PORT,{origins[label]},{label}" for label, *_ in pairs), "MATCH,default",
             ],
         }
@@ -260,6 +262,7 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
             results[prefix + "view"] = {
                 field: view.get(field) for field in ("name", "type", "udp", "uot", "xudp", "tfo", "mptcp")
             }
+            routes = {}
             for label, *_ in WORKING:
                 origin = origins[label]
                 key = f"{prefix}{label}-"
@@ -268,6 +271,10 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                     stream_probe(proxy, TARGET, origin, b"sudoku-domain"),
                     stream_probe(proxy, LOOPBACK, origin, b"sudoku-half-close", half_close=True),
                 ]
+                results[key + "wire"] = wire(taps[label])
+                # UDP 会话以源地址为键。同一组内复用，切换节点时换源端口。
+                sender = stack.enter_context(udp_socket(timeout=3))
+                other = stack.enter_context(udp_socket(timeout=3))
                 udp_origin = udp_origins[label]
                 address = socks_address(*udp_origin.getsockname())
                 peer = round_trip(sender, proxy, udp_origin, address, address)
@@ -276,8 +283,10 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                     "empty": round_trip(sender, proxy, udp_origin, address, address, b"") == peer,
                     "isolated": round_trip(other, proxy, udp_origin, address, address) != peer,
                 }
-                results[key + "wire"] = wire(taps[label])
+                routes[label] = udp_chain(controller, sender)
+            results[prefix + "udp-routes"] = routes
             results[prefix + "tcp-ipv6"] = stream_probe(proxy, "::1", origin6, b"sudoku-ipv6")
+            sender = stack.enter_context(udp_socket(timeout=3))
             address6 = socks_address(*udp6.getsockname()[:2])
             results[prefix + "udp-ipv6"] = bool(round_trip(sender, proxy, udp6, address6, address6, b"ipv6"))
             results[prefix + "reject-type-rule"] = rejects(proxy, BLOCKED, origins["default"])
