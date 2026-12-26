@@ -11,7 +11,7 @@ from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
 from tls_fixtures import certificate_authority, issue_certificate
-from trusttunnel_cases import PASSWORD, SERVER_NAME, USERNAME, node
+from trusttunnel_cases import PASSWORD, SERVER_NAME, USERNAME, half_close_probe, node
 from udp_cases import round_trip, udp_socket
 
 
@@ -201,9 +201,7 @@ def exercise_trusttunnel_inbound(binary, reference, running_service, check_confi
                 results[prefix + "tcp-greeting"] = stream_probe(
                     proxy, LOOPBACK, greeting, b"after-greeting", greeting=GREETING,
                 )
-                results[prefix + "tcp-half-close"] = stream_probe(
-                    proxy, LOOPBACK, origin, b"trusttunnel-inbound-half-close", half_close=True,
-                )
+                results[prefix + "tcp-half-close"] = half_close_probe(proxy)
                 results[prefix + "reject-password"] = rejects(proxy, "bad-password.invalid", origin)
                 results[prefix + "reject-type-rule"] = rejects(proxy, BLOCKED, origin)
                 results[prefix + "metadata"] = observe_metadata(proxy, server_controller, origin)

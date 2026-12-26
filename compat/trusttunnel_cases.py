@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
+import socket
 import tempfile
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from health_cases import health_relay
 from http_outbound_cases import definition
+from http_origin_idle_cases import CLIENT, receive
 from hysteria2_cases import rejects
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import STREAM_PAYLOAD, stream_origin, stream_probe, wait_for_stream
@@ -22,6 +24,34 @@ def node(port, **options):
         "name": "Relay", "type": "trusttunnel", "server": LOOPBACK, "port": port,
         "username": USERNAME, "password": PASSWORD, "sni": SERVER_NAME, "udp": True,
     } | options
+
+
+def half_close_probe(proxy):
+    """先确认双向通，再等源站读到 EOF 才回显，防止回显抢在半关闭之前到达。"""
+    with socket.create_server((LOOPBACK, 0)) as origin, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client, client.makefile("rb") as stream:
+        origin.settimeout(TIMEOUT)
+        target = f"{LOOPBACK}:{origin.getsockname()[1]}"
+        payload = b"trusttunnel-half-close"
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode() + payload)
+        assert stream.readline().split()[1:2] == [b"200"]
+        while stream.readline() not in (b"", b"\r\n"):
+            pass
+        peer, _ = origin.accept()
+        with peer:
+            peer.settimeout(TIMEOUT)
+            assert receive(peer, payload) == payload
+            peer.sendall(b"ready")
+            assert stream.read(5) == b"ready"
+            client.shutdown(socket.SHUT_WR)
+            assert peer.recv(1) == b""
+            try:
+                peer.sendall(payload)
+            except ConnectionError:
+                pass
+        answer = stream.read()
+        assert answer in (b"", payload)
+        return answer == payload
 
 
 def exercise_trusttunnel(binary, reference, running_service, check_config, socks_address):
@@ -86,9 +116,7 @@ def exercise_trusttunnel(binary, reference, running_service, check_config, socks
                 results[prefix + "tcp-domain"] = stream_probe(proxy, "target.trusttunnel.invalid", origin, STREAM_PAYLOAD)
                 results[prefix + "tcp-ipv4"] = stream_probe(proxy, LOOPBACK, origin, b"trusttunnel-ipv4")
                 results[prefix + "tcp-ipv6"] = stream_probe(proxy, "::1", origin6, b"trusttunnel-ipv6")
-                results[prefix + "tcp-half-close"] = stream_probe(
-                    proxy, LOOPBACK, origin, b"trusttunnel-half-close", half_close=True,
-                )
+                results[prefix + "tcp-half-close"] = half_close_probe(proxy)
                 results[prefix + "reject-password"] = rejects(proxy, "bad-password.invalid", origin)
                 results[prefix + "reject-name"] = rejects(proxy, "bad-name.invalid", origin)
                 if not carrier:

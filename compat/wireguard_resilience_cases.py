@@ -244,10 +244,11 @@ def initial_fail_probe(binary, fixture, running_service, socks_address, multiple
                     for _ in range(25):
                         if probe_udp(opener, proxy, destination, b'first-dial') == 'ok' or socks.reject_count:
                             break
-                started = time.monotonic()
-                socks.reject_until = started + 1.5
+                # 整个探测期间都拒绝关联。先前在 2 秒接收超时前 0.5 秒
+                # 就放行了重拨，排队的数据报有时会在故障恢复后回来。
                 early = probe_udp(check, proxy, destination, b'during-fail')
-                time.sleep(max(0.0, (started + 1.8) - time.monotonic()))
+                with socks.lock:
+                    socks.reject_until = 0.0
                 recovered_tcp = False
                 deadline = time.monotonic() + 6.0
                 while time.monotonic() < deadline:
