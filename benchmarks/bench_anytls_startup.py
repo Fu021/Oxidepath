@@ -1,7 +1,7 @@
 """Measure fresh-process AnyTLS listener readiness with a monotonic clock."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -16,14 +16,14 @@ from bench_anytls import anytls_server, client_config
 from run import binary_env
 
 
-def probe(root, binary, fixture, *, pinned=False):
-    upstream, authority, _, fingerprint = fixture
-    proxy, = available_ports(1)
+@contextmanager
+def listening(root, binary, proxy, contents, environment=None):
+    """记录进程启动和首次连上监听端口的时刻，允许继续测第一条会话。"""
     with TemporaryDirectory(dir=root) as temporary:
         directory = Path(temporary)
         config = directory / "config.json"
-        config.write_text(client_config(proxy, upstream, fingerprint if pinned else None))
-        environment = binary_env(directory) | {"SSL_CERT_FILE": str(authority)}
+        config.write_text(contents)
+        environment = binary_env(directory) | (environment or {})
         started = time.monotonic_ns()
         process = subprocess.Popen(
             [binary, "-d", directory, "-f", config], stdin=subprocess.DEVNULL,
@@ -43,6 +43,7 @@ def probe(root, binary, fixture, *, pinned=False):
                     time.sleep(0.001)
             else:
                 raise TimeoutError(f"{binary} did not start within {TIMEOUT} seconds")
+            yield process, started, ready
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -51,7 +52,13 @@ def probe(root, binary, fixture, *, pinned=False):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
-    return (ready - started) / 1e6
+
+def probe(root, binary, fixture, *, pinned=False):
+    upstream, authority, _, fingerprint = fixture
+    proxy, = available_ports(1)
+    contents = client_config(proxy, upstream, fingerprint if pinned else None)
+    with listening(root, binary, proxy, contents, {"SSL_CERT_FILE": str(authority)}) as (_, started, ready):
+        return (ready - started) / 1e6
 
 
 def main():

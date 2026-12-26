@@ -180,6 +180,25 @@ python3 benchmarks/bench_provider_health.py --meow /path/to/meow \
     > provider-health.json
 ```
 
+### 新进程的监听与 UDP 首包
+
+[`bench_udp_startup.py`](../benchmarks/bench_udp_startup.py) 在回环上逐次启动新客户端，轮换四个程序的顺序。每次先连上混合端口，按 `--pause-ms` 指定的时间等待，再建立一条 SOCKS5 UDP 关联，依次发两个内容不同的 80 字节数据报，逐字节核对地址和回显内容。默认每个程序、协议和等待时长各测 8 轮。失败单独记录，不能当成零延迟。
+
+```sh
+python3 benchmarks/bench_udp_startup.py --meow /path/to/meow \
+    --baseline /path/to/previous --candidate target/release/oxidepath \
+    --rounds 8 --pause-ms 0 250 > udp-startup.json
+python3 benchmarks/bench_udp_startup.py --summarize udp-startup.json
+```
+
+- `ready_ms` 从启动进程计到首次连上监听端口。`before_send_ms` 包含指定的等待时间、建立关联和发送前的准备工作。
+- `first_send_ms` 从应用发送第一包计到中转套接字首次收到上行数据。Shadowsocks、Hysteria2 和 TUIC 的中转套接字原样转发给固定版 mihomo，首个上行数据报可能是握手。DIRECT 以回显端收到第一包为准。
+- `first_echo_ms`、`second_echo_ms` 分别是两包的往返时间。`launch_to_echo_ms` 包含从启动进程至第一包回显的全部时间。`after` 记录两次收发结束时的内存。
+
+首次连上 TCP 端口时，程序可能还无法转发 UDP。零等待组的超时会保留在原始记录中。`--summarize` 检查是否有漏测、重复或时长不一致，逐组列出成功次数和各阶段耗时中位数。`candidate-baseline` 仅对同组同轮中双方都完成两次收发的样本求差值中位数，正值表示候选程序耗时较长。
+
+比较首包时需同时检查监听就绪、启动到回显的总耗时和第二包。单独看第一包的往返时间，无法判断等待是否转移到了启动阶段。
+
 ### 加密协议单流吞吐
 
 [`bench_transports.py`](../benchmarks/bench_transports.py) 让被测程序依次担任客户端和服务端，另一端固定为 mihomo `v1.19.35`，每个方向在回环上传输 1 GiB。每行输出吞吐、被测进程的 CPU 秒数和 RSS。
