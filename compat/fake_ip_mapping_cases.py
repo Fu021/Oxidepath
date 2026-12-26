@@ -63,8 +63,8 @@ def exercise(binary):
     from run import running_process
 
     results = {}
-    recorder = ConnectRecorder()
-    with dns_upstream(respond) as upstream, stream_origin() as ready:
+    # 这里只观测 CONNECT 目标。拒绝会触发拨号重试，延迟到达的请求可能被下一项误收。
+    with ConnectRecorder(accept=True) as recorder, dns_upstream(respond) as upstream, stream_origin() as ready:
         nameserver = f"udp://{LOOPBACK}:{upstream.server_address[1]}"
         for label, extra in (
             ("default", {}),
@@ -100,7 +100,6 @@ def exercise(binary):
                 results[f"{label}-mapped-relay"] = relayed(proxy, recorder, "203.0.113.60")
                 results[f"{label}-hosts-answer"] = summary(dns_query(dns_port, "hosted.test.", "A"))
                 results[f"{label}-hosts-relay"] = relayed(proxy, recorder, "203.0.113.61")
-    recorder.server.close()
     return results
 
 

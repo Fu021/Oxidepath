@@ -2,6 +2,7 @@
 which share links become provider nodes, and which server ports proxies dial."""
 
 import base64
+from contextlib import suppress
 import json
 import socket
 import threading
@@ -222,14 +223,13 @@ def _provider_nodes(binary, running_service, payload):
     return [{key: node.get(key) for key in NODE_FIELDS} for node in body.get("proxies", [])]
 
 
-class ConnectRecorder:
-    """An HTTP proxy that records each CONNECT request line and refuses it."""
-
+class _Recorder:
     def __init__(self):
         self.server = socket.create_server((LOOPBACK, 0))
         self.port = self.server.getsockname()[1]
         self.lines = []
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
 
     def serve(self):
         while True:
@@ -238,6 +238,24 @@ class ConnectRecorder:
             except OSError:
                 return
             threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # Linux 上只关闭描述符不会唤醒另一线程正在执行的 accept()。
+        with suppress(OSError):
+            self.server.shutdown(socket.SHUT_RDWR)
+        self.server.close()
+        self.thread.join(timeout=1)
+
+
+class ConnectRecorder(_Recorder):
+    """Records each CONNECT request line. By default the proxy refuses it."""
+
+    def __init__(self, *, accept=False):
+        self.accept = accept
+        super().__init__()
 
     def answer(self, connection):
         with connection:
@@ -250,33 +268,16 @@ class ConnectRecorder:
                         break
                     data += chunk
                 self.lines.append(data.split(b"\r\n", 1)[0].decode(errors="replace"))
-                connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                if self.accept:
+                    connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                else:
+                    connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             except OSError:
                 pass
 
-    def __enter__(self):
-        return self
 
-    def __exit__(self, *_):
-        self.server.close()
-
-
-class FirstByteRecorder:
+class FirstByteRecorder(_Recorder):
     """A TCP server that records the first byte of each connection, or "" when it closes first."""
-
-    def __init__(self):
-        self.server = socket.create_server((LOOPBACK, 0))
-        self.port = self.server.getsockname()[1]
-        self.lines = []
-        threading.Thread(target=self.serve, daemon=True).start()
-
-    def serve(self):
-        while True:
-            try:
-                connection, _ = self.server.accept()
-            except OSError:
-                return
-            threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
 
     def answer(self, connection):
         with connection:
@@ -287,12 +288,6 @@ class FirstByteRecorder:
                 self.lines.append("silent")
             except OSError:
                 self.lines.append("")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.server.close()
 
 
 def _connect_status(proxy, port, recorder):

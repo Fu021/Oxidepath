@@ -145,11 +145,11 @@ def check_rule_files(binary):
     """Rule-provider files share the converter's parser and MRS reader."""
     import json
     import signal
-    import socket
     import time
     import urllib.request
 
     import run
+    from reload_cases import available_ports
 
     results = {}
     with tempfile.TemporaryDirectory() as temporary:
@@ -169,9 +169,7 @@ def check_rule_files(binary):
             binary, "convert-ruleset", "ipcidr", "text", "rules/networks.txt", "rules/networks.mrs", cwd=directory,
         )
         results["rule-file-convert"] = converted.returncode
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            controller = reservation.getsockname()[1]
+        controller, = available_ports(1, udp=False)
         providers = {
             name.split(".")[0]: {"type": "file", "behavior": "domain", "format": "yaml", "path": f"./rules/{name}"}
             for name in ("flow.yaml", "block.yaml", "crlf.yaml", "nohead.yaml")
@@ -179,9 +177,10 @@ def check_rule_files(binary):
         providers["networks"] = {
             "type": "file", "behavior": "ipcidr", "format": "mrs", "path": "./rules/networks.mrs",
         }
+        interval = 73  # 区分本次配置与控制器启动时的默认值。
         config = (
             f"mixed-port: 0\nexternal-controller: '127.0.0.1:{controller}'\nlog-level: silent\n"
-            f"rule-providers: {json.dumps(providers)}\n"
+            f"geo-update-interval: {interval}\nrule-providers: {json.dumps(providers)}\n"
             "rules:\n" + "".join(f"  - RULE-SET,{name},DIRECT\n" for name in providers) + "  - MATCH,DIRECT\n"
         )
         (directory / "config.yaml").write_text(config, encoding="utf-8")
@@ -192,14 +191,18 @@ def check_rule_files(binary):
         try:
             deadline = time.monotonic() + TIMEOUT
             listing = None
+            base = f"http://127.0.0.1:{controller}"
             while time.monotonic() < deadline and process.poll() is None:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{controller}/providers/rules", timeout=2) as response:
+                    # 规则文件并发加载，有的合法文件本就没有规则。等配置应用结束再读整份列表。
+                    with urllib.request.urlopen(f"{base}/configs", timeout=2) as response:
+                        applied = json.load(response).get("geo-update-interval")
+                    if applied != interval:
+                        time.sleep(0.02)
+                        continue
+                    with urllib.request.urlopen(f"{base}/providers/rules", timeout=2) as response:
                         listing = json.load(response)["providers"]
-                    # 控制器先于规则文件加载完成启动，此前列表可能为 null。
-                    if any(provider["ruleCount"] for provider in (listing or {}).values()):
-                        break
-                    time.sleep(0.02)
+                    break
                 except OSError:
                     time.sleep(0.1)
             results["rule-file-exit"] = process.poll()
