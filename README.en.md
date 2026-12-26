@@ -14,7 +14,7 @@
 Oxidepath is an open-source proxy core written in Rust. It reads mihomo configuration files as they are, uses about half the memory, and delivers comparable throughput.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
   <a href="docs/benchmark.md">Benchmarks</a> ·
@@ -78,7 +78,7 @@ The [compatibility matrix](compat/README.md) lists tested combinations and remai
 
 ## Install and Try
 
-Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
+Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
 
 If you already have a mihomo configuration, check that it loads, then start:
 

@@ -4,7 +4,7 @@
 
 ## 安装
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.7) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
 
 使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要支持 proto3 可选字段的 `protoc`，建议使用 3.15 或更高版本。Ubuntu 22.04 自带的 3.12 需[通过 `PROTOC` 包装脚本](../.github/workflows/linux-packages.yml)启用 `--experimental_allow_proto3_optional`。
 
@@ -15,7 +15,7 @@ cargo install --path . --locked
 也可以不克隆仓库，直接编译某个已发布版本。
 
 ```sh
-cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.7 --locked oxidepath
+cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.8 --locked oxidepath
 ```
 
 部分依赖无法发布到 crates.io。从 `0.1.0-alpha.4` 起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。
@@ -662,6 +662,8 @@ rules:
 ```
 
 将 `server` 和 `port` 换成上游代理地址。上游要求认证时，填写 `username` 和 `password`。`udp: true` 为该出站启用 SOCKS5 UDP ASSOCIATE。默认关闭 UDP，UDP 流量会跳过命中该出站的规则并继续匹配。
+
+如果 TCP 正常但 UDP 一直超时，请核对上游在 UDP ASSOCIATE 应答中返回的中继地址和端口。上游在 NAT 后时，即使公网入口的 TCP 和 UDP 端口都已正确映射，也可能向客户端返回无法直达的私网地址。oxidepath 和 mihomo 都会使用这个明确指定的地址。此时应让上游返回客户端可达的中继地址和端口，或让客户端通过可达的内网连接上游。
 
 设置 `tls: true` 后，TCP 转发和 UDP ASSOCIATE 的控制连接使用 TLS。UDP 数据报使用 SOCKS5 封装发送到上游中继。上游回复的中继地址为 `0.0.0.0` 或 `::` 时改用代理服务器地址，服务器名同时有 IPv4 和 IPv6 地址时取 IPv4；回复域名地址时关联失败并重试。来自任何地址的回包都会被接受；回包的保留字段、分片号或地址类型不合法时，该 UDP 会话结束，下一个数据报重新建立关联。默认使用系统信任库并按 `server` 校验证书。`name-cert-verify` 可指定证书校验名称，`fingerprint` 可固定上游发送的证书的 SHA-256 指纹，支持带冒号和不带冒号的十六进制。`skip-cert-verify: true` 跳过默认的信任链与名称校验，显式配置的名称校验或证书指纹仍然生效。
 
