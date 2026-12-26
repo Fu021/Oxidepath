@@ -55,7 +55,7 @@ struct HealthCheck {
 struct ExtraCheck {
     url: String,
     expected: ExpectedStatus,
-    filters: Vec<Filters>,
+    filters: Vec<regexp2::Regex>,
 }
 
 #[derive(Default, Deserialize)]
@@ -407,7 +407,6 @@ impl SubscriptionInfo {
 
 struct State {
     entries: Vec<Arc<Entry>>,
-    generation: u64,
     updated_at: Option<SystemTime>,
     observed: Option<FileVersion>,
     etag: Option<HeaderValue>,
@@ -421,7 +420,7 @@ pub(crate) struct ProxyProvider {
     health_interval: Duration,
     extra_checks: Vec<ExtraCheck>,
     health_schedule: CheckSchedule,
-    last_check: Mutex<Option<(u64, Instant)>>,
+    last_check: Mutex<Option<Instant>>,
     source: Source,
     subscription_cache: Option<Store>,
     directory: PathBuf,
@@ -521,7 +520,6 @@ impl ProxyProvider {
             age_secret_key: raw.age_secret_key,
             state: RwLock::new(State {
                 entries,
-                generation: 0,
                 updated_at,
                 observed: None,
                 etag: None,
@@ -636,8 +634,14 @@ impl ProxyProvider {
         if self.health_interval.is_zero() {
             self.health_interval = Duration::from_secs(u64::from(group.interval));
         }
-        let filter = Filters::new(group.filter.trim(), "", "")?;
-        let filters = (!filter.include.is_empty()).then_some(filter);
+        // 组成员排序保留空模式。额外测速单独去掉各项空白并跳过空模式。
+        let filters = group
+            .filter
+            .split('`')
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .map(|pattern| regexp2::Regex::new(pattern, 0).map_err(invalid))
+            .collect::<io::Result<Vec<_>>>()?;
         if let Some(check) = self.extra_checks.iter_mut().find(|check| check.url == url) {
             check.filters.extend(filters);
             crate::logging::log(crate::config::LogLevel::Debug, || {
@@ -647,7 +651,7 @@ impl ProxyProvider {
             self.extra_checks.push(ExtraCheck {
                 url: url.to_owned(),
                 expected: group.expected_status.clone(),
-                filters: filters.into_iter().collect(),
+                filters,
             });
         }
         Ok(())
@@ -671,37 +675,27 @@ impl ProxyProvider {
 
     pub async fn check_health(&self, snapshot: &Snapshot) {
         let mut last_check = self.last_check.lock().await;
-        let (generation, members) = {
-            let state = self.state.read().unwrap();
-            if last_check.is_some_and(|(generation, checked)| {
-                generation == state.generation && checked.elapsed() < Duration::from_secs(1)
-            }) {
-                return;
-            }
-            let members = state
-                .entries
-                .iter()
-                .map(|entry| Member::Provider {
-                    entry: Arc::clone(entry),
-                    provider: &self.name,
-                })
-                .collect::<Vec<_>>();
-            (state.generation, members)
-        };
+        // 冷却针对订阅本身，替换成员不能绕过刚完成的一轮检查。
+        if last_check.is_some_and(|checked| checked.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let members = self.members();
         if members.is_empty() {
             return;
         }
         let timeout = check_timeout(self.health_check.timeout);
         let url = self.test_url().trim();
         super::health::logged_check(|id| async move {
+            let primary = Probe {
+                url,
+                expected: &self.health_check.expected_status,
+                timeout,
+                check_id: Some(&id),
+            };
+            let mut checks =
+                Vec::with_capacity(self.extra_checks.len() + usize::from(!url.is_empty()));
             if !url.is_empty() {
-                let probe = Probe {
-                    url,
-                    expected: &self.health_check.expected_status,
-                    timeout,
-                    check_id: Some(&id),
-                };
-                probe.members(snapshot, members.clone(), 10).await;
+                checks.push((primary, &[][..]));
             } else {
                 crate::logging::log(crate::config::LogLevel::Debug, || {
                     format!("Health Check has been skipped due to testUrl is empty, {{{id}}}")
@@ -714,22 +708,12 @@ impl ProxyProvider {
                     timeout,
                     check_id: Some(&id),
                 };
-                let members = members
-                    .iter()
-                    .filter(|member| {
-                        check.filters.is_empty()
-                            || check
-                                .filters
-                                .iter()
-                                .any(|filter| filter.includes(member.name()))
-                    })
-                    .cloned()
-                    .collect();
-                probe.members(snapshot, members, 10).await;
+                checks.push((probe, check.filters.as_slice()));
             }
+            super::health::check_scheduled(snapshot, &members, &checks).await;
         })
         .await;
-        *last_check = Some((generation, Instant::now()));
+        *last_check = Some(Instant::now());
     }
 
     pub fn kind(&self) -> &'static str {
@@ -891,7 +875,6 @@ impl ProxyProvider {
         let mut state = self.state.write().unwrap();
         if state.hash != Some(hash) {
             state.entries = entries;
-            state.generation = state.generation.wrapping_add(1);
             state.hash = Some(hash);
             self.health_schedule.changed();
         }

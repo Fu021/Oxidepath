@@ -234,12 +234,6 @@ impl Group {
         if url.is_empty() {
             return;
         }
-        let members = self
-            .options
-            .proxies
-            .iter()
-            .map(|name| Member::Named(name))
-            .collect();
         super::health::logged_check(|id| async move {
             let probe = Probe {
                 url,
@@ -247,7 +241,13 @@ impl Group {
                 timeout: check_timeout(self.options.timeout),
                 check_id: Some(&id),
             };
-            probe.members(snapshot, members, 10).await;
+            let members: Vec<_> = self
+                .options
+                .proxies
+                .iter()
+                .map(|name| Member::Named(name))
+                .collect();
+            super::health::check_scheduled(snapshot, &members, &[(probe, &[])]).await;
         })
         .await;
         *last_check = Some(Instant::now());
@@ -389,7 +389,16 @@ impl Group {
                     _ => best,
                 }
             });
-        *fastest = Some((Instant::now(), selected.name().to_owned()));
+        // 订阅短暂移除固定节点时，新请求只能拨当前成员。保留原来缓存的名称和
+        // 到期时间，节点在窗口内回来时可以直接恢复，不给临时节点另开十秒。
+        let missing_fixed = previous.is_none()
+            && !fixed.is_empty()
+            && fastest.as_ref().is_some_and(|(checked, name)| {
+                name == fixed && checked.elapsed() < Duration::from_secs(10)
+            });
+        if !missing_fixed {
+            *fastest = Some((Instant::now(), selected.name().to_owned()));
+        }
         selected
     }
 }
@@ -401,6 +410,34 @@ pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_members_do_not_replace_a_cached_pin() {
+        let group = Group::new(
+            GroupOptions {
+                name: "Choose".into(),
+                kind: Some(GroupType::UrlTest),
+                ..GroupOptions::default()
+            },
+            Vec::new(),
+            Filters::default(),
+            false,
+        );
+        let available = [Member::Named("A"), Member::Named("B")];
+        let temporary = [Member::Named("A")];
+        let status = |_: &Member<'_>| (true, 10);
+        assert_eq!(group.fastest(&available, "B", status).name(), "B");
+        let pinned = group.fastest.lock().unwrap().clone();
+        assert_eq!(group.fastest(&temporary, "B", status).name(), "A");
+        assert_eq!(*group.fastest.lock().unwrap(), pinned);
+        assert_eq!(group.fastest(&available, "B", status).name(), "B");
+        // 到期时仍缺少 B 才换掉缓存。若 B 还在，等延迟时会按容差继续沿用它。
+        group.reset_fastest();
+        assert_eq!(group.fastest(&temporary, "B", status).name(), "A");
+        assert_eq!(group.fastest(&available, "B", status).name(), "A");
+        group.reset_fastest();
+        assert_eq!(group.fastest(&available, "B", status).name(), "B");
+    }
 
     #[test]
     fn group_options_accept_max_failed_times_and_removed_fields() {

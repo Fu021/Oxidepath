@@ -238,6 +238,28 @@ pub(super) async fn logged_check<Run: Future<Output = ()>>(run: impl FnOnce(Stri
     });
 }
 
+/// 一个订阅的主地址和组附加地址共用十个检查名额。按需生成待测成员，
+/// 不展开整个「地址 × 节点」列表，也不为后台检查收集延迟映射。
+pub(super) async fn check_scheduled(
+    snapshot: &Snapshot,
+    members: &[Member<'_>],
+    checks: &[(Probe<'_>, &[crate::regexp2::Regex])],
+) {
+    let mut ongoing = FuturesUnordered::new();
+    for (probe, filters) in checks {
+        for member in members {
+            if !filters.is_empty() && !filters.iter().any(|filter| filter.is_match(member.name())) {
+                continue;
+            }
+            if ongoing.len() == 10 {
+                let _ = ongoing.next().await;
+            }
+            ongoing.push(probe.member(snapshot, member.clone()));
+        }
+    }
+    while ongoing.next().await.is_some() {}
+}
+
 impl Probe<'_> {
     pub async fn member(&self, snapshot: &Snapshot, member: Member<'_>) -> Result<u16, ProbeError> {
         if let Some(id) = self.check_id {
@@ -268,8 +290,8 @@ impl Probe<'_> {
         };
         let (delay, expected) = result.as_ref().copied().unwrap_or_default();
         let outbounds = &snapshot.config.outbounds;
-        let name = member.name().to_owned();
-        let status = match member {
+        let name = member.name();
+        let status = match &member {
             Member::Named(name) => match outbounds.group(name) {
                 Some(group) => {
                     group.health.record(self.url, delay, expected);

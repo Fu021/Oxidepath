@@ -29,14 +29,99 @@ def _record(kind, data):
     return b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 90, len(data)) + data
 
 
+def _extra_answers(label):
+    # 压缩指针指回问题中的域名。部分名称还带有一个非压缩标签。
+    pointer = b"\xc0\x0c"
+    if label == b"compressed":
+        target = b"\x03sub" + pointer
+        pref = b"\x00\x05"
+        return [
+            *(_record(code, target) for code in (3, 4, 7, 8, 9, 23, 39)),
+            *(_record(code, target + pointer) for code in (14, 17, 58)),
+            *(_record(code, pref + target) for code in (18, 21, 36, 107)),
+            _record(26, pref + pointer + target),
+        ]
+    if label == b"empty":
+        return [
+            _record(1, bytes([192, 0, 2, 12])),
+            *(_record(kind, b"") for kind in (34, 103, 128)),
+            _record(28, bytes.fromhex("20010db8000000000000000000000001")),
+        ]
+    if label == b"relay":
+        return [_record(260, bytes.fromhex("0181c000020c"))]
+    if label == b"fields":
+        return [
+            _record(257, b'\x80\x09issuewildca.test; custom="val"'),
+            _record(257, b'\0\x06customvalue\t\xff'),
+            _record(35, b"\0\x01\0\x02" + _text(b"U", b"SIP", b"!^.*$!sip:\\1@ca.test!") + wire_name("Two.Test")),
+            _record(37, bytes.fromhex("0001000208ababff")),
+            _record(37, bytes.fromhex("56ce0002fa61626364")),
+            _record(61, bytes.fromhex("abfc0102")),
+            _record(53, bytes.fromhex("030101abcd")),
+            _record(49, bytes.fromhex("000001020304")),
+            _record(57, bytes.fromhex("010203ab96a9")),
+            _record(62, bytes.fromhex("00000009000300026001010140")),
+            _record(34, b"\x12\x34"),
+            _record(103, b"\x12\x34"),
+            # URI 与 CAA 会解释十进制转义，TXT 和 NAPTR 中的反斜杠按普通字节处理。
+            _record(256, bytes(4) + br'pair\\end\034\255'),
+            _record(257, b"\x81\x06Custom" + br'a\034\000\059\032\255\z' + b"\\"),
+            _record(16, _text(br'pair\\end\034\255')),
+        ]
+    if label == b"addresses":
+        target = wire_name("Two.Test")
+        v4 = bytes([192, 0, 2, 12])
+        v6 = bytes.fromhex("20010db8000000000000000000000001")
+        return [
+            _record(42, bytes.fromhex("00010000 00011803c00002 0002208420010db8")),
+            _record(45, b"\x00\x00\x00"),
+            _record(45, b"\x01\x01\x00" + v4),
+            _record(45, b"\x02\x02\x02" + v6 + b"abc"),
+            _record(45, b"\x03\x03\x03" + target + b"def"),
+            _record(260, b"\x01\x01" + v4),
+            _record(260, b"\x02\x02" + v6),
+            _record(260, b"\x03\x03" + target),
+            _record(260, b"\x04\x80"),
+            _record(55, bytes.fromhex("04020003abcdff00123456") + target + wire_name("Other.Example")),
+        ]
+    if label == b"locations":
+        center = 1 << 31
+        return [
+            _record(29, struct.pack("!4B3I", 0, 0x12, 0x16, 0x13, center + 37600000, center - 28905000, 10001234)),
+            _record(29, struct.pack("!4B3I", 0, 0x23, 0x21, 0x42, center - 72001001, center + 36000123, 9999876)),
+            _record(29, struct.pack("!4B3I", 0, 0, 0, 0, center, center, 10000000)),
+            _record(29, struct.pack("!4B3I", 0, 0x02, 0x44, 0x14, center, center, 9999900)),
+        ]
+    return None
+
+
+def _extra_edns(label):
+    if label == b"options":
+        return b"".join([
+            _param(1, bytes.fromhex("00010002000101020304050607080000003c")),
+            _param(3, b"\x00\x7f\xff"),
+            _param(5, bytes(range(17)) + bytes([252, 253, 254, 255])),
+            _param(6, bytes(range(7))),
+            _param(7, bytes([1, 5, 99])),
+            _param(8, bytes.fromhex("0002201020010db8")),
+            _param(9, struct.pack("!I", 1000)),
+            _param(11, struct.pack("!H", 100)),
+            _param(14, bytes.fromhex("1234abcd")),
+        ])
+    if label == b"timers":
+        return b"".join([_param(9, b""), _param(11, b""), _param(11, bytes(2)), _param(11, b"\xff\xff")])
+    return None
+
+
 def _reply(packet, queries, protocol):
     # 查询名可能含非 ASCII 或转义字节，按标签长度跳过。
     end = 12
     while packet[end]:
         end += 1 + packet[end]
     question = packet[12:end + 5]
-    if question.startswith((b"\x04edns", b"\x02do")):
-        flags = 0x8000 if question.startswith(b"\x02do") else 0
+    label = question[1:1 + question[0]]
+    options = _extra_edns(label)
+    if label in (b"edns", b"do"):
         options = b"".join([
             _param(3, b"abc"),
             _param(8, bytes.fromhex("00011800c00002")),
@@ -46,12 +131,14 @@ def _reply(packet, queries, protocol):
             _param(15, b"\x00\x1f"),
             _param(65001, b"\x12\x34\xab"),
         ])
+    if options is not None:
+        flags = 0x8000 if label == b"do" else 0
         opt = b"\x00" + struct.pack("!HHIH", 41, 1232, flags, len(options)) + options
         return packet[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 1) + question + opt
-    if question.startswith(b"\x06legacy"):
-        records = _legacy_records()
+    records = _legacy_records() if label == b"legacy" else _extra_answers(label)
+    if records is not None:
         return packet[:2] + struct.pack("!5H", 0x8180, 1, len(records), 0, 0) + question + b"".join(records)
-    if question.startswith(b"\x06signed"):
+    if label == b"signed":
         target = wire_name("mail.test")
         signature = struct.pack("!HBBIIIH", 1, 8, 2, 300, 1900000000, 1700000000, 123)
         records = [
@@ -68,7 +155,7 @@ def _reply(packet, queries, protocol):
             _record(109, bytes.fromhex("abcd616263646566")),
         ]
         return packet[:2] + struct.pack("!5H", 0x8180, 1, len(records), 0, 0) + question + b"".join(records)
-    if not question.startswith(b"\x07records"):
+    if label != b"records":
         return packet[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + question
     return records_response(packet[:2], question)
 
@@ -140,8 +227,48 @@ def records_response(identifier, question):
     return identifier + header + question + b"".join(answers + authority + additional)
 
 
-def exercise_controller_dns_records(binary, running_proxy):
+def _wire_response(packet, queries, protocol):
+    # 第二条的第一个域名指向第一条记录内的标签，后者又指回问题。
+    label = packet[13:13 + packet[12]]
+    queries[label] += 1
+    question = packet[12:23 + len(label)]
+    pointer = b"\xc0\x0c"
+    first_name = struct.pack("!H", 0xc000 | (12 + len(question) + 12 + 2))
+    records = [
+        _record(18, b"\x00\x03\x03sub" + pointer),
+        _record(17, first_name + pointer),
+        _record(39, b"\x04zone" + pointer),
+    ]
+    if label == b"mixed":
+        records += [_record(128, b""), _record(1, bytes([192, 0, 2, 12]))]
+    if label == b"nonempty":
+        records = [_record(128, b"hi")]
+    return packet[:2] + struct.pack("!5H", 0x8180, 1, len(records), 0, 0) + question + b"".join(records)
+
+
+def _wire_results(binary):
+    from dns_cases import dns_query, running_dns
+    from run import running_service
+
     results = {}
+    with dns_upstream(_wire_response) as upstream, running_dns(binary, upstream, running_service, True) as port:
+        for label in ("compressed", "mixed", "nonempty"):
+            entry = {}
+            for protocol in ("udp", "tcp"):
+                reply = dns_query(port, f"{label}.test.", 255, protocol)
+                # 第二次查询会读缓存，排除随时间变化的 TTL，保留原始记录数据。
+                entry[protocol] = {
+                    "flags": reply["flags"],
+                    "records": [[record[1], record[4]] for record in reply["answers"]],
+                }
+            if label != "nonempty":
+                entry["queries"] = upstream.queries[label.encode()]
+            results[f"controller-dns-wire-{label}"] = entry
+    return results
+
+
+def exercise_controller_dns_records(binary, running_proxy):
+    results = _wire_results(binary)
     with dns_upstream(_reply) as upstream:
         address = f"{LOOPBACK}:{upstream.server_address[1]}"
 
@@ -160,6 +287,8 @@ def exercise_controller_dns_records(binary, running_proxy):
             results["controller-dns-legacy-data"] = {
                 str(rr["type"]): rr["data"] for rr in legacy["body"]["Answer"]
             }
+            for label in ("fields", "empty", "addresses", "relay", "locations", "compressed", "options", "timers"):
+                results[f"controller-dns-{label}"] = request(port, f"/dns/query?name={label}.test&type=ANY")
             for label, query in (
                 ("signed", "name=signed.test&type=ANY"),
                 ("edns", "name=edns.test"), ("edns-do", "name=do.test"),

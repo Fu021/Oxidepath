@@ -84,6 +84,8 @@ YAML 按 mihomo 所用的 go-yaml v3 规则读取。只有第一个文档生效�
 
 `POST /restart` 会发送成功应答并关闭现有连接，再用原启动参数重新执行程序。文件配置会在启动时重新读取。在 Unix 上，重启后进程 PID 保持不变。
 
+收到 `SIGTERM`、`SIGINT` 或执行 `POST /restart` 时，程序会通知已连接的 Hysteria2、TUIC、TrustTunnel HTTP/3 和 ShadowQUIC 客户端关闭旧会话。所有 QUIC 监听器共用 250 毫秒的退出等待时间。启用了 `-post-down` 的正常信号退出会先执行该脚本。客户端收到通知后可以重新连接，进行中的传输仍会中断。强制终止进程或网络丢包时，客户端可能仍需等旧会话超时。
+
 `POST /upgrade/geo` 和 `POST /configs/geo` 均可手动更新当前配置使用的地理数据库。并发请求共享同一更新锁。
 
 `POST /upgrade` 把正在运行的程序升级到 Oxidepath 的 GitHub 发布版，目前提供 Linux x86-64 和 ARM64 安装包。`channel=release` 只取正式版，`channel=alpha` 取最新发布（含预览版），省略或填其他值时按当前构建选择：预览版构建跟随 `alpha`。最新版本与当前版本相同时返回 500 和 `update error: already using latest version 版本号`，加 `force=true` 可重新安装。版本查询和下载按规则转发，TLS 只信任程序内嵌的 Mozilla 根证书，不使用系统证书、`SSL_CERT_FILE` 或 `custom-certificates`。安装包须与发布页的 `.sha256` 一致，解出的程序须报告目标版本，之后才会把当前程序复制到同目录的 `meta-backup/`，替换原文件并用原启动参数重启。解包使用同目录的 `meta-update/`，结束后删除；任一步失败都保留原程序并继续运行。程序所在目录须可写。
@@ -212,7 +214,9 @@ Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `rou
 
 `DIRECT`、`COMPATIBLE` 和每个命名直连节点各自检测回环。直连可以连到本进程的监听端口，但该连接再次进入同一个直连出站时会被拒绝：TCP 按入站来源的地址和端口匹配本出站正在使用的本地地址，UDP 按来源端口匹配本出站的本地端口，且来源须为本机或回环地址。被拒绝的连接不会重试。设置环境变量 `DISABLE_LOOPBACK_DETECTOR=true` 可关闭检测。代理节点的服务器可以是本进程的监听地址，TCP 与 UDP（含 Hysteria、Hysteria2、TUIC 等 QUIC 节点和端口跳跃范围）均照常连接，例如经另一个入站按不同规则转发；回环检测不覆盖代理出站，规则把这类连接再交回同一节点会形成环路，需要在规则中避免。
 
-`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。DNS 未启用时，应答为 `SERVFAIL`。`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
+`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。重载配置更换上游后，已建立的 TCP 连接和 UDP 会话从下一条查询起使用新的解析器。关闭 DNS 后，这些连接和新建连接都会收到 `SERVFAIL`。在 alpha.8 及以前的版本上，重载后请重新建立 DNS 出站连接，以免继续使用原上游和缓存。
+
+`type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
 ### 代理握手重试
 
@@ -739,6 +743,8 @@ rules:
 AEAD-2022 的 `password` 使用标准 Base64 编码。AES-128-GCM 和 AES-128-CCM 的原始密钥为 16 字节，其余为 32 字节，出站要求长度完全一致。连接启用了多用户身份头的 AES-GCM 或 AES-CCM 上游时，按 `身份密钥:用户密钥` 填写，两段分别编码。
 
 `udp: true` 启用 UDP，默认发送原生数据报。上游支持 UDP over TCP 时，可同时设置 `udp-over-tcp: true`。`udp-over-tcp-version` 支持 `1` 和 `2`，省略或填 `0` 时使用版本 `1`。插件支持 `plugin: obfs`（`plugin-opts.mode` 可选 `http` 或 `tls`，`host` 默认 `bing.com`，同样适用于 `ss://` 链接中的 `obfs-local`/`simple-obfs` 参数）、`plugin: v2ray-plugin`（`plugin-opts.mode: websocket`，默认 `host: bing.com` 和 `mux: true`，支持 `path`、`headers`、`tls`、`ech-opts`、`skip-cert-verify`、`name-cert-verify`、`fingerprint`、`certificate`/`private-key`、`v2ray-http-upgrade`、`v2ray-http-upgrade-fast-open`，同样适用于 `ss://` 链接中的 `v2ray-plugin` 参数）和 `plugin: shadow-tls`（支持 `version` 1–3，默认 2，可配合节点级 `client-fingerprint` 使用）。`gost-plugin`、`kcptun`、`restls` 和 `jls` 见各自章节。
+
+Linux 上，一次路径 MTU 更新或封装后超长的原生 UDP 包可能触发 `EMSGSIZE`。Oxidepath 会保留 Shadowsocks 的 UDP 关联并继续接收其他回包，不重发丢失的数据报。若持续出现小包可达而大包丢失，请在应用端减小数据报，给链路上的协议头留出空间。
 
 ## 配置 ShadowsocksR 出站
 
@@ -1907,6 +1913,10 @@ rules:
 
 健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变；当前节点是组内第一个成员时，与 mihomo 一样不适用容差，出现更快的节点即切换。选择结果缓存 10 秒，`GET /group/{name}/delay` 会清空缓存和固定选择。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
+同一订阅的主测速地址和各组附加的地址共用 10 个并发名额。多个组共用同一个附加地址时，匹配任意一组非空 `filter` 表达式的节点只测一次。测速时会去掉每项前后的空白并忽略空项，所有表达式都为空时检查全部节点。组内成员排序仍按原始表达式处理。新一轮检查与上一轮结束至少间隔 1 秒，期间更新订阅或手动触发整个订阅的检查都不会重复请求。需要立即查看新节点的测速结果时，可在冷却结束后调用 `GET /providers/proxies/{name}/healthcheck`。
+
+`url-test` 组的固定节点从订阅中暂时消失时，新连接会使用当前可选的成员。若固定节点在原来 10 秒的选择缓存到期前恢复，新连接会重新使用它。同名节点更换服务器地址后，后续连接使用新地址。
+
 将组类型改为 `load-balance` 后，可用 `strategy: round-robin` 在健康成员之间轮询。默认策略 `consistent-hashing` 按可注册域名或目标 IP 分配。`sticky-sessions` 将客户端源 IP 与目标一起用于分配，缓存绑定最多保留十分钟。两种哈希策略都可设置 `hash-key: in-user`，使具有相同入站认证用户名的连接在访问不同目标时共用节点。未认证的连接沿用所选策略的默认键。
 
 ## 加载规则集
@@ -2162,6 +2172,8 @@ secret: replace-with-a-secret
 `GET /dns/query?name=example.com&type=AAAA` 查询配置中的 DNS 上游，`type` 省略或为空时默认 `A`。类型名区分大小写，可填写 `TXT`、`MX`、`HTTPS` 或 `ANY` 等。数字、`*` 和未知类型返回 HTTP 400。省略 `name` 时查询根域。DNS 未启用时返回 HTTP 500。
 
 该接口可在 fake-IP 模式下查看上游答复。先看 `Status` 判断 DNS 查询结果，再看 `Answer`、`Authority` 和 `Additional`。例如查询 `TXT` 时，`data` 中每段文本各自带双引号，非打印字节用反斜杠和三位十进制数表示。上游返回 EDNS 扩展错误时，可在 `Additional` 的类型 41 记录中查找 `EDE`。
+
+查询 `LOC` 时，`data` 按顺序列出纬度、经度、海拔、对象大小、水平精度和垂直精度。EDNS 的 `SUBNET` 依次显示地址、源前缀长度和作用域前缀长度，IPv6 地址用方括号包围。上游返回的空 `NXNAME` 记录保留在应答中，`data` 为空字符串。
 
 `GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。`POST /cache/fakeip/flush` 清空 fake-IP 映射及持久化文件并重置地址分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析与引导解析缓存。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
 

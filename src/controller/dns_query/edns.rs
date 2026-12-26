@@ -22,18 +22,83 @@ pub(super) fn additional(edns: &Edns) -> Value {
     write!(text, "udp: {size}").unwrap();
     for (_, option) in &edns.options().options {
         match option {
-            EdnsOption::Subnet(net) => write!(
-                text,
-                "\n; SUBNET: {}/{}/{}",
-                net.addr(),
-                net.source_prefix(),
-                net.scope_prefix()
-            )
-            .unwrap(),
+            EdnsOption::Subnet(net) => {
+                let addr = net.addr();
+                text.push_str("\n; SUBNET: ");
+                if addr.is_ipv6() {
+                    write!(text, "[{addr}]").unwrap();
+                } else {
+                    write!(text, "{addr}").unwrap();
+                }
+                write!(text, "/{}/{}", net.source_prefix(), net.scope_prefix()).unwrap();
+            }
             EdnsOption::NSID(id) => {
                 write!(text, "\n; NSID: {}  ", hex::encode(id.as_ref())).unwrap();
                 for &b in id.as_ref() {
-                    write!(text, "({})", char::from(b)).unwrap();
+                    text.push('(');
+                    if b != 0 {
+                        text.push(char::from(b));
+                    }
+                    text.push(')');
+                }
+            }
+            EdnsOption::Unknown(1, bytes) if bytes.len() == 18 => {
+                let version = u16::from_be_bytes([bytes[0], bytes[1]]);
+                let opcode = u16::from_be_bytes([bytes[2], bytes[3]]);
+                let error = u16::from_be_bytes([bytes[4], bytes[5]]);
+                let id = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
+                let life = u32::from_be_bytes(bytes[14..].try_into().unwrap());
+                write!(
+                    text,
+                    "\n; LONG LIVED QUERIES: {version} {opcode} {error} {id} {life}"
+                )
+                .unwrap();
+            }
+            EdnsOption::Unknown(code @ 5..=7, bytes) => {
+                let label = match code {
+                    5 => "DNSSEC ALGORITHM",
+                    6 => "DS HASH",
+                    _ => "NSEC3 HASH",
+                };
+                write!(text, "\n; {label} UNDERSTOOD: ").unwrap();
+                for &number in bytes {
+                    let name = if *code == 5 {
+                        super::dnssec::algorithm(number)
+                    } else {
+                        match number {
+                            1 => Some("SHA1"),
+                            2 => Some("SHA256"),
+                            3 => Some("GOST94"),
+                            4 => Some("SHA384"),
+                            5 => Some("SHA512"),
+                            _ => None,
+                        }
+                    };
+                    if let Some(name) = name {
+                        write!(text, " {name}").unwrap();
+                    } else {
+                        write!(text, " {number}").unwrap();
+                    }
+                }
+            }
+            EdnsOption::Unknown(9, bytes) if matches!(bytes.len(), 0 | 4) => {
+                text.push_str("\n; EXPIRE: ");
+                if let Ok(raw) = bytes.as_slice().try_into() {
+                    write!(text, "{}", u32::from_be_bytes(raw)).unwrap();
+                }
+            }
+            EdnsOption::Unknown(11, bytes) if matches!(bytes.len(), 0 | 2) => {
+                text.push_str("\n; KEEPALIVE: use tcp keep-alive, timeout ");
+                let timeout = bytes
+                    .as_slice()
+                    .try_into()
+                    .map(u16::from_be_bytes)
+                    .unwrap_or(0);
+                if timeout == 0 {
+                    text.push_str("omitted");
+                } else {
+                    // 固定版在 16 位整数范围内将十分之一秒换算成毫秒。
+                    write!(text, "{}ms", timeout.wrapping_mul(100)).unwrap();
                 }
             }
             EdnsOption::Unknown(10, bytes) => {

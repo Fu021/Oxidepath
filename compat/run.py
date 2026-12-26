@@ -33,6 +33,8 @@ from anytls_shadowtls_cases import exercise_anytls_shadowtls
 from session_log_cases import exercise_session_logs, exercise_sudoku_logs
 from shadowtls_log_cases import exercise_shadowtls_logs
 from health_log_cases import exercise_health_log
+from provider_group_cases import exercise_provider_group_changes
+from provider_health_cases import exercise_provider_health_batch, exercise_provider_health_refresh
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
 from datagram_socket_cases import exercise_datagram_socket_options
@@ -1253,6 +1255,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_lazy_provider, binary, running_service, echo_origin, probe))
     results.update(steady(exercise_provider_group_url, binary, running_service))
+    results.update(steady(exercise_provider_health_batch, binary, running_service))
+    results.update(steady(exercise_provider_health_refresh, binary, running_service))
+    results.update(steady(exercise_provider_group_changes, binary, running_service, echo_origin, wait_for_forwarding, probe, REPLY))
     results.update(steady(exercise_load_balance, binary, running_service, check_config, echo_origin, wait_for_forwarding, probe,
         open_local, socks_address, PAYLOAD, REPLY,
     ))

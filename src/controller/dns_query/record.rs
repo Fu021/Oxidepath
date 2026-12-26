@@ -16,6 +16,48 @@ use super::name::display;
 
 pub(super) fn data(record: &RData) -> String {
     match record {
+        RData::CAA(caa) => {
+            let mut out = format!("{} {}", caa.flags(), caa.tag);
+            append_escaped(&mut out, &caa.value);
+            out
+        }
+        RData::NAPTR(naptr) => {
+            let mut out = format!("{} {}", naptr.order, naptr.preference);
+            for part in [&naptr.flags, &naptr.services, &naptr.regexp] {
+                append_text(&mut out, part);
+            }
+            write!(out, " {}", display(&naptr.replacement)).unwrap();
+            out
+        }
+        RData::CERT(cert) => {
+            let kind = u16::from(cert.cert_type);
+            let algorithm = u8::from(cert.algorithm);
+            let mut out = match kind {
+                1 => "PKIX",
+                2 => "SPKI",
+                3 => "PGP",
+                4 => "IPIX",
+                5 => "ISPKI",
+                6 => "IPGP",
+                7 => "ACPKIX",
+                8 => "IACPKIX",
+                253 => "URI",
+                254 => "OID",
+                _ => "",
+            }
+            .to_owned();
+            if out.is_empty() {
+                write!(out, "{kind}").unwrap();
+            }
+            write!(out, " {} ", cert.key_tag).unwrap();
+            if let Some(name) = super::dnssec::algorithm(algorithm) {
+                out.push_str(name);
+            } else {
+                write!(out, "{algorithm}").unwrap();
+            }
+            write!(out, " {}", cert.cert_base64()).unwrap();
+            out
+        }
         RData::TXT(txt) => {
             let mut out = String::new();
             for part in &txt.txt_data {
@@ -65,7 +107,8 @@ pub(super) fn data(record: &RData) -> String {
 /// hickory 将未解码的资源记录保留为原始字节。长度异常时沿用其默认表示。
 fn opaque(code: u16, bytes: &[u8]) -> Option<String> {
     match (code, bytes) {
-        (3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 36 | 39 | 58 | 107, _) => names(code, bytes),
+        (29 | 42 | 45 | 55 | 260, _) => super::address::text(code, bytes),
+        (128, []) => Some(String::new()),
         (19 | 27, _) => {
             let mut input = BinDecoder::new(bytes);
             let mut out = String::new();
@@ -94,7 +137,7 @@ fn opaque(code: u16, bytes: &[u8]) -> Option<String> {
                 u16::from_be_bytes([*a, *b]),
                 u16::from_be_bytes([*c, *d])
             );
-            append_text(&mut out, target);
+            append_escaped(&mut out, target);
             Some(out)
         }
         (46 | 47 | 50 | 51 | 63, _) => super::dnssec::text(code, bytes),
@@ -120,37 +163,39 @@ fn opaque(code: u16, bytes: &[u8]) -> Option<String> {
             u16::from_be_bytes([*a, *b]),
             hex::encode_upper(data)
         )),
-        (25 | 48 | 60, [a, b, protocol, algorithm, data @ ..]) => Some(format!(
+        (25 | 48 | 57 | 60, [a, b, protocol, algorithm, data @ ..]) => Some(format!(
             "{} {protocol} {algorithm} {}",
             u16::from_be_bytes([*a, *b]),
             STANDARD.encode(data)
         )),
         (108, [..]) if bytes.len() == 6 => Some(eui(bytes)),
         (109, [..]) if bytes.len() == 8 => Some(eui(bytes)),
-        // RFC 3597 用 CLASS1 替换 IN，固定版仍按原头长截取，因而会多出四个字符。
-        _ if crate::dns::qtype::lookup(code).is_none() => {
+        // 固定版按已知类型名的头长截取 RFC 3597 文本。CLASS1 比 IN 多四个字符。
+        _ if matches!(code, 34 | 103) || crate::dns::qtype::lookup(code).is_none() => {
             let kind = format!("TYPE{code}");
+            let start = crate::dns::qtype::lookup(code).unwrap_or(&kind).len() - 3;
             Some(format!(
                 "{}\t\\# {} {}",
-                &kind[kind.len() - 3..],
+                &kind[start..],
                 bytes.len(),
                 hex::encode(bytes)
             ))
         }
-        _ => None,
+        _ => names(code, bytes),
     }
 }
 
 /// 邮件、路由和指针记录由可选的优先级和一到两个域名组成。
 fn names(code: u16, bytes: &[u8]) -> Option<String> {
+    let (preference, count) = crate::dns::legacy::layout(code)?;
     let mut input = BinDecoder::new(bytes);
     let mut out = String::new();
-    if matches!(code, 18 | 21 | 26 | 36 | 107) {
+    if preference {
         let preference = input.read_u16().ok()?.unverified();
         write!(out, "{preference} ").unwrap();
     }
     out.push_str(&display(&Name::read(&mut input).ok()?));
-    if matches!(code, 14 | 17 | 26 | 58) {
+    if count == 2 {
         out.push(' ');
         out.push_str(&display(&Name::read(&mut input).ok()?));
     }
@@ -166,6 +211,20 @@ fn eui(bytes: &[u8]) -> String {
         write!(out, "{byte:02x}").unwrap();
     }
     out
+}
+
+/// 固定版在写出 URI 和 CAA 时先读取 DNS 转义；TXT 和 NAPTR 直接按原始字节显示。
+fn append_escaped(out: &mut String, mut bytes: &[u8]) {
+    out.push_str(" \"");
+    while let Some(index) = bytes.iter().position(|&b| b == b'\\') {
+        escape(out, &bytes[..index], Text::Quoted);
+        bytes = &bytes[index + 1..];
+        if let Some(byte) = super::name::escaped_byte(&mut bytes) {
+            escape(out, &[byte], Text::Quoted);
+        }
+    }
+    escape(out, bytes, Text::Quoted);
+    out.push('"');
 }
 
 fn append_text(out: &mut String, bytes: &[u8]) {

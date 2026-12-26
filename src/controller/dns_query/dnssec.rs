@@ -11,6 +11,29 @@ use hickory_proto::{
 use super::name::display;
 use crate::dns::qtype;
 
+/// CERT 记录与 EDNS DAU 选项使用同一组算法名称，未知编号原样显示。
+pub(super) fn algorithm(code: u8) -> Option<&'static str> {
+    Some(match code {
+        1 => "RSAMD5",
+        2 => "DH",
+        3 => "DSA",
+        5 => "RSASHA1",
+        6 => "DSA-NSEC3-SHA1",
+        7 => "RSASHA1-NSEC3-SHA1",
+        8 => "RSASHA256",
+        10 => "RSASHA512",
+        12 => "ECC-GOST",
+        13 => "ECDSAP256SHA256",
+        14 => "ECDSAP384SHA384",
+        15 => "ED25519",
+        16 => "ED448",
+        252 => "INDIRECT",
+        253 => "PRIVATEDNS",
+        254 => "PRIVATEOID",
+        _ => return None,
+    })
+}
+
 pub(super) fn text(code: u16, bytes: &[u8]) -> Option<String> {
     let mut input = BinDecoder::new(bytes);
     match code {

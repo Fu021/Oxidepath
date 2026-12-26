@@ -46,6 +46,125 @@ def probe_udp(proxy, host, socks_address):
         return {'origin': origin, 'dns': summarize(response[10:])}
 
 
+def reload_dns(binary, running_process, open_local, socks_request, socks_address):
+    """重载 DNS 时保留 TCP 连接和 UDP 源端口，用不同查询名检查是否还在访问旧上游。"""
+    from dns_cases import upstream_response
+
+    proxy, api = available_ports(2)
+    stages = ('before', 'replace', 'disabled', 'enabled', 'restore')
+    target = '127.0.0.3'
+
+    def upstream(ip):
+        records = {(f'{stage}.test.', 1): (ip, 60) for stage in stages}
+        return dns_upstream(lambda req, hits, proto: upstream_response(req, hits, proto, records))
+
+    def config(server, enabled=True):
+        return json.dumps({
+            'mixed-port': proxy, 'external-controller': f'{LOOPBACK}:{api}',
+            'proxies': [{'name': 'Local', 'type': 'dns'}],
+            'proxy-groups': [{'name': 'Choice', 'type': 'select', 'proxies': ['Local']}],
+            'dns': {'enable': enabled, 'nameserver': [f'{LOOPBACK}:{server.server_address[1]}']},
+            'rules': ['MATCH,Choice'],
+        })
+
+    def answers(tcp, stream, udp, name):
+        payload = PAYLOAD[:12] + wire_name(name) + PAYLOAD[-4:]
+
+        def read(packet):
+            reply = decode_dns_reply(packet, name, 'A', 243)
+            return [reply['flags'], [record[-1] for record in reply['answers']]]
+
+        tcp.sendall(struct.pack('!H', len(payload)) + payload)
+        size, = struct.unpack('!H', stream.read(2))
+        tcp_reply = read(stream.read(size))
+        address = socks_address(target, TARGET_PORT)
+        udp.sendto(bytes(3) + address + payload, (LOOPBACK, proxy))
+        response = udp.recv(65535)
+        assert response.startswith(bytes(3) + address)
+        return {'tcp': tcp_reply, 'udp': read(response[3 + len(address):])}
+
+    results = {}
+    with upstream('192.0.2.1') as old, upstream('192.0.2.2') as new, running_process(binary, config(old), proxy):
+        wait_for_controller(api)
+        with open_local(proxy) as tcp, tcp.makefile('rb') as stream, udp_socket(timeout=3) as udp:
+            socks_request(tcp, stream, 1, target, TARGET_PORT)
+            for stage in stages:
+                if stage != 'before':
+                    selected = old if stage == 'restore' else new
+                    apply = request(api, '/configs', 'PUT', value={'payload': config(selected, stage != 'disabled')})
+                    assert apply['status'] == 204, apply
+                name = f'{stage}.test.'
+                current = answers(tcp, stream, udp, name)
+                with open_local(proxy) as fresh, fresh.makefile('rb') as reader, udp_socket(timeout=3) as sender:
+                    socks_request(fresh, reader, 1, target, TARGET_PORT)
+                    current['same-as-new'] = current == answers(fresh, reader, sender, name)
+                results[f'reload-{stage}'] = current
+        for label, server in (('old', old), ('new', new)):
+            results[f'reload-{label}-queries'] = sorted({name for _, name, _ in server.queries})
+    return results
+
+
+def reload_dns(binary, running_process, open_local, socks_request, socks_address):
+    """重载 DNS 时保留 TCP 连接和 UDP 源端口，用不同查询名检查是否还在访问旧上游。"""
+    from dns_cases import upstream_response
+
+    proxy, api = available_ports(2)
+    stages = ('before', 'replace', 'disabled', 'enabled', 'restore')
+    target = '127.0.0.3'
+
+    def upstream(ip):
+        records = {(f'{stage}.test.', 1): (ip, 60) for stage in stages}
+        return dns_upstream(lambda req, hits, proto: upstream_response(req, hits, proto, records))
+
+    def config(server, enabled=True):
+        return json.dumps({
+            'mixed-port': proxy, 'external-controller': f'{LOOPBACK}:{api}',
+            'proxies': [{'name': 'Local', 'type': 'dns'}],
+            'proxy-groups': [{'name': 'Choice', 'type': 'select', 'proxies': ['Local']}],
+            'dns': {'enable': enabled, 'nameserver': [f'{LOOPBACK}:{server.server_address[1]}']},
+            'rules': ['MATCH,Choice'],
+        })
+
+    def answers(tcp, stream, udp, name):
+        payload = PAYLOAD[:12] + wire_name(name) + PAYLOAD[-4:]
+
+        def read(packet):
+            reply = decode_dns_reply(packet, name, 'A', 243)
+            return [reply['flags'], [record[-1] for record in reply['answers']]]
+
+        tcp.sendall(struct.pack('!H', len(payload)) + payload)
+        size, = struct.unpack('!H', stream.read(2))
+        tcp_reply = read(stream.read(size))
+        address = socks_address(target, TARGET_PORT)
+        udp.sendto(bytes(3) + address + payload, (LOOPBACK, proxy))
+        response = udp.recv(65535)
+        assert response.startswith(bytes(3) + address)
+        return {'tcp': tcp_reply, 'udp': read(response[3 + len(address):])}
+
+    results = {}
+    with upstream('192.0.2.1') as old, upstream('192.0.2.2') as new, running_process(binary, config(old), proxy):
+        wait_for_controller(api)
+        with open_local(proxy) as tcp, tcp.makefile('rb') as stream, udp_socket(timeout=3) as udp:
+            socks_request(tcp, stream, 1, target, TARGET_PORT)
+            for stage in stages:
+                if stage != 'before':
+                    selected = old if stage == 'restore' else new
+                    apply = request(api, '/configs', 'PUT', value={'payload': config(selected, stage != 'disabled')})
+                    assert apply['status'] == 204, apply
+                name = f'{stage}.test.'
+                current = answers(tcp, stream, udp, name)
+                with open_local(proxy) as fresh, fresh.makefile('rb') as reader, udp_socket(timeout=3) as sender:
+                    socks_request(fresh, reader, 1, target, TARGET_PORT)
+                    expected = answers(fresh, reader, sender, name)
+                current['same-as-new'] = current == expected
+                # 在原会话上重复第一轮的查询名，检查已缓存的数据也随当前配置切换。
+                current['cached-same-as-new'] = answers(tcp, stream, udp, 'before.test.') == expected
+                results[f'reload-{stage}'] = current
+        for label, server in (('old', old), ('new', new)):
+            results[f'reload-{label}-queries'] = sorted({name for _, name, _ in server.queries})
+    return results
+
+
 def exercise_local_nodes(binary, running_process, check_config, open_local, socks_request, socks_address):
     results = {}
     with stream_origin() as ready, dns_upstream() as upstream:
@@ -71,4 +190,6 @@ def exercise_local_nodes(binary, running_process, check_config, open_local, sock
                 for target, host in (('ip', '127.0.0.3'), ('host', 'unresolved-origin.invalid')):
                     results[f'{label}-{target}-tcp'] = probe_tcp(proxy, host, open_local, socks_request)
                     results[f'{label}-{target}-udp'] = probe_udp(proxy, host, socks_address)
+    results.update(reload_dns(binary, running_process, open_local, socks_request, socks_address))
+    results.update(reload_dns(binary, running_process, open_local, socks_request, socks_address))
     return {f'local-node-{key}': value for key, value in results.items()}

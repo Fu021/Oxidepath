@@ -7,7 +7,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock, Weak},
 };
 
 use indexmap::IndexMap;
@@ -349,6 +349,8 @@ pub struct Config {
     pub(crate) global_ua: String,
     pub(crate) unified_delay: bool,
     pub(crate) connection_manager: Option<Arc<Manager>>,
+    /// 命名 DNS 出站的长连接随每个查询取最新解析器，不能强引用持有此配置的运行实例。
+    pub(crate) dns_runtime: Weak<crate::runtime::Runtime>,
     custom_roots: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     /// mihomo's `add error` warnings, logged each time the configuration is applied.
     custom_root_errors: Vec<String>,
@@ -660,6 +662,7 @@ impl Config {
             outbounds: Arc::new(outbounds),
             unified_delay: raw.unified_delay,
             connection_manager: None,
+            dns_runtime: Weak::new(),
             custom_roots,
             custom_root_errors,
             quic_disabled: (

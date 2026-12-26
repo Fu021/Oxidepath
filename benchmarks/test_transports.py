@@ -1,6 +1,7 @@
 """核对吞吐统计只配对相同的成功轮次，且不同方向权重相同。"""
 
 from contextlib import redirect_stdout
+import argparse
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,23 @@ import tempfile
 import unittest
 
 from bench_transports import Usage, measure, schedule, summarize
+from bench_transport_syscalls import counts, point
+
+
+class CallTests(unittest.TestCase):
+    def test_skip_headers_and_totals_and_keep_errors(self):
+        self.assertEqual(counts("""
+% time     seconds  usecs/call     calls    errors syscall
+ 56.42    0.000101           2        49           sendto
+ 43.58    0.000078           2        36         2 recvfrom
+100.00    0.000179           2        85         2 total
+"""), {"sendto": {"calls": 49, "errors": 0}, "recvfrom": {"calls": 36, "errors": 2}})
+
+    def test_invalid_point_must_not_skip_a_transfer(self):
+        self.assertEqual(point("vmess:client:download"), ("vmess", "client", "download"))
+        for key in ("vmess:server", "unknown:server:upload", "vmess:both:download", "tuic:client:echo"):
+            with self.subTest(key=key), self.assertRaises(argparse.ArgumentTypeError):
+                point(key)
 
 
 class SummaryTests(unittest.TestCase):

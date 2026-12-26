@@ -801,7 +801,7 @@ pub(crate) type PacketSource<Transport> = SplitStream<Transported<Transport>>;
 
 pub(crate) struct Stream<Transport> {
     framed: Transported<Transport>,
-    data: Bytes,
+    data: io::Result<Bytes>,
 }
 
 impl<Transport: AsyncRead + AsyncWrite> Stream<Transport> {
@@ -815,7 +815,7 @@ impl<Transport: AsyncRead + AsyncWrite> Stream<Transport> {
         framed.set_backpressure_boundary(1);
         Self {
             framed,
-            data: Bytes::new(),
+            data: Ok(Bytes::new()),
         }
     }
 }
@@ -844,42 +844,64 @@ impl<Transport: AsyncRead + AsyncWrite + Unpin> Stream<Transport> {
     }
 }
 
+impl<Transport: AsyncRead + Unpin> Stream<Transport> {
+    fn poll_chunk(&mut self, context: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        // 默认的 8 KiB 装不下一个分块。
+        let buffer = self.framed.read_buffer_mut();
+        if buffer.is_empty() {
+            buffer.reserve(buffer::LARGE);
+        }
+        let next = Pin::new(&mut self.framed).poll_next(context);
+        if next.is_pending() && self.framed.read_buffer().is_empty() {
+            // 空闲连接不留缓冲。
+            *self.framed.read_buffer_mut() = BytesMut::new();
+        }
+        next
+    }
+}
+
 impl<Transport: AsyncRead + Unpin> AsyncRead for Stream<Transport> {
     fn poll_read(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let stream = self.get_mut();
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        while stream.data.is_empty() {
-            // 默认的 8 KiB 装不下一个分块。
-            let buffer = stream.framed.read_buffer_mut();
-            if buffer.is_empty() {
-                buffer.reserve(buffer::LARGE);
-            }
-            match Pin::new(&mut stream.framed).poll_next(context) {
-                Poll::Ready(Some(Ok(data))) => stream.data = data,
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => {
-                    // 空闲连接不留缓冲。
-                    let buffer = stream.framed.read_buffer_mut();
-                    if buffer.is_empty() {
-                        *buffer = BytesMut::new();
-                    }
-                    return Poll::Pending;
+        let stream = self.get_mut();
+        let start = output.filled().len();
+        let mut data = std::mem::replace(&mut stream.data, Ok(Bytes::new()))?;
+        loop {
+            if !data.is_empty() {
+                let count = data.len().min(output.remaining());
+                output.put_slice(&data[..count]);
+                if count < data.len() {
+                    data.advance(count);
+                    stream.data = Ok(data);
+                    break;
+                }
+                // 一次网络读取常有两个分块。仅在读缓冲还有数据且能再放下
+                // 一个完整分块时继续，慢速或交互连接不等下一块。
+                if output.remaining() < MAX_FRAME || stream.framed.read_buffer().is_empty() {
+                    break;
                 }
             }
-        }
-        let count = stream.data.len().min(output.remaining());
-        output.put_slice(&stream.data[..count]);
-        stream.data.advance(count);
-        if stream.data.is_empty() {
             // 不再引用读缓冲，腾出的空间才能重复使用。
-            stream.data = Bytes::new();
+            drop(data);
+            let copied = output.filled().len() > start;
+            data = match stream.poll_chunk(context) {
+                Poll::Ready(Some(Ok(data))) => data,
+                Poll::Ready(Some(Err(error))) if copied => {
+                    // 先交付前面成功读取的字节，下次读再报告后续分块的错误。
+                    stream.data = Err(error);
+                    break;
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                Poll::Ready(None) => break,
+                Poll::Pending if copied => break,
+                Poll::Pending => return Poll::Pending,
+            };
         }
         Poll::Ready(Ok(()))
     }
@@ -1386,6 +1408,65 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::*;
+
+    fn reader() -> (tokio::io::DuplexStream, Stream<tokio::io::DuplexStream>) {
+        let (writer, transport) = duplex(1 << 16);
+        let codec = Codec {
+            prefix: None,
+            response: None,
+            reader: Some(Frames::new(Cipher::None, &[0; 16], [0; 16], 0, None).unwrap()),
+            writer: None,
+            response_cfb_body: false,
+            frame: None,
+        };
+        (writer, Stream::new(transport, codec, 0))
+    }
+
+    #[tokio::test]
+    async fn stream_reads_buffered_chunks_together_but_packets_stay_separate() {
+        let wire = b"\0\x03one\0\x03two";
+        let (mut writer, mut stream) = reader();
+        writer.write_all(wire).await.unwrap();
+        let mut output = vec![0; buffer::LARGE];
+        let count = stream.read(&mut output).await.unwrap();
+        assert_eq!(&output[..count], b"onetwo");
+
+        let (mut writer, mut stream) = reader();
+        writer.write_all(wire).await.unwrap();
+        assert_eq!(&stream.receive_packet().await.unwrap()[..], b"one");
+        assert_eq!(&stream.receive_packet().await.unwrap()[..], b"two");
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_a_partial_chunk_and_does_not_wait_for_more() {
+        let (mut writer, mut stream) = reader();
+        writer.write_all(b"\0\x03one\0\x03t").await.unwrap();
+        let mut output = vec![0; buffer::LARGE];
+        let count = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&output[..count], b"one");
+        writer.write_all(b"wo").await.unwrap();
+        assert_eq!(stream.read(&mut output[..1]).await.unwrap(), 1);
+        assert_eq!(output[0], b't');
+        let count = stream.read(&mut output).await.unwrap();
+        assert_eq!(&output[..count], b"wo");
+    }
+
+    #[tokio::test]
+    async fn stream_delivers_complete_chunks_before_a_later_read_error() {
+        let (mut writer, mut stream) = reader();
+        writer.write_all(b"\0\x03one\0\x03t").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let mut output = vec![0; buffer::LARGE];
+        let count = stream.read(&mut output).await.unwrap();
+        assert_eq!(&output[..count], b"one");
+        assert_eq!(
+            stream.read(&mut output).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+    }
 
     #[tokio::test]
     async fn server_accepts_client_requests_and_rejects_aead_replays() {

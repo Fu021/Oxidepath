@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::error;
 use crate::{dns::qtype, go_url, runtime::Runtime};
 
+mod address;
 mod dnssec;
 mod edns;
 mod name;

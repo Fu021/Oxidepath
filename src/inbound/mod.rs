@@ -112,6 +112,11 @@ impl Protocol {
         matches!(self, Self::Hysteria2 | Self::Tuic | Self::ShadowQuic)
     }
 
+    /// TrustTunnel can serve HTTP/2 and HTTP/3 on the same port.
+    pub(crate) fn uses_quic_udp(self) -> bool {
+        self.is_quic() || self == Self::TrustTunnel
+    }
+
     /// The type name and suffix mihomo logs when a named listener starts,
     /// as in `Snell[name] inbound listening at: …`.
     pub(crate) fn listener_label(self) -> (&'static str, &'static str) {

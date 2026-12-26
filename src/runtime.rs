@@ -4,9 +4,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use futures_util::future::join_all;
@@ -213,6 +214,11 @@ pub async fn run(
     if let Some(resolver) = &snapshot.resolver {
         resolver.save_fake_ip(snapshot.config.log_level() >= LogLevel::Warning);
     }
+    if result.is_ok() {
+        // Only after post-down. Give all endpoints one shared budget to send
+        // CONNECTION_CLOSE before the executor drops their UDP sockets.
+        let _ = tokio::time::timeout(Duration::from_millis(250), runtime.close_quic()).await;
+    }
     result
 }
 
@@ -249,7 +255,13 @@ impl Snapshot {
         self.loading.load(Ordering::Acquire)
     }
 
-    fn new(mut config: Config, manager: &Arc<Manager>, loading: Arc<AtomicBool>) -> Self {
+    fn new(
+        mut config: Config,
+        manager: &Arc<Manager>,
+        loading: Arc<AtomicBool>,
+        runtime: Weak<Runtime>,
+    ) -> Self {
+        config.dns_runtime = runtime;
         config.configure_egress();
         log_applied(&config);
         config.restore_proxy_selection();
@@ -452,10 +464,14 @@ impl Runtime {
         config_path: PathBuf,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RuntimeEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let snapshot = Snapshot::new(config, &manager, Arc::default());
         let storage = Arc::new(Store::open(&directory).await);
-        let runtime = Arc::new(Self {
-            current: RwLock::new(Arc::new(snapshot)),
+        let runtime = Arc::new_cyclic(|runtime| Self {
+            current: RwLock::new(Arc::new(Snapshot::new(
+                config,
+                &manager,
+                Arc::default(),
+                runtime.clone(),
+            ))),
             services: Arc::new(Mutex::new(Services {
                 named: HashMap::new(),
                 legacy: Default::default(),
@@ -525,6 +541,22 @@ impl Runtime {
         self.events
             .send(RuntimeEvent::Restart(executable))
             .map_err(io::Error::other)
+    }
+
+    async fn close_quic(&self) {
+        let mut tasks = Vec::new();
+        {
+            let mut services = self.services.lock().await;
+            for (binding, service) in &mut services.inbounds {
+                if binding.udp_protocol().uses_quic_udp()
+                    && let Some(task) = service.udp.take()
+                {
+                    service.stop_udp.cancel();
+                    tasks.push(task);
+                }
+            }
+        }
+        join_all(tasks).await;
     }
 
     async fn initialize_ui(self: &Arc<Self>) {
@@ -764,6 +796,7 @@ impl Runtime {
             config,
             &self.manager,
             Arc::clone(&previous.loading),
+            Arc::downgrade(self),
         ));
         let _loading = LoadingGuard::begin(&snapshot.loading);
         // mihomo rebuilds NTP before it applies listeners.
@@ -1184,18 +1217,17 @@ impl Runtime {
             let mut binding = key.clone();
             binding.protocol = key.udp_protocol();
             tokio::spawn(async move {
-                let result =
-                    if binding.protocol.is_quic() || binding.protocol == Protocol::TrustTunnel {
-                        quic_inbound::listen(udp, binding, runtime, manager, stop).await
-                    } else if binding.protocol == Protocol::Vmess {
-                        vmess_inbound::listen_udp(udp, binding, runtime, manager, stop).await
-                    } else if binding.protocol == Protocol::Mieru {
-                        mieru_inbound::listen_udp(udp, binding, runtime, manager, stop).await
-                    } else if binding.protocol == Protocol::Shadowsocks {
-                        shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
-                    } else {
-                        socks5_udp::listen(udp, binding, runtime, manager, stop).await
-                    };
+                let result = if binding.protocol.uses_quic_udp() {
+                    quic_inbound::listen(udp, binding, runtime, manager, stop).await
+                } else if binding.protocol == Protocol::Vmess {
+                    vmess_inbound::listen_udp(udp, binding, runtime, manager, stop).await
+                } else if binding.protocol == Protocol::Mieru {
+                    mieru_inbound::listen_udp(udp, binding, runtime, manager, stop).await
+                } else if binding.protocol == Protocol::Shadowsocks {
+                    shadowsocks_inbound::listen_udp(udp, binding, runtime, manager, stop).await
+                } else {
+                    socks5_udp::listen(udp, binding, runtime, manager, stop).await
+                };
                 if let Err(error) = result {
                     let _ = events.send(RuntimeEvent::Failure(error));
                 }

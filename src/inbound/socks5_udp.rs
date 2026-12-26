@@ -639,6 +639,11 @@ async fn send_reply(
     encoded: &mut Vec<u8>,
 ) {
     if let Some(guard) = guard {
+        // 同一轮 select 里关闭通知和回包可能同时就绪。直接转发还会一次取出
+        // 多个包，因此每次计数、回送前都要确认会话没有被控制器关闭。
+        if *guard.cancelled.borrow() {
+            return;
+        }
         guard.downloaded(payload.len());
     }
     let source = SocketAddr::new(
@@ -780,6 +785,9 @@ async fn serve_session(
             } => {
                 let Some(packet) = packet else { break };
                 let _processed = shortcut.as_ref().map(|shortcut| Processed(&shortcut.0));
+                if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
+                    break;
+                }
                 if snapshot.loading() && !matches!(inbound.listener, Listener::Inner(_)) {
                     continue;
                 }
@@ -887,9 +895,6 @@ async fn serve_session(
                 } else if let (Some(Destination::Ip(ip)), None, None, None, None, None, None) =
                     (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &packet_association)
                 {
-                    if guard.as_ref().is_some_and(|guard| *guard.cancelled.borrow()) {
-                        break;
-                    }
                     let address = SocketAddr::new(*ip, target.port);
                     if !direct_route && config.listens_on(address, true) {
                         continue;
@@ -1203,7 +1208,7 @@ async fn serve_session(
                     && dns_queries.len() < QUEUE_SIZE
                 {
                     dns_queries.push(async move {
-                        (address, dns::respond_hijacked(&packet.payload, snapshot, true).await)
+                        (address, dns::relay_query(&packet.payload, &config.dns_runtime, true).await)
                     });
                 }
                 first = false;

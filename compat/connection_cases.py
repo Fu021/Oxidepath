@@ -1,11 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import base64
 import hashlib
 import http.client
 import json
 import mmap
 import re
+import select
 import socket
 import struct
 import threading
@@ -274,6 +275,31 @@ def observe_entry(info, source, target, inbound):
     }
 
 
+def close_udp_batch(controller, proxy, origin, address):
+    """收到 DELETE 的 204 后立即回包，不能先轮询列表而错过关闭窗口。"""
+    header = b"\0\0\0" + address
+    with ExitStack() as stack:
+        clients = [stack.enter_context(udp_socket()) for _ in range(64)]
+        # 每个客户端对应独立的映射，先核对一轮完整收发。
+        peers = [round_trip(client, proxy, origin, address, address) for client in clients]
+        before = wait_snapshot(controller, lambda row: (
+            len(row["connections"] or []) == len(clients)
+            and all(item["upload"] and item["download"] for item in row["connections"])
+        ))
+        closed = request(controller, "/connections", "DELETE")
+        for peer in reversed(peers):
+            origin.sendto(DOWN, peer)
+        ready, _, _ = select.select(clients, [], [], 0.25)
+        for client in ready:
+            assert client.recv(65535) == header + DOWN
+        after = wait_snapshot(controller, lambda row: not row["connections"])
+        return {
+            "status": closed["status"], "sessions": len(set(peers)),
+            "forwarded": bool(ready), "empty": after["connections"] is None,
+            "extra-download": after["downloadTotal"] - before["downloadTotal"],
+        }
+
+
 def exercise_connections(binary, running_proxy, open_local, socks_request, socks_address):
     with socket.socket() as origin, udp_socket() as udp_origin:
         origin.bind((LOOPBACK, 0))
@@ -380,4 +406,5 @@ def exercise_connections(binary, running_proxy, open_local, socks_request, socks
                 results["controller-traffic-websocket"] = {
                     "status": status, "up-total": traffic["upTotal"], "down-total": traffic["downTotal"],
                 }
+            results["connections-closed-udp-batch"] = close_udp_batch(controller, proxy, udp_origin, address)
     return results

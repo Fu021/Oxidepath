@@ -195,6 +195,12 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
 
 `--summarize` 依次输出吞吐（Gbit/s）、CPU 时间（秒）、传输期间的采样峰值 RSS（MiB）。同组记录都有 `settled` 时，最后再列等待后的 RSS（MiB）。加上 `--relative-to mihomo` 可复算总表。先按协议、客户端或服务端、上传或下载取各自中位数，再对两方中位数的比值求几何平均。`pairs` 表示成功轮次一致的组合数与对照组的有效组合总数。旧记录没有轮号，按成功次数相同配对。以下各表最右列是每种协议在各轮、各方向和角色下所有有效峰值样本的中位数。
 
+需要确认分块和缓冲调整对系统调用的影响时，在 Linux 上另跑 [`bench_transport_syscalls.py`](../benchmarks/bench_transport_syscalls.py)。它通过 `strace -D -f -c` 汇总本次启动的被测代理所有线程上的读写与等待，不记录报文内容。默认测 VMess 和 Shadowsocks 2022 的客户端接收、服务端接收，每个方向传输 128 MiB，轮换两次。用 `--point tuic:client:upload` 选择单项，可重复传入。结果含启动、预热与退出，按每项的 `calls - errors` 统计成功调用。跟踪会影响调度，吞吐、CPU 与内存数据仍从独立的正常传输取得。
+
+```sh
+python3 benchmarks/bench_transport_syscalls.py main=<基线路径> candidate=<候选路径> > calls.jsonl
+```
+
 2026-12-24 在 4 核 ARM64 主机上的三轮中位数如下，单位 Gbit/s，每格依次为 mihomo / meow-rs / alpha.4 / alpha.5。[原始数据](../benchmarks/results/2026-12-24-linux-aarch64-alpha5/)
 
 | 协议 | 客户端下载 | 客户端上传 | 服务端下载 | 服务端上传 | 峰值 RSS（MiB） |

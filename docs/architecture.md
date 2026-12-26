@@ -6,6 +6,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 ## 流量与配置边界
 
+进程正常退出时，`runtime.rs` 在退出脚本之后同时取消各 QUIC 监听器的 UDP 任务。任务沿用重载时的端点关闭流程，先向客户端发出关闭通知，再回收连接。总等待时间包括取得服务表锁的时间，任务执行期间不持有这把锁。
+
 - `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux TUN 将接口读入的 IP 包交给 Rust 用户态栈。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。`inbound/tun/route.rs` 管理策略路由，`inbound/tun/redirect.rs` 管理 nftables 自动重定向及规则集更新并复用 REDIRECT TCP 入站，`egress.rs` 为出站、DNS 和下载套接字提供出口选择和标记模式下的绕过标记。
 - `tunnel/` 统一目标归一化、路由和连接统计。`rules/` 匹配规则并管理规则集，`dns/` 管理解析、缓存和 fake-IP 映射，`outbound/` 处理出站协议、代理组和节点订阅。
 - 代理订阅、规则集和地理数据库共享下载实现。启动、刷新和重载按对应快照使用出站、规则与 DNS。完整重载与订阅刷新互斥。`runtime.rs` 在初始化订阅前发布新快照并释放监听器锁，允许 PATCH 更新刚发布的配置。新旧快照共享加载状态，以便对新建 TCP 转发和存量 UDP 会话执行相同的暂停策略。
@@ -65,12 +67,12 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `rules/`、`rules/provider/` | `rules/`、`rules/provider/` |
 | `rules/bundle/`、`component/resource/` 的规则包回退 | `rules/provider/bundle.rs` 用 `sevenz-rust2` 读取 `BundleMRS.7z`，`rules/provider/mod.rs` 在本地缓存不可用时载入并写回缓存 |
 | `component/loopback/` | `outbound/loopback.rs` 为每个直连实例记录本地地址和端口，`tunnel/mod.rs` 的 TCP 拨号与 `inbound/socks5_udp.rs` 的 UDP 会话据此拒绝环路，登记随连接记录或会话释放 |
-| `dns/`、`component/resolver/`、`component/fakeip/` | `dns/` |
+| `dns/`、`component/resolver/`、`component/fakeip/` | `dns/legacy.rs` 在上游应答进入缓存前展开旧式记录内部的压缩域名，控制器与 DNS 监听器共用解析结果。命名 DNS 出站通过运行实例的弱引用为每条消息取得当前快照，避免重载后沿用旧解析器。 |
 | `hub/route/` | `controller.rs` 注册控制器路由。`controller/dns_query.rs` 处理上游查询，`controller/dns_query/` 负责域名、资源记录和 EDNS 文本转换。控制器、DNS 调试日志与上游过滤器共用 `dns/qtype.rs` 的类型表。 |
 | `component/profile/cachefile/` | `cachefile.rs` 只读解析 bbolt 和 MessagePack，启动时把 mihomo `cache.db` 导入尚不存在的 Oxidepath 状态文件 |
 | `component/updater/update_core.go` | `controller/upgrade.rs` 查询 Oxidepath 发布、校验并替换可执行文件，下载经 `rules/provider/remote.rs` 走规则并只信任 `outbound/tls.rs` 内嵌的 Mozilla 根证书 |
 | `ntp/`、`ntp/ntp/` | `ntp.rs` 保存时钟偏差并运行同步任务，经 `dns::proxy_datagram_exchange` 走拨号代理。协议时间戳与 rustls 证书检查通过 `ntp::unix_seconds` 和 `ntp::time_provider` 读取校正后的时间 |
-| `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/` |
+| `adapter/outbound/`、`adapter/outboundgroup/`、`adapter/provider/` | `outbound/mod.rs` 解析出站选择，`group.rs`、`load_balance.rs` 实现组策略，`provider.rs` 管理订阅成员和附加测速地址，`health.rs` 限制后台检查的总并发并记录各地址的状态。每轮使用同一批成员，逐项生成任务，刷新后的下一轮使用新成员 |
 
 ## WireGuard 设备启动与会话确认
 
@@ -114,6 +116,8 @@ Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
 
 这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
+
+两份 QUIC 库的 `connection/send_buffer.rs` 使用相同的发送缓冲实现。顺序确认且没有待合并的乱序区间时，直接释放队首已确认的字节。连续读取从上次命中的分段开始，回退重传时仍可从队首查找。分段出队或首段缩短后，相应更新索引和流偏移。每个发送缓冲额外保存一个索引和一个偏移，在 64 位主机上合计 16 字节。
 
 `tunnel/bbr.rs` 按 mihomo 的 `transport/tuic/congestion_v2` 实现 BBR，Hysteria、Hysteria2、TUIC 和 ShadowQUIC 共用。每个数据报记录发出时的累计发送量和确认量，带宽由两次快照之间的速率得出，乱序、确认聚合和瓶颈变窄时的估计与固定版一致。上游 Quinn 的 BBR 按相邻两个包的间隔估计带宽，且估计值只升不降，线路稍有抖动就会发出数倍于实际带宽的数据。两份 QUIC 库为此在 `Controller` 上增加逐包接口 `on_packet_sent`、`on_packets` 和 `pacing_deadline`，自带的算法不受影响。接收端单条流允许的乱序缺口数从 1024 提高到与 quic-go 相同的 20000，超过上限的连接会被关闭。
 

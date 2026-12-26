@@ -24,19 +24,7 @@ pub(super) fn parse(text: &str) -> Result<Name, &'static str> {
                 len = 0;
                 continue;
             }
-            b'\\' => match input {
-                [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', rest @ ..] => {
-                    input = rest;
-                    // 三位十进制转义的结果按单字节截断。
-                    let hundreds = u16::from(a - b'0') * 100;
-                    (hundreds + u16::from((b - b'0') * 10 + (c - b'0'))) as u8
-                }
-                [byte, rest @ ..] => {
-                    input = rest;
-                    *byte
-                }
-                [] => return Err("domain must be fully qualified"),
-            },
+            b'\\' => escaped_byte(&mut input).ok_or("domain must be fully qualified")?,
             byte => byte,
         };
         *label.get_mut(len).ok_or(BAD)? = byte;
@@ -46,6 +34,22 @@ pub(super) fn parse(text: &str) -> Result<Name, &'static str> {
         name = name.append_label(&label[..len]).map_err(|_| TOO_LONG)?;
     }
     Ok(name)
+}
+
+/// 三位十进制转义的结果按单字节截断；其他转义只保留后一个字节。
+pub(super) fn escaped_byte(input: &mut &[u8]) -> Option<u8> {
+    match *input {
+        [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', rest @ ..] => {
+            *input = rest;
+            let hundreds = u16::from(a - b'0') * 100;
+            Some((hundreds + u16::from((b - b'0') * 10 + (c - b'0'))) as u8)
+        }
+        [byte, rest @ ..] => {
+            *input = rest;
+            Some(*byte)
+        }
+        [] => None,
+    }
 }
 
 pub(super) fn display(name: &Name) -> String {

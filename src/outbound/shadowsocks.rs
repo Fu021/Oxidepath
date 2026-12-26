@@ -473,20 +473,42 @@ pub(crate) enum ShadowsocksAssociation {
 
 impl ShadowsocksAssociation {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        match self {
+        let result = match self {
             Self::Legacy(association) => association.send(address, payload).await,
             Self::Aead2022(association) => association.send(address, payload).await,
-            Self::Uot(association) => association.send(address, payload).await,
+            Self::Uot(association) => return association.send(address, payload).await,
+        };
+        match result {
+            Err(error) if oversized_datagram(&error) => Err(io::ErrorKind::InvalidInput.into()),
+            result => result,
         }
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
-        match self {
-            Self::Legacy(association) => association.receive().await,
-            Self::Aead2022(association) => association.receive().await,
-            Self::Uot(association) => association.receive().await,
+        loop {
+            let result = match self {
+                Self::Legacy(association) => association.receive().await,
+                Self::Aead2022(association) => association.receive().await,
+                Self::Uot(association) => return association.receive().await,
+            };
+            // Linux can report a path MTU change for a previous send on the
+            // next recv. Other replies are still valid on this association.
+            match result {
+                Err(error) if oversized_datagram(&error) => continue,
+                result => return result,
+            }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn oversized_datagram(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn oversized_datagram(_: &io::Error) -> bool {
+    false
 }
 
 pub(crate) struct LegacyAssociation {

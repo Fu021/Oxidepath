@@ -116,6 +116,13 @@ def exercise_tcp_chain(binary, running_service, ca, tls):
     return results
 
 
+def ready_counters(controller):
+    # 回显先到客户端，控制器稍后才记完最后一段流量。等预热连接清账再取差值。
+    return wait_snapshot(controller, lambda state: (
+        not state["connections"] and state["uploadTotal"] > 0 and state["downloadTotal"] > 0
+    ))
+
+
 def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address):
     results = {}
     with udp_socket(timeout=2) as relay, socks_upstream(udp_relay=relay) as upstream, stream_origin() as ready:
@@ -147,7 +154,7 @@ def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address)
                 wait_for_controller(local_controller)
                 wait_for_stream(first, ready)
                 wait_for_stream(proxy, ready)
-                before = request(local_controller, "/connections")["body"]
+                before = ready_counters(local_controller)
                 datagrams = []
                 for host, payload in ((LOOPBACK, b"first"), ("::1", b""), (LOOPBACK, b"again")):
                     packet = b"\0\0\0" + socks_address(host, 12345) + payload
@@ -191,7 +198,9 @@ def observe_udp_tracking(controller, relay_port, before):
             if entry["metadata"]["network"] == "udp" and entry["metadata"]["type"] == "Inner"
         ]
 
-    body = wait_snapshot(controller, inner_udp)
+    body = wait_snapshot(controller, lambda state: (
+        inner_udp(state) and state["downloadTotal"] - before["downloadTotal"] >= len(b"firstagain")
+    ))
     (entry,) = inner_udp(body)
     fields = entry["metadata"] | {
         "destinationPort": entry["metadata"]["destinationPort"] == str(relay_port),
@@ -230,7 +239,7 @@ def exercise_dialer_proxy_metadata(binary, running_service):
         with running_service(binary, json.dumps(config), proxy):
             wait_for_controller(controller)
             wait_for_stream(proxy, ready)
-            before = request(controller, "/connections")["body"]
+            before = ready_counters(controller)
             with socket.create_connection((LOOPBACK, proxy), 3) as client, client.makefile("rb") as stream:
                 client.sendall(
                     b"CONNECT payload.dialer.test:12345 HTTP/1.1\r\n"
@@ -248,7 +257,9 @@ def exercise_dialer_proxy_metadata(binary, running_service):
                         if entry["metadata"]["host"].endswith(".dialer.test")
                     ]
 
-                body = wait_snapshot(controller, lambda state: len(connections(state)) == 3)
+                body = wait_snapshot(controller, lambda state: (
+                    len(connections(state)) == 3 and state["downloadTotal"] - before["downloadTotal"] >= len(b"metadata")
+                ))
                 entries = sorted(connections(body), key=lambda entry: entry["metadata"]["host"])
                 metadata = []
                 for entry in entries:

@@ -793,11 +793,7 @@ async fn dial_policy_endpoint(
     let resolver = resolver.map(Arc::as_ref);
     if policy.is_dns() {
         let (stream, relay) = tokio::io::duplex(65536);
-        let config = Arc::clone(config);
-        let resolver = shared_resolver.cloned();
-        tokio::spawn(async move {
-            dns::relay_connection(relay, &config, resolver.as_deref()).await;
-        });
+        tokio::spawn(dns::relay_connection(relay, config.dns_runtime.clone()));
         let address = target.host.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
         return Ok((chained_stream(Box::new(stream)), address));
     }

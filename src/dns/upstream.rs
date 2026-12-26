@@ -1063,8 +1063,7 @@ fn decode(packet: &[u8]) -> io::Result<Message> {
             "dns: short read",
         ));
     }
-    Message::from_vec(packet)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("dns: {error}")))
+    super::legacy::decode(packet)
 }
 
 /// Like the miekg/dns client used by mihomo, only the message ID ties a reply to its query.

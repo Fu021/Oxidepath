@@ -38,6 +38,7 @@ pub(crate) mod domain;
 pub(crate) mod domain_set;
 mod fake_ip_filter;
 pub(crate) mod hosts;
+pub(crate) mod legacy;
 mod payload;
 pub(crate) mod qtype;
 mod trace;
@@ -1933,13 +1934,24 @@ pub(crate) async fn serve_connection(
 
 pub(crate) async fn relay_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
-    config: &Config,
-    resolver: Option<&Resolver>,
+    runtime: Weak<crate::runtime::Runtime>,
 ) {
+    let runtime = &runtime;
     serve_frames(stream, None, move |request| async move {
-        relay_message(&request, config, resolver, false).await
+        relay_query(&request, runtime, false).await
     })
     .await;
+}
+
+/// 长连接保留原有路由，但每条 DNS 消息都使用当前配置。已经开始的查询
+/// 仍使用同一份快照，下一条则能看到新上游，或在 DNS 被禁用时返回 SERVFAIL。
+pub(crate) async fn relay_query(
+    packet: &[u8],
+    runtime: &Weak<crate::runtime::Runtime>,
+    udp: bool,
+) -> Option<Vec<u8>> {
+    let snapshot = runtime.upgrade()?.snapshot();
+    respond_hijacked(packet, &snapshot, udp).await
 }
 
 async fn serve_frames<Reply>(
@@ -1975,19 +1987,15 @@ pub(crate) async fn respond_hijacked(
     snapshot: &crate::runtime::Snapshot,
     udp: bool,
 ) -> Option<Vec<u8>> {
-    relay_message(packet, &snapshot.config, snapshot.resolver.as_deref(), udp).await
-}
-
-async fn relay_message(
-    packet: &[u8],
-    config: &Config,
-    resolver: Option<&Resolver>,
-    udp: bool,
-) -> Option<Vec<u8>> {
-    if let Some(resolver) = resolver
+    if let Some(resolver) = &snapshot.resolver
         && let Ok(response) = timeout(
             RELAY_TIMEOUT,
-            resolver.respond(packet, config, udp.then_some(HIJACK_UDP_LIMIT), false),
+            resolver.respond(
+                packet,
+                &snapshot.config,
+                udp.then_some(HIJACK_UDP_LIMIT),
+                false,
+            ),
         )
         .await
     {
