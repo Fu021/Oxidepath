@@ -4,7 +4,7 @@
 
 ## 安装
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
 
 使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要支持 proto3 可选字段的 `protoc`，建议使用 3.15 或更高版本。Ubuntu 22.04 自带的 3.12 需[通过 `PROTOC` 包装脚本](../.github/workflows/linux-packages.yml)启用 `--experimental_allow_proto3_optional`。
 
@@ -15,7 +15,7 @@ cargo install --path . --locked
 也可以不克隆仓库，直接编译某个已发布版本。
 
 ```sh
-cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.8 --locked oxidepath
+cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.9 --locked oxidepath
 ```
 
 部分依赖无法发布到 crates.io。从 `0.1.0-alpha.4` 起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。

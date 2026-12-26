@@ -14,7 +14,7 @@
 Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo 的配置文件，占用的内存约为 mihomo 的一半，吞吐与它相当。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
   <a href="docs/benchmark.md">性能基准</a> ·
@@ -37,23 +37,26 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 | 场景 | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| 最简配置，空闲 | 37.2 | **15.1** | 15.7 |
-| 完整配置，空闲 | 74.0 | 52.5 | **28.9** |
-| 完整配置，1,000 条连接下载后 | 96.1 | 176.8 | **36.0** |
-| 完整配置，连接全部断开后 | 96.6 | 36.9 | **30.6** |
+| 最简配置，空闲 | 37.5 | **15.1** | 16.2 |
+| 完整配置，空闲 | 75.7 | 53.9 | **29.2** |
+| 完整配置，1,000 条连接下载期间的采样峰值 | 97.5 | 175.0 | **36.5** |
+| 完整配置，1,000 条连接下载后 | 97.5 | 175.1 | **36.5** |
+| 完整配置，连接全部断开后 | 97.8 | 37.4 | **31.3** |
 
 单流下载吞吐（Gbit/s）：
 
 | 协议 | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| Shadowsocks 2022 | **5.31** | 4.27 | 4.76 |
-| Trojan | 4.22 | 3.77 | **4.67** |
-| AnyTLS | 3.75 | 3.71 | **4.39** |
-| VLESS Vision | 4.03 | 3.95 | **4.38** |
-| VMess | **3.35** | 2.60 | 2.97 |
-| Hysteria2 | 1.59 | 1.56 | **1.84** |
+| Shadowsocks 2022 | **5.67** | 3.99 | 5.24 |
+| Trojan | 4.25 | 3.73 | **4.83** |
+| AnyTLS | 3.72 | 3.89 | **4.32** |
+| VLESS Vision | 3.99 | 4.38 | **4.79** |
+| VMess | 3.20 | 2.55 | **4.28** |
+| Hysteria2 | 1.62 | 1.51 | **1.96** |
 
-加粗为每行最优值。以上是 `v0.1.0-alpha.7` 在一台 4 核 ARM64 主机上的回环实测，对照 mihomo `v1.19.35` 和 meow-rs `v0.33.1`。12 种协议收发共 48 项，平均吞吐约为 mihomo 的 107%。Hysteria2 发送数据慢约 20%～24%，VMess 解密方向慢约 11%，UDP 高包率时丢包也略多。测试方法和原始数据见[性能基准](docs/benchmark.md)。
+加粗为每行最优值。在同一台四核 ARM64 主机上，使用 alpha.9 发布前的优化构建、mihomo `v1.19.35` 和 meow-rs `v0.33.1` 做回环对照。最简配置取 10 次启动的中位数，完整配置下的峰值取 1,000 条连接下载期间的最高采样值。
+
+12 种协议共 48 项，相对 mihomo 的吞吐比值几何平均为 **111%**，46 项达到其 90% 以上。Hysteria2 发送仍慢约 16%。测试方法和原始数据见[性能基准](docs/benchmark.md)。
 
 ## 支持范围
 
@@ -78,7 +81,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.8) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.9) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
 
 已有 mihomo 配置时，先检查能否加载，再启动：
 
