@@ -352,9 +352,39 @@ python3 benchmarks/bench_udp_startup.py --summarize udp-startup.json
 - `first_send_ms` 从应用发送第一包计到中转套接字首次收到上行数据。Shadowsocks、Hysteria2 和 TUIC 的中转套接字原样转发给固定版 mihomo，首个上行数据报可能是握手。DIRECT 以回显端收到第一包为准。
 - `first_echo_ms`、`second_echo_ms` 分别是两包的往返时间。`launch_to_echo_ms` 包含从启动进程至第一包回显的全部时间。`after` 记录两次收发结束时的内存。
 
+默认测 DIRECT、Shadowsocks AES-128-GCM、Hysteria2 和 TUIC。加上 `--protocol ss-none ss-stream ss2022-aes-128` 可单独比较 Shadowsocks 的 `none`、AES-128-CTR 和 AEAD-2022 三种配置，分别在就绪后立即发包和等待 250 毫秒后发包。
+
 首次连上 TCP 端口时，程序可能还无法转发 UDP。零等待组的超时会保留在原始记录中。`--summarize` 检查是否有漏测、重复或时长不一致，逐组列出成功次数和各阶段耗时中位数。`candidate-baseline` 仅对同组同轮中双方都完成两次收发的样本求差值中位数，正值表示候选程序耗时较长。
 
 比较首包时需同时检查监听就绪、启动到回显的总耗时和第二包。单独看第一包的往返时间，无法判断等待是否转移到了启动阶段。
+
+### 新进程的 TCP 回显
+
+[`bench_tcp_first.py`](../benchmarks/bench_tcp_first.py) 在同一协议的各次测量中复用一组回环端口和临时证书。每次启动一个独立的被测进程，经本地 SOCKS5 CONNECT 连接回显端。除 DIRECT 外，另一端都用固定版 mihomo。默认比较 16 种配置，包括 HTTP、SOCKS5、VLESS 的明文与 TLS 两组设置。每轮轮换四个程序的顺序，每种等待时间各启一个新进程。首次和再次回显各 80 字节、内容不同，两次都匹配才算成功。
+
+```sh
+python3 benchmarks/bench_tcp_first.py --meow /path/to/meow \
+    --baseline /path/to/previous --candidate target/release/oxidepath \
+    --rounds 8 --pause-ms 0 250 > tcp-echo.json
+python3 benchmarks/bench_tcp_first.py --summarize tcp-echo.json
+```
+
+- `ready_ms` 从启动到首次连上监听端口。`setup_ms` 计入连接本机代理、协商方法和取得 CONNECT 应答。`first_echo_ms` 从发起连接计到收到首个回显，已含 `setup_ms`。有些程序会在连通目标前应答 CONNECT。
+- `second_echo_ms` 只计同一连接上的第二次回显。`launch_to_echo_ms` 为启动至收到首个回显的总时间，包含就绪后的等待和采样。立即发起连接的一组不在两者之间采样，适合检查刚启动就有请求时的表现。
+- 另一次启动后先等 250 毫秒，读取空闲内存、代码段驻留页与进程累计 CPU 时间，再发起连接。`idle_cpu_ms` 是启动到这一次读数的用户态与内核态时间之和，粒度取决于系统时钟节拍。等待组可以看出哪些设置把工作移到了收到请求之前。
+- `--summarize` 检查计划中的每一轮和各阶段时间，分别列出成功数、总数与成功样本的中位数。`candidate-baseline` 只用同协议、同等待、同轮且双方都成功的记录，先相减再取中位数。
+
+### 实机 UDP 首包
+
+两处测试站点各运行固定版和上一版 Oxidepath 服务端，各提供 Hysteria2、TUIC 两条线路。每轮依次为固定版、上一版和候选版客户端启动新进程，六轮覆盖三种客户端的全部排列。同轮同线路通过本机回环转发使用同一个外网 UDP 源端口，四条线路分别保留独立的本地 SOCKS5 UDP 源端口。
+
+监听就绪 250 毫秒后，四条线路同时开始测试。每条线路串行发送七个 80 字节的随机载荷。每个回包都要匹配 SOCKS5 头部和完整载荷。归档保留程序摘要、客户端顺序、协议和每次往返时间。只对所有回显都通过的完整六轮复算。
+
+```sh
+python3 benchmarks/summarize_field_startup.py field-startup.json
+```
+
+同站点、同轮、同服务端、同协议为一组，共 48 组。每组取首包的往返时间和后续六包的中位数，各自计算候选版减对照的差值。汇总列出差值为负的组数与全部差值的中位数。四条线路共享客户端进程和网络，结果只说明此次测试条件下的表现。
 
 ### 加密协议单流吞吐
 

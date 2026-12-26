@@ -58,6 +58,10 @@ pub(crate) struct Http {
 }
 
 impl Http {
+    pub(super) fn uses_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn new(options: HttpOptions, directory: &Path) -> io::Result<Self> {
         super::scalar::require_port(options.port)?;
         for (name, value) in &options.headers {

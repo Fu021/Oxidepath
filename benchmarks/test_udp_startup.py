@@ -2,8 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest.mock import Mock
 
-from bench_udp_startup import PROGRAMS, Relay, exchange, summarize, udp_socket
+from bench_udp_startup import PROGRAMS, Relay, exchange, summarize, tunnel_options, udp_socket
 
 
 class StartupTests(unittest.TestCase):
@@ -64,6 +65,19 @@ class SummaryTests(unittest.TestCase):
                     row.update(ready_ms=2, before_send_ms=1, first_send_ms=1, first_echo_ms=echo,
                                launch_to_echo_ms=echo + 3, second_echo_ms=1)
                 self.rows.append(row)
+
+    def test_shadowsocks_ciphers_match_both_ends(self):
+        for name, method in (("ss-none", "none"), ("ss", "aes-128-gcm"), ("ss-stream", "aes-128-ctr"),
+                             ("ss2022-aes-128", "2022-blake3-aes-128-gcm")):
+            server, client = tunnel_options(name, (None, Mock(), Mock()))
+            self.assertEqual(server["cipher"], method)
+            self.assertEqual(client["cipher"], method)
+            self.assertEqual(client["password"], server["password"])
+
+    def test_wait_is_part_of_startup(self):
+        report = self.report | {"pause_ms": [250], "runs": [row | {"pause_ms": 250} for row in self.rows]}
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            summarize(report)
 
     def test_only_pair_completed_rounds(self):
         text = summarize(self.report)

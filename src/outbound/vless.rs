@@ -136,6 +136,10 @@ pub(crate) struct VlessAssociation {
 }
 
 impl Vless {
+    pub(super) fn uses_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn new(options: VlessOptions, directory: &Path) -> io::Result<Self> {
         super::scalar::require_port(options.port)?;
         let vision = match options.flow.as_bytes().get(..vision::FLOW.len()) {

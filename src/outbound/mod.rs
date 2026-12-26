@@ -260,6 +260,29 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
+    fn should_prepare_random_source(&self) -> bool {
+        match self {
+            Self::Mux(proxy) => proxy.inner.should_prepare_random_source(),
+            Self::Http(proxy) => proxy.uses_tls(),
+            Self::Socks5(proxy) => proxy.uses_tls(),
+            Self::Vless(proxy) => proxy.uses_tls(),
+            Self::Shadowsocks(proxy) => proxy.should_prepare_random_source(),
+            Self::AnyTls(_)
+            | Self::Hysteria(_)
+            | Self::Hysteria2(_)
+            | Self::Masque(_)
+            | Self::OpenVpn(_)
+            | Self::ShadowQuic(_)
+            | Self::Snell(_)
+            | Self::Sudoku(_)
+            | Self::Trojan(_)
+            | Self::TrustTunnel(_)
+            | Self::Tuic(_)
+            | Self::Vmess(_) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Local(proxy) => &proxy.name,
@@ -764,27 +787,9 @@ pub(crate) enum SelectError {
 fn prepare_random_source(entries: &[Arc<Entry>]) {
     static START: std::sync::Once = std::sync::Once::new();
     if START.is_completed()
-        || !entries.iter().any(|entry| {
-            matches!(
-                match entry.as_ref() {
-                    Entry::Mux(proxy) => proxy.inner.as_ref(),
-                    node => node,
-                },
-                Entry::AnyTls(_)
-                    | Entry::Hysteria(_)
-                    | Entry::Hysteria2(_)
-                    | Entry::Masque(_)
-                    | Entry::OpenVpn(_)
-                    | Entry::ShadowQuic(_)
-                    | Entry::Shadowsocks(_)
-                    | Entry::Snell(_)
-                    | Entry::Sudoku(_)
-                    | Entry::Trojan(_)
-                    | Entry::TrustTunnel(_)
-                    | Entry::Tuic(_)
-                    | Entry::Vmess(_)
-            )
-        })
+        || !entries
+            .iter()
+            .any(|entry| entry.should_prepare_random_source())
     {
         return;
     }
@@ -1449,4 +1454,64 @@ fn save_selection(path: &Path, selected: &HashMap<String, String>) -> io::Result
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn should_prepare_random_source(mut node: Value) -> bool {
+        node["name"] = json!("local");
+        node["server"] = json!("127.0.0.1");
+        node["port"] = json!(3001);
+        let raw = serde_json::from_value(node).unwrap();
+        Entry::parse(raw, Path::new("."))
+            .unwrap()
+            .should_prepare_random_source()
+    }
+
+    #[test]
+    fn optional_tls_triggers_preparation_only_when_enabled() {
+        for kind in ["vless", "http", "socks5"] {
+            for enabled in [false, true] {
+                let node = json!({
+                    "type": kind, "tls": enabled, "skip-cert-verify": true,
+                    "uuid": "b65aaaf3-85e0-46c4-a14b-d90fb44ac508"
+                });
+                assert_eq!(should_prepare_random_source(node), enabled, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn tls_plugin_is_considered_separately_from_the_cipher() {
+        assert!(should_prepare_random_source(json!({
+            "type": "ss", "cipher": "2022-blake3-aes-128-gcm",
+            "password": "AAECAwQFBgcICQoLDA0ODw==",
+            "plugin": "v2ray-plugin",
+            "plugin-opts": {"mode":"websocket", "host":"example.test", "tls":true, "skip-cert-verify":true}
+        })));
+    }
+
+    #[test]
+    fn plain_2022_and_unencrypted_transports_do_not_need_preparation() {
+        for (method, password, expected) in [
+            ("aes-128-gcm", "test", true),
+            ("aes-128-ctr", "test", true),
+            ("none", "", false),
+            ("2022-blake3-aes-128-gcm", "AAECAwQFBgcICQoLDA0ODw==", false),
+        ] {
+            for mux in [false, true] {
+                let node = json!({
+                    "type": "ss", "cipher": method, "password": password, "smux": {"enabled": mux}
+                });
+                assert_eq!(
+                    should_prepare_random_source(node),
+                    expected,
+                    "{method}, mux={mux}"
+                );
+            }
+        }
+    }
 }

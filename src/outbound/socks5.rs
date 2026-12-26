@@ -297,6 +297,10 @@ async fn wait_for_close(control: &mut (impl AsyncRead + Unpin)) {
 }
 
 impl Socks5 {
+    pub(super) fn uses_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn new(options: Socks5Options, directory: &Path) -> io::Result<Self> {
         super::scalar::require_port(options.port)?;
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);

@@ -21,7 +21,8 @@ from bench_memory import describe, memory, server_credentials, tunnel_options
 from udp_cases import udp_socket
 
 
-PROTOCOLS = ("direct", "ss", "hysteria2", "tuic")
+DEFAULT_PROTOCOLS = ("direct", "ss", "hysteria2", "tuic")
+PROTOCOLS = DEFAULT_PROTOCOLS + ("ss-none", "ss-stream", "ss2022-aes-128")
 PROGRAMS = ("mihomo", "meow", "baseline", "candidate")
 STAGES = ("ready_ms", "before_send_ms", "first_send_ms", "first_echo_ms", "launch_to_echo_ms", "second_echo_ms")
 
@@ -120,14 +121,16 @@ def summarize(report):
     for row in report["runs"]:
         key = row["protocol"], row["pause_ms"]
         name, number = row["program"], row["round"]
-        if key not in groups or name not in PROGRAMS or type(number) is not int or not 1 <= number <= rounds:
+        if (key not in groups or type(key[1]) is not int or name not in PROGRAMS
+                or type(number) is not int or not 1 <= number <= rounds):
             raise ValueError(f"unexpected measurement {key} {name} {number}")
         samples = groups[key][name]
         if number in samples:
             raise ValueError(f"duplicate measurement {key} {name} {number}")
         if "error" not in row:
             total = row["ready_ms"] + row["before_send_ms"] + row["first_echo_ms"]
-            if (not all(math.isfinite(row[k]) and row[k] >= 0 for k in STAGES)
+            if (not all(type(row[k]) in (int, float) and math.isfinite(row[k]) and row[k] >= 0 for k in STAGES)
+                    or row["before_send_ms"] < key[1]
                     or row["first_send_ms"] > row["first_echo_ms"]
                     or not math.isclose(total, row["launch_to_echo_ms"], abs_tol=1e-6)):
                 raise ValueError(f"inconsistent timings {key} {name} {number}")
@@ -161,7 +164,7 @@ def main():
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--pause-ms", type=int, nargs="+", default=[0, 250])
-    parser.add_argument("--protocol", choices=PROTOCOLS, nargs="+", default=PROTOCOLS)
+    parser.add_argument("--protocol", choices=PROTOCOLS, nargs="+", default=DEFAULT_PROTOCOLS)
     args = parser.parse_args()
     if args.summarize:
         try:
@@ -202,6 +205,7 @@ def main():
                             row["error"] = f"{type(error).__name__}: {message[:160]}"
                         rows.append(row)
             order = order[1:] + order[:1]
+    summarize(report)
     print(json.dumps(report, indent=2, allow_nan=False))
 
 

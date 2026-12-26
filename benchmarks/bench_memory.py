@@ -267,6 +267,9 @@ def measure_scenario(binary, config, files, load, extra):
 
 
 def tunnel_options(protocol, credentials):
+    if protocol == "ss-none":
+        inbound, outbound = tunnel_options("ss", credentials)
+        return inbound | {"cipher": "none"}, outbound | {"cipher": "none"}
     _, certificate, private_key = credentials
     if protocol not in DEFAULT_PROTOCOLS:
         return transfer_protocols(certificate.read_text(), private_key.read_text())[protocol]

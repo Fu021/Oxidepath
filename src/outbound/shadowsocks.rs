@@ -281,6 +281,13 @@ impl Shadowsocks {
         })
     }
 
+    pub(super) fn should_prepare_random_source(&self) -> bool {
+        // 无插件的 AEAD-2022 使用上游库自己的随机源。传统方法在填充 salt 或 IV 时
+        // 使用 AWS-LC，TLS 插件可能在连接初始化阶段用到同一个库。
+        !matches!(self.plugin, Plugin::None)
+            || matches!(&self.credentials, CipherCredentials::Legacy(cipher) if cipher.salt_len() != 0)
+    }
+
     pub(crate) fn sends_request_with_data(&self) -> bool {
         matches!(self.credentials, CipherCredentials::Legacy(_))
             && matches!(
