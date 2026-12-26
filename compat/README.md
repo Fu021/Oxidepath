@@ -17,7 +17,7 @@ python3 compat/behavior.py record --candidate target/debug/oxidepath --output be
 python3 compat/behavior.py compare behavior.json
 ```
 
-`record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮一致的项视为一致，`compare` 会对这些组给出警告。`compare` 只读取记录，漏跑、重复、失败或与 `expected.json` 不同都会报错，改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
+`record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录，漏跑、重复、失败或与 `expected.json` 不同都会报错，改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
 [CI](../.github/workflows/ci.yml) 按分片记录两种架构上的行为，再由 [Compat](../.github/workflows/compat.yml) 比较。固定版、用例或夹具有改动时，CI 同时记录两轮固定版，核对通过后不再重复，直到这些文件再次变化。
 

@@ -246,6 +246,19 @@ def differences(entry, golden):
     return [name for name, value in entry["results"].items() if name not in golden or golden[name] != value]
 
 
+def merge_repeat(first, retry, golden):
+    """保留两轮有差异的实测值，便于复查已经重跑通过的用例。"""
+    if "results" in first:
+        retry["first_differences"] = {name: first["results"][name] for name in differences(first, golden)}
+    if "results" not in first or "results" not in retry:
+        return
+    # 逐项判定。首次未返回某项与明确返回 null 是两种不同的结果。
+    for name in differences(retry, golden):
+        if name in golden and name in first["results"] and first["results"][name] == golden[name]:
+            retry.setdefault("retry_differences", {})[name] = retry["results"][name]
+            retry["results"][name] = first["results"][name]
+
+
 def record(args):
     golden = json.loads((ROOT / "expected.json").read_text(encoding="utf-8"))
     durations = json.loads(DURATIONS.read_text(encoding="utf-8")) if DURATIONS.is_file() else {}
@@ -279,10 +292,7 @@ def record(args):
                     print(f"::group::{phase} {key} at first")
                     print(log.read_text(encoding="utf-8", errors="replace")[-4000:])
                     print("::endgroup::", flush=True)
-                # 逐项判定：第一轮已经一致的项，不因重跑时的抖动算作差异。
-                for name in differences(entry, golden) if "results" in entry and "results" in first else ():
-                    if name in golden and first["results"].get(name) == golden[name]:
-                        entry["results"][name] = golden[name]
+                merge_repeat(first, entry, golden)
                 records[phase][key] = entry
                 if differences(entry, golden):
                     print(f"::group::{phase} {key}")
@@ -333,6 +343,10 @@ def compare(args):
     for recording in recordings:
         for key, names in recording["repeated"].items():
             print(f"::warning::{key} differed at first and was judged by a separate repeat: {str(names[:5])[:300]}")
+            phase, group = key.split("@", 1)
+            entry = recording["records"].get(phase, {}).get(group, {})
+            for name, observed in list(entry.get("first_differences", {}).items())[:5]:
+                print(f"  {name} first observed {json.dumps(observed, ensure_ascii=False)[:300]}")
         print(f"shard {recording['shard']}: {recording['seconds']} s")
     if args.durations:
         totals = {

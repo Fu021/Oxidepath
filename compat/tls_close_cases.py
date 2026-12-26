@@ -179,10 +179,16 @@ def greet(kind, near, port):
         near.send(request_header(kind, port) + b"hello")
 
 
+def connect_inbound(port):
+    # 多个入站同时连着不同目标。先绑定端口，避免内核为测试客户端复用
+    # 直连出站仍在使用的源地址，误触发代理自身的回环检测。
+    return socket.create_connection((LOOPBACK, port), 10, source_address=(LOOPBACK, 0))
+
+
 def inbound(kind, port):
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        near = Secure(socket.create_connection((LOOPBACK, port), 10), client_context())
+        near = Secure(connect_inbound(port), client_context())
         greet(kind, near, target.getsockname()[1])
         far, _ = target.accept()
         far.settimeout(10)
@@ -194,7 +200,7 @@ def inbound(kind, port):
 
 def rejected(kind, port):
     """认证失败，或目标端口拒绝连接。"""
-    near = Secure(socket.create_connection((LOOPBACK, port), 10), client_context())
+    near = Secure(connect_inbound(port), client_context())
     if kind == "bad-trojan":
         near.send(bytes(56) + request_header("trojan", 9)[56:])
     elif kind == "bad-vless":
@@ -370,7 +376,7 @@ def exercise(binary):
         pending = {}
         for name, (opening, following) in plans.items():
             data = OPENINGS[opening] if following is None else hello + FOLLOWING[following]
-            stream = socket.create_connection((LOOPBACK, ports["trojan"]), 10)
+            stream = connect_inbound(ports["trojan"])
             pending[f"inbound-{name}"] = pool.submit(answers, stream, data, "end" in (opening, following))
         results |= {name: result.result() for name, result in pending.items()}
         for node in ("vless", "vless-chrome"):
