@@ -4,6 +4,7 @@ import socket
 from tempfile import TemporaryDirectory
 
 from anytls_cases import PASSWORD
+from connection_cases import wait_stream_closed
 from controller_cases import LOOPBACK, SECRET, request
 from health_cases import health_relay
 from http_outbound_cases import definition
@@ -49,15 +50,15 @@ def exercise_dialer_proxy_anytls(binary, reference, running_service, socks_addre
                     config = {
                         "mixed-port": proxy, "secret": SECRET, "external-controller": f"{LOOPBACK}:{controller}",
                         "proxies": [definition(relay, "First"), node],
-                        "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Last"],
+                        "rules": [f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT", "MATCH,Last"],
                     }
                     with running_service(binary, json.dumps(config), proxy, environment=trust):
                         wait_for_controller(controller)
                         wait_for_stream(proxy, ready)
-                        tcp = [
-                            finish_tcp(proxy, origin, payload)
-                            for payload in (b"start", b"next")
-                        ]
+                        tcp = []
+                        for payload in (b"start", b"next"):
+                            tcp.append(finish_tcp(proxy, origin, payload))
+                            wait_stream_closed(controller, "remote.dialer.test")
                         address = socks_address(*target.getsockname())
                         peer = round_trip(client, proxy, target, address, address)
                         empty = round_trip(client, proxy, target, address, address, b"") == peer

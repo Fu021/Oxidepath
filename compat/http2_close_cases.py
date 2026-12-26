@@ -23,7 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from controller_cases import LOOPBACK, request  # noqa: E402
 from http2_idle_cases import PREFACE, frame, header_block  # noqa: E402
-from websocket_frame_cases import UUID, Watched, enter, entrance, receive_until, request_header  # noqa: E402
+from websocket_frame_cases import (  # noqa: E402
+    UUID, Watched, connect_inbound, enter, entrance, receive_until, request_header,
+)
 
 EXPECTED = Path(__file__).resolve().parent / "http2_close_expected.json"
 DATA, HEADERS, RESET, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
@@ -130,7 +132,7 @@ def tunnel(port, context):
     """经 TrustTunnel 监听器连接目标。"""
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        stream = context.wrap_socket(socket.create_connection((LOOPBACK, port), 10), server_hostname="lab.test")
+        stream = context.wrap_socket(connect_inbound(port), server_hostname="lab.test")
         near = Peer(stream, bytes)
         login = base64.b64encode(b"u:p").decode()
         near.raw(PREFACE + frame(SETTINGS) + frame(HEADERS, END_HEADERS, 1, header_block(
@@ -149,7 +151,7 @@ def tunnel(port, context):
 def inbound(port):
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        near = Peer(socket.create_connection((LOOPBACK, port), 10), message)
+        near = Peer(connect_inbound(port), message)
         near.raw(PREFACE + frame(SETTINGS) + frame(HEADERS, END_HEADERS, 1, header_block(
             (":method", "POST"), (":scheme", "http"), (":path", "/lab/Tun"), (":authority", "lab.test"),
             ("content-type", "application/grpc"), ("te", "trailers"),
@@ -173,7 +175,7 @@ def xhttp(port, context, session):
 
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        stream = context.wrap_socket(socket.create_connection((LOOPBACK, port), 10), server_hostname="lab.test")
+        stream = context.wrap_socket(connect_inbound(port), server_hostname="lab.test")
         near = Peer(stream, bytes)
         near.raw(PREFACE + frame(SETTINGS))
         hello = request_header("vless", target.getsockname()[1]) + b"hello"

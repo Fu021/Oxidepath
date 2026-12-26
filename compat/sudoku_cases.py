@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager
 import json
+import select
 import socket
 import socketserver
 import ssl
@@ -72,10 +73,14 @@ class TapHandler(socketserver.BaseRequestHandler):
         with self.server.lock:
             self.server.connections.append(record)
         try:
-            upstream = socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT)
+            upstream = socket.create_connection((LOOPBACK, self.server.upstream), TIMEOUT, source_address=(LOOPBACK, 0))
         except OSError:
             return
         with upstream:
+            if isinstance(self.request, ssl.SSLSocket):
+                self.relay_tls(upstream, record)
+                return
+
             def pump(source, sink, sample):
                 try:
                     while data := source.recv(65536):
@@ -93,6 +98,25 @@ class TapHandler(socketserver.BaseRequestHandler):
             reverse.start()
             pump(self.request, upstream, record["up"])
             reverse.join(TIMEOUT)
+
+    def relay_tls(self, upstream, record):
+        # Only one thread may drive a TLS connection. These HTTPS and WSS
+        # probes finish on EOF and never require a half-closed transport.
+        peers = {self.request: (upstream, record["up"]), upstream: (self.request, record["down"])}
+        try:
+            while True:
+                ready = (self.request,) if self.request.pending() else select.select(peers, [], [], TIMEOUT)[0]
+                if not ready:
+                    return
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    sink, sample = peers[source]
+                    sample.extend(data[:WIRE_SAMPLE - len(sample)])
+                    sink.sendall(data)
+        except OSError:
+            pass
 
 
 @contextmanager

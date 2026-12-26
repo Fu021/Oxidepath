@@ -191,7 +191,12 @@ def exercise_jls_layers(binary, reference, running_service, socks_address):
 
 def interop(binary, reference, running_service, socks_address, cases, *, test_errors=True):
     results = {}
-    with stream_origin() as origin, stream_origin() as ready, stream_origin() as fallback:
+    # The previous TCP transfer may still be in /connections after its client
+    # closes. Match the live metadata probe by its own destination port.
+    with (
+        stream_origin() as origin, stream_origin() as ready, stream_origin() as fallback,
+        stream_origin() as tracked,
+    ):
         for label, protocol, fields, node, security in cases:
             for direction, client_bin, server_bin in (
                 ("out", binary, reference), ("in", reference, binary),
@@ -236,7 +241,7 @@ def interop(binary, reference, running_service, socks_address, cases, *, test_er
                         results[f"{prefix}-tcp"] = probe(proxy, LOOPBACK, origin)
                         continue
                     results[f"{prefix}-tcp"] = stream_probe(proxy, LOOPBACK, origin, STREAM_PAYLOAD)
-                    results[f"{prefix}-metadata"] = metadata(proxy, origin, controller)
+                    results[f"{prefix}-metadata"] = metadata(proxy, tracked, controller)
                     target = socks_address(*receiver.getsockname())
                     peer = wait_for_udp(sender, proxy, receiver, target)
                     results[f"{prefix}-udp"] = round_trip(sender, proxy, receiver, target, target, b"again") == peer

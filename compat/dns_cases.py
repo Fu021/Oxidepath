@@ -99,11 +99,11 @@ class TcpUpstream(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def dns_upstream(respond=upstream_response):
+def dns_upstream(respond=upstream_response, *, udp_server=socketserver.UDPServer):
     for attempt in range(10):
         with socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpUpstream) as tcp:
             try:
-                udp = socketserver.UDPServer(tcp.server_address, UdpUpstream)
+                udp = udp_server(tcp.server_address, UdpUpstream)
             except OSError as error:
                 if error.errno != errno.EADDRINUSE or attempt == 9:
                     raise
@@ -329,16 +329,21 @@ def exercise_dns_stale(binary, running_service):
     key = (name, 1)
     records = {key: ("203.0.113.31", 1)}
     refreshing = threading.Event()
+    duplicate = threading.Event()
     released = threading.Event()
 
     def respond(packet, queries, protocol):
         reply = upstream_response(packet, queries, protocol, records)
         if records[key][0] == "203.0.113.32":
+            if queries[("udp", *key)] > 2:
+                duplicate.set()
             refreshing.set()
             released.wait(TIMEOUT)
         return reply
 
-    with dns_upstream(respond) as upstream:
+    # A serial UDP server cannot count a second refresh while the first one
+    # is blocked. Let all refresh tasks join before replying to the first.
+    with dns_upstream(respond, udp_server=socketserver.ThreadingUDPServer) as upstream:
         with running_dns(binary, upstream, running_service, False) as port:
             first = dns_query(port, name, "A")
             time.sleep(1.2)
@@ -348,6 +353,7 @@ def exercise_dns_stale(binary, running_service):
                 assert refreshing.wait(TIMEOUT), "stale response did not refresh upstream"
                 stale_tcp = dns_query(port, name, "A", "tcp", identifier=0x2345, timeout=2)
                 stale_udp = dns_query(port, name, "A", identifier=0x3456, timeout=2)
+                duplicate.wait(0.15)
                 while_blocked = upstream.queries[("udp", *key)]
             finally:
                 released.set()

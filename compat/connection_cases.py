@@ -37,6 +37,15 @@ def wait_snapshot(port, predicate):
     raise AssertionError(f"Connection snapshot didn't converge: {current}")
 
 
+def wait_stream_closed(port, host):
+    # A client can read EOF before the proxy finishes returning the stream's
+    # transport to its pool. Keep the next reuse probe strictly sequential.
+    wait_snapshot(port, lambda state: not any(
+        entry["metadata"]["network"] == "tcp" and entry["metadata"]["host"] == host
+        for entry in state["connections"] or []
+    ))
+
+
 def counted_connection(port, transfers):
     return wait_snapshot(port, lambda state: (
         state["uploadTotal"] >= transfers * len(UP)

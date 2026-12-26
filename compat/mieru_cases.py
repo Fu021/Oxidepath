@@ -158,7 +158,11 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
             "hosts": {TARGET: LOOPBACK, BLOCKED: LOOPBACK},
             "rules": [f"AND,((IN-TYPE,MIERU),(DOMAIN,{BLOCKED})),REJECT", "MATCH,DIRECT"],
         }
-        udp_rules = [f"DST-PORT,{udp_origins[label].getsockname()[1]},{label}" for label, *_ in WORKING]
+        # Loopback TCP, UDP and IPv6 origins can be assigned the same port.
+        udp_rules = [
+            f"AND,((NETWORK,UDP),(DST-PORT,{udp_origins[label].getsockname()[1]})),{label}"
+            for label, *_ in WORKING
+        ]
         client = {
             "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
             "proxies": [
@@ -166,8 +170,8 @@ def exercise_pairs(results, prefix, client_binary, server_binary, running_servic
                 for (label, transport, client_options, _), port in zip(pairs, ports)
             ],
             "rules": [
-                f"DST-PORT,{ready},DIRECT", f"DST-PORT,{origin6},tcp",
-                f"DST-PORT,{udp6.getsockname()[1]},tcp", f"DOMAIN,{BLOCKED},tcp", *udp_rules,
+                "IP-CIDR6,::1/128,tcp,no-resolve", f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT",
+                f"DOMAIN,{BLOCKED},tcp", *udp_rules,
                 *(f"DST-PORT,{origins[label]},{label}" for label, *_ in pairs), "MATCH,tcp",
             ],
         }

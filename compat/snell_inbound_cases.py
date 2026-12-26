@@ -5,7 +5,7 @@ from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from http_inbound_cases import forward_relay
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, wait_for_stream
-from snell_cases import PSK, REUSE_TARGETS, SnellOrigin, TARGET_NAME, WRONG_KEY_TARGET, snell_probe
+from snell_cases import PSK, REUSE_TARGETS, SnellOrigin, TARGET_NAME, WRONG_KEY_TARGET, reuse_probes, snell_probe
 from udp_cases import dropped, round_trip, udp_socket
 from vless_xhttp_reuse_cases import ConnectionTap
 
@@ -123,6 +123,9 @@ def exercise_snell_inbound(binary, reference, running_service, socks_address):
                         *(f"DOMAIN,{host},Reuse" for host in REUSE_TARGETS), "MATCH,Relay",
                     ],
                 }
+                if label == "default":
+                    client_controller, = available_ports(1)
+                    client |= {"external-controller": f"{LOOPBACK}:{client_controller}", "secret": SECRET}
                 with (
                     running_service(binary, json.dumps(server), upstream),
                     running_service(reference, json.dumps(client), proxy),
@@ -138,9 +141,7 @@ def exercise_snell_inbound(binary, reference, running_service, socks_address):
                     if label == "default":
                         results[f"{prefix}-metadata"] = observe_metadata(proxy, controller, origin)
                         results[f"{prefix}-type-rule"] = not accepted(proxy, "snell-blocked.invalid", origin)
-                        echoed = [
-                            snell_probe(proxy, host, origin, b"reuse", half_close=True) for host in REUSE_TARGETS
-                        ]
+                        echoed = reuse_probes(proxy, client_controller, origin, b"reuse")
                         results[f"{prefix}-reuse"] = {"echo": echoed, "connections": tap.requests.qsize()}
                     if label == "v6-userkey":
                         results[f"{prefix}-metadata"] = observe_metadata(proxy, controller, origin)

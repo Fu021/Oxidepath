@@ -1,7 +1,7 @@
 import json
 import re
-import time
 
+from connection_cases import wait_stream_closed
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
 from http_inbound_cases import half_close
 from reload_cases import available_ports, wait_for_controller
@@ -23,6 +23,14 @@ def snell_probe(proxy, host, port, payload, *, timeout=TIMEOUT, half_close=False
     return stream_probe(
         proxy, host, port, payload, timeout, greeting=SnellOrigin.greeting, half_close=half_close,
     )
+
+
+def reuse_probes(proxy, controller, origin, payload):
+    echoed = []
+    for host in REUSE_TARGETS:
+        echoed.append(snell_probe(proxy, host, origin, payload, half_close=True))
+        wait_stream_closed(controller, host)
+    return echoed
 
 
 def exercise_snell(binary, reference, running_service, check_config, socks_address):
@@ -77,7 +85,10 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
                 "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}",
                 "secret": SECRET,
                 "proxies": [outbound, outbound | {"name": "BadKey", "psk": PSK + "-wrong"}],
-                "rules": [f"DST-PORT,{ready},DIRECT", f"DOMAIN,{WRONG_KEY_TARGET},BadKey", "MATCH,Relay"],
+                "rules": [
+                    f"AND,((NETWORK,TCP),(DST-PORT,{ready})),DIRECT",
+                    f"DOMAIN,{WRONG_KEY_TARGET},BadKey", "MATCH,Relay",
+                ],
             }
             if label in ("v2", "v4-reuse"):
                 config["proxies"].append(outbound | {"name": "Reuse"})
@@ -113,10 +124,7 @@ def exercise_snell(binary, reference, running_service, check_config, socks_addre
                     accepted = False
                 results[f"{prefix}-wrong-key"] = accepted
                 if label in ("v2", "v4-reuse"):
-                    echoed = []
-                    for host in REUSE_TARGETS:
-                        echoed.append(snell_probe(proxy, host, origin, b"snell half-close", half_close=True))
-                        time.sleep(0.05)
+                    echoed = reuse_probes(proxy, controller, origin, b"snell half-close")
                     log = (upstream_state / "proxy.log").read_text()
                     ports = re.findall(r"\[TCP\] 127\.0\.0\.1:(\d+) --> snell-(?:first|second)\.invalid:", log)
                     results[f"{prefix}-reuse"] = all(echoed) and len(ports) == 2 and ports[0] == ports[1]

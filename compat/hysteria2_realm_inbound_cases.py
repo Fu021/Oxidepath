@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT
+from controller_restart_cases import restart
 from hysteria2_realm_cases import TOKEN, register, stun_server
 from reload_cases import available_ports, update, wait_for_controller
 from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
@@ -11,7 +13,7 @@ from tls_fixtures import certificate_authority, issue_certificate
 from udp_cases import round_trip, udp_socket
 
 
-def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_config, socks_address):
+def exercise_hysteria2_realm_inbound(binary, reference, running_process, check_config, socks_address):
     results = {}
     with (
         TemporaryDirectory() as temporary, stream_origin() as ready,
@@ -41,6 +43,8 @@ def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_c
             ('salamander', LOOPBACK, {'obfs': 'salamander', 'obfs-password': 'realm-obfuscation'}),
             ('ipv6', '::1', {}),
             ('reload', LOOPBACK, {}),
+            ('interrupt', LOOPBACK, {}),
+            ('restart', LOOPBACK, {}),
         ):
             with stun_server(backend_host, drop_first=label == 'ipv6') as stun:
                 signaling, backend, backend_ready, proxy, controller = available_ports(5, dualstack=label == 'ipv6')
@@ -50,7 +54,7 @@ def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_c
                     'token': TOKEN, 'realm-id': 'backend',
                     'stun-servers': [f'{stun_host}:{stun.server_address[1]}'],
                 }
-                signal = {'listeners': [{
+                signaling_config = {'listeners': [{
                     'name': 'Signaling', 'type': 'hysteria2-realm', 'listen': LOOPBACK,
                     'port': signaling, 'token': TOKEN,
                 }]}
@@ -59,7 +63,7 @@ def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_c
                     'listeners': [base | {'port': backend, 'listen': backend_host, 'realm-opts': realm} | obfuscation],
                     'rules': ['MATCH,DIRECT'],
                 }
-                if label == 'reload':
+                if label in ('reload', 'restart'):
                     server |= {'external-controller': f'{LOOPBACK}:{controller}', 'secret': SECRET}
                 settings = {
                     'type': 'hysteria2', 'server': backend_host, 'port': backend,
@@ -72,10 +76,10 @@ def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_c
                     'rules': [f'DST-PORT,{ready},DIRECT', f'DST-PORT,{direct_origin},DirectHysteria', 'MATCH,Relay'],
                 }
                 prefix = f'hysteria2-realm-inbound-{label}'
-                with running_service(reference, json.dumps(signal), signaling):
+                with running_process(reference, json.dumps(signaling_config), signaling):
                     with (
-                        running_service(binary, json.dumps(server), backend_ready, environment=trust),
-                        running_service(reference, json.dumps(client), proxy, environment=trust),
+                        running_process(binary, json.dumps(server), backend_ready, environment=trust) as (state, process),
+                        running_process(reference, json.dumps(client), proxy, environment=trust),
                         udp_socket(timeout=TIMEOUT) as sender,
                     ):
                         wait_for_stream(proxy, ready)
@@ -104,6 +108,18 @@ def exercise_hysteria2_realm_inbound(binary, reference, running_service, check_c
                                 controller, payload=json.dumps(server | {'listeners': []}),
                             )['status']
                             results[f'{prefix}-registration-after-removal'] = register(signaling, 'backend')[0]
+                        elif label == 'interrupt':
+                            process.send_signal(signal.SIGINT)
+                            results[f'{prefix}-exit'] = process.wait(timeout=TIMEOUT)
+                        elif label == 'restart':
+                            # The replacement has no Realm listener. Wait for its new port
+                            # to answer before checking the old registration.
+                            replacement, = available_ports(1)
+                            (state / 'config.yaml').write_text(json.dumps({
+                                'mixed-port': replacement, 'rules': ['MATCH,DIRECT'],
+                            }), encoding='utf-8')
+                            results[f'{prefix}-controller'] = restart(controller, '/restart')[0]
+                            wait_for_stream(replacement, ready)
                     if label != 'reload':
                         results[f'{prefix}-registration-after-exit'] = register(signaling, 'backend')[0]
     return results

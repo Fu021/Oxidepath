@@ -21,6 +21,8 @@ python3 compat/behavior.py compare behavior.json
 
 [CI](../.github/workflows/ci.yml) 按分片记录两种架构上的行为，再由 [Compat](../.github/workflows/compat.yml) 比较。固定版、用例或夹具有改动时，CI 同时记录两轮固定版，核对通过后不再重复，直到这些文件再次变化。
 
+复用测试需要区分已收到 EOF 和代理已归还底层连接。AnyTLS 拨号链和 Snell 的串行请求在控制器中等前一条流消失后再发，仍按中继实收的连接数判断复用。JLS 用独立的目标端口查当前流的元数据。DNS 过期缓存测试让上游暂缓回复第一次刷新，并发接收其他查询，在阻塞期间和刷新完成后分别统计实际请求数。
+
 控制器路由标记和入站 TCP 选项用例使用 `unshare -rn` 创建临时网络命名空间，需要系统支持用户和网络命名空间及 iproute2。入站 TCP 选项用例还需要 Linux MPTCP 和 `pidfd_getfd`，用于读取测试进程的实际监听选项和验证内核回退。
 
 `python3 compat/run.py --inbound-patch-only --candidate target/debug/oxidepath` 对照 PATCH、强制 PUT 与 SIGHUP 下的默认 HTTP、SOCKS 和混合端口。用例同时检查控制器报告、实际 TCP/UDP 绑定、既有连接、交换端口、重复提交、占用解除后的恢复、普通 PUT 保留设置和访问控制变化。混合端口的 UDP 绑定失败后仍报告端口，SOCKS 相同情况下报告零。信号重载时，先通过独立命名监听器确认已恢复转发，再核对端口。
@@ -644,7 +646,7 @@ AmneziaWG 用例使用固定版的独立 Go 对端，回环验证固定和范围
 
 WireGuard 用例以 [`go.mod`](wireguard_fixture/go.mod) 和 [`go.sum`](wireguard_fixture/go.sum) 锁定独立 WireGuard-Go 夹具。夹具在回环提供 UDP 外层和双栈 TCP/UDP 回显，Rust 运行时只使用用户态 Rust 协议栈。对端刷新用例修改回环 DNS 的 A 记录，检查首次命中过期缓存时继续使用旧地址、后台更新后迁移到新地址，以及禁用刷新和 DNS 返回 NXDOMAIN 时的行为。用例在迁移前后通过同一 TCP 流及 UDP 关联回显。
 
-Hysteria2 Realm 信令用例使用回环 HTTP/TLS 请求验证注册、心跳、SSE、连接请求应答、限额和热重载。互通用例让两个固定版 mihomo 进程经同一信令服务及回环 STUN 发现对端，再验证内层 TCP 和 UDP。Realm 出站用例以固定版为数据端和信令端，覆盖 HTTP、带 SNI 的 HTTPS、IPv4 与 IPv6 STUN，以及首次 STUN 查询丢失后的重试。Realm 入站用例用固定版客户端验证普通 UDP、Salamander、IPv6 STUN 重试、普通 QUIC 与 Realm 共用监听端口、进程退出后同名注册返回 409，以及热重载移除监听器后同名注册返回 200。订阅用例用 HTTPS 信令与两个 STUN 地址验证明文 `hysteria2+realm`、Base64 `hy2+realm`、URL 编码字段与实际 TCP/UDP 转发。
+Hysteria2 Realm 信令用例使用回环 HTTP/TLS 请求验证注册、心跳、SSE、连接请求应答、限额和热重载。互通用例让两个固定版 mihomo 进程经同一信令服务及回环 STUN 发现对端，再验证内层 TCP 和 UDP。Realm 出站用例以固定版为数据端和信令端，覆盖 HTTP、带 SNI 的 HTTPS、IPv4 与 IPv6 STUN，以及首次 STUN 查询丢失后的重试。Realm 入站用例用固定版客户端验证普通 UDP、Salamander、IPv6 STUN 重试、普通 QUIC 与 Realm 共用监听端口、进程收到 `SIGTERM`、`SIGINT` 或执行 `POST /restart` 后同名注册返回 409，以及热重载移除监听器后同名注册返回 200。订阅用例用 HTTPS 信令与两个 STUN 地址验证明文 `hysteria2+realm`、Base64 `hy2+realm`、URL 编码字段与实际 TCP/UDP 转发。
 
 Hysteria2 握手用例丢弃首条 QUIC 连接，验证 TCP 和 UDP 等待同一握手并在超时后重试。控制器测速提前超时后，后续连接仍可使用正在进行的握手。HTTP/3 夹具延迟认证响应，验证认证也受握手期限约束，并观测 `down` 的速率单位转换及认证请求头。
 
