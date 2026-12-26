@@ -36,7 +36,8 @@ pub(crate) async fn listen(
                     snapshot,
                     Arc::clone(&named.name),
                 ));
-                (endpoint, Some(tokio::spawn(listener.run(stop.clone()))))
+                let registration = listener.run(stop.clone(), Arc::downgrade(&runtime));
+                (endpoint, Some(tokio::spawn(registration)))
             } else {
                 (server.wire.endpoint(socket.into_std()?)?, None)
             }

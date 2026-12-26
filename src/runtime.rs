@@ -436,6 +436,7 @@ enum RuntimeEvent {
 pub struct Runtime {
     current: RwLock<Arc<Snapshot>>,
     services: Arc<Mutex<Services>>,
+    exiting: AtomicBool,
     provider_updates: Arc<AsyncRwLock<()>>,
     ui_updates: Mutex<()>,
     /// 控制器回显的地理数据自动更新开关与间隔。mihomo 在订阅全部加载后才写入，客户端可据此判断配置已生效。
@@ -485,6 +486,7 @@ impl Runtime {
                 dns: None,
                 providers: JoinSet::new(),
             })),
+            exiting: AtomicBool::new(false),
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
             geo_updates: std::sync::Mutex::default(),
@@ -543,10 +545,16 @@ impl Runtime {
             .map_err(io::Error::other)
     }
 
+    pub(crate) fn exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
+    }
+
     async fn close_quic(&self) {
         let mut tasks = Vec::new();
         {
             let mut services = self.services.lock().await;
+            // The same stop token also handles listener removal during reload.
+            self.exiting.store(true, Ordering::Release);
             for (binding, service) in &mut services.inbounds {
                 if binding.udp_protocol().uses_quic_udp()
                     && let Some(task) = service.udp.take()

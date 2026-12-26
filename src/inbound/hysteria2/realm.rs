@@ -1,4 +1,9 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
@@ -17,7 +22,7 @@ use tokio_util::{io::StreamReader, sync::CancellationToken};
 use crate::{
     config::LogLevel,
     outbound::hysteria2::realm::{Client, Reply, Route},
-    runtime::Snapshot,
+    runtime::{Runtime, Snapshot},
     tunnel::hysteria2::realm::{ConnectionInfo, ServerSocket},
 };
 
@@ -74,7 +79,7 @@ impl Listener {
         }
     }
 
-    pub async fn run(self: Arc<Self>, stop: CancellationToken) {
+    pub async fn run(self: Arc<Self>, stop: CancellationToken, runtime: Weak<Runtime>) {
         loop {
             let registered = tokio::select! {
                 () = stop.cancelled() => return,
@@ -84,9 +89,13 @@ impl Listener {
                 Ok((registration, addresses)) => {
                     let result = tokio::select! {
                         () = stop.cancelled() => {
-                            let _ = time::timeout(REQUEST_TIMEOUT, self.control.request(
-                                self.route(), Method::DELETE, &[], &registration.session_id, None,
-                            )).await;
+                            // On process exit the registration expires at its TTL.
+                            // Only removing the listener on reload unregisters it.
+                            if runtime.upgrade().is_some_and(|rt| !rt.exiting()) {
+                                let _ = time::timeout(REQUEST_TIMEOUT, self.control.request(
+                                    self.route(), Method::DELETE, &[], &registration.session_id, None,
+                                )).await;
+                            }
                             return;
                         },
                         result = self.heartbeat(&registration, addresses) => result,
