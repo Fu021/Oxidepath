@@ -22,7 +22,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from controller_cases import LOOPBACK, request  # noqa: E402
-from websocket_frame_cases import PASSWORD, UUID, Watched, receive_until, request_header  # noqa: E402
+from websocket_frame_cases import PASSWORD, UUID, Watched, connect_inbound, receive_until, request_header  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "tls_close_expected.json"
 SETTLE = 0.6
@@ -177,12 +177,6 @@ def greet(kind, near, port):
         near.send(b"hello")
     else:
         near.send(request_header(kind, port) + b"hello")
-
-
-def connect_inbound(port):
-    # 多个入站同时连着不同目标。先绑定端口，避免内核为测试客户端复用
-    # 直连出站仍在使用的源地址，误触发代理自身的回环检测。
-    return socket.create_connection((LOOPBACK, port), 10, source_address=(LOOPBACK, 0))
 
 
 def inbound(kind, port):

@@ -156,6 +156,7 @@ def exercise_startup_window(binary, running_process, socks_address):
             results["resumed-udp"] = bool(round_trip(sender, socks, origin, udp_address, udp_address))
         arrived.clear()
         release.clear()
+        set_response(server, "/slow", None)
         try:
             with running_process(binary, json.dumps(config), ready) as (_, process):
                 assert arrived.wait(timeout=TIMEOUT)

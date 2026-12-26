@@ -183,6 +183,16 @@ def protocols(certificate, key):
     return result
 
 
+def transfer_protocols(certificate, key):
+    """背压和吞吐测试额外比较同一条 TUIC 线路的拥塞控制设置。"""
+    result = protocols(certificate, key)
+    for controller in ("cubic", "bbr", "new_reno"):
+        result[f"tuic-{controller}"] = tuple(
+            options | {"congestion-controller": controller} for options in result["tuic"]
+        )
+    return result
+
+
 def observe(server_binary, client_binary, only=None):
     from reload_cases import available_ports
     from run import running_service
@@ -196,7 +206,7 @@ def observe(server_binary, client_binary, only=None):
             directory, certificate_authority(directory), "lab",
             "subjectAltName=DNS:lab.test\nextendedKeyUsage=serverAuth\n",
         )
-        cases = protocols(certificate.read_text(), key.read_text())
+        cases = transfer_protocols(certificate.read_text(), key.read_text())
         if only:
             cases = {name: case for name, case in cases.items() if name in only}
         ports = available_ports(2 * len(cases) + 2)
@@ -227,7 +237,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, help="Defaults to the reference on both sides.")
     parser.add_argument("--reference-archive", type=Path)
-    parser.add_argument("--only", nargs="*", help="Protocols to run.")
+    parser.add_argument("--only", nargs="+", choices=transfer_protocols("", ""), help="Protocols to run.")
     args = parser.parse_args()
     from run import install_reference
 

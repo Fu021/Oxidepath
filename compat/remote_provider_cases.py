@@ -33,6 +33,9 @@ class RulesHandler(BaseHTTPRequestHandler):
         if gate:
             gate[0].set()
             gate[1].wait(timeout=TIMEOUT)
+        if body is None:
+            # 测试主动终止了仍在下载的客户端，源站不用再往已关闭的连接写响应。
+            return
         if etag and self.headers.get("If-None-Match") == etag:
             status, body = 304, ""
         encoded = body if isinstance(body, bytes) else body.encode()

@@ -7,6 +7,7 @@
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import platform
@@ -17,8 +18,8 @@ import tempfile
 import time
 
 from bench_memory import (
-    EXTRA, LOOPBACK, UUID, available_ports, connect, describe, download, install_reference, memory, origin,
-    running_process, server_credentials, warm_up,
+    EXTRA, LOOPBACK, UUID, available_ports, describe, install_reference, measure_connections, memory, origin,
+    running_process, server_credentials,
 )
 
 TUNNELS = 500
@@ -71,7 +72,7 @@ def growth(before, during, after, count):
     return {"before": before, "connected": during, "disconnected": after, "kib_per_connection": round(kib, 1)}
 
 
-def measure_relays(binary, reference, protocol, credentials, extra):
+def measure_relays(binary, reference, protocol, credentials, extra, burst_bytes=0):
     kind, tls, options, client_options = protocols()[protocol]
     server, ready, proxy = available_ports(3)
     service = extra | {
@@ -85,28 +86,7 @@ def measure_relays(binary, reference, protocol, credentials, extra):
     with origin() as target, running_process(binary, json.dumps(service), ready) as (_, process), running_process(
         reference, json.dumps(config), proxy
     ):
-        port = target.getsockname()[1]
-        warm_up(proxy, port)
-        time.sleep(1)
-        before = memory(process.pid)
-        clients = []
-        while len(clients) < TUNNELS:
-            for tries in range(5):
-                try:
-                    client = connect(proxy, port)
-                    download(client, 1000)
-                    break
-                except (AssertionError, OSError):
-                    # 客户端与直连出站碰巧用了同一个源端口时，各方都按回环拒绝。
-                    if tries == 4:
-                        raise
-            clients.append(client)
-        time.sleep(3)
-        during = memory(process.pid)
-        for client in clients:
-            client.close()
-        time.sleep(28)
-        return growth(before, during, memory(process.pid), TUNNELS)
+        return measure_connections(proxy, target.getsockname()[1], process.pid, TUNNELS, burst_bytes, attempts=5)
 
 
 def measure_silent(binary, protocol, credentials, extra):
@@ -118,17 +98,14 @@ def measure_silent(binary, protocol, credentials, extra):
     with running_process(binary, json.dumps(config), ready) as (_, process):
         time.sleep(3)
         before = memory(process.pid)
-        clients = []
-        for _ in range(SILENT):
-            client = socket.create_connection((LOOPBACK, server), timeout=30)
-            if tls:
-                client.sendall(TRUNCATED)
-            clients.append(client)
-        # Oxidepath alpha.6 及以前在第 10 秒断开沉默连接，须在此之前取样。
-        time.sleep(3)
-        during = memory(process.pid)
-        for client in clients:
-            client.close()
+        with ExitStack() as clients:
+            for _ in range(SILENT):
+                client = clients.enter_context(socket.create_connection((LOOPBACK, server), timeout=30))
+                if tls:
+                    client.sendall(TRUNCATED)
+            # Oxidepath alpha.6 及以前在第 10 秒断开沉默连接，须在此之前取样。
+            time.sleep(3)
+            during = memory(process.pid)
         time.sleep(28)
         return growth(before, during, memory(process.pid), SILENT)
 
@@ -138,8 +115,12 @@ def main():
     parser.add_argument("binaries", nargs="+", metavar="NAME=PATH", help="release builds to compare")
     parser.add_argument("--meow", type=Path, required=True, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--protocol", nargs="+", choices=protocols(), help="run these protocols only")
+    parser.add_argument("--burst-bytes", type=int, default=0,
+                        help="Download then upload this many bytes on each established tunnel.")
     parser.add_argument("--reference-archive", type=Path)
     args = parser.parse_args()
+    if not 0 <= args.burst_bytes <= 0xffffffff:
+        parser.error("--burst-bytes must fit an unsigned 32-bit length")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
     with tempfile.TemporaryDirectory() as directory:
@@ -158,7 +139,9 @@ def main():
         for protocol in args.protocol or protocols():
             for name, binary in binaries.items():
                 extra = EXTRA.get(name, {})
-                measurements = {"relays": lambda: measure_relays(binary, reference, protocol, credentials, extra)}
+                measurements = {
+                    "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra, args.burst_bytes),
+                }
                 if protocol not in ("hysteria2", "tuic"):
                     measurements["silent"] = lambda: measure_silent(binary, protocol, credentials, extra)
                 for suite, measure in measurements.items():

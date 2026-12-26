@@ -36,8 +36,8 @@ class HealthOrigin(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def health_origin():
-    with ThreadingHTTPServer((LOOPBACK, 0), HealthOrigin) as server:
+def health_origin(handler=HealthOrigin):
+    with ThreadingHTTPServer((LOOPBACK, 0), handler) as server:
         server.requests = queue.Queue()
         server.auto_status = 204
         worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)

@@ -6,6 +6,8 @@
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -25,14 +27,17 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 
 from anytls_cases import server_credentials  # noqa: E402
+from backpressure_cases import transfer_protocols  # noqa: E402
 from reload_cases import available_ports  # noqa: E402
-from run import install_reference, running_process  # noqa: E402
+from run import install_reference, running_process, socks_request  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
 UUID = "6b0c2b7e-0f7a-4a5d-9a53-3a1f1d0c0001"
 CONNECTIONS = 1000
 TUNNELS = 500
 DOWNLOAD = 2_000_000
+BLOCK = b"x" * 65536
+DEFAULT_PROTOCOLS = ("direct", "anytls", "trojan", "vless", "hysteria2")
 # meow-rs 的入站默认只接受 256 条并发连接；Oxidepath alpha.3 会拒绝未知字段，因此只传给 meow-rs。
 EXTRA = {"meow": {"max-connections": 0}}
 
@@ -113,20 +118,22 @@ def scenarios(geosite):
 
 
 def serve(connection):
-    """按四字节长度前缀返回数据，连接保持到客户端关闭。"""
-    block = b"x" * 65536
+    """正长度为下载，零前缀加长度为上传。完整收到上传数据后才确认。"""
     with connection:
         try:
             while header := connection.recv(4, socket.MSG_WAITALL):
                 remaining = struct.unpack("!I", header)[0]
-                while remaining:
-                    count = min(remaining, len(block))
-                    connection.sendall(block[:count])
-                    remaining -= count
+                if remaining:
+                    send_bytes(connection, remaining)
+                else:
+                    size, = struct.unpack("!I", connection.recv(4, socket.MSG_WAITALL))
+                    receive_bytes(connection, size)
+                    connection.sendall(b"1")
         except (OSError, struct.error):
             pass
 
 
+@contextmanager
 def origin():
     listener = socket.create_server((LOOPBACK, 0), backlog=2048)
 
@@ -138,25 +145,73 @@ def origin():
                 return
             Thread(target=serve, args=(connection,), daemon=True).start()
 
-    Thread(target=accept, daemon=True).start()
-    return listener
+    thread = Thread(target=accept, daemon=True)
+    with listener:
+        thread.start()
+        try:
+            yield listener
+        finally:
+            listener.shutdown(socket.SHUT_RDWR)
+            thread.join()
 
 
-def connect(proxy, port):
-    client = socket.create_connection((LOOPBACK, proxy), timeout=30)
-    client.sendall(b"\x05\x01\x00")
-    assert client.recv(2) == b"\x05\x00"
-    client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(LOOPBACK) + port.to_bytes(2, "big"))
-    assert client.recv(10)[:2] == b"\x05\x00"
+def connect(proxy, port, initial_download=0):
+    # 先独占一个源端口，避免下游和上游临时端口重复而被判为回环。
+    client = socket.create_connection((LOOPBACK, proxy), timeout=30, source_address=(LOOPBACK, 0))
+    try:
+        # 响应可能分段到达，完整读取绑定地址和端口后才开始统计下载量。
+        with client.makefile("rb") as stream:
+            reply = socks_request(client, stream, 1, LOOPBACK, port)
+        lengths = {"05000001": 8, "05000004": 32}
+        if reply.get("header") not in lengths or len(reply["bound-ip"]) != lengths[reply["header"]]:
+            raise ConnectionError(f"SOCKS5 handshake failed: {reply}")
+        if initial_download:
+            download(client, initial_download)
+    except BaseException:
+        client.close()
+        raise
     return client
+
+
+def send_bytes(connection, size):
+    while size:
+        count = min(size, len(BLOCK))
+        connection.sendall(BLOCK[:count])
+        size -= count
+
+
+def receive_bytes(client, size):
+    while size:
+        chunk = client.recv(min(65536, size))
+        if not chunk:
+            raise ConnectionError(f"transfer ended with {size} bytes missing")
+        size -= len(chunk)
 
 
 def download(client, size):
     client.sendall(struct.pack("!I", size))
-    while size:
-        chunk = client.recv(min(65536, size))
-        assert chunk
-        size -= len(chunk)
+    receive_bytes(client, size)
+
+
+def upload(client, size):
+    client.sendall(struct.pack("!II", 0, size))
+    send_bytes(client, size)
+    if client.recv(1) != b"1":
+        raise ConnectionError("upload not acknowledged")
+
+
+def transfer_all(clients, size, pid, transfer):
+    # 任何连接传输不完整都必须传回主线程，不能把部分负载当成有效样本。
+    peak = memory(pid)
+    with ThreadPoolExecutor(max_workers=100) as pool:
+        for start in range(0, len(clients), 100):
+            pending = [pool.submit(transfer, client, size) for client in clients[start:start + 100]]
+            while pending:
+                done, pending = wait(pending, timeout=0.05)
+                for task in done:
+                    task.result()
+                peak = max(peak, memory(pid), key=lambda sample: sample["rss_mib"])
+    return peak
 
 
 def warm_up(proxy, port):
@@ -184,18 +239,12 @@ def measure_scenario(binary, config, files, load, extra):
         samples["idle"] = memory(process.pid)
         if load:
             port = server.getsockname()[1]
-            clients = [connect(proxy, port) for _ in range(CONNECTIONS)]
-            time.sleep(2)
-            samples["connected"] = memory(process.pid)
-            for start in range(0, CONNECTIONS, 100):
-                threads = [Thread(target=download, args=(client, DOWNLOAD)) for client in clients[start:start + 100]]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join()
-            samples["downloaded"] = memory(process.pid)
-            for client in clients:
-                client.close()
+            with ExitStack() as connections:
+                clients = [connections.enter_context(connect(proxy, port)) for _ in range(CONNECTIONS)]
+                time.sleep(2)
+                samples["connected"] = memory(process.pid)
+                samples["download_peak"] = transfer_all(clients, DOWNLOAD, process.pid, download)
+                samples["downloaded"] = memory(process.pid)
             time.sleep(28)
             samples["disconnected"] = memory(process.pid)
             for count in range(1, 11):
@@ -210,23 +259,29 @@ def measure_scenario(binary, config, files, load, extra):
     return samples
 
 
-def measure_tunnels(binary, reference, protocol, credentials, extra):
+def tunnel_options(protocol, credentials):
     _, certificate, private_key = credentials
-    server, server_mixed, proxy = available_ports(3)
-    listener = {
-        "name": "server", "type": protocol, "listen": LOOPBACK, "port": server,
-        "certificate": certificate.read_text(), "private-key": private_key.read_text(),
-    } | {
+    if protocol not in DEFAULT_PROTOCOLS:
+        return transfer_protocols(certificate.read_text(), private_key.read_text())[protocol]
+    server = {"type": protocol, "certificate": certificate.read_text(), "private-key": private_key.read_text()} | {
         "direct": {},
         "anytls": {"users": {"u": "p"}},
         "trojan": {"users": [{"username": "u", "password": "p"}]},
         "vless": {"users": [{"username": "u", "uuid": UUID}]},
         "hysteria2": {"users": {"u": "p"}},
     }[protocol]
-    node = {
-        "name": "node", "type": protocol, "server": LOOPBACK, "port": server, "password": "p", "uuid": UUID,
+    client = {
+        "type": protocol, "password": "p", "uuid": UUID,
         "tls": True, "sni": "anytls.test", "servername": "anytls.test", "skip-cert-verify": True,
     }
+    return server, client
+
+
+def measure_tunnels(binary, reference, protocol, credentials, extra, burst_bytes=0):
+    server, server_mixed, proxy = available_ports(3)
+    inbound, outbound = tunnel_options(protocol, credentials)
+    listener = {"name": "server", "listen": LOOPBACK, "port": server} | inbound
+    node = {"name": "node", "server": LOOPBACK, "port": server} | outbound
     if protocol == "direct":
         node = {"name": "node", "type": "direct"}
     service = {"mixed-port": server_mixed, "listeners": [] if protocol == "direct" else [listener], "rules": ["MATCH,DIRECT"]}
@@ -234,23 +289,47 @@ def measure_tunnels(binary, reference, protocol, credentials, extra):
     with origin() as target, running_process(reference, json.dumps(service), server_mixed), running_process(
         binary, json.dumps(config), proxy
     ) as (_, process):
-        port = target.getsockname()[1]
-        warm_up(proxy, port)
-        time.sleep(1)
-        before = memory(process.pid)
+        return measure_connections(proxy, target.getsockname()[1], process.pid, TUNNELS, burst_bytes)
+
+
+def measure_connections(proxy, port, pid, count, burst_bytes, attempts=1):
+    """客户端和服务端采用相同的连接数、双向负载与采样时间。"""
+    warm_up(proxy, port)
+    time.sleep(1)
+    before = memory(pid)
+    retries = 0
+    burst = {}
+    with ExitStack() as connections:
         clients = []
-        for _ in range(TUNNELS):
-            client = connect(proxy, port)
-            download(client, 1000)
-            clients.append(client)
+        for _ in range(count):
+            for attempt in range(attempts):
+                try:
+                    client = connect(proxy, port, initial_download=1000)
+                    clients.append(connections.enter_context(client))
+                    break
+                except (AssertionError, OSError):
+                    if attempt + 1 == attempts:
+                        raise
+                    retries += 1
         time.sleep(3)
-        during = memory(process.pid)
-        for client in clients:
-            client.close()
-        time.sleep(28)
-        after = memory(process.pid)
+        during = memory(pid)
+        if burst_bytes:
+            burst["bytes_per_tunnel"] = burst_bytes
+            burst["download_peak"] = transfer_all(clients, burst_bytes, pid, download)
+            burst["downloaded"] = memory(pid)
+            time.sleep(3)
+            burst["download_settled"] = memory(pid)
+            burst["upload_peak"] = transfer_all(clients, burst_bytes, pid, upload)
+            burst["uploaded"] = memory(pid)
+            time.sleep(3)
+            burst["settled"] = memory(pid)
+    time.sleep(28)
+    after = memory(pid)
     growth = during["anonymous_mib"] - before["anonymous_mib"]
-    return {"before": before, "connected": during, "disconnected": after, "kib_per_connection": round(growth * 1024 / TUNNELS, 1)}
+    return {
+        "before": before, "connected": during, **burst, "disconnected": after,
+        "kib_per_connection": round(growth * 1024 / count, 1), "connection_retries": retries,
+    }
 
 
 def describe(binary):
@@ -264,8 +343,14 @@ def main():
     parser.add_argument("--meow", type=Path, required=True, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
     parser.add_argument("--suite", choices=("scenarios", "connections"), help="run one half only")
+    parser.add_argument("--protocol", nargs="+", choices=sorted(set(DEFAULT_PROTOCOLS) | transfer_protocols("", "").keys()))
+    parser.add_argument("--burst-bytes", type=int, default=0, help="Download then upload this many bytes on each established tunnel.")
     parser.add_argument("--reference-archive", type=Path)
     args = parser.parse_args()
+    if not 0 <= args.burst_bytes <= 0xffffffff:
+        parser.error("--burst-bytes must fit an unsigned 32-bit length")
+    if args.suite == "scenarios" and (args.protocol or args.burst_bytes):
+        parser.error("--protocol and --burst-bytes require connection measurements")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
     with tempfile.TemporaryDirectory() as directory:
@@ -276,6 +361,7 @@ def main():
         credentials = server_credentials(Path(directory))
         report = {
             "machine": platform.machine(),
+            "geosite_sha256": hashlib.sha256(args.geosite.read_bytes()).hexdigest() if args.geosite else None,
             "binaries": {name: describe(path) for name, path in binaries.items()},
             "scenarios": {},
             "connections": {},
@@ -301,10 +387,10 @@ def main():
                     continue
                 report["scenarios"].setdefault(scenario, {})[name] = samples
                 print(scenario, name, {stage: sample["rss_mib"] for stage, sample in samples.items()}, file=sys.stderr, flush=True)
-        for protocol in ("direct", "anytls", "trojan", "vless", "hysteria2") if args.suite != "scenarios" else ():
+        for protocol in (args.protocol or DEFAULT_PROTOCOLS) if args.suite != "scenarios" else ():
             scenario_name = protocol
             for name, binary in binaries.items():
-                result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}))
+                result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}), args.burst_bytes)
                 if result is None:
                     continue
                 report["connections"].setdefault(protocol, {})[name] = result

@@ -111,9 +111,15 @@ ENDINGS = {
 }
 
 
+def connect_inbound(port):
+    # 多个入站同时连着不同目标。先绑定端口，避免内核为测试客户端复用
+    # 直连出站仍在使用的源地址，误触发代理自身的回环检测。
+    return socket.create_connection((LOOPBACK, port), 10, source_address=(LOOPBACK, 0))
+
+
 def enter(proxy, address, user=None):
     """以 SOCKS5 连接代理端口并请求目标；给出用户名时，由入口按用户名选择节点。"""
-    stream = socket.create_connection((LOOPBACK, proxy), 10)
+    stream = connect_inbound(proxy)
     if user is None:
         stream.sendall(b"\x05\x01\0")
     else:
@@ -228,7 +234,7 @@ def inbound(protocol, port):
     """返回扮演客户端的 WebSocket 一侧和目标一侧。"""
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        near = socket.create_connection((LOOPBACK, port), 10)
+        near = connect_inbound(port)
         near.sendall((
             "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(bytes(16)).decode()}\r\n\r\n"
@@ -246,7 +252,7 @@ def inbound(protocol, port):
 
 def outbound(server, port):
     """返回扮演服务端的 WebSocket 一侧和本地客户端一侧。"""
-    far = socket.create_connection((LOOPBACK, port), 10)
+    far = connect_inbound(port)
     far.sendall(b"\x05\x01\0")
     far.recv(2)
     far.sendall(b"\x05\x01\0\x01" + socket.inet_aton("192.0.2.1") + struct.pack(">H", 80))
@@ -354,7 +360,7 @@ class Relay:
     def serve(self):
         with self.listener:
             client, _ = self.listener.accept()
-        server = socket.create_connection((LOOPBACK, self.port), 10)
+        server = connect_inbound(self.port)
         server.settimeout(None)
         Thread(target=self.copy, args=(client, server, self.upward), daemon=True).start()
         Thread(target=self.copy, args=(server, client, not self.upward), daemon=True).start()
@@ -400,7 +406,7 @@ def peer_nodes(port_of):
 def finish_through_peer(proxy, relay, ending):
     with socket.create_server((LOOPBACK, 0)) as target:
         target.settimeout(10)
-        near = socket.create_connection((LOOPBACK, proxy), 10)
+        near = connect_inbound(proxy)
         near.sendall(b"\x05\x01\0")
         near.recv(2)
         near.sendall(b"\x05\x01\0\x01" + socket.inet_aton(LOOPBACK) + struct.pack(">H", target.getsockname()[1]))

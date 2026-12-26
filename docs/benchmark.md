@@ -74,6 +74,12 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 [`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。[`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中测 TUN。
 
+只测客户端转发连接时，可在 `bench_memory.py` 的命令末尾追加 `--suite connections --burst-bytes 262144 --protocol vmess vmess-ws ss2022-aes-128 hysteria2 tuic`。新增协议沿用背压测试的回环配置，服务端使用固定版 mihomo。测试服务端时，在 `bench_memory_inbound.py` 的命令末尾追加 `--burst-bytes 262144 --protocol vmess vmess-ws shadowsocks-2022 hysteria2 tuic`，改由固定版 mihomo 作客户端。
+
+两种角色下，每条连接先下载 1,000 字节，500 条全部建立后等 3 秒，按此时的匿名内存增量计算每条连接的开销。指定 `--burst-bytes` 后，按每批 100 条连接各下载一次指定字节数，再用相同负载上传。上传需要源站确认收齐，避免只测到本地写入缓冲区。记录下载和上传完成时（`downloaded`、`uploaded`）、各保持 3 秒后（`download_settled`、`settled`）和全部断开 28 秒后（`disconnected`）的内存。
+
+1,000 条连接的下载和 500 条连接的追加传输都在开始时、传输期间每约 50 毫秒及每批完成时采样。`download_peak` 和 `upload_peak` 分别保存两个方向上 RSS 最大的样本，每个采样点的 `peak_rss_mib` 是该进程从启动到采样时的历史峰值。传输不完整的轮次不计为有效结果。配置和连接测量报告里的 `geosite_sha256` 可用于核对加载的规则库。
+
 各方使用同一份配置，只有一处例外：meow-rs 的入站默认只接受 256 条并发连接，因此单独传入 `max-connections: 0`。meow-rs 会忽略 Trojan 节点的 `client-fingerprint`，TUN 的 `gvisor` 一档实际运行它自己的 lwIP 栈。
 
 2026-12-23 在 4 核 ARM64 主机上的结果如下，单位 MiB，每条连接一项为 KiB。[原始数据](../benchmarks/results/2026-12-23-linux-aarch64-alpha4/)，优化前的[上一轮数据](../benchmarks/results/2026-12-23-linux-aarch64-four-way/)
@@ -108,7 +114,7 @@ alpha.7 在同一台主机上复测，单位 MiB，每条连接一项为 KiB。�
 
 以上每条连接的开销在客户端一侧测得。
 
-[`bench_memory_inbound.py`](../benchmarks/bench_memory_inbound.py) 测作服务端时每条客户端连接的开销，参数与 `bench_memory.py` 相同。中转连接由固定版 mihomo 经各协议保持 500 条空闲连接，沉默连接是 1,000 条不发完握手的 TCP 连接。单位 KiB，每格依次为 mihomo / meow-rs / alpha.6 / alpha.7，“—”表示不适用或无法以该配置启动。
+[`bench_memory_inbound.py`](../benchmarks/bench_memory_inbound.py) 测作服务端时每条客户端连接的开销。中转连接由固定版 mihomo 经各协议保持 500 条空闲连接，沉默连接是 1,000 条不发完握手的 TCP 连接。单位 KiB，每格依次为 mihomo / meow-rs / alpha.6 / alpha.7，“—”表示不适用或无法以该配置启动。
 
 | 协议 | 中转连接 | 沉默连接 |
 | --- | ---: | ---: |
@@ -164,14 +170,30 @@ python3 benchmarks/bench_controller_dns.py --meow /path/to/meow \
     > controller-dns.json
 ```
 
+### 多地址订阅健康检查
+
+[`bench_provider_health.py`](../benchmarks/bench_provider_health.py) 用同一内联订阅和五个 HTTP 地址，逐轮轮换四个优化构建。小订阅有 2 个节点，每次 HEAD 在本机等待 80 毫秒。大订阅有 48 个节点，每次等待 20 毫秒。调用订阅的 `healthcheck` 接口，计时到它返回为止，同时记录实际请求数、同时等待响应的请求峰值和 RSS。每轮启动 2 秒后测空闲，检查期间每约 10 毫秒采样，结束 10 秒后测回落。取样完成后再读取各地址的健康状态。缺少请求或健康状态的轮次不参与速度比较。
+
+```sh
+python3 benchmarks/bench_provider_health.py --meow /path/to/meow \
+    --baseline /path/to/alpha.8/oxidepath --candidate target/release/oxidepath \
+    > provider-health.json
+```
+
 ### 加密协议单流吞吐
 
 [`bench_transports.py`](../benchmarks/bench_transports.py) 让被测程序依次担任客户端和服务端，另一端固定为 mihomo `v1.19.35`，每个方向在回环上传输 1 GiB。每行输出吞吐、被测进程的 CPU 秒数和 RSS。
 
 ```sh
 python3 benchmarks/bench_transports.py meow=<meow 路径> main=<基线路径> candidate=<候选路径> > transports.jsonl
-python3 benchmarks/bench_transports.py --summarize transports.jsonl
+python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-to mihomo
 ```
+
+每轮把第一个被测程序移到队尾。脚本只统计本次启动的子进程，同一台机器可以保留使用相同二进制的长测服务。复测部分协议可加 `--protocols vmess,vmess-ws`。用 `--protocols tuic-cubic,tuic-bbr,tuic-new_reno,hysteria2` 可对照三种拥塞控制下的 TUIC 和默认 Hysteria2。TUIC 的两端都显式指定同一种控制器，原来的 `tuic` 保持默认配置。使用 `--settle-seconds 3` 时，每次传输结束并关闭连接后等待 3 秒，再记录该进程的 RSS（`settled`）。每个角色依次测试下载和上传，两个方向共用一个进程。
+
+长测中断后，保留已完整测完的协议，删除中断协议在该轮的残缺记录。若第三轮从 TUIC 起要补测两个协议，在相同程序列表和参数下加 `--start-round 3 --rounds 1 --protocols tuic,ss2022-aes-128`，结果写入新文件。用 `--summarize transports.jsonl resumed.jsonl --relative-to mihomo` 一起统计。带轮号的成功样本若重复，脚本会指出对应文件和行号。
+
+`--summarize` 依次输出吞吐（Gbit/s）、CPU 时间（秒）、传输期间的采样峰值 RSS（MiB）。同组记录都有 `settled` 时，最后再列等待后的 RSS（MiB）。加上 `--relative-to mihomo` 可复算总表。先按协议、客户端或服务端、上传或下载取各自中位数，再对两方中位数的比值求几何平均。`pairs` 表示成功轮次一致的组合数与对照组的有效组合总数。旧记录没有轮号，按成功次数相同配对。以下各表最右列是每种协议在各轮、各方向和角色下所有有效峰值样本的中位数。
 
 2026-12-24 在 4 核 ARM64 主机上的三轮中位数如下，单位 Gbit/s，每格依次为 mihomo / meow-rs / alpha.4 / alpha.5。[原始数据](../benchmarks/results/2026-12-24-linux-aarch64-alpha5/)
 
