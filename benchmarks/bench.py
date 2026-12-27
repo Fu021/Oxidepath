@@ -31,6 +31,7 @@ sys.path.insert(0, str(COMPAT_DIR))
 import bench_classic
 import bench_hysteria2
 import bench_vless
+from bench_udp import add_udp_routes, udp_hop_counts, udp_route
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, burst_load, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
@@ -424,6 +425,7 @@ def tcp_reuse(proxy, target, seconds, *, host=LOOPBACK):
 
 @contextmanager
 def held_connections(proxy, target, count):
+    ports = set()
     with ExitStack() as clients:
         for index in range(count):
             client, stream = clients.enter_context(tcp_client(proxy, target, ("127.0.0.2", 0)))
@@ -431,11 +433,58 @@ def held_connections(proxy, target, count):
             reply = stream.read(1)
             if reply != b"\x5a":
                 raise OSError(f"invalid echo on held connection {index + 1}/{count}: {reply!r}")
-        yield
+            ports.add(str(client.getsockname()[1]))
+        if len(ports) != count:
+            raise OSError("duplicate port on active connection")
+        yield ports
 
 
-def tcp_snapshots(controller, seconds, count):
+class SnapshotCheck:
+    """每次快照都核对端口、计数、链路和连接标识，不要求相同的遍历顺序。"""
+
+    def __init__(self, ports, groups, meow):
+        self.ports = ports
+        self.chains = ["DIRECT", "Inner", "Outer"] if groups else ["DIRECT"]
+        self.providers = [""] * len(self.chains)
+        self.meow = meow
+        self.identities = None
+
+    def verify(self, data):
+        n = len(self.ports)
+        records = data["connections"] or []
+        if (len(records) != n or data["uploadTotal"] != 2 * n or data["downloadTotal"] != n):
+            raise OSError("incorrect number of active connections or total traffic")
+        identities = {}
+        for row in records:
+            meta = row["metadata"]
+            providers = row.get("providerChains")
+            if (row["chains"] != self.chains or (providers != self.providers and not (self.meow and providers is None))
+                    or meta["network"] != "tcp" or meta["type"] != "Socks5" or row["rule"] != "Match"
+                    or row["upload"] != 2 or row["download"] != 1 or not row["id"] or not row["start"]):
+                raise OSError("invalid active connection")
+            identities[str(meta["sourcePort"])] = (row["id"], row["start"])
+        if self.identities is None:
+            if self.ports != identities.keys() or len({key for key, _ in identities.values()}) != n:
+                raise OSError("invalid source port or connection ID")
+            self.identities = identities
+        elif self.identities != identities:
+            raise OSError("active connection identity changed")
+
+
+def check_disconnected(controller):
+    connection = HTTPConnection(LOOPBACK, controller, timeout=TIMEOUT)
+    try:
+        connection.request("GET", "/connections")
+        response = connection.getresponse()
+        if response.status != 200 or json.loads(response.read())["connections"]:
+            raise OSError("active connections remained after closing clients")
+    finally:
+        connection.close()
+
+
+def tcp_snapshots(controller, seconds, snapshot, interval):
     samples = []
+    total = 0
     connection = HTTPConnection(LOOPBACK, controller, timeout=TIMEOUT)
     start = time.monotonic()
     deadline = start + seconds
@@ -445,15 +494,21 @@ def tcp_snapshots(controller, seconds, count):
             response = connection.getresponse()
             payload = response.read()
             elapsed = time.monotonic() - started
-            if response.status != 200 or len(json.loads(payload)["connections"] or []) != count:
-                raise OSError("unexpected active connection snapshot")
+            if response.status != 200:
+                raise OSError(f"unexpected HTTP status {response.status}")
+            snapshot.verify(json.loads(payload))
+            total += len(payload)
             samples.append(elapsed * 1e3)
-            time.sleep(max(0, min(started + SNAPSHOT_INTERVAL, deadline) - time.monotonic()))
+            if interval:
+                time.sleep(max(0, min(started + interval, deadline) - time.monotonic()))
     finally:
         connection.close()
     duration = time.monotonic() - start
-    return {"seconds": duration, "completed": len(samples), "active_connections": count,
-            "snapshots_per_second": len(samples) / duration, "rtt_ms": percentiles(samples)}
+    if not samples:
+        raise OSError("no active connection snapshot")
+    return {"seconds": duration, "completed": len(samples), "active_connections": len(snapshot.ports),
+            "snapshots_per_second": len(samples) / duration, "rtt_ms": percentiles(samples),
+            "first_rtt_ms": samples[0], "response_bytes": total}
 
 
 @contextmanager
@@ -624,7 +679,7 @@ def rule_config(proxy, scenario, count):
 
 
 def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None, meow=False, tls=None,
-          echo_target=None):
+          echo_target=None, udp_path=None):
     host, target = server.server_address[:2]
     controller = None
     upstream = None
@@ -661,6 +716,13 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
     elif not binary:
         proxy = None
         service = nullcontext((None, None))
+    elif udp_path is not None:
+        proxy, = available_ports(1, udp=True)
+        route, hops = udp_path
+        settings = {"mixed-port": proxy, "log-level": "silent", "allow-lan": False} | route
+        if meow:
+            settings["max-connections"] = 0
+        service = running_process(binary, json.dumps(settings), proxy)
     elif scenario in DNS_SETTINGS:
         with dns_config(server, False, settings=DNS_SETTINGS[scenario]) as (config, proxy):
             service = running_process(binary, "log-level: silent\n" + config, proxy)
@@ -674,6 +736,11 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
         if scenario == "tcp-active":
             controller = ports[1]
             config += f"external-controller: '{LOOPBACK}:{controller}'\n"
+            if args.snapshot_groups:
+                config = config.replace("MATCH,DIRECT", "MATCH,Outer")
+                config += "proxy-groups:\n"
+                config += "  - {name: Inner, type: select, proxies: [DIRECT]}\n"
+                config += "  - {name: Outer, type: select, proxies: [Inner]}\n"
         if meow:
             # meow-rs 默认只接受 256 条并发连接。
             config += "max-connections: 0\n"
@@ -753,7 +820,11 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 warmup = echo(args.warmup)
                 if not warmup["received_bytes"]:
                     raise RuntimeError(f"UDP warm-up received no payload: {warmup}")
+                if udp_path is not None:
+                    result["hops_before"] = udp_hop_counts(hops, target, 1)
                 result["load"] = measure(process, lambda: echo(seconds), upstream)
+                if udp_path is not None:
+                    result["hops_after"] = udp_hop_counts(hops, target, 1)
         elif scenario in DNS_SETTINGS:
             port = proxy or target
 
@@ -781,11 +852,22 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 process, lambda: tcp_transfers(proxy, target, payload, requests, args.tcp_inbound),
             )
         elif scenario == "tcp-active":
-            with held_connections(proxy, target, args.active_connections):
-                tcp_snapshots(controller, args.warmup, args.active_connections)
+            with held_connections(proxy, target, args.active_connections) as ports:
+                result["connected_kib"] = memory_kib(process.pid)
+                snapshot = SnapshotCheck(ports, args.snapshot_groups, meow)
+                result["snapshot_warmup"] = tcp_snapshots(
+                    controller, args.warmup, snapshot, args.snapshot_interval,
+                )
                 result["load"] = measure(process, lambda: tcp_snapshots(
-                    controller, args.seconds, args.active_connections,
+                    controller, args.seconds, snapshot, args.snapshot_interval,
                 ))
+                if args.snapshot_cooldown:
+                    time.sleep(args.snapshot_cooldown)
+                    result["settled_kib"] = memory_kib(process.pid)
+            if args.snapshot_cooldown:
+                time.sleep(args.snapshot_cooldown)
+                check_disconnected(controller)
+                result["disconnected_kib"] = memory_kib(process.pid)
         else:
             workers = 1 if scenario == "tcp-connect" else args.connection_workers
             host = RULE_TARGET if scenario == "rules-domain" else LOOPBACK
@@ -995,12 +1077,18 @@ def main():
                         action="store_true", help="record AnyTLS, Reality or VMess client logs for diagnosis")
     parser.add_argument("--connection-workers", type=int, default=64)
     parser.add_argument("--active-connections", type=int, default=256)
+    parser.add_argument("--snapshot-groups", action="store_true", help="route tcp-active via two nested selectors")
+    parser.add_argument("--snapshot-interval", type=float, default=SNAPSHOT_INTERVAL,
+                        help="seconds between GET /connections requests, zero for back-to-back reads")
+    parser.add_argument("--snapshot-cooldown", type=float, default=0,
+                        help="wait this many seconds to sample memory after polling and after closing clients")
     parser.add_argument("--dns-workers", type=int, default=8)
     parser.add_argument("--rule-count", type=int, default=10_000)
     parser.add_argument("--udp-rate", type=int, action="append", metavar="PACKETS/S",
                         help="target request rate (repeatable, default: 10000)")
     parser.add_argument("--udp-payload", type=int, default=1200,
                         help="application payload bytes per request, excluding SOCKS5 headers")
+    add_udp_routes(parser)
     parser.add_argument("--udp-origin-process", action="store_true",
                         help="run the UDP echo server in its own process")
     parser.add_argument("--udp-isolate", action="store_true",
@@ -1031,6 +1119,10 @@ def main():
         parser.error("--debug-client-logs requires an AnyTLS, Reality or VMess AEAD workload")
     if args.udp_origin_process and not set(args.scenario or ()).intersection(UDP_WORKLOADS):
         parser.error("--udp-origin-process requires an explicit UDP workload")
+    via = args.udp_socks5_via or args.udp_ss_via
+    destination = "ss" if args.udp_ss_via else "socks5"
+    if via and (args.suite != "direct" or args.scenario != ["udp"]):
+        parser.error(f"--udp-{destination}-via requires --suite direct --scenario udp")
     args.udp_cpus = {}
     if args.udp_isolate:
         if args.suite != "direct" or args.scenario != ["udp"] or not args.udp_origin_process:
@@ -1075,6 +1167,8 @@ def main():
     for name in ("seconds", "warmup", "anytls_seconds"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name} must be finite and positive")
+    if not all(math.isfinite(t) and t >= 0 for t in (args.snapshot_interval, args.snapshot_cooldown)):
+        parser.error("snapshot waits must be non-negative and finite")
     counts = (args.rounds, args.tcp_streams, args.connection_workers, args.active_connections,
               args.dns_workers, *args.udp_rate, *args.anytls_udp_rate)
     if min(counts) < 1 or not 8 <= args.udp_payload <= 65_497:
@@ -1120,7 +1214,8 @@ def main():
                 "udp_rates": args.udp_rate, "udp_payload": args.udp_payload,
                 "connection_workers": args.connection_workers, "dns_workers": args.dns_workers,
                 "rule_count": args.rule_count,
-                "active_connections": args.active_connections, "snapshot_interval_seconds": SNAPSHOT_INTERVAL,
+                "active_connections": args.active_connections, "snapshot_interval_seconds": args.snapshot_interval,
+                "snapshot_groups": args.snapshot_groups, "snapshot_cooldown_seconds": args.snapshot_cooldown,
                 "dns_timeout_seconds": QUERY_TIMEOUT, "dns_origin_ttl_seconds": CACHE_TTL,
                 "tcp_transfers": TCP_TRANSFERS,
                 "tcp_latency_requests": TCP_LATENCY_REQUESTS,
@@ -1148,7 +1243,12 @@ def main():
             "runs": [],
         }
         scenarios = [("tcp", "tcp", None, TcpServer, TcpOrigin)]
-        scenarios.extend((f"udp-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
+        udp_label = "udp"
+        if via:
+            udp_label = f"udp-{destination}-via-{via}"
+            report["parameters"][f"udp_{destination}_via"] = via
+            report["proxy_config"] = {"udp_outbound": destination, "via": via, "server": "mihomo"}
+        scenarios.extend((f"{udp_label}-{rate}", "udp", rate, UdpEchoServer, UdpOrigin) for rate in args.udp_rate)
         scenarios.extend((name, name, None, TcpServer, TcpOrigin)
                          for name in (*TCP_TRANSFERS, "tcp-connect", "tcp-connection-rate"))
         scenarios.extend((name, name, None, DnsServer, DnsOrigin) for name in DNS_SETTINGS
@@ -1256,11 +1356,13 @@ def main():
                                 trial_info["upstream_log_offset"] = upstream_log.stat().st_size
                             before = cpu_affinity_load()
                             try:
-                                result = trial(
-                                    binaries[name], server, args, scenario, udp_rate, fixture,
-                                    relay_size=relay_sizes.get(name), meow=name == "meow", tls=client_tls,
-                                    echo_target=echo_target,
-                                )
+                                route = udp_route(reference, via, destination) if via and name != "direct" else nullcontext()
+                                with route as udp_path:
+                                    result = trial(
+                                        binaries[name], server, args, scenario, udp_rate, fixture,
+                                        relay_size=relay_sizes.get(name), meow=name == "meow", tls=client_tls,
+                                        echo_target=echo_target, udp_path=udp_path,
+                                    )
                             except (OSError, RuntimeError) as error:
                                 if not args.keep_going:
                                     raise

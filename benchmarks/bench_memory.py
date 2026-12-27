@@ -30,10 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 from anytls_cases import server_credentials  # noqa: E402
 from backpressure_cases import transfer_protocols  # noqa: E402
 from bench import udp_client  # noqa: E402
-from connection_cases import snapshot  # noqa: E402
-from controller_cases import SECRET  # noqa: E402
-from reload_cases import available_ports, wait_for_controller  # noqa: E402
-from run import install_reference, running_process, running_service, socks_request  # noqa: E402
+from bench_udp import add_udp_routes, udp_hop_counts, udp_route  # noqa: E402
+from reload_cases import available_ports  # noqa: E402
+from run import install_reference, running_process, socks_request  # noqa: E402
 from udp_cases import udp_socket  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
@@ -374,52 +373,8 @@ def udp_pass(clients, origin, step):
     return sources
 
 
-@contextmanager
-def udp_route(reference, via):
-    """可选择一个固定版 SOCKS5 出站，再用独立的固定版进程作它的拨号代理。"""
-    if via is None:
-        yield {"rules": ["MATCH,DIRECT"]}, {}
-        return
-    relay, final_api, first, first_api, ready = available_ports(5, udp=True)
-    server = {"secret": SECRET, "log-level": "silent", "rules": ["MATCH,DIRECT"]}
-    last = {"name": "Last", "type": "socks5", "server": LOOPBACK, "port": relay, "udp": True}
-    nodes = [last]
-    hops = {"last": (final_api, None)}
-    with ExitStack() as stack:
-        config = server | {"mixed-port": relay, "external-controller": f"{LOOPBACK}:{final_api}"}
-        stack.enter_context(running_service(reference, json.dumps(config), relay))
-        wait_for_controller(final_api)
-        if via != "direct":
-            inbound, outbound = transfer_protocols("", "")["socks" if via == "socks5" else via]
-            config = server | {
-                "mixed-port": ready, "external-controller": f"{LOOPBACK}:{first_api}",
-                "listeners": [{"name": "First", "listen": LOOPBACK, "port": first, "udp": True, **inbound}],
-            }
-            stack.enter_context(running_service(reference, json.dumps(config), ready))
-            wait_for_controller(first_api)
-            last["dialer-proxy"] = "First"
-            nodes.append({"name": "First", "server": LOOPBACK, "port": first, "udp": True, **outbound})
-            hops["first"] = (first_api, relay)
-        yield {"proxies": nodes, "rules": ["MATCH,Last"]}, hops
-
-
-def udp_hop_counts(hops, target, sessions):
-    """回显成功仍可能走了别的路径。逐跳核对 UDP 目标端口和会话数。"""
-    counts = {}
-    for name, (controller, destination) in hops.items():
-        entries = snapshot(controller)["connections"] or []
-        counts[name] = sum(
-            row["metadata"]["network"] == "udp"
-            and str(row["metadata"]["destinationPort"]) == str(destination or target)
-            for row in entries
-        )
-        if counts[name] != sessions:
-            raise RuntimeError(f"{name} has {counts[name]} UDP sessions, expected {sessions}")
-    return counts
-
-
-def measure_udp(binary, extra, reference=None, via=None, after_close=None):
-    with udp_route(reference, via) as (route, hops):
+def measure_udp(binary, extra, reference=None, via=None, after_close=None, destination="socks5"):
+    with udp_route(reference, via, destination) as (route, hops):
         proxy, = available_ports(1, udp=True)
         config = {"mixed-port": proxy, "log-level": "silent"} | route | extra
         with running_process(binary, json.dumps(config), proxy) as (_, process):
@@ -487,8 +442,7 @@ def main():
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
     parser.add_argument("--suite", choices=("scenarios", "connections", "udp"),
                         help="select one suite (default: scenarios and connections)")
-    parser.add_argument("--udp-socks5-via", choices=("direct", "ss", "socks5"),
-                        help="with --suite udp, use a SOCKS5 outbound directly or via this dialer")
+    add_udp_routes(parser)
     parser.add_argument("--udp-after-close", choices=("quiet", "echo"),
                         help="sample up to 91s after closing UDP clients, optionally send one echo at 66s")
     parser.add_argument("--protocol", nargs="+", choices=sorted(set(DEFAULT_PROTOCOLS) | transfer_protocols("", "").keys()))
@@ -501,8 +455,10 @@ def main():
         parser.error("--burst-bytes must fit an unsigned 32-bit length")
     if args.suite in ("scenarios", "udp") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
         parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
-    if args.udp_socks5_via and args.suite != "udp":
-        parser.error("--udp-socks5-via requires --suite udp")
+    via = args.udp_socks5_via or args.udp_ss_via
+    destination = "ss" if args.udp_ss_via else "socks5"
+    if via and args.suite != "udp":
+        parser.error(f"--udp-{destination}-via requires --suite udp")
     if args.udp_after_close and args.suite != "udp":
         parser.error("--udp-after-close requires --suite udp")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -540,10 +496,10 @@ def main():
             report["udp"] = {}
             if args.udp_after_close:
                 report["udp_after_close"] = args.udp_after_close
-            if args.udp_socks5_via:
-                report["udp_socks5_via"] = args.udp_socks5_via
+            if via:
+                report[f"udp_{destination}_via"] = via
             for name, binary in binaries.items():
-                row = attempt(measure_udp, binary, EXTRA.get(name, {}), reference, args.udp_socks5_via, args.udp_after_close)
+                row = attempt(measure_udp, binary, EXTRA.get(name, {}), reference, via, args.udp_after_close, destination)
                 if row is not None:
                     report["udp"][name] = row
                     print(name, "peak", max(point["rss_mib"] for point in row["active"]),

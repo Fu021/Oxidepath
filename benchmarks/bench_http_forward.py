@@ -145,6 +145,8 @@ async def measure(port, pid, args):
         try:
             async with asyncio.timeout(90):
                 closes = await asyncio.gather(*(connect(i) for i in range(args.count)))
+                if args.ready_hold:
+                    await asyncio.sleep(args.ready_hold)
                 result["ready"] = sample()
                 if any(closes):
                     # 首轮 GET 已全部校验。明确拒绝复用的程序无法完成同一连接上的第二次请求。
@@ -187,12 +189,13 @@ def main():
     parser.add_argument("--reference-archive", type=Path)
     parser.add_argument("--count", type=int, default=500)
     parser.add_argument("--bytes", type=int, default=65_536)
+    parser.add_argument("--ready-hold", type=int, default=0, help="Seconds to hold all clients before starting POSTs.")
     parser.add_argument("--hold", type=int, default=2)
     parser.add_argument("--cooldown", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--single-post", action="store_true", help="send only the POST on each client connection")
     args = parser.parse_args()
-    if min(args.rounds, args.count, args.bytes) < 1 or args.bytes % 256 or min(args.hold, args.cooldown) < 0:
+    if min(args.rounds, args.count, args.bytes) < 1 or args.bytes % 256 or min(args.ready_hold, args.hold, args.cooldown) < 0:
         parser.error("use positive counts, payloads in multiples of 256 and non-negative waits")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
@@ -208,7 +211,8 @@ def main():
         report = {
             "machine": platform.machine(), "count": args.count, "bytes": args.bytes,
             "scenario": "single-post" if args.single_post else "keep-alive",
-            "hold_seconds": args.hold, "cooldown_seconds": args.cooldown, "config": config,
+            "ready_hold_seconds": args.ready_hold, "hold_seconds": args.hold,
+            "cooldown_seconds": args.cooldown, "config": config,
             "binaries": {n: describe(b) for n, b in binaries.items()}, "rounds": [],
         }
         order = list(binaries)

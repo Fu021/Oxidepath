@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import bench_memory as bench
+import bench_udp
 
 
 class UdpRouteTests(unittest.TestCase):
@@ -15,6 +16,29 @@ class UdpRouteTests(unittest.TestCase):
         with bench.udp_route(None, None) as (route, hops):
             self.assertEqual(route, {"rules": ["MATCH,DIRECT"]})
             self.assertFalse(hops)
+
+    def test_explicit_last_hop_and_first_node(self):
+        for destination in ("socks5", "ss"):
+            for via in ("direct", "socks5", "ss"):
+                with (
+                    self.subTest(via=via, last=destination),
+                    patch.object(bench_udp, "available_ports", return_value=range(1000, 1006)),
+                    patch.object(bench_udp, "running_service", side_effect=lambda *_: nullcontext()) as serve,
+                    patch.object(bench_udp, "wait_for_controller"),
+                    bench.udp_route(None, via, destination) as (route, hops),
+                ):
+                    node, *first = route["proxies"]
+                    self.assertEqual(node["type"], destination)
+                    self.assertEqual(hops["last"], (1001, None))
+                    self.assertEqual(serve.call_args_list[0].args[2], 1000 if destination == "socks5" else 1005)
+                    if via == "direct":
+                        self.assertNotIn("dialer-proxy", node)
+                        self.assertFalse(first)
+                        self.assertNotIn("first", hops)
+                    else:
+                        self.assertEqual(node["dialer-proxy"], first[0]["name"])
+                        self.assertEqual(first[0]["type"], via)
+                        self.assertEqual(hops["first"], (1003, node["port"]))
 
     def test_each_hop_tracks_only_udp_to_the_expected_port(self):
         def entry(network, port):
@@ -25,7 +49,7 @@ class UdpRouteTests(unittest.TestCase):
             2: {"connections": [entry("udp", "443"), entry("udp", "443"), entry("tcp", 443)]},
         }
         hops = {"last": (1, None), "first": (2, 443)}
-        with patch.object(bench, "snapshot", side_effect=rows.get):
+        with patch.object(bench_udp, "snapshot", side_effect=rows.get):
             self.assertEqual(bench.udp_hop_counts(hops, 80, 2), {"last": 2, "first": 2})
             rows[2] = {"connections": None}
             with self.assertRaisesRegex(RuntimeError, "first has 0 UDP sessions"):

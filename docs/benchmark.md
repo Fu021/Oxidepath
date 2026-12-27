@@ -247,6 +247,14 @@ alpha.9 的[客户端](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/mem
 
 ### HTTP 正向代理的长连接
 
+发布对照可用 [summarize_relay_memory.py](../benchmarks/summarize_relay_memory.py) 一次复算 HTTP 和 UDP 的内存。各行按阶段列出 RSS（MiB）、匿名内存（MiB）和打开的文件描述符数。HTTP 各列取三轮中位数，UDP 的峰值取 16 轮回显中 RSS 最大的那个采样点。程序按架构和 SHA-256 对齐，避免把不同构建的两组结果合并。
+
+```sh
+python3 -B benchmarks/summarize_relay_memory.py memory-http.json memory-post.json memory-udp*.json
+```
+
+复算只接受下文的标准负载。HTTP 要求源站同时等到 500 个未收完的 POST，拒绝复用的程序单独列出。UDP 逐跳检查 500 条会话并核对关闭后的采样时间，若发生重测会列出次数。加了 `--ready-hold` 的诊断数据不与正式结果混用。
+
 [`bench_http_forward.py`](../benchmarks/bench_http_forward.py) 测量非 CONNECT 的 HTTP/1.1 转发。每条连接先发 GET 并校验路径，再发 64 KiB POST，最后四个字节包含连接编号。所有连接都写完前缀后等待 0.5 秒，记录此时源站还在接收正文的请求数。补齐编号后核对每份完整回显，再在同一客户端连接上发一次 GET。报告同时记录源站累计连接数，便于区分上游复用和重新拨号。
 
 默认保持 500 条客户端连接，负载期间每隔约 20 毫秒采样一次，完成后保持 2 秒，再断开并等待 10 秒。每轮将第一个程序移到末尾。三个阶段的请求必须都成功，响应状态、长度、内容和源站请求总数都要吻合。如果首轮 GET 全部返回正确内容并明确带有 `Connection: close`，记录为不支持复用，不计入长连接结果。若只有部分连接要求关闭，或在第二次请求后提前关闭，则本次测量失败。
@@ -269,6 +277,18 @@ python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
 要区分 UDP 会话自然过期与新包到达后触发的清理，可用同一配置分别加 `--udp-after-close quiet` 和 `--udp-after-close echo` 各测一次。两组都在客户端关闭后持续采样到第 91 秒。前者保持安静，后者在第 66 秒新建一个关联，发出并核对一次回显后关闭该关联，再记录当时的 RSS 和文件描述符数。各时点的 `elapsed_seconds` 为相对原有客户端关闭完毕的实际时间，包含回显与采样耗时。
 
 在 `--suite udp` 上增加 `--udp-socks5-via direct` 时，所有请求经一个固定版 SOCKS5 出站。把 `direct` 换成 `ss` 或 `socks5`，可在它之前再经过另一进程上的 Shadowsocks 或 SOCKS5。最后一跳始终连接同一个回显端。基准从各跳的控制器分别核对目标端口与 500 个 UDP 会话，只统计被测客户端的内存。
+
+将上述选项换为 `--udp-ss-via direct`、`--udp-ss-via ss` 或 `--udp-ss-via socks5`，可用相同负载测量末跳为 Shadowsocks 的 UDP 链路。末跳采用 AES-128-GCM，前置代理和末跳分别由两个独立的固定版进程提供。
+
+包率测试的 `bench.py --scenario udp` 也接受这两组选项。例如测量经 Shadowsocks 拨号的 SOCKS5 路径时，运行以下命令。
+
+```sh
+python3 benchmarks/bench.py --scenario udp --udp-origin-process --udp-socks5-via ss \
+    --udp-rate 10000 --seconds 6 --rounds 4 --baseline /path/to/previous \
+    --candidate target/release/oxidepath --meow /path/to/meow --keep-going > udp-socks5-via-ss.json
+```
+
+对每种程序、每轮和每档包率都重新建立各跳服务。计时前后各查一次每跳的控制器，按预期目标端口核对单个 UDP 会话。未完成预热或中转路径不符的组合记录在 `trial_failures`，不能把绕过前置代理的结果当成有效样本。CPU 和 RSS 只计被测客户端。输出里的 `direct` 仍是直接访问回显端的对照。
 
 `bench.py` 单独测一个关联的连续回显。每轮预热 1 秒、发包 4 秒，使用独立的回显进程。发包端错过的时隙计入 `missed_schedule`，丢包率以实际发送成功的包数为分母。四个代理进程依次运行，只有同轮实发率均达到目标的 95%，最高和最低实发率之差不超过目标的 2% 时，才将这轮纳入比较。另测的无代理回环只用于检查发包能力。
 
@@ -323,6 +343,37 @@ python3 -B benchmarks/bench.py --scenario dns-burst --dns-workers 16 --rounds 4 
 ```
 
 `burst_p99_ms` 是每批从第一次发送到最后一份响应通过检验的总时间的 P99。超时或收到不匹配的应答会使本次测量失败。`upstream_per_burst` 是实测上游查询次数除以完整批数。直接请求回环上游时，该值等于每批请求数。一次上游响应能满足整批查询时，该值为 1。仅凭这个比值无法区分响应前共用请求与响应后命中缓存。并发到达与上游响应的相对次序由独立的[共享查询用例](../compat/dns_sharing_cases.py)控制和检验。
+
+### 控制器列表与活动连接
+
+[`bench_controller_lists.py`](../benchmarks/bench_controller_lists.py) 只访问本机控制器。规则表包含 20,000 条域名规则和一条兜底规则。节点表包含 2,000 个节点及两个手选组，分别引用全部节点和偶数编号节点。两个工作线程各发六次 GET。每一对请求均在上一次响应读完、内容核对通过后同时开始。规则核对序号、目标、类型、内容与计数，节点和订阅核对成员及顺序。meow-rs 在同一配置的 `/providers/proxies` 上返回空的 `providers` 时，记录跳过原因，不与完整列表比较。
+
+```sh
+python3 benchmarks/bench_controller_lists.py --meow /path/to/meow \
+    --baseline /path/to/previous --candidate target/release/oxidepath --rounds 4 > controller-lists.json
+python3 benchmarks/bench_controller_lists.py --summarize controller-lists.json
+```
+
+单个订阅成员的查询独立运行。配置中有一个内联订阅，包含 5,000 个节点。两个请求端各自在保活连接上依次查询第一项、中间项和末项，重复 60 次。每次校验返回的节点名、协议和订阅名。汇总还会按请求端核对查询顺序。四个程序返回的 JSON 字段数有差别，耗时包括读取完整正文，不包含客户端解析。
+
+```sh
+python3 benchmarks/bench_controller_lists.py --meow /path/to/meow \
+    --baseline /path/to/previous --candidate target/release/oxidepath --rounds 4 \
+    --scenario member --nodes 5000 --repetitions 180 > controller-member.json
+python3 benchmarks/bench_controller_lists.py --summarize controller-member.json
+```
+
+空闲值在监听后 2 秒采样。负载期间每 10 毫秒尝试读取一次 `smaps_rollup`，保留采到的最大 RSS。另记负载结束 10 秒后的 RSS 和包含启动阶段在内的进程高水位 `VmHWM`。每轮用收到完整正文时的耗时中位数和进程消耗的总 CPU 时间，再对各轮取中位数。响应验证在客户端完成，不计入该请求的耗时。
+
+[`bench.py`](../benchmarks/bench.py) 的 `tcp-active` 场景让每条 TCP 连接完成两字节上传、一字节回显后继续保持。依次记录空闲、全部连接建立、轮询期间、停止轮询、全部连接断开时的内存。每次读取 `/connections` 后逐项核对来源端口、标识、开始时间、选路以及累计和单条连接的流量。meow-rs 缺省 `providerChains` 时允许此字段为空。
+
+```sh
+python3 benchmarks/bench.py --scenario tcp-active --meow /path/to/meow \
+    --baseline /path/to/previous --candidate target/release/oxidepath --rounds 4 --seconds 8 \
+    --active-connections 512 --snapshot-interval 0 --snapshot-cooldown 6 --snapshot-groups > controller-active.json
+```
+
+`--snapshot-groups` 经两层手选组访问 DIRECT。去掉此项可直接走 DIRECT。`--snapshot-interval` 默认为 0.1 秒，设为 0 时校验完上一份响应就发起下一次请求。计时从发出 GET 到读完响应正文，轮询次数受客户端校验速度影响。`--snapshot-cooldown` 指定停止轮询后和断开所有连接后分别等几秒再采样，默认 0 表示不追加两次采样。使用该选项时，最后还要核对连接列表已经清空。
 
 ### 控制器 DNS 查询内存
 
@@ -500,6 +551,19 @@ python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mih
 该实验只增加固定时延，没有模拟带宽上限、移动网络抖动或随机丢包。`--udp-rtt-ms 0` 仍会经过队列。未指定此参数时沿用普通回环，未指定 `--mib` 时每个方向传 1 GiB。汇总时从数据文件读取这两个参数，各组分别复算。
 
 [alpha.9 在四核 ARM64 上的四组对照](../benchmarks/results/2026-12-26-linux-aarch64-quic-delay/)均为单向 64 MiB、三轮中位数。对客户端上传和服务端下载分别取与 mihomo 的吞吐比值，再算几何平均，得到 Hysteria2 发送方向的相对吞吐。普通回环为 96.5%，经过 0、50、150 毫秒队列时分别为 105.1%、85.9%、91.2%。主表的普通回环采用 1 GiB，该比值为 83.7%。队列和传输大小都会影响测量，比较两版时要保持一致。
+
+#### QUIC 拥塞控制器的独立回放
+
+[`bench_bbr.py`](../benchmarks/bench_bbr.py) 读取本地 Git 基线和候选源码，提取两个版本的控制器与采样器，用相同的初始相位替代随机选择。代码结构不匹配时会停止准备。可传入 `--candidate 提交号` 复跑历史比较，默认使用工作区。下例从仓库根目录执行，输出目录应尚不存在。
+
+```sh
+python3 -B benchmarks/bench_bbr.py prepare tmp/bbr --baseline v0.1.0-alpha.10
+rustc --edition=2024 -C opt-level=3 -C codegen-units=1 tmp/bbr/bbr_workload.rs -o tmp/bbr/run
+tmp/bbr/run 500000 > tmp/bbr/results.jsonl
+python3 -B benchmarks/bench_bbr.py summarize tmp/bbr/results.jsonl
+```
+
+按[`bbr_workload.rs`](../benchmarks/bbr_workload.rs) 中的六组窗口、确认批量、时延、丢包及延迟确认条件与七个初始相位逐一回放。每组预热一次、测量四次，轮换两个实现的顺序。发送时记录下一次可发送的时间差，每批确认后记录窗口和速率，滚动汇总成 `checksum`。预热时还逐项对比全部时间差、窗口和速率，计时路径不写这份明细。同组各次的摘要、传输总字节数及最终窗口与速率必须相同。以实际发送包数（包括初始填满的窗口）计算每包耗时，各组取七个相位共 28 次的中位数，最后求六组新旧耗时比值的几何平均。这个结果只反映固定输入下的控制器开销，实际速度与内存仍以协议实测为准。
 
 #### 传输结果
 
