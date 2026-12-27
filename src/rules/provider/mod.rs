@@ -397,10 +397,7 @@ impl RuleProvider {
         };
         let updated_at = state.updated_at.map_or_else(
             || "0001-01-01T00:00:00Z".to_owned(),
-            |time| {
-                chrono::DateTime::<chrono::Utc>::from(time)
-                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-            },
+            crate::go_time::rfc3339_nano,
         );
         let mut view = json!({
             "behavior": self.behavior.name(), "format": format, "name": name,

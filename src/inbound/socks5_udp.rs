@@ -747,7 +747,9 @@ async fn serve_session(
     let mut dns_queries = FuturesUnordered::new();
     let mut destinations = HashMap::<String, Destination>::new();
     let mut reverse = HashMap::<IpAddr, IpAddr>::new();
-    let mut buffer = vec![0; MAX_PACKET];
+    // 各条回包路径在首次使用时才申请整包空间。直接申请零填充的 Vec，
+    // 避免扩容时逐页写入尚未收到数据的部分。
+    let mut buffer = Vec::new();
     let mut proxy_buffer = Vec::new();
     let mut encoded = Vec::new();
     let mut expires = Instant::now() + IDLE_TIMEOUT;
@@ -972,7 +974,7 @@ async fn serve_session(
                         break;
                     };
                     association = Some(opened);
-                    proxy_buffer.resize(MAX_PACKET, 0);
+                    proxy_buffer = vec![0; MAX_PACKET];
                     // 固定版在拨号完成后开始计算空闲期限。
                     expires = Instant::now() + IDLE_TIMEOUT;
                 }
@@ -1160,6 +1162,9 @@ async fn serve_session(
                         _ => break,
                     }
                 } else if !dns_route {
+                    if buffer.is_empty() {
+                        buffer = vec![0; MAX_PACKET];
+                    }
                     let options = route_info
                         .as_ref()
                         .and_then(|(selection, ..)| selection.policy.direct_node())

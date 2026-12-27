@@ -53,7 +53,7 @@ const ORIGIN_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HEADERS: usize = 128;
 const MAX_HEADER_SIZE: usize = 32 * 1024;
 
-type Client<Stream> = TokioIo<Gate<BufReader<Stream>>>;
+type Client<Stream> = TokioIo<Gate<Stream>>;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 /// The client's request body, or none when a request without one is sent again.
 type Outgoing = http_body_util::Either<Upload, Empty<Bytes>>;
@@ -613,7 +613,7 @@ impl Proxy {
                 drop(read_buf);
                 let _ = run(Box::pin(async move {
                     peer.relay(
-                        stream,
+                        BufReader::new(stream),
                         target,
                         &snapshot,
                         &manager,
@@ -855,7 +855,7 @@ fn upgrade_relay(client: OnUpgrade, origin: OnUpgrade, upstream: Upstream) {
 
 /// Reads the first request head like mihomo, which closes the connection without the automatic
 /// `400` hyper would send when a complete line is malformed.
-async fn first_head(client: &mut BufReader<impl RelayStream>) -> io::Result<Bytes> {
+async fn first_head(client: &mut BufReader<impl RelayStream>) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     loop {
         let available = client.fill_buf().await?;
@@ -868,7 +868,7 @@ async fn first_head(client: &mut BufReader<impl RelayStream>) -> io::Result<Byte
         match head::parse(&head, MAX_HEADER_SIZE) {
             head::Head::Incomplete => {}
             head::Head::Invalid => return Err(io::ErrorKind::InvalidData.into()),
-            head::Head::Oversized | head::Head::Ready { .. } => return Ok(head.into()),
+            head::Head::Oversized | head::Head::Ready { .. } => return Ok(head),
         }
     }
 }
@@ -880,6 +880,9 @@ pub(super) async fn serve<Stream: RelayStream>(
     manager: Arc<Manager>,
 ) -> io::Result<()> {
     let prefix = first_head(&mut client).await?;
+    // first_head 已将最后一次 fill_buf 的内容完整移入 prefix。
+    debug_assert!(client.buffer().is_empty());
+    let client = client.into_inner();
     let proxy = Proxy {
         peer,
         snapshot,

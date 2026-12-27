@@ -16,7 +16,7 @@ from transport_fixtures import protocols
 from udp_cases import udp_socket
 
 
-def exercise_socks5_dialer(binary, reference, running_service, socks_address):
+def dialer_nodes():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         cert, key = issue_certificate(
@@ -29,6 +29,11 @@ def exercise_socks5_dialer(binary, reference, running_service, socks_address):
         nodes[f"ss-uot{version}"] = inbound, outbound | {
             "udp-over-tcp": True, "udp-over-tcp-version": version,
         }
+    return nodes
+
+
+def exercise_socks5_dialer(binary, reference, running_service, socks_address):
+    nodes = dialer_nodes()
     cases = [
         (name, "relay") for name in (
             "ss", "ss2022-aes-128", "ss2022-aes-256", "ss2022-chacha20", "ss-uot1", "ss-uot2",
@@ -135,13 +140,18 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
             }
 
 
-def tracking(controller, before, relay_port, mid, received):
+def tracking(controller, before, relay_port, mid, received, *, reply_bytes=None):
     def udp(state):
         return [c for c in state["connections"] or [] if c["metadata"]["network"] == "udp"]
 
     def counted(state):
-        return any(c["metadata"]["type"] == "Inner" for c in udp(state)) and (
-            not received or counted_echo(state, before, received)
+        entries = [c for c in udp(state) if c["metadata"]["type"] == "Inner"]
+        if not entries or (received and not counted_echo(state, before, received)):
+            return False
+        if reply_bytes is None:
+            return True
+        return state["downloadTotal"] - before["downloadTotal"] >= reply_bytes and all(
+            c["upload"] >= received and c["download"] >= reply_bytes for c in entries
         )
 
     state = wait_snapshot(controller, counted)

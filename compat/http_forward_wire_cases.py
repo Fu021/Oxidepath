@@ -340,6 +340,94 @@ def reuse_after_final(proxy, framing):
             assert receive(client, b"ok").startswith(b"HTTP/1.1 200 ")
 
 
+def body_after_head(source):
+    """按实际转发的消息边界读取，避免把调用方的分块大小当成线路要求。"""
+    head = []
+    while True:
+        line = source.readline(64 * 1024)
+        if line == b"\r\n":
+            break
+        if not line.endswith(b"\r\n"):
+            raise EOFError("incomplete HTTP head")
+        head.append(line.lower().strip())
+    if b"transfer-encoding: chunked" in head:
+        chunks = []
+        while True:
+            size = int(source.readline().split(b";", 1)[0], 16)
+            if size == 0:
+                while (line := source.readline()) != b"\r\n":
+                    if not line:
+                        raise EOFError("incomplete trailer")
+                break
+            chunks.append(source.read(size))
+            if source.read(2) != b"\r\n":
+                raise ValueError("missing chunk delimiter")
+        data = b"".join(chunks)
+    else:
+        length = next((int(h.split(b":")[1]) for h in head if h.startswith(b"content-length:")), 0)
+        data = source.read(length)
+    return head[0].decode(), data
+
+
+def streamed_upload(proxy, length, framing, last):
+    """同一次写入中结束大正文、发送下一条请求，CONNECT 还携带首段隧道数据。"""
+    body = (bytes(range(256)) * (length // 256 + 1))[:length]
+    with socket.create_server((LOOPBACK, 0)) as first, socket.create_server((LOOPBACK, 0)) as second, \
+            socket.create_connection((LOOPBACK, proxy), TIMEOUT, CLIENT) as client, client.makefile("rb") as reader:
+        for origin in (first, second):
+            origin.settimeout(TIMEOUT)
+        a, b = (f"{LOOPBACK}:{s.getsockname()[1]}".encode() for s in (first, second))
+        if framing == "length":
+            header = f"Content-Length: {length}"
+            prefix, tail = body[:-1], body[-1:]
+        else:
+            header = "Transfer-Encoding: chunked"
+            prefix = f"{length - 1:x};test=yes\r\n".encode() + body[:-1]
+            tail = b"\r\n1\r\n" + body[-1:] + b"\r\n0\r\n\r\n"
+        payload = bytes(range(256)) * 32 + b"tail"
+        if last == "get":
+            next_request = request(HOST, AGENT, path="/next").replace(b"{host}", b)
+        else:
+            next_request = b"CONNECT " + b + b" HTTP/1.1\r\nHost: " + b + b"\r\n\r\n" + payload
+        head = request(HOST, AGENT, KEEP, header, method="POST", path="/data").replace(b"{host}", a)
+        client.sendall(head + prefix)
+        peer, _ = first.accept()
+        with peer, peer.makefile("rb") as stream:
+            peer.settimeout(TIMEOUT)
+            client.sendall(tail + next_request)
+            line, received = body_after_head(stream)
+            assert line == "post /data http/1.1" and received == body
+            peer.sendall(OK)
+            status, answer = body_after_head(reader)
+            assert b"ok" == answer and " 200 " in status
+            remote, _ = second.accept()
+            with remote, remote.makefile("rb") as dest:
+                remote.settimeout(TIMEOUT)
+                if last == "get":
+                    assert body_after_head(dest) == ("get /next http/1.1", b"")
+                    remote.sendall(OK)
+                    second_status, answer = body_after_head(reader)
+                    assert answer == b"ok"
+                    echoed = 0
+                else:
+                    second_status, _ = body_after_head(reader)
+                    received = dest.read(len(payload))
+                    assert received == payload
+                    remote.sendall(received)
+                    assert reader.read(len(payload)) == payload
+                    echoed = len(payload)
+                assert " 200 " in second_status
+        return {"posted": length, "first": status, "next": second_status, "echoed": echoed}
+
+
+def streamed_cases(proxy):
+    return {
+        f"streamed-{framing}-{length}-{last}": streamed_upload(proxy, length, framing, last)
+        for length in (8191, 8192, 8193, 65537)
+        for framing in ("length", "chunked") for last in ("get", "connect")
+    }
+
+
 def exercise(binary, *, check_reuse=False):
     from reload_cases import available_ports
     from run import running_service
@@ -368,6 +456,7 @@ def exercise(binary, *, check_reuse=False):
         observed.update((name, future.result()) for name, future in overlap.items())
         for first, second in (("1.0", "1.1"), ("1.1", "1.0"), ("1.0", "1.0")):
             observed[f"reuse-chunked-{first}-{second}"] = reuse(proxy, first, second)
+        observed.update(streamed_cases(proxy))
         if check_reuse:
             for framing in ("length", "partial", "chunked", "expect"):
                 reuse_after_final(proxy, framing)

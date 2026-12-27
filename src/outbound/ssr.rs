@@ -143,8 +143,9 @@ impl Ssr {
             .next()
             .map(crate::egress::convert_ip4p)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let socket = DatagramTransport::open_with(
+        let socket = DatagramTransport::open_outbound(
             address,
+            &self.id,
             &self.dialer_proxy,
             config,
             resolver,

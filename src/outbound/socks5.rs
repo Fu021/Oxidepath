@@ -1,16 +1,21 @@
+mod ports;
+
 use std::{
     borrow::Cow,
     collections::HashSet,
+    future::poll_fn,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
     sync::watch,
 };
@@ -23,7 +28,7 @@ use crate::{
         BoxedProxyStream, Network, Target, check_dialer_cycle, dial_server, dial_via_proxy,
         go_error::read_full,
         inner, reach_server, select_dialer,
-        statistics::{Guard, make_id},
+        statistics::{Guard, SessionEnd, make_id},
         uot, with_dialer_path,
     },
 };
@@ -135,13 +140,10 @@ impl Socks5Datagrams {
         }
         loop {
             let size = self.socket.recv(buffer).await?;
-            if buffer[..size].starts_with(&self.headers.prefix) {
-                for relay in &self.headers.accounting {
-                    relay.guard.downloaded(size - relay.header_size);
-                }
-                let prefix = self.headers.prefix.len();
-                buffer.copy_within(prefix..size, 0);
-                return Ok(size - prefix);
+            if let Some(payload) = self.headers.strip_connected(&buffer[..size]) {
+                let len = payload.len();
+                buffer.copy_within(size - len..size, 0);
+                return Ok(len);
             }
         }
     }
@@ -184,6 +186,19 @@ impl RelayHeaders {
         }
     }
 
+    // 固定目标的报文连接需要逐层匹配地址，计数也按各跳实际收到的载荷计算。
+    fn strip_connected<'a>(&self, packet: &'a [u8]) -> Option<&'a [u8]> {
+        let payload = packet.strip_prefix(self.prefix.as_slice())?;
+        self.downloaded(packet.len());
+        Some(payload)
+    }
+
+    fn downloaded(&self, size: usize) {
+        for relay in &self.accounting {
+            relay.guard.downloaded(size - relay.header_size);
+        }
+    }
+
     // 最内层 SOCKS5 中继可以换源，外层仍须逐字节匹配协商出的地址。
     fn strip_relay<'a>(&self, packet: &'a [u8]) -> Option<&'a [u8]> {
         let size = packet.len();
@@ -207,7 +222,7 @@ impl RelayHeaders {
 
 pub(crate) type Socks5Outbound = Socks5Association<Socks5Relay>;
 
-// 只有 SOCKS5 出站需要通用报文代理。底层 QUIC、WireGuard 等仍使用裸套接字接口。
+// SOCKS5 出站与固定目标的报文拨号共用逐跳转发、流量跟踪和取消。
 pub(crate) enum Socks5Relay {
     Socket(Socks5Datagrams),
     Proxy(ProxiedRelay),
@@ -230,6 +245,18 @@ impl From<Socks5Association> for Socks5Outbound {
 }
 
 impl Socks5Relay {
+    pub(super) fn session_ends(&self) -> Box<[SessionEnd]> {
+        let headers = match self {
+            Self::Socket(path) => &path.headers,
+            Self::Proxy(path) => &path.headers,
+        };
+        headers
+            .accounting
+            .iter()
+            .map(|relay| relay.guard.session_end())
+            .collect()
+    }
+
     pub(crate) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         match self {
             Self::Socket(socket) => socket.send(packet).await.map(|_| ()),
@@ -245,14 +272,35 @@ impl Socks5Relay {
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Socket(socket) => socket.recv_any_source(buffer).await,
-            Self::Proxy(path) => loop {
-                let (_, frame) = Box::pin(path.proxy.receive()).await?;
-                if let Some(data) = path.headers.strip_relay(&frame) {
-                    let size = data.len().min(buffer.len());
-                    buffer[..size].copy_from_slice(&data[..size]);
-                    return Ok(size);
+            Self::Proxy(path) => path.receive(buffer, false).await,
+        }
+    }
+
+    pub(super) async fn recv_connected(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Socket(socket) => socket.recv(buffer).await,
+            Self::Proxy(path) => path.receive(buffer, true).await,
+        }
+    }
+}
+
+impl ProxiedRelay {
+    async fn receive(&mut self, buffer: &mut [u8], connected: bool) -> io::Result<usize> {
+        loop {
+            let (source, frame) = Box::pin(self.proxy.receive()).await?;
+            let data = if connected {
+                if source != self.relay {
+                    continue;
                 }
-            },
+                self.headers.strip_connected(&frame)
+            } else {
+                self.headers.strip_relay(&frame)
+            };
+            if let Some(data) = data {
+                let size = data.len().min(buffer.len());
+                buffer[..size].copy_from_slice(&data[..size]);
+                return Ok(size);
+            }
         }
     }
 }
@@ -268,32 +316,55 @@ pub(crate) enum Socks5Controls {
 impl Socks5Controls {
     pub async fn closed(&mut self) {
         match self {
-            Self::Direct(control) => wait_for_close(control).await,
+            Self::Direct(control) => poll_fn(|cx| poll_closed(control, cx)).await,
             Self::Chained {
                 controls,
                 cancelled,
             } => {
-                let mut pending: FuturesUnordered<_> =
-                    controls.iter_mut().map(wait_for_close).collect();
-                let mut trackers: FuturesUnordered<_> = cancelled
-                    .iter_mut()
-                    .map(|receiver| async {
-                        let _ = receiver.wait_for(|cancelled| *cancelled).await;
-                    })
-                    .collect();
+                // 数据报收发会反复创建并取消这个等待。直接在控制连接上登记同一个
+                // waker，单个跟踪器也可原地等待，避免逐包分配任务队列。
+                let disconnected = poll_fn(|cx| {
+                    for control in &mut *controls {
+                        if poll_closed(control, cx).is_ready() {
+                            return Poll::Ready(());
+                        }
+                    }
+                    Poll::Pending
+                });
                 tokio::select! {
-                    _ = pending.next(), if !pending.is_empty() => {},
-                    _ = trackers.next(), if !trackers.is_empty() => {},
-                    else => std::future::pending().await,
+                    () = disconnected => {},
+                    () = wait_for_cancel(cancelled) => {},
                 }
             }
         }
     }
 }
 
-async fn wait_for_close(control: &mut (impl AsyncRead + Unpin)) {
+fn poll_closed(control: &mut (impl AsyncRead + Unpin), cx: &mut Context<'_>) -> Poll<()> {
     let mut buffer = [0; 512];
-    while let Ok(1..) = control.read(&mut buffer).await {}
+    loop {
+        let mut buf = ReadBuf::new(&mut buffer);
+        match Pin::new(&mut *control).poll_read(cx, &mut buf) {
+            Poll::Ready(Ok(())) if !buf.filled().is_empty() => {}
+            Poll::Ready(_) => return Poll::Ready(()),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+}
+
+async fn wait_for_cancel(cancelled: &mut [watch::Receiver<bool>]) {
+    async fn wait(receiver: &mut watch::Receiver<bool>) {
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+
+    match cancelled {
+        [] => std::future::pending().await,
+        [receiver] => wait(receiver).await,
+        receivers => {
+            let mut trackers: FuturesUnordered<_> = receivers.iter_mut().map(wait).collect();
+            trackers.next().await;
+        }
+    }
 }
 
 impl Socks5 {
@@ -418,41 +489,15 @@ impl Socks5 {
             return self.associate(config, resolver).await.map(Into::into);
         }
         let (control, relay) = self.chained_control(config, resolver).await?;
-        let path = plan_chain(
+        outbound_datagrams(
             config,
             resolver,
             relay,
             &self.dialer_proxy,
-            Some((&self.id, control)),
-            true,
-        )
-        .await?;
-        let Endpoint::Proxy(entry) = path.endpoint else {
-            return path.open_socket().await.map(Into::into);
-        };
-        let adapter = entry.udp_adapter();
-        check_dialer_cycle(&self.id)?;
-        let proxy = with_dialer_path(
             &self.id,
-            Box::pin(PacketTransport::open(config, resolver, adapter, path.relay)),
+            DatagramDial::Socks5(control),
         )
-        .await?;
-        // 固定版的 UoT v1 把地址、端口和长度也计入这一级上传，v2 只计载荷。
-        let upload_overhead = match adapter {
-            Entry::Shadowsocks(node) if matches!(node.uot, Some(uot::Version::V1)) => {
-                if path.relay.is_ipv4() { 9 } else { 21 }
-            }
-            _ => 0,
-        };
-        Ok(Socks5Association {
-            datagrams: Socks5Relay::Proxy(ProxiedRelay {
-                proxy,
-                relay: path.relay,
-                headers: path.headers,
-                upload_overhead,
-            }),
-            control: path.control,
-        })
+        .await
     }
 
     async fn associate_chained(
@@ -639,7 +684,7 @@ struct Chain {
 }
 
 impl Chain {
-    async fn open_socket(self) -> io::Result<Socks5Association> {
+    async fn open_socket(self, multiple_ports: bool) -> io::Result<Socks5Association> {
         let Endpoint::Socket(node) = self.endpoint else {
             return Err(io::ErrorKind::Unsupported.into());
         };
@@ -648,9 +693,68 @@ impl Chain {
             self.headers,
             self.control,
             node.as_deref().and_then(Entry::dialing),
+            multiple_ports,
         )
         .await
     }
+}
+
+pub(super) enum DatagramDial {
+    Fixed,
+    Socks5(BoxedProxyStream),
+    HysteriaHop(u16),
+    Hysteria2Hop,
+}
+
+pub(super) async fn outbound_datagrams(
+    config: &Arc<Config>,
+    resolver: Option<&Arc<Resolver>>,
+    target: SocketAddr,
+    dialer: &str,
+    owner: &str,
+    dial: DatagramDial,
+) -> io::Result<Socks5Outbound> {
+    let multiple_ports = matches!(dial, DatagramDial::Hysteria2Hop);
+    let (initial, server_port) = match dial {
+        DatagramDial::Fixed | DatagramDial::Hysteria2Hop => (None, None),
+        DatagramDial::Socks5(stream) => (Some((owner, stream)), None),
+        DatagramDial::HysteriaHop(port) => (None, Some(port)),
+    };
+    let mut path = plan_chain(config, resolver, target, dialer, initial, true).await?;
+    let Endpoint::Proxy(entry) = path.endpoint else {
+        return path.open_socket(multiple_ports).await.map(Into::into);
+    };
+    let adapter = entry.udp_adapter();
+    // Hysteria v1 先用配置端口建立关联，再用跳转端口发包。普通 VMess 在握手时
+    // 已经固定目标，逐包携带地址的编码和带中继头的 SOCKS5 不受此限制。
+    if let Some(port) = server_port
+        && path.headers.prefix.is_empty()
+        && matches!(adapter, Entry::Vmess(node) if node.fixed_udp_target())
+    {
+        path.relay.set_port(port);
+    }
+    check_dialer_cycle(owner)?;
+    let proxy = with_dialer_path(
+        owner,
+        PacketTransport::relay(config, resolver, adapter, path.relay),
+    )
+    .await?;
+    // 固定版的 UoT v1 把地址、端口和长度也计入这一级上传，v2 只计载荷。
+    let upload_overhead = match adapter {
+        Entry::Shadowsocks(node) if matches!(node.uot, Some(uot::Version::V1)) => {
+            if path.relay.is_ipv4() { 9 } else { 21 }
+        }
+        _ => 0,
+    };
+    Ok(Socks5Association {
+        datagrams: Socks5Relay::Proxy(ProxiedRelay {
+            proxy,
+            relay: path.relay,
+            headers: path.headers,
+            upload_overhead,
+        }),
+        control: path.control,
+    })
 }
 
 pub(super) async fn chained_datagrams(
@@ -662,7 +766,7 @@ pub(super) async fn chained_datagrams(
 ) -> io::Result<Socks5Association> {
     plan_chain(config, resolver, relay, dialer_name, initial, false)
         .await?
-        .open_socket()
+        .open_socket(false)
         .await
 }
 
@@ -725,7 +829,7 @@ async fn plan_chain(
             }
             break;
         };
-        // 显式 SOCKS5 拨号代理不受普通应用 UDP 路由开关限制。
+        // 显式出站拨号不受普通应用 UDP 路由开关限制。
         if !outbound && (!selected.udp || !proxy.udp) {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -791,6 +895,7 @@ pub(super) async fn direct_datagrams(
             cancelled: Vec::new(),
         },
         Some(dialing),
+        false,
     )
     .await
 }
@@ -800,14 +905,22 @@ async fn open_datagrams(
     headers: RelayHeaders,
     control: Socks5Controls,
     dialing: Option<&Dialing>,
+    multiple_ports: bool,
 ) -> io::Result<Socks5Association> {
     let options = dialing.map(Dialing::socket_options).unwrap_or_default();
     let socket = crate::egress::udp_with(relay, options).await?;
-    socket.connect(relay).await?;
+    // 经直连出站更换目标端口时，由收包端核对来源。经过 SOCKS5 时始终
+    // 连接到同一个中继，只有包内最靠近目标的那层头部会变化。
+    let relay = if multiple_ports && headers.prefix.is_empty() {
+        Some(relay)
+    } else {
+        socket.connect(relay).await?;
+        None
+    };
     Ok(Socks5Association {
         datagrams: Socks5Datagrams {
             socket,
-            relay: None,
+            relay,
             headers,
         },
         control,
@@ -833,6 +946,66 @@ mod tests {
         )
         .unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    async fn chained_controls_observe_eof_on_each_hop_after_data() {
+        use tokio::io::duplex;
+        for closed in 0..3 {
+            let (mut peers, controls): (Vec<_>, Vec<BoxedProxyStream>) = (0..3)
+                .map(|_| {
+                    let (a, b) = duplex(1024);
+                    (a, Box::new(b) as BoxedProxyStream)
+                })
+                .unzip();
+            let (_tx, rx) = watch::channel(false);
+            let mut path = Socks5Controls::Chained {
+                controls,
+                cancelled: vec![rx],
+            };
+            for item in &mut peers {
+                item.write_all(&[1; 600]).await.unwrap();
+            }
+            assert!(futures_util::poll!(Box::pin(path.closed())).is_pending());
+            let pending = path.closed();
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            peers[closed].shutdown().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn chained_controls_observe_each_tracker_and_sender_drop() {
+        let mut empty = Socks5Controls::Chained {
+            controls: vec![],
+            cancelled: vec![],
+        };
+        assert!(futures_util::poll!(Box::pin(empty.closed())).is_pending());
+        for count in 1..=3 {
+            for index in 0..count {
+                for dropped in [false, true] {
+                    let (mut senders, cancelled): (Vec<_>, Vec<_>) =
+                        (0..count).map(|_| watch::channel(false)).unzip();
+                    let mut path = Socks5Controls::Chained {
+                        controls: vec![],
+                        cancelled,
+                    };
+                    assert!(futures_util::poll!(Box::pin(path.closed())).is_pending());
+                    let selected = senders.remove(index);
+                    if dropped {
+                        drop(selected);
+                    } else {
+                        selected.send(true).unwrap();
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(1), path.closed())
+                        .await
+                        .unwrap();
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, bbr, quic,
+        Target, bbr, check_dialer_cycle, quic,
         statistics::make_id,
         tuic::{Association, Auth, Client, MAX_DATAGRAM, PACKET_OVERHEAD, RelayMode, Session},
         uot,
@@ -338,6 +338,8 @@ impl Tuic {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
+        // 在等待会话池的锁或正在握手的连接之前排除拨号环。
+        check_dialer_cycle(&self.id)?;
         self.client
             .session(
                 udp,
@@ -355,10 +357,11 @@ impl Tuic {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(Endpoint, quinn::ClientConfig)> {
         let tls = self.tls.config(config, resolver.map(Arc::as_ref)).await?;
-        let endpoint = match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
-            Some(socket) => quic::relayed_endpoint(socket)?,
-            None => quic::client_endpoint_with(address, self.dialing.socket_options())?,
-        };
+        let endpoint =
+            match quic_socket(address, &self.id, &self.dialer_proxy, config, resolver).await? {
+                Some(socket) => quic::relayed_endpoint(socket)?,
+                None => quic::client_endpoint_with(address, self.dialing.socket_options())?,
+            };
         Ok((endpoint, tls))
     }
 

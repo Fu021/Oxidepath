@@ -269,7 +269,13 @@ rules:
 
 固定版会直接使用显式拨号代理的 UDP 能力。前一跳为 Shadowsocks 或 SOCKS5 时，即使该节点设置 `udp: false`，或包裹它的选择组设置 `disable-udp: true`，也可能转发这条链的 UDP。需要禁止此类转发时，可在前一跳服务器按 `NETWORK,UDP,REJECT` 拒绝 UDP。
 
-Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。原生 UDP 可通过启用 UDP 的 SOCKS5 节点转发。Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理，HTTP/3 可经启用 UDP 的 SOCKS5 节点建连。Hysteria2 和 TUIC 通过启用 UDP 的 SOCKS5 节点建立 QUIC 会话，适用于 Hysteria2 的 Salamander 和 Gecko，以及 TUIC 的原生中继、QUIC 流中继和 UDP over Stream。订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
+Shadowsocks 节点也可配置 `dialer-proxy`。TCP 和 UDP over TCP 可与 `obfs`、`shadow-tls` 或 `v2ray-plugin` 一起使用。Shadowsocks 与 ShadowsocksR 的原生 UDP 可经支持报文转发的出站拨号，例如 SOCKS5、Shadowsocks、VMess、VLESS、Trojan、AnyTLS、Hysteria2 或 TUIC。上例的 `Last` 也可换成启用 UDP 的 Shadowsocks 节点，保留 `dialer-proxy: First`。此时前一跳需要能访问该节点的 UDP 服务端口，前述显式拨号与普通路由的 UDP 开关区别仍然适用。
+
+Trojan 的 TLS、WebSocket 与 gRPC 流以及 AnyTLS 和 Snell 会话也可经拨号代理转发。Snell 的 UDP 需要 v3 或以上。VMess 与常规 VLESS 的 TCP、WebSocket 和 gRPC 也支持同样的拨号配置。VLESS Vision 可经 HTTP CONNECT 建立外层 TLS，并按 Vision 协议处理内层 TLS 和 UDP。VLESS XHTTP 的上传和分离下载沿用节点的拨号代理。使用 HTTP/3 的一侧要求前一跳支持 UDP，已对照 SOCKS5、启用 UDP over TCP v2 的 Shadowsocks、VLESS Vision、Trojan、AnyTLS、Hysteria2 和 TUIC。若另一侧使用 HTTP/1.1 或 HTTP/2，前一跳还需支持 TCP。
+
+Hysteria2、TUIC、ShadowQUIC 和 TrustTunnel HTTP/3 可经 SOCKS5、Shadowsocks、VMess、VLESS、Trojan、AnyTLS、Hysteria2 或 TUIC 等支持 UDP 的节点建立 QUIC 会话。即使只用来转发 TCP，前一跳也必须能向目标端口发送 UDP。可将上例中的 `Last` 换成 Hysteria2、TUIC、ShadowQUIC 或启用 `quic: true` 的 TrustTunnel 节点，保留 `dialer-proxy: First`。端口跳跃的要求见 Hysteria v1 和 Hysteria2 的出站配置。Realm 与这些前置节点的组合未逐一对照。
+
+订阅中节点值、订阅顶层值、`override.dialer-proxy` 按此顺序覆盖，最后一项可用空字符串清除拨号代理。
 
 ### 时间同步
 
@@ -446,6 +452,8 @@ rules:
 自动路由默认使用路由表 `2022` 和规则优先级 `9000`，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用空闲编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。
 
 `include-interface` 和 `exclude-interface` 按入站接口筛选自动路由，本机发起的流量对应 `lo`。两项同时配置时采用 `include-interface`。`include-uid`、`exclude-uid` 接受 UID 列表，`include-uid-range`、`exclude-uid-range` 接受形如 `"1000:1999"` 的闭区间。UID 排除先于接口匹配，排除的流量交回系统选路。Linux 需要在代理所在用户命名空间中识别这些 UID。
+
+控制器可以在 TUN 关闭时保存 UID 范围。启用前请确认范围有效，空字符串或倒序区间会阻止启动。分步修改后可用 `GET /configs` 核对当前内容。
 
 在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，需要安装 `nft` 并加载 nftables 的 NAT 和连接跟踪支持。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则和 nftables 表。
 
@@ -882,7 +890,7 @@ rules:
 
 CONNECT-IP 支持隧道内域名解析。设置 `remote-dns-resolve: true`，并在 `dns` 中填写可通过隧道访问的解析器，例如 `udp://192.0.2.53:53` 或 `tcp://192.0.2.53:53`。若 UDP 应答标记为截断，会对同一解析器重试 TCP。静态 `hosts` 条目优先。每个节点单独缓存隧道内解析结果，最多 4096 条，按应答中最小的 TTL 保留。过期后先使用旧结果，同时在后台重新查询。`POST /cache/dns/flush` 不清空这部分缓存，重载配置后重新建立。域名目标按 `ip-version` 和全局 `ipv6` 选择地址族。启用隧道 DNS 后，TCP 的 IP 目标也须属于允许的地址族，UDP 的 IP 目标不受限制。
 
-MASQUE 的 `dialer-proxy` 指定用于访问节点服务器的代理或代理组。HTTP/2 可经 HTTP CONNECT 或 SOCKS5 拨号。HTTP/3 CONNECT-IP 和 L4 均可经支持 UDP 的 SOCKS5 节点建立 QUIC 连接。
+MASQUE 的 `dialer-proxy` 指定用于访问节点服务器的代理或代理组。HTTP/2 可经 HTTP CONNECT 或 SOCKS5 拨号。HTTP/3 CONNECT-IP 和 L4 均可经支持 UDP 的 SOCKS5 节点建立 QUIC 连接，也已对照 Shadowsocks UDP over TCP v2、Trojan、AnyTLS、TUIC 和 Hysteria2。前置节点需要支持完整的 QUIC 数据报。
 
 ## 配置 Snell 入站
 
@@ -1427,7 +1435,11 @@ proxies:
 
 `up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
 
+`dialer-proxy` 可以选择支持 UDP 的前置节点。已对照经 SOCKS5、Shadowsocks 或 VMess 转发普通 UDP、XPlus 和 WeChat 封装。
+
 普通 UDP 和 XPlus 可通过 `ports` 指定逗号分隔的端口和区间，例如 `8443,9000-9010`。客户端以 `hop-interval` 指定的秒数更换本地 UDP 端口并从列表中选取服务端端口，默认每十秒跳跃一次。WeChat 封装使用 `port`。
+
+当 Hysteria v1 的前一跳是普通 VMess（含 WebSocket）时，UDP 目标在建连时固定为 `port`。只填写 `ports` 会让前置节点收到目标端口 0。需要按列表选端口时，可使用支持逐包地址的 VMess `packet-encoding: xudp` 或 `packet-encoding: packet`，也可选 SOCKS5 或 Shadowsocks。
 
 ## 配置 WireGuard 出站
 
@@ -1628,6 +1640,8 @@ rules:
 使用混淆的节点需设置 `obfs: salamander` 或 `obfs: gecko`，以及与服务端相同的 `obfs-password`。Gecko 可通过 `obfs-min-packet-size` 和 `obfs-max-packet-size` 设置填充后的包大小范围，默认分别为 512 和 1200 字节。
 
 上游为同一服务提供多个 UDP 端口时，可用 `ports: "443,8443-8445"` 开启端口跳跃。客户端从列表中随机选择初始端口，之后在同一 QUIC 会话内定期重新选择。`hop-interval` 接受秒数或范围，例如 `"15-30"`。默认间隔为 30 秒，最小为 5 秒。
+
+Hysteria2 使用 `dialer-proxy` 时，初始端口也从 `ports` 选取。经 SOCKS5、Shadowsocks、Trojan 或使用 XUDP、PacketAddr 的 VMess 连接时，切换目标端口会保留同一条 UDP 关联。普通 VMess 只能在握手时指定目标，后续继续使用首次选中的端口。
 
 `handshake-timeout` 以秒为单位设置独立握手期限，多个请求可等待同一次连接。省略或小于等于零时沿用调用方的期限。`up` 和 `down` 设置发送和接收带宽，例如 `up: "20 Mbps"` 和 `down: "50 Mbps"`，纯整数按 Mbps 解释。认证时客户端向服务端发送 `down`。客户端在 `up` 为正且上游允许固定带宽时，按本地 `up` 和服务端公布的非零接收上限中较小者发送。上游要求 `auto` 或 `up` 为零时使用 BBR。
 
@@ -2183,6 +2197,14 @@ secret: replace-with-a-secret
 ```
 
 控制器按配置监听，TCP 和 HTTPS 接受 `Authorization: Bearer <secret>`。可查询版本、部分运行配置、出站、代理组、规则与命中统计。`GET /configs` 提供 `lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。`PATCH /configs` 可修改 `mode`、`log-level`、`ipv6` 和 `find-process-mode`，`PATCH /rules/disable` 按索引启停规则。
+
+控制器的 `/configs`、`/rules`、`/proxies`、`/group`、`/connections` 和两类订阅列表可带一个末尾斜杠。节点、组、订阅和订阅成员的详情也可带一个。不要给 `/version`、`/dns/query`、测速或缓存操作追加斜杠。需要检查控制器状态时用 `GET /version`，`HEAD` 不会代为执行查询。普通 `OPTIONS` 对已存在的资源返回 405，允许的方法见响应头 `Allow`。跨域预检按 CORS 配置单独处理。
+
+配置与选择组的 JSON 请求中，字段名的英文字母不区分大小写，连字符仍需保留。例如 `Mode` 和 `mode` 等效，但 `logLevel` 不会修改 `log-level`。节点名称、路径和用户映射中的键保留原大小写。建议每个字段只写一次，更新后可通过 `GET /configs` 或 `GET /proxies/组名` 确认。只有在启动或重载时已启用 `sniffer`，才能用 `sniffing` 临时切换域名探测。
+
+调用控制器按名称访问节点、组或订阅时，对每个路径段单独做 URL 编码。空格用 `%20`，斜杠用 `%2F`，加号表示加号。建议不要同时使用 `a b` 和字面量 `a%20b` 这类只差转义的名字。与固定版相同，访问 `/proxies/a%2520b` 时可能选中 `a b`。通过 JSON 选择组成员时，`name` 直接写配置中的原名。
+
+获取代理列表时，节点有 `id`，代理组（含 `GLOBAL`）没有 `id`。按组名访问组、切换成员或关联列表里的同一个组。
 
 通过 `PATCH /configs` 可以即时修改 `port`、`socks-port`、`redir-port`、`tproxy-port`、`mixed-port`、`allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips` 和 `skip-auth-prefixes`。端口设为 `0` 关闭相应监听器，省略或传入 `null` 保留原值。空的允许列表会拒绝所有来源，空的免认证列表会恢复认证要求。普通 `PUT /configs` 保持当前默认监听设置，`PUT /configs?force=true` 和 `SIGHUP` 按完整配置重新应用。
 

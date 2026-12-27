@@ -17,42 +17,52 @@ from udp_cases import round_trip, udp_socket
 
 
 @contextmanager
-def port_relay(host, *, preserve_client_port=True):
+def port_relay(host, *, preserve_client_port=True, max_payload=None, single_port=False):
     with ExitStack() as resources:
-        backend = resources.enter_context(udp_socket(host))
-        aliases = [resources.enter_context(udp_socket(host)) for _ in range(20)]
+        aliases = [resources.enter_context(udp_socket(host)) for _ in range(1 if single_port else 20)]
         upstream, ready, proxy = available_ports(3, udp=True, dualstack=host != LOOPBACK)
         upstream_address = (host, upstream)
         selector = resources.enter_context(DefaultSelector())
-        for endpoint in (backend, *aliases):
+        for endpoint in aliases:
             selector.register(endpoint, EVENT_READ)
         first_peer = None
-        route = None
+        backends = {}
+        routes = {}
         changed = Event()
         source_changed = Event()
         received = Event()
         stopped = Event()
 
         def forward():
-            nonlocal first_peer, route
+            nonlocal first_peer
             while not stopped.is_set():
                 for event, _ in selector.select(0.05):
                     endpoint = event.fileobj
                     payload, peer = endpoint.recvfrom(65536)
-                    if endpoint is backend:
-                        if peer[:2] == upstream_address and route is not None:
-                            alias, client = route
+                    if max_payload is not None and len(payload) > max_payload:
+                        continue
+                    if endpoint in routes:
+                        if peer[:2] == upstream_address:
+                            alias, client = routes[endpoint]
                             alias.sendto(payload, client)
                         continue
                     if first_peer is None:
                         first_peer = endpoint, peer
                     received.set()
-                    route = endpoint, peer
-                    same_client = route[1] == first_peer[1]
+                    same_client = peer == first_peer[1]
                     if not same_client:
                         source_changed.set()
-                    if route[0] is not first_peer[0] and (same_client or not preserve_client_port):
+                    if endpoint is not first_peer[0] and (same_client or not preserve_client_port):
                         changed.set()
+                    # 跳端口时让服务端始终看见同一对端。单端口转发则隔离不同的
+                    # 来源，避免 TUIC 的 TCP 和 UDP 会话之间互相截走对方的回包。
+                    key = peer if single_port else None
+                    if key not in backends:
+                        backend = resources.enter_context(udp_socket(host))
+                        selector.register(backend, EVENT_READ)
+                        backends[key] = backend
+                    backend = backends[key]
+                    routes[backend] = endpoint, peer
                     backend.sendto(payload, upstream_address)
 
         worker = Thread(target=forward, daemon=True)

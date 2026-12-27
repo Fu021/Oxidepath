@@ -39,13 +39,23 @@ fn requested() -> &'static Notify {
 }
 
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static RECENT_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// 短连接可能在两个采样点之间全部结束。每增加一整组才更新一次峰值，
+/// 避免每条连接都写入第二个计数器。定时采样仍会记录当前连接数的精确值。
+fn record_burst(peak: &AtomicUsize, active: usize) {
+    if active.is_multiple_of(BURST) {
+        peak.fetch_max(active, Ordering::Relaxed);
+    }
+}
 
 /// Counts an accepted connection, which costs memory before it has a target to relay to.
 pub(crate) struct Client(());
 
 impl Client {
     pub(crate) fn new() -> Self {
-        CLIENTS.fetch_add(1, Ordering::Relaxed);
+        let active = CLIENTS.fetch_add(1, Ordering::Relaxed) + 1;
+        record_burst(&RECENT_PEAK, active);
         Self(())
     }
 }
@@ -90,6 +100,7 @@ pub(crate) async fn watch(manager: Arc<Manager>) {
         let asked = time::timeout(CHECK_INTERVAL, requested().notified())
             .await
             .is_ok();
+        peak = peak.max(RECENT_PEAK.swap(0, Ordering::Relaxed));
         let active = manager.active().max(CLIENTS.load(Ordering::Relaxed));
         peak = peak.max(active);
         let transferred = manager.transferred();
@@ -142,7 +153,25 @@ fn trim() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{BULK, QUIET, Traffic, burst_over};
+    use super::{AtomicUsize, BULK, BURST, Ordering, QUIET, Traffic, burst_over, record_burst};
+
+    #[test]
+    fn captures_short_bursts_between_samples() {
+        let recent = AtomicUsize::new(0);
+        for n in 1..BURST {
+            record_burst(&recent, n);
+        }
+        assert_eq!(recent.load(Ordering::Relaxed), 0);
+        for n in BURST..=500 {
+            record_burst(&recent, n);
+        }
+        record_burst(&recent, BURST);
+        let peak = recent.swap(0, Ordering::Relaxed);
+        assert_eq!(peak, 500 / BURST * BURST);
+        assert!(!burst_over(peak, 400));
+        assert!(burst_over(peak, 0));
+        assert!(!burst_over(recent.load(Ordering::Relaxed), 0));
+    }
 
     #[test]
     fn releases_once_a_bulk_transfer_goes_quiet() {

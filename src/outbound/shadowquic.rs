@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, quic, shadowquic, statistics::make_id},
+    tunnel::{BoxedProxyStream, Target, check_dialer_cycle, quic, shadowquic, statistics::make_id},
 };
 
 use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar};
@@ -217,11 +217,37 @@ impl ShadowQuic {
         })
     }
 
+    async fn endpoint(
+        &self,
+        address: SocketAddr,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> io::Result<Endpoint> {
+        let runtime = Arc::new(TokioRuntime);
+        let mut protocol = EndpointConfig::default();
+        protocol
+            .grease_quic_bit(false)
+            .supported_versions(self.versions.clone());
+        if let Some(relay) =
+            quic_socket(address, &self.id, &self.dialer_proxy, config, resolver).await?
+        {
+            return Endpoint::new_with_abstract_socket(
+                protocol,
+                None,
+                Box::new(socket::Relay(relay)),
+                runtime,
+            );
+        }
+        let socket = quic::udp_socket_with(address, self.dialing.socket_options())?;
+        Endpoint::new(protocol, None, socket, runtime)
+    }
+
     async fn session(
         &self,
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Live>> {
+        check_dialer_cycle(&self.id)?;
         let mut current = self.session.lock().await;
         if let Some(session) = current.as_ref()
             && session.reusable()
@@ -239,15 +265,7 @@ impl ShadowQuic {
         let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in addresses {
             let attempt = async {
-                let endpoint = endpoint(
-                    address,
-                    &self.dialer_proxy,
-                    &self.dialing,
-                    config,
-                    resolver,
-                    self.versions.clone(),
-                )
-                .await?;
+                let endpoint = self.endpoint(address, config, resolver).await?;
                 let connecting = endpoint
                     .connect_with(self.client.clone(), address, &self.server_name)
                     .map_err(io::Error::other)?;
@@ -380,27 +398,4 @@ impl Association {
             }
         }
     }
-}
-
-async fn endpoint(
-    address: SocketAddr,
-    dialer: &str,
-    dialing: &Dialing,
-    config: &Arc<Config>,
-    resolver: Option<&Arc<Resolver>>,
-    versions: Vec<u32>,
-) -> io::Result<Endpoint> {
-    let runtime = Arc::new(TokioRuntime);
-    let mut protocol = EndpointConfig::default();
-    protocol.grease_quic_bit(false).supported_versions(versions);
-    if let Some(relay) = quic_socket(address, dialer, config, resolver).await? {
-        return Endpoint::new_with_abstract_socket(
-            protocol,
-            None,
-            Box::new(socket::Relay(relay)),
-            runtime,
-        );
-    }
-    let socket = quic::udp_socket_with(address, dialing.socket_options())?;
-    Endpoint::new(protocol, None, socket, runtime)
 }

@@ -26,9 +26,10 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | Go `encoding/base64` | `go_base64.rs` 提供标准与 URL 字母表、有无填充四种解码，按 Go 非严格模式忽略换行并接受末位非零填充位，认证头、密钥、分享链接和传输载荷的解码都经由它。 |
 | `github.com/dlclark/regexp2` | `regexp2/` 移植 .NET 风格正则的解析、语法树化简、字节码生成和回溯执行，以及替换串展开，供 `DOMAIN-REGEX`、`PROCESS-*-REGEX`、代理组与订阅的名称筛选和 `proxy-name` 改名使用。`regexp2/unicode_tables.rs` 由 `compat/regexp2_unicode.go` 用固定版构建所用的 Go 工具链（Unicode 15.0.0）生成。 |
 | Go `regexp`（RE2） | `go_regexp/` 移植 Go 1.26 `regexp/syntax` 的解析器和 `ReplaceAllString`/`Expand`，按 Go 的规则校验语法、展开字符类与大小写折叠，再交给 `regex` crate 匹配，供 `override-expr` 的 `test`/`sub`、GeoSite 正则域名和 Hysteria2 Realm 名称模式使用。`go_regexp/tables.rs` 由 `compat/go_regexp_unicode.go` 生成，区间表与 `regexp2/` 共用。 |
+| Go `time.Time` | `go_time.rs` 统一控制器的 UTC 时间格式。代理与规则订阅、规则命中、连接和测速历史保留纳秒精度，省略小数末尾的零。 |
 | Go `net/url` | `go_url.rs` 移植 Go 1.26 `url.Parse`、`Userinfo.String`、`EscapedPath`、`ParseQuery` 与 `PathUnescape`，代理订阅的分享链接按它解析主机、端口、用户信息、片段和查询参数。 |
 | `common/structure/` | `config/structure.rs`。字段表 `config/structure/schema.rs` 由 `compat/structure_schema.py` 从固定版源码生成，节点、命名监听器、代理组和订阅在类型化解析前按它规范化键名与取值。 |
-| `listener/http/`、`listener/socks/`、`listener/mixed/` | `inbound/`。`inbound/http/head.rs` 按 Go 请求读取器的规则检查每个 HTTP 请求头，并跟踪请求体边界后再交给 hyper。 |
+| `listener/http/`、`listener/socks/`、`listener/mixed/` | `inbound/`。`inbound/http/head.rs` 按 Go 请求读取器的规则检查每个 HTTP 请求头，并跟踪请求体边界后再交给 hyper。首批数据消费完后，已确定长度的正文和分块数据直接读入 HTTP 解析器的缓冲，读到边界就交回首部或分块检查。保活等待时释放已经用完的大缓冲。 |
 | `listener/inbound/`、`listener.PatchInboundListeners` | `inbound/named.rs` 解析命名监听器。`runtime.rs` 管理按名称替换和移除的顺序，配置快照按实际绑定的 TCP、UDP 地址检查回环。 |
 | `component/ca/`、`component/ech/` 的服务端部分 | `inbound/tls.rs` 构建监听器和 HTTPS 控制器的 TLS 配置，处理客户端证书认证，读取 `ech-key`，并在握手时按文件修改时间重新加载证书对与 ECH 密钥（至多每 400 毫秒检查一次） |
 | `listener/sing_vless/`、`listener/trojan/`、`transport/vless/encryption/` | `inbound/vless.rs`、`inbound/trojan.rs`，VLESS 出入站共用 `tunnel/vless_encryption.rs` 与 `tunnel/vision.rs` |
@@ -69,7 +70,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `rules/bundle/`、`component/resource/` 的规则包回退 | `rules/provider/bundle.rs` 用 `sevenz-rust2` 读取 `BundleMRS.7z`，`rules/provider/mod.rs` 在本地缓存不可用时载入并写回缓存 |
 | `component/loopback/` | `outbound/loopback.rs` 为每个直连实例记录本地地址和端口，`tunnel/mod.rs` 的 TCP 拨号与 `inbound/socks5_udp.rs` 的 UDP 会话据此拒绝环路，登记随连接记录或会话释放 |
 | `dns/`、`component/resolver/`、`component/fakeip/` | `dns/legacy.rs` 在上游应答进入缓存前展开旧式记录内部的压缩域名，控制器与 DNS 监听器共用解析结果。命名 DNS 出站通过运行实例的弱引用为每条消息取得当前快照，避免重载后沿用旧解析器。 |
-| `hub/route/` | `controller.rs` 注册控制器路由。`controller/dns_query.rs` 处理上游查询，`controller/dns_query/` 负责域名、资源记录和 EDNS 文本转换。控制器、DNS 调试日志与上游过滤器共用 `dns/qtype.rs` 的类型表。 |
+| `hub/route/` | `controller.rs` 注册控制器路由。`controller/methods.rs` 处理未匹配的方法，`controller/names.rs` 还原路径中的资源名称。查看单个订阅成员和测速只取该节点的引用。`controller/dns_query.rs` 处理上游查询，`controller/dns_query/` 负责域名、资源记录和 EDNS 文本转换。控制器、DNS 调试日志与上游过滤器共用 `dns/qtype.rs` 的类型表。 |
 | `component/profile/cachefile/` | `cachefile.rs` 只读解析 bbolt 和 MessagePack，启动时把 mihomo `cache.db` 导入尚不存在的 Oxidepath 状态文件 |
 | `component/updater/update_core.go` | `controller/upgrade.rs` 查询 Oxidepath 发布、校验并替换可执行文件，下载经 `rules/provider/remote.rs` 走规则并只信任 `outbound/tls.rs` 内嵌的 Mozilla 根证书 |
 | `ntp/`、`ntp/ntp/` | `ntp.rs` 保存时钟偏差并运行同步任务，经 `dns::proxy_datagram_exchange` 走拨号代理。协议时间戳与 rustls 证书检查通过 `ntp::unix_seconds` 和 `ntp::time_provider` 读取校正后的时间 |
@@ -77,9 +78,9 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 ## UDP 拨号链
 
-`outbound/packet.rs` 为 SOCKS5 的 UDP 前置代理和 DNS 上游提供相同的节点收发接口。调用方负责协议特有的回包校验。`outbound/socks5.rs` 在建立控制连接后按协商出的中继地址选择拨号路径。连续的 SOCKS5 前置代理按层封装地址头，最靠近本机的一跳可以使用直连套接字，也可以使用其他节点的 UDP 关联。
+`outbound/packet.rs` 为 SOCKS5、Shadowsocks、ShadowsocksR、Hysteria v1、Hysteria2、TUIC、ShadowQUIC、MASQUE、TrustTunnel HTTP/3 和 XHTTP HTTP/3 的 UDP 前置代理和 DNS 上游提供相同的节点收发接口。调用方负责协议特有的回包校验。`outbound/socks5.rs` 在建立控制连接后按协商出的中继地址选择拨号路径。连续的 SOCKS5 前置代理按层封装地址头，最靠近本机的一跳可以使用直连套接字，也可以使用其他节点的 UDP 关联。
 
-`inbound/socks5_udp.rs` 持有应用会话、控制连接和各跳的统计记录。经过普通路由的 UDP 请求仍检查节点和代理组的 UDP 开关。显式指定的 SOCKS5 出站拨号链按前置节点的实际协议能力建立关联。需要直接操作套接字的其他协议仍走单独的建链入口。
+`inbound/socks5_udp.rs` 持有应用会话、控制连接和各跳的统计记录。经过普通路由的 UDP 请求仍检查节点和代理组的 UDP 开关。显式指定的 SOCKS5、Shadowsocks 和 ShadowsocksR 出站拨号链按前置节点的实际协议能力建立关联。`outbound/datagram.rs` 中的固定目标连接校验回包来源和每层中继地址。Hysteria2 经前置代理跳端口时，`outbound/datagram/hopping.rs` 为 QUIC 保持单一逻辑对端，间隔到期后在下一次发包时重新选端口。`outbound/socks5/ports.rs` 只替换最内层地址的端口，回包必须匹配外层中继、目标 IP 和候选端口之一。允许上一个端口的回包晚到。SOCKS5 出站允许最内层中继改变回包源地址。Hysteria v1、Hysteria2、TUIC、ShadowQUIC、MASQUE 和 TrustTunnel 在进入会话池前检查当前拨号链，Hysteria2 的后台握手继承发起调用时的节点路径。这些协议只在指定拨号代理时才将报文通道包装成 QUIC 套接字。需要直接操作套接字的其他协议仍走单独的建链入口。
 
 ## WireGuard 设备启动与会话确认
 
@@ -124,6 +125,10 @@ Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 
 
 这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
 
+XHTTP 通过前置节点建立 HTTP/3 会话时，`outbound/xhttp/h3.rs` 的会话和各跳转发任务共同管理控制器里的 UDP 内层记录。会话的最后一个使用者离开或底层任务先退出时撤销记录。QUIC 的关闭帧仍由转发任务送出，排空期间不再把已关闭的内层连接列为活动连接。连接池中的会话由池和各请求共同持有。
+
+两份 QUIC 库在处理 ACK 时，用 `TinyVec` 暂存需要交给拥塞控制器的包号和长度。单次确认至多四个在途且需要确认的包时，记录直接放在当前调用的栈上。超过四个时自动扩展到堆，仍按包号顺序一次交给控制器。连接本身不保留这块空间。
+
 两份 QUIC 库的 `connection/send_buffer.rs` 使用相同的发送缓冲实现。顺序确认且没有待合并的乱序区间时，直接释放队首已确认的字节。连续读取从上次命中的分段开始，回退重传时仍可从队首查找。分段出队或首段缩短后，相应更新索引和流偏移。每个发送缓冲额外保存一个索引和一个偏移，在 64 位主机上合计 16 字节。
 
 `tunnel/bbr.rs` 按 mihomo 的 `transport/tuic/congestion_v2` 实现 BBR，Hysteria、Hysteria2、TUIC 和 ShadowQUIC 共用。每个数据报记录发出时的累计发送量和确认量，带宽由两次快照之间的速率得出，乱序、确认聚合和瓶颈变窄时的估计与固定版一致。上游 Quinn 的 BBR 按相邻两个包的间隔估计带宽，且估计值只升不降，线路稍有抖动就会发出数倍于实际带宽的数据。两份 QUIC 库为此在 `Controller` 上增加逐包接口 `on_packet_sent`、`on_packets` 和 `pacing_deadline`，自带的算法不受影响。接收端单条流允许的乱序缺口数从 1024 提高到与 quic-go 相同的 20000，超过上限的连接会被关闭。
@@ -133,6 +138,8 @@ Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 
 ## 时钟校正
 
 `vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。AEAD-2022 的 TCP 写端在写入受阻后只上报已加密的长度；上游按重试时的缓冲长度上报，转发层在等待期间读入的数据会因此丢失。发布到 crates.io 前需使用提供该接口的可发布依赖。
+
+AEAD-2022 的 UDP 收发在 `vendor/shadowsocks/src/relay/udprelay/aead_2022.rs`。发送空数据报时与普通包一样写入长度为零的可选填充字段，保持固定版逐跳流量统计。接收时继续按包内的填充长度读取。TCP 首包仍按原逻辑填充。
 
 AEAD-2022 的 TCP 读端在读取载荷时最多顺带接收下一条记录的长度字段和认证标签，共 18 字节。当前载荷一旦到齐就交付，下一条长度仍单独验证。载荷超过 1 KiB 且调用者的剩余空间足以容纳整条载荷和认证标签时，先直接读入该空间，验证成功后才推进已填充的位置。读到的载荷不完整时，先将收到的部分转入连接缓冲，再等待剩余数据。读端等待更多数据或遇到 EOF 时、写端刷新或关闭时，释放容量大于 1 KiB 的空缓冲。每个工作线程至多留一个容量不超过 65,569 字节的空缓冲供下一次读写复用。只收到部分字段、还有明文未交付或还有密文未写完时，缓冲仍归原连接。
 

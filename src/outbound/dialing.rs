@@ -37,11 +37,14 @@ impl Dialing {
         }
     }
 
-    pub(crate) fn view(&self, view: &mut serde_json::Value) {
-        view["interface"] = serde_json::json!(self.interface_name);
-        view["routing-mark"] = self.routing_mark.into();
-        view["tfo"] = self.tfo.into();
-        view["mptcp"] = self.mptcp.into();
+    /// 控制器保留配置中的有符号标记，不使用套接字设置里的 u32 转换结果。
+    pub(crate) fn view(&self) -> (&str, i64, bool, bool) {
+        (
+            &self.interface_name,
+            self.routing_mark,
+            self.tfo,
+            self.mptcp,
+        )
     }
 
     pub(crate) fn order_addresses(&self, addresses: &mut Vec<SocketAddr>) {

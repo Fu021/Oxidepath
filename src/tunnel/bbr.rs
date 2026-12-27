@@ -412,16 +412,25 @@ impl Bbr {
         if self.budget_at(elapsed) >= bytes {
             return now;
         }
-        let missing = u128::from(bytes.saturating_sub(self.budget)) * 1_000_000_000;
-        let wait = missing.div_ceil(u128::from(self.pacing_rate())) as u64;
+        let missing = bytes.saturating_sub(self.budget);
+        let rate = self.pacing_rate();
+        let wait = match missing.checked_mul(1_000_000_000) {
+            Some(ns) => ns.div_ceil(rate),
+            None => (u128::from(missing) * 1_000_000_000).div_ceil(u128::from(rate)) as u64,
+        };
         let at = self.paced_at + wait.max(MIN_PACING_DELAY);
         now + Duration::from_nanos(at.saturating_sub(elapsed).max(1_000))
     }
 
     fn budget_at(&self, now: u64) -> u64 {
-        let rate = u128::from(self.pacing_rate());
-        let earned = |time: u64| (rate * u128::from(time) / 1_000_000_000) as u64;
-        let burst = earned(MAX_BURST_DELAY).max(MAX_BURST_PACKETS * self.mtu);
+        let rate = self.pacing_rate();
+        let earned = |time: u64| match rate.checked_mul(time) {
+            Some(ns) => ns / 1_000_000_000,
+            None => (u128::from(rate) * u128::from(time) / 1_000_000_000) as u64,
+        };
+        // 4 ms 恰好整除一秒，先约掉公因子可避免每次收发都计算宽乘积。
+        const { assert!(1_000_000_000_u64.is_multiple_of(MAX_BURST_DELAY)) }
+        let burst = (rate / (1_000_000_000 / MAX_BURST_DELAY)).max(MAX_BURST_PACKETS * self.mtu);
         if self.paced_at == 0 {
             return burst;
         }

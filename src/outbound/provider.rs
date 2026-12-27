@@ -601,7 +601,17 @@ impl ProxyProvider {
         self.state.read().unwrap().entries.clone()
     }
 
-    pub fn members(&self) -> Vec<Member<'_>> {
+    /// 面板查看或测速单个节点时，只克隆目标，不复制整张订阅。
+    pub fn member(&self, name: &str) -> Option<Member<'_>> {
+        let state = self.state.read().unwrap();
+        let entry = state.entries.iter().find(|entry| entry.name() == name)?;
+        Some(Member::Provider {
+            entry: Arc::clone(entry),
+            provider: &self.name,
+        })
+    }
+
+    fn members(&self) -> Vec<Member<'_>> {
         self.entries()
             .into_iter()
             .map(|entry| Member::Provider {

@@ -41,10 +41,11 @@ use crate::{
     dns::Resolver,
     tunnel::{
         BoxedProxyStream, Target, buffer, dial_endpoint_with, dial_via_proxy, go_http2, quic,
+        statistics::SessionEnd,
     },
 };
 
-use super::{Dialing, datagram::quic_socket, reality, tls, v2ray_http::escape_path};
+use super::{Dialing, datagram::DatagramTransport, reality, tls, v2ray_http::escape_path};
 use h3::H3Endpoint;
 use layout::{Fields, Layout, LayoutOptions};
 
@@ -220,17 +221,33 @@ impl Dialer {
         address: SocketAddr,
         tls: &quinn::ClientConfig,
         name: &str,
-    ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
-        let Some((_, proxy)) = &self.proxy else {
-            let endpoint = quic::client_endpoint_with(address, self.dialing.socket_options())?;
-            return quic::connect_endpoint(endpoint, tls, address, name).await;
+    ) -> io::Result<(quinn::Endpoint, quinn::Connection, Box<[SessionEnd]>)> {
+        let (endpoint, records) = if let Some((owner, proxy)) = &self.proxy {
+            let path = DatagramTransport::open_outbound(
+                address,
+                owner,
+                proxy,
+                &self.config,
+                self.resolver.as_ref(),
+                self.dialing.socket_options(),
+            )
+            .await?;
+            let records = match &path {
+                DatagramTransport::Chain(path) => path.datagrams.session_ends(),
+                DatagramTransport::Direct(_) => Box::default(),
+            };
+            (
+                quic::relayed_endpoint(path.into_quic_socket(address))?,
+                records,
+            )
+        } else {
+            (
+                quic::client_endpoint_with(address, self.dialing.socket_options())?,
+                Box::default(),
+            )
         };
-        let socket = quic_socket(address, proxy, &self.config, self.resolver.as_ref()).await?;
-        let endpoint = match socket {
-            Some(socket) => quic::relayed_endpoint(socket)?,
-            None => quic::client_endpoint(address, None)?,
-        };
-        quic::connect_endpoint(endpoint, tls, address, name).await
+        let (endpoint, connection) = quic::connect_endpoint(endpoint, tls, address, name).await?;
+        Ok((endpoint, connection, records))
     }
 }
 

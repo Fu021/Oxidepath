@@ -1086,22 +1086,33 @@ impl Outbounds {
             )
     }
 
-    pub fn compatible_provider(&self, name: &str) -> Option<(&str, Vec<Member<'_>>)> {
-        if name == "default" {
-            return Some(("", self.default_members().map(Member::Named).collect()));
+    pub fn provider_group(&self, name: &str) -> Option<&Group> {
+        self.group(name)
+            .filter(|group| !group.implicit && !group.options.proxies.is_empty())
+    }
+
+    pub fn has_provider(&self, name: &str) -> bool {
+        name == "default"
+            || self.providers.contains_key(name)
+            || self.provider_group(name).is_some()
+    }
+
+    pub fn provider_member(&self, name: &str, member: &str) -> Option<Member<'_>> {
+        if let Some(provider) = self.providers.get(name) {
+            return provider.member(member);
         }
-        let group = self.group(name)?;
-        (!group.implicit && !group.options.proxies.is_empty()).then(|| {
-            (
-                group.provider_test_url(),
-                group
-                    .options
-                    .proxies
-                    .iter()
-                    .map(|name| Member::Named(name))
-                    .collect(),
-            )
-        })
+        let found = if name == "default" {
+            self.default_members()
+                .find(|candidate| *candidate == member)
+        } else {
+            self.provider_group(name)?
+                .options
+                .proxies
+                .iter()
+                .map(String::as_str)
+                .find(|candidate| *candidate == member)
+        };
+        found.map(Member::Named)
     }
 
     pub fn group_members<'a>(&self, group: &'a Group) -> Vec<Member<'a>> {

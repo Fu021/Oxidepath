@@ -224,3 +224,48 @@ fn tracking_state_is_released_after_a_burst() {
     bbr.on_packets(later, 20_000 * MTU, &acked, &[], Duration::from_millis(50));
     assert!(bbr.sampler.tracked_capacity() <= 512);
 }
+
+#[test]
+fn delivery_rates_preserve_rounding_and_saturation() {
+    let limit = u64::MAX / 1_000_000_000;
+    for bytes in [0, 1, MTU, limit - 1, limit, limit + 1, u64::MAX] {
+        for nanos in [0, 1, 3, 1_000_001, 1_000_000_000, u64::MAX] {
+            let expected = u128::from(bytes) * 1_000_000_000 / u128::from(nanos.max(1)) * 8;
+            assert_eq!(
+                bandwidth(bytes, nanos),
+                u64::try_from(expected).unwrap_or(u64::MAX)
+            );
+        }
+    }
+}
+
+#[test]
+fn pacing_budget_and_deadline_match_full_width_products() {
+    let start = Instant::now();
+    let mut bbr = Config::new(0, Profile::Standard).build(start, MTU as u16, Duration::ZERO);
+    let limit = u64::MAX / 1_000_000_000;
+    bbr.paced_at = bbr.time(start);
+    bbr.budget = 7;
+    for bits in [0, 1, 100_000_007, 20_000_000_000, u64::MAX] {
+        bbr.pacing_rate = bits;
+        let rate = u128::from(bbr.pacing_rate());
+        let earned = |nanos: u64| (rate * u128::from(nanos) / 1_000_000_000) as u64;
+        let burst = earned(MAX_BURST_DELAY).max(MAX_BURST_PACKETS * bbr.mtu);
+        for nanos in [0, 1, 999_999, MAX_BURST_DELAY, 1_000_000_000] {
+            let now = start + Duration::from_nanos(nanos);
+            let expected = burst.min(7 + earned(nanos));
+            assert_eq!(bbr.budget_at(bbr.time(now)), expected);
+            for bytes in [7, MTU, 64 * MTU, limit, limit + 1] {
+                let when = if bytes <= expected {
+                    now
+                } else {
+                    let wait = (u128::from(bytes - 7) * 1_000_000_000).div_ceil(rate) as u64;
+                    now + Duration::from_nanos(
+                        wait.max(MIN_PACING_DELAY).saturating_sub(nanos).max(1_000),
+                    )
+                };
+                assert_eq!(bbr.deadline(now, bytes), when);
+            }
+        }
+    }
+}

@@ -41,6 +41,7 @@ from observations import same_value
 from datagram_socket_cases import exercise_datagram_socket_options
 from dial_families_cases import exercise_dial_families
 from dial_retry_cases import exercise_dial_retry
+from datagram_chain_cases import exercise_datagram_chain, exercise_quic_chain
 from socks5_dialer_cases import exercise_socks5_dialer
 from dialer_proxy_cases import (
     exercise_dialer_provider, exercise_dialer_proxy, exercise_dialer_proxy_metadata,
@@ -77,6 +78,10 @@ from age_cases import exercise_age
 from easytier_cases import exercise_easytier, exercise_easytier_config
 from dns_rule_set_cases import exercise_dns_rule_sets
 from dns_upstream_route_cases import exercise_dns_upstream_routes
+from controller_body_cases import exercise_controller_body
+from controller_route_cases import exercise_controller_routes
+from controller_name_cases import exercise_controller_names
+from controller_list_cases import exercise_controller_lists
 from controller_cases import (
     controller_proxy, exercise_controller, exercise_controller_dns, exercise_controller_runtime_settings,
     exercise_lan_configs, request as controller_request,
@@ -129,6 +134,7 @@ from hysteria2_obfs_cases import exercise_hysteria2_obfs
 from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
 from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
+from hysteria_v1_dialer_cases import exercise_hysteria_v1_dialer
 from hysteria_v1_hop_cases import exercise_hysteria_v1_hop
 from hysteria_v1_link_cases import exercise_hysteria_v1_links
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
@@ -212,6 +218,7 @@ from proxy_provider_cases import (
 from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from quic_dialer_cases import exercise_quic_dialer
+from quic_hop_cases import exercise_quic_hop_ports, exercise_quic_hop_sessions
 from quic_socket_cases import exercise_quic_socket_options
 from reject_drop_cases import exercise_reject_drop
 from reload_cases import available_ports, exercise_reload
@@ -221,6 +228,7 @@ from remote_provider_cases import (
 from rule_provider_cases import exercise_rule_providers
 from safe_paths_cases import exercise_safe_paths
 from provider_etag_redirect_cases import exercise_provider_etag_and_redirects
+from ss2022_datagram_cases import exercise_ss2022_datagrams
 from shadowsocks2022_cases import exercise_shadowsocks2022
 from shadowsocks_uot_cases import exercise_shadowsocks_uot
 from shadowsocks_cases import exercise_shadowsocks
@@ -1191,6 +1199,10 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_lan_configs, binary, running_proxy))
     results.update(steady(exercise_controller_runtime_settings, binary, running_proxy))
+    results.update(steady(exercise_controller_lists, binary, running_service))
+    results.update(steady(exercise_controller_names, binary, running_service))
+    results.update(steady(exercise_controller_routes, binary, running_service))
+    results.update(steady(exercise_controller_body, binary, running_service))
     results.update(steady(exercise_connections, binary, running_proxy, open_local, socks_request, socks_address
     ))
     results.update(steady(exercise_memory, binary, running_proxy))
@@ -1226,6 +1238,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_dialer_proxy_metadata, binary, running_service))
     results.update(steady(exercise_dialer_proxy_udp, binary, reference, running_service, socks_address))
     results.update(steady(exercise_socks5_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_datagram_chain, binary, reference, running_service, socks_address))
     results.update(steady(exercise_dialer_provider, binary, running_service))
     results.update(steady(exercise_dialer_proxy_shadowsocks, binary, reference, running_service, socks_address))
     results.update(steady(exercise_dialer_proxy_ss_plugins, binary, reference, running_service, socks_address))
@@ -1239,6 +1252,9 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_vision_dialer, binary, reference, running_service, socks_address))
     results.update(steady(exercise_xhttp_dialer, binary, reference, xhttp_h3_fixture, running_service, socks_address))
     results.update(steady(exercise_quic_dialer, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_quic_chain, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_quic_hop_ports, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_quic_hop_sessions, binary, reference, running_service, socks_address))
     results.update(steady(exercise_sniffer, binary, running_service, check_config))
     results.update(steady(exercise_sniffer_named, binary, reference, running_service))
     results.update(steady(exercise_sniffer_quic, binary, reference, running_service, socks_address))
@@ -1302,6 +1318,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_anytls_shadowtls, binary, reference, running_service, check_config, socks_address,
     ))
     results.update(steady(exercise_hysteria_v1, binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria_v1_dialer, binary, reference, hysteria_v1, running_service, socks_address))
     results.update(steady(exercise_hysteria_v1_hop, binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(steady(exercise_hysteria_v1_links, binary, hysteria_v1, running_service, socks_address))
     results.update(wireguard_suite(binary, reference, wireguard_fixture))
@@ -1398,6 +1415,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_shadowsocks, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_ss_socket_options, binary, reference))
     results.update(steady(exercise_snell_socket_options, binary, reference))
+    results.update(steady(exercise_ss2022_datagrams, binary, reference, running_service, socks_address))
     results.update(steady(exercise_shadowsocks2022, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_shadowsocks_uot, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_shadowsocks_plugins, binary, reference, running_service, check_config, socks_address))

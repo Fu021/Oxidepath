@@ -415,7 +415,9 @@ impl TrustTunnel {
         for address in addresses {
             let attempt = async {
                 let endpoint =
-                    match quic_socket(address, &self.dialer_proxy, config, resolver).await? {
+                    match quic_socket(address, &self.id, &self.dialer_proxy, config, resolver)
+                        .await?
+                    {
                         Some(socket) => quic::relayed_endpoint(socket)?,
                         None => quic::client_endpoint_with(address, self.dialing.socket_options())?,
                     };

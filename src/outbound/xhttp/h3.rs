@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_rustls::rustls::{ClientConfig, version::TLS13};
 
-use crate::tunnel::{Target, buffer};
+use crate::tunnel::{Target, buffer, statistics::SessionEnd};
 
 use super::{
     BUFFER_SIZE, Client, Dialer, Mode, RequestBody, RequestKind, Requests, http1_upload, invalid,
@@ -99,7 +99,7 @@ impl H3Endpoint {
         let mut error = None;
         for address in addresses {
             match dialer.quic(address, &tls, &self.servername).await {
-                Ok((endpoint, connection)) => {
+                Ok((endpoint, connection, records)) => {
                     let (mut driver, sender) =
                         h3::client::new(h3_quinn::Connection::new(connection.clone()))
                             .await
@@ -112,6 +112,7 @@ impl H3Endpoint {
                         connection,
                         driver,
                         _endpoint: endpoint,
+                        _records: records,
                     };
                     return Ok((Arc::new(session), address.ip().to_canonical()));
                 }
@@ -127,6 +128,8 @@ pub(super) struct Session {
     connection: quinn::Connection,
     driver: JoinHandle<()>,
     _endpoint: quinn::Endpoint,
+    // 复用时所有请求共用这一组登记。最后一个使用者结束后 QUIC 仍可排空关闭帧。
+    _records: Box<[SessionEnd]>,
 }
 
 impl Drop for Session {

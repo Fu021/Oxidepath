@@ -116,11 +116,14 @@ impl HealthHistory {
         self.0.write().unwrap().record(url, delay, expected);
     }
 
-    pub fn view(&self, proxy: &mut serde_json::Value) {
+    /// 一次读取同一节点的总体状态、历史和按 URL 分类的结果。
+    pub(crate) fn view(&self) -> (bool, serde_json::Value, serde_json::Value) {
         let history = self.0.read().unwrap();
-        proxy["alive"] = history.overall.is_alive().into();
-        proxy["history"] = serde_json::json!(history.overall.history);
-        proxy["extra"] = serde_json::json!(history.by_url);
+        (
+            history.overall.is_alive(),
+            serde_json::json!(history.overall.history),
+            serde_json::json!(history.by_url),
+        )
     }
 
     pub fn status(&self, url: &str) -> (bool, u16) {
@@ -186,8 +189,7 @@ impl CheckSchedule {
 
 impl History {
     fn record(&mut self, url: &str, delay: u16, expected: bool) {
-        let time = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        let time = crate::go_time::rfc3339_nano(std::time::SystemTime::now());
         self.overall.push(Delay {
             time: time.clone(),
             delay,

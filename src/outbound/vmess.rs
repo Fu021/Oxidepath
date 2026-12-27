@@ -288,6 +288,10 @@ impl Vmess {
         matches!(&self.transport, Transport::Websocket(client) if client.sends_early_data())
     }
 
+    pub(super) fn fixed_udp_target(&self) -> bool {
+        self.encoding == PacketEncoding::Fixed
+    }
+
     pub fn xudp(&self) -> bool {
         self.encoding == PacketEncoding::Xudp
     }

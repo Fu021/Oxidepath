@@ -55,7 +55,11 @@ impl PortHopping {
         *self.ports.choose(&mut rand::rng()).unwrap()
     }
 
-    fn next_interval(&self) -> Duration {
+    pub(crate) fn allows(&self, port: u16) -> bool {
+        self.ports.binary_search(&port).is_ok()
+    }
+
+    pub(crate) fn next_interval(&self) -> Duration {
         rand::rng().random_range(self.interval.clone())
     }
 }
@@ -118,9 +122,7 @@ impl AsyncUdpSocket for Socket {
                 return Poll::Ready(Ok(0));
             }
             let source = metadata[0].addr;
-            if source.ip() == self.logical.ip()
-                && self.hopping.ports.binary_search(&source.port()).is_ok()
-            {
+            if source.ip() == self.logical.ip() && self.hopping.allows(source.port()) {
                 metadata[0].addr = self.logical;
                 return Poll::Ready(Ok(1));
             }

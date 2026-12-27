@@ -15,7 +15,7 @@ def request(port, path, method="GET", headers=None, value=None, *, cors=False):
     headers = dict(AUTH if headers is None else headers)
     body = None
     if value is not None:
-        body = json.dumps(value).encode()
+        body = value if isinstance(value, bytes) else json.dumps(value).encode()
         headers["Content-Type"] = "application/json"
     connection = http.client.HTTPConnection(LOOPBACK, port, timeout=TIMEOUT)
     try:

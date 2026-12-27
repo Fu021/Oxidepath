@@ -29,7 +29,7 @@ use tokio_rustls::rustls::{
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, quic, statistics::make_id},
+    tunnel::{BoxedProxyStream, Target, check_dialer_cycle, quic, statistics::make_id},
 };
 
 use super::{
@@ -259,7 +259,7 @@ impl Masque {
                     .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
                 let runtime = Arc::new(TokioRuntime);
                 let endpoint = if let Some(socket) =
-                    quic_socket(address, &self.dialer_proxy, config, resolver).await?
+                    quic_socket(address, &self.id, &self.dialer_proxy, config, resolver).await?
                 {
                     Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)?
                 } else {
@@ -284,6 +284,7 @@ impl Masque {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
+        check_dialer_cycle(&self.id)?;
         let connect = async {
             match &self.transport {
                 Transport::L4(l4) => self.connect_l4(l4, target, config, resolver).await,
@@ -298,6 +299,7 @@ impl Masque {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
+        check_dialer_cycle(&self.id)?;
         match &self.transport {
             Transport::ConnectIp(ip) => ip.associate(self, config, resolver).await,
             Transport::L4(_) => Err(io::ErrorKind::Unsupported.into()),

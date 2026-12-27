@@ -67,7 +67,7 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 | **Outbound only** | ShadowsocksR, Hysteria v1, WireGuard (including AmneziaWG), OpenVPN, MASQUE, SSH, GOST Relay, EasyTier, ZeroTier, Tailscale |
 | **Transports and camouflage** | TLS, REALITY, Vision, ECH, WebSocket, gRPC, XHTTP, ShadowTLS, ResTLS, JLS, and multiplexing. Available combinations depend on the protocol |
 | **System integration** | Linux TUN, transparent proxying (REDIRECT and TPROXY), port forwarding |
-| **Routing** | Domain, IP, GeoSite, GeoIP, ASN, process, rule-set, logical, and sub-rules, with manual, latency-tested, failover, and load-balancing groups and outbound chains via `dialer-proxy` |
+| **Routing** | Domain, IP, GeoSite, GeoIP, ASN, process, rule-set, logical, and sub-rules, with manual, latency-tested, failover, and load-balancing groups and outbound chains via `dialer-proxy`, including UDP forwarding for SOCKS5, Shadowsocks and ShadowsocksR, plus QUIC connections for Hysteria2, TUIC, ShadowQUIC and TrustTunnel |
 | **DNS** | UDP, TCP, DoT, DoH, and DoQ upstreams, domain-based routing, fake-IP, redir-host, and upstream queries through the controller |
 | **Subscriptions and control** | Proxy subscriptions, YAML, text, and MRS rule sets, a REST and WebSocket controller, external dashboards, and live config reloads |
 

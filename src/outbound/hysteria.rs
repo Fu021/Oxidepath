@@ -8,7 +8,7 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target,
+        Target, check_dialer_cycle,
         hysteria::{self, Association, Client, Dialer, PortHopping, Session},
         quic,
         statistics::make_id,
@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     Dialing, HealthHistory,
-    datagram::{quic_datagram, quic_socket},
+    datagram::{hopping_datagram, quic_socket},
     group::invalid,
     hysteria2::{bandwidth, range_argument},
     tls,
@@ -201,6 +201,7 @@ impl Hysteria {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
+        check_dialer_cycle(&self.id)?;
         self.client
             .session(Box::pin(async {
                 let mut addresses = config
@@ -226,7 +227,8 @@ impl Hysteria {
                 for address in addresses.into_iter().map(crate::egress::convert_ip4p) {
                     let (address, relay) = if self.ports.is_empty() {
                         let relay =
-                            quic_socket(address, &self.dialer_proxy, config, resolver).await?;
+                            quic_socket(address, &self.id, &self.dialer_proxy, config, resolver)
+                                .await?;
                         (address, relay)
                     } else {
                         let hopping = match PortHopping::parse(&self.ports, self.hop_interval) {
@@ -239,13 +241,23 @@ impl Hysteria {
                         let config = Arc::clone(config);
                         let resolver = resolver.cloned();
                         let dialer = self.dialer_proxy.clone();
+                        let owner = self.id.clone();
                         let (address, relay) = hopping
                             .socket(address, move |remote| {
                                 let config = Arc::clone(&config);
                                 let resolver = resolver.clone();
                                 let dialer = dialer.clone();
+                                let owner = owner.clone();
                                 async move {
-                                    quic_datagram(remote, &dialer, &config, resolver.as_ref()).await
+                                    hopping_datagram(
+                                        remote,
+                                        address.port(),
+                                        &owner,
+                                        &dialer,
+                                        &config,
+                                        resolver.as_ref(),
+                                    )
+                                    .await
                                 }
                             })
                             .await?;

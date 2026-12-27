@@ -762,7 +762,7 @@ impl Config {
             settings.ipv6 = ipv6;
         }
         if let Some(sniffing) = patch.sniffing {
-            settings.sniffing = sniffing;
+            settings.sniffing = self.sniffer.enabled && sniffing;
         }
         drop(settings);
         let mut dialing = self.dialing.write().unwrap();

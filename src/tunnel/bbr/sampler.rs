@@ -7,7 +7,12 @@ const IDLE_PACKETS: usize = 64;
 
 /// Bits per second for `bytes` delivered within `time` nanoseconds.
 pub(super) fn bandwidth(bytes: u64, time: u64) -> u64 {
-    let rate = u128::from(bytes) * SECOND / u128::from(time.max(1)) * 8;
+    // 速率先按字节取整再转为比特。只有超出 64 位乘积的样本才需要宽除法。
+    let time = time.max(1);
+    if let Some(scaled) = bytes.checked_mul(SECOND as u64) {
+        return (scaled / time).saturating_mul(8);
+    }
+    let rate = u128::from(bytes) * SECOND / u128::from(time) * 8;
     u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
@@ -180,10 +185,11 @@ impl SentPackets {
             return;
         };
         let index = index as usize;
-        if index < self.states.len() {
-            return;
+        match index.cmp(&self.states.len()) {
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Equal => {}
+            std::cmp::Ordering::Greater => self.states.resize(index, SentState::default()),
         }
-        self.states.resize(index, SentState::default());
         self.states.push_back(state);
     }
 
@@ -196,10 +202,12 @@ impl SentPackets {
     }
 
     fn forget_before(&mut self, packet: u64) {
-        while let Some(state) = self.states.front() {
-            if self.first >= packet && state.size != 0 {
-                break;
-            }
+        let skip = packet
+            .saturating_sub(self.first)
+            .min(self.states.len() as u64);
+        self.states.drain(..skip as usize);
+        self.first += skip;
+        while self.states.front().is_some_and(|state| state.size == 0) {
             self.states.pop_front();
             self.first += 1;
         }
@@ -432,5 +440,45 @@ impl BandwidthSampler {
     #[cfg(test)]
     pub(super) fn tracked_capacity(&self) -> usize {
         self.packets.states.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_a_batch_skips_gaps_without_renumbering_later_packets() {
+        let mut entries = SentPackets::default();
+        for n in [10, 11, 15, 16, 21] {
+            entries.insert(
+                n,
+                SentState {
+                    size: n as u32,
+                    ..SentState::default()
+                },
+            );
+        }
+        entries.insert(16, SentState::default());
+        entries.forget_before(12);
+        assert_eq!(entries.first, 15);
+        assert!(entries.get(11).is_none());
+        assert!(entries.get(14).is_none());
+        assert_eq!(entries.get(15).unwrap().size, 15);
+        entries.forget_before(13);
+        assert_eq!(entries.get(16).unwrap().size, 16);
+        entries.forget_before(20);
+        assert_eq!(entries.first, 21);
+        assert_eq!(entries.get(21).unwrap().size, 21);
+        entries.forget_before(80);
+        assert!(entries.states.is_empty());
+        entries.insert(
+            81,
+            SentState {
+                size: 1234,
+                ..SentState::default()
+            },
+        );
+        assert_eq!(entries.get(81).unwrap().size, 1234);
     }
 }

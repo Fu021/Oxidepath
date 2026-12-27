@@ -1,4 +1,4 @@
-use std::error::Error;
+use std::{borrow::Cow, error::Error};
 
 use super::{Match, RuleContext, RuleSources};
 
@@ -66,8 +66,8 @@ impl Logical {
         })
     }
 
-    pub(super) fn description(&self) -> (&'static str, String) {
-        (self.operator.kind(), self.payload.clone())
+    pub(super) fn description(&self) -> (&'static str, Cow<'_, str>) {
+        (self.operator.kind(), Cow::Borrowed(&self.payload))
     }
 
     pub(super) async fn matches(

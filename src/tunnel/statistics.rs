@@ -148,6 +148,25 @@ impl Serialize for Metadata {
     }
 }
 
+// 两条链均从实际出站向外列到最外层组。查询或推送连接列表时直接写入
+// 序列化器，不为每条连接额外分配两个临时数组。
+enum Chain<'a> {
+    Proxies(&'a str, &'a [String]),
+    Providers(&'a str, usize),
+}
+
+impl Serialize for Chain<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Proxies(proxy, groups) => serializer
+                .collect_seq(std::iter::once(proxy).chain(groups.iter().rev().map(String::as_str))),
+            Self::Providers(name, depth) => {
+                serializer.collect_seq(std::iter::once(name).chain(std::iter::repeat_n("", depth)))
+            }
+        }
+    }
+}
+
 impl Serialize for Connection {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let fields = self
@@ -155,8 +174,7 @@ impl Serialize for Connection {
             .get_or_init(|| {
                 Ok(SnapshotFields {
                     metadata: to_raw_value(&self.metadata)?,
-                    start: chrono::DateTime::<chrono::Utc>::from(self.start)
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    start: crate::go_time::rfc3339_nano(self.start),
                 })
             })
             .as_ref()
@@ -166,11 +184,8 @@ impl Serialize for Connection {
             .rule
             .as_ref()
             .map_or(("", ""), |(rule, payload)| (*rule, payload.as_str()));
-        let chains = std::iter::once(self.metadata.proxy.as_str())
-            .chain(self.metadata.groups.iter().rev().map(String::as_str))
-            .collect::<Vec<_>>();
-        let mut provider_chains = vec![""; chains.len()];
-        provider_chains[0] = &self.metadata.provider;
+        let chains = Chain::Proxies(&self.metadata.proxy, &self.metadata.groups);
+        let provider_chains = Chain::Providers(&self.metadata.provider, self.metadata.groups.len());
         let mut object = serializer.serialize_struct("Connection", 9)?;
         object.serialize_field("id", &self.id)?;
         object.serialize_field("metadata", &fields.metadata)?;
@@ -332,6 +347,10 @@ impl DialReport {
 }
 
 impl Manager {
+    fn unregister(&self, connection: &Connection) {
+        self.connections.lock().unwrap().remove(&connection.id);
+    }
+
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
         crate::logging::subscribe()
     }
@@ -434,12 +453,12 @@ impl Manager {
         })
     }
 
-    /// The number of tracked connections.
     /// Bytes relayed in both directions since startup.
     pub(crate) fn transferred(&self) -> u64 {
         self.upload.load(Ordering::Relaxed) + self.download.load(Ordering::Relaxed)
     }
 
+    /// The number of tracked connections.
     pub(crate) fn active(&self) -> usize {
         self.connections.lock().unwrap().len()
     }
@@ -495,6 +514,16 @@ impl Uploads {
 }
 
 impl Guard {
+    /// 内层连接的实际使用期可以短于底层套接字的排空期。会话或转发任务
+    /// 任一先结束就撤销登记，不向仍在发送关闭帧的转发任务发取消信号。
+    pub(crate) fn session_end(&self) -> SessionEnd {
+        debug_assert!(!self.count_global);
+        SessionEnd {
+            manager: Arc::clone(&self.manager),
+            connection: Arc::clone(&self.connection),
+        }
+    }
+
     pub(crate) fn uploads(&self) -> Uploads {
         Uploads {
             manager: self.count_global.then(|| Arc::clone(&self.manager)),
@@ -527,11 +556,18 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.manager
-            .connections
-            .lock()
-            .unwrap()
-            .remove(&self.connection.id);
+        self.manager.unregister(&self.connection);
+    }
+}
+
+pub(crate) struct SessionEnd {
+    manager: Arc<Manager>,
+    connection: Arc<Connection>,
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        self.manager.unregister(&self.connection);
     }
 }
 
@@ -578,5 +614,30 @@ impl<Stream: AsyncWrite + Unpin, Meter: Borrow<Guard> + Unpin> AsyncWrite
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Chain;
+
+    #[test]
+    fn connection_chains_are_aligned_from_leaf_to_outermost_group() {
+        use serde_json::{json, to_value};
+
+        let groups = ["Outer".to_owned(), "Inner".to_owned()];
+        assert_eq!(
+            to_value(Chain::Proxies("Node", &groups)).unwrap(),
+            json!(["Node", "Inner", "Outer"])
+        );
+        assert_eq!(
+            to_value(Chain::Providers("Source", groups.len())).unwrap(),
+            json!(["Source", "", ""])
+        );
+        assert_eq!(
+            to_value(Chain::Proxies("DIRECT", &[])).unwrap(),
+            json!(["DIRECT"])
+        );
+        assert_eq!(to_value(Chain::Providers("", 0)).unwrap(), json!([""]));
     }
 }

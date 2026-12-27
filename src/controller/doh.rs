@@ -25,7 +25,7 @@ pub(super) async fn respond(config: &Config, runtime: &Runtime, request: Request
             .strip_prefix(endpoint)
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
     {
-        return (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
+        return super::methods::not_found();
     }
 
     let snapshot = runtime.snapshot();

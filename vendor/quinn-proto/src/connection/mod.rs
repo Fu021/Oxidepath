@@ -1557,7 +1557,8 @@ impl Connection {
 
         let prior_in_flight = self.path.in_flight.bytes;
         let tracks_packets = self.path.congestion.tracks_packets();
-        let mut acked_packets = Vec::new();
+        // Only live until report_packets. Larger ACK batches can spill without truncation.
+        let mut acked_packets = tinyvec::TinyVec::<[(u64, u64); 4]>::new();
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {

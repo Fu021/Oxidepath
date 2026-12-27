@@ -10,7 +10,7 @@ use std::{
 use serde::Deserialize;
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
-use crate::{runtime::Snapshot, tunnel::statistics::make_id};
+use crate::runtime::Snapshot;
 
 use super::{
     ExpectedStatus, HealthHistory, Member, Policy, Probe,
@@ -131,7 +131,6 @@ struct FailedState {
 pub(crate) struct Group {
     pub options: GroupOptions,
     pub members: Vec<String>,
-    pub id: String,
     pub health: HealthHistory,
     pub implicit: bool,
     pub filters: Filters,
@@ -156,7 +155,6 @@ impl Group {
             options,
             members,
             implicit,
-            id: make_id(),
             health: HealthHistory::default(),
             filters,
             load_balance,

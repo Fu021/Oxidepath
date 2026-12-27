@@ -2,6 +2,8 @@
 
 use std::{io, net::SocketAddr, sync::Arc};
 
+use futures_util::future::BoxFuture;
+
 use super::{
     AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
     MieruAssociation, MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation,
@@ -37,6 +39,17 @@ pub(crate) enum PacketTransport {
 }
 
 impl PacketTransport {
+    // 经前置节点打开的报文通道还可继续拨号。只在递归边界把 future 装箱，
+    // 让需要在新任务中完成握手的出站也能独立确定 Send 约束。
+    pub(super) fn relay<'a>(
+        config: &'a Arc<Config>,
+        routed: Option<&'a Arc<Resolver>>,
+        entry: &'a Entry,
+        address: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<Self>> {
+        Box::pin(Self::open(config, routed, entry, address))
+    }
+
     pub(crate) async fn open(
         config: &Arc<Config>,
         routed: Option<&Arc<Resolver>>,

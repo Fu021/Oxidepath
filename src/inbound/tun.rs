@@ -559,7 +559,11 @@ impl Config {
             next.exclude_uid_range = exclude_uid_range;
             uid_changed = true;
         }
-        if uid_changed {
+        // 禁用时控制器仍保存并回显范围原文。启用时即使补丁没有再写 UID，
+        // 也要先校验此前保存的各项，不能带着空的排除列表创建路由。
+        if !next.enable {
+            next.uid_exclusions.clear();
+        } else if uid_changed || !self.enable {
             next.uid_exclusions = route::uid_exclusions(
                 &next.include_uid,
                 &next.include_uid_range,
@@ -832,13 +836,7 @@ impl RawTun {
                 &self.exclude_uid_range,
             )?
         } else {
-            route::uid_exclusions(
-                &self.include_uid,
-                &self.include_uid_range,
-                &self.exclude_uid,
-                &self.exclude_uid_range,
-            )
-            .unwrap_or_default()
+            Vec::new()
         };
         Ok(Config {
             enable: self.enable,
@@ -1396,6 +1394,32 @@ async fn serve_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_ranges_are_retained_and_rechecked_on_enable() {
+        fn patch(data: serde_json::Value) -> Patch {
+            serde_json::from_value(data).unwrap()
+        }
+
+        for key in ["include-uid-range", "exclude-uid-range"] {
+            let raw: RawTun = serde_json::from_value(serde_json::json!({key: [""]})).unwrap();
+            let initial = raw.parse(&RawDnsConfig::default(), false).unwrap();
+            let enable = || patch(serde_json::json!({"enable": true}));
+            assert!(initial.patched(enable()).is_err());
+            let saved = initial
+                .patched(patch(serde_json::json!({key: ["1008:1012", ""]})))
+                .unwrap();
+            assert_eq!(
+                saved.controller(None)[key],
+                serde_json::json!(["", "1008:1012"])
+            );
+            assert!(saved.patched(enable()).is_err());
+            let fixed = saved
+                .patched(patch(serde_json::json!({key: ["1008:1012"]})))
+                .unwrap();
+            assert!(!fixed.patched(enable()).unwrap().uid_exclusions.is_empty());
+        }
+    }
 
     #[test]
     fn tun_patch_keeps_omitted_fields_and_resets_enable() {

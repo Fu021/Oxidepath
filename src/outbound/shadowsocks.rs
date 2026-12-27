@@ -401,8 +401,9 @@ impl Shadowsocks {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<ShadowsocksAssociation> {
-        let socket = DatagramTransport::open_with(
+        let socket = DatagramTransport::open_outbound(
             address,
+            &self.id,
             &self.dialer_proxy,
             config,
             resolver,

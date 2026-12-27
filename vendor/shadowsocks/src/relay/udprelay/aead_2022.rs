@@ -74,10 +74,7 @@ use crate::{
         CipherKind,
         v2::udp::{ChaCha20Poly1305Cipher, UdpCipher},
     },
-    relay::{
-        get_aead_2022_padding_size,
-        socks5::{Address, Error as Socks5Error},
-    },
+    relay::socks5::{Address, Error as Socks5Error},
 };
 
 use super::options::UdpSocketControlData;
@@ -415,7 +412,6 @@ pub fn encrypt_client_payload_aead_2022(
     payload: &[u8],
     dst: &mut BytesMut,
 ) {
-    let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
     let require_eih = method_support_eih(method) && !identity_keys.is_empty();
     let eih_size = if require_eih { identity_keys.len() * 16 } else { 0 };
@@ -428,7 +424,6 @@ pub fn encrypt_client_payload_aead_2022(
             + 1
             + 8
             + 2
-            + padding_size
             + addr.serialized_len()
             + payload.len()
             + method.tag_len(),
@@ -504,12 +499,9 @@ pub fn encrypt_client_payload_aead_2022(
 
     dst.put_u8(CLIENT_SOCKET_TYPE);
     dst.put_u64(get_now_timestamp());
-    dst.put_u16(padding_size as u16);
-    if padding_size > 0 {
-        unsafe {
-            dst.advance_mut(padding_size);
-        }
-    }
+    // UDP always carries a destination, including when forwarding an empty datagram.
+    // Match the reference's zero-length optional padding for both directions.
+    dst.put_u16(0);
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 
@@ -597,11 +589,10 @@ pub fn encrypt_server_payload_aead_2022(
     payload: &[u8],
     dst: &mut BytesMut,
 ) {
-    let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
 
     dst.reserve(
-        nonce_size + 8 + 8 + 1 + 8 + 8 + 2 + padding_size + addr.serialized_len() + payload.len() + method.tag_len(),
+        nonce_size + 8 + 8 + 1 + 8 + 8 + 2 + addr.serialized_len() + payload.len() + method.tag_len(),
     );
 
     // Generate IV
@@ -621,12 +612,7 @@ pub fn encrypt_server_payload_aead_2022(
     dst.put_u8(SERVER_SOCKET_TYPE);
     dst.put_u64(get_now_timestamp());
     dst.put_u64(control.client_session_id);
-    dst.put_u16(padding_size as u16);
-    if padding_size > 0 {
-        unsafe {
-            dst.advance_mut(padding_size);
-        }
-    }
+    dst.put_u16(0); // UDP padding length
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 

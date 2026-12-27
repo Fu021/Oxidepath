@@ -184,7 +184,7 @@ impl Client {
         };
         let (complete, result) = watch::channel(None);
         let deadline = Instant::now() + handshake_timeout;
-        let dial = dial();
+        let dial = super::inherit_dialer_path(dial());
         let task = tokio::spawn(async move {
             let result = match timeout_at(deadline, dial).await {
                 Ok(result) => result.map_err(|error| go_error::socket_error(error, None)),
@@ -732,4 +732,29 @@ pub(crate) fn decode_varint(bytes: &[u8]) -> u64 {
         .fold(u64::from(bytes[0] & 0x3f), |value, byte| {
             (value << 8) | u64::from(*byte)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_handshake_keeps_the_callers_dialer_path() {
+        use crate::tunnel::{check_dialer_cycle, with_dialer_path};
+        for timeout in [None, Some(Duration::from_secs(2))] {
+            let client = Client::new(timeout);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let dial = client.session(|| async move {
+                tx.send((
+                    check_dialer_cycle("earlier").is_err(),
+                    check_dialer_cycle("other").is_ok(),
+                ))
+                .unwrap();
+                Err(io::ErrorKind::ConnectionRefused.into())
+            });
+            assert!(with_dialer_path("earlier", dial).await.is_err());
+            assert_eq!(rx.await.unwrap(), (true, true));
+            assert!(check_dialer_cycle("earlier").is_ok());
+        }
+    }
 }

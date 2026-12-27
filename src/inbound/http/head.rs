@@ -12,7 +12,6 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use hyper::body::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Added to a rewritten head when the request has a header name with a space, which Go accepts
@@ -524,6 +523,28 @@ enum State {
     Closed,
 }
 
+impl State {
+    /// 此时可直接交给 HTTP 解析器的正文长度。不能越过下一条请求头或分块边界。
+    fn body_limit(&self, available: usize) -> usize {
+        match self {
+            Self::Body(left) | Self::ChunkData(left) => (*left).min(available as u64) as usize,
+            _ => 0,
+        }
+    }
+
+    fn consume_body(&mut self, size: usize) {
+        let (left, next) = match self {
+            Self::Body(n) => (n, Self::Head),
+            Self::ChunkData(n) => (n, Self::ChunkEnd),
+            _ => unreachable!(),
+        };
+        *left -= size as u64;
+        if *left == 0 {
+            *self = next;
+        }
+    }
+}
+
 /// Passes the client stream to hyper one checked request head at a time.
 pub(super) struct Gate<Stream> {
     pub stream: Stream,
@@ -534,10 +555,10 @@ pub(super) struct Gate<Stream> {
 }
 
 impl<Stream> Gate<Stream> {
-    pub fn new(stream: Stream, prefix: Bytes, limit: usize) -> Self {
+    pub fn new(stream: Stream, prefix: Vec<u8>, limit: usize) -> Self {
         Self {
             stream,
-            input: prefix.to_vec(),
+            input: prefix,
             output: Vec::new(),
             state: State::Head,
             limit,
@@ -548,6 +569,17 @@ impl<Stream> Gate<Stream> {
     pub fn into_parts(mut self) -> (Stream, Vec<u8>) {
         self.output.append(&mut self.input);
         (self.stream, self.output)
+    }
+
+    /// 首条请求可能连着正文一起读入，保活时无需为下一条短首部留住整块空间。
+    fn release_buffers(&mut self) {
+        if matches!(self.state, State::Head) {
+            for storage in [&mut self.input, &mut self.output] {
+                if storage.is_empty() && storage.capacity() >= 4096 {
+                    *storage = Vec::new();
+                }
+            }
+        }
     }
 
     fn advance(&mut self) {
@@ -581,22 +613,9 @@ impl<Stream> Gate<Stream> {
                         continue;
                     }
                 },
-                State::Body(remaining) => {
-                    let count = remaining.min(self.input.len() as u64) as usize;
-                    self.state = if remaining == count as u64 {
-                        State::Head
-                    } else {
-                        State::Body(remaining - count as u64)
-                    };
-                    count
-                }
-                State::ChunkData(remaining) => {
-                    let count = remaining.min(self.input.len() as u64) as usize;
-                    self.state = if remaining == count as u64 {
-                        State::ChunkEnd
-                    } else {
-                        State::ChunkData(remaining - count as u64)
-                    };
+                State::Body(_) | State::ChunkData(_) => {
+                    let count = self.state.body_limit(self.input.len());
+                    self.state.consume_body(count);
                     count
                 }
                 State::ChunkSize | State::ChunkEnd | State::Trailer => {
@@ -646,12 +665,16 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for Gate<Stream> {
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = &mut *self;
         loop {
             if !this.output.is_empty() {
                 let count = output.remaining().min(this.output.len());
                 output.put_slice(&this.output[..count]);
                 this.output.drain(..count);
+                this.release_buffers();
                 return Poll::Ready(Ok(()));
             }
             if matches!(this.state, State::Closed) {
@@ -660,6 +683,22 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for Gate<Stream> {
             this.advance();
             if !this.output.is_empty() || matches!(this.state, State::Closed) {
                 continue;
+            }
+            // 首部连带读来的正文已经由 advance 转交。后续正文直接读进调用方缓冲。
+            let limit = this.state.body_limit(output.remaining().min(8 * 1024));
+            if limit > 0 {
+                debug_assert!(this.input.is_empty());
+                let mut read = ReadBuf::new(output.initialize_unfilled_to(limit));
+                ready!(Pin::new(&mut this.stream).poll_read(context, &mut read))?;
+                let received = read.filled().len();
+                if received == 0 {
+                    this.state = State::Closed;
+                } else {
+                    this.state.consume_body(received);
+                    output.advance(received);
+                    this.release_buffers();
+                }
+                return Poll::Ready(Ok(()));
             }
             let mut buffer = [0; 8 * 1024];
             let mut read = ReadBuf::new(&mut buffer);
@@ -682,6 +721,18 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Gate<Stream> {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.stream).poll_write(context, input)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, slices)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -793,6 +844,60 @@ mod tests {
             let mut output = Vec::new();
             write_target(target.as_bytes(), &mut output);
             assert_eq!(String::from_utf8(output).unwrap(), sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn large_body_uses_bounded_reads_and_returns_buffers_between_requests() {
+        use tokio::io::AsyncReadExt;
+
+        let header = b"POST /upload HTTP/1.1\r\nHost: example.org\r\nContent-Length: 16387\r\n\r\n";
+        let mut prefix = header.to_vec();
+        prefix.extend_from_slice(&[1; 6000]);
+        let first = ready(&prefix).0;
+        let next = b"GET /next HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let mut tail = vec![2; 10387];
+        tail.extend_from_slice(next);
+        let mut gate = Gate::new(&tail[..], prefix, 32 * 1024);
+        let mut expected = first;
+        expected.extend_from_slice(&[1; 6000]);
+        expected.extend_from_slice(&[2; 10387]);
+        let mut received = vec![0; expected.len()];
+        gate.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(gate.stream, next);
+        assert_eq!(gate.input.capacity(), 0);
+        assert_eq!(gate.output.capacity(), 0);
+        received.clear();
+        gate.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, ready(next).0);
+    }
+
+    #[tokio::test]
+    async fn chunk_data_stops_before_delimiters_and_checks_following_request() {
+        use tokio::io::AsyncReadExt;
+
+        let prefix =
+            b"POST /x HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n5;ok\r\na";
+        let end = b"bcde\r\n2\r\nxy\r\n0\r\nKey: v\r\n\r\n";
+        let mut data = end.to_vec();
+        data.extend_from_slice(b"bad line\r\n\r\n");
+        for size in [1, 3, 13, 8192] {
+            let mut gate = Gate::new(&data[..], prefix.to_vec(), 32 * 1024);
+            let mut expected = ready(prefix).0;
+            expected.extend_from_slice(b"5;ok\r\na");
+            expected.extend_from_slice(end);
+            let mut part = vec![0; size];
+            let mut output = Vec::new();
+            loop {
+                let n = gate.read(&mut part).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&part[..n]);
+            }
+            assert_eq!(output, expected);
+            assert!(matches!(gate.state, State::Closed));
         }
     }
 }

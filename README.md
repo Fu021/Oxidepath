@@ -67,7 +67,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 | **仅出站** | ShadowsocksR、Hysteria v1、WireGuard（含 AmneziaWG）、OpenVPN、MASQUE、SSH、GOST Relay、EasyTier、ZeroTier、Tailscale |
 | **传输与伪装** | TLS、REALITY、Vision、ECH、WebSocket、gRPC、XHTTP、ShadowTLS、ResTLS、JLS、多路复用，具体组合因协议而异 |
 | **系统接入** | Linux TUN、透明代理（REDIRECT、TPROXY）、端口转发 |
-| **路由** | 域名、IP、GeoSite、GeoIP、ASN、进程、规则集、逻辑与子规则，支持手动选择、自动测速、故障转移、负载均衡和通过 `dialer-proxy` 串联出站节点 |
+| **路由** | 域名、IP、GeoSite、GeoIP、ASN、进程、规则集、逻辑与子规则，支持手动选择、自动测速、故障转移、负载均衡和通过 `dialer-proxy` 串联出站节点，含 SOCKS5、Shadowsocks、ShadowsocksR 的 UDP 转发和 Hysteria2、TUIC、ShadowQUIC、TrustTunnel 的 QUIC 连接 |
 | **DNS** | UDP、TCP、DoT、DoH、DoQ 上游，按域名分流，fake-IP 和 redir-host，通过控制器查询上游记录 |
 | **订阅与管理** | 节点订阅、YAML、文本和 MRS 规则集、REST 与 WebSocket 控制器、外部面板、配置热重载 |
 

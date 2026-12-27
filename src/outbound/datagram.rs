@@ -1,3 +1,7 @@
+mod hopping;
+
+pub(super) use hopping::hysteria2_socket;
+
 use std::{io, net::SocketAddr, sync::Arc};
 
 use quinn::AsyncUdpSocket;
@@ -5,28 +9,16 @@ use tokio::net::UdpSocket;
 
 use crate::{config::Config, dns::Resolver, egress, tunnel::quic};
 
-use super::socks5::{Socks5Association, chained_datagrams};
+use super::socks5::{DatagramDial, Socks5Outbound, chained_datagrams, outbound_datagrams};
 
 pub(super) enum DatagramTransport {
     Direct(UdpSocket),
-    Socks5(Box<Socks5Association>),
+    Chain(Box<Socks5Outbound>),
 }
 
 impl DatagramTransport {
-    pub(super) async fn open(
-        address: SocketAddr,
-        dialer: &str,
-        config: &Arc<Config>,
-        resolver: Option<&Arc<Resolver>>,
-    ) -> io::Result<Self> {
-        Self::open_with(
-            address,
-            dialer,
-            config,
-            resolver,
-            egress::SocketOptions::default(),
-        )
-        .await
+    pub(super) fn into_quic_socket(self, address: SocketAddr) -> Arc<dyn AsyncUdpSocket> {
+        quic::relayed_socket(address, QuicDatagram::new(self))
     }
 
     pub(super) async fn open_with(
@@ -42,28 +34,51 @@ impl DatagramTransport {
             return Ok(Self::Direct(socket));
         }
         let association = chained_datagrams(config, resolver, address, dialer, None).await?;
-        Ok(Self::Socks5(Box::new(association)))
+        Ok(Self::Chain(Box::new(association.into())))
+    }
+
+    // 指定前置节点时经报文出站拨号，仍需原始套接字的调用方使用 open_with。
+    pub(super) async fn open_outbound(
+        address: SocketAddr,
+        owner: &str,
+        dialer: &str,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+        options: egress::SocketOptions<'_>,
+    ) -> io::Result<Self> {
+        if dialer.is_empty() {
+            return Self::open_with(address, dialer, config, resolver, options).await;
+        }
+        let association = outbound_datagrams(
+            config,
+            resolver,
+            address,
+            dialer,
+            owner,
+            DatagramDial::Fixed,
+        )
+        .await?;
+        Ok(Self::Chain(Box::new(association)))
     }
 
     pub(super) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         match self {
-            Self::Direct(socket) => socket.send(packet).await?,
-            Self::Socks5(association) => tokio::select! {
+            Self::Direct(socket) => socket.send(packet).await.map(|_| ()),
+            Self::Chain(association) => tokio::select! {
                 biased;
-                () = association.control.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
-                result = association.datagrams.send(packet) => result?,
+                () = association.control.closed() => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = association.datagrams.send(packet) => result,
             },
-        };
-        Ok(())
+        }
     }
 
     pub(super) async fn recv(&mut self, packet: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Direct(socket) => socket.recv(packet).await,
-            Self::Socks5(association) => tokio::select! {
+            Self::Chain(association) => tokio::select! {
                 biased;
                 () = association.control.closed() => Err(io::ErrorKind::ConnectionAborted.into()),
-                result = association.datagrams.recv(packet) => result,
+                result = association.datagrams.recv_connected(packet) => result,
             },
         }
     }
@@ -74,17 +89,45 @@ struct QuicDatagram {
     buffer: Vec<u8>,
 }
 
-pub(super) async fn quic_datagram(
+impl QuicDatagram {
+    fn new(transport: DatagramTransport) -> Self {
+        Self {
+            transport,
+            buffer: vec![0; usize::from(u16::MAX)],
+        }
+    }
+}
+
+pub(super) async fn hopping_datagram(
     address: SocketAddr,
+    server_port: u16,
+    owner: &str,
     dialer: &str,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<impl quic::Datagram + use<>> {
-    let transport = DatagramTransport::open(address, dialer, config, resolver).await?;
-    Ok(QuicDatagram {
-        transport,
-        buffer: vec![0; usize::from(u16::MAX)],
-    })
+    let transport = if dialer.is_empty() {
+        DatagramTransport::open_with(
+            address,
+            dialer,
+            config,
+            resolver,
+            egress::SocketOptions::default(),
+        )
+        .await?
+    } else {
+        let association = outbound_datagrams(
+            config,
+            resolver,
+            address,
+            dialer,
+            owner,
+            DatagramDial::HysteriaHop(server_port),
+        )
+        .await?;
+        DatagramTransport::Chain(Box::new(association))
+    };
+    Ok(QuicDatagram::new(transport))
 }
 
 impl quic::Datagram for QuicDatagram {
@@ -100,6 +143,7 @@ impl quic::Datagram for QuicDatagram {
 
 pub(super) async fn quic_socket(
     address: SocketAddr,
+    owner: &str,
     dialer: &str,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
@@ -107,6 +151,14 @@ pub(super) async fn quic_socket(
     if dialer.is_empty() {
         return Ok(None);
     }
-    let datagram = quic_datagram(address, dialer, config, resolver).await?;
-    Ok(Some(quic::relayed_socket(address, datagram)))
+    let transport = DatagramTransport::open_outbound(
+        address,
+        owner,
+        dialer,
+        config,
+        resolver,
+        egress::SocketOptions::default(),
+    )
+    .await?;
+    Ok(Some(transport.into_quic_socket(address)))
 }

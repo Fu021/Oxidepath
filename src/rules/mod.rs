@@ -2,8 +2,10 @@ pub(crate) mod geodata;
 pub(crate) mod lists;
 mod logical;
 pub(crate) mod provider;
+mod view;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     error::Error,
     net::{IpAddr, SocketAddr},
@@ -177,15 +179,15 @@ pub enum IpMatcher {
 }
 
 impl IpMatcher {
-    fn description(&self, source: bool) -> (&'static str, String) {
+    fn description(&self, source: bool) -> (&'static str, Cow<'_, str>) {
         match self {
             Self::Cidr(network) => (
                 if source { "SrcIPCIDR" } else { "IPCIDR" },
-                network.to_string(),
+                Cow::Owned(network.to_string()),
             ),
             Self::Suffix { payload, .. } => (
                 if source { "SrcIPSuffix" } else { "IPSuffix" },
-                payload.clone(),
+                Cow::Borrowed(payload),
             ),
         }
     }
@@ -228,7 +230,7 @@ struct Rule {
     stats: Mutex<RuleStats>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct RuleStats {
     disabled: bool,
     hit_count: u64,
@@ -272,16 +274,16 @@ impl Condition {
         }
     }
 
-    fn description(&self) -> (&'static str, String) {
+    fn description(&self) -> (&'static str, Cow<'_, str>) {
         match self {
-            Self::Any => ("Match", String::new()),
+            Self::Any => ("Match", Cow::Borrowed("")),
             Self::Port { kind, payload, .. } => (
                 match kind {
                     PortKind::Destination => "DstPort",
                     PortKind::Source => "SrcPort",
                     PortKind::Inbound => "InPort",
                 },
-                payload.clone(),
+                Cow::Borrowed(payload),
             ),
             Self::Network(network) => (
                 "Network",
@@ -291,26 +293,26 @@ impl Condition {
                 }
                 .into(),
             ),
-            Self::Dscp { payload, .. } => ("DSCP", payload.clone()),
-            Self::Domain(domain) => ("Domain", domain.clone()),
-            Self::DomainSuffix(domain) => ("DomainSuffix", domain.clone()),
-            Self::DomainKeyword(domain) => ("DomainKeyword", domain.clone()),
-            Self::DomainRegex(pattern) => ("DomainRegex", pattern.as_str().to_owned()),
-            Self::DomainWildcard(pattern) => ("DomainWildcard", pattern.clone()),
-            Self::GeoSite(site) => ("GeoSite", site.payload.clone()),
-            Self::Inbound { kind, payload, .. } => (kind.description(), payload.clone()),
+            Self::Dscp { payload, .. } => ("DSCP", Cow::Borrowed(payload)),
+            Self::Domain(domain) => ("Domain", Cow::Borrowed(domain)),
+            Self::DomainSuffix(domain) => ("DomainSuffix", Cow::Borrowed(domain)),
+            Self::DomainKeyword(domain) => ("DomainKeyword", Cow::Borrowed(domain)),
+            Self::DomainRegex(pattern) => ("DomainRegex", Cow::Borrowed(pattern.as_str())),
+            Self::DomainWildcard(pattern) => ("DomainWildcard", Cow::Borrowed(pattern)),
+            Self::GeoSite(site) => ("GeoSite", Cow::Borrowed(&site.payload)),
+            Self::Inbound { kind, payload, .. } => (kind.description(), Cow::Borrowed(payload)),
             Self::Ip {
                 matcher, source, ..
             } => matcher.description(*source),
             Self::GeoIp { region, source, .. } => (
                 if *source { "SrcGeoIP" } else { "GeoIP" },
-                region.country.clone(),
+                Cow::Borrowed(&region.country),
             ),
             Self::Asn {
                 matcher, source, ..
             } => (
                 if *source { "SrcIPASN" } else { "IPASN" },
-                matcher.number.clone(),
+                Cow::Borrowed(&matcher.number),
             ),
             Self::Process {
                 path,
@@ -325,9 +327,9 @@ impl Condition {
                     (true, ProcessMatcher::Wildcard(_)) => "ProcessPathWildcard",
                     (true, ProcessMatcher::Regex(_)) => "ProcessPathRegex",
                 },
-                payload.clone(),
+                Cow::Borrowed(payload),
             ),
-            Self::Uid { payload, .. } => ("Uid", payload.clone()),
+            Self::Uid { payload, .. } => ("Uid", Cow::Borrowed(payload)),
         }
     }
 
@@ -696,12 +698,12 @@ impl Match {
         }
     }
 
-    fn description(&self) -> (&'static str, String) {
+    fn description(&self) -> (&'static str, Cow<'_, str>) {
         match self {
             Self::Condition(condition) => condition.description(),
-            Self::RuleSet { name, .. } => ("RuleSet", name.clone()),
+            Self::RuleSet { name, .. } => ("RuleSet", Cow::Borrowed(name)),
             Self::Logical(logical) => logical.description(),
-            Self::SubRule { payload, .. } => ("SubRules", payload.clone()),
+            Self::SubRule { payload, .. } => ("SubRules", Cow::Borrowed(payload)),
         }
     }
 
@@ -967,29 +969,6 @@ impl RuleTable {
         Ok(())
     }
 
-    pub fn view(&self) -> Vec<serde_json::Value> {
-        self.0
-            .iter()
-            .enumerate()
-            .map(|(index, rule)| {
-                let (kind, payload) = rule.condition.description();
-                let stats = rule.stats.lock().unwrap();
-                let timestamp = |value: Option<SystemTime>| {
-                    chrono::DateTime::<chrono::Utc>::from(value.unwrap_or(SystemTime::UNIX_EPOCH))
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-                };
-                serde_json::json!({
-                    "index": index, "type": kind, "payload": payload,
-                    "proxy": rule.policy,
-                    "size": -1,
-                    "extra": { "disabled": stats.disabled, "hitCount": stats.hit_count,
-                        "hitAt": timestamp(stats.hit_at), "missCount": stats.miss_count,
-                        "missAt": timestamp(stats.miss_at) }
-                })
-            })
-            .collect()
-    }
-
     pub fn disable(&self, values: HashMap<i64, bool>) {
         for (index, disabled) in values {
             if let Some(rule) = usize::try_from(index)
@@ -1112,9 +1091,10 @@ impl RuleTable {
                                 });
                                 continue;
                             }
+                            let (kind, payload) = rule.condition.description();
                             return Decision {
                                 selection,
-                                rule: Some(rule.condition.description()),
+                                rule: Some((kind, payload.into_owned())),
                                 destination: flow.destination,
                                 source_asn: flow.source_asn,
                                 destination_asn: flow.destination_asn,
@@ -1147,7 +1127,7 @@ struct RuleContext<'a> {
     config: &'a Config,
     resolver: Option<&'a Resolver>,
     host: &'a str,
-    rule_domain: std::borrow::Cow<'a, str>,
+    rule_domain: Cow<'a, str>,
     port: u16,
     source: RouteSource<'a>,
     network: Network,
@@ -1162,14 +1142,14 @@ struct RuleContext<'a> {
 }
 
 /// Apply mihomo's strings.ToLower once per routing decision or DNS filter lookup.
-pub(crate) fn rule_domain(host: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn rule_domain(host: &str) -> Cow<'_, str> {
     if host
         .bytes()
         .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
     {
-        std::borrow::Cow::Owned(lower_simple(host))
+        Cow::Owned(lower_simple(host))
     } else {
-        std::borrow::Cow::Borrowed(host)
+        Cow::Borrowed(host)
     }
 }
 

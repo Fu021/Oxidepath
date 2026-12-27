@@ -13,12 +13,14 @@ use quinn::crypto::rustls::QuicClientConfig;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio_rustls::rustls::{ClientConfig, pki_types::ServerName, version::TLS13};
 
-use super::{Dialing, HealthHistory, datagram::quic_socket, group::invalid, scalar::Scalar, tls};
+use super::{
+    Dialing, HealthHistory, datagram::hysteria2_socket, group::invalid, scalar::Scalar, tls,
+};
 use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, bbr,
+        Target, bbr, check_dialer_cycle,
         hysteria2::{
             Association, Client, Dialer, Obfuscation, PortHopping, ReceiveWindows, Session,
         },
@@ -228,10 +230,12 @@ impl Hysteria2 {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Arc<Session>> {
+        // 在等待会话池的锁或正在握手的连接之前排除拨号环。
+        check_dialer_cycle(&self.id)?;
         self.client
             .session(|| {
                 let upstream = Arc::clone(&self.upstream);
-                let owner = self.name.clone();
+                let owner = self.id.clone();
                 let config = Arc::clone(config);
                 let resolver = resolver.cloned();
                 async move { upstream.connect(&owner, config, resolver).await }
@@ -274,7 +278,16 @@ impl Upstream {
                 &tls,
                 &self.server_name,
                 &self.password,
-                |address| quic_socket(address, &self.dialer_proxy, &config, resolver.as_ref()),
+                |address| {
+                    hysteria2_socket(
+                        address,
+                        owner,
+                        &self.dialer_proxy,
+                        &config,
+                        resolver.as_ref(),
+                        self.hopping.as_ref(),
+                    )
+                },
             )
             .await
     }
@@ -293,7 +306,10 @@ impl Upstream {
         Ok(addresses.into_iter().map(|mut address| {
             if let Some(hopping) = &self.hopping {
                 address.set_port(hopping.choose_port());
-                (address, Some(hopping.clone()))
+                // 原生套接字通过 QUIC 端点换端口。经前置代理时改由报文路径处理，
+                // 让端点始终使用同一个逻辑对端，避免两边各选一次。
+                let native = self.dialer_proxy.is_empty().then(|| hopping.clone());
+                (address, native)
             } else {
                 (address, None)
             }
