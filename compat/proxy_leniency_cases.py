@@ -250,6 +250,15 @@ class _Recorder:
         self.thread.join(timeout=1)
 
 
+def _read_headers(connection, data=b""):
+    while b"\r\n\r\n" not in data:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
 class ConnectRecorder(_Recorder):
     """Records each CONNECT request line. By default the proxy refuses it."""
 
@@ -260,13 +269,8 @@ class ConnectRecorder(_Recorder):
     def answer(self, connection):
         with connection:
             connection.settimeout(2)
-            data = b""
             try:
-                while b"\r\n\r\n" not in data:
-                    chunk = connection.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
+                data = _read_headers(connection)
                 self.lines.append(data.split(b"\r\n", 1)[0].decode(errors="replace"))
                 if self.accept:
                     connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -279,15 +283,27 @@ class ConnectRecorder(_Recorder):
 class FirstByteRecorder(_Recorder):
     """A TCP server that records the first byte of each connection, or "" when it closes first."""
 
+    def __init__(self, *, accept_http=False):
+        self.accept_http = accept_http
+        super().__init__()
+
     def answer(self, connection):
         with connection:
             connection.settimeout(2)
             try:
-                self.lines.append(connection.recv(1).hex())
+                first = connection.recv(1)
             except TimeoutError:
                 self.lines.append("silent")
             except OSError:
                 self.lines.append("")
+            else:
+                if self.accept_http and first:
+                    # 读到首字节就关闭会触发连续重拨，关停时最后一次可能还没来得及写请求。
+                    with suppress(OSError):
+                        data = _read_headers(connection, first)
+                        if data.startswith(b"CONNECT ") and b"\r\n\r\n" in data:
+                            connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                self.lines.append(first.hex())
 
 
 def _connect_status(proxy, port, recorder):
@@ -339,7 +355,7 @@ def exercise_pin_dials(binary, running_service):
     results = {}
     with stream_origin() as ready:
         for label in PIN_DIALS:
-            with FirstByteRecorder() as recorder:
+            with FirstByteRecorder(accept_http=label == "http-plain") as recorder:
                 proxy, = available_ports(1)
                 cfg = json.dumps({
                     "mixed-port": proxy,
