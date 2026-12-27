@@ -261,6 +261,10 @@ python3 -B benchmarks/summarize_relay_memory.py memory-http.json memory-post.jso
 
 加 `--single-post` 可在相同的 500 条新连接上只发 POST，省去前后两次 GET，并将 `Proxy-Connection` 设为 `close`。同样在最后四个字节到达前采样，并完整校验回显。这一组用于比较无法复用普通 HTTP 连接的程序。两种模式的负载和结果分别汇总。
 
+客户端从 `127.0.0.2` 连接代理。代理和源站均监听 `127.0.0.1`。这样即使内核给两段连接分配相同的源端口，也不会把客户端误认成代理自己的直连出站。报告在 `client_ip` 中记录这个地址，所有程序都保留默认的回环检测设置。
+
+排查转发失败时，可加 `--log-level warning` 给各程序启用警告日志。报告中的 `config` 记录实际设置。测试失败时输出程序名、轮次、源站收到的连接与请求数。若收到了错误应答，还会标出方法、路径编号和状态行。失败后退出，整组重测。
+
 ```sh
 python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 \
     --meow /path/to/meow --baseline /path/to/alpha.9/oxidepath \

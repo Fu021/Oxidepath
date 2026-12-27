@@ -1,10 +1,13 @@
 """普通 HTTP 回显必须核对每个连接的响应内容和长度。"""
 
 import asyncio
+import os
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from bench_http_forward import Origin, verify
+from bench_http_forward import CLIENT_IP, LOOPBACK, Origin, close, measure, verify
 
 
 def incoming(data):
@@ -15,6 +18,31 @@ def incoming(data):
 
 
 class ForwardTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux loopback and smaps_rollup")
+    async def test_client_source_and_failed_request(self):
+        peers = []
+
+        async def reject(reader, writer):
+            peers.append(writer.get_extra_info("peername")[0])
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await close(writer)
+
+        async with await asyncio.start_server(reject, LOOPBACK, 0) as proxy:
+            port = proxy.sockets[0].getsockname()[1]
+            args = SimpleNamespace(count=1, bytes=256, single_post=False)
+            with self.assertRaisesRegex(ValueError, "GET /before/0 .*502 Bad Gateway") as error:
+                await measure(port, os.getpid(), args)
+        self.assertNotEqual(CLIENT_IP, LOOPBACK)
+        self.assertEqual(peers, [CLIENT_IP])
+        self.assertIn("origin connections=0, pending=0, requests=0", error.exception.__notes__)
+
+    async def test_status_failure_identifies_request_without_logging_body(self):
+        reply = incoming(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        with self.assertRaisesRegex(ValueError, r"POST /data/17 .*502 Bad Gateway") as error:
+            await verify(reply, b"payload", request_name="POST /data/17")
+        self.assertNotIn("payload", str(error.exception))
+
     async def test_replies_on_one_connection(self):
         response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
         reader = incoming(response + b"test" + response + b"\x00\x00\x00\x02")

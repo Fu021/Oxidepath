@@ -13,6 +13,9 @@ import tempfile
 
 from bench_memory import EXTRA, LOOPBACK, available_ports, describe, install_reference, memory, running_process
 
+# 客户端与直连出站若共用同一源地址和临时端口，会触发代理的回环检测。
+CLIENT_IP = "127.0.0.2"
+
 
 async def head(reader):
     text = await reader.readuntil(b"\r\n\r\n")
@@ -34,10 +37,11 @@ async def head(reader):
     return start, length, close
 
 
-async def verify(reader, expected):
+async def verify(reader, expected, *, request_name=""):
     status, length, closing = await head(reader)
     if status.split()[1:2] != ["200"] or length != len(expected) or await reader.readexactly(length) != expected:
-        raise ValueError(f"HTTP reply mismatch ({status}, {length} bytes)")
+        path = f" for {request_name}" if request_name else ""
+        raise ValueError(f"HTTP reply mismatch{path} ({status}, {length} bytes)")
     return closing
 
 
@@ -114,13 +118,13 @@ async def measure(port, pid, args):
 
         async def connect(index):
             async with limit:
-                reader, writer = await asyncio.open_connection(LOOPBACK, port)
+                reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=(CLIENT_IP, 0))
                 clients.append((reader, writer, index))
                 if args.single_post:
                     return False
                 writer.write(request(f"before/{index}"))
                 await writer.drain()
-                return await verify(reader, f"/before/{index}".encode())
+                return await verify(reader, f"/before/{index}".encode(), request_name=f"GET /before/{index}")
 
         async def start(writer, index):
             writer.write(request(f"data/{index}", args.bytes))
@@ -131,14 +135,14 @@ async def measure(port, pid, args):
             suffix = index.to_bytes(4, "big")
             writer.write(suffix)
             await writer.drain()
-            closing = await verify(reader, prefix + suffix)
+            closing = await verify(reader, prefix + suffix, request_name=f"POST /data/{index}")
             if args.single_post:
                 return
             if closing:
                 raise ValueError("unexpected close after POST on a persistent connection")
             writer.write(request(f"after/{index}"))
             await writer.drain()
-            await verify(reader, f"/after/{index}".encode())
+            await verify(reader, f"/after/{index}".encode(), request_name=f"GET /after/{index}")
 
         await asyncio.sleep(1)
         result = {"idle": sample()}
@@ -170,6 +174,9 @@ async def measure(port, pid, args):
                 result["samples"] = len(samples)
                 await asyncio.sleep(args.hold)
                 result["held"] = sample()
+        except Exception as error:
+            error.add_note(f"origin connections={origin.total}, pending={origin.pending}, requests={origin.requests}")
+            raise
         finally:
             await asyncio.gather(*(close(w) for _, w, _ in clients))
         await asyncio.sleep(args.cooldown)
@@ -194,6 +201,8 @@ def main():
     parser.add_argument("--cooldown", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--single-post", action="store_true", help="send only the POST on each client connection")
+    parser.add_argument("--log-level", choices=("silent", "warning"), default="silent",
+                        help="Collect proxy warnings for a failed measurement.")
     args = parser.parse_args()
     if min(args.rounds, args.count, args.bytes) < 1 or args.bytes % 256 or min(args.ready_hold, args.hold, args.cooldown) < 0:
         parser.error("use positive counts, payloads in multiples of 256 and non-negative waits")
@@ -207,21 +216,25 @@ def main():
             "candidate": args.candidate.resolve(strict=True),
         }
         port, = available_ports(1, udp=True)
-        config = {"log-level": "silent", "mixed-port": port, "rules": ["MATCH,DIRECT"]}
+        config = {"log-level": args.log_level, "mixed-port": port, "rules": ["MATCH,DIRECT"]}
         report = {
-            "machine": platform.machine(), "count": args.count, "bytes": args.bytes,
+            "machine": platform.machine(), "count": args.count, "bytes": args.bytes, "client_ip": CLIENT_IP,
             "scenario": "single-post" if args.single_post else "keep-alive",
             "ready_hold_seconds": args.ready_hold, "hold_seconds": args.hold,
             "cooldown_seconds": args.cooldown, "config": config,
             "binaries": {n: describe(b) for n, b in binaries.items()}, "rounds": [],
         }
         order = list(binaries)
-        for _ in range(args.rounds):
+        for number in range(1, args.rounds + 1):
             row = {}
             for name in order:
                 body = json.dumps(config | EXTRA.get(name, {}))
-                with running_process(binaries[name], body, port) as (_, process):
-                    res = asyncio.run(measure(port, process.pid, args))
+                try:
+                    with running_process(binaries[name], body, port) as (_, process):
+                        res = asyncio.run(measure(port, process.pid, args))
+                except Exception as error:
+                    error.add_note(f"{report['scenario']} round={number}, program={name}")
+                    raise
                 row[name] = res
                 if "unsupported" in res:
                     print(name, res["requests"], res["unsupported"], file=sys.stderr, flush=True)
