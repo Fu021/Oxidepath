@@ -250,7 +250,7 @@ alpha.9 的[客户端](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/mem
 发布对照可用 [summarize_relay_memory.py](../benchmarks/summarize_relay_memory.py) 一次复算 HTTP 和 UDP 的内存。各行按阶段列出 RSS（MiB）、匿名内存（MiB）和打开的文件描述符数。HTTP 各列取三轮中位数，UDP 的峰值取 16 轮回显中 RSS 最大的那个采样点。程序按架构和 SHA-256 对齐，避免把不同构建的两组结果合并。
 
 ```sh
-python3 -B benchmarks/summarize_relay_memory.py memory-http.json memory-post.json memory-udp*.json
+python3 -B benchmarks/summarize_relay_memory.py memory-http.json memory-post.json memory-udp*.json memory-ss*.json
 ```
 
 复算只接受下文的标准负载。HTTP 要求源站同时等到 500 个未收完的 POST，拒绝复用的程序单独列出。UDP 逐跳检查 500 条会话并核对关闭后的采样时间，若发生重测会列出次数。加了 `--ready-hold` 的诊断数据不与正式结果混用。
@@ -267,12 +267,14 @@ python3 -B benchmarks/summarize_relay_memory.py memory-http.json memory-post.jso
 
 ```sh
 python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 \
-    --meow /path/to/meow --baseline /path/to/alpha.9/oxidepath \
+    --meow /path/to/meow --baseline /path/to/alpha.10/oxidepath \
     --candidate target/release/oxidepath > memory-http.json
 python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
-    --meow /path/to/meow --baseline /path/to/alpha.9/oxidepath \
+    --meow /path/to/meow --baseline /path/to/alpha.10/oxidepath \
     --candidate target/release/oxidepath > memory-post.json
 ```
+
+[alpha.11 的四方对照](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#http-正向代理)中，500 条保活连接的传输峰值从 alpha.10 的 86.2 MiB 降至 66.6 MiB，关闭 10 秒后的 RSS 从 62.3 降至 21.1 MiB。单次 POST 的相应读数从 68.8 和 58.7 MiB 降至 58.7 和 20.7 MiB。meow-rs 的首个 GET 返回 `Connection: close`，仅对比单次 POST。
 
 ### UDP 会话与高包率回显
 
@@ -283,6 +285,8 @@ python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
 在 `--suite udp` 上增加 `--udp-socks5-via direct` 时，所有请求经一个固定版 SOCKS5 出站。把 `direct` 换成 `ss` 或 `socks5`，可在它之前再经过另一进程上的 Shadowsocks 或 SOCKS5。最后一跳始终连接同一个回显端。基准从各跳的控制器分别核对目标端口与 500 个 UDP 会话，只统计被测客户端的内存。
 
 将上述选项换为 `--udp-ss-via direct`、`--udp-ss-via ss` 或 `--udp-ss-via socks5`，可用相同负载测量末跳为 Shadowsocks 的 UDP 链路。末跳采用 AES-128-GCM，前置代理和末跳分别由两个独立的固定版进程提供。
+
+[alpha.11 的五条 UDP 路径](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#500-个-udp-会话)中，500 个会话通过双层 SOCKS5 时，RSS 采样峰值从 alpha.10 的 70.4 MiB 降至 34.2 MiB。前置节点为 Shadowsocks、末跳为 SOCKS5 时，从 78.8 降至 40.5 MiB。双层 Shadowsocks 在 alpha.10 上未收到回显，alpha.11 完成 8,000 次回显，两跳各核对到 500 个会话。此时峰值为 51.4 MiB，mihomo 为 88.8 MiB，meow-rs 为 48.5 MiB。
 
 包率测试的 `bench.py --scenario udp` 也接受这两组选项。例如测量经 Shadowsocks 拨号的 SOCKS5 路径时，运行以下命令。
 
@@ -367,6 +371,8 @@ python3 benchmarks/bench_controller_lists.py --meow /path/to/meow \
 python3 benchmarks/bench_controller_lists.py --summarize controller-member.json
 ```
 
+每个程序最多等待 30 秒就绪，未就绪或提前退出时本组失败。`setup_ms` 包括写入配置、启动、等待监听和固定版额外的稳定等待，只用于排查启动问题。请求计时和负载采样都在程序就绪后开始。
+
 空闲值在监听后 2 秒采样。负载期间每 10 毫秒尝试读取一次 `smaps_rollup`，保留采到的最大 RSS。另记负载结束 10 秒后的 RSS 和包含启动阶段在内的进程高水位 `VmHWM`。每轮用收到完整正文时的耗时中位数和进程消耗的总 CPU 时间，再对各轮取中位数。响应验证在客户端完成，不计入该请求的耗时。
 
 [`bench.py`](../benchmarks/bench.py) 的 `tcp-active` 场景让每条 TCP 连接完成两字节上传、一字节回显后继续保持。依次记录空闲、全部连接建立、轮询期间、停止轮询、全部连接断开时的内存。每次读取 `/connections` 后逐项核对来源端口、标识、开始时间、选路以及累计和单条连接的流量。meow-rs 缺省 `providerChains` 时允许此字段为空。
@@ -378,6 +384,8 @@ python3 benchmarks/bench.py --scenario tcp-active --meow /path/to/meow \
 ```
 
 `--snapshot-groups` 经两层手选组访问 DIRECT。去掉此项可直接走 DIRECT。`--snapshot-interval` 默认为 0.1 秒，设为 0 时校验完上一份响应就发起下一次请求。计时从发出 GET 到读完响应正文，轮询次数受客户端校验速度影响。`--snapshot-cooldown` 指定停止轮询后和断开所有连接后分别等几秒再采样，默认 0 表示不追加两次采样。使用该选项时，最后还要核对连接列表已经清空。
+
+[alpha.11 的四轮对照](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#控制器)中，读取规则表、节点表和订阅表的耗时中位数比 alpha.10 分别下降 89.9%、84.9% 和 85.3%。单个订阅成员的查询从 0.952 毫秒降到 0.635 毫秒。512 条连接经两层手选组转发时，读取连接快照的 P99 从 3.963 毫秒降到 3.593 毫秒。该项受调度影响，四轮的取值范围有重叠。
 
 ### 控制器 DNS 查询内存
 

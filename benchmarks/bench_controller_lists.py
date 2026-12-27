@@ -20,6 +20,8 @@ from bench_memory import LOOPBACK, available_ports, describe, install_reference,
 from bench import cpu_seconds
 
 LISTS = ("rules", "proxies", "providers")
+# 大配置的加载不计入接口耗时，给四个程序相同的监听就绪期限。
+READY_TIMEOUT = 30
 PATHS = {"rules": "/rules", "proxies": "/proxies", "providers": "/providers/proxies",
          "member": "/providers/proxies/Nodes/n{index}"}
 NODE_TYPES = ("AnyTLS", "Trojan", "Vmess", "Vless", "Shadowsocks", "Hysteria2")
@@ -120,7 +122,9 @@ def load(port, scenario, count, barrier, repetitions):
 
 
 def measure(binary, config, port, scenario, count, options):
-    with running_process(binary, config, port) as (_, process):
+    started = time.monotonic()
+    with running_process(binary, config, port, ready_timeout=READY_TIMEOUT) as (_, process):
+        setup_ms = (time.monotonic() - started) * 1000
         time.sleep(options.idle)
         idle = memory(process.pid)
         barrier = threading.Barrier(options.workers)
@@ -141,6 +145,7 @@ def measure(binary, config, port, scenario, count, options):
         cpu = sum(cpu_seconds(process.pid)) - before
         time.sleep(options.cooldown)
         return {
+            "setup_ms": round(setup_ms, 3),
             "idle": idle,
             "load": max(samples, key=lambda sample: sample["rss_mib"]),
             "after": memory(process.pid),
@@ -260,7 +265,7 @@ def main():
         report = {
             "machine": platform.machine(), "binaries": {k: describe(b) for k, b in binaries.items()},
             "rounds": args.rounds, "workers": args.workers, "repetitions": args.repetitions, "idle_seconds": args.idle,
-            "cooldown_seconds": args.cooldown, "scenarios": {},
+            "cooldown_seconds": args.cooldown, "ready_timeout_seconds": READY_TIMEOUT, "scenarios": {},
         }
         for scenario in args.scenario or LISTS:
             port, = available_ports(1)
@@ -274,7 +279,7 @@ def main():
             order = list(binaries)
             if scenario == "providers":
                 # 锁定版 meow-rs 对同一配置返回空 providers，不以空响应作性能参照。
-                with running_process(binaries["meow"], config, port):
+                with running_process(binaries["meow"], config, port, ready_timeout=READY_TIMEOUT):
                     connection = http.client.HTTPConnection(LOOPBACK, port, timeout=30)
                     try:
                         connection.request("GET", PATHS[scenario])

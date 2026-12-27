@@ -622,7 +622,7 @@ def settle(process):
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
-    extra_args=(), stdin_config=False, command_prefix=(),
+    extra_args=(), stdin_config=False, command_prefix=(), ready_timeout=TIMEOUT,
 ):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
@@ -650,7 +650,7 @@ def running_process(
                 if stdin_config:
                     with process.stdin as stream:
                         stream.write(contents.encode())
-                deadline = time.monotonic() + TIMEOUT
+                deadline = time.monotonic() + ready_timeout
                 while process.poll() is None and time.monotonic() < deadline:
                     try:
                         with open_local(ready_port):
