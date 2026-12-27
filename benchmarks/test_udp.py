@@ -1,4 +1,4 @@
-"""UDP 发包端与回显端独占各自的 CPU，代理进程不能继承发包端的集合。"""
+"""UDP 会话、CPU 分配和按实发率配对的回归测试。"""
 
 import os
 import struct
@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from bench import udp_cpu_sets, use_cpus
 from bench_memory import UDP_PAYLOAD, udp_pass, udp_socket
+from summarize_udp import PROXIES, summarize
 
 
 class UdpSessionTests(unittest.TestCase):
@@ -77,6 +78,66 @@ class UdpCpuTests(unittest.TestCase):
                 self.assertEqual(os.sched_getaffinity(0), {max(previous)})
                 raise ValueError("trial interrupted")
         self.assertEqual(os.sched_getaffinity(0), previous)
+
+
+class UdpComparisonTests(unittest.TestCase):
+    def report(self, *rounds):
+        runs = []
+        for n, counts in enumerate(rounds, 1):
+            for name, sent in zip((*PROXIES, "direct"), (*counts, 10), strict=True):
+                load = {
+                    "seconds": 2, "scheduled": 1000, "sent": sent, "missed_schedule": 1000 - sent,
+                    "send_errors": 0, "invalid_replies": 0, "timely": sent - 2, "late": 1, "lost": 1,
+                    "received_bytes": (sent - 2) * 1200, "loss_pct": 100 / sent,
+                    "rtt_ms": {"p99": float(n)}, "cpu_cores": 0.5,
+                }
+                runs.append({"binary": name, "scenario": "udp-500", "workload": "udp", "round": n, "load": load})
+        return {
+            "schema_version": 3, "suite": "direct", "binaries": dict.fromkeys(PROXIES),
+            "parameters": {"udp_origin_process": True, "seconds": 2, "udp_payload": 1200,
+                           "rounds": len(rounds), "udp_rates": [500]},
+            "runs": runs,
+        }
+
+    def test_match_includes_both_boundaries_and_excludes_direct(self):
+        report = self.report((950, 970, 962, 957), (949, 963, 950, 961), (965, 960, 968, 981))
+        report["runs"].reverse()
+        text = summarize(report)
+        self.assertIn("rounds=[1] of 3, direct=5.0 pps", text)
+        self.assertIn("475 pps  loss=0.105%  p99=1.000 ms", text)
+
+    def test_no_comparable_round_has_no_medians(self):
+        text = summarize(self.report((900, 999, 963, 998)))
+        self.assertIn("rounds=[]", text)
+        self.assertNotIn("loss=", text)
+
+    def test_total_loss_is_not_a_zero_tail_latency(self):
+        report = self.report((1000,) * 4)
+        report["runs"][0]["load"].update(timely=0, late=0, lost=1000, received_bytes=0, loss_pct=100,
+                                          rtt_ms={"p99": None})
+        self.assertIn("loss=100.000%  p99=n/a", summarize(report))
+
+    def test_missing_duplicate_and_inconsistent_runs_fail(self):
+        for field, value in (("late", 0), ("lost", 2), ("loss_pct", 0), ("sent", 999),
+                             ("invalid_replies", 1), ("cpu_cores", float("nan"))):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report = self.report((1000,) * 4)
+                report["runs"][1]["load"][field] = value
+                summarize(report)
+        report = self.report((1000,) * 4)
+        report["runs"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summarize(report)
+        report["runs"].append(report["runs"][0])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            summarize(report)
+
+    def test_mismatched_cpu_groups_fail(self):
+        report = self.report((1000,) * 4)
+        report["environment"] = {"cpu_affinity": [1, 2, 3, 4]}
+        report["parameters"]["udp_cpu_sets"] = udp_cpu_sets([0, 1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            summarize(report)
 
 
 if __name__ == "__main__":
