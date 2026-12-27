@@ -702,7 +702,10 @@ impl NamedListener {
                 recv_window: raw.recv_window.unwrap_or_default(),
                 max_datagram_frame_size: raw.max_datagram_frame_size.unwrap_or_default(),
                 disable_mtu_discovery: raw.disable_mtu_discovery.unwrap_or_default(),
-                congestion: raw.congestion_controller.unwrap_or_default(),
+                // ShadowQUIC 监听器缺省用 BBR。显式空字符串和客户端缺省均走 CUBIC。
+                congestion: raw
+                    .congestion_controller
+                    .unwrap_or_else(|| "bbr".to_owned()),
                 profile: raw.bbr_profile.unwrap_or_default(),
             })
             .map_err(|error| error.to_string())?;

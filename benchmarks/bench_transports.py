@@ -396,7 +396,7 @@ def main():
     link = None
     if args.udp_rtt_ms is not None:
         if not 0 <= args.udp_rtt_ms <= 500 or set(protocols) - quic_delay.PROTOCOLS:
-            parser.error("--udp-rtt-ms expects 0..500 ms and only hysteria2 or tuic protocols")
+            parser.error("--udp-rtt-ms expects 0..500 ms and only hysteria2, tuic or shadowquic protocols")
         if not args.reference_archive or not args.reference_archive.is_file():
             parser.error("an offline --reference-archive is required for --udp-rtt-ms")
         link = quic_delay.Delay.setup(args.udp_rtt_ms)

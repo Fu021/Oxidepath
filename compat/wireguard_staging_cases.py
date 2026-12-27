@@ -7,6 +7,9 @@ import time
 
 from amnezia_wireguard_cases import LEGACY_NODE, amnezia_echo
 from amnezia_wireguard_timing_cases import BASE
+from connection_cases import wait_snapshot
+from controller_cases import SECRET
+from reload_cases import wait_for_controller
 from wireguard_cases import (
     FIXTURE_PRIVATE, IPV4, IPV6, LOOPBACK, PUBLIC, SECOND_PRIVATE, SECOND_PUBLIC,
     available_ports, b64, udp_socket, wait_for_wireguard, wireguard_echo,
@@ -29,7 +32,7 @@ def staged_packets(binary, fixture, running_service, socks_address, options, cou
         for sock in (relay, server, client):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
         server.connect((LOOPBACK, second))
-        proxy, = available_ports(1, udp=True)
+        proxy, controller = available_ports(2, udp=True)
         node = {k: v for k, v in LEGACY_NODE.items() if k not in ('server', 'port', 'public-key')}
         node['peers'] = [
             {'server': LOOPBACK, 'port': first, 'public-key': b64(PUBLIC), 'allowed-ips': [IPV4 + '/32']},
@@ -38,8 +41,10 @@ def staged_packets(binary, fixture, running_service, socks_address, options, cou
         ]
         if options is not None:
             node['amnezia-wg-option'] = options
-        settings = {'mixed-port': proxy, 'proxies': [node], 'rules': ['MATCH,Amnezia']}
+        settings = {'mixed-port': proxy, 'external-controller': f'{LOOPBACK}:{controller}', 'secret': SECRET,
+                    'proxies': [node], 'rules': ['MATCH,Amnezia']}
         with running_service(binary, json.dumps(settings), proxy):
+            wait_for_controller(controller)
             # Start the device without establishing a session with the IPv6 peer.
             wait_for_wireguard(proxy, echo4)
             prefix = bytes(3) + socks_address(IPV6, echo6)
@@ -58,6 +63,17 @@ def staged_packets(binary, fixture, running_service, socks_address, options, cou
             for i in range(1, count):
                 client.sendto(datagram(i), (LOOPBACK, proxy))
                 time.sleep(0.003)
+            # 先确认这一批都到达了被测程序。只按发送时刻等待，最后几个数据报
+            # 可能在放行应答后才进入隧道，实际测试就不再是同一批排队的数据。
+            source_port = str(client.getsockname()[1])
+            total = sum(size + i for i in range(count))
+
+            def uploaded(state):
+                return [entry['upload'] for entry in state['connections'] or []
+                        if entry['metadata']['network'] == 'udp'
+                        and str(entry['metadata']['sourcePort']) == source_port] == [total]
+
+            wait_snapshot(controller, uploaded)
             sockets = [relay, server, client]
             if select.select(sockets, [], [], 0.12)[0]:
                 raise AssertionError('Unexpected packet before handshake completion')

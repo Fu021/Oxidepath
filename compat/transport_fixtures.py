@@ -84,17 +84,29 @@ def protocols(certificate, key):
     return result
 
 
-def transfer_protocols(certificate, key):
-    """背压和吞吐测试额外比较同一线路下的 TUIC 拥塞控制或 XHTTP 收发模式。"""
+def shadowquic_pair(fallback_port=9):
+    """只在回环上转发。正常认证的连接不会使用回退端口。"""
+    user = {"username": "u", "password": PASSWORD}
+    upstream = {"addr": f"127.0.0.1:{fallback_port}", "sni": "lab.test"}
+    return (
+        {"type": "shadowquic", "users": [user], "jls-upstream": upstream},
+        {"type": "shadowquic", **user, "sni": upstream["sni"]},
+    )
+
+
+def transfer_protocols(certificate, key, *, fallback_port=9):
+    """背压和吞吐测试额外比较 QUIC 拥塞控制和 XHTTP 收发模式。"""
     result = protocols(certificate, key)
+    result["shadowquic"] = shadowquic_pair(fallback_port)
     inbound, outbound = result["vless-xhttp"]
     for mode in ("stream-up", "stream-one"):
         result[f"vless-xhttp-{mode}"] = (
             inbound | {"xhttp-config": inbound["xhttp-config"] | {"mode": mode}},
             outbound | {"xhttp-opts": outbound["xhttp-opts"] | {"mode": mode}},
         )
-    for controller in ("cubic", "bbr", "new_reno"):
-        result[f"tuic-{controller}"] = tuple(
-            options | {"congestion-controller": controller} for options in result["tuic"]
-        )
+    for kind in ("tuic", "shadowquic"):
+        for controller in ("cubic", "bbr", "new_reno"):
+            result[f"{kind}-{controller}"] = tuple(
+                options | {"congestion-controller": controller} for options in result[kind]
+            )
     return result

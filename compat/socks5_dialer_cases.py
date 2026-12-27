@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from connection_cases import wait_snapshot
 from controller_cases import LOOPBACK, SECRET, request
-from dialer_proxy_cases import counted_echo, ready_counters
+from dialer_proxy_cases import counted_echo, ready_counters, wait_association
 from outbound_cases import socks_upstream
 from reload_cases import available_ports, wait_for_controller
 from shadowsocks_cases import stream_origin, wait_for_stream
@@ -134,7 +134,7 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
             remote = (wait_snapshot(controller, forwarded_through_first) if sent
                       else request(controller, "/connections")["body"])
             return {
-                "datagrams": sent, "control": not upstream.associations.empty(),
+                "datagrams": sent, "control": wait_association(upstream),
                 "via": forwarded_through_first(remote), "peers": len(peers),
                 **tracking(local, before, relay_port, mid, received),
             }

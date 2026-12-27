@@ -11,7 +11,9 @@ import sys
 import time
 
 
-PROTOCOLS = {"hysteria2", "tuic", "tuic-bbr", "tuic-cubic", "tuic-new_reno"}
+PROTOCOLS = {"hysteria2"} | {
+    name + suffix for name in ("tuic", "shadowquic") for suffix in ("", "-bbr", "-cubic", "-new_reno")
+}
 _INSIDE = "OXIDEPATH_BENCH_NETNS"
 
 # 修改网络的命令只在 unshare 成功后执行。默认所有包走第一条队列，

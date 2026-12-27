@@ -12,12 +12,26 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from bench_transports import BLOCK, Usage, measure, receive, schedule, send, summarize
+from bench_transports import BLOCK, DEFAULT, Usage, cases, measure, receive, schedule, send, summarize
 from bench_transport_syscalls import UDP_CALLS, counts, main as trace_main, point, udp_echo
 import quic_delay
 
 
 class DelayTests(unittest.TestCase):
+    def test_shadowquic_defaults_and_explicit_controllers(self):
+        pairs = cases.transfer_protocols("", "", fallback_port=3456)
+        self.assertNotIn("shadowquic", DEFAULT.split(","))
+        self.assertLessEqual(quic_delay.PROTOCOLS, pairs.keys())
+        for controller in ("", "bbr", "cubic", "new_reno"):
+            name = f"shadowquic-{controller}" if controller else "shadowquic"
+            self.assertIn(name, quic_delay.PROTOCOLS)
+            listener, node = pairs[name]
+            self.assertEqual(listener["jls-upstream"], {"addr": "127.0.0.1:3456", "sni": node["sni"]})
+            self.assertEqual(listener["users"], [{key: node[key] for key in ("username", "password")}])
+            for config in (listener, node):
+                self.assertEqual(config["type"], "shadowquic")
+                self.assertEqual(config.get("congestion-controller"), controller or None)
+
     def test_multiple_payload_sizes(self):
         sock = Mock()
         send(sock, total=2 * len(BLOCK))

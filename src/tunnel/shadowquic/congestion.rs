@@ -19,7 +19,9 @@ use quinn_jls::{
 use crate::tunnel::{bbr, brutal::DeliveryRate};
 
 const UNCHANGED: u64 = u64::MAX;
-const INITIAL_WINDOW: u64 = 10_240;
+const BRUTAL_INITIAL_WINDOW: u64 = 10_240;
+// 固定版在 CUBIC 和 NewReno 下均以 32 个初始 MTU 启动，cwnd 只传给 BBR。
+const LOSS_BASED_INITIAL_WINDOW: u64 = 32 * 1280;
 
 struct Factory {
     initial: Arc<dyn ControllerFactory + Send + Sync>,
@@ -33,12 +35,27 @@ pub(crate) fn configure(
     profile: &str,
 ) {
     let bbr = bbr::Config::new(cwnd, bbr::Profile::named(profile));
-    let initial: Arc<dyn ControllerFactory + Send + Sync> = match algorithm {
-        "new_reno" => Arc::new(NewRenoConfig::default()),
-        "bbr" | "bbr_meta_v2" => Arc::new(bbr),
-        _ => Arc::new(CubicConfig::default()),
-    };
+    let initial = initial_controller(algorithm, bbr);
     transport.congestion_controller_factory(Arc::new(Factory { initial, bbr }));
+}
+
+fn initial_controller(
+    algorithm: &str,
+    bbr: bbr::Config,
+) -> Arc<dyn ControllerFactory + Send + Sync> {
+    match algorithm {
+        "bbr" | "bbr_meta_v2" => Arc::new(bbr),
+        "new_reno" => {
+            let mut config = NewRenoConfig::default();
+            config.initial_window(LOSS_BASED_INITIAL_WINDOW);
+            Arc::new(config)
+        }
+        _ => {
+            let mut config = CubicConfig::default();
+            config.initial_window(LOSS_BASED_INITIAL_WINDOW);
+            Arc::new(config)
+        }
+    }
 }
 
 impl ControllerFactory for Factory {
@@ -248,7 +265,7 @@ impl Controller for Negotiated {
             return self.initial.window();
         }
         if self.rtt.is_zero() {
-            return INITIAL_WINDOW;
+            return BRUTAL_INITIAL_WINDOW;
         }
         // Quinn checks the next full datagram against the limit. quic-go
         // instead checks bytes already in flight, allowing one more MTU.
@@ -262,7 +279,7 @@ impl Controller for Negotiated {
         if self.sender.rate == 0 {
             self.initial.initial_window()
         } else {
-            INITIAL_WINDOW
+            BRUTAL_INITIAL_WINDOW
         }
     }
 
@@ -305,6 +322,24 @@ impl Controller for Negotiated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_window_only_follows_cwnd_for_bbr() {
+        let now = Instant::now();
+        for packets in [0, 8, 64] {
+            let config = bbr::Config::new(packets, bbr::Profile::Standard);
+            for algo in ["", "cubic", "new_reno", "other", "BBR"] {
+                let controller = initial_controller(algo, config).build(now, 1280);
+                assert_eq!(controller.initial_window(), 32 * 1280);
+                assert_eq!(controller.window(), 32 * 1280);
+            }
+            for algo in ["bbr", "bbr_meta_v2"] {
+                let controller = initial_controller(algo, config).build(now, 1280);
+                assert_eq!(controller.initial_window(), config.initial_window());
+                assert!(controller.tracks_packets());
+            }
+        }
+    }
 
     #[test]
     fn pacing_accounts_for_a_full_batch_and_caps_idle_credit() {

@@ -11,6 +11,24 @@ import bench_memory as bench
 import bench_udp
 
 
+class ShadowQuicTests(unittest.TestCase):
+    def test_only_explicit_unsupported_protocol_can_be_skipped(self):
+        listener = RuntimeError("meow did not start: unknown listener type 'shadowquic'")
+        failed = ConnectionResetError("peer closed")
+        check = bench.unsupported_shadowquic
+        self.assertIsNone(check("meow", "shadowquic", failed))
+        self.assertIsNone(check("meow", "shadowquic", listener))
+        self.assertIsNone(check("candidate", "shadowquic", listener, inbound=True))
+        self.assertEqual(check("meow", "shadowquic", listener, inbound=True)["binary"], "meow")
+        failed.add_note("dial failed: unsupported proxy type: shadowquic")
+        self.assertIsNone(check("candidate", "shadowquic", failed))
+        self.assertIsNone(check("meow", "tuic", failed))
+        self.assertIsNone(check("meow", "shadowquic", failed, inbound=True))
+        self.assertEqual(check("meow", "shadowquic-bbr", failed), {
+            "protocol": "shadowquic-bbr", "binary": "meow", "reason": "unsupported proxy type: shadowquic",
+        })
+
+
 class UdpRouteTests(unittest.TestCase):
     def test_default_uses_direct_without_hop_checks(self):
         with bench.udp_route(None, None) as (route, hops):

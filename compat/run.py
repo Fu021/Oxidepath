@@ -181,6 +181,7 @@ from mkcp_cases import exercise_mkcp
 from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
+from shadowquic_window_cases import exercise_shadowquic_windows
 from gost_relay_cases import exercise_gost_relay
 from shadowsocks_gost_plugin_cases import exercise_gost_plugin
 from masque_l4_cases import exercise_masque_l4, exercise_masque_l4_dns
@@ -1369,6 +1370,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_shadowquic, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_shadowquic_inbound, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_shadowquic_resumption, binary, reference, running_service))
+    results.update(steady(exercise_shadowquic_windows, binary, reference, running_service))
     results.update(steady(exercise_shadowquic_extension, binary, Path(doh_h2_fixture).with_name("shadowquic_fixture"), running_service,
     ))
     results.update(steady(exercise_gost_plugin, binary, reference, running_service, check_config, socks_address))
@@ -1695,6 +1697,7 @@ def main():
                         exercise_shadowquic(binary, reference, running_service, check_config, socks_address)
                         | exercise_shadowquic_inbound(binary, reference, running_service, check_config, socks_address)
                         | exercise_shadowquic_resumption(binary, reference, running_service)
+                        | exercise_shadowquic_windows(binary, reference, running_service)
                         | exercise_shadowquic_extension(binary, shadowquic_fixture, running_service)
                     )
                 if args.subset == "ss-gost":

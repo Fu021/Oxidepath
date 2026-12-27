@@ -535,7 +535,7 @@ python3 benchmarks/bench_transports.py --protocols vless-xhttp-stream-up,vless-x
 
 #### 给 QUIC 链路增加固定时延
 
-在支持非特权用户命名空间、网络命名空间和 netem 的 Linux 上，可以用 `--udp-rtt-ms` 比较 Hysteria2 和 TUIC。需要 `unshare`、`ip`、`tc` 和已经下载的固定版压缩包。下例给两个方向各加 25 毫秒，每个方向传 64 MiB。
+在支持非特权用户命名空间、网络命名空间和 netem 的 Linux 上，可以用 `--udp-rtt-ms` 比较 Hysteria2、TUIC 和 ShadowQUIC。需要 `unshare`、`ip`、`tc` 和已经下载的固定版压缩包。下例给两个方向各加 25 毫秒，每个方向传 64 MiB。
 
 ```sh
 python3 benchmarks/bench_transports.py --protocols hysteria2,tuic-bbr,tuic-cubic \
@@ -551,6 +551,24 @@ python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mih
 该实验只增加固定时延，没有模拟带宽上限、移动网络抖动或随机丢包。`--udp-rtt-ms 0` 仍会经过队列。未指定此参数时沿用普通回环，未指定 `--mib` 时每个方向传 1 GiB。汇总时从数据文件读取这两个参数，各组分别复算。
 
 [alpha.9 在四核 ARM64 上的四组对照](../benchmarks/results/2026-12-26-linux-aarch64-quic-delay/)均为单向 64 MiB、三轮中位数。对客户端上传和服务端下载分别取与 mihomo 的吞吐比值，再算几何平均，得到 Hysteria2 发送方向的相对吞吐。普通回环为 96.5%，经过 0、50、150 毫秒队列时分别为 105.1%、85.9%、91.2%。主表的普通回环采用 1 GiB，该比值为 83.7%。队列和传输大小都会影响测量，比较两版时要保持一致。
+
+#### ShadowQUIC 的初始窗口与长距离传输
+
+`shadowquic` 保留出站和监听器各自的默认值。`shadowquic-bbr`、`shadowquic-cubic` 和 `shadowquic-new_reno` 分别在两端明确指定同一算法。先用背压测试核验两种角色的收发长度和摘要，再用 16 MiB 负载观察窗口增大需要多个往返时的传输。每项重新启动两端，通过一次小回显后依次下载、上传。这里的结果单独比较，不加入 README 的 48 项。
+
+```sh
+python3 -B compat/backpressure_cases.py --candidate target/release/oxidepath \
+    --only shadowquic shadowquic-bbr shadowquic-cubic shadowquic-new_reno
+python3 -B benchmarks/bench_transports.py --protocols shadowquic \
+    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.35.gz \
+    --udp-rtt-ms 170 --mib 16 --rounds 3 --settle-seconds 3 \
+    alpha10=/path/to/previous candidate=target/release/oxidepath > shadowquic-rtt170.jsonl
+python3 -B benchmarks/bench_transports.py --summarize shadowquic-rtt170.jsonl \
+    --relative-to mihomo --protocols shadowquic --require-complete alpha10,candidate \
+    --rounds 3 --settle-seconds 3
+```
+
+另可在客户端和服务端的每连接内存测试中指定 `--protocol shadowquic`。锁定版 meow-rs v0.33.1 的出站和监听器都明确报告不支持该类型，内存报告的 `skipped` 字段会分别记录原因。其余连接失败仍按原规则报告。
 
 #### QUIC 拥塞控制器的独立回放
 

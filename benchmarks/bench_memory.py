@@ -312,6 +312,17 @@ def measure_tunnels(binary, reference, protocol, credentials, extra, burst_bytes
         return measure_connections(proxy, target.getsockname()[1], process.pid, TUNNELS, burst_bytes)
 
 
+def unsupported_shadowquic(name, protocol, error, *, inbound=False):
+    """只在对照程序明确拒绝该协议时单独记录，连接失败本身仍要报错。"""
+    if name != "meow" or protocol.split("-", 1)[0] != "shadowquic":
+        return None
+    reason = "unknown listener type 'shadowquic'" if inbound else "unsupported proxy type: shadowquic"
+    # running_process 将启动失败写入异常，启动后发生的错误附有进程日志。
+    if any(reason in text for text in (str(error), *getattr(error, "__notes__", ()))):
+        return {"protocol": protocol, "binary": name, "reason": reason}
+    return None
+
+
 def measure_connections(proxy, port, pid, count, burst_bytes, attempts=1):
     """客户端和服务端采用相同的连接数、双向负载与采样时间。"""
     warm_up(proxy, port)
@@ -488,6 +499,10 @@ def main():
                 try:
                     return measure(*arguments)
                 except (AssertionError, OSError, RuntimeError) as error:
+                    if skipped := unsupported_shadowquic(name, scenario_name, error):
+                        report.setdefault("skipped", []).append(skipped)
+                        print(scenario_name, name, skipped["reason"], file=sys.stderr, flush=True)
+                        return None
                     record.append({"scenario": scenario_name, "binary": name, "error": repr(error)})
             return None
 

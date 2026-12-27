@@ -19,8 +19,9 @@ import time
 
 from bench_memory import (
     EXTRA, LOOPBACK, UUID, available_ports, describe, install_reference, measure_connections, memory, origin,
-    running_process, server_credentials,
+    running_process, server_credentials, unsupported_shadowquic,
 )
+from transport_fixtures import shadowquic_pair
 
 TUNNELS = 500
 SILENT = 1000
@@ -30,6 +31,7 @@ KEY = "AAAAAAAAAAAAAAAAAAAAAA=="
 
 
 def protocols():
+    shadow_in, shadow_out = shadowquic_pair()
     users, ids = [{"username": "u", "password": "p"}], [{"username": "u", "uuid": UUID}]
     websocket = {"network": "ws", "ws-opts": {"path": "/ws"}}
     grpc = {"network": "grpc", "grpc-opts": {"grpc-service-name": "Tunnel"}}
@@ -55,6 +57,7 @@ def protocols():
         "trusttunnel": ("trusttunnel", True, {"users": users}, {"username": "u", "password": "p"}),
         "hysteria2": ("hysteria2", True, {"users": {"u": "p"}}, {"password": "p"}),
         "tuic": ("tuic", True, {"users": {UUID: "p"}, "alpn": ["h3"]}, {"uuid": UUID, "password": "p", "alpn": ["h3"]}),
+        "shadowquic": ("shadowquic", False, shadow_in, shadow_out),
     }
 
 
@@ -151,12 +154,16 @@ def main():
                     "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra,
                                                      args.burst_bytes, args.relay_host),
                 }
-                if protocol not in ("hysteria2", "tuic"):
+                if protocol not in ("hysteria2", "tuic", "shadowquic"):
                     measurements["silent"] = lambda: measure_silent(binary, protocol, credentials, extra)
                 for suite, measure in measurements.items():
                     try:
                         result = measure()
                     except (AssertionError, OSError, RuntimeError) as error:
+                        if skipped := unsupported_shadowquic(name, protocol, error, inbound=True):
+                            report.setdefault("skipped", []).append(skipped)
+                            print(suite, protocol, name, skipped["reason"], file=sys.stderr, flush=True)
+                            continue
                         report["failures"].append({"suite": suite, "protocol": protocol, "binary": name, "error": repr(error)[:300]})
                         print(suite, protocol, name, "failed", file=sys.stderr, flush=True)
                         continue

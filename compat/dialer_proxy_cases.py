@@ -129,6 +129,17 @@ def counted_echo(state, before, size):
     return all(state[key] - before[key] >= size for key in ("uploadTotal", "downloadTotal"))
 
 
+def wait_association(upstream):
+    # 上游先写完 UDP ASSOCIATE 应答，才在工作线程里登记请求和控制连接。
+    # 回环 UDP 收发可以在登记之前完成，因此不能用队列瞬时为空判断控制连接缺失。
+    try:
+        upstream.requests.get(timeout=2)
+        upstream.associations.get(timeout=2)
+        return True
+    except Empty:
+        return False
+
+
 def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address):
     results = {}
     with udp_socket(timeout=2) as relay, socks_upstream(udp_relay=relay) as upstream, stream_origin() as ready:
@@ -172,12 +183,7 @@ def exercise_dialer_proxy_udp(binary, reference, running_service, socks_address)
                     relay.sendto(forwarded, peer)
                     returned, source = client.recvfrom(65535)
                     datagrams.append(forwarded == returned == packet and source == (LOOPBACK, proxy))
-                try:
-                    upstream.requests.get(timeout=2)
-                    upstream.associations.get(timeout=2)
-                    associated = True
-                except Empty:
-                    associated = False
+                associated = wait_association(upstream)
                 first_udp = False
                 if datagrams:
                     def udp_connections(snapshot):

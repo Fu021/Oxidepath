@@ -110,15 +110,19 @@ def observe(server_binary, client_binary, only=None):
     from run import running_service
     from shadowsocks_cases import stream_origin, wait_for_stream
     from tls_fixtures import certificate_authority, issue_certificate
+    from udp_cases import udp_socket
 
     results = {}
-    with tempfile.TemporaryDirectory() as temporary, stream_origin(handler=Origin) as origin, stream_origin() as echo:
+    with (
+        tempfile.TemporaryDirectory() as temporary, stream_origin(handler=Origin) as origin,
+        stream_origin() as echo, udp_socket(timeout=0) as fallback,
+    ):
         directory = Path(temporary)
         certificate, key = issue_certificate(
             directory, certificate_authority(directory), "lab",
             "subjectAltName=DNS:lab.test\nextendedKeyUsage=serverAuth\n",
         )
-        cases = transfer_protocols(certificate.read_text(), key.read_text())
+        cases = transfer_protocols(certificate.read_text(), key.read_text(), fallback_port=fallback.getsockname()[1])
         if only:
             cases = {name: case for name, case in cases.items() if name in only}
         ports = available_ports(2 * len(cases) + 2)
@@ -142,6 +146,12 @@ def observe(server_binary, client_binary, only=None):
                     except OSError as error:
                         outcome = type(error).__name__
                     results[f"{name}-{direction}"] = outcome
+        try:
+            fallback.recv(1)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("ShadowQUIC transfer reached the fallback")
     return results
 
 
