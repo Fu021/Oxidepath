@@ -23,6 +23,97 @@ results=benchmarks/results/2026-12-27-linux-aarch64-alpha11
 
 各组采用同一版本的本机优化构建。RSS 包括程序文件驻留页和匿名内存。只看一次启动的 RSS 会受到映射页和采样时刻的影响。HTTP 与 UDP 报告保留各阶段的匿名内存、文件描述符和源站或逐跳计数。
 
+## 12 种协议的单流吞吐
+
+[原始记录](transports.jsonl)中，每次让一个程序充当客户端或服务端，对端为固定版 mihomo。每种协议和角色分别下载、上传 1 GiB，关闭连接后等 3 秒再采样，每轮轮换 4 个程序的先后顺序。各项先取三轮中位数，再按相同协议、角色、方向计算候选与对照的比值。下表是各项比值的几何平均，单位流量 CPU 时间和两列 RSS 越低越好。最后两列按吞吐比值计数。
+
+| 比较对象 | 共同完成 | 吞吐 | 每 GiB 的 CPU 时间 | 峰值 RSS | 关闭 3 秒后 RSS | 吞吐持平或更高 | 达到对方的 90% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mihomo | 48 | 110.96% | 83.23% | 53.13% | 51.93% | 37/48 | 47/48 |
+| meow-rs | 26 | 101.28% | 85.12% | 123.21% | 126.08% | 15/26 | 21/26 |
+| alpha.10 | 48 | 100.69% | 99.86% | 91.39% | 90.82% | 26/48 | 46/48 |
+
+meow-rs 在部分组合无法启动或通过回显检查，三轮都失败的角色仍保留错误记录。归档只把相关报错中的程序绝对路径改为仓库相对路径。表内与 meow-rs 的比较只含共同完成的 26 项，无法与 48 项的比值直接比较。
+
+```sh
+python3 -B benchmarks/bench_transports.py --summarize "$results/transports.jsonl" \
+    --require-complete mihomo,alpha10,candidate --relative-to mihomo --rounds 3 --settle-seconds 3
+python3 -B benchmarks/bench_transports.py --summarize "$results/transports.jsonl" --relative-to alpha10
+python3 -B benchmarks/bench_transports.py --summarize "$results/transports.jsonl" --relative-to meow
+python3 -B benchmarks/readme_tables.py "$results" --transports alpha.11 --check
+```
+
+### 满速传输的内存分项
+
+各方向先取三轮中位数，再取 48 个方向的中位数。差值先对同一方向的候选版和 alpha.10 作差，再取 48 个差值的中位数。单位为 MiB。传输时按总 RSS 选出采样峰值，匿名内存和文件页保留同一时点的读数。连接关闭 3 秒后另取一次各分项和主程序的可执行段。不同列的中位数不能直接相加。
+
+| 项目 | alpha.10 | 候选 | mihomo | 候选减 alpha.10 | 候选较低的项数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 峰值 RSS | 25.96 | 23.70 | 45.16 | -2.39 | 45 |
+| 同一采样点的匿名内存 | 2.45 | 2.48 | 13.48 | +0.01 | 22 |
+| 同一采样点的文件页 | 23.06 | 20.62 | 31.93 | -2.34 | 48 |
+| 关闭后 RSS | 25.99 | 23.68 | 45.16 | -2.36 | 47 |
+| 关闭后的匿名内存 | 2.45 | 2.48 | 13.48 | +0.03 | 18 |
+| 关闭后的文件页 | 23.06 | 20.65 | 31.93 | -2.34 | 48 |
+| 关闭后主程序可执行段 RSS | 21.53 | 19.09 | 15.55 | -2.34 | 48 |
+
+候选版和 alpha.10 的峰值 RSS 差值中位数为 −2.39 MiB，文件页为 −2.34 MiB，匿名内存为 +0.01 MiB。关闭后的可执行段也相差 −2.34 MiB。满速单流的 RSS 差异主要来自文件页，不能据此推断堆分配量有同等变化。候选的 144 条成功记录中有 6 条的可执行段按 2 MiB 对齐，关闭后 `FilePmdMapped` 为 6,144 KiB，分别是第二轮 VMess 和 VMess WebSocket 服务端的两个方向、第三轮 TUIC 客户端的两个方向。alpha.10 的 144 条记录中该值均为零。全部纳入统计。
+
+<details>
+<summary>复算内存分项</summary>
+
+```sh
+python3 -B - "$results/transports.jsonl" <<'PY'
+from statistics import median
+from collections import defaultdict
+import json, sys
+
+groups = defaultdict(lambda: defaultdict(list))
+for line in open(sys.argv[1]):
+    r = json.loads(line)
+    if r.get("ok") == "ok":
+        groups[r["proto"], r["role"], r["dir"]][r["prog"]].append(r)
+
+for field in ["peak.VmRSS", "peak.RssAnon", "peak.RssFile", "settled.VmRSS",
+              "settled.RssAnon", "settled.RssFile", "code"]:
+    def read(row):
+        if field == "code":
+            return row["executable"]["settled"]["code_kib"]["Rss"]
+        phase, key = field.split(".")
+        return row["rss_kib"][phase][key]
+
+    values = [[median(map(read, g[name])) / 1024 for g in groups.values()]
+              for name in ("alpha10", "candidate", "mihomo")]
+    delta = [b - a for a, b in zip(*values[:2])]
+    print(field, *(f"{median(v):.2f}" for v in values + [delta]), sum(d < 0 for d in delta))
+PY
+```
+
+</details>
+
+### 首测吞吐变化较大的六个方向
+
+按三轮中位数，相比同机重编的 alpha.10，有六个方向的吞吐变化超过 10%。对涉及的协议[另测四轮](recheck-throughput.jsonl)，每个程序都经历一次完整的顺序轮换。下表是候选与 alpha.10 的吞吐比值。合并列先对各程序的七轮结果取中位数再相除。主表和项目首页保留首测三轮的数据。
+
+| 方向 | 首测三轮 | 另测四轮 | 合计七轮 | 七轮 alpha.10（Gbit/s） | 七轮 alpha.11（Gbit/s） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VLESS Vision 服务端上传 | 88.7% | 100.4% | 100.0% | 4.73 | 4.73 |
+| VMess 客户端下载 | 110.8% | 111.5% | 112.4% | 4.12 | 4.63 |
+| VMess WebSocket 服务端上传 | 111.5% | 110.5% | 111.5% | 3.57 | 3.98 |
+| Trojan WebSocket 客户端下载 | 89.8% | 97.9% | 96.4% | 5.01 | 4.83 |
+| Hysteria2 服务端下载 | 129.4% | 105.0% | 110.1% | 1.39 | 1.53 |
+| Shadowsocks 2022 服务端上传 | 112.9% | 93.4% | 102.2% | 5.97 | 6.10 |
+
+这六种协议的 24 个方向在另测四轮中全部达到 alpha.10 的 90%，吞吐比值的几何平均为 100.49%。VMess 客户端下载和 VMess WebSocket 服务端上传在两批测试中都高出 10% 以上。Shadowsocks 2022 服务端上传的变化方向相反，不能据此判断有稳定提速。下列第二条命令中只取表内六行、每个程序均有七个样本的两列做比较。
+
+```sh
+python3 -B benchmarks/bench_transports.py --summarize "$results/recheck-throughput.jsonl" \
+    --protocols vless-vision,vmess,vmess-ws,trojan-ws,hysteria2,ss2022-aes-128 --start-round 4 --rounds 4 \
+    --settle-seconds 3 --require-complete mihomo,alpha10,candidate --relative-to alpha10
+python3 -B benchmarks/bench_transports.py --summarize "$results/transports.jsonl" \
+    "$results/recheck-throughput.jsonl" --relative-to alpha10
+```
+
 ## 完整配置与最简配置
 
 [首轮五种配置](memory.json)和[四轮完整配置复测](memory-full.json)均使用相同的四个程序和相同的 GeoSite 数据。完整配置包含 300 个节点、三个文件规则集、四条 GeoSite 规则和 fake-IP DNS。每次建立 1,000 条 TCP 连接，每条下载 2,000,000 字节并校验长度，关闭 28 秒后再重载十次。四轮复测每轮把排在首位的程序移至末尾。
@@ -63,6 +154,37 @@ results=benchmarks/results/2026-12-27-linux-aarch64-alpha11
 | alpha.10 | 18.4 | 1.70 | 15,552 |
 | 候选 | 16.0 | 1.80 | 12,992 |
 
+## 500 条连接的双向传输
+
+[客户端](memory-client.json)和[服务端](memory-inbound.json)的对端均为固定版 mihomo。每条连接先下行 1,000 字节，500 条全部建立后等 3 秒，再在每条连接上先下载后上传各 256 KiB。两个方向中间等 3 秒。每格依次为进程空闲、连接建立后到传输结束后 3 秒间的最高 RSS 采样值、上传完成 3 秒后、全部关闭 28 秒后的 RSS，单位为 MiB。
+
+| 角色与协议 | mihomo | meow-rs | alpha.10 | alpha.11 |
+| --- | ---: | ---: | ---: | ---: |
+| 客户端 VMess | 38.6 / 74.1 / 74.1 / 74.3 | 15.2 / 166.0 / 166.0 / 15.7 | 22.4 / 27.0 / 27.0 / 23.4 | 19.5 / 24.2 / 24.2 / 20.9 |
+| 客户端 VMess WebSocket | 38.3 / 79.9 / 79.9 / 80.0 | 16.3 / 182.6 / 182.6 / 16.0 | 22.2 / 27.0 / 27.0 / 24.1 | 20.4 / 25.4 / 25.4 / 22.6 |
+| 客户端 Shadowsocks 2022 | 38.4 / 60.3 / 60.3 / 60.4 | 14.9 / 137.4 / 137.4 / 15.5 | 21.0 / 26.4 / 26.4 / 23.5 | 18.6 / 24.2 / 24.2 / 21.6 |
+| 客户端 Hysteria2 | 40.2 / 91.7 / 91.7 / 91.8 | 16.6 / 108.2 / 104.8 / 20.5 | 34.1 / 54.0 / 53.5 / 38.3 | 23.0 / 42.1 / 42.1 / 27.5 |
+| 客户端 TUIC | 40.0 / 92.0 / 92.0 / 92.4 | — | 24.6 / 43.5 / 41.8 / 30.7 | 22.1 / 43.2 / 41.8 / 28.5 |
+| 客户端 ShadowQUIC | 40.3 / 85.5 / 85.5 / 85.9 | — | 24.5 / 41.7 / 41.4 / 29.0 | 21.8 / 40.2 / 40.0 / 25.9 |
+| 服务端 VMess | 39.1 / 122.9 / 122.9 / 122.9 | — | 24.4 / 46.0 / 46.0 / 26.4 | 21.1 / 42.3 / 42.3 / 23.0 |
+| 服务端 VMess WebSocket | 39.5 / 134.6 / 134.6 / 134.6 | — | 24.9 / 46.7 / 46.7 / 27.2 | 22.0 / 43.8 / 43.8 / 24.4 |
+| 服务端 Shadowsocks 2022 | 38.8 / 93.3 / 93.3 / 93.9 | 14.9 / 132.6 / 132.6 / 15.9 | 21.3 / 39.5 / 39.3 / 26.2 | 18.7 / 37.0 / 36.8 / 23.7 |
+| 服务端 Hysteria2 | 39.9 / 96.0 / 96.0 / 96.2 | — | 25.7 / 44.3 / 44.3 / 31.4 | 22.8 / 41.9 / 41.7 / 28.9 |
+| 服务端 TUIC | 39.5 / 93.8 / 93.8 / 94.1 | — | 24.2 / 43.6 / 43.6 / 29.2 | 22.1 / 42.8 / 42.8 / 27.0 |
+| 服务端 ShadowQUIC | 40.4 / 94.5 / 94.5 / 94.7 | — | 25.2 / 42.0 / 42.0 / 29.4 | 22.4 / 38.3 / 37.7 / 27.2 |
+
+12 组中，候选、alpha.10 和 mihomo 的正式建连重试计数均为零，预热阶段单独处理。候选对 mihomo 的峰值 RSS 比值几何平均为 39.66%，断开后的 RSS 为 27.25%。同批对照 alpha.10 时，两项分别为 92.54% 和 89.24%。在每组总 RSS 最高的采样点比较匿名内存，候选相对 alpha.10 为 101.93%。例如 Hysteria2 客户端在负载前已相差 11.1 MiB，不能把峰值差额全算成连接开销。
+
+meow-rs 的 TUIC 客户端首次被重置，重测时也未收到预热的 1,000 字节。VMess、VMess WebSocket、Hysteria2 和 TUIC 服务端按该配置未能启动，两种角色均明确拒绝 ShadowQUIC。原始报告保留了 `retried`、`failures` 和 `skipped` 中相应记录，错误中的程序路径改为仓库相对路径。上表与 meow-rs 共同完成 5 组，候选峰值均较低，全部断开 28 秒后 meow-rs 的 RSS 均较低。
+
+另起进程，同时建立 1,000 条不发送正文的连接。TLS 连接只给出不完整的 ClientHello，其他连接保持静默。各列依次为空闲、保持 3 秒、全部断开 28 秒后的 RSS（MiB）。
+
+| 角色与协议 | mihomo | meow-rs | alpha.10 | alpha.11 |
+| --- | ---: | ---: | ---: | ---: |
+| 等待握手 VMess | 37.4 / 49.5 / 49.6 | — | 20.8 / 34.6 / 22.0 | 18.0 / 31.7 / 19.3 |
+| 等待握手 VMess WebSocket | 37.9 / 49.1 / 49.2 | — | 20.3 / 34.1 / 21.5 | 18.0 / 31.8 / 19.3 |
+| 等待握手 Shadowsocks 2022 | 36.9 / 41.6 / 41.6 | 14.3 / 22.8 / 14.6 | 19.8 / 35.4 / 20.6 | 16.5 / 32.4 / 17.6 |
+
 ## ShadowQUIC
 
 `shadowquic-rtt170.jsonl` 是 16 MiB 传输，双向各加 85 毫秒，测量到的回环往返时延为 170.21 毫秒，队列丢包为零。所有默认项均使用新启动的两端，先做短回显，再依次下载、上传。每次传输后等待 3 秒再采样。配置等同于[固定时延示例](../../../docs/benchmark.md#shadowquic-的初始窗口与长距离传输)。锁定版 meow-rs 在出站和监听器上均明确报告不支持 ShadowQUIC。
@@ -86,6 +208,12 @@ results=benchmarks/results/2026-12-27-linux-aarch64-alpha11
 
 ```sh
 python3 -B benchmarks/bench_bbr.py summarize "$results/bbr.jsonl"
+```
+
+同一回放程序[独立再测](bbr-repeat.jsonl)一次，42 组终态仍全部相同，每包计算耗时的几何平均下降 10.39%。两次测量各自按 4 轮取中位数。
+
+```sh
+python3 -B benchmarks/bench_bbr.py summarize "$results/bbr-repeat.jsonl"
 ```
 
 ## HTTP 正向代理
@@ -142,6 +270,38 @@ python3 -B benchmarks/summarize_relay_memory.py "$results"/memory-http.json "$re
 
 可与 alpha.10 对照的三种双跳路径中，峰值 RSS 分别减少 51.4%、48.6% 和 21.3%。按相同顺序，峰值时的匿名内存从 51.3、58.7、22.0 MiB 降到 18.1、23.3、15.7 MiB。双层 SOCKS5 和双层 SS 的 RSS 峰值仍比 meow-rs 高 2.0 和 2.9 MiB。四种双跳路径关闭客户端 70 秒后，候选版的文件描述符数都回到了空闲时的 11 个。
 
+## 同一关联的连续 UDP 回显
+
+[常规调度](udp.json)每轮预热 1 秒、发包 4 秒，单包 1,200 字节，发包和回显服务分开运行。四个程序逐轮轮换顺序。只比较同轮实际发出的包率均不低于目标的 95%，且最大差值不超过目标 2% 的轮次。程序未能按计划发出的包不计为丢包，丢包率以实际成功发送的包数为分母。另测的直接回环用来检查发包能力，不参与配对。
+
+每秒 1 万包时四轮全部可以配对。下表是各项中位数，候选四轮均无丢包。每秒 3 万包时只有第 3 轮可以配对，另三轮至少一个程序实发率低于 95%。3 万包一档列出这一轮的读数，样本不足以给各程序排名。
+
+| 目标包率 | 程序 | 实发包数/秒 | 丢包率 | P99（ms） | CPU 核数 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | mihomo | 9,984 | 0.000% | 2.832 | 0.98 |
+| 10,000 | meow-rs | 9,970 | 0.000% | 2.441 | 0.54 |
+| 10,000 | alpha.10 | 9,975 | 0.000% | 2.291 | 0.46 |
+| 10,000 | alpha.11 | 9,970 | 0.000% | 2.143 | 0.45 |
+| 30,000 | mihomo | 28,825 | 0.891% | 4.893 | 1.30 |
+| 30,000 | meow-rs | 28,948 | 0.306% | 4.745 | 1.04 |
+| 30,000 | alpha.10 | 29,360 | 1.454% | 4.829 | 0.88 |
+| 30,000 | alpha.11 | 29,314 | 1.101% | 4.667 | 0.89 |
+
+[分开分配 CPU 的复测](udp-isolated.json)把 CPU 0 和 1 留给代理，CPU 2 用于回显，CPU 3 用于发包。每秒 3 万包时，直接回环的实发中位数为每秒 29,819 包。第 1、2、6、7、8 轮符合配对条件。第 3、4 轮有程序实发率不足 95%，第 5 轮四方差距超过目标的 2%。下表是五个配对轮次的中位数，单独报告这一组。
+
+| 目标包率 | 程序 | 实发包数/秒 | 丢包率 | P99（ms） | CPU 核数 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 30,000 | mihomo | 29,254 | 1.981% | 5.250 | 1.12 |
+| 30,000 | meow-rs | 29,490 | 0.346% | 4.543 | 1.02 |
+| 30,000 | alpha.10 | 29,546 | 0.864% | 4.078 | 0.88 |
+| 30,000 | alpha.11 | 29,402 | 0.939% | 4.723 | 0.88 |
+
+五轮中有四轮，候选的 P99 和丢包率均高于 alpha.10。第 6 轮候选丢包 3.506%，alpha.10 丢包 2.215%。按中位数计，候选在这两项上均优于 mihomo，仍落后于 meow-rs。各轮波动较大，以上结果只描述这一组回环负载。
+
+```sh
+python3 -B benchmarks/summarize_udp.py "$results/udp.json" "$results/udp-isolated.json"
+```
+
 ## 控制器
 
 ### 规则、节点与订阅
@@ -191,3 +351,19 @@ python3 -B benchmarks/bench_controller_lists.py --summarize "$results/controller
 | 候选 | 16.6 / 21.4 / 23.8 / 23.5 / 20.9 | 1.481 | 3.593 | 1.203 | 148.0 |
 
 相对 alpha.10，P50 下降 4.0%，P99 下降 9.3%，每次快照的进程 CPU 时间下降 4.6%。每秒完成数包含测试端逐条解析和比对连接的时间，不能单独用来推算服务端容量。
+
+## XHTTP 的上传模式
+
+固定 TLS 和 HTTP/2 配置，两端指定相同的模式。默认的 `packet-up` 来自 [48 项主测](transports.jsonl)，另外两种来自[独立测量](xhttp-stream.jsonl)。每次单向传输 1 GiB，取三轮中位数（Gbit/s）。每格依次为 mihomo、meow-rs、alpha.10 和候选。未通过启动或预热的组以 `—` 标出。
+
+| 模式 | 客户端下载 | 客户端上传 | 服务端下载 | 服务端上传 |
+| --- | ---: | ---: | ---: | ---: |
+| packet-up | 1.73 / 2.31 / 1.91 / 1.94 | 0.24 / 2.46 / 0.24 / 0.24 | 1.73 / — / 2.59 / 2.59 | 0.24 / — / 0.24 / 0.24 |
+| stream-up | 1.73 / — / 1.96 / 1.97 | 2.11 / — / 2.42 / 2.38 | 1.76 / — / 2.71 / 2.90 | 2.03 / — / 2.47 / 2.39 |
+| stream-one | 1.71 / 2.36 / 1.99 / 1.97 | 2.07 / 2.38 / 2.42 / 2.52 | 1.73 / — / 2.57 / 2.74 | 2.01 / — / 2.34 / 2.39 |
+
+```sh
+python3 -B benchmarks/bench_transports.py --summarize "$results/xhttp-stream.jsonl" \
+    --protocols vless-xhttp-stream-up,vless-xhttp-stream-one \
+    --require-complete mihomo,alpha10,candidate --rounds 3 --settle-seconds 3 --relative-to mihomo
+```

@@ -14,7 +14,7 @@
 Oxidepath is an open-source proxy core written in Rust. It reads mihomo configuration files as they are, uses about half the memory, and delivers comparable throughput.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.10">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.11">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
   <a href="docs/benchmark.md">Benchmarks</a> ·
@@ -37,26 +37,26 @@ Memory (MiB):
 
 | Scenario | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| Minimal configuration, idle | 37.3 | **15.1** | 16.1 |
-| Full configuration, idle | 80.3 | 55.0 | **29.5** |
-| Full configuration, sampled peak during 1,000 downloads | 99.2 | 179.8 | **36.8** |
-| Full configuration, after 1,000 connections download | 99.2 | 179.8 | **36.8** |
-| Full configuration, after all connections close | 99.8 | 40.5 | **31.6** |
+| Minimal configuration, idle | 37.2 | **15.4** | 16.0 |
+| Full configuration, idle | 80.4 | 51.2 | **29.5** |
+| Full configuration, sampled peak during 1,000 downloads | 101.1 | 178.2 | **36.9** |
+| Full configuration, after 1,000 connections download | 101.1 | 178.3 | **36.9** |
+| Full configuration, after all connections close | 101.4 | 39.0 | **31.7** |
 
 Single-stream download throughput (Gbit/s):
 
 | Protocol | mihomo | meow-rs | Oxidepath |
 | --- | ---: | ---: | ---: |
-| Shadowsocks 2022 | **5.71** | 4.19 | 5.15 |
-| Trojan | 4.27 | 3.47 | **4.80** |
-| AnyTLS | 3.74 | 3.79 | **3.86** |
-| VLESS Vision | 4.05 | **4.59** | 4.45 |
-| VMess | 3.19 | 2.49 | **4.33** |
-| Hysteria2 | 1.62 | 1.52 | **1.93** |
+| Shadowsocks 2022 | **5.72** | 5.11 | 5.51 |
+| Trojan | 4.23 | 3.93 | **4.68** |
+| AnyTLS | 3.58 | 3.96 | **4.19** |
+| VLESS Vision | 4.03 | **4.77** | 4.21 |
+| VMess | 3.31 | 2.57 | **4.63** |
+| Hysteria2 | 1.61 | 1.86 | **1.90** |
 
-The best value in each row is in bold. We compared an optimized pre-release build of alpha.10 with mihomo `v1.19.35` and meow-rs `v0.33.1` over loopback on one 4-core ARM64 host. Minimal idle memory is the median of 10 starts. The full configuration peak is the highest sample during 1,000 downloads.
+The best value in each row is in bold. We compared an optimized pre-release build of alpha.11 with mihomo `v1.19.35` and meow-rs `v0.33.1` over loopback on one 4-core ARM64 host. Minimal idle memory is the median of 10 starts. Each full configuration value is the median of 5 runs. For each run, we took the highest RSS sample during 1,000 downloads as the peak.
 
-Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's throughput relative to mihomo was **110%**. Oxidepath reached at least 90% of mihomo's throughput in 47 tests. Sending over Hysteria2 was about 10% slower. See the [benchmarks](docs/benchmark.md) for methods and raw data.
+Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's throughput relative to mihomo was **111%**. Oxidepath reached at least 90% of mihomo's throughput in 47 tests. The lowest ratio was 85.4% for Hysteria2 client uploads. See the [benchmarks](docs/benchmark.md) for methods and raw data.
 
 ## What Works
 
@@ -81,7 +81,7 @@ The [compatibility matrix](compat/README.md) lists tested combinations and remai
 
 ## Install and Try
 
-Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.10). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
+Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.11). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
 
 If you already have a mihomo configuration, check that it loads, then start:
 
