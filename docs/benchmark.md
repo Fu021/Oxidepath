@@ -70,11 +70,15 @@ done
 ```sh
 python3 benchmarks/bench_memory.py --meow <meow 路径> --geosite <geosite.dat 路径> \
     main=<基线路径> candidate=<候选路径> > memory.json
+python3 benchmarks/bench_memory.py --suite full --meow <meow 路径> --geosite <geosite.dat 路径> \
+    main=<基线路径> candidate=<候选路径> > memory-full.json
 python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
     main=<基线路径> candidate=<候选路径> > memory-tun.json
 ```
 
 [`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。[`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中测 TUN。
+
+`--suite full` 只复测完整配置。四个程序各启动四次，每轮把排在首位的程序移到末尾。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
 
 只测客户端转发连接时，可在 `bench_memory.py` 的命令末尾追加 `--suite connections --burst-bytes 262144 --protocol vmess vmess-ws ss2022-aes-128 hysteria2 tuic`。新增协议沿用背压测试的回环配置，服务端使用固定版 mihomo。测试服务端时，在 `bench_memory_inbound.py` 的命令末尾追加 `--burst-bytes 262144 --protocol vmess vmess-ws shadowsocks-2022 hysteria2 tuic`，改由固定版 mihomo 作客户端。
 
@@ -189,6 +193,21 @@ alpha.4 同批性能数据为 8 轮中位数：
 | 完整配置，1,000 条连接下载后 | 99.2 | 179.8 | 36.3 | 36.8 |
 | 完整配置，连接全部断开后 | 99.8 | 40.5 | 31.3 | 31.6 |
 | 完整配置，重载 10 次 | 91.5 | 84.5 | 38.6 | 38.3 |
+
+#### alpha.11 的完整配置与重载
+
+2026-12-27 在同一台四核 ARM64 主机上轮换测量，单位为 MiB。最简配置取十次启动后第 8 秒的中位数，完整配置取首次测量和四轮复测的中位数。[原始数据与各轮读数](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#完整配置与最简配置)包括启动、下载、断开、重载时的 RSS 和匿名内存。
+
+| 场景 | mihomo | meow-rs | alpha.10 | alpha.11 |
+| --- | ---: | ---: | ---: | ---: |
+| 最简配置，空闲 | 37.2 | 15.4 | 18.4 | 16.0 |
+| 完整配置，空闲 | 80.4 | 51.2 | 32.1 | 29.5 |
+| 完整配置，1,000 条连接下载期间的采样峰值 | 101.1 | 178.2 | 39.1 | 36.9 |
+| 完整配置，1,000 条连接下载后 | 101.1 | 178.3 | 39.1 | 36.9 |
+| 完整配置，连接全部断开后 | 101.4 | 39.0 | 33.9 | 31.7 |
+| 完整配置，重载 10 次 | 85.9 | 84.5 | 40.8 | 38.9 |
+
+首次下载的采样峰值为 44.5 MiB，后四轮在 36.7～37.0 MiB。五次峰值的匿名内存均在 15.6～15.8 MiB，首轮没有单独记录可执行段驻留量。
 
 ### 最简配置的启动内存
 
@@ -511,6 +530,8 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
 当前脚本在测量开始前计算程序本体的 `sha256`，写入该程序的每条结果。续测时应使用相同文件。汇总时同一列若出现两种程序摘要，或只有部分记录包含摘要，会给出文件名和行号。没有摘要的历史数据仍能单独汇总。
 
 新版本的四方测试完成后，用 [readme_tables.py](../benchmarks/readme_tables.py) 从结果目录复算两个 README 里的 5 行内存和 6 行客户端下载吞吐。加 `--check` 可核对数值和加粗位置。脚本还会输出 48 项吞吐相对 mihomo 的几何平均比值和达到其 90% 的项数。它核对 `memory.json`、两组各 5 次的 `idle.jsonl` 与 `idle-repeat.jsonl`、三轮 `transports.jsonl` 中的程序摘要。只读取结果文件，不会改写文档。
+
+结果目录中有 `memory-full.json` 时，完整配置的各列取 `memory.json` 首次测量和四轮复测共五个读数的中位数。脚本同时核对架构、程序与 GeoSite 摘要、轮换顺序、连接数、每条下载字节数和重载采样。先前没有复测记录的版本沿用首次测量。
 
 ```sh
 python3 benchmarks/readme_tables.py 结果目录 --check

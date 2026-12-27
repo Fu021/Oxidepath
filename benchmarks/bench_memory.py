@@ -48,6 +48,27 @@ DEFAULT_PROTOCOLS = ("direct", "anytls", "trojan", "vless", "hysteria2")
 EXTRA = {"meow": {"max-connections": 0}}
 
 
+def executable_pages(lines, binary):
+    """只记录主程序可执行段的合计页量和对齐情况，不输出映射地址或路径。"""
+    totals = {"Rss": 0, "FilePmdMapped": 0, "Anonymous": 0, "Private_Clean": 0}
+    aligned = None
+    selected = False
+    for line in lines:
+        if re.match(r"^[0-9a-f]+-", line):
+            fields = line.rstrip().split(maxsplit=5)
+            selected = len(fields) == 6 and "x" in fields[1] and fields[5] == str(binary)
+            if selected and aligned is None:
+                start = int(fields[0].split("-")[0], 16)
+                aligned = (start - int(fields[2], 16)) % (2 << 20) == 0
+        elif selected:
+            name, _, value = line.partition(":")
+            if name in totals:
+                totals[name] += int(value.split()[0])
+    if aligned is None:
+        raise ValueError("no executable mapping of the child binary")
+    return {"aligned_2m": aligned, "code_kib": totals}
+
+
 def memory(pid):
     rollup = dict(re.findall(r"(\w+):\s+(\d+) kB", Path(f"/proc/{pid}/smaps_rollup").read_text()))
     status = Path(f"/proc/{pid}/status").read_text()
@@ -247,18 +268,24 @@ def measure_scenario(binary, config, files, load, extra):
     config = extra | {"mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}"} | config
     samples = {}
     with origin() as server, running_process(binary, json.dumps(config), proxy, files) as (directory, process):
+        def sample():
+            # 只在阶段边界读取完整映射，不改变传输期间的峰值采样频率。
+            point = memory(process.pid)
+            with Path(f"/proc/{process.pid}/smaps").open(errors="replace") as smaps:
+                return point | executable_pages(smaps, binary)
+
         time.sleep(8)
-        samples["idle"] = memory(process.pid)
+        samples["idle"] = sample()
         if load:
             port = server.getsockname()[1]
             with ExitStack() as connections:
                 clients = [connections.enter_context(connect(proxy, port)) for _ in range(CONNECTIONS)]
                 time.sleep(2)
-                samples["connected"] = memory(process.pid)
+                samples["connected"] = sample()
                 samples["download_peak"] = transfer_all(clients, DOWNLOAD, process.pid, download)
-                samples["downloaded"] = memory(process.pid)
+                samples["downloaded"] = sample()
             time.sleep(28)
-            samples["disconnected"] = memory(process.pid)
+            samples["disconnected"] = sample()
             for count in range(1, 11):
                 request = urllib.request.Request(
                     f"http://{LOOPBACK}:{controller}/configs?force=true", data=json.dumps({"path": str(directory / "config.yaml")}).encode(),
@@ -267,7 +294,7 @@ def measure_scenario(binary, config, files, load, extra):
                 urllib.request.urlopen(request, timeout=60).read()
                 time.sleep(3)
                 if count in (1, 10):
-                    samples[f"reloaded-{count}"] = memory(process.pid)
+                    samples[f"reloaded-{count}"] = sample()
     return samples
 
 
@@ -451,8 +478,8 @@ def main():
     parser.add_argument("binaries", nargs="+", metavar="NAME=PATH", help="release builds to compare")
     parser.add_argument("--meow", type=Path, required=True, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
-    parser.add_argument("--suite", choices=("scenarios", "connections", "udp"),
-                        help="select one suite (default: scenarios and connections)")
+    parser.add_argument("--suite", choices=("scenarios", "connections", "udp", "full"),
+                        help="default: scenarios and connections. full rotates programs with the complete configuration")
     add_udp_routes(parser)
     parser.add_argument("--udp-after-close", choices=("quiet", "echo"),
                         help="sample up to 91s after closing UDP clients, optionally send one echo at 66s")
@@ -464,8 +491,10 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.burst_bytes <= 0xffffffff:
         parser.error("--burst-bytes must fit an unsigned 32-bit length")
-    if args.suite in ("scenarios", "udp") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
+    if args.suite in ("scenarios", "udp", "full") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
         parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
+    if args.suite == "full" and not args.geosite:
+        parser.error("--suite full requires --geosite")
     via = args.udp_socks5_via or args.udp_ss_via
     destination = "ss" if args.udp_ss_via else "socks5"
     if via and args.suite != "udp":
@@ -506,6 +535,21 @@ def main():
                     record.append({"scenario": scenario_name, "binary": name, "error": repr(error)})
             return None
 
+        if args.suite == "full":
+            config, files = scenarios(args.geosite)["all"]
+            order = list(binaries)
+            rounds = []
+            report["full"] = {"connections": CONNECTIONS, "download_bytes": DOWNLOAD, "rounds": rounds}
+            for number in range(1, len(order) + 1):
+                scenario_name = f"all-{number}"
+                row = {}
+                for name in order:
+                    samples = attempt(measure_scenario, binaries[name], config, files, True, EXTRA.get(name, {}))
+                    if samples is not None:
+                        row[name] = samples
+                        print(scenario_name, name, [s["rss_mib"] for s in samples.values()], file=sys.stderr, flush=True)
+                rounds.append(row)
+                order = order[1:] + order[:1]
         if args.suite == "udp":
             scenario_name = "udp"
             report["udp"] = {}

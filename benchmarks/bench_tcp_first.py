@@ -14,8 +14,7 @@ import time
 
 from bench import LOOPBACK, TcpOrigin, TcpServer, available_ports, cpu_seconds, origin, running_process, tcp_client
 from bench_anytls_startup import listening
-from bench_idle_rss import executable_pages
-from bench_memory import describe, install_reference, memory, server_credentials, tunnel_options
+from bench_memory import describe, executable_pages, install_reference, memory, server_credentials, tunnel_options
 
 PROGRAMS = ("mihomo", "meow", "baseline", "candidate")
 PROTOCOLS = ("direct", "ss", "ss2022-aes-128", "ss-none", "ss-stream", "vless", "vless-plain", "vmess", "trojan", "anytls",

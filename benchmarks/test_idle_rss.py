@@ -4,8 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from bench_idle_rss import configuration, executable_pages
-from bench_memory import scenarios
+from bench_idle_rss import configuration
+from bench_memory import executable_pages, scenarios
 
 
 class MappingTests(unittest.TestCase):

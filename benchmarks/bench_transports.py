@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 
-from bench_idle_rss import executable_pages
+from bench_memory import executable_pages
 import quic_delay
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compat"))

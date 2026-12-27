@@ -6,32 +6,12 @@ import json
 import math
 from pathlib import Path
 import platform
-import re
 import tempfile
 import time
 
-from bench_memory import EXTRA, LOOPBACK, available_ports, describe, install_reference, memory, node_group, running_process
-
-
-def executable_pages(lines, binary):
-    """只记录主程序可执行段的合计页量和对齐情况，不输出映射地址或路径。"""
-    totals = {"Rss": 0, "FilePmdMapped": 0, "Anonymous": 0, "Private_Clean": 0}
-    aligned = None
-    selected = False
-    for line in lines:
-        if re.match(r"^[0-9a-f]+-", line):
-            fields = line.rstrip().split(maxsplit=5)
-            selected = len(fields) == 6 and "x" in fields[1] and fields[5] == str(binary)
-            if selected and aligned is None:
-                start = int(fields[0].split("-")[0], 16)
-                aligned = (start - int(fields[2], 16)) % (2 << 20) == 0
-        elif selected:
-            name, _, value = line.partition(":")
-            if name in totals:
-                totals[name] += int(value.split()[0])
-    if aligned is None:
-        raise ValueError("no executable mapping of the child binary")
-    return {"aligned_2m": aligned, "code_kib": totals}
+from bench_memory import (
+    EXTRA, LOOPBACK, available_ports, describe, executable_pages, install_reference, memory, node_group, running_process,
+)
 
 
 def configuration(scenario):

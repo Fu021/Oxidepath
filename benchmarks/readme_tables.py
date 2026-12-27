@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 from statistics import geometric_mean, median
 
 from bench_transports import DEFAULT, check_coverage, read_groups
@@ -55,6 +56,36 @@ def table_row(title, values, rank, digits):
     return "| " + " | ".join([title] + [f"**{cell}**" if cell == best else cell for cell in cells]) + " |"
 
 
+def full_samples(folder, data):
+    """旧结果只有首次测量。附有四轮复测时，首轮也参与各列中位数。"""
+    rows = [data["scenarios"]["all"]]
+    path = folder / "memory-full.json"
+    if not path.exists():
+        return rows
+    extra = json.loads(path.read_text())
+    if (extra["failures"] or extra["machine"] != data["machine"] or extra["binaries"] != data["binaries"]
+            or not re.fullmatch("[0-9a-f]{64}", data.get("geosite_sha256") or "")
+            or extra["geosite_sha256"] != data["geosite_sha256"]):
+        raise ValueError("incomplete full runs or different builds, architectures or GeoSite data")
+    full = extra["full"]
+    if full["connections"] != 1000 or full["download_bytes"] != 2_000_000 or len(full["rounds"]) != 4:
+        raise ValueError("expected four rotations of the full 1,000-connection workload")
+    names = list(data["binaries"])
+    if list(rows[0]) != names:
+        raise ValueError("invalid initial memory measurements")
+    for start, row in enumerate(full["rounds"]):
+        if list(row) != names[start:] + names[:start]:
+            raise ValueError("incomplete or out-of-order full memory measurements")
+        rows.append(row)
+    for row in rows:
+        for phases in row.values():
+            for key in ("idle", "connected", "download_peak", "downloaded", "disconnected", "reloaded-1", "reloaded-10"):
+                if key not in phases:
+                    raise ValueError(f"missing full memory phase {key}")
+                rss(phases[key])
+    return rows
+
+
 def calculate(folder):
     data = json.loads((folder / "memory.json").read_text())
     binaries = data["binaries"]
@@ -63,6 +94,7 @@ def calculate(folder):
         raise ValueError("expected mihomo, meow, the previous build and candidate")
     if data["failures"]:
         raise ValueError("incomplete memory measurement")
+    full = full_samples(folder, data)
     batches = [idle(folder / path, binaries, data["machine"]) for path in ("idle.jsonl", "idle-repeat.jsonl")]
     groups, workload, digests = read_groups([folder / "transports.jsonl"])
     if workload != (1024, None):
@@ -89,7 +121,7 @@ def calculate(folder):
         if phase == "minimal":
             values = [median(batch[name, i] for batch in batches for i in range(1, 6)) for name in DISPLAY]
         else:
-            values = [rss(data["scenarios"]["all"][name][phase]) for name in DISPLAY]
+            values = [median(rss(row[name][phase]) for row in full) for name in DISPLAY]
         for lines, label in zip(docs.values(), labels):
             lines.append(table_row(label, values, min, 1))
     for protocol, label in DOWNLOADS.items():

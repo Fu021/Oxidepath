@@ -56,6 +56,35 @@ class ReadmeTableTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minimal configuration"):
             calculate(self.root)
 
+    def test_full_rotations_include_the_first_measurement(self):
+        header = {"machine": "aarch64", "binaries": self.builds, "geosite_sha256": "a"*64, "failures": []}
+        order = list(self.builds)
+
+        def samples(offset, value):
+            phases = ["idle", "connected", "download_peak", "downloaded", "disconnected", "reloaded-1", "reloaded-10"]
+            return {name: {phase: {"rss_mib": value} for phase in phases}
+                    for name in order[offset:] + order[:offset]}
+
+        self.write("memory.json", [header | {"scenarios": {"all": samples(0, 13)}}])
+        rounds = [samples(i, v) for i, v in enumerate((10, 15, 17, 11))]
+        full = {"connections": 1000, "download_bytes": 2_000_000, "rounds": rounds}
+        self.write("memory-full.json", [header | {"full": full}])
+        docs, _ = calculate(self.root)
+        for row in docs["README.md"][1:5]:
+            self.assertIn("| **13.0** | **13.0** | **13.0** |", row)
+        for bad in ({"connections": 999}, {"download_bytes": 10}, {"rounds": rounds[1:]}, {"rounds": rounds[::-1]}):
+            self.write("memory-full.json", [header | {"full": full | bad}])
+            with self.assertRaises(ValueError):
+                calculate(self.root)
+        for bad in ({"machine": "x86_64"}, {"geosite_sha256": "b"*64}, {"failures": ["lost"]}, {"binaries": {}}):
+            self.write("memory-full.json", [header | {"full": full} | bad])
+            with self.assertRaises(ValueError):
+                calculate(self.root)
+        del rounds[-1]["candidate"]["reloaded-10"]
+        self.write("memory-full.json", [header | {"full": full}])
+        with self.assertRaisesRegex(ValueError, "missing full memory phase"):
+            calculate(self.root)
+
     def test_wrong_binary_or_missing_measurements(self):
         for row in self.rows:
             if row["prog"] == "candidate":
