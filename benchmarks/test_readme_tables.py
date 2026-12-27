@@ -4,7 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from readme_tables import DEFAULT, PHASES, calculate, check_lines, table_row
+from readme_tables import (
+    DEFAULT, PHASES, calculate, check_lines, check_transport_table, table_row, transport_table,
+)
 
 
 class ReadmeTableTests(unittest.TestCase):
@@ -96,3 +98,41 @@ class ReadmeTableTests(unittest.TestCase):
         path.write_text("\n".join(path.read_text().splitlines()[:-1]))
         with self.assertRaisesRegex(ValueError, "5 starts"):
             calculate(self.root)
+
+    def test_transport_table_role_order_peak_and_version(self):
+        peaks = {("client", "download"): [10, 11, 12], ("client", "upload"): [8, 14, 15],
+                 ("server", "download"): [8, 25, 40], ("server", "upload"): [8, 55, 60]}
+        for row in self.rows:
+            if row["prog"] == "candidate" and row["proto"] == "vless-vision":
+                row["peak"] = peaks[row["role"], row["dir"]][row["round"] - 1]
+                row["gbit"] = row["peak"] / 10
+        self.write("transports.jsonl", self.rows)
+        table = transport_table(self.root)
+        self.assertEqual(len(table), 14)
+        self.assertEqual(table[2], "| VLESS Vision | 2.00 / 2.00 / 2.00 / 1.10 | 2.00 / 2.00 / 2.00 / 1.40 "
+                         "| 2.00 / 2.00 / 2.00 / 2.50 | 2.00 / 2.00 / 2.00 / 5.50 | 9 / 9 / 9 / 13 |")
+        section = "##### alpha.11\n\n说明\n\n" + "\n".join(table) + "\n"
+        doc = section.replace("alpha.11", "alpha.10") + "\n" + section
+        check_transport_table(doc, "alpha.11", table)
+        for bad in (doc.replace("5.50", "5.49"), doc + table[-1], doc + section, doc.replace("alpha.11", "other")):
+            with self.assertRaises(ValueError):
+                check_transport_table(bad, "alpha.11", table)
+
+    def test_transport_table_requires_samples_or_recorded_failures(self):
+        def skipped(row):
+            return row["prog"] == "meow" and row["proto"] == "vmess" and row["role"] == "server"
+
+        kept = [row for row in self.rows if not skipped(row)]
+        self.write("transports.jsonl", kept)
+        with self.assertRaisesRegex(SystemExit, "meow vmess server"):
+            transport_table(self.root)
+        errors = [{"prog": "meow", "role": "server", "proto": "vmess", "error": "did not start",
+                   "round": i, "sha256": self.builds["meow"]["sha256"]} for i in range(1, 4)]
+        self.write("transports.jsonl", kept + errors)
+        vmess = next(line for line in transport_table(self.root) if line.startswith("| VMess |"))
+        self.assertEqual(vmess.count(" / — / "), 2)
+        self.assertTrue(vmess.endswith("| 9 / 9 / 9 / 9 |"))
+        for invalid in (errors[:2], [*errors, errors[-1]], [*errors, next(filter(skipped, self.rows))]):
+            self.write("transports.jsonl", kept + invalid)
+            with self.assertRaisesRegex(ValueError, "inconsistent meow failures"):
+                transport_table(self.root)

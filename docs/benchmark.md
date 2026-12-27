@@ -537,6 +537,13 @@ python3 benchmarks/bench_transports.py --summarize transports.jsonl --relative-t
 python3 benchmarks/readme_tables.py 结果目录 --check
 ```
 
+加 `--transports alpha.10` 可单独复算下文 alpha.10 的 12 行协议明细表。换版本时同时更换目录和标题。四个吞吐列按角色和方向分别取三轮中位数，峰值 RSS 列合并同一协议、同一程序全部成功样本再取中位数。某个角色的 meow-rs 若有完整三轮失败记录，两个方向都显示为 `—`。漏测整个角色、缺轮或成功失败混杂都会报错。省略 `--check` 会打印待核对的表格。
+
+```sh
+python3 benchmarks/readme_tables.py benchmarks/results/2026-12-26-linux-aarch64-alpha10 \
+    --transports alpha.10 --check
+```
+
 需要确认分块和缓冲调整对系统调用的影响时，在 Linux 上另跑 [`bench_transport_syscalls.py`](../benchmarks/bench_transport_syscalls.py)。它通过 `strace -D -f -c` 汇总本次启动的被测代理所有线程上的读写与等待，不记录报文内容。默认测 VMess 和 Shadowsocks 2022 的客户端接收、服务端接收，每个方向传输 128 MiB，轮换两次。用 `--point tuic:client:upload` 选择单项，可重复传入。结果含启动、预热与退出，按每项的 `calls - errors` 统计成功调用。跟踪会影响调度，吞吐、CPU 与内存数据仍从独立的正常传输取得。
 
 ```sh

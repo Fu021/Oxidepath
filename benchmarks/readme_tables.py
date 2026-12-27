@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""从四方回环实测复算中英文 README 的表格，不运行代理或改动文档。"""
+"""从四方回环实测复算中英文 README 和性能基准的表格，不运行代理或改动文档。"""
 
 import argparse
+from collections import defaultdict
 import json
 import math
 from pathlib import Path
 import re
 from statistics import geometric_mean, median
 
-from bench_transports import DEFAULT, check_coverage, read_groups
+from bench_transports import DEFAULT, check_coverage, check_samples, read_groups
 
 DISPLAY = ("mihomo", "meow", "candidate")
 DOWNLOADS = {
     "ss2022-aes-128": "Shadowsocks 2022", "trojan": "Trojan", "anytls": "AnyTLS",
     "vless-vision": "VLESS Vision", "vmess": "VMess", "hysteria2": "Hysteria2",
+}
+PROTOCOLS = DOWNLOADS | {
+    "vless-grpc": "VLESS gRPC", "vless-xhttp": "VLESS XHTTP", "vmess-ws": "VMess WebSocket",
+    "trojan-ws": "Trojan WebSocket", "trusttunnel": "TrustTunnel", "tuic": "TUIC",
 }
 PHASES = {
     "minimal": ("最简配置，空闲", "Minimal configuration, idle"),
@@ -86,31 +91,31 @@ def full_samples(folder, data):
     return rows
 
 
-def calculate(folder):
-    data = json.loads((folder / "memory.json").read_text())
-    binaries = data["binaries"]
+def measurements(folder, binaries):
     extra = set(binaries).difference(DISPLAY)
     if len(extra) != 1 or not set(DISPLAY) <= binaries.keys():
         raise ValueError("expected mihomo, meow, the previous build and candidate")
-    if data["failures"]:
-        raise ValueError("incomplete memory measurement")
-    full = full_samples(folder, data)
-    batches = [idle(folder / path, binaries, data["machine"]) for path in ("idle.jsonl", "idle-repeat.jsonl")]
     groups, workload, digests = read_groups([folder / "transports.jsonl"])
     if workload != (1024, None):
         raise ValueError("README uses 1 GiB loopback measurements without added delay")
     if digests != {name: binary["sha256"] for name, binary in binaries.items()}:
         raise ValueError("throughput and memory results must identify the same four binaries")
     check_coverage(groups, ["mihomo", "candidate", *extra], DEFAULT.split(","), range(1, 4), 3)
+    return groups, extra.pop()
+
+
+def calculate(folder):
+    data = json.loads((folder / "memory.json").read_text())
+    binaries = data["binaries"]
+    if data["failures"]:
+        raise ValueError("incomplete memory measurement")
+    full = full_samples(folder, data)
+    batches = [idle(folder / path, binaries, data["machine"]) for path in ("idle.jsonl", "idle-repeat.jsonl")]
+    groups, _ = measurements(folder, binaries)
     # meow-rs 对部分协议不支持服务端角色。这里只要求表格里列出的客户端下载数据齐全。
     selected = {(p, "client", "download") for p in DOWNLOADS}
     for key in selected:
-        samples = groups[key].get("meow", [])
-        if sorted(row["round"] for row in samples) != [1, 2, 3]:
-            raise ValueError(f"incomplete meow measurements for {key}")
-        if any(row["settle_seconds"] != 3 or type(row["gbit"]) not in (int, float)
-               or not math.isfinite(row["gbit"]) or row["gbit"] <= 0 for row in samples):
-            raise ValueError(f"invalid meow measurements for {key}")
+        check_samples(groups[key].get("meow", []), f"meow {' '.join(key)}", [1, 2, 3], 3)
 
     def speed(samples):
         return median(r["gbit"] for r in samples)
@@ -132,6 +137,60 @@ def calculate(folder):
     return docs, ratios
 
 
+def transport_table(folder):
+    """有三轮失败记录才显示为空，缺少整个角色或部分轮次均报错。"""
+    data = json.loads((folder / "memory.json").read_text())
+    groups, previous = measurements(folder, data["binaries"])
+    names = ("mihomo", "meow", previous, "candidate")
+    failures = defaultdict(list)
+    for line in (folder / "transports.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        if row.get("ok") == "ok":
+            continue
+        if (row.get("prog") != "meow" or not row.get("error") or "dir" in row
+                or type(row.get("round")) is not int):
+            raise ValueError("unexpected transfer failure")
+        failures[row["proto"], row["role"]].append(row["round"])
+
+    lines = ["| 协议 | 客户端下载 | 客户端上传 | 服务端下载 | 服务端上传 | 峰值 RSS（MiB） |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for protocol in DEFAULT.split(","):
+        peaks = {name: [] for name in names}
+        cells = [PROTOCOLS[protocol]]
+        for role in ("client", "server"):
+            errors = sorted(failures.pop((protocol, role), []))
+            for direction in ("download", "upload"):
+                samples = groups[protocol, role, direction]
+                meow = samples.get("meow", [])
+                if errors:
+                    if errors != [1, 2, 3] or meow:
+                        raise ValueError(f"inconsistent meow failures for {protocol} {role}")
+                else:
+                    check_samples(meow, f"meow {protocol} {role} {direction}", [1, 2, 3], 3)
+                values = []
+                for name in names:
+                    rows = samples.get(name, [])
+                    peaks[name].extend(row["peak"] for row in rows)
+                    values.append(f"{median(row['gbit'] for row in rows):.2f}" if rows else "—")
+                cells.append(" / ".join(values))
+        cells.append(" / ".join(f"{median(v):.0f}" if v else "—" for v in peaks.values()))
+        lines.append("| " + " | ".join(cells) + " |")
+    if failures:
+        raise ValueError("unexpected meow measurements")
+    return lines
+
+
+def check_transport_table(doc, version, expected):
+    parts = re.split(r"(?m)^(#{1,5} .+)$", doc)
+    heading = f"##### {version}"
+    sections = [body for title, body in zip(parts[1::2], parts[2::2]) if title == heading]
+    if len(sections) != 1:
+        raise ValueError(f"expected one {heading} heading")
+    tables = [part.splitlines() for part in sections[0].strip().split("\n\n") if part.startswith(expected[0])]
+    if tables != [expected]:
+        raise ValueError(f"unexpected transport table for {version}")
+
+
 def check_lines(doc, expected):
     lines = doc.splitlines()
     for row in expected:
@@ -144,8 +203,18 @@ def check_lines(doc, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="包含内存和吞吐原始结果的目录")
-    parser.add_argument("--check", action="store_true", help="核对两个 README 中的 11 行数据及加粗位置")
+    parser.add_argument("--check", action="store_true", help="核对文档中的表格")
+    parser.add_argument("--transports", metavar="VERSION", help="只复算性能基准中指定版本的 12 行吞吐明细")
     args = parser.parse_args()
+    if args.transports:
+        expected = transport_table(args.folder)
+        if args.check:
+            path = Path(__file__).resolve().parents[1] / "docs/benchmark.md"
+            check_transport_table(path.read_text(), args.transports, expected)
+            print("docs/benchmark.md", args.transports, len(expected) - 2, "rows OK")
+        else:
+            print(*expected, sep="\n")
+        return
     docs, ratios = calculate(args.folder)
     for name, expected in docs.items():
         if args.check:

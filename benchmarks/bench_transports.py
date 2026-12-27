@@ -158,11 +158,26 @@ def settling_time(rows):
     return waits.pop() if len(waits) == 1 else None
 
 
-def check_coverage(groups, names, protocols, rounds, delay):
-    """两边漏测相同的方向或轮次时，单独比较成功记录仍会给出满覆盖。"""
+def check_samples(rows, label, rounds, delay):
+    actual = sorted(row.get("round", 0) for row in rows)
+    if actual != rounds:
+        raise SystemExit(f"{label}: expected rounds {rounds}, got {actual}")
+    if delay and settling_time(rows) != delay:
+        raise SystemExit(f"{label}: expected settled RSS after {delay:g}s")
     fields = ("gbit", "cpu", "idle", "peak")
     if delay:
         fields += ("settled",)
+    for row in rows:
+        for field in fields:
+            value = row.get(field)
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise SystemExit(f"{label} round {row['round']}: invalid {field}={value}")
+        if row["idle"] > row["peak"]:
+            raise SystemExit(f"{label} round {row['round']}: peak RSS below idle RSS")
+
+
+def check_coverage(groups, names, protocols, rounds, delay):
+    """两边漏测相同的方向或轮次时，单独比较成功记录仍会给出满覆盖。"""
     rounds = list(rounds)
     expected = set(itertools.product(protocols, ("client", "server"), ("upload", "download")))
     outside = groups.keys() - expected
@@ -171,19 +186,7 @@ def check_coverage(groups, names, protocols, rounds, delay):
     for key in sorted(expected):
         for name in names:
             rows = groups.get(key, {}).get(name, [])
-            actual = sorted(row.get("round", 0) for row in rows)
-            label = f"{name} {' '.join(key)}"
-            if actual != rounds:
-                raise SystemExit(f"{label}: expected rounds {rounds}, got {actual}")
-            if delay and settling_time(rows) != delay:
-                raise SystemExit(f"{label}: expected settled RSS after {delay:g}s")
-            for row in rows:
-                for field in fields:
-                    value = row.get(field)
-                    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
-                        raise SystemExit(f"{label} round {row['round']}: invalid {field}={value}")
-                if row["idle"] > row["peak"]:
-                    raise SystemExit(f"{label} round {row['round']}: peak RSS below idle RSS")
+            check_samples(rows, f"{name} {' '.join(key)}", rounds, delay)
 
 
 def compare(groups, baseline):
