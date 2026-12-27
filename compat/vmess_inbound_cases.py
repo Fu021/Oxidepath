@@ -325,32 +325,34 @@ def exercise_vmess_inbound(binary, reference, running_service, check_config, soc
                 proxy, controller, f"meta.{label}.invalid", origin,
             )
 
+        # 固定版按发送端地址复用 UDP 会话。保留每个用例的端口，避免后一个
+        # 用例复用旧端口时，数据仍被送往先前的 VMess 节点和固定目标。
         for label, receiver in receivers.items():
-            with udp_socket(timeout=UDP_TIMEOUT) as sender:
-                address = socks_address(*receiver.getsockname())
-                peer = wait_for_udp_check(sender, proxy, receiver, address)
-                result = {"forwarded": peer is not None}
-                if peer is not None:
-                    result["large"] = wait_for_udp_check(
-                        sender, proxy, receiver, address, bytes(range(256)) * 5, 3,
+            sender = stack.enter_context(udp_socket(timeout=UDP_TIMEOUT))
+            address = socks_address(*receiver.getsockname())
+            peer = wait_for_udp_check(sender, proxy, receiver, address)
+            result = {"forwarded": peer is not None}
+            if peer is not None:
+                result["large"] = wait_for_udp_check(
+                    sender, proxy, receiver, address, bytes(range(256)) * 5, 3,
+                ) == peer
+                if label in extra:
+                    second = extra[label]
+                    second_address = socks_address(*second.getsockname())
+                    result["multitarget"] = wait_for_udp_check(
+                        sender, proxy, second, second_address, b"second", 3,
                     ) == peer
-                    if label in extra:
-                        second = extra[label]
-                        second_address = socks_address(*second.getsockname())
-                        result["multitarget"] = wait_for_udp_check(
-                            sender, proxy, second, second_address, b"second", 3,
-                        ) == peer
-                        ipv6 = extra6[label]
-                        ipv6_address = socks_address(*ipv6.getsockname()[:2])
-                        reply = wait_for_udp_check(
-                            sender, proxy, ipv6, ipv6_address, b"ipv6", 3,
-                        )
-                        result["ipv6"] = reply is not None and reply[0] == "::1"
-                    result["empty"] = udp_check(sender, proxy, receiver, address, b"") == peer
-                    result["after-empty"] = (
-                        wait_for_udp_check(sender, proxy, receiver, address) is not None
+                    ipv6 = extra6[label]
+                    ipv6_address = socks_address(*ipv6.getsockname()[:2])
+                    reply = wait_for_udp_check(
+                        sender, proxy, ipv6, ipv6_address, b"ipv6", 3,
                     )
-                results[f"vmess-inbound-{label}-udp"] = result
+                    result["ipv6"] = reply is not None and reply[0] == "::1"
+                result["empty"] = udp_check(sender, proxy, receiver, address, b"") == peer
+                result["after-empty"] = (
+                    wait_for_udp_check(sender, proxy, receiver, address) is not None
+                )
+            results[f"vmess-inbound-{label}-udp"] = result
 
         results["vmess-inbound-ws-wrong-path-status"] = http_status(listener_ports["mux"], "/wrong")
         results["vmess-inbound-ws-query-status"] = http_status(listener_ports["mux"], "/vmess?a=b")
