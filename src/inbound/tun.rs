@@ -1163,14 +1163,14 @@ pub(crate) async fn serve(
     });
     tasks.spawn(bound.runner);
     let context = ServeContext {
-        runtime: Arc::clone(&runtime),
-        manager: Arc::clone(&manager),
-        listener_name: listener_name.clone(),
+        runtime,
+        manager,
+        listener_name,
         dns_targets: Arc::clone(&bound.dns_targets),
     };
     tasks.spawn(serve_tcp(bound.tcp, context.clone()));
     if let Some(redirect) = bound.redirect {
-        tasks.spawn(redirect.serve(runtime, manager, listener_name));
+        tasks.spawn(redirect.serve(context.clone()));
     }
     let udp = serve_udp(
         bound.udp,

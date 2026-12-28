@@ -44,39 +44,19 @@ impl Routes {
         let priority = config.rule_index();
         let ipv4 = config.ipv4.first().map(|network| network.trunc());
         let ipv6 = config.ipv6.first();
+        // Like mihomo, take over the whole priority range. Rules left there by a killed process
+        // would otherwise keep every later start from routing traffic into the TUN.
         for (family, used) in [
             ("-4", ipv4.is_some()),
             ("-6", ipv6.is_some() || config.strict_route),
         ] {
-            if !used {
-                continue;
-            }
-            if ip_json::<PolicyRule>(family, &["rule", "show"])?
-                .iter()
-                .any(|rule| {
-                    (priority..=priority + PRIORITY_SPAN).contains(&rule.priority)
-                        || (config.mark_mode() && rule.priority == config.fallback_rule_index())
-                })
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "TUN rule priorities {priority}–{} are in use ({family})",
-                        priority + PRIORITY_SPAN
-                    ),
-                ));
-            }
-            if (family == "-4" && ipv4.is_some() || family == "-6" && ipv6.is_some())
-                && !ip_json::<serde_json::Value>(
-                    family,
-                    &["route", "show", "table", &table.to_string()],
-                )?
-                .is_empty()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("TUN route table {table} is in use ({family})"),
-                ));
+            let cleared = clear_rules(family, |rule| {
+                (priority..=priority + PRIORITY_SPAN).contains(&rule)
+                    || (config.mark_mode() && rule == config.fallback_rule_index())
+            });
+            // The other family may be unavailable on this host.
+            if used {
+                cleared?;
             }
         }
         let mut routes = Self {
@@ -292,6 +272,15 @@ impl Routes {
         self.applied.push(change);
         Ok(())
     }
+}
+
+fn clear_rules(family: &str, selected: impl Fn(u32) -> bool) -> io::Result<()> {
+    for rule in ip_json::<PolicyRule>(family, &["rule", "show"])? {
+        if selected(rule.priority) {
+            ip(family, &["rule", "del", "pref", &rule.priority.to_string()])?;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Routes {

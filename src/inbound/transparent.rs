@@ -46,21 +46,20 @@ pub(crate) fn prepare(_: &Socket, _: bool, _: bool) -> io::Result<()> {
 
 /// Returns the target of a connection redirected by netfilter NAT.
 #[cfg(target_os = "linux")]
-pub(super) fn redirected_target(stream: &TcpStream) -> io::Result<Target> {
+pub(super) fn redirected_address(stream: &TcpStream) -> io::Result<SocketAddr> {
     let socket = socket2::SockRef::from(stream);
     let address = if stream.local_addr()?.ip().to_canonical().is_ipv4() {
         socket.original_dst_v4()?
     } else {
         socket.original_dst_v6()?
     };
-    let address = address
+    address
         .as_socket()
-        .ok_or_else(|| io::Error::other("invalid original destination"))?;
-    Ok(target(address))
+        .ok_or_else(|| io::Error::other("invalid original destination"))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn redirected_target(_: &TcpStream) -> io::Result<Target> {
+pub(super) fn redirected_address(_: &TcpStream) -> io::Result<SocketAddr> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

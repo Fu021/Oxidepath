@@ -391,7 +391,7 @@ pub(super) async fn serve_redirected(
     manager: &Arc<Manager>,
 ) -> io::Result<Transfer> {
     stream.set_nodelay(true)?;
-    let target = transparent::redirected_target(&stream)?;
+    let target = transparent::target(transparent::redirected_address(&stream)?);
     let peer = Peer {
         source: stream.peer_addr()?,
         dscp: 0,

@@ -334,6 +334,8 @@ def auto_redirect_cases(binary, settings, mixed, controller):
                         "--redirect-dns", gateway, protocol,
                     ], timeout=8)
                     result[f"redirect-{label}-dns-{protocol}"] = json.loads(output)
+            for label, resolver in (("ipv4", IPV4), ("ipv6", IPV6)):
+                result[f"redirect-{label}-local-dns-tcp"] = exchange_dns(None, (resolver, 53), "A", "tcp")
         assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
         result["redirect-tables-after-exit"] = nft_tables() == before
         with run.running_service(binary, json.dumps(settings | {"tun": tun}), mixed):
@@ -343,6 +345,45 @@ def auto_redirect_cases(binary, settings, mixed, controller):
             response = update(controller, payload=json.dumps(settings))
             result["redirect-disable"] = response
             result["redirect-tables-after-reload"] = nft_tables() == before
+    return result
+
+
+def killed_cases(binary, settings, mixed, controller):
+    """A killed service leaves its policy rules and nftables table behind; the next start takes
+    over the whole priority range, including rules that other programs put there."""
+    import run
+
+    enabled = json.dumps(settings | {"tun": settings["tun"] | {"auto-redirect": True}})
+    result = {}
+    with network() as (port, _):
+        before = nft_tables()
+        with run.running_process(binary, enabled, mixed) as (_, process):
+            wait_for_controller(controller)
+            wait_for_redirect_table(before)
+            wait_for_routes(2022, 9000)
+            process.kill()
+            process.wait()
+            left = routing(2022, 9000)
+            result["killed-rules-left"] = [bool(left[family]["rule-priorities"]) for family in ("4", "6")]
+            result["killed-table-left"] = len(nft_tables() - before)
+        foreign = [("4", 8999), ("4", 9005), ("4", 9011), ("6", 9005), ("6", 9011)]
+        for family, priority in foreign:
+            prefix = "203.0.113.0/24" if family == "4" else "2001:db8:ffff::/48"
+            command("ip", f"-{family}", "rule", "add", "pref", str(priority), "to", prefix, "lookup", "main")
+        command("ip", "route", "add", "203.0.113.0/24", "dev", "wan0", "table", "2022")
+        with run.running_process(binary, enabled, mixed) as (_, process):
+            wait_for_controller(controller)
+            result["killed-restart-routes"] = wait_for_routes(2022, 9000)
+            wait_for_redirect_table(before)
+            assert first_redirect_tcp([], IPV4, port, controller)["egress"] == f"{EGRESS4} echo"
+            result["killed-restart-tables"] = len(nft_tables() - before)
+            result["killed-restart-udp"] = echo(IPV4, port, "udp")
+        result["killed-tables-after-exit"] = nft_tables() == before
+        result["killed-rules-after-exit"] = [
+            rule["priority"] for family in ("4", "6") for rule in ip_json(family, "rule", "show")
+            if 8990 <= rule["priority"] <= 9020
+        ]
+        result["killed-routes-after-exit"] = routing(2022, 9000)
     return result
 
 
@@ -529,6 +570,7 @@ def run_cases(binary):
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
+    result.update(killed_cases(binary, settings, mixed, controller))
     return result
 
 

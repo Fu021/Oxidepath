@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
+    fs,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     process::{self, Command, Stdio},
@@ -17,15 +18,16 @@ use socket2::{Domain, Socket, Type};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 use crate::{
+    dns,
     egress::ip_json,
     rules::provider::{RuleProvider, Rules},
     runtime::Runtime,
-    tunnel::statistics::Manager,
 };
 
-use super::{Config, MAX_CLIENTS};
-use crate::inbound::{run, tcp};
+use super::{Config, MAX_CLIENTS, ServeContext, hijacks_dns};
+use crate::inbound::{run, tcp, transparent};
 
+const TABLE_PREFIX: &str = "oxidepath_tun_";
 static NEXT_TABLE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) struct Redirect {
@@ -79,11 +81,9 @@ impl Redirect {
         socket.listen(1024)?;
         let listener = TcpListener::from_std(socket.into())?;
 
-        let name = format!(
-            "oxidepath_tun_{}_{}",
-            process::id(),
-            NEXT_TABLE.fetch_add(1, Ordering::Relaxed)
-        );
+        let index = NEXT_TABLE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{TABLE_PREFIX}{}_{index}", process::id());
+        remove_stale_tables(index == 0)?;
         let local = local_networks(ipv6)?;
         let port = listener.local_addr()?.port();
         let route_sets = [
@@ -115,25 +115,16 @@ impl Redirect {
         })
     }
 
-    pub(super) async fn serve(
-        mut self,
-        runtime: Arc<Runtime>,
-        manager: Arc<Manager>,
-        listener_name: Option<Arc<str>>,
-    ) -> io::Result<()> {
+    pub(super) async fn serve(mut self, context: ServeContext) -> io::Result<()> {
+        let runtime = Arc::clone(&context.runtime);
         tokio::select! {
-            result = serve_tcp(self.listener, Arc::clone(&runtime), manager, listener_name) => result,
+            result = serve_tcp(self.listener, context) => result,
             () = self.table.refresh(&runtime) => unreachable!(),
         }
     }
 }
 
-async fn serve_tcp(
-    listener: TcpListener,
-    runtime: Arc<Runtime>,
-    manager: Arc<Manager>,
-    listener_name: Option<Arc<str>>,
-) -> io::Result<()> {
+async fn serve_tcp(listener: TcpListener, context: ServeContext) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut tasks = JoinSet::new();
     loop {
@@ -142,15 +133,25 @@ async fn serve_tcp(
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
-        let snapshot = runtime.snapshot();
-        let manager = Arc::clone(&manager);
-        let resolved = super::resolve_listener(&snapshot, listener_name.as_deref());
+        if transparent::redirected_address(&stream)
+            .is_ok_and(|target| hijacks_dns(&context.dns_targets, target))
+        {
+            let runtime = Arc::clone(&context.runtime);
+            tasks.spawn(async move {
+                let _permit = permit;
+                dns::serve_connection(stream, &runtime, true).await;
+            });
+            continue;
+        }
+        let snapshot = context.runtime.snapshot();
+        let manager = Arc::clone(&context.manager);
+        let resolved = super::resolve_listener(&snapshot, context.listener_name.as_deref());
         tasks.spawn(async move {
             let _permit = permit;
-            run(Box::pin(async move {
+            let _ = run(Box::pin(async move {
                 tcp::serve_redirected(stream, resolved, &snapshot, &manager).await
             }))
-            .await
+            .await;
         });
     }
 }
@@ -520,6 +521,46 @@ fn gateways(config: &Config) -> [(&'static str, &'static str, Option<String>); 2
                 .map(|bits| Ipv6Addr::from_bits(bits).to_string()),
         ),
     ]
+}
+
+/// Removes tables left by processes that were killed before they could clean up. They would keep
+/// redirecting connections to a closed port. A container may reuse its process ID, so tables
+/// carrying this ID are stale too until the first one is installed.
+fn remove_stale_tables(first: bool) -> io::Result<()> {
+    let output = Command::new("nft").args(["list", "tables"]).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    let command = |process: &str| fs::read(format!("/proc/{process}/comm")).ok();
+    let own = command("self");
+    let mut script = String::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(name) = line
+            .strip_prefix("table inet ")
+            .filter(|name| name.starts_with(TABLE_PREFIX))
+        else {
+            continue;
+        };
+        let owner = name[TABLE_PREFIX.len()..]
+            .split('_')
+            .next()
+            .unwrap_or_default();
+        let stale = if owner == process::id().to_string() {
+            first
+        } else {
+            command(owner).is_none_or(|command| Some(command) != own)
+        };
+        if stale {
+            writeln!(script, "delete table inet {name}").unwrap();
+        }
+    }
+    if script.is_empty() {
+        Ok(())
+    } else {
+        nft(&script)
+    }
 }
 
 fn nft(script: &str) -> io::Result<()> {
