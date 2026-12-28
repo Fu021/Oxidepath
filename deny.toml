@@ -1,0 +1,31 @@
+# 依赖漏洞检查，由 .github/workflows/advisories.yml 运行。
+# 每个忽略项都要写明为何不受影响。上游发布修复版后升级依赖，并删除对应条目。
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 只是停止维护，没有已知漏洞" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 只有用 nightly 编译才会启用 AVX-512 后端，发布包用稳定版编译" },
+
+    # hickory-proto 0.25 只由 easytier-core 引入，用来编译本机配置里的 DNS 区域。Oxidepath 不设置
+    # 区域，也不开放 EasyTier 的管理接口。收发 DNS 报文用的是另一份 0.26。EasyTier 尚未升级。
+    { id = "RUSTSEC-2026-0118", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0504", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0505", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0511", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0512", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0530", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0531", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0532", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0549", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0550", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0551", reason = "easytier-core 不做 DNSSEC 验证" },
+    { id = "RUSTSEC-2026-0119", reason = "easytier-core 只编码单条本机记录，不编码外来报文" },
+    { id = "RUSTSEC-2026-0491", reason = "easytier-core 不解码 DNS 报文" },
+    { id = "RUSTSEC-2026-0487", reason = "只影响文本格式的区域记录，Oxidepath 不提供这类输入" },
+    { id = "RUSTSEC-2026-0489", reason = "只影响文本格式的区域记录，Oxidepath 不提供这类输入" },
+    { id = "RUSTSEC-2026-0490", reason = "只影响文本格式的区域记录，Oxidepath 不提供这类输入" },
+]

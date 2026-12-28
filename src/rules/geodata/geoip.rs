@@ -274,7 +274,7 @@ fn mmdb_matches(reader: &Reader<Contents>, address: IpAddr, country: &str) -> bo
     let Ok(record) = reader.lookup(address) else {
         return false;
     };
-    match reader.metadata.database_type.as_str() {
+    match reader.metadata().database_type.as_str() {
         "Meta-geoip0" => match record.decode::<MetaRecord<'_>>() {
             Ok(Some(MetaRecord::Country(code))) => code == country,
             Ok(Some(MetaRecord::Countries(codes))) => codes.contains(&country),

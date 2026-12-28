@@ -2,7 +2,8 @@
 
 固定版用 Go 的 `net/url` 解析分享链接，解析失败的行被跳过。用例覆盖主机名中的非 ASCII 字符与
 百分号转义、端口的前导零、超出范围与非数字、IPv6 与区域标识、用户信息中的非法字符、片段的转义、
-控制字符、路径与查询、前后空白及多个冒号，以及 SSR 链接查询串中的 `;` 与无效转义。每条链接放在单独的文件订阅中，记录控制器列出的节点名；
+控制字符、路径与查询、前后空白及多个冒号，以及 SSR 链接查询串中的 `;` 与无效转义。
+XHTTP 链接的 `extra` 另测多层嵌套的 JSON，订阅内容不能让进程退出。每条链接放在单独的文件订阅中，记录控制器列出的节点名；
 SOCKS 链接没有片段时节点名取自 `主机:端口`，可以直接看出解析结果。
 """
 
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -27,6 +29,16 @@ def ssr(query):
         return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
     return "ssr://" + encode(f"h.test:1080:origin:aes-128-cfb:plain:{encode('pw')}/?{query}")
+
+
+def nested_extra(layers):
+    # serde_json 把这个键的字符串值当作 JSON 再解析一遍，1.0.157 之前每层都重新计算嵌套深度。
+    value = "1"
+    for _ in range(layers):
+        text = f"{'[' * 120}{value}{']' * 120}".replace("\\", "\\u005c").replace('"', "\\u0022")
+        value = f'{{"$serde_json::private::RawValue":"{text}"}}'
+    return ("vless://11111111-1111-1111-1111-111111111111@h.test:443?type=xhttp&security=tls&extra="
+            + quote(f'{{"a":{value}}}', safe="") + "#X")
 
 
 LINKS = {
@@ -66,6 +78,8 @@ LINKS = {
     "ssr-semicolon": ssr("remarks=UjE&x=a;b"),
     "ssr-bad-escape": ssr("remarks=UjE&x=%zz"),
     "ssr-large-port": "ssr://" + base64.urlsafe_b64encode(b"h.test:70000:origin:aes-128-cfb:plain:cHc/?remarks=UjI").decode().rstrip("="),
+    "xhttp-extra-nested": nested_extra(2),
+    "xhttp-extra-deep": nested_extra(200),
 }
 
 

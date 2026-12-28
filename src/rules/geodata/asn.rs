@@ -108,7 +108,7 @@ impl Asn {
         let reader = self.current()?;
         self.database.announce();
         let record = reader.lookup(address.to_canonical()).ok();
-        match reader.metadata.database_type.as_str() {
+        match reader.metadata().database_type.as_str() {
             "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" => {
                 let number = record
                     .as_ref()

@@ -1,0 +1,29 @@
+name: Advisories
+
+# 对照 RustSec 公告检查锁定的依赖。新公告不随代码提交出现，因此每周另查一次。
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml', 'deny.toml', '.github/workflows/advisories.yml']
+  pull_request:
+    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml', 'deny.toml', '.github/workflows/advisories.yml']
+  schedule:
+    - cron: '20 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          rust-version: 1.95.0
+          command: check advisories
