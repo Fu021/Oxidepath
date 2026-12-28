@@ -510,8 +510,9 @@ def observe_moon(binary):
                 ports = {"primary-port": port, "secondary-port": -1}
                 relays = Relays(third("/status")["address"], port)
 
-                def used(mixed):
+                def used(mixed, settled=lambda: True):
                     echoed = reach(mixed, echo, 40)
+                    base.wait_for(settled, 40, "current moon")
                     relays.used.clear()
                     deadline = time.monotonic() + 40
                     while not relays.used and time.monotonic() < deadline:
@@ -524,8 +525,8 @@ def observe_moon(binary):
                 cache.parent.mkdir()
                 cache.write_bytes(moons[0])
                 with program(service, orbit=[{"world": world, "seed": "1122334455"}], **ports) as mixed:
-                    orbiting = used(mixed)
-                    base.wait_for(lambda: cache.read_bytes() == moons[1], 20, "current moon")
+                    # 取得新版本说明已与 moon 的根通信，之后才统计中继。
+                    orbiting = used(mixed, lambda: cache.read_bytes() == moons[1])
                     known = any(peer["address"] == ADDRESS for peer in second("/peer"))
                 return {"without": without, "orbiting": orbiting | {"known": known}}
         finally:
