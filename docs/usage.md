@@ -1551,7 +1551,7 @@ proxies:
     remote-dns-resolve: true
 ```
 
-省略 `identity-secret` 时，首次拨号生成身份并以 `0600` 权限写入 `state-dir` 下的 `identity.secret` 和 `identity.public`；日志中的节点地址即需授权的成员 ID。`state-dir` 默认为主目录下的 `zerotier/<网络 ID>-<节点名哈希>`，同时缓存 `networks.d/<网络 ID>.conf`，路径须通过安全路径检查。`planet` 指向自定义根节点文件，默认使用官方 Earth；`orbit` 列出要加入的月球世界（`world` 与 `seed`）。
+省略 `identity-secret` 时，首次拨号生成身份并以 `0600` 权限写入 `state-dir` 下的 `identity.secret` 和 `identity.public`；日志中的节点地址即需授权的成员 ID。`state-dir` 默认为主目录下的 `zerotier/<网络 ID>-<节点名哈希>`，同时缓存 `networks.d/<网络 ID>.conf`，路径须通过安全路径检查。`planet` 指向自定义根节点文件，默认使用官方 Earth；`orbit` 列出要加入的自建根服务器组（moon），`world` 是 16 位十六进制的世界 ID，`seed` 是其中任一根节点的 10 位十六进制地址。首次启动经 planet 联系 `seed` 取得定义，之后缓存在 `state-dir` 下的 `moons.d/<world>.moon`，由 moon 的根签发的新版本会自动更新。加入后，moon 的根与 planet 的根一起参与择优，时延低的用于查询身份和中继。
 
 节点在首次拨号时启动并请求网络配置，拨号等待控制器分配地址。目标须落在控制器下发的托管路由内，否则拨号失败。`remote-dns-resolve: true` 时，域名经隧道用 `dns` 解析，未设置 `dns` 时使用控制器下发的 DNS 服务器。`mtu` 可调低网络 MTU（1280–10000），`physical-mtu` 设置外层 UDP 分片大小（510–10324），`ip-stack` 与 WireGuard 相同。`primary-port` 为外层 UDP 端口，默认由系统分配。`secondary-port` 是第二个外层端口，用来提高打洞成功率，省略或设为 0 时由系统分配并在长时间离线后更换，`-1` 关闭。
 

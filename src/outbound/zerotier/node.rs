@@ -4,7 +4,7 @@ mod paths;
 mod trace;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -187,7 +187,11 @@ struct Fragments {
 struct Engine {
     settings: Settings,
     transport: Transport,
+    /// planet 与各 moon 的根，同一节点可能重复出现。
     roots: Vec<world::Root>,
+    moons: BTreeMap<u64, World>,
+    /// 尚未取得定义的 moon，以及能提供定义的节点。
+    seeds: BTreeMap<u64, Address>,
     peers: HashMap<Address, Peer>,
     pending: HashMap<u64, PendingRequest>,
     whois: HashMap<Address, Instant>,
@@ -229,6 +233,8 @@ pub(super) fn start(
     let network = settings.network;
     let mut engine = Engine {
         roots: settings.planet.roots.clone(),
+        moons: BTreeMap::new(),
+        seeds: BTreeMap::new(),
         transport,
         peers: HashMap::new(),
         pending: HashMap::new(),
@@ -304,8 +310,19 @@ impl Engine {
 
     fn boot(&mut self) {
         let now = Instant::now();
-        for root in self.roots.clone() {
-            self.add_peer(root.identity, true);
+        for (id, seed) in self.settings.orbits.clone() {
+            match self.load_moon(id) {
+                Some(moon) => {
+                    self.moons.insert(id, moon);
+                }
+                None => {
+                    self.seeds.insert(id, seed);
+                }
+            }
+        }
+        self.refresh_roots();
+        for seed in self.seeds.clone().into_values() {
+            self.whois(seed, now);
         }
         if let Some(cached) = self.load_cached() {
             self.install(cached, now);
@@ -318,6 +335,36 @@ impl Engine {
             .state
             .join("networks.d")
             .join(format!("{:016x}.conf", self.network.id))
+    }
+
+    fn moon_file(&self, id: u64) -> PathBuf {
+        let name = format!("{id:016x}.moon");
+        self.settings.state.join("moons.d").join(name)
+    }
+
+    fn load_moon(&self, id: u64) -> Option<World> {
+        let data = std::fs::read(self.moon_file(id)).ok()?;
+        let (moon, used) = world::parse(&data).ok()?;
+        (used == data.len() && moon.kind == world::MOON && moon.id == id && moon.roots_valid())
+            .then_some(moon)
+    }
+
+    /// 按当前的 planet 与 moon 重新确定哪些节点是根。
+    fn refresh_roots(&mut self) {
+        self.roots = self.settings.planet.roots.clone();
+        for moon in self.moons.values() {
+            self.roots.extend(moon.roots.iter().cloned());
+        }
+        for peer in self.peers.values_mut() {
+            peer.root = false;
+        }
+        for root in self.roots.clone() {
+            let address = root.identity.address;
+            self.add_peer(root.identity, true);
+            if let Some(peer) = self.peers.get_mut(&address) {
+                peer.root = true;
+            }
+        }
     }
 
     fn load_cached(&self) -> Option<NetworkConfig> {
@@ -400,10 +447,11 @@ impl Engine {
 
     // ---- 发送 ----
 
-    /// 有路径的根节点中时延最低的一个。都没有时退回第一个根的固定地址。
+    /// 有路径的根节点中时延最低的一个，相同时取靠后的。都没有时退回第一个根的固定地址。
     fn best_root(&self, now: Instant) -> Option<(Address, Route)> {
         self.roots
             .iter()
+            .rev()
             .filter_map(|root| {
                 let peer = self.peers.get(&root.identity.address)?;
                 let path = peer.best_path(now)?;
@@ -506,13 +554,13 @@ impl Engine {
         packet.push_u64(self.settings.planet.id);
         packet.push_u64(self.settings.planet.timestamp);
         let crypted = packet.0.len();
-        let mut moons: Vec<u64> = self.settings.orbits.iter().map(|(id, _)| *id).collect();
-        moons.sort_unstable();
+        let mut moons: BTreeMap<u64, u64> = self.seeds.keys().map(|id| (*id, 0)).collect();
+        moons.extend(self.moons.iter().map(|(id, moon)| (*id, moon.timestamp)));
         packet.push_u16(moons.len() as u16);
-        for id in moons {
+        for (id, timestamp) in moons {
             packet.push(&[world::MOON]);
             packet.push_u64(id);
-            packet.push_u64(0);
+            packet.push_u64(timestamp);
         }
         let length = packet.0.len() - crypted;
         packet.crypt_field(&key, crypted, length);
@@ -797,6 +845,9 @@ impl Engine {
                 self.add_peer(identity.clone(), root);
             }
         }
+        let Some(worlds) = self.newer_worlds(&identity, &mut packet, IDENTITY + used) else {
+            return;
+        };
         let Some(peer) = self.peers.get_mut(&identity.address) else {
             return;
         };
@@ -830,8 +881,52 @@ impl Engine {
         let mut surface = Vec::new();
         append_inet(&mut surface, Some(remote.endpoint));
         reply.push(&surface);
-        reply.push_u16(0);
+        reply.push_u16(worlds.len() as u16);
+        reply.push(&worlds);
         self.send_via(identity.address, reply, true, remote, false);
+    }
+
+    /// 对端 HELLO 中列出、而本机有更新版本的 planet 与 moon。报文不完整时返回空。
+    fn newer_worlds(
+        &self,
+        peer: &Identity,
+        packet: &mut Packet,
+        mut position: usize,
+    ) -> Option<Vec<u8>> {
+        let mut worlds = Vec::new();
+        if position < packet.0.len() {
+            position += parse_inet(&packet.0[position..])?.1;
+        }
+        let read = |data: &[u8], at: usize| {
+            data.get(at..at + 8)
+                .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+        };
+        if let (Some(id), Some(timestamp)) =
+            (read(&packet.0, position), read(&packet.0, position + 8))
+        {
+            let planet = &self.settings.planet;
+            if id == planet.id && timestamp < planet.timestamp {
+                worlds.extend(planet.serialize(false));
+            }
+            position += 16;
+        }
+        let rest = packet.0.len() - position;
+        if rest == 0 {
+            return Some(worlds);
+        }
+        let key = self.peers.get(&peer.address)?.key;
+        packet.crypt_field(&key, position, rest);
+        let count = packet.0.get(position..position + 2)?;
+        let count = usize::from(u16::from_be_bytes([count[0], count[1]]));
+        let listed = packet.0.get(position + 2..position + 2 + count * 17)?;
+        for entry in listed.chunks_exact(17).filter(|e| e[0] == world::MOON) {
+            if let Some(moon) = self.moons.get(&read(entry, 1)?)
+                && read(entry, 9)? < moon.timestamp
+            {
+                worlds.extend(moon.serialize(false));
+            }
+        }
+        (worlds.len() <= usize::from(u16::MAX)).then_some(worlds)
     }
 
     /// Returns whether the reply matched a request.
@@ -1001,8 +1096,11 @@ impl Engine {
         ) && packet.payload().starts_with(&self.network.id.to_be_bytes())
     }
 
+    /// 根节点和 moon 的种子节点可以更新 planet 与 moon 的定义。
     fn accept_worlds(&mut self, source: Address, mut worlds: &[u8]) {
-        if !self.roots.iter().any(|r| r.identity.address == source) {
+        if !self.peers.get(&source).is_some_and(|peer| peer.root)
+            && !self.seeds.values().any(|seed| *seed == source)
+        {
             return;
         }
         while !worlds.is_empty() {
@@ -1010,18 +1108,31 @@ impl Engine {
                 return;
             };
             worlds = &worlds[used..];
-            if update.kind == world::PLANET && self.settings.planet.replaced_by(&update) {
-                let _ = std::fs::create_dir_all(&self.settings.state);
-                let _ = write_private(
-                    &self.settings.state.join("planet"),
-                    &update.serialize(false),
-                );
-                self.roots = update.roots.clone();
-                for root in update.roots.clone() {
-                    self.add_peer(root.identity, true);
-                }
-                self.settings.planet = update;
+            let current = match update.kind {
+                world::PLANET => Some(&self.settings.planet),
+                world::MOON => self.moons.get(&update.id),
+                _ => continue,
+            };
+            let seed = self.seeds.get(&update.id).copied();
+            if !world::acceptable(current, seed, &update) {
+                continue;
             }
+            let file = if update.kind == world::PLANET {
+                self.settings.state.join("planet")
+            } else {
+                self.moon_file(update.id)
+            };
+            if let Some(directory) = file.parent() {
+                let _ = std::fs::create_dir_all(directory);
+            }
+            let _ = write_private(&file, &update.serialize(false));
+            if update.kind == world::PLANET {
+                self.settings.planet = update;
+            } else {
+                self.seeds.remove(&update.id);
+                self.moons.insert(update.id, update);
+            }
+            self.refresh_roots();
         }
     }
 
@@ -2470,7 +2581,7 @@ impl Engine {
                     self.hello(root.identity.address, Route::any(endpoint), 0);
                 }
             }
-            for (_, seed) in self.settings.orbits.clone() {
+            for seed in self.seeds.clone().into_values() {
                 if !self.peers.contains_key(&seed) {
                     self.whois(seed, now);
                 } else if let Some(route) = self.path_for(seed, now) {

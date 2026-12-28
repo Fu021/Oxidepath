@@ -88,7 +88,7 @@ pub(super) fn parse(data: &[u8]) -> Result<(World, usize), &'static str> {
 }
 
 impl World {
-    fn roots_valid(&self) -> bool {
+    pub(super) fn roots_valid(&self) -> bool {
         if self.id == 0 || self.roots.is_empty() || self.roots.len() > MAX_ROOTS {
             return false;
         }
@@ -147,6 +147,19 @@ impl World {
     }
 }
 
+/// 是否采用收到的定义。已有同一世界时须由原签名者签发且更新。
+/// 首次取得 moon 时没有可比对的签名者，要求配置的种子节点就是它的根。
+pub(super) fn acceptable(current: Option<&World>, seed: Option<Address>, update: &World) -> bool {
+    let wanted = match current {
+        Some(current) => current.replaced_by(update),
+        None => update
+            .roots
+            .iter()
+            .any(|root| Some(root.identity.address) == seed),
+    };
+    wanted && update.roots_valid()
+}
+
 /// `orbit` entries: a 16-digit world ID and the 10-digit seed node.
 pub(super) fn parse_orbit(world: &str, seed: &str) -> Result<(u64, Address), &'static str> {
     if world.len() != 16 {
@@ -196,3 +209,27 @@ pub(super) fn append_inet(out: &mut Vec<u8>, address: Option<SocketAddr>) {
 
 /// Serialized Earth planet from ZeroTier One 1.16.2 (`ZT_DEFAULT_WORLD`).
 const EARTH: &[u8] = include_bytes!("earth.planet");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moons_are_learned_only_from_their_own_root() {
+        let mut moon = default_planet();
+        moon.kind = MOON;
+        moon.id = 0x1234;
+        let root = moon.roots[0].identity.address;
+        assert!(acceptable(None, Some(root), &moon));
+        assert!(!acceptable(None, None, &moon));
+        assert!(!acceptable(None, Some(Address::new(0x11_2233_4455)), &moon));
+        // 写入缓存的内容能原样读回。
+        let data = moon.serialize(false);
+        let (stored, used) = parse(&data).unwrap();
+        assert_eq!((used, stored.id), (data.len(), moon.id));
+        // 已知的 moon 只接受原签名者签发的新版本。
+        let mut forged = stored;
+        forged.timestamp += 1;
+        assert!(!acceptable(Some(&moon), Some(root), &forged));
+    }
+}

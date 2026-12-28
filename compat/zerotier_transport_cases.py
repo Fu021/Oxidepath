@@ -30,10 +30,11 @@ import zerotier_cases as base
 
 PUBLIC_IP = "45.32.1.1"
 SECOND_IP = "45.32.1.2"
-OTHER_IP = "10.147.20.3"
+DISTANT_IP = "45.32.1.3"
+OTHER_IP, THIRD_IP = "10.147.20.3", "10.147.20.4"
 IDENTITY = base.IDENTITY_A
 ADDRESS = IDENTITY.split(":")[0]
-SCENARIOS = ("ports", "relay-force", "relay-auto", "trace", "direct", "rules")
+SCENARIOS = ("ports", "relay-force", "relay-auto", "trace", "direct", "rules", "moon")
 
 
 class Relay:
@@ -90,13 +91,13 @@ class Relay:
         self.closed.append(time.monotonic())
 
 
-def udp_ports(process_name):
+def udp_ports(process):
     """Wildcard UDP sockets of the tested program as (family, port)."""
     listing = subprocess.run(["ss", "-uanpH"], capture_output=True, text=True, check=True).stdout
     sockets = set()
     for line in listing.splitlines():
         fields = line.split()
-        if f'"{process_name}"' not in line or not fields[4].endswith(":*"):
+        if f"pid={process.pid}," not in line or not fields[4].endswith(":*"):
             continue
         address, port = fields[3].rsplit(":", 1)
         sockets.add(("ipv6" if ":" in address or address == "*" else "ipv4", int(port)))
@@ -104,7 +105,7 @@ def udp_ports(process_name):
 
 
 @contextmanager
-def setting(binary, endpoint_port=9993, link="type dummy", **options):
+def setting(binary, endpoint_port=9993, link="type dummy", endpoint_ip=PUBLIC_IP, **options):
     """Yields a running tested program together with its zerotier-one."""
     base.ROOT_IP = PUBLIC_IP
     for command in ("ip link set lo up", f"ip link add d0 {link}",
@@ -115,10 +116,10 @@ def setting(binary, endpoint_port=9993, link="type dummy", **options):
         with base.zerotier_node(directory) as (controller, network, _):
             controller.authorize(network, ADDRESS, base.SELF_IP)
             public = (directory / "zt-home/identity.public").read_text().strip()
-            planet = base.world(public, [(PUBLIC_IP, endpoint_port)])
+            planet = base.world(public, [(endpoint_ip, endpoint_port)])
 
             @contextmanager
-            def program(**extra):
+            def program(service=None, **extra):
                 import run
 
                 mixed, api = available_ports(2)
@@ -126,7 +127,8 @@ def setting(binary, endpoint_port=9993, link="type dummy", **options):
                     mixed, api, network, **{"identity-secret": IDENTITY, "udp": True} | options | extra
                 )
                 config["dns"] = {"enable": False}
-                with run.running_service(binary, json.dumps(config), mixed, files={"planet.bin": planet}):
+                with run.running_process(binary, json.dumps(config), mixed, files={"planet.bin": planet},
+                                         directory=service) as (_, program.process):
                     wait_for_controller(api)
                     yield mixed
 
@@ -143,7 +145,6 @@ def reach(mixed, echo, timeout):
 
 
 def observe_ports(binary):
-    name = Path(binary).name[:15]
     results = {}
     with setting(binary) as (program, _, _, _, echo):
         primary, secondary = available_ports(2)
@@ -157,7 +158,7 @@ def observe_ports(binary):
         }.items():
             with program(**options) as mixed:
                 echoed = reach(mixed, echo, 40)
-                sockets = udp_ports(name)
+                sockets = udp_ports(program.process)
                 results[label] = {"echo": echoed, "sockets": sorted(
                     [family, labels.get(port, "automatic")] for family, port in sockets if port != mixed)}
         # 主端口被占用时改用按地址建立的套接字，仍能连上。
@@ -178,7 +179,7 @@ def observe_relay_force(binary):
         echoed = reach(mixed, echo, 40)
         return {
             "echo": echoed, "hello": relay.hello, "relayed": relay.relayed > 0, "connections": len(relay.opened),
-            "sockets": len([port for _, port in udp_ports(Path(binary).name[:15]) if port != mixed]),
+            "sockets": len([port for _, port in udp_ports(program.process) if port != mixed]),
         }
 
 
@@ -305,22 +306,28 @@ def observe_trace(binary):
         traces = Traces((directory / "zt-home/identity.secret").read_text(), root)
         labels = {root: "<root>", network: "<network>", member_mac(network, root): "<root-mac>",
                   member_mac(network, ADDRESS): "<mac>"}
+        # 事件中的数值补足前导零，两边都去掉再对应。
+        labels = {value.lstrip("0"): label for value, label in labels.items()}
         for level in (0, 10, 20):
             traces.events.clear()
             port = available_ports(1)[0]
             options = {"primary-port": port, "secondary-port": -1,
                        "remote-trace-target": root, "remote-trace-level": level}
-            with program(**options) as mixed:
-                echoed = reach(mixed, echo, 40)
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                    sender.bind((PUBLIC_IP, 0))
-                    head = bytes(8) + bytes.fromhex(ADDRESS) + bytes.fromhex(root)
-                    stranger = bytes(8) + bytes.fromhex(ADDRESS) + bytes.fromhex("1122334455")
-                    # 认证失败、协议版本过旧、身份不完整和过短的报文。
-                    for packet in (head + b"\x08" + bytes(40), stranger + bytes(9) + b"\x01\x03" + bytes(60),
-                                   stranger + bytes(9) + b"\x01\x0c" + bytes(60), bytes(20)):
-                        sender.sendto(packet, (PUBLIC_IP, port))
-                time.sleep(2)
+            # 对端每 20 秒主动推送一次凭据，恰好推送过就不会拒绝首个数据帧，再连一次才有 2001。
+            for _ in range(3):
+                with program(**options) as mixed:
+                    echoed = reach(mixed, echo, 40)
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                        sender.bind((PUBLIC_IP, 0))
+                        head = bytes(8) + bytes.fromhex(ADDRESS) + bytes.fromhex(root)
+                        stranger = bytes(8) + bytes.fromhex(ADDRESS) + bytes.fromhex("1122334455")
+                        # 认证失败、协议版本过旧、身份不完整和过短的报文。
+                        for packet in (head + b"\x08" + bytes(40), stranger + bytes(9) + b"\x01\x03" + bytes(60),
+                                       stranger + bytes(9) + b"\x01\x0c" + bytes(60), bytes(20)):
+                            sender.sendto(packet, (PUBLIC_IP, port))
+                    time.sleep(2)
+                if not level or any(event["event"] == "2001" for event in traces.events):
+                    break
             events = {}
             for event in traces.events:
                 fields = {key: "*" if key in masked else labels.get(value.lstrip("0"), value)
@@ -332,51 +339,71 @@ def observe_trace(binary):
     return results
 
 
+def generate_identity(idtool, home):
+    subprocess.run([idtool, "generate", home / "identity.secret", home / "identity.public"], check=True,
+                   capture_output=True)
+    return (home / "identity.public").read_text().strip()
+
+
+@contextmanager
+def member(namespace, directory, controller, network, ip, prepare=None):
+    """Another official node in its own namespace, joined to the network and serving an echo port."""
+    home, package = directory / namespace, directory / f"{namespace}-package"
+    home.mkdir()
+    package.mkdir()
+    zerotier, idtool = base.install_node(package)
+    address = generate_identity(idtool, home).split(":")[0]
+    (home / "authtoken.secret").write_text(base.TOKEN)
+    (home / "planet").write_bytes((directory / "zt-home/planet").read_bytes())
+    (home / "local.conf").write_text(json.dumps({"settings": {
+        "primaryPort": 9995, "portMappingEnabled": False, "allowTcpFallbackRelay": False}}))
+    if prepare:
+        prepare(idtool, home)
+    controller.authorize(network, address, ip)
+    process = subprocess.Popen(["ip", "netns", "exec", namespace, zerotier, "-U", home],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def call(path, method="GET", body=None):
+        command = ["ip", "netns", "exec", namespace, "curl", "-s", "-X", method, "-H", f"X-ZT1-Auth: {base.TOKEN}",
+                   "-d", json.dumps(body or {}), f"http://127.0.0.1:9995{path}"]
+        return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=5).stdout or "null")
+
+    server = None
+    try:
+        base.wait_for(lambda: (call("/status") or {}).get("address"), 30, f"{namespace} node")
+        call(f"/network/{network}", "POST")
+        base.wait_for(lambda: call(f"/network/{network}").get("assignedAddresses"), 60, f"{namespace} member")
+        server = subprocess.Popen(["ip", "netns", "exec", namespace, sys.executable, "-c",
+                                   "import socket,threading\n"
+                                   "s=socket.create_server(('0.0.0.0',7000))\n"
+                                   "def e(c):\n"
+                                   "    while d:=c.recv(4096): c.sendall(d)\n"
+                                   "while 1: threading.Thread(target=e,args=(s.accept()[0],),daemon=True).start()"])
+        yield call
+    finally:
+        for child in filter(None, (server, process)):
+            child.kill()
+            child.wait()
+
+
+def reach_member(mixed, ip, timeout=60):
+    deadline = time.monotonic() + timeout
+    while not (echoed := base.http_connect(mixed, ip, 7000, timeout=6)["echo"]) and time.monotonic() < deadline:
+        time.sleep(0.3)
+    return echoed
+
+
 def observe_direct(binary):
     """A second member in another namespace must end up with a direct path to the tested node."""
     subprocess.run(["ip", "netns", "add", "second"], check=True)
     link = "type veth peer name d1 netns second"
-    with setting(binary, link=link) as (program, controller, network, directory, echo):
+    with setting(binary, link=link) as (program, controller, network, directory, _):
         for command in ("link set lo up", f"addr add {SECOND_IP}/24 dev d1", "link set d1 up"):
             subprocess.run(["ip", "-n", "second", *command.split()], check=True)
-        home = directory / "second"
-        home.mkdir()
-        package = directory / "second-package"
-        package.mkdir()
-        zerotier, idtool = base.install_node(package)
-        subprocess.run([idtool, "generate", home / "identity.secret", home / "identity.public"], check=True,
-                       capture_output=True)
-        (home / "authtoken.secret").write_text(base.TOKEN)
-        (home / "planet").write_bytes((directory / "zt-home/planet").read_bytes())
-        (home / "local.conf").write_text(json.dumps({"settings": {
-            "primaryPort": 9995, "portMappingEnabled": False, "allowTcpFallbackRelay": False}}))
-        address = (home / "identity.public").read_text().split(":")[0]
-        controller.authorize(network, address, OTHER_IP)
-        process = subprocess.Popen(["ip", "netns", "exec", "second", zerotier, "-U", home],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        def second(path, method="GET", body=None):
-            command = ["ip", "netns", "exec", "second", "curl", "-s", "-X", method, "-H", f"X-ZT1-Auth: {base.TOKEN}",
-                       "-d", json.dumps(body or {}), f"http://127.0.0.1:9995{path}"]
-            return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=5).stdout or "null")
-
-        server = None
-        try:
-            base.wait_for(lambda: (second("/status") or {}).get("address"), 30, "second node")
-            second(f"/network/{network}", "POST")
-            base.wait_for(lambda: second(f"/network/{network}").get("assignedAddresses"), 60, "second member")
-            server = subprocess.Popen(["ip", "netns", "exec", "second", sys.executable, "-c",
-                                       "import socket,threading\n"
-                                       "s=socket.create_server(('0.0.0.0',7000))\n"
-                                       "def e(c):\n"
-                                       "    while d:=c.recv(4096): c.sendall(d)\n"
-                                       "while 1: threading.Thread(target=e,args=(s.accept()[0],),daemon=True).start()"])
+        with member("second", directory, controller, network, OTHER_IP) as second:
             port = available_ports(1)[0]
             with program(**{"primary-port": port, "secondary-port": -1}) as mixed:
-                deadline = time.monotonic() + 60
-                while not (echoed := base.http_connect(mixed, OTHER_IP, 7000, timeout=6)["echo"]) \
-                        and time.monotonic() < deadline:
-                    time.sleep(0.3)
+                echoed = reach_member(mixed, OTHER_IP)
 
                 def direct():
                     base.http_connect(mixed, OTHER_IP, 7000, timeout=6)
@@ -388,10 +415,122 @@ def observe_direct(binary):
                     time.sleep(1)
             return {"echo": echoed, "paths": sorted({
                 "node" if path == f"{PUBLIC_IP}/{port}" else path for path in paths})}
+
+
+# 每个方向延迟 100 毫秒的 UDP 转发，使 planet 根明显远于 moon 根。
+DISTANT = """
+import asyncio, socket, sys
+loop, clients = asyncio.new_event_loop(), {}
+front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+front.bind((sys.argv[1], 9994))
+front.setblocking(False)
+def forward():
+    data, source = front.recvfrom(65535)
+    if source not in clients:
+        back = clients[source] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        back.connect((sys.argv[2], 9993))
+        loop.add_reader(back, lambda: loop.call_later(0.1, front.sendto, back.recv(65535), source))
+    loop.call_later(0.1, clients[source].send, data)
+loop.add_reader(front, forward)
+loop.run_forever()
+"""
+
+
+class Relays:
+    """Which addresses the tested node hands packets to when they are for a member it cannot reach."""
+
+    def __init__(self, member, port):
+        self.header, self.port, self.used = bytes.fromhex(member + ADDRESS), port, set()
+        self.capture = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            data, _ = self.capture.recvfrom(65535)
+            # planet 根再转发的报文端口不同，不算在内。
+            if data[9] == socket.IPPROTO_UDP and data[36:46] == self.header \
+                    and struct.unpack("!H", data[20:22])[0] == self.port:
+                target = socket.inet_ntoa(data[16:20]), struct.unpack("!H", data[22:24])[0]
+                # 其余是经根介绍后尝试的直连。
+                if relay := {(SECOND_IP, 9995): "moon", (DISTANT_IP, 9994): "planet"}.get(target):
+                    self.used.add(relay)
+
+
+def observe_moon(binary):
+    """Packets for a member without a direct path go through the closest root, which is the moon's.
+
+    The moon comes from the cache in an outdated revision, and its seed does not exist: the
+    current one must be learned from the root it lists. The pinned mihomo cannot start from
+    a seed alone, because it forgets peers that have not sent anything yet.
+    """
+    for namespace in ("second", "third"):
+        subprocess.run(["ip", "netns", "add", namespace], check=True)
+    moons = []
+
+    def moon_root(idtool, home):
+        template = json.loads(subprocess.run([idtool, "initmoon", home / "identity.public"], check=True,
+                                             capture_output=True, text=True).stdout)
+        template["roots"][0]["stableEndpoints"] = [f"{SECOND_IP}/9995"]
+        (home / "moon.json").write_text(json.dumps(template))
+        # 同一签名密钥先后生成两个版本，时间戳不同。
+        for _ in range(2):
+            subprocess.run([idtool, "genmoon", "moon.json"], check=True, capture_output=True, cwd=home)
+            generated = next(home.glob("*.moon"))
+            moons.append(generated.read_bytes())
+            generated.unlink()
+            time.sleep(0.05)
+        (home / "moons.d").mkdir()
+        (home / "moons.d" / f"{moons[1][1:9].hex()}.moon").write_bytes(moons[1])
+
+    distant = {"endpoint_port": 9994, "endpoint_ip": DISTANT_IP}
+    with setting(binary, link="type veth peer name d1 netns second", **distant) as (
+            program, controller, network, directory, echo):
+        for command in (
+            "-n second link set lo up", f"-n second addr add {SECOND_IP}/24 dev d1",
+            f"-n second addr add {DISTANT_IP}/24 dev d1", "-n second link set d1 up",
+            "-n second link add e0 type veth peer name e1 netns third",
+            "-n second addr add 45.32.2.1/24 dev e0", "-n second link set e0 up", "-n third link set lo up",
+            "-n third addr add 45.32.2.2/24 dev e1", "-n third link set e1 up",
+            "-n third route add default via 45.32.2.1",
+        ):
+            subprocess.run(["ip", *command.split()], check=True)
+        front = subprocess.Popen(["ip", "netns", "exec", "second", sys.executable, "-c", DISTANT,
+                                  DISTANT_IP, PUBLIC_IP])
+
+        def through_front(_, home):
+            public = (directory / "zt-home/identity.public").read_text().strip()
+            (home / "planet").write_bytes(base.world(public, [(DISTANT_IP, 9994)]))
+
+        try:
+            with member("second", directory, controller, network, OTHER_IP, moon_root) as second, \
+                    member("third", directory, controller, network, THIRD_IP, through_front) as third:
+                world, service = moons[1][1:9].hex(), directory / "service"
+                service.mkdir()
+                port = available_ports(1)[0]
+                ports = {"primary-port": port, "secondary-port": -1}
+                relays = Relays(third("/status")["address"], port)
+
+                def used(mixed):
+                    echoed = reach(mixed, echo, 40)
+                    relays.used.clear()
+                    deadline = time.monotonic() + 40
+                    while not relays.used and time.monotonic() < deadline:
+                        base.http_connect(mixed, THIRD_IP, 7000, timeout=6)
+                    return {"echo": echoed, "relays": sorted(relays.used)}
+
+                with program(service, **ports) as mixed:
+                    without = used(mixed)
+                cache = next((service / "zerotier").iterdir()) / "moons.d" / f"{world}.moon"
+                cache.parent.mkdir()
+                cache.write_bytes(moons[0])
+                with program(service, orbit=[{"world": world, "seed": "1122334455"}], **ports) as mixed:
+                    orbiting = used(mixed)
+                    base.wait_for(lambda: cache.read_bytes() == moons[1], 20, "current moon")
+                    known = any(peer["address"] == ADDRESS for peer in second("/peer"))
+                return {"without": without, "orbiting": orbiting | {"known": known}}
         finally:
-            for child in filter(None, (server, process)):
-                child.kill()
-                child.wait()
+            front.kill()
+            front.wait()
 
 
 INBOUND, IP_AUTHENTICATED = "8000000000000000", "1000000000000000"
@@ -489,7 +628,8 @@ def main(binary, scenario):
     # `ip netns` 需要可写的 /run/netns。
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
     observe = {"ports": observe_ports, "relay-force": observe_relay_force, "relay-auto": observe_relay_auto,
-               "trace": observe_trace, "direct": observe_direct, "rules": observe_rules}[scenario]
+               "trace": observe_trace, "direct": observe_direct, "rules": observe_rules,
+               "moon": observe_moon}[scenario]
     print(json.dumps(observe(os.path.abspath(binary)), sort_keys=True))
 
 
