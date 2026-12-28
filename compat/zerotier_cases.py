@@ -43,6 +43,8 @@ SELF_IP = "10.147.20.2"
 OTHER_IP = "10.147.20.3"
 TOKEN = "compat-token"
 WARMUP = 60
+# 未给出 identity-secret 时，校验配置也会生成身份。尝试次数随机，在慢机器上未优化的构建可能超过默认时限。
+IDENTITY_TIMEOUT = 60
 
 
 def world(public, endpoints, *, kind=1, world_id=0x0C0FFEE, timestamp=1700000000000):
@@ -210,6 +212,7 @@ def exercise_zerotier_config(binary):
     return {
         f"zerotier-config-{label}": run.check_config(
             binary, config_text(proxy), files=files, diagnostic=DIAGNOSTICS.get(label),
+            timeout=IDENTITY_TIMEOUT,
         )
         for label, (proxy, files) in cases.items()
     }

@@ -362,7 +362,7 @@ def binary_env(directory):
     return environment
 
 
-def check_config(binary, contents, stdin=False, *, files=None, diagnostic=None):
+def check_config(binary, contents, stdin=False, *, files=None, diagnostic=None, timeout=TIMEOUT):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         path = directory / "config.yaml"
@@ -375,7 +375,7 @@ def check_config(binary, contents, stdin=False, *, files=None, diagnostic=None):
             input=contents if stdin else "",
             capture_output=True,
             text=True,
-            timeout=TIMEOUT,
+            timeout=timeout,
             env=binary_env(directory),
         )
         observed = {"exit": result.returncode}
