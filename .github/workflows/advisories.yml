@@ -4,9 +4,9 @@ name: Advisories
 on:
   push:
     branches: [main]
-    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml', 'deny.toml', '.github/workflows/advisories.yml']
+    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/*/Cargo.toml', 'vendor/manifest.py', 'deny.toml', '.github/workflows/advisories.yml']
   pull_request:
-    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml', 'deny.toml', '.github/workflows/advisories.yml']
+    paths: ['Cargo.lock', 'Cargo.toml', 'vendor/*/Cargo.toml', 'vendor/manifest.py', 'deny.toml', '.github/workflows/advisories.yml']
   schedule:
     - cron: '20 3 * * 1'
   workflow_dispatch:
@@ -26,4 +26,15 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
         with:
           rust-version: 1.95.0
+          command: check advisories
+      # cargo-deny 跳过路径补丁，另按上游的包名和版本检查 vendor/。
+      - name: List the vendored crates
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          python3 vendor/manifest.py vendored
+          cargo +1.95.0 generate-lockfile --manifest-path vendored/Cargo.toml
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          rust-version: 1.95.0
+          manifest-path: vendored/Cargo.toml
           command: check advisories

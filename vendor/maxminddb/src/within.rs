@@ -1,0 +1,366 @@
+//! Network iteration types.
+
+use std::cmp::Ordering;
+use std::net::{IpAddr, Ipv6Addr};
+
+use crate::decoder;
+use crate::error::MaxMindDbError;
+use crate::reader::{search_tree_too_deep_error, too_many_visits_error, Reader};
+use crate::result::{LookupResult, LookupSource, NetworkKind};
+
+/// Selects which networks [`Reader::within()`] and [`Reader::networks()`]
+/// return.
+///
+/// The default skips IPv4 aliases and networks without a record.
+/// An empty map or array still counts as a record.
+///
+/// # Example
+///
+/// Include IPv4 aliases and skip empty maps and arrays.
+///
+/// ```
+/// use maxminddb::WithinOptions;
+///
+/// let options = WithinOptions::default()
+///     .include_aliased_networks()
+///     .skip_empty_values();
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WithinOptions {
+    /// Include IPv4 networks multiple times when accessed via IPv6 aliases.
+    include_aliased_networks: bool,
+    /// Include networks that have no associated data record.
+    include_networks_without_data: bool,
+    /// Skip networks whose data is an empty map or empty array.
+    skip_empty_values: bool,
+}
+
+impl WithinOptions {
+    /// Includes IPv6 aliases of the IPv4 subtree.
+    ///
+    /// In an IPv6 database, paths such as `::ffff:0:0/96` can lead to
+    /// the same IPv4 subtree as `::/96`. Use this option to visit those
+    /// networks again under their IPv6 prefixes.
+    #[must_use]
+    pub fn include_aliased_networks(mut self) -> Self {
+        self.include_aliased_networks = true;
+        self
+    }
+
+    /// Includes networks without a record.
+    ///
+    /// [`LookupResult::has_data()`] returns `false` for these networks.
+    #[must_use]
+    pub fn include_networks_without_data(mut self) -> Self {
+        self.include_networks_without_data = true;
+        self
+    }
+
+    /// Skips records whose top-level value is an empty map or array.
+    /// For example, this skips `{}` and `[]` but keeps `{"subdivisions": []}`.
+    ///
+    /// This leaves [`include_networks_without_data()`](Self::include_networks_without_data)
+    /// unchanged. A network without a record has no value to skip.
+    #[must_use]
+    pub fn skip_empty_values(mut self) -> Self {
+        self.skip_empty_values = true;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WithinNode {
+    pub(crate) node: usize,
+    pub(crate) ip_int: IpInt,
+    pub(crate) prefix_len: usize,
+}
+
+/// Visits database networks in depth-first order.
+///
+/// [`Reader::within()`] and [`Reader::networks()`] return this iterator.
+/// Each item is a [`LookupResult`] or an error. Use [`LookupResult::network()`]
+/// to get the whole network and [`LookupResult::decode()`] to read its record.
+/// See [`Reader::within()`] for how the reader handles IPv4 and IPv6 ranges.
+///
+/// If the iterator uses all address bits on a branch without reaching a
+/// leaf, it yields one [`MaxMindDbError::InvalidDatabase`] error and ends.
+/// This can happen when the branch contains a cycle.
+///
+/// Branches can share nodes, so a small database can hold more networks than
+/// an iterator can visit. The iterator yields one
+/// [`MaxMindDbError::ResourceLimit`] error and ends if it visits more than
+/// 128 times the node count, or more than 1,048,576 nodes if that is larger.
+/// This usually means that the database is corrupt, but a valid database in
+/// which very many branches share nodes can also reach the limit.
+/// The node count comes from the metadata, so it includes nodes that no
+/// network uses.
+///
+/// The limit does not bound the time for one call to `next()`. A crafted file
+/// of tens of megabytes can block for a long time before the next result.
+///
+/// # Example
+///
+/// ```
+/// use maxminddb::{Reader, geoip2};
+///
+/// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
+/// for result in reader.within("89.160.20.0/24".parse().unwrap(), Default::default()).unwrap() {
+///     let lookup = result.unwrap();
+///     if let Some(city) = lookup.decode::<geoip2::City>().unwrap() {
+///         println!("{}: {:?}", lookup.network().unwrap(), city.city.names.english);
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Within<'de, S: AsRef<[u8]>> {
+    pub(crate) reader: &'de Reader<S>,
+    pub(crate) node_count: usize,
+    pub(crate) has_ipv4_subtree: bool,
+    pub(crate) stack: Vec<WithinNode>,
+    pub(crate) options: WithinOptions,
+    /// Internal nodes the iterator can still visit before it reports an error.
+    pub(crate) remaining_visits: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpInt {
+    V4(u32),
+    V6(u128),
+}
+
+impl IpInt {
+    pub(crate) fn new(ip_addr: IpAddr) -> Self {
+        match ip_addr {
+            IpAddr::V4(v4) => IpInt::V4(v4.into()),
+            IpAddr::V6(v6) => IpInt::V6(v6.into()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_bit(&self, index: usize) -> bool {
+        match self {
+            IpInt::V4(ip) => (ip >> (31 - index)) & 1 == 1,
+            IpInt::V6(ip) => (ip >> (127 - index)) & 1 == 1,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_bit(&mut self, index: usize) {
+        match self {
+            IpInt::V4(ip) => *ip |= 1 << (31 - index),
+            IpInt::V6(ip) => *ip |= 1 << (127 - index),
+        }
+    }
+
+    pub(crate) fn bit_count(&self) -> usize {
+        match self {
+            IpInt::V4(_) => 32,
+            IpInt::V6(_) => 128,
+        }
+    }
+
+    pub(crate) fn is_ipv4_in_ipv6(&self) -> bool {
+        match self {
+            IpInt::V4(_) => false,
+            IpInt::V6(ip) => *ip <= 0xFFFFFFFF,
+        }
+    }
+}
+
+impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
+    type Item = Result<LookupResult<'de, S>, MaxMindDbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(current) = self.stack.pop() {
+            let bit_count = current.ip_int.bit_count();
+
+            // Only internal IPv4 subtrees have aliases. Terminal records can be shared.
+            if !self.options.include_aliased_networks
+                && self.has_ipv4_subtree
+                && self.reader.ipv4_start != 0
+                && current.node == self.reader.ipv4_start
+                && bit_count == 128
+                && !current.ip_int.is_ipv4_in_ipv6()
+            {
+                continue;
+            }
+
+            match current.node.cmp(&self.node_count) {
+                Ordering::Greater => {
+                    // This is a data node, emit it and we're done (until the following next call)
+                    // Resolve the pointer to a data offset
+                    let data_offset = match self.reader.resolve_data_pointer(current.node) {
+                        Ok(offset) => offset,
+                        Err(e) => return Some(Err(e)),
+                    };
+
+                    // Check if we should skip empty values
+                    if self.options.skip_empty_values {
+                        match self.is_empty_value_at(data_offset) {
+                            Ok(true) => continue, // Skip empty value
+                            Ok(false) => {}       // Not empty, proceed
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+
+                    let network_kind = self.network_kind(&current);
+                    let ip_addr = network_ip_addr(network_kind, current.ip_int);
+
+                    return Some(Ok(LookupResult::new_found(
+                        self.reader,
+                        data_offset,
+                        current.prefix_len as u8,
+                        ip_addr,
+                        LookupSource::Iter,
+                        network_kind,
+                    )));
+                }
+                Ordering::Equal => {
+                    // Dead end (no data) - include if option is set
+                    if self.options.include_networks_without_data {
+                        let network_kind = self.network_kind(&current);
+                        let ip_addr = network_ip_addr(network_kind, current.ip_int);
+                        return Some(Ok(LookupResult::new_not_found(
+                            self.reader,
+                            current.prefix_len as u8,
+                            ip_addr,
+                            LookupSource::Iter,
+                            network_kind,
+                        )));
+                    }
+                    // Otherwise skip (current behavior)
+                }
+                Ordering::Less => {
+                    if current.prefix_len >= bit_count {
+                        // A cyclic tree can repeat this for every remaining
+                        // network, up to 2^128 times, so end the iteration.
+                        self.stack.clear();
+                        return Some(Err(search_tree_too_deep_error()));
+                    }
+                    // Each visit adds two stack entries, so this also limits
+                    // the leaves and the aliases skipped above.
+                    if self.remaining_visits == 0 {
+                        self.stack.clear();
+                        return Some(Err(too_many_visits_error()));
+                    }
+                    self.remaining_visits -= 1;
+                    // In order traversal of our children
+                    // right/1-bit
+                    let mut right_ip_int = current.ip_int;
+
+                    if current.prefix_len < bit_count {
+                        right_ip_int.set_bit(current.prefix_len);
+                    }
+
+                    self.push_child(current.node, 1, right_ip_int, current.prefix_len + 1);
+                    // left/0-bit
+                    self.push_child(current.node, 0, current.ip_int, current.prefix_len + 1);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<'de, S: AsRef<[u8]>> Within<'de, S> {
+    #[inline(always)]
+    fn network_kind(&self, node: &WithinNode) -> NetworkKind {
+        match node.ip_int {
+            IpInt::V4(_) if self.reader.metadata().ip_version == 6 && !self.has_ipv4_subtree => {
+                NetworkKind::V6
+            }
+            IpInt::V4(_) => NetworkKind::V4,
+            IpInt::V6(_)
+                if node.ip_int.is_ipv4_in_ipv6()
+                    && self.has_ipv4_subtree
+                    && node.prefix_len >= self.reader.ipv4_start_bit_depth =>
+            {
+                NetworkKind::V4InV6Subtree
+            }
+            IpInt::V6(_) => NetworkKind::V6,
+        }
+    }
+
+    fn push_child(
+        &mut self,
+        parent_node: usize,
+        direction: usize,
+        ip_int: IpInt,
+        prefix_len: usize,
+    ) {
+        let node = self.reader.read_node(parent_node, direction);
+        self.stack.push(WithinNode {
+            node,
+            ip_int,
+            prefix_len,
+        });
+    }
+
+    /// Check if the value at the given data offset is an empty map or array.
+    fn is_empty_value_at(&self, data_offset: usize) -> Result<bool, MaxMindDbError> {
+        let mut dec = decoder::Decoder::new(self.reader.data_section()?, data_offset);
+        let (size, type_num) = dec
+            .peek_type()
+            .map_err(|error| error.with_invalid_database_offset_base(self.reader.pointer_base))?;
+        match type_num {
+            decoder::TYPE_MAP | decoder::TYPE_ARRAY => Ok(size == 0),
+            _ => Ok(false), // Non-container types are never "empty"
+        }
+    }
+}
+
+#[inline(always)]
+fn network_ip_addr(network_kind: NetworkKind, ip_int: IpInt) -> IpAddr {
+    let ip_addr = ip_int_to_addr(&ip_int);
+    match (network_kind, ip_int, ip_addr) {
+        // Low IPv6 tree keys are normally formatted as IPv4 addresses for IPv4
+        // subtree records. When the record is really IPv6, preserve the low
+        // IPv6 bits instead of collapsing the network to ::.
+        (NetworkKind::V6, IpInt::V6(ip), IpAddr::V4(_)) => IpAddr::V6(ip.into()),
+        // Defensive fallback for IPv4 CIDR iteration in IPv6 databases without
+        // an IPv4 subtree. Reader::within() should seed those as IpInt::V6(0).
+        (NetworkKind::V6, IpInt::V4(_), IpAddr::V4(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        (_, _, ip_addr) => ip_addr,
+    }
+}
+
+/// Convert IpInt to IpAddr
+#[inline(always)]
+pub(crate) fn ip_int_to_addr(ip_int: &IpInt) -> IpAddr {
+    match ip_int {
+        IpInt::V4(ip) => IpAddr::V4((*ip).into()),
+        IpInt::V6(ip) => {
+            // Check if this is an IPv4-mapped IPv6 address.
+            if *ip <= 0xFFFFFFFF {
+                IpAddr::V4((*ip as u32).into())
+            } else {
+                IpAddr::V6((*ip).into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use crate::result::NetworkKind;
+
+    use super::{network_ip_addr, IpInt};
+
+    #[test]
+    fn network_ip_addr_preserves_low_ipv6_bits() {
+        assert_eq!(
+            network_ip_addr(NetworkKind::V6, IpInt::V6(1)),
+            IpAddr::V6(Ipv6Addr::from(1_u128))
+        );
+    }
+
+    #[test]
+    fn network_ip_addr_formats_ipv4_subtree_records_as_ipv4() {
+        assert_eq!(
+            network_ip_addr(NetworkKind::V4InV6Subtree, IpInt::V6(1)),
+            IpAddr::V4(Ipv4Addr::from(1_u32))
+        );
+    }
+}

@@ -121,6 +121,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 设置接收窗口上限，前两者由 `vendor/quinn-proto/` 提供，ShadowQUIC 由 `vendor/quinn-proto-jls/` 提供，两处的 `streams/window.rs` 相同。QUIC 协议层根据已消费字节与平滑 RTT 调整流和连接窗口，流增长时也会抬高连接窗口的目标下限。XHTTP 使用 Quinn 的默认窗口逻辑。
 
+`vendor/maxminddb/` 来自 `maxminddb 0.34.1`，上游提交为 `cf5ba9ecbbec70a91788934cf48296c931a7c993`，crate 的 SHA-256 为 `50e2112ecc37812c977be0f9312bd570335b8b933497d2d6a1f35e51ffd63f0c`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带基准。唯一改动在 `metadata.rs`：元数据的无符号整数字段接受任意宽度，超出范围时报错。上游要求宽度与规范完全一致，固定版所用的 Go 库不作此要求，不放宽时这类数据库会被当作损坏文件重新下载。发布到 crates.io 前需改用包含该行为的可发布依赖。
+
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
 
 这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
