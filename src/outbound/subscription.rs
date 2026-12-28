@@ -274,6 +274,7 @@ fn convert_link(
             }
             let password = parsed.password().unwrap_or_else(|| parsed.username());
             node.insert("type".into(), "anytls".into());
+            node.insert("username".into(), parsed.username().into());
             node.insert("password".into(), password.into());
             node.insert("udp".into(), true.into());
             node.insert(
@@ -495,7 +496,8 @@ fn parse_hysteria(url: &Url, node: &mut Map<String, Value>) {
     for (query, field) in [
         ("peer", "sni"),
         ("obfs", "obfs"),
-        ("auth", "auth-str"),
+        // 覆写表达式在结构解码前执行，能区分下划线与连字符。
+        ("auth", "auth_str"),
         ("protocol", "protocol"),
     ] {
         node.insert(field.into(), query_value(url, query).into_owned().into());
@@ -535,16 +537,16 @@ fn parse_hysteria2(
             .into_iter()
             .filter_map(|(key, value)| (key == "stun").then_some(value))
             .collect();
-        node.insert(
-            "realm-opts".into(),
-            json!({
-                "enable": true,
-                "server-url": format!("https://{}", url.host),
-                "token": token,
-                "realm-id": realm_id,
-                "stun-servers": stun_servers,
-            }),
-        );
+        let mut realm = json!({
+            "enable": true,
+            "server-url": format!("https://{}", url.host),
+            "token": token,
+            "realm-id": realm_id,
+        });
+        if !stun_servers.is_empty() {
+            realm["stun-servers"] = stun_servers.into();
+        }
+        node.insert("realm-opts".into(), realm);
         let password = query("auth");
         if !password.is_empty() {
             node.insert("password".into(), password.into_owned().into());
@@ -571,10 +573,7 @@ fn parse_hysteria2(
         ("up", "up"),
         ("down", "down"),
     ] {
-        let value = query(parameter);
-        if !value.is_empty() {
-            node.insert(option.into(), value.into_owned().into());
-        }
+        node.insert(option.into(), query(parameter).into_owned().into());
     }
     let alpn = query("alpn");
     if !alpn.is_empty() {
@@ -616,14 +615,10 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
     match network.as_str() {
         "ws" | "httpupgrade" => {
             node.insert("network".into(), "ws".into());
-            node.insert(
-                "ws-opts".into(),
-                json!({
-                    "path": query("path"),
-                    "headers": {"User-Agent": disguise::user_agent()},
-                    "v2ray-http-upgrade": network == "httpupgrade",
-                }),
-            );
+            let headers = json!({"User-Agent": disguise::user_agent()});
+            let options =
+                websocket_options(&query("path"), headers, network == "httpupgrade", None, "");
+            node.insert("ws-opts".into(), options);
         }
         "grpc" => {
             node.insert("network".into(), network.into());
@@ -652,7 +647,9 @@ fn parse_tuic(url: &Url, node: &mut Map<String, Value>) {
         }
     }
     node.insert("udp".into(), true.into());
-    node.insert("disable-sni".into(), (query("disable_sni") == "1").into());
+    if query("disable_sni") == "1" {
+        node.insert("disable-sni".into(), true.into());
+    }
     for (parameter, option) in [
         ("congestion_control", "congestion-controller"),
         ("sni", "sni"),
@@ -738,10 +735,55 @@ fn parse_xray_share(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> O
             node.insert("xudp".into(), true.into());
         }
     }
-    parse_xray_transport(scheme, url, node)
+    parse_xray_transport(url, node)
 }
 
-fn parse_xray_transport(scheme: &str, url: &Url, node: &mut Map<String, Value>) -> Option<()> {
+// 订阅覆写可以读取表中每个字段。仅在分享链接给出相应参数时才补入可选项。
+fn http_options(network: &str, path: &str, host: &str, method: &str) -> Value {
+    if network == "http" {
+        let mut options = json!({"path": [path], "headers": {}});
+        if !host.is_empty() {
+            options["headers"]["Host"] = json!([host]);
+        }
+        if !method.is_empty() {
+            options["method"] = method.into();
+        }
+        options
+    } else {
+        let mut options = json!({"path": path});
+        if !host.is_empty() {
+            options["host"] = json!([host]);
+        }
+        options
+    }
+}
+
+fn websocket_options(
+    path: &str,
+    headers: Value,
+    upgrade: bool,
+    early: Option<i64>,
+    header: &str,
+) -> Value {
+    let mut options = json!({"path": path, "headers": headers});
+    if upgrade {
+        options["v2ray-http-upgrade"] = true.into();
+        if early.is_some() {
+            options["v2ray-http-upgrade-fast-open"] = true.into();
+        }
+    } else if let Some(limit) = early {
+        options["max-early-data"] = limit.into();
+        if header.is_empty() {
+            options["early-data-header-name"] = "Sec-WebSocket-Protocol".into();
+        }
+    }
+    if !header.is_empty() {
+        options["early-data-header-name"] = header.into();
+    }
+    options
+}
+
+fn parse_xray_transport(url: &Url, node: &mut Map<String, Value>) -> Option<()> {
     let query = |name| query_value(url, name);
     let network = query("type").to_ascii_lowercase();
     let network = match network.as_str() {
@@ -755,42 +797,26 @@ fn parse_xray_transport(scheme: &str, url: &Url, node: &mut Map<String, Value>) 
     let network = match network {
         "http" | "h2" => {
             let path = if path.is_empty() { "/" } else { path.as_ref() };
-            let hosts = if host.is_empty() { vec![] } else { vec![host] };
-            let options = if network == "http" {
-                json!({"path": [path], "headers": {"Host": hosts}, "method": query("method")})
-            } else {
-                json!({"path": path, "host": hosts})
-            };
+            let options = http_options(network, path, &host, &query("method"));
             node.insert(format!("{network}-opts"), options);
             network
         }
         "ws" | "httpupgrade" => {
             let data = query("ed");
-            let mut early_header = query("eh");
-            let mut limit = 0;
-            let mut fast_open = false;
-            if !data.is_empty() {
-                let parsed = data.parse::<i64>().ok()?;
-                if network == "ws" {
-                    limit = parsed;
-                    if early_header.is_empty() {
-                        early_header = Cow::Borrowed("Sec-WebSocket-Protocol");
-                    }
-                } else {
-                    fast_open = true;
-                }
-            }
-            node.insert(
-                "ws-opts".into(),
-                json!({
-                    "headers": {"Host": host, "User-Agent": disguise::user_agent()},
-                    "path": path,
-                    "max-early-data": limit,
-                    "early-data-header-name": early_header,
-                    "v2ray-http-upgrade": network == "httpupgrade",
-                    "v2ray-http-upgrade-fast-open": fast_open,
-                }),
+            let early = if data.is_empty() {
+                None
+            } else {
+                Some(data.parse::<i64>().ok()?)
+            };
+            let headers = json!({"Host": host, "User-Agent": disguise::user_agent()});
+            let options = websocket_options(
+                &path,
+                headers,
+                network == "httpupgrade",
+                early,
+                &query("eh"),
             );
+            node.insert("ws-opts".into(), options);
             "ws"
         }
         "grpc" => {
@@ -800,11 +826,13 @@ fn parse_xray_transport(scheme: &str, url: &Url, node: &mut Map<String, Value>) 
             );
             network
         }
-        "xhttp" if scheme == "vless" => {
+        "xhttp" => {
             let mut options = Map::new();
-            options.insert("path".into(), path.into_owned().into());
-            options.insert("host".into(), host.into_owned().into());
-            options.insert("mode".into(), query("mode").into_owned().into());
+            for (key, value) in [("path", path), ("host", host), ("mode", query("mode"))] {
+                if !value.is_empty() {
+                    options.insert(key.into(), value.into_owned().into());
+                }
+            }
             if let Ok(Value::Object(extra)) = serde_json::from_str(&query("extra")) {
                 parse_xhttp_extra(&extra, &mut options);
             }
@@ -1069,25 +1097,18 @@ fn parse_vmess_json(contents: &[u8]) -> Option<Map<String, Value>> {
     };
     let host = text("host");
     match network {
-        "http" => {
-            let hosts: Vec<_> = (!host.is_empty()).then_some(host).into_iter().collect();
+        "http" | "h2" => {
             node.insert(
-                "http-opts".into(),
-                json!({"path": [path], "headers": {"Host": hosts}}),
+                format!("{network}-opts"),
+                http_options(network, path, host, ""),
             );
-        }
-        "h2" => {
-            let hosts: Vec<_> = (!host.is_empty()).then_some(host).into_iter().collect();
-            node.insert("h2-opts".into(), json!({"path": path, "host": hosts}));
         }
         "ws" | "httpupgrade" => {
             // The reference rewrites the path with Go `net/url`: an integer `ed` is dropped and
             // the rest of the query re-encoded in key order; `eh` names the early data header.
             let upgrade = network == "httpupgrade";
             let mut path = path.to_owned();
-            let mut early = 0;
-            let mut fast_open = false;
-            let mut header = "";
+            let mut early = None;
             let mut header_name = String::new();
             if let Some(mut url) = Url::parse(&path) {
                 let mut pairs = url.query();
@@ -1099,37 +1120,25 @@ fn parse_vmess_json(contents: &[u8]) -> Option<Map<String, Value>> {
                         .unwrap_or_default()
                 };
                 if let Ok(value) = get(&pairs, "ed").parse::<i64>() {
-                    if upgrade {
-                        fast_open = true;
-                    } else {
-                        early = value;
-                        header = "Sec-WebSocket-Protocol";
-                    }
+                    early = Some(value);
                     pairs.retain(|(name, _)| name != "ed");
                     url.raw_query = go_url::encode_query(&pairs);
                     path = url.to_go_string();
                 }
                 header_name = get(&pairs, "eh");
             }
-            if header_name.is_empty() {
-                header_name = header.to_owned();
-            }
-            node.insert(
-                "ws-opts".into(),
-                json!({
-                    "path": path,
-                    "headers": {"Host": host},
-                    "max-early-data": early,
-                    "early-data-header-name": header_name,
-                    "v2ray-http-upgrade": upgrade,
-                    "v2ray-http-upgrade-fast-open": fast_open,
-                }),
-            );
+            let headers = if host.is_empty() {
+                json!({})
+            } else {
+                json!({"Host": host})
+            };
+            let options = websocket_options(&path, headers, upgrade, early, &header_name);
+            node.insert("ws-opts".into(), options);
         }
         "grpc" => {
             node.insert(
                 "grpc-opts".into(),
-                json!({"grpc-service-name": text("path")}),
+                json!({"grpc-service-name": values.get("path")}),
             );
         }
         _ => {}

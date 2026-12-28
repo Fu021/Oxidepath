@@ -216,6 +216,7 @@ from proxy_provider_cases import (
     exercise_vmess_provider_links,
     exercise_xhttp_provider_download,
 )
+from provider_link_fields import exercise_provider_link_fields
 from provider_text_cases import exercise_provider_text
 from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
@@ -1473,6 +1474,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
         socks_request, check_config,
     ))
     results.update(steady(exercise_proxy_provider_links, binary, running_service, echo_origin, wait_for_forwarding))
+    results.update(steady(exercise_provider_link_fields, binary, running_service))
     results.update(steady(exercise_trojan_provider_links, binary, reference, running_service, socks_address))
     results.update(steady(exercise_hysteria2_provider_links, binary, reference, running_service, socks_address))
     results.update(steady(exercise_vless_provider_links, binary, reference, running_service, socks_address))
