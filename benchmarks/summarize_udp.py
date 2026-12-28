@@ -39,6 +39,12 @@ def validate(load, count, seconds, payload, direct):
         sides = {"client", "echo"} if direct else {"client", "listener", "outbound", "echo"}
         if set(counts) != sides or any(type(n) is not int or n < 0 for n in counts.values()):
             raise ValueError("invalid UDP socket drops")
+        if "udp_socket_limits" in load:
+            limits = load["udp_socket_limits"]
+            if (set(limits) != sides or any(not isinstance(arr, list) or not arr for arr in limits.values())
+                    or any(type(n) is not int or n < 1 for arr in limits.values() for n in arr)
+                    or limits["echo"] != [load["udp_echo_rcvbuf"]]):
+                raise ValueError("invalid UDP socket limits")
 
 
 def pair(report):
@@ -62,12 +68,14 @@ def pair(report):
                 or name not in (*PROXIES, "direct") or name in blocks[rate][n]):
             raise ValueError("unknown or duplicate UDP run")
         validate(load, round(rate * seconds), seconds, payload, name == "direct")
-        sampling.add(("udp_socket_drops" in load, load.get("udp_echo_rcvbuf")))
+        sampling.add(("udp_socket_drops" in load, "udp_socket_limits" in load, load.get("udp_echo_rcvbuf")))
         blocks[rate][n][name] = load
 
     if len(sampling) != 1:
         raise ValueError("missing or inconsistent UDP diagnostic data")
-    observed, buffer = sampling.pop()
+    observed, limits, buffer = sampling.pop()
+    if p.get("udp_socket_limits", False) != limits or (limits and not observed):
+        raise ValueError("inconsistent UDP socket limits")
     if p.get("udp_socket_drops", observed) != observed:
         raise ValueError("inconsistent UDP drop collection")
     if buffer is not None or p.get("udp_socket_drops") or p.get("udp_echo_rcvbuf") is not None:
@@ -126,6 +134,10 @@ def summarize(report):
                          f"  CPU/echo={per_echo}")
             if "udp_socket_drops" in loads[0]:
                 lines.append("    " + drop_totals(loads))
+            if "udp_socket_limits" in loads[0]:
+                for side in ("listener", "outbound"):
+                    limits = sorted({n for r in loads for n in r["udp_socket_limits"][side]})
+                    lines.append(f"    {side} SO_RCVBUF bytes={limits}")
         if None not in costs["oxidepath"] and None not in costs["baseline"]:
             ratios = [new / old for new, old in zip(costs["oxidepath"], costs["baseline"], strict=True)]
             lower = sum(r < 1 for r in ratios)

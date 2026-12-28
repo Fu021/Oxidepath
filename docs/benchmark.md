@@ -339,7 +339,9 @@ python3 benchmarks/bench.py --scenario udp --udp-origin-process --rounds 4 \
 
 排查丢包时，在单个代理直连回显端的配置下加 `--udp-socket-drops`。程序在预热后和计时结束后分别从 Linux 的 `/proc/self/net/udp` 和 `udp6` 读取本次测试套接字的丢包计数。只统计发包端、代理监听端、代理其余 UDP 套接字和回显端。任一套接字在计时期间重建或计数回退时，该次测量无效。汇总中的 `lost` 和各段数字是可比轮次的计数之和，`residual` 是未收到的包数减去四段内核丢包数。它不能单独说明在哪个进程丢包。
 
-可再加 `--udp-echo-rcvbuf 1048576`，单独向内核申请 1 MiB 的回显端接收缓冲。报告保留 `SO_RCVBUF` 的实际读数，可能与申请值不同。该选项不改代理或发包端的缓冲，也不更改系统参数。复算时分开报告不同缓冲设置下的结果。两个诊断选项都要求 `--suite direct --scenario udp --udp-origin-process`，不与多跳选项合用。
+加 `--udp-socket-limits` 时同时采集丢包计数，计时后用 iproute2 的 `ss` 查询本轮使用的 UDP 端口，只保留与该轮套接字 inode 一致的接收上限，并与回显端读取的 `SO_RCVBUF` 交叉核对。复算列出可比轮次中出现过的上限。该值表示内核允许排队的字节数，实际占用随流量变化。
+
+可再加 `--udp-echo-rcvbuf 1048576`，单独向内核申请 1 MiB 的回显端接收缓冲。报告保留 `SO_RCVBUF` 的实际读数，可能与申请值不同。该选项不改代理或发包端的缓冲，也不更改系统参数。复算时分开报告不同缓冲设置下的结果。这三个诊断选项都要求 `--suite direct --scenario udp --udp-origin-process`，不与多跳选项合用。
 
 [500 个 UDP 会话的实测](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/memory-udp.json)中，每个程序完成 8,000 次回显。内存为进程 RSS，单位 MiB。
 

@@ -31,7 +31,7 @@ sys.path.insert(0, str(COMPAT_DIR))
 import bench_classic
 import bench_hysteria2
 import bench_vless
-from bench_udp import add_udp_routes, drop_delta, udp_hop_counts, udp_route, udp_socket_drops
+from bench_udp import add_udp_routes, drop_delta, udp_hop_counts, udp_route, udp_socket_drops, udp_socket_limits
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, burst_load, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
@@ -828,6 +828,8 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                 if args.udp_socket_drops:
                     after = udp_socket_drops(client, server.socket, process)
                     result["load"]["udp_socket_drops"] = drop_delta(before, after)
+                    if args.udp_socket_limits:
+                        result["load"]["udp_socket_limits"] = udp_socket_limits(after)
                 if args.udp_socket_drops or args.udp_echo_rcvbuf:
                     result["load"]["udp_echo_rcvbuf"] = server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
                 if udp_path is not None:
@@ -1102,6 +1104,8 @@ def main():
                         help="reserve distinct CPUs for the sender and the echo process in direct UDP tests")
     parser.add_argument("--udp-socket-drops", action="store_true",
                         help="count kernel drops on the test sockets before and after the timed UDP workload")
+    parser.add_argument("--udp-socket-limits", action="store_true",
+                        help="also read per-socket receive limits using ss after the timed UDP workload")
     parser.add_argument("--udp-echo-rcvbuf", type=int, metavar="BYTES",
                         help="request SO_RCVBUF on the UDP echo socket only (default: leave unchanged)")
     parser.add_argument("--anytls-seconds", type=float, default=4)
@@ -1132,6 +1136,8 @@ def main():
         parser.error("--udp-origin-process requires an explicit UDP workload")
     via = args.udp_socks5_via or args.udp_ss_via
     destination = "ss" if args.udp_ss_via else "socks5"
+    if args.udp_socket_limits:
+        args.udp_socket_drops = True
     if args.udp_echo_rcvbuf is not None and not 0 < args.udp_echo_rcvbuf <= 2**31 - 1:
         parser.error("--udp-echo-rcvbuf expects a positive signed 32-bit integer")
     if args.udp_socket_drops or args.udp_echo_rcvbuf:
@@ -1245,6 +1251,7 @@ def main():
                 "udp_origin_process": args.udp_origin_process,
                 "udp_cpu_sets": args.udp_cpus,
                 "udp_socket_drops": args.udp_socket_drops,
+                "udp_socket_limits": args.udp_socket_limits,
                 "udp_echo_rcvbuf": args.udp_echo_rcvbuf,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,

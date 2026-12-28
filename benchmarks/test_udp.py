@@ -1,6 +1,8 @@
 """UDP 会话、CPU 分配和按实发率配对的回归测试。"""
 
 import os
+import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -10,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from bench import udp_cpu_sets, use_cpus
 from bench_memory import UDP_PAYLOAD, udp_pass, udp_socket
-from bench_udp import drop_delta, udp_socket_drops
+from bench_udp import drop_delta, udp_socket_drops, udp_socket_limits
 from summarize_udp import PROXIES, summarize
 
 
@@ -84,10 +86,11 @@ class UdpCpuTests(unittest.TestCase):
 
 class UdpDropTests(unittest.TestCase):
     def test_counter_deltas_keep_the_socket_identity(self):
-        before = {1: ("echo", 20), 2: ("outbound", 5), 3: ("outbound", 4)}
-        after = {1: ("echo", 21), 2: ("outbound", 7), 3: ("outbound", 9)}
+        before = {1: ("echo", 53, 20), 2: ("outbound", 54, 5), 3: ("outbound", 55, 4)}
+        after = {1: ("echo", 53, 21), 2: ("outbound", 54, 7), 3: ("outbound", 55, 9)}
         self.assertEqual(drop_delta(before, after), {"echo": 1, "outbound": 7})
-        for invalid in (after | {4: ("outbound", 0)}, after | {1: ("listener", 21)}, after | {3: ("outbound", 1)}):
+        for invalid in (after | {4: ("outbound", 56, 0)}, after | {1: ("listener", 53, 21)},
+                        after | {3: ("outbound", 55, 1)}, after | {1: ("echo", 56, 21)}):
             with self.assertRaises(ValueError):
                 drop_delta(before, invalid)
 
@@ -96,10 +99,30 @@ class UdpDropTests(unittest.TestCase):
             client.connect(listener.getsockname())
             outbound.connect(echo.getsockname())
             before = udp_socket_drops(client, echo, None)
-            self.assertEqual({side for side, _ in before.values()}, {"client", "echo"})
+            self.assertEqual({side for side, _, _ in before.values()}, {"client", "echo"})
             proxy = SimpleNamespace(pid=os.getpid())
             state = udp_socket_drops(client, echo, proxy)
-            self.assertEqual({side for side, _ in state.values()}, {"listener", "outbound", "client", "echo"})
+            self.assertEqual({side for side, _, _ in state.values()}, {"listener", "outbound", "client", "echo"})
+
+    @unittest.skipUnless(shutil.which("ss"), "requires iproute2")
+    def test_reported_limits_match_real_socket_options(self):
+        with udp_socket() as client, udp_socket() as echo:
+            echo.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            client.connect(echo.getsockname())
+            actual = udp_socket_limits(udp_socket_drops(client, echo, None))
+            for label, endpoint in (("client", client), ("echo", echo)):
+                self.assertEqual(actual[label], [endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)])
+
+    def test_uses_only_requested_inodes_and_requires_unique_matches(self):
+        sockets = {10: ("outbound", 53, 4), 11: ("outbound", 55, 6)}
+        one = "ino:10 skmem:(r0,rb120,t0)\n"
+        two = "ino:11 skmem:(r50,rb100,t0)\n"
+        with patch("bench_udp.subprocess.check_output", return_value="ino:1\n" + one + two) as command:
+            self.assertEqual(udp_socket_limits(sockets), {"outbound": [100, 120]})
+            self.assertEqual(command.call_args.args[0][-1], "( sport = :53 or sport = :55 )")
+        for output in (one + one + two, one, one + "ino:11 skmem:(r0,t0)\n"):
+            with patch("bench_udp.subprocess.check_output", return_value=output), self.assertRaises(ValueError):
+                udp_socket_limits(sockets)
 
 
 class UdpComparisonTests(unittest.TestCase):
@@ -174,6 +197,24 @@ class UdpComparisonTests(unittest.TestCase):
         report["runs"][0]["load"].update(timely=0, late=0, lost=1000, received_bytes=0, loss_pct=100,
                                           rtt_ms={"p99": None})
         self.assertIn("loss=100.000%  p99=n/a", summarize(report))
+
+    def test_limits_agree_with_echo_socket_and_include_only_paired_rounds(self):
+        report = self.report((950,) * 4, (930,) * 4)
+        report["parameters"].update(udp_socket_drops=True, udp_socket_limits=True)
+        for run in report["runs"]:
+            limits = {"echo": [8192], "client": [12288]}
+            if run["binary"] != "direct":
+                limits.update(listener=[run["round"] * 4096], outbound=[2048])
+            run["load"].update(udp_echo_rcvbuf=8192, udp_socket_limits=limits,
+                               udp_socket_drops=dict.fromkeys(limits, 0))
+        text = summarize(report)
+        self.assertEqual(text.count("listener SO_RCVBUF bytes=[4096]"), 4)
+        for field, value in (("echo", [4096]), ("outbound", []), ("client", [0])):
+            original = report["runs"][0]["load"]["udp_socket_limits"]
+            report["runs"][0]["load"]["udp_socket_limits"] = original | {field: value}
+            with self.assertRaises(ValueError):
+                summarize(report)
+            report["runs"][0]["load"]["udp_socket_limits"] = original
 
     def test_missing_duplicate_and_inconsistent_runs_fail(self):
         for field, value in (("late", 0), ("lost", 2), ("loss_pct", 0), ("sent", 999),

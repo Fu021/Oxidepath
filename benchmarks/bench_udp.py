@@ -4,6 +4,8 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 
 from backpressure_cases import transfer_protocols
 from connection_cases import snapshot
@@ -72,7 +74,7 @@ def udp_hop_counts(hops, target, sessions):
 
 
 def udp_socket_drops(client, origin, process):
-    """按套接字 inode 关联本次测试的端点和代理。只将每类计数差值写到报告。"""
+    """按套接字 inode 关联本次测试的端点和代理。端口与 inode 不写入报告。"""
     endpoints = {
         os.fstat(client.fileno()).st_ino: "client",
         os.fstat(origin.fileno()).st_ino: "echo",
@@ -95,20 +97,20 @@ def udp_socket_drops(client, origin, process):
             for line in table:
                 fields = line.split()
                 inode = int(fields[9])
+                if inode not in endpoints and inode not in proxy:
+                    continue
+                local_port = int(fields[1].split(":")[1], 16)
                 if inode in endpoints:
                     side = endpoints[inode]
-                elif inode in proxy:
-                    local_port = int(fields[1].split(":")[1], 16)
-                    side = "listener" if local_port == port else "outbound"
                 else:
-                    continue
+                    side = "listener" if local_port == port else "outbound"
                 if inode in stats:
                     raise ValueError("duplicate UDP socket inode")
-                stats[inode] = side, int(fields[-1])
+                stats[inode] = side, local_port, int(fields[-1])
     expected = set(endpoints.values())
     if process is not None:
         expected.update(("listener", "outbound"))
-    if expected != {side for side, _ in stats.values()}:
+    if expected != {side for side, _, _ in stats.values()}:
         raise ValueError("missing UDP socket")
     return stats
 
@@ -118,9 +120,30 @@ def drop_delta(before, after):
     if before.keys() != after.keys():
         raise ValueError("UDP socket set changed during measurement")
     changes = Counter()
-    for inode, (side, value) in before.items():
-        kind, latest = after[inode]
-        if kind != side or latest < value:
+    for inode, (side, port, value) in before.items():
+        kind, current_port, latest = after[inode]
+        if kind != side or current_port != port or latest < value:
             raise ValueError("changed UDP socket or reset drop count")
         changes[side] += latest - value
     return dict(changes)
+
+
+def udp_socket_limits(sockets):
+    """传输结束后用 iproute2 查看这些套接字的接收上限。rb 是上限，r 是当前占用。"""
+    ports = sorted({port for _, port, _ in sockets.values()})
+    query = "( " + " or ".join(f"sport = :{port}" for port in ports) + " )"
+    listing = subprocess.check_output(["ss", "-HuanemO", query], text=True, timeout=5)
+    seen, limits = set(), {}
+    for line in listing.splitlines():
+        inode = re.search(r"\bino:(\d+)\b", line)
+        if not inode or (key := int(inode[1])) not in sockets:
+            continue
+        buffer = re.search(r"\brb(\d+)\b", line)
+        if not buffer or key in seen or not int(buffer[1]):
+            raise ValueError("invalid UDP socket buffer")
+        seen.add(key)
+        side = sockets[key][0]
+        limits.setdefault(side, []).append(int(buffer[1]))
+    if sockets.keys() != seen:
+        raise ValueError("missing UDP socket buffer")
+    return {side: sorted(values) for side, values in limits.items()}
