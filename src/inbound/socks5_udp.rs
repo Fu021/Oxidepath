@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Write as _,
     future, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -64,12 +65,13 @@ pub(super) trait DatagramReply {
 
 /// 会话主循环通过它回包。主循环很大，按每种入站传输各编译一份会让程序多出十几 MiB 代码。
 trait ReplySink: Send {
+    /// 同步完成时返回 None，否则由会话等这次发送结束后再处理下一包。
     fn send<'a>(
         &'a mut self,
         buffer: &'a mut Vec<u8>,
         source: SocketAddr,
         payload: &'a [u8],
-    ) -> BoxFuture<'a, ()>;
+    ) -> Option<BoxFuture<'a, ()>>;
 }
 
 impl<Reply: DatagramReply + Send> ReplySink for Reply {
@@ -78,12 +80,12 @@ impl<Reply: DatagramReply + Send> ReplySink for Reply {
         buffer: &'a mut Vec<u8>,
         source: SocketAddr,
         payload: &'a [u8],
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(DatagramReply::send(self, buffer, source, payload))
+    ) -> Option<BoxFuture<'a, ()>> {
+        Some(Box::pin(DatagramReply::send(self, buffer, source, payload)))
     }
 }
 
-/// 共用会话的回包出口：最近一次收到该客户端数据报的监听套接字，以及是否加 SOCKS5 头。
+/// 共用会话的回包出口。最近一次收包的监听套接字决定是否加 SOCKS5 头。
 struct ReplyTarget(std::sync::Mutex<(Arc<UdpSocket>, bool)>);
 
 impl ReplyTarget {
@@ -105,8 +107,13 @@ struct SharedReply {
     peer: SocketAddr,
 }
 
-impl DatagramReply for SharedReply {
-    async fn send(&mut self, buffer: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+impl ReplySink for SharedReply {
+    fn send<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<u8>,
+        source: SocketAddr,
+        payload: &'a [u8],
+    ) -> Option<BoxFuture<'a, ()>> {
         let (socket, framed) = self.target.0.lock().unwrap().clone();
         let data = if framed {
             encode(buffer, source, payload);
@@ -114,11 +121,41 @@ impl DatagramReply for SharedReply {
         } else {
             payload
         };
-        let _ = socket.send_to(data, self.peer).await;
+        let peer = self.peer;
+        // 沿用本包开始时的回包套接字和编码，等待可写期间其他监听器可能接手同一会话。
+        match socket.try_send_to(data, peer) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(Box::pin(async move {
+                let _ = socket.send_to(data, peer).await;
+            })),
+            _ => None,
+        }
     }
 }
 
-fn parse(packet: &[u8]) -> Option<(Target, &[u8])> {
+/// 只复用一个 IP 的显示文本，不保存域名解析结果、端口或路由。每个监听器一份。
+#[derive(Default)]
+struct IpText {
+    ip: Option<IpAddr>,
+    text: String,
+}
+
+impl IpText {
+    fn get(&mut self, ip: IpAddr) -> &str {
+        if self.ip != Some(ip) {
+            self.text.clear();
+            write!(self.text, "{ip}").unwrap();
+            self.ip = Some(ip);
+        }
+        &self.text
+    }
+}
+
+enum DatagramHost<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+fn datagram(packet: &[u8]) -> Option<(DatagramHost<'_>, u16, &[u8])> {
     if packet.get(..3)? != [0, 0, 0] {
         return None;
     }
@@ -127,12 +164,12 @@ fn parse(packet: &[u8]) -> Option<(Target, &[u8])> {
         1 => {
             let address: [u8; 4] = packet.get(offset..offset + 4)?.try_into().ok()?;
             offset += 4;
-            Ipv4Addr::from(address).to_string()
+            DatagramHost::Ip(Ipv4Addr::from(address).into())
         }
         4 => {
             let address: [u8; 16] = packet.get(offset..offset + 16)?.try_into().ok()?;
             offset += 16;
-            Ipv6Addr::from(address).to_string()
+            DatagramHost::Ip(Ipv6Addr::from(address).into())
         }
         3 => {
             let length = usize::from(*packet.get(offset)?);
@@ -142,13 +179,31 @@ fn parse(packet: &[u8]) -> Option<(Target, &[u8])> {
             if host.is_empty() {
                 return None;
             }
-            host.to_owned()
+            DatagramHost::Name(host)
         }
         _ => return None,
     };
     let port = u16::from_be_bytes(packet.get(offset..offset + 2)?.try_into().ok()?);
     offset += 2;
-    Some((Target { host, port }, &packet[offset..]))
+    Some((host, port, &packet[offset..]))
+}
+
+fn parse<'a>(packet: &'a [u8], ip: &'a mut IpText) -> Option<(&'a str, u16, &'a [u8])> {
+    let (host, port, payload) = datagram(packet)?;
+    let text = match host {
+        DatagramHost::Ip(addr) => ip.get(addr),
+        DatagramHost::Name(name) => name,
+    };
+    Some((text, port, payload))
+}
+
+fn parse_reply(packet: &[u8]) -> Option<(SocketAddr, &[u8])> {
+    let (host, port, payload) = datagram(packet)?;
+    let ip = match host {
+        DatagramHost::Ip(addr) => addr,
+        DatagramHost::Name(name) => name.parse().ok()?,
+    };
+    Some((SocketAddr::new(ip.to_canonical(), port), payload))
 }
 
 fn encode(packet: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
@@ -294,7 +349,7 @@ struct DirectPath {
 
 impl Shortcut {
     /// 发出数据报并返回 `true`；需要由会话处理时返回 `false`。
-    fn send(&self, target: &Target, payload: &[u8]) -> bool {
+    fn send(&self, host: &str, port: u16, payload: &[u8]) -> bool {
         if self.queued.load(Ordering::Acquire) != 0 {
             return false;
         }
@@ -302,13 +357,13 @@ impl Shortcut {
         let Some(path) = path.as_mut() else {
             return false;
         };
-        let Some(ip) = path.socket_ips.get(&target.host) else {
+        let Some(ip) = path.socket_ips.get(host) else {
             return false;
         };
         if path.loading.load(Ordering::Acquire) || *path.cancelled.borrow() {
             return false;
         }
-        let address = SocketAddr::new(*ip, target.port);
+        let address = SocketAddr::new(*ip, port);
         match path.socket.try_send_to(payload, address) {
             Ok(_) => {
                 path.uploads.add(payload.len());
@@ -398,6 +453,7 @@ pub(super) async fn listen_source(
     };
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
+    let mut ip = IpText::default();
     loop {
         let (size, peer, destination, dscp) = tokio::select! {
             biased;
@@ -417,18 +473,32 @@ pub(super) async fn listen_source(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let packet = match &relay.source {
-            Source::Binding(binding) if binding.protocol == Protocol::Tproxy => {
-                destination.map(|destination| (transparent::target(destination), &buffer[..size]))
+            Source::Binding(_) if transparent => {
+                let Some(addr) = destination else {
+                    continue;
+                };
+                Some((
+                    ip.get(addr.ip().to_canonical()),
+                    addr.port(),
+                    &buffer[..size],
+                ))
             }
-            Source::Binding(_) => parse(&buffer[..size]),
-            Source::Tunnel(tunnel) => Some((tunnel.target.clone(), &buffer[..size])),
+            Source::Binding(_) => parse(&buffer[..size], &mut ip),
+            Source::Tunnel(tunnel) => Some((
+                tunnel.target.host.as_str(),
+                tunnel.target.port,
+                &buffer[..size],
+            )),
         };
-        let Some((target, payload)) = packet else {
+        let Some((host, port, payload)) = packet else {
             continue;
         };
-        // 直连捷径可以直接发送接收缓冲区中的数据，只有交给会话任务时才需复制。
-        let owned = |target| Packet {
-            target,
+        // 直连捷径借用地址和数据，只有交给会话任务时才需复制。
+        let owned = || Packet {
+            target: Target {
+                host: host.to_owned(),
+                port,
+            },
             payload: payload.to_vec(),
         };
         let mut session_map = relay.sessions.lock().await;
@@ -436,11 +506,11 @@ pub(super) async fn listen_source(
             if let Some(reply) = &session.reply {
                 reply.update(&relay.listener, matches!(relay.source, Source::Binding(_)));
             }
-            if session.shortcut.send(&target, payload) {
+            if session.shortcut.send(host, port, payload) {
                 continue;
             }
             session.shortcut.queued.fetch_add(1, Ordering::Relaxed);
-            match session.sender.try_send(owned(target)) {
+            match session.sender.try_send(owned()) {
                 Ok(()) => continue,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     session.shortcut.queued.fetch_sub(1, Ordering::Relaxed);
@@ -452,7 +522,7 @@ pub(super) async fn listen_source(
                 }
             }
         } else {
-            relay.start_session(owned(target), peer, dscp, &mut session_map, &mut tasks);
+            relay.start_session(owned(), peer, dscp, &mut session_map, &mut tasks);
         }
     }
 }
@@ -648,7 +718,9 @@ async fn send_reply(
         *reverse.get(&source.ip()).unwrap_or(&source.ip()),
         source.port(),
     );
-    reply.send(encoded, source, payload).await;
+    if let Some(pending) = reply.send(encoded, source, payload) {
+        pending.await;
+    }
 }
 
 async fn cancelled(guard: &mut Option<Guard>) {
@@ -1262,9 +1334,7 @@ async fn serve_session(
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {
                 let Ok(size) = result else { break };
-                let Some((target, payload)) = parse(&proxy_buffer[..size]) else { break };
-                let Ok(ip) = target.host.parse::<IpAddr>() else { break };
-                let source = SocketAddr::new(ip.to_canonical(), target.port);
+                let Some((source, payload)) = parse_reply(&proxy_buffer[..size]) else { break };
                 send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
@@ -1303,19 +1373,25 @@ mod tests {
 
     #[test]
     fn socks5_datagram_borrows_exact_payload() {
-        for address in ["127.0.0.1:53", "[::1]:65535"] {
+        let mut ip = IpText::default();
+        for address in [
+            "127.0.0.1:53",
+            "[::1]:65535",
+            "[2001:db8::1234]:4567",
+            "127.0.0.1:0",
+        ] {
             let address: SocketAddr = address.parse().unwrap();
             let mut data = Vec::new();
             encode(&mut data, address, b"\0\x80\xff");
             let start = data.len() - 3;
             for len in 0..start {
-                assert!(parse(&data[..len]).is_none());
+                assert!(parse(&data[..len], &mut ip).is_none());
             }
-            let (target, empty) = parse(&data[..start]).unwrap();
+            let (host, port, empty) = parse(&data[..start], &mut ip).unwrap();
             assert!(empty.is_empty());
-            assert_eq!(target.host, address.ip().to_string());
-            assert_eq!(target.port, address.port());
-            let (_, payload) = parse(&data).unwrap();
+            assert_eq!(host, address.ip().to_string());
+            assert_eq!(port, address.port());
+            let (_, _, payload) = parse(&data, &mut ip).unwrap();
             assert_eq!(payload, b"\0\x80\xff");
             assert_eq!(payload.as_ptr(), data[start..].as_ptr());
         }
@@ -1323,13 +1399,93 @@ mod tests {
 
     #[test]
     fn socks5_datagram_preserves_domain_and_port() {
+        let mut ip = IpText::default();
         let data = b"\0\0\0\x03\x08a.X.test\x12\x34abc";
-        let (target, payload) = parse(data).unwrap();
-        assert_eq!(target.host, "a.X.test");
-        assert_eq!(target.port, 0x1234);
+        let (host, port, payload) = parse(data, &mut ip).unwrap();
+        assert_eq!(host, "a.X.test");
+        assert_eq!(host.as_ptr(), data[5..].as_ptr());
+        assert_eq!(port, 0x1234);
         assert_eq!(payload, b"abc");
-        assert!(parse(b"\0\0\0\x03\x00\x12\x34").is_none());
-        assert!(parse(b"\0\0\0\x03\x03ab").is_none());
-        assert!(parse(b"\0\0\0\x03\x01\xff\x12\x34").is_none());
+        assert!(parse(b"\0\0\0\x03\x00\x12\x34", &mut ip).is_none());
+        assert!(parse(b"\0\0\0\x03\x03ab", &mut ip).is_none());
+        assert!(parse(b"\0\0\0\x03\x01\xff\x12\x34", &mut ip).is_none());
+    }
+
+    #[test]
+    fn replies_accept_only_numeric_sources_and_normalize_mapped_ipv4() {
+        let addr = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
+        let mut data = Vec::new();
+        for (source, expected) in [
+            ("127.0.0.1:53", addr),
+            ("[::ffff:127.0.0.1]:53", addr),
+            ("[::1]:123", "[::1]:123".parse().unwrap()),
+        ] {
+            encode(&mut data, source.parse().unwrap(), b"reply");
+            let (actual, payload) = parse_reply(&data).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(payload, b"reply");
+            assert_eq!(payload.as_ptr(), data[data.len() - 5..].as_ptr());
+        }
+        assert_eq!(
+            parse_reply(b"\0\0\0\x03\x09127.0.0.1\0\x35x"),
+            Some((addr, &b"x"[..]))
+        );
+        assert!(parse_reply(b"\0\0\0\x03\x06a.test\0\x35x").is_none());
+    }
+
+    #[test]
+    fn target_text_retains_address_family_but_never_port() {
+        let mut ip = IpText::default();
+        let mut data = vec![0, 0, 0, 4];
+        data.extend_from_slice(&"::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap().octets());
+        for port in [53_u16, 123, 65535] {
+            data.truncate(20);
+            data.extend_from_slice(&port.to_be_bytes());
+            assert_eq!(
+                parse(&data, &mut ip),
+                Some(("::ffff:127.0.0.1", port, &[][..]))
+            );
+        }
+        encode(&mut data, "127.0.0.1:53".parse().unwrap(), b"4");
+        assert_eq!(parse(&data, &mut ip), Some(("127.0.0.1", 53, &b"4"[..])));
+    }
+
+    #[tokio::test]
+    async fn shared_reply_follows_the_inbound_at_send_time() {
+        let bind = || UdpSocket::bind("127.0.0.1:0");
+        let socks = Arc::new(bind().await.unwrap());
+        let tunnel = Arc::new(bind().await.unwrap());
+        let client = bind().await.unwrap();
+        let source = "192.0.2.1:80".parse().unwrap();
+        let target = ReplyTarget::new(socks.clone(), true);
+        let mut reply = SharedReply {
+            target: target.clone(),
+            peer: client.local_addr().unwrap(),
+        };
+        let mut encoded = Vec::new();
+        let mut buffer = [0; 64];
+        {
+            let pending = reply.send(&mut encoded, source, b"one");
+            target.update(&tunnel, false);
+            if let Some(send) = pending {
+                send.await;
+            }
+        }
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, socks.local_addr().unwrap());
+        assert_eq!(&buffer[..n], b"\0\0\0\x01\xc0\0\x02\x01\0\x50one");
+
+        if let Some(send) = reply.send(&mut encoded, source, b"two") {
+            send.await;
+        }
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, tunnel.local_addr().unwrap());
+        assert_eq!(&buffer[..n], b"two");
     }
 }
