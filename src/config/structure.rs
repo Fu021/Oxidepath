@@ -148,17 +148,18 @@ impl Decoder {
     }
 
     fn matches(&self, key: &str, field: &str) -> bool {
-        let fold = |text: &str| {
-            let text = if self.underscore {
-                text.replace('_', "-")
-            } else {
-                text.to_owned()
-            };
-            text.chars()
-                .flat_map(char::to_lowercase)
-                .collect::<String>()
-        };
-        fold(key) == fold(field)
+        // 多数键是 ASCII。逐字节比较，避免每遇到一个省略选项就为所有剩余键创建小写副本。
+        if key.is_ascii() && field.is_ascii() {
+            if key.len() != field.len() {
+                return false;
+            }
+            return key.bytes().zip(field.bytes()).all(|(a, b)| {
+                a.eq_ignore_ascii_case(&b)
+                    || self.underscore && matches!((a, b), (b'_', b'-') | (b'-', b'_'))
+            });
+        }
+        let fold = |c: char| if self.underscore && c == '_' { '-' } else { c }.to_lowercase();
+        key.chars().flat_map(fold).eq(field.chars().flat_map(fold))
     }
 
     /// Decodes a map into the struct at `index`. A field whose key is missing and not tagged
@@ -177,22 +178,20 @@ impl Decoder {
         let mut decoded = Map::new();
         let mut unset = Vec::new();
         for &(field, kind, required) in self.table[index] {
+            let Some(mut item) = map.remove(field).or_else(|| {
+                let key = map.keys().find(|key| self.matches(key, field))?.clone();
+                map.remove(&key)
+            }) else {
+                if required {
+                    unset.push(field);
+                }
+                continue;
+            };
             // 没有键名标签的字段以 Go 字段名报告，类型化选项按小写读取。
             let stored = if field.starts_with(|first: char| first.is_ascii_uppercase()) {
                 field.to_ascii_lowercase()
             } else {
                 field.to_owned()
-            };
-            let key = if map.contains_key(field) {
-                Some(field.to_owned())
-            } else {
-                map.keys().find(|key| self.matches(key, field)).cloned()
-            };
-            let Some(mut item) = key.and_then(|key| map.remove(&key)) else {
-                if required {
-                    unset.push(field);
-                }
-                continue;
             };
             if item.is_null() {
                 if let Some(zero) = required.then(|| self.zero(kind)).flatten() {
@@ -200,12 +199,14 @@ impl Decoder {
                 }
                 continue;
             }
+            let nested;
             let name = if path.is_empty() {
-                field.to_owned()
+                field
             } else {
-                format!("{path}.{field}")
+                nested = format!("{path}.{field}");
+                &nested
             };
-            self.convert(&mut item, kind, &name, errors);
+            self.convert(&mut item, kind, name, errors);
             decoded.insert(stored, item);
         }
         if !unset.is_empty() {
@@ -497,6 +498,29 @@ mod tests {
         proxy(&mut nulls).unwrap();
         assert_eq!(nulls["port"], 0);
         assert!(nulls.get("tls").is_none());
+    }
+
+    #[test]
+    fn key_comparison_preserves_case_and_separator_rules() {
+        for underscore in [false, true] {
+            let decoder = Decoder {
+                table: schema::PROXY,
+                underscore,
+            };
+            for (key, field, expected) in [
+                ("Port", "port", true),
+                ("PORTS", "port", false),
+                ("HTTP_PORT", "http-port", underscore),
+                ("http-port", "HTTP_port", underscore),
+                ("http_port", "http.port", false),
+                ("KEY_Foo", "key-foo", underscore),
+                ("İ", "i\u{307}", true),
+                ("Σ", "ς", false),
+                ("ß", "ss", false),
+            ] {
+                assert_eq!(decoder.matches(key, field), expected, "{key}/{field}");
+            }
+        }
     }
 
     #[test]
