@@ -104,6 +104,7 @@ def measure(transfer, binary, row, settle_seconds, *, total=TOTAL, link=None):
             return cases.SENT
         if link:
             packets, drops = quic_delay.counters()
+            udp = quic_delay.udp_counters()
         usage, stop = Usage(binary), threading.Event()
         executable = {"idle": usage.executable()}
         idle = peak = usage.memory()
@@ -145,6 +146,7 @@ def measure(transfer, binary, row, settle_seconds, *, total=TOTAL, link=None):
         result.update({key: round(sample["VmRSS"] / 1024, 1) for key, sample in memory.items()})
         result.update(rss_kib=memory, executable=executable)
         if link:
+            result["udp_counts"] = quic_delay.udp_delta(udp, quic_delay.udp_counters())
             final_packets, final_drops = quic_delay.counters()
             result.update(packets=final_packets - packets, drops=final_drops - drops)
         print(json.dumps(row | {"dir": direction} | result), flush=True)
@@ -233,9 +235,14 @@ def workload_of(row):
     if "udp_rtt_ms" in row:
         quic_delay.check_rtt(rtt, row.get("measured_rtt_ms"))
         if (row.get("proto") not in quic_delay.PROTOCOLS or type(row.get("packets")) is not int
-                or row["packets"] < 1 or row.get("drops") != 0):
+                or row["packets"] < 1 or type(row.get("drops")) is not int or row["drops"] != 0):
             raise ValueError("missing UDP traffic or netem drops")
-    elif "measured_rtt_ms" in row or "drops" in row:
+        if "udp_counts" in row:
+            counts = row["udp_counts"]
+            quic_delay.check_udp_counts(counts)
+            if not counts["InDatagrams"] or not counts["OutDatagrams"]:
+                raise ValueError("no IPv4 UDP traffic")
+    elif any(key in row for key in ("measured_rtt_ms", "packets", "drops", "udp_counts")):
         raise ValueError("missing configured UDP RTT")
     return mib, rtt
 
@@ -331,6 +338,11 @@ def summarize(paths, baseline=None, *, require=(), protocols=(), rounds=(), dela
             for name, rows in programs.items()
         ]
         print(f"{' '.join(key):34}", " | ".join(cells))
+        for name, rows in programs.items():
+            counters = [row["udp_counts"] for row in rows if "udp_counts" in row]
+            if counters:
+                totals = " ".join(f"{field}={sum(c[field] for c in counters)}" for field in quic_delay.UDP_FIELDS)
+                print(f"  {name} UDP totals ({len(counters)}/{len(rows)}) {totals}")
     if baseline:
         compare(groups, baseline)
 

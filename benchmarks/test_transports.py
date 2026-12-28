@@ -18,6 +18,22 @@ import quic_delay
 
 
 class DelayTests(unittest.TestCase):
+    def test_udp_counters_follow_named_ipv4_fields(self):
+        lines = ("UdpLite: NoPorts\nUdpLite: 30\n"
+                 "Udp: InErrors Other InDatagrams NoPorts RcvbufErrors SndbufErrors OutDatagrams\n"
+                 "Udp: 3 80 21 1 2 0 37\n")
+        with patch.object(Path, "read_text", return_value=lines):
+            self.assertEqual(quic_delay.udp_counters(), dict(zip(quic_delay.UDP_FIELDS, (21, 37, 1, 3, 2, 0))))
+        for bad in ("", lines + lines, lines.replace("Other", "NoPorts"), lines.replace(" 80", ""),
+                    lines.replace("InErrors", "OtherField")):
+            with self.subTest(bad=bad), patch.object(Path, "read_text", return_value=bad), self.assertRaises(ValueError):
+                quic_delay.udp_counters()
+
+    def test_udp_counter_reset_is_not_a_sample(self):
+        counts = dict.fromkeys(quic_delay.UDP_FIELDS, 3)
+        with self.assertRaises(ValueError):
+            quic_delay.udp_delta(counts, counts | {"NoPorts": 1})
+
     def test_shadowquic_defaults_and_explicit_controllers(self):
         pairs = cases.transfer_protocols("", "", fallback_port=3456)
         self.assertNotIn("shadowquic", DEFAULT.split(","))
@@ -47,11 +63,18 @@ class DelayTests(unittest.TestCase):
             try:
                 output = io.StringIO()
                 link = quic_delay.Delay(50, 50.1)
-                with patch("quic_delay.counters", side_effect=[(16, 2), (86, 3)]), redirect_stdout(output):
+                udp = dict.fromkeys(quic_delay.UDP_FIELDS, 10)
+                after = udp | {"InDatagrams": 45, "OutDatagrams": 52, "RcvbufErrors": 12, "InErrors": 12}
+                with (
+                    patch("quic_delay.counters", side_effect=[(16, 2), (86, 3)]),
+                    patch("quic_delay.udp_counters", side_effect=[udp, after]),
+                    redirect_stdout(output),
+                ):
                     measured = measure(lambda *_: "ok", binary, {}, 0, link=link)
                     self.assertEqual(measured(0, 0, "upload"), "ok")
                 row = json.loads(output.getvalue())
                 self.assertEqual((row["packets"], row["drops"]), (70, 1))
+                self.assertEqual(row["udp_counts"], dict(zip(quic_delay.UDP_FIELDS, (35, 42, 0, 2, 2, 0))))
                 self.assertEqual(set(row["rss_kib"]), {"idle", "peak"})
                 self.assertEqual(set(row["executable"]), {"idle"})
             finally:
@@ -201,10 +224,24 @@ class SummaryTests(unittest.TestCase):
         row = self.row("reference", 1, 0.4, proto="hysteria2", udp_rtt_ms=50, measured_rtt_ms=50.2,
                        mib=64, packets=60000, drops=0)
         self.assertIn("payload=64MiB udp_rtt_ms=50", self.summarize([row]))
-        for change in ({"drops": 1}, {"packets": 0}, {"measured_rtt_ms": 0}, {"measured_rtt_ms": float("nan")},
+        for change in ({"drops": 1}, {"drops": False}, {"packets": 0}, {"measured_rtt_ms": 0}, {"measured_rtt_ms": float("nan")},
                        {"proto": "vmess"}, {"udp_rtt_ms": None}, {"mib": -1}):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 self.summarize([row | change])
+
+    def test_optional_udp_counters_are_reported_separately_from_queue_drops(self):
+        row = self.row("reference", 1, 0.4, proto="hysteria2")
+        counts = dict(zip(quic_delay.UDP_FIELDS, (96, 100, 1, 3, 3, 0)))
+        with self.assertRaisesRegex(SystemExit, "missing configured UDP RTT"):
+            self.summarize([row | {"udp_counts": counts}])
+        row.update(udp_rtt_ms=5, measured_rtt_ms=5.1, mib=64, packets=60000, drops=0)
+        new = row | {"udp_counts": counts, "round": 2}
+        report = self.summarize([row, new, new | {"round": 3}])
+        self.assertIn("UDP totals (2/3) InDatagrams=192 OutDatagrams=200 NoPorts=2 InErrors=6 RcvbufErrors=6", report)
+        for bad in (None, {}, counts | {"InDatagrams": 0}, counts | {"NoPorts": -1},
+                    counts | {"InErrors": True}, counts | {"Extra": 0}):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.summarize([row | {"udp_counts": bad}])
 
     def test_do_not_combine_different_workloads(self):
         plain = self.row("reference", 1, 1, proto="tuic")

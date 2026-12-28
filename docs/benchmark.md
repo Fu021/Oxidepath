@@ -211,6 +211,18 @@ alpha.4 同批性能数据为 8 轮中位数：
 
 首次下载的采样峰值为 44.5 MiB，后四轮在 36.7～37.0 MiB。五次峰值的匿名内存均在 15.6～15.8 MiB，首轮没有单独记录可执行段驻留量。
 
+### 大配置校验
+
+[`bench_config.py`](../benchmarks/bench_config.py) 在 Linux 上比较四个程序运行 `-t` 的耗时。最简配置只设置静默日志与直连规则。另两组使用内存测试里的六类节点，各有 300 或 3,000 个节点和一个手动选择组。相同规模写入的配置逐字节相同。先验证每个程序会拒绝一份语法错误的配置，再按规模各预热一次。每次在新的临时目录里校验，每轮将第一个程序移到末尾。
+
+```sh
+python3 -B benchmarks/bench_config.py --meow /path/to/meow --baseline /path/to/previous \
+    --candidate target/release/oxidepath --rounds 8 > config.json
+python3 -B benchmarks/bench_config.py --summarize config.json
+```
+
+`wall_ms` 包括创建子进程到退出的时间，`cpu_ms` 取子进程用户态与内核态时间之和，均为各轮中位数。两列百分比先在同轮除以 `baseline` 的相应耗时，再取比值的中位数。计时不含配置生成和写盘。校验期间不会实际拨号，这组数字不代表完整服务的启动时间。不同程序的校验范围也可能有差异。
+
 ### 最简配置的启动内存
 
 记录进程 RSS 时，匿名内存和可执行文件的驻留页都算在内。[alpha.9 的首次测量](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/memory.json)中，最简配置下候选程序空闲时的 RSS 达到 40.1 MiB，其中匿名内存只有 1.7 MiB。四个程序以相同配置重新启动，轮换次序，[第一组五轮](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/idle.jsonl)和[第二组五轮](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/idle-repeat.jsonl)共 10 轮。下表取每次混合端口就绪 8 秒后的读数，单位 MiB。
@@ -612,6 +624,8 @@ python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mih
 ```
 
 脚本只在新建的网络命名空间里设置队列。该空间只有回环接口，测试客户端和服务端使用 IPv4 UDP，本地 TCP 两段不加时延。正式传输前做三次往返探测，取中位数写入 `measured_rtt_ms`。实测比设定值低超过 1 毫秒或高超过 3 毫秒时停止。每个方向记录队列计数的增量 `packets` 和 `drops`，包含控制报文与可选的回落等待期。计数器读取时间不计入吞吐。汇总拒绝没有 UDP 流量、队列丢包、时延检查不通过或负载规格不同的记录。
+
+指定 `--udp-rtt-ms` 时还会记录隔离网络中 `/proc/net/snmp` 的 IPv4 UDP 计数增量。`UDP totals (2/3)` 表示三个成功样本中有两个带这项记录，后面的值是这两个样本之和。`InDatagrams` 和 `OutDatagrams` 包括双向的控制流量，`NoPorts` 表示目标未监听，`RcvbufErrors` 和 `SndbufErrors` 分别记录收发缓冲错误。`InErrors` 与 `RcvbufErrors` 可能重叠。端点错误保留在结果里，和 `netem` 队列的丢包分开看。分段与聚合可能改变计数单位，不能用收发数之差推算线路丢包率。
 
 该实验只增加固定时延，没有模拟带宽上限、移动网络抖动或随机丢包。`--udp-rtt-ms 0` 仍会经过队列。未指定此参数时沿用普通回环，未指定 `--mib` 时每个方向传 1 GiB。汇总时从数据文件读取这两个参数，各组分别复算。
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+from pathlib import Path
 import socket
 from statistics import median
 import subprocess
@@ -15,6 +16,7 @@ PROTOCOLS = {"hysteria2"} | {
     name + suffix for name in ("tuic", "shadowquic") for suffix in ("", "-bbr", "-cubic", "-new_reno")
 }
 _INSIDE = "OXIDEPATH_BENCH_NETNS"
+UDP_FIELDS = ("InDatagrams", "OutDatagrams", "NoPorts", "InErrors", "RcvbufErrors", "SndbufErrors")
 
 # 修改网络的命令只在 unshare 成功后执行。默认所有包走第一条队列，
 # 只有测试机之间的 IPv4 UDP 进入第二条队列，本地 TCP 不加延迟。
@@ -32,6 +34,30 @@ def counters():
     status = subprocess.check_output(["tc", "-s", "-j", "qdisc", "show", "dev", "lo"])
     queue, = [q for q in json.loads(status) if q["kind"] == "netem" and q["handle"] == "20:"]
     return queue["packets"], queue["drops"]
+
+
+def udp_counters():
+    """计数属于隔离的网络命名空间，包含两端经 IPv4 收发的所有 UDP 数据。"""
+    lines = Path("/proc/net/snmp").read_text().splitlines()
+    names, values = (line.split()[1:] for line in lines if line.startswith("Udp:"))
+    counts = dict(zip(names, map(int, values), strict=True))
+    if len(counts) != len(names) or not counts.keys() >= set(UDP_FIELDS):
+        raise ValueError("incomplete or duplicate UDP counters")
+    return {key: counts[key] for key in UDP_FIELDS}
+
+
+def check_udp_counts(counts):
+    if (not isinstance(counts, dict) or counts.keys() != set(UDP_FIELDS)
+            or any(type(value) is not int or value < 0 for value in counts.values())):
+        raise ValueError("invalid UDP counter differences")
+
+
+def udp_delta(before, after):
+    check_udp_counts(before)
+    check_udp_counts(after)
+    delta = {key: after[key] - before[key] for key in UDP_FIELDS}
+    check_udp_counts(delta)
+    return delta
 
 
 def check_rtt(requested, measured):
