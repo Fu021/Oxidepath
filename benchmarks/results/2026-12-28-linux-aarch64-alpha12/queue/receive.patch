@@ -1,0 +1,185 @@
+diff --git a/src/inbound/socks5_udp.rs b/src/inbound/socks5_udp.rs
+index fa05c53..45abefb 100644
+--- a/src/inbound/socks5_udp.rs
++++ b/src/inbound/socks5_udp.rs
+@@ -1,3 +1,5 @@
++mod receive_queue;
++
+ use std::{
+     collections::{HashMap, VecDeque},
+     fmt::Write as _,
+@@ -39,6 +41,7 @@ use crate::{
+ };
+
+ use super::{Binding, Listener, Peer, Protocol, transparent, tunnel::Tunnel};
++use receive_queue::ReceiveQueue;
+
+ const MAX_PACKET: usize = u16::MAX as usize;
+ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+@@ -454,6 +457,7 @@ pub(super) async fn listen_source(
+     let mut tasks = JoinSet::new();
+     let mut buffer = vec![0; MAX_PACKET];
+     let mut ip = IpText::default();
++    let mut queue = ReceiveQueue::default();
+     loop {
+         let (size, peer, destination, dscp) = tokio::select! {
+             biased;
+@@ -493,6 +497,7 @@ pub(super) async fn listen_source(
+         let Some((host, port, payload)) = packet else {
+             continue;
+         };
++        queue.received(&relay.listener);
+         // 直连捷径借用地址和数据，只有交给会话任务时才需复制。
+         let owned = || Packet {
+             target: Target {
+@@ -805,6 +810,7 @@ async fn serve_session(
+         user,
+     );
+     let mut direct: Option<Arc<UdpSocket>> = None;
++    let mut direct_queue = ReceiveQueue::default();
+     let mut loopback = None;
+     let mut direct_loopback = None;
+     let mut association: Option<Socks5Outbound> = None;
+@@ -1315,13 +1321,14 @@ async fn serve_session(
+                 let mut remaining = REPLY_BATCH;
+                 let failed = loop {
+                     let Ok((size, source)) = result else { break true };
++                    let Some(socket) = &direct else { break false };
++                    direct_queue.received(socket);
+                     let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+                     send_reply(reply.as_mut(), source, &buffer[..size], &reverse, guard.as_ref(), &mut encoded).await;
+                     remaining -= 1;
+                     if remaining == 0 {
+                         break false;
+                     }
+-                    let Some(socket) = &direct else { break false };
+                     result = socket.try_recv_from(&mut buffer);
+                     if matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                         break false;
+diff --git a/src/inbound/socks5_udp/receive_queue.rs b/src/inbound/socks5_udp/receive_queue.rs
+new file mode 100644
+index 0000000..30d6e2f
+--- /dev/null
++++ b/src/inbound/socks5_udp/receive_queue.rs
+@@ -0,0 +1,121 @@
++//! Linux 在应用未及时取走已到达的数据报时会丢包。只给持续忙碌的 UDP 套接字
++//! 申请更高的内核接收队列上限，不为短会话预先分配报文缓冲。
++
++use socket2::SockRef;
++use tokio::{
++    net::UdpSocket,
++    sync::{Semaphore, SemaphorePermit},
++    time::{Duration, Instant},
++};
++
++const SAMPLE: u8 = 64;
++const INTERVAL: Duration = Duration::from_millis(4);
++const REQUEST: usize = 256 * 1024;
++// 全进程最多为 8 个活跃收包任务提高上限，避免随并发会话数无界增长。
++static SLOTS: Semaphore = Semaphore::const_new(8);
++
++#[derive(Default)]
++pub(super) struct ReceiveQueue {
++    previous: Option<Instant>,
++    packets: u8,
++    checked: bool,
++    _slot: Option<SemaphorePermit<'static>>,
++}
++
++impl ReceiveQueue {
++    /// 每收到 64 包只读一次时钟。连续两次取样接近时检查一次，此后即使失败也不重试。
++    pub(super) fn received(&mut self, socket: &UdpSocket) {
++        if self.high_rate(Instant::now) {
++            self._slot = adjust(SockRef::from(socket), &SLOTS);
++        }
++    }
++
++    fn high_rate(&mut self, now: impl FnOnce() -> Instant) -> bool {
++        if self.checked {
++            return false;
++        }
++        self.packets += 1;
++        if self.packets < SAMPLE {
++            return false;
++        }
++        self.packets = 0;
++        let now = now();
++        self.checked = self
++            .previous
++            .replace(now)
++            .is_some_and(|start| now - start <= INTERVAL);
++        self.checked
++    }
++}
++
++fn adjust<'a>(socket: SockRef<'_>, slots: &'a Semaphore) -> Option<SemaphorePermit<'a>> {
++    // Linux 报告的 SO_RCVBUF 通常为申请值的两倍，实际还受系统上限约束。
++    if socket.recv_buffer_size().ok()? >= REQUEST {
++        return None;
++    }
++    let slot = slots.try_acquire().ok()?;
++    socket.set_recv_buffer_size(REQUEST).ok()?;
++    Some(slot)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn clocks_only_at_block_boundaries_and_stops_after_a_burst() {
++        let start = Instant::now();
++        let mut q = ReceiveQueue::default();
++        let mut stamps = 0;
++        for (ms, expected) in [
++            (0, false),
++            (10, false),
++            (15, false),
++            (19, true),
++            (20, false),
++        ] {
++            for _ in 1..SAMPLE {
++                assert!(!q.high_rate(|| unreachable!()));
++            }
++            assert_eq!(
++                q.high_rate(|| {
++                    stamps += 1;
++                    start + Duration::from_millis(ms)
++                }),
++                expected
++            );
++        }
++        assert_eq!(stamps, 4);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn leaves_larger_limits_and_other_sockets_untouched() {
++        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        let other = bind();
++        let s = bind();
++        let limit =
++            |socket: &std::net::UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
++        let untouched = limit(&other);
++        let high = SockRef::from(&s);
++        high.set_recv_buffer_size(REQUEST * 2).unwrap();
++        let supported = limit(&s);
++        let slots = Semaphore::new(1);
++        let guard = adjust(SockRef::from(&s), &slots);
++        assert_eq!(guard.is_some(), supported < REQUEST);
++        assert_eq!(limit(&s), supported);
++        drop(guard);
++        high.set_recv_buffer_size(8192).unwrap();
++        let small = limit(&s);
++        let occupied = slots.try_acquire().unwrap();
++        assert!(adjust(SockRef::from(&s), &slots).is_none());
++        assert_eq!(limit(&s), small);
++        drop(occupied);
++        let guard = adjust(SockRef::from(&s), &slots).unwrap();
++        assert_eq!(slots.available_permits(), 0);
++        assert_eq!(limit(&s), supported.min(REQUEST * 2).max(small));
++        assert_eq!(limit(&other), untouched);
++        drop(guard);
++        assert_eq!(slots.available_permits(), 1);
++    }
++}
