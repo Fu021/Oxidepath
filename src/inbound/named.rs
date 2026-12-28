@@ -730,7 +730,10 @@ impl NamedListener {
                         crate::tunnel::tuic::server::Options {
                             tokens,
                             users,
-                            congestion: raw.congestion_controller.unwrap_or_default(),
+                            // 命名监听器缺省为 BBR。顶层 tuic-server 会显式传入空字符串。
+                            congestion: raw
+                                .congestion_controller
+                                .unwrap_or_else(|| "bbr".to_owned()),
                             profile: raw.bbr_profile.unwrap_or_default(),
                             cwnd: raw.cwnd.unwrap_or_default(),
                             idle: raw.max_idle_time.unwrap_or_default(),

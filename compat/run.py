@@ -181,7 +181,7 @@ from mkcp_cases import exercise_mkcp
 from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
-from shadowquic_window_cases import exercise_shadowquic_windows
+from quic_window_cases import exercise_shadowquic_windows, exercise_tuic_windows
 from gost_relay_cases import exercise_gost_relay
 from shadowsocks_gost_plugin_cases import exercise_gost_plugin
 from masque_l4_cases import exercise_masque_l4, exercise_masque_l4_dns
@@ -216,6 +216,7 @@ from proxy_provider_cases import (
     exercise_vmess_provider_links,
     exercise_xhttp_provider_download,
 )
+from provider_text_cases import exercise_provider_text
 from provider_route_cases import exercise_provider_routes, exercise_provider_user_agent
 from reality_cases import exercise_vless_reality, exercise_vmess_trojan_reality
 from quic_dialer_cases import exercise_quic_dialer
@@ -1394,6 +1395,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_masque_l4_dns, binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
+    results.update(steady(exercise_tuic_windows, binary, reference, running_service))
     results.update(steady(exercise_tuic, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
     results.update(steady(exercise_tuic_inbound, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
@@ -1482,6 +1484,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_proxy_provider_https, binary, running_service, echo_origin, wait_for_forwarding, probe,
     ))
+    results.update(steady(exercise_provider_text, binary, running_process, check_config))
     results.update(steady(exercise_proxy_provider_overrides, binary, running_service, check_config))
     results.update(steady(exercise_proxy_provider_override_expr, binary, running_service, check_config, socks_address,
     ))

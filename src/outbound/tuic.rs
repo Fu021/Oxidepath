@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use quinn::{Endpoint, TransportConfig, VarInt, congestion, crypto::rustls::QuicClientConfig};
+use quinn::{Endpoint, TransportConfig, VarInt, crypto::rustls::QuicClientConfig};
 use serde::{Deserialize, de::IgnoredAny};
 use tokio_rustls::rustls::{pki_types::ServerName, version::TLS13};
 
@@ -15,9 +15,11 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        Target, bbr, check_dialer_cycle, quic,
+        Target, check_dialer_cycle, quic,
         statistics::make_id,
-        tuic::{Association, Auth, Client, MAX_DATAGRAM, PACKET_OVERHEAD, RelayMode, Session},
+        tuic::{
+            self, Association, Auth, Client, MAX_DATAGRAM, PACKET_OVERHEAD, RelayMode, Session,
+        },
         uot,
         vless::parse_standard_uuid,
     },
@@ -187,23 +189,11 @@ impl Tuic {
                 std::time::Instant::now,
             )
             .keep_alive_interval(Some(Duration::from_millis(heartbeat)));
-        match options.congestion_controller.as_str() {
-            "" | "cubic" => {}
-            "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-                let profile = bbr::Profile::named(&options.bbr_profile);
-                let bbr = bbr::Config::new(options.cwnd, profile);
-                transport.congestion_controller_factory(Arc::new(bbr));
-            }
-            "new_reno" | "new-reno" => {
-                transport
-                    .congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()));
-            }
-            controller => {
-                return Err(invalid(format!(
-                    "unsupported TUIC congestion controller {controller:?}"
-                )));
-            }
-        }
+        transport.congestion_controller_factory(tuic::congestion_controller(
+            &options.congestion_controller,
+            options.cwnd,
+            &options.bbr_profile,
+        ));
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }

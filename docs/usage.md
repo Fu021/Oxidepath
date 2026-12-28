@@ -1705,7 +1705,9 @@ rules:
   - MATCH,DIRECT
 ```
 
-TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。客户端支持 `congestion-controller: cubic`、`bbr` 和 `new_reno`。`bbr` 按 mihomo 的实现，另两种使用 Quinn 的实现。
+TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。
+
+TUIC v4 和 v5 用 `congestion-controller` 选择发送端的拥塞算法。省略或填写 `null` 时，`listeners` 内的命名监听器使用 BBR，顶层 `tuic-server` 与出站节点使用 CUBIC。显式传空字符串或未知名称时使用 CUBIC。`bbr` 和 `bbr_meta_v2` 的初始窗口受 `cwnd` 控制，单位为包，省略或设为 0 时使用 32 包。`cubic` 和 `new_reno` 使用 Quinn 的控制器，初始窗口为 40 KiB，忽略 `cwnd`。旧的 `bbr_meta_v1` 仍映射到现有 BBR，与固定版的初始发送量不同。
 
 设置 `udp-over-stream: true` 可使用 QUIC 双向流传输 UDP，`udp-over-stream-version` 支持 `1` 和 `2`，默认版本为 `1`。
 
@@ -1923,6 +1925,8 @@ TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询
 `pattern` 与 `filter`、`exclude-filter` 一样按 .NET 风格正则匹配，区分大小写，可用 `(?i)` 等内联选项、后行断言、命名组和平衡组。`target` 中的 `$1`、`${1}`、`${名称}` 引用分组，`$&` 为整段匹配，`` $` `` 与 `$'` 为匹配前后的文本，`$+` 为最后一个分组，`$_` 为原名，`$$` 为字面 `$`；引用不存在的分组时原样保留，例如 `$n` 不加花括号不会引用命名组。分组编号超出范围时配置检查失败。
 
 订阅按原名筛选和去重，再覆写字段、顺序应用改名规则、加前后缀，最后按顺序执行 `override-expr` 表达式列表。节点覆写适用于 `payload`、本地文件和 HTTP(S) 下载内容。缓存继续保存下载时的原始内容。可用字段包括 `udp`、Shadowsocks 的 `udp-over-tcp`、适用协议的 `skip-cert-verify` 和 `name-cert-verify`、Hysteria2 的 `up` 和 `down`，以及拨号选项 `tfo`、`mptcp`、`interface-name`、`routing-mark` 和 `ip-version`。`override-expr` 支持 yq 风格的赋值（`=`、`|=`、`+=`、`-=`、`*=`）、删除（`del(...)`）、条件路径（`(select(...) | .field) = ...`）、管道、字符串插值、常用集合与正则函数及顶层过滤；表达式语法错误在配置检查阶段报错，文件或远程订阅刷新时运行期报错则保留已加载节点。
+
+对名称使用 `split("")` 或 `/ ""` 时按 Unicode 码点拆分，首尾不会多出空串。`length` 对字符串仍按 UTF-8 字节计数。`upcase` 和 `downcase` 逐个码点转换，如 `Straße` 转大写后为 `STRAßE`。`tonumber` 优先读取整数，带数字分隔符的十进制数和带二进制指数的十六进制数按浮点数处理。例如 `"1_000_000" | tonumber | tostring` 得到 `"1e+06"`。
 
 `override-expr` 中 `test` 与 `sub` 的正则和 GeoSite 的正则域名使用 Go 标准库的 RE2 语法，与 `DOMAIN-REGEX` 不同：`\d`、`\w`、`\s` 和 `\b` 只匹配 ASCII，不支持环视、反向引用和原子组，重复次数最多 1000。`sub` 的替换串中 `$name` 取尽可能长的字母、数字和下划线序列，因此 `$1x` 引用名为 `1x` 的组，需要时写成 `${1}x`；`$$` 表示字面 `$`。
 

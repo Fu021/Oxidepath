@@ -25,6 +25,28 @@ def _param(key, value):
     return struct.pack("!HH", key, len(value)) + value
 
 
+EDNS_RECORDS = {
+    # 先测单个选项，再检查同时返回租期、服务器标识与扩展错误时的顺序。
+    "lease-short": (1232, 0, _param(2, struct.pack("!I", 60))),
+    "lease-zero": (512, 0, _param(2, bytes(4))),
+    "lease-long": (1232, 0, _param(2, struct.pack("!II", 120, 360))),
+    "lease-max": (65535, 0, _param(2, struct.pack("!II", 1 << 31, (1 << 32) - 1))),
+    "lease-mixed": (4096, 0x8000, _param(2, struct.pack("!II", 120, 360)) + _param(3, b"cn-01")
+                    + _param(15, b"\x00\x03cache")),
+    "lease-repeated": (1232, 0, _param(2, bytes(8)) + _param(2, struct.pack("!I", 86400))),
+    "subnet-v4": (1232, 0, _param(8, bytes.fromhex("00011910c0000280"))),
+    "subnet-v6": (1232, 0, _param(8, bytes.fromhex("0002393020010db801aa1100"))),
+    "nsid-unicode": (1232, 0, _param(3, "深圳".encode())),
+    "ede-unicode": (1232, 0, _param(15, b"\x00\x0f" + "已过滤".encode())),
+    "ede-reasons": (1232, 0, b"".join(_param(15, struct.pack("!H", code)) for code in range(32))),
+    "ede-private": (1232, 0, _param(15, b"\xc0\x00local") + _param(15, b"\xff\xff")),
+    "version": (4096, 0x10000, b""),
+    "flags": (512, 0x2000, b""),
+    "local": (1232, 0, _param(13, b"\x04test\0") + _param(14, bytes.fromhex("01020304"))
+              + _param(19, bytes.fromhex("020000000004")) + _param(65003, b"abc")),
+}
+
+
 def _record(kind, data):
     return b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 90, len(data)) + data
 
@@ -131,9 +153,11 @@ def _reply(packet, queries, protocol):
             _param(15, b"\x00\x1f"),
             _param(65001, b"\x12\x34\xab"),
         ])
+    size, flags = 1232, 0x8000 if label == b"do" else 0
+    if label.startswith(b"edns-") and label.isascii():
+        size, flags, options = EDNS_RECORDS.get(label[5:].decode("ascii"), (size, flags, options))
     if options is not None:
-        flags = 0x8000 if label == b"do" else 0
-        opt = b"\x00" + struct.pack("!HHIH", 41, 1232, flags, len(options)) + options
+        opt = b"\x00" + struct.pack("!HHIH", 41, size, flags, len(options)) + options
         return packet[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 1) + question + opt
     records = _legacy_records() if label == b"legacy" else _extra_answers(label)
     if records is not None:
@@ -289,6 +313,8 @@ def exercise_controller_dns_records(binary, running_proxy):
             }
             for label in ("fields", "empty", "addresses", "relay", "locations", "compressed", "options", "timers"):
                 results[f"controller-dns-{label}"] = request(port, f"/dns/query?name={label}.test&type=ANY")
+            for label in EDNS_RECORDS:
+                results[f"controller-dns-opt-{label}"] = request(port, f"/dns/query?name=edns-{label}.test&type=ANY")
             for label, query in (
                 ("signed", "name=signed.test&type=ANY"),
                 ("edns", "name=edns.test"), ("edns-do", "name=do.test"),

@@ -8,7 +8,7 @@ use std::{
 
 use hyper::body::Bytes;
 use quinn::{
-    Connection, Endpoint, RecvStream, SendStream, TokioRuntime, VarInt, congestion,
+    Connection, Endpoint, RecvStream, SendStream, TokioRuntime, VarInt,
     crypto::rustls::QuicServerConfig,
 };
 use subtle::ConstantTimeEq;
@@ -21,7 +21,7 @@ use super::{
     encode_v4_packet, encode_v5_packet, parse_v4, parse_v5, send_native_v5, send_stream,
 };
 use crate::tunnel::{
-    Target, bbr,
+    Target,
     quic::datagram_transport,
     udp_fragments::{Fragment, Reassembly},
     vless::{decode_packet_address, encode_packet_address, parse_standard_uuid},
@@ -88,18 +88,11 @@ impl Server {
             size => size.saturating_add(PACKET_OVERHEAD).min(MAX_DATAGRAM),
         };
         transport.max_datagram_frame_size(datagram as u16);
-        match options.congestion.as_str() {
-            "new_reno" | "new-reno" => {
-                transport
-                    .congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()));
-            }
-            "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-                let profile = bbr::Profile::named(&options.profile);
-                let bbr = bbr::Config::new(options.cwnd, profile);
-                transport.congestion_controller_factory(Arc::new(bbr));
-            }
-            _ => {}
-        }
+        transport.congestion_controller_factory(super::congestion_controller(
+            &options.congestion,
+            options.cwnd,
+            &options.profile,
+        ));
         let tls = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut quic = quinn::ServerConfig::with_crypto(Arc::new(tls));
         quic.transport_config(Arc::new(transport));

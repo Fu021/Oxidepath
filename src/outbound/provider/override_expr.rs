@@ -11,9 +11,11 @@ use std::{
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Number, Value};
 
-use crate::go_regexp::Regex;
+use crate::{dns::domain::lower_simple, go_regexp::Regex};
 
 use super::super::group::invalid;
+
+mod number;
 
 #[derive(Clone, Debug)]
 pub(super) struct OverrideExpr {
@@ -148,7 +150,7 @@ impl Val {
             Self::Null => "null".into(),
             Self::Bool(flag) => flag.to_string(),
             Self::Int(int) => int.to_string(),
-            Self::Float(float) => format_go_float(*float),
+            Self::Float(float) => number::format(*float),
             Self::Str(text) => text.clone(),
             Self::Seq(_) | Self::Map(_) => encode_yaml(self),
         }
@@ -170,20 +172,6 @@ fn map_to_json(entries: BTreeMap<String, Val>) -> io::Result<Map<String, Value>>
     Ok(out)
 }
 
-fn format_go_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Inf".into()
-        } else {
-            "+Inf".into()
-        };
-    }
-    format!("{value}")
-}
-
 fn encode_yaml(value: &Val) -> String {
     let mut out = String::new();
     write_yaml(&mut out, value, 0);
@@ -202,7 +190,11 @@ fn write_yaml(out: &mut String, value: &Val, indent: usize) {
         Val::Int(int) => {
             let _ = write!(out, "{int}");
         }
-        Val::Float(float) => out.push_str(&format_go_float(*float)),
+        // tostring 使用 YAML 标量，插值和 join 则走 sprint。
+        Val::Float(float) if float.is_nan() => out.push_str(".nan"),
+        Val::Float(float) if *float == f64::INFINITY => out.push_str(".inf"),
+        Val::Float(float) if *float == f64::NEG_INFINITY => out.push_str("-.inf"),
+        Val::Float(float) => out.push_str(&number::format(*float)),
         Val::Str(text) => write_yaml_string(out, text),
         Val::Seq(items) => {
             if items.is_empty() {
@@ -2189,6 +2181,36 @@ fn eval_stream_func(name: &str, args: &[Expr], input: &Val) -> Result<Vec<Val>, 
     }
 }
 
+fn split_text(value: &str, sep: &str) -> Val {
+    // 空分隔符按 Unicode 码点拆分，不在首尾额外生成空串。
+    Val::Seq(if sep.is_empty() {
+        value.chars().map(|ch| Val::Str(ch.to_string())).collect()
+    } else {
+        value.split(sep).map(|s| Val::Str(s.to_owned())).collect()
+    })
+}
+
+fn upper_simple(value: &str) -> String {
+    // Go strings.ToUpper 采用单码点映射。带下标 iota 的希腊字母有独立的
+    // 单码点大写形式，其他会展开为多个码点的字符（如 ß）保持原样。
+    value
+        .chars()
+        .map(|ch| match ch {
+            'ᾀ'..='ᾇ' | 'ᾐ'..='ᾗ' | 'ᾠ'..='ᾧ' => char::from_u32(ch as u32 + 8).unwrap(),
+            'ᾳ' => 'ᾼ',
+            'ῃ' => 'ῌ',
+            'ῳ' => 'ῼ',
+            _ => {
+                let mut upper = ch.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(single), None) => single,
+                    _ => ch,
+                }
+            }
+        })
+        .collect()
+}
+
 fn eval_func(name: &str, raw_args: &[Expr], input: &Val) -> Result<Vec<Val>, String> {
     let mut args = Vec::with_capacity(raw_args.len());
     for arg in raw_args {
@@ -2436,11 +2458,7 @@ fn eval_func(name: &str, raw_args: &[Expr], input: &Val) -> Result<Vec<Val>, Str
                 return Err("split requires string input".into());
             };
             let sep = string_arg(0)?;
-            let parts = value
-                .split(sep)
-                .map(|part| Val::Str(part.to_owned()))
-                .collect();
-            Ok(vec![Val::Seq(parts)])
+            Ok(vec![split_text(value, sep)])
         }
         "join" => {
             check_count(&[1])?;
@@ -2464,8 +2482,8 @@ fn eval_func(name: &str, raw_args: &[Expr], input: &Val) -> Result<Vec<Val>, Str
                 return Err(format!("{name} requires string input"));
             };
             let out = match name {
-                "upcase" => value.to_uppercase(),
-                "downcase" => value.to_lowercase(),
+                "upcase" => upper_simple(value),
+                "downcase" => lower_simple(value),
                 _ => value.trim().to_owned(),
             };
             Ok(vec![Val::Str(out)])
@@ -2485,26 +2503,9 @@ fn eval_func(name: &str, raw_args: &[Expr], input: &Val) -> Result<Vec<Val>, Str
             let Val::Str(value) = input else {
                 return Err("tonumber requires string or number input".into());
             };
-            if value.starts_with("0b") || value.starts_with("0B") {
-                return Err(format!("cannot convert {value:?} to number"));
-            }
-            let (radix, slice) = if let Some(rest) = value
-                .strip_prefix("0x")
-                .or_else(|| value.strip_prefix("0X"))
-            {
-                (16, rest)
-            } else if let Some(rest) = value.strip_prefix("0o") {
-                (8, rest)
-            } else {
-                (10, value.as_str())
-            };
-            if let Ok(int) = i64::from_str_radix(slice, radix) {
-                return Ok(vec![Val::Int(int)]);
-            }
-            let float = value
-                .parse::<f64>()
-                .map_err(|_| format!("cannot convert {value:?} to number"))?;
-            Ok(vec![Val::Float(float)])
+            number::parse(value)
+                .map(|n| vec![n])
+                .ok_or_else(|| format!("cannot convert {value:?} to number"))
         }
         _ => Err(format!("unsupported function {name:?}")),
     }
@@ -2638,12 +2639,7 @@ fn eval_binary(op: &str, left: &Val, right: &Val) -> Result<Val, String> {
                 if left_str.is_empty() {
                     return Ok(Val::Seq(Vec::new()));
                 }
-                return Ok(Val::Seq(
-                    left_str
-                        .split(right_str.as_str())
-                        .map(|part| Val::Str(part.to_owned()))
-                        .collect(),
-                ));
+                return Ok(split_text(left_str, right_str));
             }
             eval_numbers("/", left, right)
         }
@@ -2870,6 +2866,35 @@ mod tests {
             expr.apply_map(&mut map).unwrap();
         }
         map
+    }
+
+    #[test]
+    fn unicode_text_and_yaml_number_names() {
+        let result = run_exprs(
+            json!({"name":"ß-İ-ΟΣ-ᾀ"}),
+            &[
+                r#".upper = (.name | upcase)"#,
+                r#".lower = (.name | downcase)"#,
+                r#".glyphs = ("港é" | split("") | join(":"))"#,
+                r#".divided = (("東京" / "") | join("-"))"#,
+                r#".empty = ("" | split("") | length)"#,
+                r#".zero = ("-0.0" | tonumber | tostring)"#,
+                r#".yaml = ("+Inf" | tonumber | tostring)"#,
+                r#".plain = ("+" + ("+Inf" | tonumber))"#,
+            ],
+        );
+        for (key, text) in [
+            ("upper", "ß-İ-ΟΣ-ᾈ"),
+            ("lower", "ß-i-οσ-ᾀ"),
+            ("glyphs", "港:e:́"),
+            ("divided", "東-京"),
+            ("empty", "0"),
+            ("zero", "-0"),
+            ("yaml", ".inf"),
+            ("plain", "++Inf"),
+        ] {
+            assert_eq!(result[key].sprint(), text, "{key}");
+        }
     }
 
     #[test]

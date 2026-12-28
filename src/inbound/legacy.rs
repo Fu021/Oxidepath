@@ -131,6 +131,7 @@ impl TuicServer {
             "port": addresses[0].port(),
             "certificate": self.certificate,
             "private-key": self.private_key,
+            "congestion-controller": self.congestion_controller,
             "max-idle-time": self.max_idle_time,
             "authentication-timeout": self.authentication_timeout,
         });
@@ -140,12 +141,6 @@ impl TuicServer {
         }
         if !self.users.is_empty() {
             fields.insert("users".into(), json!(self.users));
-        }
-        if !self.congestion_controller.is_empty() {
-            fields.insert(
-                "congestion-controller".into(),
-                json!(self.congestion_controller),
-            );
         }
         if !self.alpn.is_empty() {
             fields.insert("alpn".into(), json!(self.alpn));

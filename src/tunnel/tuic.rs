@@ -14,14 +14,14 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use hyper::body::Bytes;
-use quinn::{Connection, Endpoint, RecvStream};
+use quinn::{Connection, Endpoint, RecvStream, congestion};
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc},
     time::timeout,
 };
 
 use super::{
-    Target, quic,
+    Target, bbr, quic,
     udp_fragments::{Fragment, Reassembly},
     vless::{decode_packet_address, encode_packet_address},
 };
@@ -50,6 +50,32 @@ const MAX_PACKET_STREAMS: usize = 32;
 
 const IDLE_POOL_TTL: Duration = Duration::from_secs(30 * 60);
 const STREAM_RELEASE_DELAY: Duration = Duration::from_secs(5);
+
+/// 出站、命名监听器及顶层 tuic-server 共用同一组选项，入口各自填入缺省值。
+pub(crate) fn congestion_controller(
+    name: &str,
+    cwnd: i64,
+    profile: &str,
+) -> Arc<dyn congestion::ControllerFactory + Send + Sync> {
+    // 固定版的 CUBIC 和 NewReno 都以 32 个初始 MTU 起步，不读取 cwnd。
+    const LOSS_BASED_INITIAL_WINDOW: u64 = 32 * 1280;
+    match name {
+        // 旧版 bbr_meta_v1 仍使用现有 BBR 实现，与固定版的首轮窗口不同。
+        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
+            Arc::new(bbr::Config::new(cwnd, bbr::Profile::named(profile)))
+        }
+        "new_reno" | "new-reno" => {
+            let mut controller = congestion::NewRenoConfig::default();
+            controller.initial_window(LOSS_BASED_INITIAL_WINDOW);
+            Arc::new(controller)
+        }
+        _ => {
+            let mut controller = congestion::CubicConfig::default();
+            controller.initial_window(LOSS_BASED_INITIAL_WINDOW);
+            Arc::new(controller)
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
@@ -671,4 +697,29 @@ fn parse_v5<Address>(
             payload: frame.slice(offset..),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_initial_window_only_applies_to_bbr() {
+        let now = Instant::now();
+        for packets in [0, 8, 64] {
+            for name in ["", "cubic", "new_reno", "new-reno", "BBR", "other"] {
+                let controller = congestion_controller(name, packets, "").build(now, 1280);
+                assert_eq!(controller.initial_window(), 32 * 1280);
+                assert_eq!(controller.window(), 32 * 1280);
+            }
+            for name in ["bbr", "bbr_meta_v2"] {
+                let controller = congestion_controller(name, packets, "").build(now, 1280);
+                assert_eq!(
+                    controller.initial_window(),
+                    bbr::Config::new(packets, bbr::Profile::Standard).initial_window()
+                );
+                assert!(controller.tracks_packets());
+            }
+        }
+    }
 }

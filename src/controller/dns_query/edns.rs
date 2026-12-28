@@ -54,6 +54,12 @@ pub(super) fn additional(edns: &Edns) -> Value {
                 )
                 .unwrap();
             }
+            EdnsOption::Unknown(2, bytes) if matches!(bytes.len(), 4 | 8) => {
+                // 短格式只有租期，固定版仍会显示为零的密钥租期。
+                let lease = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+                let key_lease = bytes[4..].try_into().map(u32::from_be_bytes).unwrap_or(0);
+                write!(text, "\n; UPDATE LEASE: {lease} {key_lease}").unwrap();
+            }
             EdnsOption::Unknown(code @ 5..=7, bytes) => {
                 let label = match code {
                     5 => "DNSSEC ALGORITHM",
