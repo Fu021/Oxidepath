@@ -26,7 +26,7 @@ use tokio_rustls::{
 };
 use tokio_util::{bytes::Bytes, io::StreamReader};
 
-#[path = "../src/tunnel/ip_device.rs"]
+#[path = "../src/tunnel/ip_device/smoltcp.rs"]
 mod device;
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -209,7 +209,9 @@ async fn stack(
     JoinSet<io::Result<()>>,
     Arc<tokio::sync::Notify>,
 )> {
-    let (net, incoming, outgoing) = device::stack(local, 1280, Default::default()).await?;
+    let (incoming, receive) = tokio::sync::mpsc::channel(128);
+    let (send, outgoing) = tokio::sync::mpsc::channel(128);
+    let net = device::start(local, 1280, Default::default(), receive, send).await?;
     let mut tcp = net.tcp_bind(SocketAddr::new(local.addr(), 8766)).await?;
     let udp = net.udp_bind(SocketAddr::new(local.addr(), 8767)).await?;
     let close_tunnel = Arc::new(tokio::sync::Notify::new());

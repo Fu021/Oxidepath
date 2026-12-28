@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
@@ -394,6 +394,114 @@ pub(crate) fn dual_stack_target(socket: &UdpSocket, address: SocketAddr) -> Sock
         }
         _ => address,
     }
+}
+
+/// 只收发一个地址族、向任意公网目标发送的 UDP 套接字。出口网卡和标记按公网地址选择。
+pub(crate) fn udp_single_stack(
+    ipv6: bool,
+    port: u16,
+    options: SocketOptions<'_>,
+) -> io::Result<UdpSocket> {
+    const BUFFER_SIZE: usize = 1024 * 1024;
+    let (domain, local): (_, IpAddr) = if ipv6 {
+        (Domain::IPV6, Ipv6Addr::UNSPECIFIED.into())
+    } else {
+        (Domain::IPV4, Ipv4Addr::UNSPECIFIED.into())
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if ipv6 {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    // 系统可能拒绝或缩小缓冲区，不影响使用。
+    let _ = socket.set_recv_buffer_size(BUFFER_SIZE);
+    let _ = socket.set_send_buffer_size(BUFFER_SIZE);
+    configure_socket(
+        SockRef::from(&socket),
+        SocketAddr::new(public_address(ipv6), port),
+        options,
+    )?;
+    socket.bind(&SocketAddr::new(local, port).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+fn public_address(ipv6: bool) -> IpAddr {
+    if ipv6 {
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).into()
+    } else {
+        Ipv4Addr::new(1, 1, 1, 1).into()
+    }
+}
+
+/// [`udp_single_stack`] 会绑定的网卡。出口网卡变化后需要重新打开套接字。
+pub(crate) fn udp_interface(options: SocketOptions<'_>) -> Option<Arc<str>> {
+    let configured = options
+        .interface
+        .filter(|name| !name.is_empty())
+        .map(Arc::from)
+        .or_else(default_interface);
+    #[cfg(target_os = "linux")]
+    let configured = configured.or_else(|| interface(public_address(false)));
+    configured
+}
+
+/// 已启用网卡的名称、地址和前缀。
+#[cfg(unix)]
+pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
+    use std::{ffi::CStr, ptr};
+
+    // SAFETY: 地址族决定 address 实际指向的结构。
+    unsafe fn read(address: *const libc::sockaddr) -> Option<IpAddr> {
+        if address.is_null() {
+            return None;
+        }
+        match i32::from(unsafe { (*address).sa_family }) {
+            libc::AF_INET => {
+                let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
+                Some(IpAddr::from(address.sin_addr.s_addr.to_ne_bytes()))
+            }
+            libc::AF_INET6 => {
+                let address = unsafe { &*address.cast::<libc::sockaddr_in6>() };
+                Some(IpAddr::from(address.sin6_addr.s6_addr))
+            }
+            _ => None,
+        }
+    }
+
+    let mut list = ptr::null_mut();
+    // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放。
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut networks = Vec::new();
+    let mut current = list;
+    while !current.is_null() {
+        // SAFETY: current 指向 getifaddrs 返回的有效节点。
+        let entry = unsafe { &*current };
+        current = entry.ifa_next;
+        if entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+            continue;
+        }
+        // SAFETY: 两个指针由 getifaddrs 填写，可能为空。
+        let (address, mask) = unsafe { (read(entry.ifa_addr), read(entry.ifa_netmask)) };
+        let Some(address) = address else {
+            continue;
+        };
+        let network = mask
+            .and_then(|mask| ipnet::IpNet::with_netmask(address, mask).ok())
+            .unwrap_or_else(|| address.into());
+        // SAFETY: ifa_name 是以 NUL 结尾的网卡名。
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+        networks.push((name.into_owned(), network));
+    }
+    // SAFETY: list 由上面的 getifaddrs 分配。
+    unsafe { libc::freeifaddrs(list) };
+    networks
+}
+
+#[cfg(not(unix))]
+pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
+    Vec::new()
 }
 
 pub(crate) fn udp_address(address: SocketAddr) -> SocketAddr {

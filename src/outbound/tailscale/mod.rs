@@ -2,13 +2,19 @@
 //! node logs in on first use and dials through a private IP stack.
 mod control;
 mod derp;
+mod disco;
 mod dns;
+mod exit;
+mod forward;
 mod keys;
+mod netcheck;
 mod node;
 mod noise;
+mod portmap;
 mod state;
 mod tailcfg;
 mod tls;
+mod udp;
 
 use std::{
     collections::HashMap,
@@ -30,22 +36,28 @@ use tokio::{sync::Mutex, time::timeout};
 use super::{
     Dialing, HealthHistory,
     ip_dns::query_families,
-    ip_session::{Association, Lookup, Session},
+    ip_session::{Association, Lookup, Session, StackSettings},
     scalar::{flag, text},
 };
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, check_dialer_cycle, statistics::make_id},
+    tunnel::{
+        BoxedProxyStream, Target, check_dialer_cycle, ip_tcp::Algorithm, statistics::make_id,
+    },
 };
 use control::Dial;
+use forward::Forwarder;
 use node::{Handle, Netmap, Settings};
 
 const DEFAULT_STATE_DIR: &str = "tailscale";
 /// tsnet's netstack MTU.
 const MTU: usize = 1280;
 /// gVisor's first ephemeral port.
-const FIRST_UDP_PORT: u16 = 16_000;
+const STACK: StackSettings = StackSettings {
+    first_udp_port: 16_000,
+    congestion: Algorithm::Cubic,
+};
 /// How long a dial waits for the node to reach Running.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -204,7 +216,9 @@ impl Tailscale {
         let addresses: Vec<IpAddr> = match target.host.parse::<IpAddr>() {
             Ok(address) => vec![address],
             Err(_) => {
-                node::lookup(&netmap, &target.host, query_families(&self.dialing, config)).await?
+                let forwarder = self.shared.forwarder(&session, &netmap, config, resolver);
+                let families = query_families(&self.dialing, config);
+                Box::pin(forwarder.lookup(&target.host, families)).await?
             }
         };
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
@@ -240,14 +254,16 @@ impl Tailscale {
         }
         let (session, _) = Box::pin(self.shared.ready(config, resolver)).await?;
         let shared = Arc::downgrade(&self.shared);
+        let (config, resolver) = (config.clone(), resolver.cloned());
         let lookup: Lookup = Arc::new(move |target: Target, families| {
-            let shared = shared.clone();
+            let (shared, config, resolver) = (shared.clone(), config.clone(), resolver.clone());
             Box::pin(async move {
                 let shared = shared
                     .upgrade()
                     .ok_or_else(|| io::Error::other("Tailscale outbound closed"))?;
-                let netmap = shared.netmap().await?;
-                let addresses = node::lookup(&netmap, &target.host, families).await?;
+                let (session, netmap) = Box::pin(shared.ready(&config, resolver.as_ref())).await?;
+                let forwarder = shared.forwarder(&session, &netmap, &config, resolver.as_ref());
+                let addresses = forwarder.lookup(&target.host, families).await?;
                 Ok(addresses
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, target.port))
@@ -267,16 +283,34 @@ impl Drop for Tailscale {
 }
 
 impl Shared {
+    fn dial(&self, config: &Arc<Config>, resolver: Option<&Arc<Resolver>>) -> Dial {
+        Dial {
+            id: self.id.clone(),
+            dialer_proxy: self.dialer_proxy.clone(),
+            dialing: self.dialing.clone(),
+            config: config.clone(),
+            resolver: resolver.cloned(),
+        }
+    }
+
+    fn forwarder(
+        &self,
+        session: &Arc<Session>,
+        netmap: &Arc<Netmap>,
+        config: &Arc<Config>,
+        resolver: Option<&Arc<Resolver>>,
+    ) -> Forwarder {
+        Forwarder {
+            session: Arc::clone(session),
+            netmap: Arc::clone(netmap),
+            dial: self.dial(config, resolver),
+        }
+    }
+
     fn settings(&self, config: &Arc<Config>, resolver: Option<&Arc<Resolver>>) -> Settings {
         Settings {
             name: self.name.clone(),
-            dial: Dial {
-                id: self.id.clone(),
-                dialer_proxy: self.dialer_proxy.clone(),
-                dialing: self.dialing.clone(),
-                config: config.clone(),
-                resolver: resolver.cloned(),
-            },
+            dial: self.dial(config, resolver),
             control_url: self.control_url.clone(),
             state_dir: self.state_dir.clone(),
             hostname: self.hostname.clone(),
@@ -345,7 +379,7 @@ impl Shared {
             .first()
             .map(IpNet::addr)
             .ok_or_else(|| io::Error::other("Tailscale node has no addresses"))?;
-        let session = Session::new(&netmap.addresses, MTU, FIRST_UDP_PORT, remote).await?;
+        let session = Session::new(&netmap.addresses, MTU, STACK, remote).await?;
         let packets = runtime.handle.packets.clone();
         let sink = runtime.handle.sink.clone();
         session.attach(remote, move |inputs, mut outgoing| async move {
@@ -413,9 +447,9 @@ pub(crate) async fn exchange_dns(
     if request.queries.is_empty() {
         return Err(io::Error::other("should have one question at least"));
     }
-    shared.start(config, resolver).await;
-    let netmap = shared.netmap().await?;
-    let mut reply = node::query(&netmap, request).await?;
+    let (session, netmap) = Box::pin(shared.ready(config, resolver)).await?;
+    let forwarder = shared.forwarder(&session, &netmap, config, resolver);
+    let mut reply = forwarder.query(request).await?;
     reply.metadata.id = request.metadata.id;
     Ok(reply)
 }

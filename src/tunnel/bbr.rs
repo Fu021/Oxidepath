@@ -5,6 +5,7 @@
 //! sent. Rates measured between two such snapshots stay close to the real
 //! bottleneck even when acknowledgements are reordered or compressed, and the
 //! estimate drops again once the bottleneck narrows.
+mod meta_v1;
 mod sampler;
 
 use std::{
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use meta_v1::MetaV1;
 use sampler::{BandwidthSampler, SentState, WindowedMax, bandwidth};
 
 /// Packet size assumed until path MTU discovery reports a larger one.

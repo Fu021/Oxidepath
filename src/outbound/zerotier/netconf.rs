@@ -8,6 +8,7 @@ use ipnet::IpNet;
 
 use super::{
     identity::{ADDRESS_SIZE, Address, Identity, SIGNATURE_SIZE},
+    rules::{self, Credential, Kind, Rule},
     world::parse_inet,
 };
 
@@ -161,6 +162,10 @@ impl Membership {
             .map_or(0, |q| q.value)
     }
 
+    pub(super) fn timestamp(&self) -> u64 {
+        self.value(0)
+    }
+
     pub(super) fn network(&self) -> u64 {
         self.value(1)
     }
@@ -253,10 +258,23 @@ pub(super) struct NetworkConfig {
     pub(super) dns_servers: Vec<SocketAddr>,
     pub(super) membership: Option<Membership>,
     pub(super) specialists: Vec<u64>,
+    pub(super) rules: Vec<Rule>,
+    pub(super) capabilities: Vec<Credential>,
+    pub(super) tags: Vec<Credential>,
+    pub(super) ownership: Vec<Credential>,
+    /// 其他成员的凭据与 `timestamp` 允许相差的毫秒数。
+    pub(super) max_delta: u64,
+    /// 控制器指定的远程跟踪目标和级别，没有时目标为 0。
+    pub(super) remote_trace: (Address, u64),
     pub(super) raw: Vec<u8>,
 }
 
 impl NetworkConfig {
+    /// 其他成员的凭据是否仍在允许的时间范围内。
+    pub(super) fn fresh(&self, timestamp: u64) -> bool {
+        timestamp.abs_diff(self.timestamp) <= self.max_delta
+    }
+
     /// Semantic equality ignoring the serialized form.
     pub(super) fn same(&self, other: &Self) -> bool {
         let strip = |c: &Self| Self {
@@ -281,6 +299,8 @@ impl NetworkConfig {
             name: text(&d, "n", 127),
             mtu: (uint(&d, "mtu", DEFAULT_MTU as u64) as u32).clamp(MIN_MTU, MAX_MTU),
             multicast_limit: uint(&d, "ml", 0) as u32,
+            max_delta: uint(&d, "ctmd", 0),
+            remote_trace: (Address::new(uint(&d, "tt", 0)), uint(&d, "tl", 0)),
             raw: data.to_vec(),
             ..Self::default()
         };
@@ -352,6 +372,32 @@ impl NetworkConfig {
                 .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
                 .collect();
         }
+        if let Some(value) = d.get("COO") {
+            let mut position = 0;
+            while position < value.len() {
+                let (certificate, used) = Credential::parse(Kind::Ownership, &value[position..])?;
+                if config.ownership.len() < rules::MAX_OWNERSHIP {
+                    config.ownership.push(certificate);
+                }
+                position += used;
+            }
+        }
+        for (key, kind, list) in [
+            ("TAG", Kind::Tag, &mut config.tags),
+            ("CAP", Kind::Capability, &mut config.capabilities),
+        ] {
+            let mut value = d.get(key).map(Vec::as_slice).unwrap_or_default();
+            while list.len() < rules::MAX_CREDENTIALS
+                && let Some((credential, used)) = Credential::parse(kind, value)
+            {
+                list.push(credential);
+                value = &value[used..];
+            }
+            list.sort_by_key(|credential| credential.id);
+        }
+        if let Some(value) = d.get("R") {
+            config.rules = rules::parse_rules(value)?;
+        }
         Some(config)
     }
 
@@ -363,6 +409,20 @@ impl NetworkConfig {
             .is_some_and(|b| b"1tT".contains(b))
         {
             self.flags |= FLAG_ENABLE_BROADCAST;
+        }
+        let ether_types = text(d, "et", 1023);
+        if ether_types.trim().is_empty() {
+            self.rules.push(Rule::accept());
+        } else {
+            for value in ether_types.split(',').take(rules::MAX_RULES / 2) {
+                let Ok(value) = u16::from_str_radix(value.trim(), 16) else {
+                    return false;
+                };
+                if value != 0 {
+                    self.rules.push(Rule::ether_type(value));
+                }
+                self.rules.push(Rule::accept());
+            }
         }
         let private = d
             .get("p")

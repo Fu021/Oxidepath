@@ -31,6 +31,7 @@ use crate::{
         dial_via_proxy, go_http2, quic,
         statistics::make_id,
         trusttunnel::{CHECK_HOST, UDP_HEADER, UDP_HOST, decode_address, encode_address},
+        tuic,
     },
 };
 
@@ -72,12 +73,9 @@ pub(crate) struct TrustTunnelOptions {
     udp: bool,
     health_check: bool,
     quic: bool,
-    #[serde(rename = "congestion-controller")]
-    _congestion_controller: String,
-    #[serde(rename = "cwnd")]
-    _cwnd: i64,
-    #[serde(rename = "bbr-profile")]
-    _bbr_profile: String,
+    congestion_controller: String,
+    cwnd: i64,
+    bbr_profile: String,
     max_connections: i64,
     min_streams: i64,
     max_streams: i64,
@@ -179,7 +177,12 @@ impl TrustTunnel {
                     QUIC_IDLE_TIMEOUT.try_into().map_err(io::Error::other)?,
                 ))
                 .stream_receive_window(131_072_u32.into())
-                .max_concurrent_bidi_streams(0_u32.into());
+                .max_concurrent_bidi_streams(0_u32.into())
+                .congestion_controller_factory(tuic::congestion_controller(
+                    &options.congestion_controller,
+                    options.cwnd,
+                    &options.bbr_profile,
+                ));
             let mut config = quinn::ClientConfig::new(Arc::new(tls));
             config.transport_config(Arc::new(transport));
             Transport::H3 {

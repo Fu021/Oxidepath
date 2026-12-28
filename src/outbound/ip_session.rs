@@ -7,7 +7,7 @@ use super::{
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, ip_device, ip_stream::TunnelStream},
+    tunnel::{BoxedProxyStream, Target, ip_device, ip_stream::TunnelStream, ip_tcp::Algorithm},
 };
 use ipnet::IpNet;
 use std::{
@@ -64,6 +64,13 @@ impl Drop for CarrierGuard {
     }
 }
 
+/// What `ip-stack` configures for the stacks of one tunnel.
+#[derive(Clone, Copy)]
+pub(super) struct StackSettings {
+    pub(super) first_udp_port: u16,
+    pub(super) congestion: Algorithm,
+}
+
 pub(super) struct Session {
     stacks: Vec<Stack>,
     inputs: Vec<IpPacketSender>,
@@ -89,16 +96,16 @@ impl Session {
     pub(super) async fn new(
         networks: &[IpNet],
         mtu: usize,
-        first_udp_port: u16,
+        settings: StackSettings,
         remote: IpAddr,
     ) -> io::Result<Arc<Self>> {
         let mut stacks = Vec::with_capacity(networks.len());
         let mut inputs = Vec::with_capacity(networks.len());
         let mut sources = Vec::with_capacity(networks.len());
-        let udp_ports = UdpPorts::new(first_udp_port);
+        let udp_ports = UdpPorts::new(settings.first_udp_port);
         for local in networks {
             let (net, to_stack, from_stack) =
-                ip_device::stack(*local, mtu, Default::default()).await?;
+                ip_device::stack(*local, mtu, settings.congestion, Default::default()).await?;
             stacks.push(Stack {
                 net,
                 address: local.addr(),
@@ -187,7 +194,7 @@ impl Session {
     pub(super) async fn start<F, Fut>(
         networks: &[IpNet],
         mtu: usize,
-        first_udp_port: u16,
+        settings: StackSettings,
         remote: IpAddr,
         transfer: F,
     ) -> io::Result<Arc<Self>>
@@ -195,7 +202,7 @@ impl Session {
         F: FnOnce(Vec<IpPacketSender>, IpPacketReceiver) -> Fut + Send + 'static,
         Fut: Future<Output = io::Result<()>> + Send + 'static,
     {
-        let session = Self::new(networks, mtu, first_udp_port, remote).await?;
+        let session = Self::new(networks, mtu, settings, remote).await?;
         session.attach(remote, transfer);
         Ok(session)
     }

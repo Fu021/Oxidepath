@@ -8,7 +8,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU16, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -43,6 +46,7 @@ use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, UdpSocket},
+    sync::mpsc::{self, error::TrySendError},
 };
 use url::Url;
 
@@ -50,7 +54,10 @@ use crate::{
     config::Config,
     dns::Resolver,
     egress,
-    outbound::Dialing,
+    outbound::{
+        Dialing,
+        socks5::{SharedDatagrams, shared_datagrams},
+    },
     tunnel::{BoxedProxyStream, Target, dial_via_proxy},
 };
 
@@ -313,28 +320,146 @@ impl VirtualTcpListenerFactory for Runtime {
     }
 }
 
-pub(super) struct Datagram {
-    socket: UdpSocket,
+pub(super) enum Datagram {
+    Direct(UdpSocket),
+    Proxied(ProxiedDatagram),
 }
 
 #[async_trait]
 impl VirtualUdpSocket for Datagram {
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        let address = self.socket.local_addr()?;
-        Ok(SocketAddr::new(address.ip().to_canonical(), address.port()))
+        match self {
+            Self::Direct(socket) => {
+                let address = socket.local_addr()?;
+                Ok(SocketAddr::new(address.ip().to_canonical(), address.port()))
+            }
+            Self::Proxied(socket) => Ok(socket.local),
+        }
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        let target = egress::dual_stack_target(&self.socket, addr);
-        self.socket.send_to(data, target).await
+        match self {
+            Self::Direct(socket) => {
+                let target = egress::dual_stack_target(socket, addr);
+                socket.send_to(data, target).await
+            }
+            Self::Proxied(socket) => {
+                let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                // A full queue drops the datagram like a full socket buffer.
+                match socket.outgoing.try_send((addr, data.to_vec())) {
+                    Err(TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+                    _ => Ok(data.len()),
+                }
+            }
+        }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (size, source) = self.socket.recv_from(buf).await?;
-        Ok((
-            size,
-            SocketAddr::new(source.ip().to_canonical(), source.port()),
-        ))
+        match self {
+            Self::Direct(socket) => {
+                let (size, source) = socket.recv_from(buf).await?;
+                Ok((
+                    size,
+                    SocketAddr::new(source.ip().to_canonical(), source.port()),
+                ))
+            }
+            Self::Proxied(socket) => {
+                let received = socket.incoming.lock().await.recv().await;
+                let (source, data) = received.ok_or(io::ErrorKind::BrokenPipe)?;
+                let size = data.len().min(buf.len());
+                buf[..size].copy_from_slice(&data[..size]);
+                Ok((size, source))
+            }
+        }
+    }
+}
+
+type Packet = (SocketAddr, Vec<u8>);
+
+/// A socket whose datagrams all cross one association of the dialer proxy.
+/// The association opens with the first datagram and again after it ends.
+pub(super) struct ProxiedDatagram {
+    local: SocketAddr,
+    outgoing: mpsc::Sender<Packet>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<Packet>>,
+}
+
+impl ProxiedDatagram {
+    const QUEUE: usize = 128;
+
+    fn open(underlay: Arc<Underlay>, family: Family) -> Self {
+        // The proxy owns the real port. Core tells its sockets apart by local
+        // port, so each one still needs a distinct value.
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let port = 49152 + PORT.fetch_add(1, Ordering::Relaxed) % 16384;
+        let local = match family {
+            Family::V4 => SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            Family::V6 | Family::Dual => SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+        };
+        let (outgoing, requests) = mpsc::channel(Self::QUEUE);
+        let (replies, incoming) = mpsc::channel(Self::QUEUE);
+        tokio::spawn(relay_datagrams(underlay, requests, replies));
+        Self {
+            local,
+            outgoing,
+            incoming: tokio::sync::Mutex::new(incoming),
+        }
+    }
+}
+
+async fn relay_datagrams(
+    underlay: Arc<Underlay>,
+    mut requests: mpsc::Receiver<Packet>,
+    replies: mpsc::Sender<Packet>,
+) {
+    let mut buffer = Vec::new();
+    while let Some((address, data)) = requests.recv().await {
+        let opened = tokio::select! {
+            opened = underlay.open_datagrams(address) => opened,
+            () = replies.closed() => return,
+        };
+        let Ok(mut association) = opened else {
+            // Everything queued during the failed dial is stale by now.
+            while requests.try_recv().is_ok() {}
+            continue;
+        };
+        if association.send(address, &data).await.is_err() {
+            continue;
+        }
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some((address, data)) = request else {
+                        return;
+                    };
+                    if association.send(address, &data).await.is_err() {
+                        break;
+                    }
+                }
+                received = association.receive(&mut buffer) => {
+                    let Ok(packet) = received else {
+                        break;
+                    };
+                    if let Err(TrySendError::Closed(_)) = replies.try_send(packet) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Underlay {
+    async fn open_datagrams(&self, first: SocketAddr) -> io::Result<SharedDatagrams> {
+        let (config, resolver) = self.current()?;
+        shared_datagrams(
+            &config,
+            resolver.as_ref(),
+            first,
+            &self.dialer_proxy,
+            &self.name,
+        )
+        .await
     }
 }
 
@@ -344,18 +469,19 @@ impl VirtualUdpSocketFactory for Runtime {
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         let underlay = &self.0;
-        if !underlay.dialer_proxy.is_empty() {
-            anyhow::bail!("easytier: UDP sockets through dialer-proxy are not supported");
-        }
         let (family, address) = family_for(
             options.local_addr,
             options.only_v6,
             options.context.ip_version,
         );
+        if !underlay.dialer_proxy.is_empty() {
+            let socket = ProxiedDatagram::open(Arc::clone(underlay), family);
+            return Ok(Arc::new(Datagram::Proxied(socket)));
+        }
         let socket = bound_socket(Type::DGRAM, family, address, false, underlay.bind_options())?;
-        Ok(Arc::new(Datagram {
-            socket: UdpSocket::from_std(socket.into())?,
-        }))
+        Ok(Arc::new(Datagram::Direct(UdpSocket::from_std(
+            socket.into(),
+        )?)))
     }
 }
 

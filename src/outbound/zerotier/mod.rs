@@ -5,47 +5,43 @@ mod link;
 mod netconf;
 mod node;
 mod packet;
+mod rules;
+mod transport;
 mod world;
 
 use std::{
-    collections::HashMap,
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use serde::{Deserialize, Deserializer, de::Error as _};
 use sha2::{Digest, Sha256};
-use socket2::{Domain, SockRef, Socket, Type};
-use tokio::{
-    net::UdpSocket,
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::sync::Mutex;
 
 use super::{
     Dialing, HealthHistory,
-    datagram::DatagramTransport,
     group::invalid,
     ip_dns::RemoteDns,
-    ip_session::{Association, Session},
+    ip_session::{Association, Session, StackSettings},
     scalar::{Scalar, default_on_null, flag, strings, text},
     wireguard::StackOptions,
 };
 use crate::{
     config::Config,
     dns::Resolver,
-    egress,
     tunnel::{BoxedProxyStream, Target, check_dialer_cycle, statistics::make_id},
 };
 use identity::{Address, Identity};
 use netconf::NetworkConfig;
-use node::{Command, Handle, Settings, Status, Transport};
+use node::{Command, Handle, Settings, Status};
+use transport::{Fallback, Transport};
 use world::World;
 
 const DEFAULT_STATE_DIR: &str = "zerotier";
 const MAX_TRACE_LEVEL: u64 = 30;
+const DEFAULT_RELAY: &str = "204.80.128.1:443";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -153,7 +149,7 @@ fn parse_network(text: &str) -> io::Result<u64> {
 }
 
 /// Go's `net.SplitHostPort` followed by the transport's relay checks.
-fn validate_relay(relay: &str) -> io::Result<()> {
+fn parse_relay(relay: &str) -> io::Result<Target> {
     let failure =
         |reason: String| invalid(format!("invalid ZeroTier TCP fallback relay: {reason}"));
     let missing = || failure(format!("address {relay}: missing port in address"));
@@ -180,10 +176,13 @@ fn validate_relay(relay: &str) -> io::Result<()> {
         }
         (host, &relay[colon + 1..])
     };
-    if host.is_empty() || !matches!(port.parse::<u16>(), Ok(1..)) || port.starts_with('+') {
-        return Err(failure("relay host and port must be non-zero".into()));
+    match port.parse() {
+        Ok(number @ 1..) if !host.is_empty() && !port.starts_with('+') => Ok(Target {
+            host: host.into(),
+            port: number,
+        }),
+        _ => Err(failure("relay host and port must be non-zero".into())),
     }
-    Ok(())
 }
 
 pub(crate) struct ZeroTier {
@@ -198,6 +197,7 @@ pub(crate) struct ZeroTier {
 }
 
 struct Shared {
+    name: String,
     network: u64,
     identity: Option<Identity>,
     planet: World,
@@ -206,11 +206,15 @@ struct Shared {
     mtu: u32,
     physical_mtu: usize,
     primary_port: u16,
+    secondary_port: Option<u16>,
+    fallback: Fallback,
+    relay: Target,
+    trace: Option<(Address, u64)>,
     low_bandwidth: bool,
     encrypted_hello: bool,
     remote_dns_resolve: bool,
     dns: Option<Arc<RemoteDns>>,
-    first_udp_port: u16,
+    stack: StackSettings,
     dialer_proxy: String,
     dialing: Dialing,
     runtime: Mutex<Option<Runtime>>,
@@ -219,7 +223,6 @@ struct Shared {
 struct Runtime {
     handle: Handle,
     session: Option<Attached>,
-    _receivers: Vec<JoinHandle<()>>,
 }
 
 struct Attached {
@@ -227,14 +230,6 @@ struct Attached {
     config: Arc<NetworkConfig>,
     session: Arc<Session>,
     dns: Option<Arc<RemoteDns>>,
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        for task in &self._receivers {
-            task.abort();
-        }
-    }
 }
 
 impl ZeroTier {
@@ -292,15 +287,16 @@ impl ZeroTier {
             }
             orbits.push((id, seed));
         }
-        if !matches!(
-            options.tcp_fallback_mode.as_str(),
-            "" | "auto" | "force" | "disable"
-        ) {
-            return Err(invalid(format!(
-                "invalid ZeroTier TCP fallback mode {:?}; expected auto, force, or disable",
-                options.tcp_fallback_mode
-            )));
-        }
+        let fallback = match options.tcp_fallback_mode.as_str() {
+            "" | "auto" => Fallback::Auto,
+            "force" => Fallback::Force,
+            "disable" => Fallback::Disable,
+            mode => {
+                return Err(invalid(format!(
+                    "invalid ZeroTier TCP fallback mode {mode:?}; expected auto, force, or disable"
+                )));
+            }
+        };
         let mode = options.ip_stack.mode().to_ascii_lowercase();
         if !matches!(mode.as_str(), "" | "auto" | "gvisor" | "mips") {
             return Err(invalid(format!(
@@ -313,13 +309,14 @@ impl ZeroTier {
                 "invalid IP stack congestion controller {congestion:?}; expected cubic, reno, bbr, or bbr3"
             )));
         }
-        if !options.remote_trace_target.is_empty()
-            && Address::parse(&options.remote_trace_target).is_none()
-        {
-            return Err(invalid(
-                "ZeroTier remote trace target must be a 10-digit node ID",
-            ));
-        }
+        let trace = if options.remote_trace_target.is_empty() {
+            None
+        } else {
+            let target = Address::parse(&options.remote_trace_target).ok_or_else(|| {
+                invalid("ZeroTier remote trace target must be a 10-digit node ID")
+            })?;
+            Some((target, options.remote_trace_level))
+        };
         if options.remote_trace_level > MAX_TRACE_LEVEL {
             return Err(invalid(format!(
                 "ZeroTier remote trace level must be between 0 and {MAX_TRACE_LEVEL}"
@@ -353,9 +350,12 @@ impl ZeroTier {
         {
             return Err(invalid("ZeroTier primary and secondary ports must differ"));
         }
-        if !options.tcp_fallback_relay.is_empty() {
-            validate_relay(&options.tcp_fallback_relay)?;
-        }
+        let relay = if options.tcp_fallback_relay.is_empty() {
+            DEFAULT_RELAY
+        } else {
+            &options.tcp_fallback_relay
+        };
+        let relay = parse_relay(relay)?;
         let shared = Arc::new(Shared {
             network,
             identity,
@@ -368,12 +368,17 @@ impl ZeroTier {
             } else {
                 options.physical_mtu as usize
             },
+            name: options.name.clone(),
             primary_port: options.primary_port as u16,
+            secondary_port: u16::try_from(options.secondary_port).ok(),
+            fallback,
+            relay,
+            trace,
             low_bandwidth: options.low_bandwidth,
             encrypted_hello: options.encrypted_hello,
             remote_dns_resolve: options.remote_dns_resolve,
             dns,
-            first_udp_port: options.ip_stack.first_udp_port(),
+            stack: options.ip_stack.settings(),
             dialer_proxy: options.dialer_proxy.clone(),
             dialing: options.dialing.clone(),
             runtime: Mutex::new(None),
@@ -485,7 +490,7 @@ impl Shared {
             let session = Session::new(
                 &network.assigned,
                 mtu as usize,
-                self.first_udp_port,
+                self.stack,
                 network.assigned[0].addr(),
             )
             .await?;
@@ -603,89 +608,17 @@ impl Shared {
         {
             planet = cached;
         }
-        let (datagrams_tx, datagrams) = mpsc::unbounded_channel();
-        let mut receivers = Vec::new();
-        let transport = if self.dialer_proxy.is_empty() {
-            let hint = planet
-                .roots
-                .iter()
-                .flat_map(|r| r.endpoints.iter())
-                .next()
-                .copied()
-                .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 9993)));
-            let socket = Arc::new(bind_shared(self.primary_port, hint, &self.dialing)?);
-            let reader = socket.clone();
-            receivers.push(tokio::spawn(async move {
-                let mut buffer = vec![0u8; 16384];
-                while let Ok((size, remote)) = reader.recv_from(&mut buffer).await {
-                    if datagrams_tx
-                        .send((remote, buffer[..size].to_vec()))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
-            Transport::Shared(socket)
-        } else {
-            let (outgoing, mut requests) = mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
-            let config = config.clone();
-            let resolver = resolver.cloned();
-            let dialer = self.dialer_proxy.clone();
-            let dialing = self.dialing.clone();
-            receivers.push(tokio::spawn(async move {
-                let mut associations: HashMap<SocketAddr, mpsc::UnboundedSender<Vec<u8>>> =
-                    HashMap::new();
-                while let Some((endpoint, data)) = requests.recv().await {
-                    associations.retain(|_, sender| !sender.is_closed());
-                    if let Some(sender) = associations.get(&endpoint) {
-                        let _ = sender.send(data);
-                        continue;
-                    }
-                    let (sender, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
-                    let _ = sender.send(data);
-                    associations.insert(endpoint, sender);
-                    let (config, resolver, dialer, dialing) =
-                        (config.clone(), resolver.clone(), dialer.clone(), dialing.clone());
-                    let inbound = datagrams_tx.clone();
-                    tokio::spawn(async move {
-                        let Ok(mut transport) = DatagramTransport::open_with(
-                            endpoint,
-                            &dialer,
-                            &config,
-                            resolver.as_ref(),
-                            dialing.socket_options(),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        let mut buffer = vec![0u8; 16384];
-                        loop {
-                            tokio::select! {
-                                received = transport.recv(&mut buffer) => match received {
-                                    Ok(size) => {
-                                        if inbound.send((endpoint, buffer[..size].to_vec())).is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(_) => return,
-                                },
-                                data = queue.recv() => match data {
-                                    Some(data) => {
-                                        if transport.send(&data).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    None => return,
-                                },
-                            }
-                        }
-                    });
-                }
-            }));
-            Transport::Proxied(outgoing)
-        };
+        let (transport, datagrams) = Transport::open(transport::Options {
+            name: self.name.clone(),
+            dialer_proxy: self.dialer_proxy.clone(),
+            dialing: self.dialing.clone(),
+            primary_port: self.primary_port,
+            secondary_port: self.secondary_port,
+            fallback: self.fallback,
+            relay: self.relay.clone(),
+            config: Arc::downgrade(config),
+            resolver: resolver.map(Arc::downgrade),
+        });
         let handle = node::start(
             Settings {
                 identity,
@@ -695,6 +628,7 @@ impl Shared {
                 physical_mtu: self.physical_mtu,
                 low_bandwidth: self.low_bandwidth,
                 encrypted_hello: self.encrypted_hello,
+                trace: self.trace,
                 state: self.state_dir.clone(),
             },
             transport,
@@ -718,7 +652,6 @@ impl Shared {
         Ok(Runtime {
             handle,
             session: None,
-            _receivers: receivers,
         })
     }
 }
@@ -734,27 +667,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(path)
-}
-
-/// The primary UDP port, dual-stack where the host allows it.
-fn bind_shared(port: u16, hint: SocketAddr, dialing: &Dialing) -> io::Result<UdpSocket> {
-    let dual = (|| {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        socket.set_only_v6(false)?;
-        socket.set_nonblocking(true)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-        UdpSocket::from_std(socket.into())
-    })();
-    let socket = match dual {
-        Ok(socket) => socket,
-        Err(_) => {
-            let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
-            socket.set_nonblocking(true)?;
-            UdpSocket::from_std(socket)?
-        }
-    };
-    egress::configure_socket(SockRef::from(&socket), hint, dialing.socket_options())?;
-    Ok(socket)
 }
 
 #[cfg(test)]
@@ -779,15 +691,15 @@ mod tests {
 
     #[test]
     fn relays_split_like_go() {
-        assert!(validate_relay("relay.example:443").is_ok());
-        assert!(validate_relay("[2001:db8::1]:443").is_ok());
+        assert!(parse_relay("relay.example:443").is_ok());
+        assert!(parse_relay("[2001:db8::1]:443").is_ok());
         assert_eq!(
-            validate_relay("relay.example").unwrap_err().to_string(),
+            parse_relay("relay.example").err().unwrap().to_string(),
             "invalid ZeroTier TCP fallback relay: address relay.example: missing port in address"
         );
         for relay in [":443", "relay.example:0", "relay.example:https"] {
             assert_eq!(
-                validate_relay(relay).unwrap_err().to_string(),
+                parse_relay(relay).err().unwrap().to_string(),
                 "invalid ZeroTier TCP fallback relay: relay host and port must be non-zero"
             );
         }

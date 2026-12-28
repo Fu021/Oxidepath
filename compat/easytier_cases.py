@@ -304,7 +304,7 @@ def peer_process(peer, directory, port):
     process = subprocess.Popen(
         [peer, "-i", f"{PEER_IP}/24", "--network-name", NETWORK["network-name"],
          "--network-secret", NETWORK["network-secret"], "-l", f"tcp://127.0.0.1:{port}",
-         "-n", f"{SUBNET_IP}/32", "--hostname", "peer-a", "--rpc-portal", "0"],
+         "-l", f"udp://127.0.0.1:{port}", "-n", f"{SUBNET_IP}/32", "--hostname", "peer-a", "--rpc-portal", "0"],
         cwd=directory, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
     )
     try:
@@ -319,12 +319,16 @@ def peer_process(peer, directory, port):
         log.close()
 
 
-def observe(binary):
-    import run
-
+def prepare_links():
     for command in ("ip link set lo up", "ip link add d0 type dummy",
                     f"ip addr add {SUBNET_IP}/24 dev d0", "ip link set d0 up"):
         subprocess.run(command.split(), check=True)
+
+
+def observe(binary):
+    import run
+
+    prepare_links()
     results = {}
     with tempfile.TemporaryDirectory() as temporary, echo_servers() as echo:
         directory = Path(temporary)

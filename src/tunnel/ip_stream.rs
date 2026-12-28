@@ -1,3 +1,4 @@
+use super::ip_tcp::TcpStream;
 use std::{
     io,
     pin::Pin,
@@ -5,7 +6,6 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_smoltcp::TcpStream;
 
 pub(crate) struct TunnelStream {
     stream: TcpStream,

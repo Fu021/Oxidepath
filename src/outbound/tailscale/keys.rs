@@ -167,7 +167,6 @@ impl Boxer {
         out
     }
 
-    #[cfg(test)]
     pub(super) fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
         if sealed.len() < NONCE + TAG {
             return None;

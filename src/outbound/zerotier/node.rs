@@ -1,4 +1,8 @@
 //! A single-network ZeroTier leaf node driven by one task.
+
+mod paths;
+mod trace;
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -9,7 +13,6 @@ use std::{
 };
 
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, watch},
     task::JoinHandle,
 };
@@ -20,18 +23,22 @@ use super::{
     link::{self, ETHER_ARP, Frame, Link},
     netconf::{self, Membership, NetworkConfig, controller_of, is_adhoc},
     packet::{self, GmacSiv, Packet, Verb, Wire},
+    rules::{self, Credential, Decision, Kind, Remote, Rule},
+    transport::{Datagram, Route, Transport},
     world::{self, World, append_inet, parse_inet},
 };
+use paths::{Path, Surface};
 
 pub(super) const PROTOCOL_VERSION: u8 = 13;
 const PROTOCOL_MIN: u8 = 4;
-const VERSION: (u8, u8, u16) = (1, 16, 2);
+pub(super) const VERSION: (u8, u8, u16) = (1, 16, 2);
 const ROOT_CONTACT: Duration = Duration::from_secs(5);
 const ROOT_PATH_PING: Duration = Duration::from_secs(16 * 14);
 const CONFIG_RETRY: Duration = Duration::from_secs(5);
 const CONFIG_REFRESH: Duration = Duration::from_secs(60);
 const PEER_FULL_HELLO: Duration = Duration::from_secs(60);
-const PATH_EXPIRATION: Duration = Duration::from_secs(243);
+const REQUEST_EXPIRATION: Duration = Duration::from_secs(30);
+const ROOT_OFFLINE: Duration = Duration::from_secs(500);
 const PEER_ACTIVE: Duration = Duration::from_secs(500);
 const WHOIS_RETRY: Duration = Duration::from_millis(500);
 const PENDING_EXPIRATION: Duration = Duration::from_secs(5);
@@ -40,6 +47,8 @@ const MULTICAST_GATHER_PERIOD: Duration = Duration::from_secs(60);
 const MULTICAST_MEMBER_EXPIRATION: Duration = Duration::from_secs(600);
 const MULTICAST_TRANSMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MULTICAST_MEMBERS: usize = 4096;
+const DEFERRED_EXPIRATION: Duration = Duration::from_secs(30);
+const MAX_DEFERRED: usize = 64;
 const FRAGMENT_EXPIRATION: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(250);
 const SPECIALIST_BRIDGE: u64 = 0x0000_0200_0000_0000;
@@ -62,6 +71,7 @@ pub(super) struct Settings {
     pub(super) physical_mtu: usize,
     pub(super) low_bandwidth: bool,
     pub(super) encrypted_hello: bool,
+    pub(super) trace: Option<(Address, u64)>,
     pub(super) state: PathBuf,
 }
 
@@ -93,31 +103,6 @@ pub(super) struct LinkView {
     pub(super) link: Option<Link>,
 }
 
-/// Physical transport: shared UDP sockets, or one proxied association per remote.
-pub(super) enum Transport {
-    Shared(Arc<UdpSocket>),
-    Proxied(mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>),
-}
-
-impl Transport {
-    fn send(&self, endpoint: SocketAddr, data: Vec<u8>) {
-        match self {
-            Transport::Shared(socket) => {
-                let target = crate::egress::dual_stack_target(socket, endpoint);
-                let _ = socket.try_send_to(&data, target);
-            }
-            Transport::Proxied(sender) => {
-                let _ = sender.send((endpoint, data));
-            }
-        }
-    }
-}
-
-struct Path {
-    endpoint: SocketAddr,
-    last_receive: Instant,
-}
-
 struct Peer {
     identity: Identity,
     key: [u8; 48],
@@ -129,12 +114,21 @@ struct Peer {
     last_nontrivial: Option<Instant>,
     credentials_sent: Option<Instant>,
     last_credentials_request: Option<Instant>,
+    last_receive: Option<Instant>,
+    last_trust: Option<Instant>,
+    probes: HashMap<Route, Instant>,
+    last_push: Option<Instant>,
+    pushed_at: Option<Instant>,
+    pushed: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PendingRequest {
     verb: u8,
     peer: Address,
+    /// 应答后路径采用的优先级，0 表示不改。
+    priority: u32,
+    created: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,17 +148,26 @@ struct PendingMulticast {
 
 struct Network {
     id: u64,
-    config: Option<NetworkConfig>,
+    config: Option<Arc<NetworkConfig>>,
     status: Status,
     last_request: Option<Instant>,
     last_receive: Option<Instant>,
     last_update: u64,
     assemblies: HashMap<u64, Assembly>,
     members: HashMap<Address, Membership>,
+    remote: HashMap<Address, Remote>,
     multicast: HashMap<Group, HashMap<Address, Instant>>,
     last_gather: HashMap<Group, Instant>,
     pending_multicast: HashMap<Group, Vec<PendingMulticast>>,
     announcements: HashMap<Address, Instant>,
+}
+
+struct Deferred {
+    missing: Address,
+    sender: Address,
+    kind: Kind,
+    credential: Credential,
+    created: Instant,
 }
 
 struct Assembly {
@@ -178,7 +181,7 @@ struct Fragments {
     pieces: Vec<Option<Vec<u8>>>,
     total: usize,
     created: Instant,
-    remote: SocketAddr,
+    remote: Route,
 }
 
 struct Engine {
@@ -188,8 +191,10 @@ struct Engine {
     peers: HashMap<Address, Peer>,
     pending: HashMap<u64, PendingRequest>,
     whois: HashMap<Address, Instant>,
-    queued_incoming: HashMap<Address, Vec<(Instant, SocketAddr, Vec<u8>)>>,
+    queued_incoming: HashMap<Address, Vec<(Instant, Route, Vec<u8>)>>,
     queued_outgoing: HashMap<Address, Vec<(Instant, Packet, bool)>>,
+    /// 等待签发者身份的凭据。
+    deferred: Vec<Deferred>,
     fragments: HashMap<u64, Fragments>,
     network: Network,
     link: Link,
@@ -198,6 +203,8 @@ struct Engine {
     status: watch::Sender<(u64, Status)>,
     generation: u64,
     last_root_contact: Option<Instant>,
+    last_root_receive: Option<Instant>,
+    surfaces: Vec<Surface>,
     effective_mtu: Box<dyn Fn(u32) -> u32 + Send>,
 }
 
@@ -207,11 +214,11 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Starts the engine; inbound datagrams arrive on `datagrams`.
+/// Starts the engine on an open transport.
 pub(super) fn start(
     settings: Settings,
     transport: Transport,
-    mut datagrams: mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>,
+    mut datagrams: mpsc::UnboundedReceiver<Datagram>,
     effective_mtu: Box<dyn Fn(u32) -> u32 + Send>,
 ) -> Handle {
     let (commands, mut command_rx) = mpsc::unbounded_channel();
@@ -228,6 +235,7 @@ pub(super) fn start(
         whois: HashMap::new(),
         queued_incoming: HashMap::new(),
         queued_outgoing: HashMap::new(),
+        deferred: Vec::new(),
         fragments: HashMap::new(),
         network: Network {
             id: network,
@@ -238,6 +246,7 @@ pub(super) fn start(
             last_update: 0,
             assemblies: HashMap::new(),
             members: HashMap::new(),
+            remote: HashMap::new(),
             multicast: HashMap::new(),
             last_gather: HashMap::new(),
             pending_multicast: HashMap::new(),
@@ -249,6 +258,8 @@ pub(super) fn start(
         status,
         generation: 0,
         last_root_contact: None,
+        last_root_receive: None,
+        surfaces: Vec::new(),
         effective_mtu,
         settings,
     };
@@ -258,7 +269,11 @@ pub(super) fn start(
         loop {
             tokio::select! {
                 datagram = datagrams.recv() => match datagram {
-                    Some((remote, data)) => engine.receive(remote, &data, Instant::now()),
+                    Some(datagram) => {
+                        let now = Instant::now();
+                        engine.transport.observe(&datagram, now);
+                        engine.receive(datagram.route, &datagram.data, now);
+                    }
                     None => break,
                 },
                 command = command_rx.recv() => match command {
@@ -341,6 +356,12 @@ impl Engine {
                 last_nontrivial: None,
                 credentials_sent: None,
                 last_credentials_request: None,
+                last_receive: None,
+                last_trust: None,
+                probes: HashMap::new(),
+                last_push: None,
+                pushed_at: None,
+                pushed: 0,
             },
         );
         self.whois.remove(&address);
@@ -350,6 +371,17 @@ impl Engine {
 
     fn flush_queues(&mut self, address: Address) {
         let now = Instant::now();
+        let deferred: Vec<_> = self
+            .deferred
+            .extract_if(.., |deferred| deferred.missing == address)
+            .collect();
+        for item in deferred {
+            if now.duration_since(item.created) <= DEFERRED_EXPIRATION
+                && self.add_credential(item.kind, item.credential, item.sender, now)
+            {
+                self.trust(item.sender, now);
+            }
+        }
         if let Some(packets) = self.queued_outgoing.remove(&address) {
             for (created, packet, encrypt) in packets {
                 if now.duration_since(created) <= PENDING_EXPIRATION {
@@ -368,57 +400,52 @@ impl Engine {
 
     // ---- 发送 ----
 
-    fn best_root(&self) -> Option<(Address, SocketAddr)> {
-        let mut best: Option<(Address, SocketAddr, Instant)> = None;
-        for root in &self.roots {
-            let Some(peer) = self.peers.get(&root.identity.address) else {
-                continue;
-            };
-            for path in &peer.paths {
-                if best.is_none_or(|(_, _, t)| path.last_receive > t) {
-                    best = Some((peer.identity.address, path.endpoint, path.last_receive));
-                }
-            }
-        }
-        if let Some((address, endpoint, _)) = best {
-            return Some((address, endpoint));
-        }
+    /// 有路径的根节点中时延最低的一个。都没有时退回第一个根的固定地址。
+    fn best_root(&self, now: Instant) -> Option<(Address, Route)> {
         self.roots
             .iter()
-            .find_map(|r| r.endpoints.first().map(|e| (r.identity.address, *e)))
+            .filter_map(|root| {
+                let peer = self.peers.get(&root.identity.address)?;
+                let path = peer.best_path(now)?;
+                let silent = now.duration_since(peer.last_receive.unwrap_or(path.last_receive));
+                Some((path.root_quality(silent), peer.identity.address, path.route))
+            })
+            .min_by_key(|(quality, ..)| *quality)
+            .map(|(_, address, route)| (address, route))
+            .or_else(|| {
+                self.roots.iter().find_map(|r| {
+                    let endpoint = r.endpoints.first()?;
+                    Some((r.identity.address, Route::any(*endpoint)))
+                })
+            })
     }
 
-    fn path_for(&self, address: Address, now: Instant) -> Option<SocketAddr> {
+    fn path_for(&self, address: Address, now: Instant) -> Option<Route> {
         let peer = self.peers.get(&address)?;
-        let direct = peer
-            .paths
-            .iter()
-            .filter(|p| now.duration_since(p.last_receive) < PATH_EXPIRATION)
-            .max_by_key(|p| p.last_receive)
-            .map(|p| p.endpoint);
-        if direct.is_some() {
-            return direct;
+        if let Some(path) = peer.best_path(now) {
+            return Some(path.route);
         }
         if peer.root {
             return self
                 .roots
                 .iter()
                 .find(|r| r.identity.address == address)
-                .and_then(|r| r.endpoints.first().copied());
+                .and_then(|r| r.endpoints.first().copied())
+                .map(Route::any);
         }
-        self.best_root().map(|(_, endpoint)| endpoint)
+        self.best_root(now).map(|(_, route)| route)
     }
 
     fn send(&mut self, destination: Address, packet: Packet, encrypt: bool) {
         let now = Instant::now();
-        let Some(endpoint) = self.path_for(destination, now) else {
+        let Some(route) = self.path_for(destination, now) else {
             self.queued_outgoing
                 .entry(destination)
                 .or_default()
                 .push((now, packet, encrypt));
             return;
         };
-        self.send_via(destination, packet, encrypt, endpoint, false);
+        self.send_via(destination, packet, encrypt, route, false);
     }
 
     fn send_via(
@@ -426,7 +453,7 @@ impl Engine {
         destination: Address,
         mut packet: Packet,
         encrypt: bool,
-        endpoint: SocketAddr,
+        route: Route,
         extended: bool,
     ) {
         let Some(peer) = self.peers.get(&destination) else {
@@ -456,11 +483,12 @@ impl Engine {
             return;
         }
         for piece in packet.fragments(mtu) {
-            self.transport.send(endpoint, piece);
+            self.transport.send(route, piece);
         }
+        self.note_send(destination, route, Instant::now());
     }
 
-    fn hello(&mut self, address: Address, endpoint: SocketAddr) {
+    fn hello(&mut self, address: Address, route: Route, priority: u32) {
         let Some(peer) = self.peers.get(&address) else {
             return;
         };
@@ -473,7 +501,7 @@ impl Engine {
         self.settings.identity.append_binary(&mut identity);
         packet.push(&identity);
         let mut surface = Vec::new();
-        append_inet(&mut surface, Some(endpoint));
+        append_inet(&mut surface, Some(route.endpoint));
         packet.push(&surface);
         packet.push_u64(self.settings.planet.id);
         packet.push_u64(self.settings.planet.timestamp);
@@ -488,15 +516,15 @@ impl Engine {
         }
         let length = packet.0.len() - crypted;
         packet.crypt_field(&key, crypted, length);
-        self.pending.insert(
-            packet.id(),
-            PendingRequest {
-                verb: Verb::Hello as u8,
-                peer: address,
-            },
-        );
+        self.expect(&packet, Verb::Hello, address, priority);
+        // 完整 HELLO 从所有套接字发出，低带宽模式只走原路径。
+        let route = if self.settings.low_bandwidth {
+            route
+        } else {
+            Route::any(route.endpoint)
+        };
         let extended = self.settings.encrypted_hello;
-        self.send_via(address, packet, false, endpoint, extended);
+        self.send_via(address, packet, false, route, extended);
     }
 
     fn whois(&mut self, address: Address, now: Instant) {
@@ -508,26 +536,19 @@ impl Engine {
         {
             return;
         }
-        let Some((root, endpoint)) = self.best_root() else {
+        let Some((root, route)) = self.best_root(now) else {
             return;
         };
         let mut packet = Packet::new(root, self.me(), Verb::Whois);
         packet.push(&address.bytes());
-        self.pending.insert(
-            packet.id(),
-            PendingRequest {
-                verb: Verb::Whois as u8,
-                peer: root,
-            },
-        );
+        self.expect(&packet, Verb::Whois, root, 0);
         self.whois.insert(address, now);
-        self.send_via(root, packet, true, endpoint, false);
+        self.send_via(root, packet, true, route, false);
     }
 
     // ---- 接收 ----
 
-    fn receive(&mut self, remote: SocketAddr, data: &[u8], now: Instant) {
-        let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
+    fn receive(&mut self, remote: Route, data: &[u8], now: Instant) {
         match packet::classify(data) {
             Some(Wire::Head {
                 fragmented: false,
@@ -600,7 +621,7 @@ impl Engine {
         }
     }
 
-    fn process(&mut self, remote: SocketAddr, data: Vec<u8>, now: Instant, queue: bool) {
+    fn process(&mut self, remote: Route, data: Vec<u8>, now: Instant, queue: bool) {
         if data.len() < packet::MIN_SIZE {
             return;
         }
@@ -630,6 +651,7 @@ impl Engine {
             return;
         };
         if !packet.dearmor(&peer.key, Some(&peer.aes), Some(&self.settings.identity)) {
+            self.trace_authentication(remote, &packet, "invalid MAC");
             return;
         }
         if !packet.uncompress() {
@@ -652,13 +674,16 @@ impl Engine {
                 reply.push(packet.payload());
                 self.send_via(source, reply, true, remote, false);
             }
-            Some(Verb::Rendezvous) => self.handle_rendezvous(&packet, now),
+            Some(Verb::Rendezvous) => self.handle_rendezvous(remote, &packet, now),
+            Some(Verb::PushDirectPaths) => self.handle_push_direct_paths(remote, &packet, now),
             Some(Verb::Frame) => self.handle_frame(remote, &packet, now),
             Some(Verb::ExtFrame) => self.handle_ext_frame(remote, &packet, now),
-            Some(Verb::NetworkCredentials) => self.handle_credentials(packet.payload()),
+            Some(Verb::NetworkCredentials) => {
+                self.handle_credentials(source, packet.payload(), now)
+            }
             Some(Verb::NetworkConfig) => self.handle_config_push(remote, &packet, now),
             Some(Verb::MulticastLike) => self.handle_multicast_like(&packet, now),
-            Some(Verb::MulticastFrame) => self.handle_multicast_frame(&packet, now),
+            Some(Verb::MulticastFrame) => self.handle_multicast_frame(remote, &packet, now),
             Some(Verb::NetworkConfigRequest) => {
                 let mut reply = Packet::new(source, self.me(), Verb::Error);
                 reply.push(&[Verb::NetworkConfigRequest as u8]);
@@ -672,9 +697,20 @@ impl Engine {
             Some(Verb::Ack | Verb::QosMeasurement | Verb::PathNegotiation) => record = false,
             _ => {}
         }
-        if record && let Some(peer) = self.peers.get_mut(&source) {
-            if hops == 0 && verb != Some(Verb::Ok) {
-                learn_path(peer, remote, now);
+        if !record {
+            return;
+        }
+        if hops == 0
+            && let Some(verb) = verb
+            && verb != Verb::Ok
+        {
+            let network = self.carries_network(&packet);
+            self.observe_path(source, remote, verb, packet.id(), network, now);
+        }
+        if let Some(peer) = self.peers.get_mut(&source) {
+            peer.last_receive = Some(now);
+            if peer.root {
+                self.last_root_receive = Some(now);
             }
             if matches!(
                 verb,
@@ -687,19 +723,26 @@ impl Engine {
 
     fn handle_hello(
         &mut self,
-        remote: SocketAddr,
+        remote: Route,
         mut packet: Packet,
         now: Instant,
         authenticated: bool,
     ) {
         const IDENTITY: usize = packet::PAYLOAD + 13;
-        if packet.0.len() < IDENTITY + 71 || packet.0[packet::PAYLOAD] < PROTOCOL_MIN {
+        if packet.0.len() < IDENTITY + 71 {
+            self.trace_invalid(remote, &packet, "invalid ZeroTier packet");
+            return;
+        }
+        if packet.0[packet::PAYLOAD] < PROTOCOL_MIN {
+            self.trace_dropped_hello(remote, &packet, "protocol version too old");
             return;
         }
         let Ok((identity, used)) = Identity::parse_binary(&packet.0[IDENTITY..]) else {
+            self.trace_invalid(remote, &packet, "invalid ZeroTier identity");
             return;
         };
         if identity.address != packet.source() {
+            self.trace_dropped_hello(remote, &packet, "identity/address mismatch");
             return;
         }
         match self.peers.get(&identity.address) {
@@ -711,8 +754,10 @@ impl Engine {
                     return;
                 };
                 if !packet.dearmor(&key, None, None) {
+                    self.trace_authentication(remote, &packet, "invalid MAC");
                     return;
                 }
+                self.trace_dropped_hello(remote, &packet, "address collision");
                 // 地址冲突：以对方身份加密回送错误码 0x04。
                 let mut reply = Packet::new(identity.address, self.me(), Verb::Error);
                 reply.push(&[Verb::Hello as u8]);
@@ -726,6 +771,7 @@ impl Engine {
             }
             Some(existing) => {
                 if !authenticated && !packet.dearmor(&existing.key, None, None) {
+                    self.trace_authentication(remote, &packet, "invalid MAC");
                     return;
                 }
             }
@@ -736,7 +782,12 @@ impl Engine {
                 let Some(key) = self.settings.identity.agree(&identity) else {
                     return;
                 };
-                if !packet.dearmor(&key, None, None) || identity.validate().is_err() {
+                if !packet.dearmor(&key, None, None) {
+                    self.trace_authentication(remote, &packet, "invalid MAC");
+                    return;
+                }
+                if identity.validate().is_err() {
+                    self.trace_dropped_hello(remote, &packet, "invalid identity");
                     return;
                 }
                 let root = self
@@ -756,10 +807,19 @@ impl Engine {
                 .try_into()
                 .unwrap(),
         );
-        let _ = used;
         peer.protocol = protocol;
-        if packet.hops() == 0 && !authenticated {
-            learn_path(peer, remote, now);
+        peer.last_receive = Some(now);
+        if peer.root {
+            self.last_root_receive = Some(now);
+        }
+        if packet.hops() == 0 {
+            if let Some((Some(external), _)) = payload.get(IDENTITY + used..).and_then(parse_inet) {
+                self.observe_surface(identity.address, remote, external, now);
+            }
+            if !authenticated {
+                let id = packet.id();
+                self.observe_path(identity.address, remote, Verb::Hello, id, false, now);
+            }
         }
         let mut reply = Packet::new(identity.address, self.me(), Verb::Ok);
         reply.push(&[Verb::Hello as u8]);
@@ -768,14 +828,14 @@ impl Engine {
         reply.push(&[PROTOCOL_VERSION, VERSION.0, VERSION.1]);
         reply.push_u16(VERSION.2);
         let mut surface = Vec::new();
-        append_inet(&mut surface, Some(remote));
+        append_inet(&mut surface, Some(remote.endpoint));
         reply.push(&surface);
         reply.push_u16(0);
         self.send_via(identity.address, reply, true, remote, false);
     }
 
     /// Returns whether the reply matched a request.
-    fn handle_ok(&mut self, remote: SocketAddr, packet: &Packet, now: Instant) -> bool {
+    fn handle_ok(&mut self, remote: Route, packet: &Packet, now: Instant) -> bool {
         let payload = packet.payload();
         if payload.len() < 9 {
             return false;
@@ -796,10 +856,12 @@ impl Engine {
                 }
                 let protocol = payload[17];
                 let mut position = 22;
+                let mut external = None;
                 if position < payload.len()
-                    && let Some((_, used)) = parse_inet(&payload[position..])
+                    && let Some((address, used)) = parse_inet(&payload[position..])
                 {
                     position += used;
+                    external = address;
                 }
                 if payload.len() >= position + 2 {
                     let length =
@@ -811,11 +873,14 @@ impl Engine {
                 }
                 if let Some(peer) = self.peers.get_mut(&source) {
                     peer.protocol = protocol;
-                    if packet.hops() == 0 {
-                        learn_path(peer, remote, now);
-                    }
                 }
-                self.pending.remove(&request_id);
+                if packet.hops() == 0
+                    && let Some(external) = external
+                {
+                    self.observe_surface(source, remote, external, now);
+                }
+                // HELLO 可能从多个套接字发出，保留请求以便每条路径都能确认。
+                self.confirm_reply(remote, packet, request, now);
                 if self.roots.iter().any(|r| r.identity.address == source) {
                     self.retry_after_root(now);
                 }
@@ -823,6 +888,7 @@ impl Engine {
             Some(Verb::Whois) => {
                 self.pending.remove(&request_id);
                 if !self.peers.get(&source).is_some_and(|p| p.root) {
+                    self.confirm_reply(remote, packet, request, now);
                     return true;
                 }
                 let mut position = 9;
@@ -879,6 +945,7 @@ impl Engine {
                     if flags & 0x01 != 0 {
                         let Some((membership, used)) = Membership::parse(&payload[position..])
                         else {
+                            self.confirm_reply(remote, packet, request, now);
                             return true;
                         };
                         position += used;
@@ -893,7 +960,45 @@ impl Engine {
                 self.pending.remove(&request_id);
             }
         }
+        if request.verb != Verb::Hello as u8 {
+            self.confirm_reply(remote, packet, request, now);
+        }
         true
+    }
+
+    fn confirm_reply(
+        &mut self,
+        route: Route,
+        packet: &Packet,
+        request: PendingRequest,
+        now: Instant,
+    ) {
+        if packet.hops() != 0 {
+            return;
+        }
+        let source = packet.source();
+        self.observe_path(source, route, Verb::Ok, packet.id(), false, now);
+        let sent = packet
+            .payload()
+            .get(9..17)
+            .filter(|_| request.verb == Verb::Hello as u8)
+            .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()));
+        self.confirm_path(source, route, request.priority, sent);
+    }
+
+    /// 载荷以本网络编号开头的报文，跟踪事件会附上网络。
+    fn carries_network(&self, packet: &Packet) -> bool {
+        matches!(
+            packet.verb(),
+            Some(
+                Verb::Frame
+                    | Verb::ExtFrame
+                    | Verb::NetworkConfigRequest
+                    | Verb::NetworkConfig
+                    | Verb::MulticastGather
+                    | Verb::MulticastFrame
+            )
+        ) && packet.payload().starts_with(&self.network.id.to_be_bytes())
     }
 
     fn accept_worlds(&mut self, source: Address, mut worlds: &[u8]) {
@@ -998,7 +1103,7 @@ impl Engine {
             .send((self.generation, self.network.status.clone()));
     }
 
-    fn handle_whois(&mut self, remote: SocketAddr, packet: &Packet, now: Instant) {
+    fn handle_whois(&mut self, remote: Route, packet: &Packet, now: Instant) {
         let source = packet.source();
         let mut reply = Packet::new(source, self.me(), Verb::Ok);
         reply.push(&[Verb::Whois as u8]);
@@ -1023,7 +1128,7 @@ impl Engine {
         }
     }
 
-    fn handle_rendezvous(&mut self, packet: &Packet, now: Instant) {
+    fn handle_rendezvous(&mut self, remote: Route, packet: &Packet, now: Instant) {
         let payload = packet.payload();
         if !self.peers.get(&packet.source()).is_some_and(|p| p.root) || payload.len() < 9 {
             return;
@@ -1046,8 +1151,16 @@ impl Engine {
         let endpoint = SocketAddr::new(ip.to_canonical(), port);
         let mut junk = [0u8; 4];
         rand::fill(&mut junk);
-        self.transport.send(endpoint, junk.to_vec());
-        self.hello(address, endpoint);
+        if !self.path_allowed(address, endpoint) {
+            return;
+        }
+        // 用收到通知的套接字向对端发几个随机字节，先打开 NAT 映射再探测。
+        let route = Route {
+            local: remote.local,
+            endpoint,
+        };
+        self.transport.send(route, junk.to_vec());
+        self.probe(address, route, false, 1, now);
     }
 
     // ---- 网络配置 ----
@@ -1101,13 +1214,8 @@ impl Engine {
             }
             None => packet.push(&[0u8; 16]),
         }
-        self.pending.insert(
-            packet.id(),
-            PendingRequest {
-                verb: Verb::NetworkConfigRequest as u8,
-                peer: controller,
-            },
-        );
+        self.expect(&packet, Verb::NetworkConfigRequest, controller, 0);
+        self.trace_config_request(controller);
         self.network.last_request = Some(now);
         self.send(controller, packet, true);
     }
@@ -1123,6 +1231,7 @@ impl Engine {
             flags: 0x04,
             kind: netconf::TYPE_PUBLIC,
             mtu: netconf::DEFAULT_MTU,
+            max_delta: 7_200_000,
             ..NetworkConfig::default()
         };
         let six_plane = |network: u64| {
@@ -1142,6 +1251,7 @@ impl Engine {
             }
             config.name = format!("adhoc-{start:04x}-{end:04x}");
             config.assigned = vec![six_plane(id)];
+            config.rules = rules::adhoc_rules(start, end);
         } else if id & 0xff == 0x01 {
             let ipv4 = std::net::Ipv4Addr::new(
                 (id >> 48) as u8,
@@ -1151,6 +1261,7 @@ impl Engine {
             );
             config.name = format!("adhoc-{}.0.0.0", (id >> 48) as u8);
             config.multicast_limit = 1024;
+            config.rules = vec![Rule::accept()];
             config.assigned = vec![six_plane(id), ipnet::IpNet::new(ipv4.into(), 8).unwrap()];
             let hub = Address::new(id >> 8);
             if !hub.reserved() {
@@ -1165,7 +1276,7 @@ impl Engine {
         self.install(config, now);
     }
 
-    fn handle_config_push(&mut self, _remote: SocketAddr, packet: &Packet, now: Instant) {
+    fn handle_config_push(&mut self, _remote: Route, packet: &Packet, now: Instant) {
         self.handle_config_chunk(packet, 0, now);
     }
 
@@ -1292,8 +1403,12 @@ impl Engine {
     }
 
     fn install(&mut self, config: NetworkConfig, now: Instant) {
+        let config = Arc::new(config);
+        self.network
+            .remote
+            .retain(|_, remote| remote.clean(&config));
         if config.assigned.is_empty() {
-            self.network.config = Some(config.clone());
+            self.network.config = Some(config);
             self.fail("ZeroTier controller assigned no managed addresses".into());
             return;
         }
@@ -1307,7 +1422,7 @@ impl Engine {
         }
         self.network.announcements.clear();
         self.network.config = Some(config.clone());
-        self.network.status = Status::Ready(Arc::new(config));
+        self.network.status = Status::Ready(config);
         self.publish();
         self.announce(now);
     }
@@ -1334,17 +1449,13 @@ impl Engine {
         {
             return false;
         }
-        let timestamp = |m: &Membership| {
-            m.qualifiers
-                .iter()
-                .find(|q| q.id == 0)
-                .map_or(0, |q| q.value)
-        };
-        if self
-            .network
-            .members
-            .get(&target)
-            .is_some_and(|existing| timestamp(&membership) < timestamp(existing))
+        let timestamp = membership.timestamp();
+        if self.membership_revoked(target, timestamp)
+            || self
+                .network
+                .members
+                .get(&target)
+                .is_some_and(|existing| timestamp < existing.timestamp())
         {
             return false;
         }
@@ -1366,31 +1477,150 @@ impl Engine {
         ) else {
             return false;
         };
-        ours.agrees_with(theirs, &peer.identity)
+        !self.membership_revoked(address, theirs.timestamp())
+            && ours.agrees_with(theirs, &peer.identity)
     }
 
-    fn handle_credentials(&mut self, payload: &[u8]) {
+    fn membership_revoked(&self, address: Address, timestamp: u64) -> bool {
+        self.network
+            .remote
+            .get(&address)
+            .is_some_and(|remote| remote.revoked(Kind::Membership, 0, timestamp))
+    }
+
+    fn handle_credentials(&mut self, source: Address, payload: &[u8], now: Instant) {
+        if self.install_credentials(source, payload, now) {
+            self.trust(source, now);
+        }
+    }
+
+    /// 依次为成员凭据、能力、标签、撤销和归属证书。返回是否接受了其中任意一项。
+    fn install_credentials(&mut self, source: Address, payload: &[u8], now: Instant) -> bool {
+        let mut accepted = false;
         let mut position = 0;
         while position < payload.len() && payload[position] != 0 {
             let Some((membership, used)) = Membership::parse(&payload[position..]) else {
-                return;
+                return accepted;
             };
             position += used;
             if membership.network() == self.network.id {
-                self.add_membership(membership);
+                let (target, timestamp) = (membership.issued_to(), membership.timestamp());
+                if self.add_membership(membership) {
+                    accepted = true;
+                } else {
+                    self.trace_credential(Kind::Membership, 0, timestamp, target, None);
+                }
             }
+        }
+        position += 1;
+        for (kind, limit) in [
+            (Kind::Capability, rules::MAX_CREDENTIALS),
+            (Kind::Tag, rules::MAX_CREDENTIALS),
+            (Kind::Revocation, rules::MAX_REVOCATIONS),
+            (Kind::Ownership, rules::MAX_OWNERSHIP),
+        ] {
+            let Some(count) = payload.get(position..position + 2) else {
+                break;
+            };
+            let count = usize::from(u16::from_be_bytes([count[0], count[1]]));
+            position += 2;
+            if count > limit {
+                break;
+            }
+            for _ in 0..count {
+                let Some((credential, used)) = Credential::parse(kind, &payload[position..]) else {
+                    return accepted;
+                };
+                position += used;
+                if credential.network == self.network.id {
+                    accepted |= self.add_credential(kind, credential, source, now);
+                }
+            }
+        }
+        accepted
+    }
+
+    fn add_credential(
+        &mut self,
+        kind: Kind,
+        credential: Credential,
+        sender: Address,
+        now: Instant,
+    ) -> bool {
+        let target = credential.issued_to();
+        let (id, timestamp, value) = (credential.id, credential.timestamp, credential.tag_value());
+        let verified = credential.verify(|address| self.peers.get(&address).map(|p| &p.identity));
+        if let Err(Some(missing)) = verified {
+            if self.deferred.len() < MAX_DEFERRED {
+                self.deferred.push(Deferred {
+                    missing,
+                    sender,
+                    kind,
+                    credential,
+                    created: now,
+                });
+            }
+            self.whois(missing, now);
+            return false;
+        }
+        let accepted = verified.is_ok() && {
+            let remote = self.network.remote.entry(target).or_default();
+            if kind == Kind::Revocation {
+                if remote.revoke(&credential) && credential.propagates() {
+                    self.propagate(sender, &credential);
+                }
+                true
+            } else {
+                remote.install(kind, credential)
+            }
+        };
+        if !accepted {
+            self.trace_credential(kind, id, timestamp, target, value);
+        }
+        accepted
+    }
+
+    /// 把要求立即扩散的撤销转交给其他成员。
+    fn propagate(&mut self, sender: Address, revocation: &Credential) {
+        let Some(config) = self.network.config.clone() else {
+            return;
+        };
+        let mut recipients: HashSet<Address> = self.network.members.keys().copied().collect();
+        recipients.extend(self.network.remote.keys());
+        recipients.extend(specialists(
+            &config,
+            SPECIALIST_BRIDGE | SPECIALIST_REPLICATOR | SPECIALIST_RELAY,
+        ));
+        for address in recipients {
+            if address == sender
+                || address == self.me()
+                || address == controller_of(self.network.id)
+                || !self.peers.contains_key(&address)
+            {
+                continue;
+            }
+            let mut packet = Packet::new(address, self.me(), Verb::NetworkCredentials);
+            packet.push(&[0, 0, 0, 0, 0, 0, 1]);
+            packet.push(&revocation.raw);
+            packet.push(&[0, 0]);
+            self.send(address, packet, true);
         }
     }
 
     fn send_credentials(&mut self, address: Address, now: Instant) -> bool {
-        let Some(config) = &self.network.config else {
+        let Some(config) = self.network.config.clone() else {
             return false;
         };
-        if config.kind == netconf::TYPE_PUBLIC {
-            return true;
-        }
-        let Some(membership) = config.membership.clone() else {
-            return false;
+        let credentials = [
+            (0, &config.capabilities),
+            (1, &config.tags),
+            (3, &config.ownership),
+        ];
+        let membership = match &config.membership {
+            Some(membership) => &*membership.raw,
+            None if config.kind != netconf::TYPE_PUBLIC => return false,
+            None if credentials.iter().all(|(_, list)| list.is_empty()) => return true,
+            None => &[],
         };
         let Some(peer) = self.peers.get_mut(&address) else {
             return false;
@@ -1402,12 +1632,123 @@ impl Engine {
             return true;
         }
         peer.credentials_sent = Some(now);
-        let mut packet = Packet::new(address, self.me(), Verb::NetworkCredentials);
-        packet.push(&membership.raw);
-        // COM 列表结束，随后依次为能力、标签、吊销与所有权证书的数量。
-        packet.push(&[0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        self.send(address, packet, true);
+        // COM 列表以 0 结束，随后依次为能力、标签、撤销与归属证书，各带数量。
+        let mut lists: [(u16, Vec<u8>); 4] = Default::default();
+        let mut size = membership.len() + 9;
+        let mut head = membership;
+        let mut send = |engine: &mut Self, lists: &mut [(u16, Vec<u8>); 4]| {
+            let mut packet = Packet::new(address, engine.me(), Verb::NetworkCredentials);
+            packet.push(std::mem::take(&mut head));
+            packet.push(&[0]);
+            for (count, raw) in lists {
+                packet.push_u16(std::mem::take(count));
+                packet.push(&std::mem::take(raw));
+            }
+            engine.send(address, packet, true);
+        };
+        for (slot, list) in credentials {
+            for credential in list {
+                if size + credential.raw.len() > packet::MAX_SIZE - packet::PAYLOAD {
+                    send(self, &mut lists);
+                    size = 9;
+                }
+                size += credential.raw.len();
+                lists[slot].0 += 1;
+                lists[slot].1.extend_from_slice(&credential.raw);
+            }
+        }
+        send(self, &mut lists);
         true
+    }
+
+    // ---- 规则 ----
+
+    fn filter(
+        &mut self,
+        config: &NetworkConfig,
+        frame: &Frame,
+        (source, destination): (Address, Address),
+        inbound: bool,
+        replicated: bool,
+    ) -> Decision {
+        let log = self.trace_enabled(true, trace::RULES);
+        let peer = if inbound { source } else { destination };
+        let decision = rules::Context {
+            config,
+            remote: self.network.remote.get(&peer),
+            inbound,
+            source,
+            destination,
+            log,
+        }
+        .filter(frame);
+        if log {
+            self.trace_filter(frame, (source, destination), inbound, replicated, &decision);
+        }
+        decision
+    }
+
+    /// 发出规则要求的抄送。帧被转向其他成员时返回 `false`。
+    fn apply_rules(
+        &mut self,
+        decision: &Decision,
+        frame: &Frame,
+        inbound: bool,
+        now: Instant,
+    ) -> bool {
+        for tee in &decision.tees {
+            let flags = match (tee.watch, inbound) {
+                (false, false) => 0x02,
+                (false, true) => 0x08,
+                (true, false) => 0x16,
+                (true, true) => 0x1c,
+            };
+            self.send_ext_frame(tee.target, frame, flags, tee.length, now);
+        }
+        match decision.redirect {
+            Some(target) => {
+                self.send_ext_frame(target, frame, if inbound { 0x0a } else { 0x04 }, 0, now);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// 发给网桥和组播成员的每一份副本各自再过一次规则。
+    fn allows_copy(
+        &mut self,
+        config: &NetworkConfig,
+        destination: Address,
+        frame: &Frame,
+        now: Instant,
+    ) -> bool {
+        let decision = self.filter(config, frame, (self.me(), destination), false, true);
+        if !decision.accepted() {
+            self.trace_outgoing_drop(frame, "filter blocked (replication)");
+            return false;
+        }
+        if let Some(target) = decision.redirect {
+            self.send_ext_frame(target, frame, 0x04, 0, now);
+            return false;
+        }
+        true
+    }
+
+    /// 执行接收方向的规则。返回 `None` 表示已丢弃。
+    fn filter_incoming(
+        &mut self,
+        config: &NetworkConfig,
+        frame: &Frame,
+        remote: Route,
+        packet: &Packet,
+    ) -> Option<Decision> {
+        let decision = self.filter(config, frame, (packet.source(), self.me()), true, false);
+        if decision.accepted() {
+            return Some(decision);
+        }
+        let addresses = (frame.source, frame.destination);
+        self.trace_incoming_drop(remote, packet, addresses, "filter blocked");
+        None
     }
 
     // ---- 帧 ----
@@ -1434,22 +1775,38 @@ impl Engine {
             self.deliver(frame, now);
             return;
         }
+        let native = !link::is_multicast(frame.destination)
+            && (frame.destination >> 40) as u8 == link::first_octet(network);
+        let destination = if native {
+            Address::new(link::address_for(frame.destination, network))
+        } else {
+            Address(0)
+        };
+        let decision = self.filter(&config, &frame, (self.me(), destination), false, false);
+        if !decision.accepted() {
+            self.trace_outgoing_drop(&frame, "filter blocked");
+            return;
+        }
+        if !self.apply_rules(&decision, &frame, false, now) {
+            return;
+        }
         if link::is_multicast(frame.destination) {
             self.send_multicast(frame, &config, now);
             return;
         }
-        if (frame.destination >> 40) as u8 != link::first_octet(network) {
+        if !native {
             // 非本网段 MAC 只能经由主动网桥转发。
             let bridges: Vec<Address> = specialists(&config, SPECIALIST_BRIDGE)
                 .into_iter()
                 .filter(|a| *a != self.me())
                 .collect();
             for bridge in bridges {
-                self.send_ext_frame(bridge, &frame, now);
+                if self.allows_copy(&config, bridge, &frame, now) {
+                    self.send_ext_frame(bridge, &frame, 0, 0, now);
+                }
             }
             return;
         }
-        let destination = Address::new(link::address_for(frame.destination, network));
         if !self.peers.contains_key(&destination) {
             self.whois(destination, now);
         }
@@ -1470,7 +1827,15 @@ impl Engine {
         }
     }
 
-    fn send_ext_frame(&mut self, destination: Address, frame: &Frame, now: Instant) {
+    /// `length` 为 0 时发送完整内容。
+    fn send_ext_frame(
+        &mut self,
+        destination: Address,
+        frame: &Frame,
+        flags: u8,
+        length: usize,
+        now: Instant,
+    ) {
         if !self.peers.contains_key(&destination) {
             self.whois(destination, now);
         } else if !self.send_credentials(destination, now) {
@@ -1478,11 +1843,15 @@ impl Engine {
         }
         let mut packet = Packet::new(destination, self.me(), Verb::ExtFrame);
         packet.push_u64(self.network.id);
-        packet.push(&[0]);
+        packet.push(&[flags]);
         packet.push(&frame.destination.to_be_bytes()[2..]);
         packet.push(&frame.source.to_be_bytes()[2..]);
         packet.push_u16(frame.ether_type);
-        packet.push(&frame.payload);
+        let length = if length == 0 { usize::MAX } else { length };
+        packet.push(&frame.payload[..length.min(frame.payload.len())]);
+        if flags & 0x10 != 0 {
+            self.expect(&packet, Verb::ExtFrame, destination, 0);
+        }
         self.send(destination, packet, true);
     }
 
@@ -1496,7 +1865,7 @@ impl Engine {
         self.send_frames(replies);
     }
 
-    fn handle_frame(&mut self, remote: SocketAddr, packet: &Packet, now: Instant) {
+    fn handle_frame(&mut self, remote: Route, packet: &Packet, now: Instant) {
         let payload = packet.payload();
         if payload.len() < 8
             || u64::from_be_bytes(payload[..8].try_into().unwrap()) != self.network.id
@@ -1506,8 +1875,10 @@ impl Engine {
         let source = packet.source();
         if !self.allows(source) {
             self.need_credentials(source, remote, packet);
+            self.trace_access_denied(remote, packet);
             return;
         }
+        self.trust(source, now);
         if payload.len() <= 10 {
             return;
         }
@@ -1518,10 +1889,15 @@ impl Engine {
             ether_type: u16::from_be_bytes([payload[8], payload[9]]),
             payload: payload[10..].to_vec(),
         };
-        self.deliver(frame, now);
+        let config = self.network.config.clone().unwrap_or_default();
+        if let Some(decision) = self.filter_incoming(&config, &frame, remote, packet)
+            && self.apply_rules(&decision, &frame, true, now)
+        {
+            self.deliver(frame, now);
+        }
     }
 
-    fn need_credentials(&mut self, source: Address, remote: SocketAddr, request: &Packet) {
+    fn need_credentials(&mut self, source: Address, remote: Route, request: &Packet) {
         let mut packet = Packet::new(source, self.me(), Verb::Error);
         packet.push(&[request.0[packet::VERB] & 0x1f]);
         packet.push_u64(request.id());
@@ -1530,7 +1906,7 @@ impl Engine {
         self.send_via(source, packet, true, remote, false);
     }
 
-    fn handle_ext_frame(&mut self, remote: SocketAddr, packet: &Packet, now: Instant) {
+    fn handle_ext_frame(&mut self, remote: Route, packet: &Packet, now: Instant) {
         let payload = packet.payload();
         if payload.len() < 9
             || u64::from_be_bytes(payload[..8].try_into().unwrap()) != self.network.id
@@ -1549,8 +1925,10 @@ impl Engine {
         }
         if !self.allows(source) {
             self.need_credentials(source, remote, packet);
+            self.trace_access_denied(remote, packet);
             return;
         }
+        self.trust(source, now);
         if payload.len() - position < 14 {
             return;
         }
@@ -1575,23 +1953,35 @@ impl Engine {
             return;
         }
         let config = self.network.config.clone().unwrap_or_default();
-        let bridge = |a: Address| specialists(&config, SPECIALIST_BRIDGE).contains(&a);
-        if source_mac != link::mac_for(source.0, network) && !bridge(source) {
-            return;
-        }
-        if destination != local && !link::is_multicast(destination) && !bridge(self.me()) {
-            return;
-        }
-        if link::is_multicast(destination) && config.multicast_limit == 0 {
-            return;
-        }
         let frame = Frame {
             destination,
             source: source_mac,
             ether_type: u16::from_be_bytes([payload[position + 12], payload[position + 13]]),
             payload: payload[position + 14..].to_vec(),
         };
-        self.deliver(frame, now);
+        let Some(decision) = self.filter_incoming(&config, &frame, remote, packet) else {
+            ack(self);
+            return;
+        };
+        let bridge = |a: Address| specialists(&config, SPECIALIST_BRIDGE).contains(&a);
+        let reason = if decision.privileged {
+            None
+        } else if source_mac != link::mac_for(source.0, network) && !bridge(source) {
+            Some("bridging not allowed (remote)")
+        } else if destination != local && !link::is_multicast(destination) && !bridge(self.me()) {
+            Some("bridging not allowed (local)")
+        } else if link::is_multicast(destination) && config.multicast_limit == 0 {
+            Some("multicast disabled")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.trace_incoming_drop(remote, packet, (source_mac, destination), reason);
+            return;
+        }
+        if self.apply_rules(&decision, &frame, true, now) {
+            self.deliver(frame, now);
+        }
         ack(self);
     }
 
@@ -1714,7 +2104,7 @@ impl Engine {
         }
     }
 
-    fn handle_multicast_frame(&mut self, packet: &Packet, now: Instant) {
+    fn handle_multicast_frame(&mut self, remote: Route, packet: &Packet, now: Instant) {
         let payload = packet.payload();
         if payload.len() < 9
             || u64::from_be_bytes(payload[..8].try_into().unwrap()) != self.network.id
@@ -1734,6 +2124,7 @@ impl Engine {
         if !self.allows(source) {
             return;
         }
+        self.trust(source, now);
         if flags & 0x02 != 0 {
             position += 4;
         }
@@ -1767,15 +2158,17 @@ impl Engine {
         if !self.subscribed().contains(&group) {
             return;
         }
-        self.deliver(
-            Frame {
-                destination: group.mac,
-                source: source_mac,
-                ether_type,
-                payload: body,
-            },
-            now,
-        );
+        let frame = Frame {
+            destination: group.mac,
+            source: source_mac,
+            ether_type,
+            payload: body,
+        };
+        if let Some(decision) = self.filter_incoming(&config, &frame, remote, packet)
+            && self.apply_rules(&decision, &frame, true, now)
+        {
+            self.deliver(frame, now);
+        }
     }
 
     fn send_multicast(&mut self, frame: Frame, config: &NetworkConfig, now: Instant) {
@@ -1798,9 +2191,11 @@ impl Engine {
             && group.adi == 0
             && config.flags & netconf::FLAG_ENABLE_BROADCAST == 0
         {
+            self.trace_outgoing_drop(&frame, "broadcast disabled");
             return;
         }
         if config.multicast_limit == 0 {
+            self.trace_outgoing_drop(&frame, "multicast disabled");
             return;
         }
         let limit = config.multicast_limit.min(MAX_MULTICAST_MEMBERS as u32) as usize;
@@ -1849,7 +2244,9 @@ impl Engine {
     }
 
     fn multicast_to(&mut self, address: Address, group: Group, frame: &Frame, gather_limit: u32) {
-        if !self.send_credentials(address, Instant::now()) {
+        let now = Instant::now();
+        let config = self.network.config.clone().unwrap_or_default();
+        if !self.allows_copy(&config, address, frame, now) || !self.send_credentials(address, now) {
             return;
         }
         let mut packet = Packet::new(address, self.me(), Verb::MulticastFrame);
@@ -1874,13 +2271,7 @@ impl Engine {
         packet.push_u16(frame.ether_type);
         packet.push(&frame.payload);
         if gather_limit > 0 {
-            self.pending.insert(
-                packet.id(),
-                PendingRequest {
-                    verb: Verb::MulticastFrame as u8,
-                    peer: address,
-                },
-            );
+            self.expect(&packet, Verb::MulticastFrame, address, 0);
         }
         self.send(address, packet, true);
     }
@@ -1915,7 +2306,7 @@ impl Engine {
         } else {
             controller_of(self.network.id)
         }];
-        if let Some((root, _)) = self.best_root() {
+        if let Some((root, _)) = self.best_root(Instant::now()) {
             targets.push(root);
         }
         targets.extend(
@@ -1938,13 +2329,7 @@ impl Engine {
             if let Some(membership) = membership {
                 packet.push(&membership.raw);
             }
-            self.pending.insert(
-                packet.id(),
-                PendingRequest {
-                    verb: Verb::MulticastGather as u8,
-                    peer: address,
-                },
-            );
+            self.expect(&packet, Verb::MulticastGather, address, 0);
             if self.peers.contains_key(&address) {
                 self.send(address, packet, true);
             } else {
@@ -2048,8 +2433,7 @@ impl Engine {
                 let Some(peer) = self.peers.get_mut(&root.identity.address) else {
                     continue;
                 };
-                peer.paths
-                    .retain(|p| now.duration_since(p.last_receive) < PATH_EXPIRATION);
+                peer.paths.retain(|path| !path.expired(now));
                 if !peer.paths.is_empty()
                     && peer
                         .last_full_hello
@@ -2059,10 +2443,15 @@ impl Engine {
                 }
                 peer.last_full_hello = Some(now);
                 let mut sent = (false, false);
-                let paths: Vec<SocketAddr> = peer.paths.iter().map(|p| p.endpoint).collect();
-                for endpoint in paths {
-                    self.hello(root.identity.address, endpoint);
-                    if endpoint.is_ipv4() {
+                let mut paths: Vec<Route> = peer.paths.iter().map(|p| p.route).collect();
+                if !self.settings.low_bandwidth {
+                    // 每次都会从全部套接字发出，同一地址只发一次。
+                    paths.sort_unstable_by_key(|route| route.endpoint);
+                    paths.dedup_by_key(|route| route.endpoint);
+                }
+                for route in paths {
+                    self.hello(root.identity.address, route, 0);
+                    if route.endpoint.is_ipv4() {
                         sent.0 = true;
                     } else {
                         sent.1 = true;
@@ -2078,14 +2467,14 @@ impl Engine {
                         continue;
                     }
                     *slot = true;
-                    self.hello(root.identity.address, endpoint);
+                    self.hello(root.identity.address, Route::any(endpoint), 0);
                 }
             }
             for (_, seed) in self.settings.orbits.clone() {
                 if !self.peers.contains_key(&seed) {
                     self.whois(seed, now);
-                } else if let Some(endpoint) = self.path_for(seed, now) {
-                    self.hello(seed, endpoint);
+                } else if let Some(route) = self.path_for(seed, now) {
+                    self.hello(seed, route, 0);
                 }
             }
             let refresh = if self.settings.low_bandwidth {
@@ -2143,62 +2532,27 @@ impl Engine {
         }
         self.whois
             .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(30));
+        self.pending
+            .retain(|_, request| now.duration_since(request.created) <= REQUEST_EXPIRATION);
         self.fragments
             .retain(|_, f| now.duration_since(f.created) < FRAGMENT_EXPIRATION);
         for members in self.network.multicast.values_mut() {
             members.retain(|_, t| now.duration_since(*t) < MULTICAST_MEMBER_EXPIRATION);
         }
         self.network.multicast.retain(|_, m| !m.is_empty());
+        self.deferred
+            .retain(|d| now.duration_since(d.created) <= DEFERRED_EXPIRATION);
         for pending in self.network.pending_multicast.values_mut() {
             pending.retain(|p| now.duration_since(p.created) < MULTICAST_TRANSMIT_TIMEOUT);
         }
         self.network.pending_multicast.retain(|_, p| !p.is_empty());
-        // 活跃对端定期发送完整 HELLO 维持直连路径。
-        let mut hellos = Vec::new();
-        for peer in self.peers.values_mut() {
-            peer.paths
-                .retain(|p| now.duration_since(p.last_receive) < PATH_EXPIRATION);
-            if peer.root {
-                continue;
-            }
-            let active = peer
-                .last_nontrivial
-                .is_some_and(|t| now.duration_since(t) < PEER_ACTIVE);
-            if active
-                && peer
-                    .last_full_hello
-                    .is_none_or(|t| now.duration_since(t) >= PEER_FULL_HELLO)
-            {
-                peer.last_full_hello = Some(now);
-                hellos.extend(
-                    peer.paths
-                        .iter()
-                        .map(|p| (peer.identity.address, p.endpoint)),
-                );
-            }
-        }
-        for (address, endpoint) in hellos {
-            self.hello(address, endpoint);
-        }
+        self.maintain_paths(due, now);
+        let online = self
+            .last_root_receive
+            .is_some_and(|t| now.duration_since(t) < ROOT_OFFLINE);
+        self.transport.maintain(now, online);
         let frames = self.link.tick(now);
         self.send_frames(frames);
-    }
-}
-
-fn learn_path(peer: &mut Peer, endpoint: SocketAddr, now: Instant) {
-    match peer.paths.iter_mut().find(|p| p.endpoint == endpoint) {
-        Some(path) => path.last_receive = now,
-        None => {
-            if peer.paths.len() >= 64 {
-                peer.paths
-                    .sort_by_key(|p| std::cmp::Reverse(p.last_receive));
-                peer.paths.truncate(63);
-            }
-            peer.paths.push(Path {
-                endpoint,
-                last_receive: now,
-            });
-        }
     }
 }
 

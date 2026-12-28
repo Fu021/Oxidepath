@@ -345,6 +345,8 @@ def exercise_dial_attempts(binary, running_service):
             text = (Path(service) / "proxy.log").read_text(errors="replace")
     text = re.sub(rf":(?:{refused}|{plain}|{trojan})(?!\d)", ":<port>", text)
     text = re.sub(r"(?<=127\.0\.0\.1:)\d+", "<local>", text)
+    # 与 exercise_node_failures 相同：拨号期限与 QUIC 握手空闲期限先到者决定文本。
+    text = text.replace("timeout: no recent network activity", "context deadline exceeded")
     warning = re.compile(
         r'level=warning msg="\[(TCP|UDP)\] dial (\S+) \S+ --> \S+:443 error: ((?:[^"\\]|\\.)*)"',
     )

@@ -94,18 +94,55 @@ def expressions():
     ):
         yield f"number-{label}", text, ".name |= (tonumber | tostring)"
 
+    # 列表和映射按 go-yaml 的块样式写出，名称经由 .name 传入，免去表达式自身的转义。固定版会先把
+    # inline 节点写成 YAML 再读一遍，它写出的 `"<<"` 键、以换行或缩进行开头的文本和 -0 读回来会失败
+    # 或变样，与表达式无关，因此不在用例中。
+    for label, text in (
+        ("plain", "hk-01"), ("colon", "a:b"), ("mapping", "a: b"), ("colon-end", "a:"), ("comment", "a #b"),
+        ("hash", "a#b"), ("apostrophe", "it's"), ("quoted", "'a'"), ("double", 'a"b'), ("backslash", "a\\b"),
+        ("spaces", " a "), ("tab", "a\tb"), ("integer", "0012"), ("float", "1.50"), ("hex", "0x1F"),
+        ("separated", "1_000"), ("base60", "1:20"), ("base60-invalid", "1:99"), ("date", "2001-01-02"),
+        ("not-date", "2001-13-02"), ("bool", "True"), ("old-bool", "off"), ("null", "~"), ("empty", ""),
+        ("dash", "- a"), ("dash-plain", "-a"), ("document", "---a"), ("question", "? a"),
+        ("bracket", "[a]"), ("comma", "a,b"), ("percent", "%a"), ("wide", "中文"), ("flag", "🇭🇰 01"),
+        ("nbsp", "a\u00a0b"), ("nel", "a\u0085b"), ("separator", "a\u2028b"), ("bom", "a\ufeffb"),
+        ("lines", "a\nb"), ("line-end", "a\n"), ("line-ends", "a\n\n"),
+        ("space-line", "a \nb"), ("line-tab", "a\n\tb"), ("carriage", "a\rb"),
+        ("control", "a\u0001b"),
+    ):
+        yield f"yaml-list-{label}", text, ".name |= ([.] | tostring)"
+        yield f"yaml-key-{label}", "n", ".name = (.extra | tostring)", {text: text, "b": {text: 1}}
+    order = ("b10", "b9", "B", "a-b", "ab", "a1", "a01", "1", "10", "9", "_", "a", "中", "a100", "a20", "2a")
+    for label, value in (
+        ("nested", [[1, [2, "3"]], {"b": [1, {"c": None}], "a": {}}, [], [[]]]),
+        ("map", {"b": {"d": [1, 2], "c": {"e": True}}, "a": 1.5, "l": "x\ny"}),
+        ("map-list", [{"a": 1, "b": 2}, {"c": [{"d": 1}]}]), ("order", dict.fromkeys(order, 1)),
+        ("numbers", [1e6, 1.0, 0.00001, 123456789.5, 1e21]),
+        ("long-key", {"k" * 128: 1, "l" * 129: [1], "m\nn": {"a": 1}}),
+        ("float-text", [".5", ".5_1", "1_0.5", "+.5", "1e3", "-0b1", "0o17", "0x_1"]),
+    ):
+        yield f"yaml-{label}", "n", ".name = (.extra | tostring)", value
+        yield f"yaml-interpolate-{label}", "n", r'.name = "<\(.extra)>"', value
+        yield f"yaml-unique-{label}", "n", ".name = ([.extra, .extra, 1] | unique | length | tostring)", value
+
+
+def dump(config):
+    """JSON 可直接当 YAML 读。只转义 YAML 会当作换行的字符，其余保持原样，因为代理对不是合法的 YAML 转义。"""
+    text = json.dumps(config, ensure_ascii=False)
+    return text.replace("\u0085", "\\u0085").replace("\u2028", "\\u2028")
+
 
 def exercise_provider_text(binary, running_process, check_config):
     results, providers = {}, {}
     node = {"type": "socks5", "server": LOOPBACK, "port": 9}
-    for label, name, expression in expressions():
+    for label, name, expression, *extra in expressions():
         key = f"provider-text-{label}"
         assert key not in results and key not in providers
         provider = {
-            "type": "inline", "payload": [{"name": name, **node}],
+            "type": "inline", "payload": [{"name": name, **node, **({"extra": extra[0]} if extra else {})}],
             "override": {"override-expr": [expression]},
         }
-        checked = check_config(binary, json.dumps({"proxy-providers": {key: provider}}, ensure_ascii=False))
+        checked = check_config(binary, dump({"proxy-providers": {key: provider}}))
         if checked["exit"]:
             results[key] = checked
         else:
@@ -116,7 +153,7 @@ def exercise_provider_text(binary, running_process, check_config):
         "mixed-port": mixed, "external-controller": f"{LOOPBACK}:{controller}", "secret": SECRET,
         "log-level": "silent", "proxy-providers": providers, "rules": ["MATCH,DIRECT"],
     }
-    with running_process(binary, json.dumps(config, ensure_ascii=False), mixed):
+    with running_process(binary, dump(config), mixed):
         wait_for_controller(controller)
         response = request(controller, "/providers/proxies")
         assert response["status"] == 200

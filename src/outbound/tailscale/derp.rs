@@ -1,5 +1,8 @@
 //! DERP relay client (`derp/derp_client.go`, `derp/derphttp`).
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -35,7 +38,16 @@ pub(super) enum Outgoing {
 }
 
 pub(super) enum Event {
-    Packet { source: NodePublic, data: Vec<u8> },
+    Packet {
+        region: i32,
+        source: NodePublic,
+        data: Vec<u8>,
+    },
+    /// 对端已不在这个区域。
+    Gone {
+        region: i32,
+        peer: NodePublic,
+    },
     Connected(i32),
     Closed(i32, String),
 }
@@ -67,7 +79,8 @@ fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-async fn connect_node(dial: &Dial, node: &DerpNode, private: &Private) -> io::Result<Stream> {
+/// 建立到节点的 TLS 连接，并返回握手用时，约等于一次往返。
+async fn secure(dial: &Dial, node: &DerpNode) -> io::Result<(BoxedProxyStream, u16, Duration)> {
     let port = if node.derp_port > 0 {
         node.derp_port as u16
     } else {
@@ -96,8 +109,20 @@ async fn connect_node(dial: &Dial, node: &DerpNode, private: &Private) -> io::Re
     } else {
         tls::Verify::Roots
     };
+    let started = Instant::now();
     let secured = tls::connect(stream, &node.host_name, verify).await?;
-    let mut stream: Stream = BufReader::new(Box::new(secured) as BoxedProxyStream);
+    Ok((Box::new(secured), port, started.elapsed()))
+}
+
+/// UDP 不通时用来比较各区域的时延。
+pub(super) async fn latency(dial: &Dial, node: &DerpNode) -> io::Result<Duration> {
+    let (_, _, elapsed) = secure(dial, node).await?;
+    Ok(elapsed)
+}
+
+async fn connect_node(dial: &Dial, node: &DerpNode, private: &Private) -> io::Result<Stream> {
+    let (secured, port, _) = secure(dial, node).await?;
+    let mut stream: Stream = BufReader::new(secured);
     let host = if port == 443 {
         node.host_name.clone()
     } else if node.host_name.contains(':') {
@@ -231,7 +256,7 @@ pub(super) async fn run(
                     match kind {
                         FRAME_RECV_PACKET if body.len() >= 32 => {
                             let source = NodePublic(Public(body[..32].try_into().unwrap()));
-                            let event = Event::Packet { source, data: body[32..].to_vec() };
+                            let event = Event::Packet { region: id, source, data: body[32..].to_vec() };
                             if events.send(event).await.is_err() {
                                 return;
                             }
@@ -242,7 +267,13 @@ pub(super) async fn run(
                             }
                             let _ = stream.get_mut().flush().await;
                         }
-                        FRAME_SERVER_INFO | FRAME_KEEP_ALIVE | FRAME_PEER_GONE => {}
+                        FRAME_PEER_GONE if body.len() >= 32 => {
+                            let peer = NodePublic(Public(body[..32].try_into().unwrap()));
+                            if events.send(Event::Gone { region: id, peer }).await.is_err() {
+                                return;
+                            }
+                        }
+                        FRAME_SERVER_INFO | FRAME_KEEP_ALIVE => {}
                         _ => {}
                     }
                 }

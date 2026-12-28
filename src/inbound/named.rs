@@ -837,8 +837,15 @@ impl NamedListener {
                 (has("tcp"), has("udp"))
             };
             trusttunnel_udp = udp;
+            let congestion = crate::tunnel::tuic::congestion_controller(
+                raw.congestion_controller.as_deref().unwrap_or_default(),
+                raw.cwnd.unwrap_or_default(),
+                raw.bbr_profile.as_deref().unwrap_or_default(),
+            );
             // mihomo accepts the configuration and only fails when the listener starts.
-            let server = match trusttunnel::Server::new(users, directory, tls_options, tcp, udp) {
+            let server =
+                trusttunnel::Server::new(users, directory, tls_options, tcp, udp, congestion);
+            let server = match server {
                 Ok(server) => Some(Server::TrustTunnel(Box::new(server))),
                 Err(error) => {
                     start_error.get_or_insert_with(|| error.to_string());

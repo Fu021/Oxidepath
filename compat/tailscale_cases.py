@@ -168,20 +168,22 @@ class Headscale:
 
 
 @contextmanager
-def coordination(directory, authority):
+def coordination(directory, authority, host=LOOPBACK, split=None, policy=None):
     from tls_fixtures import issue_certificate
 
     headscale, tailscale, tailscaled = install(directory)
     home = directory / "headscale-home"
     home.mkdir()
     certificate, key = issue_certificate(
-        home, authority, "control", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        home, authority, "control", f"subjectAltName=IP:{host}\nextendedKeyUsage=serverAuth\n",
     )
     port, stun, metrics, grpc = available_ports(4)
-    url = f"https://127.0.0.1:{port}"
+    url = f"https://{host}:{port}"
+    if policy:
+        (home / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
     (home / "config.yaml").write_text(json.dumps({
         "server_url": url,
-        "listen_addr": f"127.0.0.1:{port}",
+        "listen_addr": f"{host}:{port}",
         "metrics_listen_addr": f"127.0.0.1:{metrics}",
         "grpc_listen_addr": f"127.0.0.1:{grpc}",
         "tls_cert_path": str(certificate),
@@ -190,24 +192,25 @@ def coordination(directory, authority):
         "prefixes": {"v4": "100.64.0.0/10", "v6": "fd7a:115c:a1e0::/48", "allocation": "sequential"},
         "derp": {
             "server": {"enabled": True, "region_id": 999, "region_code": "headscale", "region_name": "Headscale",
-                       "stun_listen_addr": f"127.0.0.1:{stun}", "private_key_path": str(home / "derp.key"),
+                       "stun_listen_addr": f"{host}:{stun}", "private_key_path": str(home / "derp.key"),
                        "automatically_add_embedded_derp_region": True},
             "urls": [], "paths": [], "auto_update_enabled": False,
         },
         "disable_check_updates": True,
         "database": {"type": "sqlite", "sqlite": {"path": str(home / "db.sqlite")}},
         "log": {"level": "info"},
-        "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": False, "nameservers": {"global": []}},
+        "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": False,
+                "nameservers": {"global": [], "split": split or {}}},
         "unix_socket": str(home / "headscale.sock"),
         "unix_socket_permission": "0700",
-        "policy": {"mode": "file", "path": ""},
+        "policy": {"mode": "file", "path": str(home / "policy.json") if policy else ""},
     }))
     log = (directory / "headscale.log").open("w", encoding="utf-8")
     process = subprocess.Popen([headscale, "-c", home / "config.yaml", "serve"], cwd=home,
                                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     try:
         control = Headscale(headscale, home)
-        wait_for(lambda: socket.create_connection(("127.0.0.1", port), timeout=1).close() or True, 30, "headscale")
+        wait_for(lambda: socket.create_connection((host, port), timeout=1).close() or True, 30, "headscale")
         wait_for(lambda: control.run("users", "create", "lab") or True, 30, "headscale user")
         yield control, url, tailscale, tailscaled
     finally:
@@ -432,6 +435,25 @@ def observe(binary):
             with run.running_service(binary, json.dumps(config), mixed):
                 wait_for_controller(api)
                 results["tailscale-custom-certificates-only"] = http_connect(mixed, peer4, echo, timeout=12)
+            # 不填密钥时日志给出认证链接，用户在网页上完成认证后，同一进程自动完成登录，重启后也不必再认证。
+            mixed, api, dns = available_ports(3)
+            config = proxy_config(mixed, api, dns, authority, **{"control-url": url, "hostname": "interactive"})
+            config["log-level"] = "info"
+            with tempfile.TemporaryDirectory() as directory:
+                with service(binary, config, mixed, authority, directory=directory):
+                    wait_for_controller(api)
+                    before = http_connect(mixed, peer4, echo, timeout=12)
+                    found = wait_for(lambda: re.findall(rf"{re.escape(url)}/register/\S+",
+                                                        (Path(directory) / "proxy.log").read_text()), 20, "login URL")
+                    links = {link.rstrip('"') for link in found}
+                    control.run("auth", "register", "--auth-id", links.pop().rsplit("/", 1)[1], "--user", "lab")
+                    warm_up(mixed, peer4, echo)
+                    results["tailscale-interactive"] = {"before": before, "links": len(links) + 1,
+                                                        "node": node_summary(control.node("interactive"))}
+                with service(binary, config, mixed, authority, directory=directory):
+                    wait_for_controller(api)
+                    warm_up(mixed, peer4, echo)
+                    results["tailscale-interactive"]["restarted"] = True
             for label, options in {
                 "bad-auth-key": {"auth-key": "hskey-auth-bogus", "control-url": url},
                 "no-auth-key": {"control-url": url},

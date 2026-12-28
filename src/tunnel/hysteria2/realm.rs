@@ -15,6 +15,7 @@ use tokio::{net::UdpSocket, sync::mpsc, time};
 
 use crate::egress;
 pub(crate) use socket::ServerSocket;
+pub(crate) use stun::Observation as StunReply;
 
 const SALT_LEN: usize = 8;
 const MAGIC: &[u8; 8] = b"HYRLMv1\0";

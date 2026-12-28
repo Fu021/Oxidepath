@@ -9,6 +9,8 @@
 //! keeps its default, a mapping repeating a key is an error, merge keys never override explicit
 //! keys, and only the first document is read.
 
+pub(crate) mod emit;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -503,7 +505,12 @@ fn yaml_style_float(text: &str) -> bool {
 /// Go's `strconv.ParseFloat` for the decimal forms YAML produces; out-of-range values fail.
 fn go_parse_float(text: &str) -> Option<f64> {
     if text.contains('_') {
-        return None;
+        let digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_digit);
+        let bytes = text.as_bytes();
+        let separates = (0..bytes.len()).filter(|&at| bytes[at] == b'_').all(|at| {
+            digit(at.checked_sub(1).and_then(|at| bytes.get(at))) && digit(bytes.get(at + 1))
+        });
+        return separates.then(|| go_parse_float(&text.replace('_', "")))?;
     }
     text.parse::<f64>().ok().filter(|number| number.is_finite())
 }

@@ -20,7 +20,9 @@ use super::{Masque, MasqueOptions, invalid, quic_config};
 use crate::outbound::{
     http3_connect,
     ip_dns::RemoteDns,
-    ip_session::{Association, IpPacketReceiver, IpPacketSender, Session, deliver, ip_version},
+    ip_session::{
+        Association, IpPacketReceiver, IpPacketSender, Session, StackSettings, deliver, ip_version,
+    },
     v2ray_h2,
 };
 use crate::{
@@ -37,7 +39,7 @@ pub(super) struct Client {
     transport: Transport,
     networks: Vec<IpNet>,
     mtu: usize,
-    first_udp_port: u16,
+    stack: StackSettings,
     handshake_timeout: Duration,
     remote_dns: Option<Arc<RemoteDns>>,
     session: Mutex<Option<Arc<Session>>>,
@@ -96,7 +98,7 @@ impl Client {
         let transport = if h2 {
             Transport::H2(TlsConnector::from(Arc::new(tls)))
         } else {
-            Transport::H3(quic_config(tls)?)
+            Transport::H3(quic_config(tls, options)?)
         };
         let remote_dns = (options.remote_dns_resolve && !options.dns.is_empty())
             .then(|| RemoteDns::new(&options.dns).map(Arc::new))
@@ -106,7 +108,7 @@ impl Client {
             transport,
             networks,
             mtu,
-            first_udp_port: options.ip_stack.first_udp_port(),
+            stack: options.ip_stack.settings(),
             handshake_timeout: if options.handshake_timeout == 0 {
                 Duration::from_secs(10)
             } else {
@@ -228,7 +230,7 @@ impl Client {
         let session = Session::start(
             &self.networks,
             self.mtu,
-            self.first_udp_port,
+            self.stack,
             remote,
             move |input, packets| transfer(carrier, input, packets),
         )

@@ -2,7 +2,7 @@ use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc, time
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hyper::body::Bytes;
-use quinn::{Connection, Endpoint, TokioRuntime, crypto::rustls::QuicServerConfig};
+use quinn::{Connection, Endpoint, TokioRuntime, congestion, crypto::rustls::QuicServerConfig};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, duplex, split},
     net::TcpStream,
@@ -55,6 +55,7 @@ impl Server {
         tls: tls::Options<'_>,
         tcp: bool,
         udp: bool,
+        congestion: Arc<dyn congestion::ControllerFactory + Send + Sync>,
     ) -> io::Result<Self> {
         let missing = || invalid("disallow using TrustTunnel without certificates config");
         let acceptor = TlsAcceptor::from(Arc::new(
@@ -73,7 +74,8 @@ impl Server {
                 .max_idle_timeout(Some(
                     QUIC_IDLE_TIMEOUT.try_into().map_err(io::Error::other)?,
                 ))
-                .max_concurrent_bidi_streams(crate::tunnel::quic::UNLIMITED_STREAMS);
+                .max_concurrent_bidi_streams(crate::tunnel::quic::UNLIMITED_STREAMS)
+                .congestion_controller_factory(congestion);
             quic.transport_config(Arc::new(transport));
             Some(quic)
         } else {

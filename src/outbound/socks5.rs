@@ -1,4 +1,7 @@
 mod ports;
+mod shared;
+
+pub(super) use shared::{SharedDatagrams, shared_datagrams};
 
 use std::{
     borrow::Cow,

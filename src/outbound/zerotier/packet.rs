@@ -135,6 +135,10 @@ impl Packet {
         Verb::from_byte(self.0[VERB])
     }
 
+    pub(super) fn raw_verb(&self) -> u8 {
+        self.0[VERB] & 0x1f
+    }
+
     pub(super) fn payload(&self) -> &[u8] {
         &self.0[PAYLOAD..]
     }

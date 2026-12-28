@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod faketcp;
 mod hop;
 mod obfs;
 
@@ -31,6 +33,7 @@ pub(crate) use hop::PortHopping;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_WINDOW: u32 = 15 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+pub(crate) const FAKE_TCP: &str = "faketcp";
 const MAX_UDP: usize = 65507;
 const DATAGRAM_QUEUE: usize = 64;
 
@@ -123,6 +126,10 @@ impl Dialer {
         &self.dialing
     }
 
+    pub(crate) fn protocol(&self) -> &str {
+        &self.protocol
+    }
+
     pub(crate) async fn connect(
         &self,
         address: SocketAddr,
@@ -131,7 +138,9 @@ impl Dialer {
         auth: &[u8],
         relay: Option<Arc<dyn AsyncUdpSocket>>,
     ) -> io::Result<Session> {
-        if !matches!(self.protocol.as_str(), "udp" | "wechat-video") {
+        let supported = matches!(self.protocol.as_str(), "udp" | "wechat-video")
+            || self.protocol == FAKE_TCP && cfg!(target_os = "linux");
+        if !supported {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported Hysteria transport {:?}", self.protocol),
@@ -166,6 +175,10 @@ impl Dialer {
             None => quic::endpoint_config(self.dialing.socket_options()),
         };
         let mut socket = match relay {
+            #[cfg(target_os = "linux")]
+            _ if self.protocol == FAKE_TCP => {
+                faketcp::open(address, self.dialing.socket_options()).await?
+            }
             Some(socket) => socket,
             None => {
                 let socket = quic::udp_socket_with(address, self.dialing.socket_options())?;

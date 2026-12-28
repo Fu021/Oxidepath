@@ -14,6 +14,7 @@ pub(crate) mod hysteria2;
 pub(crate) mod inner;
 pub(crate) mod ip_device;
 pub(crate) mod ip_stream;
+pub(crate) mod ip_tcp;
 pub(crate) mod jls;
 pub(crate) mod kcptun;
 pub(crate) mod mekya;

@@ -15,13 +15,13 @@ const COOKIE: [u8; 4] = 0x2112a442_u32.to_be_bytes();
 const HEADER: usize = 20;
 const XOR_MAPPED_ADDRESS: [u8; 2] = 0x0020_u16.to_be_bytes();
 
-pub(super) struct Observation {
-    id: [u8; 12],
-    address: Option<SocketAddr>,
+pub(crate) struct Observation {
+    pub(crate) id: [u8; 12],
+    pub(crate) address: Option<SocketAddr>,
 }
 
 impl Observation {
-    pub fn parse(packet: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(packet: &[u8]) -> Option<Self> {
         let id = transaction_id(packet)?;
         Some(Self {
             id,

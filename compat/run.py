@@ -135,6 +135,7 @@ from hysteria2_upload_cases import exercise_hysteria2_upload
 from hysteria2_window_cases import exercise_hysteria2_windows
 from hysteria_v1_cases import exercise_hysteria_v1, install_hysteria_v1
 from hysteria_v1_dialer_cases import exercise_hysteria_v1_dialer
+from hysteria_v1_faketcp_cases import exercise_hysteria_v1_faketcp
 from hysteria_v1_hop_cases import exercise_hysteria_v1_hop
 from hysteria_v1_link_cases import exercise_hysteria_v1_links
 from inbound_cases import exercise_inbound, exercise_inbound_rules, exercise_socks4
@@ -181,7 +182,7 @@ from mkcp_cases import exercise_mkcp
 from mekya_cases import exercise_mekya
 from shadowquic_cases import exercise_shadowquic, exercise_shadowquic_extension, exercise_shadowquic_inbound
 from shadowquic_resumption_cases import exercise_shadowquic_resumption
-from quic_window_cases import exercise_shadowquic_windows, exercise_tuic_windows
+from quic_window_cases import exercise_shadowquic_windows, exercise_trusttunnel_windows, exercise_tuic_windows
 from gost_relay_cases import exercise_gost_relay
 from shadowsocks_gost_plugin_cases import exercise_gost_plugin
 from masque_l4_cases import exercise_masque_l4, exercise_masque_l4_dns
@@ -304,7 +305,9 @@ from wireguard_options_cases import exercise_wireguard_options
 from wireguard_peer_reserved_cases import exercise_wireguard_peer_reserved
 from wireguard_refresh_cases import exercise_wireguard_refresh
 from zerotier_cases import exercise_zerotier, exercise_zerotier_config
+from zerotier_transport_cases import exercise_zerotier_transport
 from tailscale_cases import exercise_tailscale, exercise_tailscale_config
+from tailscale_direct_cases import exercise_tailscale_direct
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1080,8 +1083,10 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_easytier, binary))
     results.update(steady(exercise_zerotier_config, binary))
     results.update(steady(exercise_zerotier, binary))
+    results.update(steady(exercise_zerotier_transport, binary))
     results.update(steady(exercise_tailscale_config, binary))
     results.update(steady(exercise_tailscale, binary))
+    results.update(steady(exercise_tailscale_direct, binary))
     results.update(steady(exercise_controller_overrides, binary))
     results.update(steady(exercise_controller_unix, binary, running_process, check_config))
     results.update(steady(exercise_controller_tls, binary, running_process, check_config))
@@ -1323,6 +1328,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_hysteria_v1, binary, hysteria_v1, running_service, check_config, socks_address))
     results.update(steady(exercise_hysteria_v1_dialer, binary, reference, hysteria_v1, running_service, socks_address))
     results.update(steady(exercise_hysteria_v1_hop, binary, hysteria_v1, running_service, check_config, socks_address))
+    results.update(steady(exercise_hysteria_v1_faketcp, binary, hysteria_v1))
     results.update(steady(exercise_hysteria_v1_links, binary, hysteria_v1, running_service, socks_address))
     results.update(wireguard_suite(binary, reference, wireguard_fixture))
     results.update(steady(exercise_hysteria2, binary, reference, running_service, socks_address))
@@ -1397,6 +1403,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_masque_l4_dns, binary, Path(doh_h2_fixture).with_name("trusttunnel_fixture"), running_service, check_config,
     ))
     results.update(steady(exercise_tuic_windows, binary, reference, running_service))
+    results.update(steady(exercise_trusttunnel_windows, binary, reference, running_service))
     results.update(steady(exercise_tuic, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,
     ))
     results.update(steady(exercise_tuic_inbound, binary, reference, xhttp_h3_fixture, running_service, check_config, socks_address,

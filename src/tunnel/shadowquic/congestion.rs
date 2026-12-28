@@ -35,16 +35,18 @@ pub(crate) fn configure(
     profile: &str,
 ) {
     let bbr = bbr::Config::new(cwnd, bbr::Profile::named(profile));
-    let initial = initial_controller(algorithm, bbr);
+    let initial = initial_controller(algorithm, cwnd, bbr);
     transport.congestion_controller_factory(Arc::new(Factory { initial, bbr }));
 }
 
 fn initial_controller(
     algorithm: &str,
+    cwnd: i64,
     bbr: bbr::Config,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
     match algorithm {
         "bbr" | "bbr_meta_v2" => Arc::new(bbr),
+        "bbr_meta_v1" => Arc::new(bbr::MetaV1::new(cwnd)),
         "new_reno" => {
             let mut config = NewRenoConfig::default();
             config.initial_window(LOSS_BASED_INITIAL_WINDOW);
@@ -329,12 +331,12 @@ mod tests {
         for packets in [0, 8, 64] {
             let config = bbr::Config::new(packets, bbr::Profile::Standard);
             for algo in ["", "cubic", "new_reno", "other", "BBR"] {
-                let controller = initial_controller(algo, config).build(now, 1280);
+                let controller = initial_controller(algo, packets, config).build(now, 1280);
                 assert_eq!(controller.initial_window(), 32 * 1280);
                 assert_eq!(controller.window(), 32 * 1280);
             }
-            for algo in ["bbr", "bbr_meta_v2"] {
-                let controller = initial_controller(algo, config).build(now, 1280);
+            for algo in ["bbr", "bbr_meta_v1", "bbr_meta_v2"] {
+                let controller = initial_controller(algo, packets, config).build(now, 1280);
                 assert_eq!(controller.initial_window(), config.initial_window());
                 assert!(controller.tracks_packets());
             }

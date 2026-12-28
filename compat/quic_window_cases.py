@@ -1,4 +1,4 @@
-"""用有固定时延的回环中继检查 ShadowQUIC 和 TUIC 首个发送窗口。"""
+"""用有固定时延的回环中继检查 ShadowQUIC、TUIC 和 TrustTunnel 首个发送窗口。"""
 
 from contextlib import closing
 import json
@@ -36,7 +36,7 @@ def cases():
         yield f"default-{count}", {"cwnd": count}
     for name, value in (
         ("null", None), ("empty", ""), ("bbr", "bbr"), ("meta-v2", "bbr_meta_v2"),
-        ("cubic", "cubic"), ("new-reno", "new_reno"), ("uppercase", "BBR"), ("unknown", "other"),
+        ("meta-v1", "bbr_meta_v1"), ("cubic", "cubic"), ("new-reno", "new_reno"), ("uppercase", "BBR"), ("unknown", "other"),
     ):
         yield f"{name}-8", {"congestion-controller": value, "cwnd": 8}
     for algorithm in ("bbr", "cubic"):
@@ -103,10 +103,30 @@ def exercise_tuic_windows(binary, reference, running_service):
         ):
             for label, options in cases():
                 if role not in ("server", "client") and label not in (
-                    "default-8", "default-64", "null-8", "empty-8", "bbr-8", "cubic-8",
+                    "default-8", "default-64", "null-8", "empty-8", "bbr-8", "meta-v1-8", "cubic-8",
                 ):
                     continue
                 results[f"tuic-window-{role}-{label}"] = measure(
                     binary, reference, running_service, port, pair, upload, options, legacy=legacy,
+                )
+    return results
+
+
+def exercise_trusttunnel_windows(binary, reference, running_service):
+    results = {}
+    with TemporaryDirectory() as tmp, origin() as port:
+        directory = Path(tmp)
+        certificate, key = issue_certificate(
+            directory, certificate_authority(directory), "trusttunnel-window",
+            "subjectAltName=DNS:lab.test\nextendedKeyUsage=serverAuth\n",
+        )
+        inbound, outbound = transfer_protocols(certificate.read_text(), key.read_text())["trusttunnel"]
+        pair = inbound | {"network": ["tcp", "udp"]}, outbound | {"quic": True}
+        for role, upload in (("server", False), ("client", True)):
+            for label, options in cases():
+                if label not in ("default", "default-64", "bbr-8", "bbr-64", "meta-v1-8", "cubic-8"):
+                    continue
+                results[f"trusttunnel-window-{role}-{label}"] = measure(
+                    binary, reference, running_service, port, pair, upload, options,
                 )
     return results

@@ -51,7 +51,7 @@ const MAX_PACKET_STREAMS: usize = 32;
 const IDLE_POOL_TTL: Duration = Duration::from_secs(30 * 60);
 const STREAM_RELEASE_DELAY: Duration = Duration::from_secs(5);
 
-/// 出站、命名监听器及顶层 tuic-server 共用同一组选项，入口各自填入缺省值。
+/// TUIC、TrustTunnel 与 MASQUE 共用同一组选项，入口各自填入缺省值。
 pub(crate) fn congestion_controller(
     name: &str,
     cwnd: i64,
@@ -60,10 +60,8 @@ pub(crate) fn congestion_controller(
     // 固定版的 CUBIC 和 NewReno 都以 32 个初始 MTU 起步，不读取 cwnd。
     const LOSS_BASED_INITIAL_WINDOW: u64 = 32 * 1280;
     match name {
-        // 旧版 bbr_meta_v1 仍使用现有 BBR 实现，与固定版的首轮窗口不同。
-        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-            Arc::new(bbr::Config::new(cwnd, bbr::Profile::named(profile)))
-        }
+        "bbr" | "bbr_meta_v2" => Arc::new(bbr::Config::new(cwnd, bbr::Profile::named(profile))),
+        "bbr_meta_v1" => Arc::new(bbr::MetaV1::new(cwnd)),
         "new_reno" | "new-reno" => {
             let mut controller = congestion::NewRenoConfig::default();
             controller.initial_window(LOSS_BASED_INITIAL_WINDOW);
@@ -712,7 +710,7 @@ mod tests {
                 assert_eq!(controller.initial_window(), 32 * 1280);
                 assert_eq!(controller.window(), 32 * 1280);
             }
-            for name in ["bbr", "bbr_meta_v2"] {
+            for name in ["bbr", "bbr_meta_v1", "bbr_meta_v2"] {
                 let controller = congestion_controller(name, packets, "").build(now, 1280);
                 assert_eq!(
                     controller.initial_window(),

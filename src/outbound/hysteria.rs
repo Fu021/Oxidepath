@@ -225,7 +225,10 @@ impl Hysteria {
                     "no Hysteria server address",
                 );
                 for address in addresses.into_iter().map(crate::egress::convert_ip4p) {
-                    let (address, relay) = if self.ports.is_empty() {
+                    let (address, relay) = if self.dialer.protocol() == hysteria::FAKE_TCP {
+                        // mihomo 自行建立这条 TCP 连接，不经过 dialer-proxy。
+                        (address, None)
+                    } else if self.ports.is_empty() {
                         let relay =
                             quic_socket(address, &self.id, &self.dialer_proxy, config, resolver)
                                 .await?;

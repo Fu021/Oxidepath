@@ -73,7 +73,6 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 
 Main limitations today:
 
-- Tailscale traffic goes through DERP relays. Direct connections are not available yet.
 - TUN and transparent proxying work on Linux only, and some edge cases remain open.
 - Some less common protocol options and transport combinations are not covered yet.
 

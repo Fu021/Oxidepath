@@ -7,7 +7,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendDatagramError, SendStream};
 use tokio::task::JoinHandle;
 
 use super::{IpPacketReceiver, IpPacketSender, Masque, deliver, prepare_packet};
-use crate::{config::Config, dns::Resolver, outbound::http3_connect};
+use crate::{config::Config, dns::Resolver, outbound::http3_connect, tunnel::ip_tcp::too_big};
 
 const H3_DATAGRAM: u64 = 0x33;
 const LEGACY_H3_DATAGRAM: u64 = 0x276;
@@ -187,7 +187,19 @@ impl Carrier {
                     .send_datagram_wait(Bytes::from(packet))
                     .await
                 {
-                    Ok(()) | Err(SendDatagramError::TooLarge) => {}
+                    Ok(()) => {}
+                    Err(SendDatagramError::TooLarge) => {
+                        // Until path MTU discovery finds more room, have TCP
+                        // send what fits. IPv6 packets never shrink below 1280.
+                        let room = self
+                            .connection
+                            .max_datagram_size()
+                            .unwrap_or(0)
+                            .saturating_sub(self.datagram_prefix.len());
+                        if let Some(reply) = too_big(&body, room) {
+                            deliver(inputs, reply);
+                        }
+                    }
                     Err(error) => return Err(io::Error::other(error)),
                 }
             }

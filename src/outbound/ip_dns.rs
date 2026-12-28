@@ -7,7 +7,6 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use hickory_proto::op::Message;
-use tokio_smoltcp::Net;
 use url::Url;
 
 use crate::{
@@ -17,7 +16,7 @@ use crate::{
         first_response, lookup_addresses_for, parse_datagram,
     },
     egress::AddressFamily,
-    tunnel::{BoxedProxyStream, Target, quic},
+    tunnel::{BoxedProxyStream, Target, ip_device::Net, quic},
 };
 
 use super::{

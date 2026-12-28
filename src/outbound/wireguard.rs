@@ -30,13 +30,17 @@ use tokio::{
 use crate::{
     config::{Config, LogLevel},
     dns::Resolver,
-    tunnel::{Target, check_dialer_cycle, ip_device, ip_stream::TunnelStream, statistics::make_id},
+    tunnel::{
+        Target, check_dialer_cycle, ip_device, ip_stream::TunnelStream, ip_tcp::Algorithm,
+        statistics::make_id,
+    },
 };
 
 use super::{
     Dialing, HealthHistory,
     group::invalid,
     ip_dns::{RemoteDns, Stack, Tunnel, dial_order, query_families},
+    ip_session::StackSettings,
     ip_udp::{UdpPorts, UdpSockets},
     scalar::{Scalar, default_on_null, flag, strings, text},
 };
@@ -73,11 +77,14 @@ pub(super) struct StackOptions {
 }
 
 impl StackOptions {
-    pub(super) fn first_udp_port(&self) -> u16 {
-        if self.mode.eq_ignore_ascii_case("gvisor") {
-            16_000
-        } else {
-            49_152
+    pub(super) fn settings(&self) -> StackSettings {
+        StackSettings {
+            first_udp_port: if self.mode.eq_ignore_ascii_case("gvisor") {
+                16_000
+            } else {
+                49_152
+            },
+            congestion: Algorithm::named(&self.congestion_controller),
         }
     }
 
@@ -194,7 +201,7 @@ pub(crate) struct WireGuard {
     amnezia: Option<amnezia::Options>,
     mtu: i64,
     workers: i64,
-    first_udp_port: u16,
+    stack: StackSettings,
     persistent_keepalive: i64,
     refresh_server_ip_interval: i64,
     remote_dns: Option<Arc<RemoteDns>>,
@@ -275,7 +282,7 @@ impl WireGuard {
             amnezia: options.amnezia_wg_option,
             mtu: options.mtu,
             workers: options.workers,
-            first_udp_port: options.ip_stack.first_udp_port(),
+            stack: options.ip_stack.settings(),
             persistent_keepalive: options.persistent_keepalive,
             refresh_server_ip_interval: options.refresh_server_ip_interval,
             remote_dns,
@@ -490,7 +497,7 @@ impl WireGuard {
         let mut stacks = Families::default();
         let mut incoming = Families::default();
         let mut outgoing = Families::default();
-        let udp_ports = UdpPorts::new(self.first_udp_port);
+        let udp_ports = UdpPorts::new(self.stack.first_udp_port);
         for local in &self.local_addresses {
             // An entire handshake backlog can be echoed before the
             // application next polls its UDP socket. Bound memory even
@@ -500,7 +507,8 @@ impl WireGuard {
                 udp_rx_size: STAGED_PACKETS * mtu.min(DEFAULT_MTU),
                 ..Default::default()
             };
-            let (net, input, output) = ip_device::stack(*local, mtu, buffers).await?;
+            let (net, input, output) =
+                ip_device::stack(*local, mtu, self.stack.congestion, buffers).await?;
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
                 udp_ports: udp_ports.clone(),

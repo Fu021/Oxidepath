@@ -29,7 +29,7 @@ use tokio_rustls::rustls::{
 use crate::{
     config::Config,
     dns::Resolver,
-    tunnel::{BoxedProxyStream, Target, check_dialer_cycle, quic, statistics::make_id},
+    tunnel::{BoxedProxyStream, Target, check_dialer_cycle, quic, statistics::make_id, tuic},
 };
 
 use super::{
@@ -64,6 +64,9 @@ pub(crate) struct MasqueOptions {
     dns: Vec<String>,
     skip_cert_verify: bool,
     handshake_timeout: i64,
+    congestion_controller: String,
+    cwnd: i64,
+    bbr_profile: String,
     #[serde(deserialize_with = "super::scalar::default_on_null")]
     ip_stack: StackOptions,
     dialer_proxy: String,
@@ -177,7 +180,7 @@ impl Masque {
         tls.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"h3".to_vec() }];
         let transport = if l4 {
             Transport::L4(L4 {
-                quic_config: quic_config(tls)?,
+                quic_config: quic_config(tls, &options)?,
                 session: Mutex::default(),
                 remote_dns: (options.remote_dns_resolve && !options.dns.is_empty())
                     .then(|| RemoteDns::new(&options.dns).map(Arc::new))
@@ -349,11 +352,16 @@ impl Masque {
     }
 }
 
-fn quic_config(tls: ClientConfig) -> io::Result<quinn::ClientConfig> {
+fn quic_config(tls: ClientConfig, options: &MasqueOptions) -> io::Result<quinn::ClientConfig> {
     let mut transport = quic::datagram_transport();
     transport
         .initial_mtu(1242)
-        .keep_alive_interval(Some(Duration::from_secs(30)));
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .congestion_controller_factory(tuic::congestion_controller(
+            &options.congestion_controller,
+            options.cwnd,
+            &options.bbr_profile,
+        ));
     let mut config =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
     config.transport_config(Arc::new(transport));

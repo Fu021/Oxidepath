@@ -1433,7 +1433,7 @@ proxies:
     sni: relay.example.com
 ```
 
-`up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
+`up` 和 `down` 为必填带宽，整数按 Mbps 解释。使用 `auth` 填写 Base64 凭据时，它覆盖 `auth-str`。普通 UDP 是缺省传输，可用 `protocol: wechat-video` 选择 WeChat 封装。`protocol: faketcp` 把数据报伪装成 TCP 报文，只支持 Linux，进程需要 `CAP_NET_RAW`，不经过 `dialer-proxy`，也不使用 `ports`。需要 XPlus 时，在客户端和服务端填写相同的 `obfs` 密码。可用 `fast-open` 提前发送 TCP 数据。
 
 `dialer-proxy` 可以选择支持 UDP 的前置节点。已对照经 SOCKS5、Shadowsocks 或 VMess 转发普通 UDP、XPlus 和 WeChat 封装。
 
@@ -1478,6 +1478,8 @@ SOCKS5 控制连接关闭或收发失败后，设备会按退避间隔（从 100
 同时设置 `ip` 和 `ipv6` 时，同一 UDP 关联访问 IPv4 和 IPv6 目标共用隧道内源端口，即使两个目标由不同对端转发也一样。不同客户端的活动关联使用独立端口。隧道内的 UDP DNS、DoQ 和 HTTP/3 DoH 也会避开占用中的端口。这里的端口是对端解封装后看到的源端口，由隧道自动分配。节点的 `port` 仍指定外层 WireGuard 服务器端口。
 
 `ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。
+
+`ip-stack.congestion-controller` 选择隧道内 TCP 上传时的拥塞算法，可用 `cubic`（默认）、`reno`、`bbr` 和 `bbr3`，对 WireGuard、MASQUE、OpenVPN 和 ZeroTier 节点生效，Tailscale 固定使用 CUBIC。线路有随机丢包时，`cubic` 和 `reno` 的上传速度会明显受限，可改用 `bbr` 或 `bbr3`。下载速度由目标服务器的算法决定，接收窗口按程序的读取速度从 256 KiB 自动增长，上限约 16 MiB。隧道内的空闲 TCP 连接每 15 秒发送一次保活探测，连续 9 次无应答时断开。
 
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。多对端设备更新对应的地址映射，保留共享的外层源端口。解析失败时保留旧对端。
 
@@ -1533,7 +1535,7 @@ dns:
 
 目标可以是 IPv4 地址、对端主机名或 `<主机名>.et.net`。`tld-dns-zone` 可更换后缀。后缀内找不到的名称直接失败，其他域名通过 `proxy-server-nameserver` 解析为 IPv4。IPv6 目标不受支持。`easytier://<节点名>`（或 `et://`）上游按覆盖网络主机名应答 A 和 PTR 记录，TTL 为 60 秒，未知名称返回 NXDOMAIN。
 
-外层连接使用节点的 `interface-name` 和 `routing-mark`。设置 `dialer-proxy` 时，TCP 对端经该代理拨号，UDP 外层套接字和直连、手动监听不可用。不支持 FakeTCP。
+外层连接使用节点的 `interface-name` 和 `routing-mark`。设置 `dialer-proxy` 时，TCP 和 UDP 对端都经该代理连接，前置节点须支持 UDP 才能使用 `udp://` 对端和打洞，手动监听不可用。mihomo 在这种配置下只能使用 TCP 对端。不支持 FakeTCP。
 
 ## 配置 ZeroTier 出站
 
@@ -1551,9 +1553,15 @@ proxies:
 
 省略 `identity-secret` 时，首次拨号生成身份并以 `0600` 权限写入 `state-dir` 下的 `identity.secret` 和 `identity.public`；日志中的节点地址即需授权的成员 ID。`state-dir` 默认为主目录下的 `zerotier/<网络 ID>-<节点名哈希>`，同时缓存 `networks.d/<网络 ID>.conf`，路径须通过安全路径检查。`planet` 指向自定义根节点文件，默认使用官方 Earth；`orbit` 列出要加入的月球世界（`world` 与 `seed`）。
 
-节点在首次拨号时启动并请求网络配置，拨号等待控制器分配地址。目标须落在控制器下发的托管路由内，否则拨号失败。`remote-dns-resolve: true` 时，域名经隧道用 `dns` 解析，未设置 `dns` 时使用控制器下发的 DNS 服务器。`mtu` 可调低网络 MTU（1280–10000），`physical-mtu` 设置外层 UDP 分片大小（510–10324），`ip-stack` 与 WireGuard 相同。`primary-port` 为外层 UDP 端口，默认由系统分配。
+节点在首次拨号时启动并请求网络配置，拨号等待控制器分配地址。目标须落在控制器下发的托管路由内，否则拨号失败。`remote-dns-resolve: true` 时，域名经隧道用 `dns` 解析，未设置 `dns` 时使用控制器下发的 DNS 服务器。`mtu` 可调低网络 MTU（1280–10000），`physical-mtu` 设置外层 UDP 分片大小（510–10324），`ip-stack` 与 WireGuard 相同。`primary-port` 为外层 UDP 端口，默认由系统分配。`secondary-port` 是第二个外层端口，用来提高打洞成功率，省略或设为 0 时由系统分配并在长时间离线后更换，`-1` 关闭。
 
-外层 UDP 使用节点的 `interface-name` 和 `routing-mark`；设置 `dialer-proxy` 时，每个远端经该代理建立 UDP 关联。`secondary-port`、`tcp-fallback-mode`、`tcp-fallback-relay`、`low-bandwidth`、`encrypted-hello` 及远程跟踪参数会按固定版校验，其中 TCP 回退中继、副端口和远程跟踪尚未实现。
+控制器设置的网络规则在收发两个方向执行，标签、能力和归属凭据与其他成员自动交换。控制台中禁止的流量会被丢弃，表现为连接超时。
+
+外层 UDP 使用节点的 `interface-name` 和 `routing-mark`；设置 `dialer-proxy` 时，每个远端经该代理建立 UDP 关联。
+
+`tcp-fallback-mode` 默认为 `auto`：连续一分钟收不到公网 UDP 回包时改走 TCP 中继，UDP 恢复后断开。`force` 始终使用中继，`disable` 关闭。`tcp-fallback-relay` 可更换中继地址，默认为官方的 `204.80.128.1:443`。中继只转发 IPv4。
+
+`remote-trace-target` 填写接收诊断事件的节点地址，`remote-trace-level` 为 0 时只发送路径和凭据事件，10 增加丢包，15 增加规则执行记录，20 增加无效报文。规则记录包含帧的前 256 字节，只应发给自己管理的节点。
 
 ## 配置 Tailscale 出站
 
@@ -1576,11 +1584,15 @@ rules:
   - IP-CIDR,100.64.0.0/10,ts
 ```
 
-节点在首次拨号或首次 `tailscale://` 查询时启动。登录状态以 tsnet 的文件布局保存在 `state-dir`（默认为主目录下的 `tailscale`，须通过安全路径检查），其中 `tailscaled.state` 与 `tailscaled.log.conf` 权限为 `0600`，重启后沿用同一节点，无需再次提供 `auth-key`。未提供 `auth-key` 且尚未登录时，日志输出认证链接。`hostname` 默认为可执行文件名，`ephemeral: true` 注册临时节点。
+节点在首次拨号或首次 `tailscale://` 查询时启动。登录状态以 tsnet 的文件布局保存在 `state-dir`（默认为主目录下的 `tailscale`，须通过安全路径检查），其中 `tailscaled.state` 与 `tailscaled.log.conf` 权限为 `0600`，重启后沿用同一节点，无需再次提供 `auth-key`。未提供 `auth-key` 且尚未登录时，日志输出认证链接，在网页上完成认证后自动登录，无需重启。`hostname` 默认为可执行文件名，`ephemeral: true` 注册临时节点。
 
 目标可以是尾网 IP、MagicDNS 全名或短名，域名经尾网 DNS 解析；无法解析的名称立即失败。`accept-routes: true` 才使用其他节点通告的子网路由，每次启动都按当前配置决定。`exit-node` 可写对端的尾网 IP、节点名或 `auto:any`，该对端须通告出口节点。`exit-node-allow-lan-access` 与固定版一样不改变用户态转发。名称服务器 `tailscale://<节点名>` 或 `ts://<节点名>` 经同名出站回答 MagicDNS，尾网外名称转给控制面下发的解析器，没有解析器时返回 SERVFAIL。
 
-控制面连接只信任系统根证书，自签证书可用 `SSL_CERT_FILE` 指定，`tls.custom-certificates` 不生效。控制面与 DERP 连接使用节点的 `interface-name`、`routing-mark` 和 `dialer-proxy`。节点不通告直连端点，与对端的流量始终经 DERP 中继，吞吐受中继限制。
+控制面连接只信任系统根证书，自签证书可用 `SSL_CERT_FILE` 指定，`tls.custom-certificates` 不生效。控制面与 DERP 连接使用节点的 `interface-name`、`routing-mark` 和 `dialer-proxy`。
+
+与对端通信时优先经 UDP 直连。节点向各 DERP 区域做 STUN 探测，选出时延最低的归属区域，并通告本机和公网地址，再与对端互发探测打洞。直连建立前以及失效后，数据经 DERP 中继，不会中断。设置了 `dialer-proxy` 时，直连的 UDP 也经前置代理发出，前置节点须支持 UDP。UDP 完全不通时改按 TLS 握手时延选择归属区域。路由器支持 NAT-PMP、PCP 或 UPnP 时会自动申请端口映射，把映射地址一并通告，节点关闭时释放；设置了 `dialer-proxy` 时不申请。两端都是对称型 NAT 且都没有端口映射时无法直连，此时若尾网中有节点提供 UDP 中继（`tailscale set --relay-server-port`）且访问规则授权使用（`tailscale.com/cap/relay`），数据经该节点中继，否则经 DERP。本机不为其他节点提供中继。
+
+`exit-node: auto:any` 在控制面标为推荐的在线出口中，选择归属区域时延最低的一个，时延变化后会重新选择。没有可用出口时，发往尾网外的连接失败，不会改走本机网络。
 
 ## 配置 Hysteria2 入站
 
@@ -1707,7 +1719,7 @@ rules:
 
 TUIC v5 使用 `uuid`、`password` 和 QUIC 的 TLS 会话认证。可用 `ip` 指定拨号地址，`sni` 仍默认取 `server`。`udp-relay-mode: native` 使用 QUIC 数据报，必要时分片。设置 `udp-relay-mode: quic` 可通过 QUIC 单向流传输数据报。
 
-TUIC v4 和 v5 用 `congestion-controller` 选择发送端的拥塞算法。省略或填写 `null` 时，`listeners` 内的命名监听器使用 BBR，顶层 `tuic-server` 与出站节点使用 CUBIC。显式传空字符串或未知名称时使用 CUBIC。`bbr` 和 `bbr_meta_v2` 的初始窗口受 `cwnd` 控制，单位为包，省略或设为 0 时使用 32 包。`cubic` 和 `new_reno` 使用 Quinn 的控制器，初始窗口为 40 KiB，忽略 `cwnd`。旧的 `bbr_meta_v1` 仍映射到现有 BBR，与固定版的初始发送量不同。
+TUIC v4 和 v5 用 `congestion-controller` 选择发送端的拥塞算法。省略或填写 `null` 时，`listeners` 内的命名监听器使用 BBR，顶层 `tuic-server` 与出站节点使用 CUBIC。显式传空字符串或未知名称时使用 CUBIC。`bbr` 和 `bbr_meta_v2` 的初始窗口受 `cwnd` 控制，单位为包，省略或设为 0 时使用 32 包。`cubic` 和 `new_reno` 使用 Quinn 的控制器，初始窗口为 40 KiB，忽略 `cwnd`。旧的 `bbr_meta_v1` 也可使用，初始窗口同样由 `cwnd` 控制。
 
 设置 `udp-over-stream: true` 可使用 QUIC 双向流传输 UDP，`udp-over-stream-version` 支持 `1` 和 `2`，默认版本为 `1`。
 

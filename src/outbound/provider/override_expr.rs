@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Number, Value};
 
-use crate::{dns::domain::lower_simple, go_regexp::Regex};
+use crate::{config::yaml::emit, dns::domain::lower_simple, go_regexp::Regex};
 
 use super::super::group::invalid;
 
@@ -172,146 +172,34 @@ fn map_to_json(entries: BTreeMap<String, Val>) -> io::Result<Map<String, Value>>
     Ok(out)
 }
 
+/// `yaml.Marshal` without the final line break.
 fn encode_yaml(value: &Val) -> String {
-    let mut out = String::new();
-    write_yaml(&mut out, value, 0);
-    if out.ends_with('\n') {
-        out.pop();
-    }
+    let mut out = emit::to_string(&yaml_node(value));
+    out.truncate(out.strip_suffix('\n').map_or(out.len(), str::len));
     out
 }
 
-fn write_yaml(out: &mut String, value: &Val, indent: usize) {
+fn yaml_node(value: &Val) -> emit::Node<'_> {
     match value {
-        Val::Null => out.push_str("null"),
-        Val::Bool(flag) => {
-            let _ = write!(out, "{flag}");
-        }
-        Val::Int(int) => {
-            let _ = write!(out, "{int}");
-        }
+        Val::Null => emit::Node::Literal("null".into()),
+        Val::Bool(flag) => emit::Node::Literal(flag.to_string()),
+        Val::Int(int) => emit::Node::Literal(int.to_string()),
         // tostring 使用 YAML 标量，插值和 join 则走 sprint。
-        Val::Float(float) if float.is_nan() => out.push_str(".nan"),
-        Val::Float(float) if *float == f64::INFINITY => out.push_str(".inf"),
-        Val::Float(float) if *float == f64::NEG_INFINITY => out.push_str("-.inf"),
-        Val::Float(float) => out.push_str(&number::format(*float)),
-        Val::Str(text) => write_yaml_string(out, text),
-        Val::Seq(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push(' ');
-                    }
-                }
-                match item {
-                    Val::Seq(nested) if !nested.is_empty() => {
-                        out.push_str("-\n");
-                        for _ in 0..indent + 2 {
-                            out.push(' ');
-                        }
-                        write_yaml(out, item, indent + 2);
-                    }
-                    Val::Map(nested) if !nested.is_empty() => {
-                        out.push_str("- ");
-                        write_yaml(out, item, indent + 2);
-                    }
-                    _ => {
-                        out.push_str("- ");
-                        write_yaml(out, item, indent + 2);
-                    }
-                }
-            }
-        }
+        Val::Float(float) if float.is_nan() => emit::Node::Literal(".nan".into()),
+        Val::Float(f64::INFINITY) => emit::Node::Literal(".inf".into()),
+        Val::Float(f64::NEG_INFINITY) => emit::Node::Literal("-.inf".into()),
+        Val::Float(float) => emit::Node::Literal(number::format(*float)),
+        Val::Str(text) => emit::Node::Str(text),
+        Val::Seq(items) => emit::Node::Seq(items.iter().map(yaml_node).collect()),
         Val::Map(entries) => {
-            if entries.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            for (index, (key, item)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push(' ');
-                    }
-                }
-                write_yaml_string(out, key);
-                match item {
-                    Val::Seq(nested) if !nested.is_empty() => {
-                        out.push_str(":\n");
-                        for _ in 0..indent + 2 {
-                            out.push(' ');
-                        }
-                        write_yaml(out, item, indent + 2);
-                    }
-                    Val::Map(nested) if !nested.is_empty() => {
-                        out.push_str(":\n");
-                        for _ in 0..indent + 2 {
-                            out.push(' ');
-                        }
-                        write_yaml(out, item, indent + 2);
-                    }
-                    _ => {
-                        out.push_str(": ");
-                        write_yaml(out, item, indent + 2);
-                    }
-                }
-            }
+            let mut entries: Vec<_> = entries
+                .iter()
+                .map(|(key, item)| (key.as_str(), yaml_node(item)))
+                .collect();
+            emit::sort_keys(&mut entries);
+            emit::Node::Map(entries)
         }
     }
-}
-
-fn write_yaml_string(out: &mut String, text: &str) {
-    let needs_quote = text.is_empty()
-        || text.trim() != text
-        || matches!(
-            text.to_ascii_lowercase().as_str(),
-            "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off"
-        )
-        || text.parse::<f64>().is_ok()
-        || text.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    ':' | '#'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | ','
-                        | '&'
-                        | '*'
-                        | '?'
-                        | '|'
-                        | '>'
-                        | '\''
-                        | '"'
-                        | '%'
-                        | '@'
-                        | '`'
-                        | '!'
-                )
-        });
-    if !needs_quote {
-        out.push_str(text);
-        return;
-    }
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
